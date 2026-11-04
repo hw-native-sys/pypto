@@ -2487,13 +2487,16 @@ def emit_kernel(
     freevars: tuple[str, ...] = (),
     future_annotations: bool = False,
     line_offset: int = 0,
+    runtime_freevar: bool = False,
 ) -> tuple[str, str]:
     """The driver-facing entry: instrument one top-level function definition.
 
     Rewrite the body, add the frame-entry
     prologue after a leading docstring, and — for a kernel with free
     variables — wrap the definition in the synthetic environment that binds
-    them before compilation (a compilation scaffold, never called).
+    them before compilation (a compilation scaffold, never called). When
+    ``runtime_freevar`` is true, the generated event prefix is also bound in
+    that environment so callers can inject a per-invocation interpreter cell.
     """
     tree = _parse_function_source(source)
     fn_def = None
@@ -2531,8 +2534,9 @@ def emit_kernel(
     # PTO-agnostic module; the compiled module is never executed (the driver
     # digs the code object out of its constants), so re-emitting any
     # decorator would be dead text.
+    body_name = f"__collector_body_{prefix}" if runtime_freevar else fn_def.name
     new_fn = ast.FunctionDef(
-        name=fn_def.name,
+        name=body_name,
         args=fn_def.args,
         body=body,
         decorator_list=[],
@@ -2541,9 +2545,14 @@ def emit_kernel(
     )
     _copy_type_params(fn_def, new_fn)
     # Input with free variable ``limit``; output includes an uncalled synthetic
-    # environment binding ``limit`` before the rewritten function.
-    if freevars:
-        env_body: list[_AnyStmt] = [_assign(_n_store(fv), ast.Constant(value=None)) for fv in freevars]
+    # environment binding ``limit`` before the rewritten function. The runtime
+    # prefix uses the same closure mechanism when requested by the driver, so
+    # each invocation can get a private interpreter without copying globals.
+    scaffold_freevars = (*freevars, prefix) if runtime_freevar else freevars
+    if scaffold_freevars:
+        env_body: list[_AnyStmt] = [
+            _assign(_n_store(fv), ast.Constant(value=None)) for fv in scaffold_freevars
+        ]
         env_body.append(new_fn)
         env = ast.FunctionDef(
             name=f"__collector_env_{name}",

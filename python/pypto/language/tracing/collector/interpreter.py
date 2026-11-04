@@ -332,6 +332,7 @@ class WhileConstruct(Construct[V]):
     def __init__(self) -> None:
         super().__init__()
         self._staged = False
+        self._activation_failed = False
 
     def is_staged(self) -> bool:
         return self._staged
@@ -341,10 +342,19 @@ class WhileConstruct(Construct[V]):
             # The representative body iteration already ran; terminate the host loop.
             return False
         pred = thunk()
-        if self._activate(pred):
+        self._activation_failed = False
+        try:
+            activated = self._activate(pred)
+        except BaseException:
+            self._activation_failed = True
+            raise
+        if activated:
             self._staged = True
             return True  # trace one representative staged body iteration
         return bool(pred)
+
+    def activation_failed(self) -> bool:
+        return self._activation_failed
 
     def _activate(self, pred: object) -> bool:
         """Protected staging hook: may this predicate activate the loop?
@@ -885,7 +895,8 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("span")
         if not self._abandoned_staging:
-            self._sema.note_span(self._source_file or "", lineno, col)
+            with self._frame_callback():
+                self._sema.note_span(self._source_file or "", lineno, col)
 
     def _leading_comments(self, comments: list[str]) -> None:
         """Forward a source-comment event to the active Frame.
@@ -897,7 +908,8 @@ class Interpreter(Generic[V]):
         close and its result binding must not reject.
         """
         self._reject_finalized("comments")
-        self._frame().add_leading_comments(comments)
+        with self._frame_callback():
+            self._frame().add_leading_comments(comments)
 
     # Instrumented locals
     def _route_bind(self, name: str, value: object) -> object:
@@ -1007,6 +1019,17 @@ class Interpreter(Generic[V]):
         except BaseException:
             self._abandoned_staging = True
             raise
+
+    def _is_staged(self, value: object) -> bool:
+        """Classify a value through the Frame's failure-invalidating boundary.
+
+        Classification can inspect or mutate language-owned state. A host
+        context manager may suppress its exception, so the callback must mark
+        this invocation abandoned before the exception can be handled by the
+        generated host code.
+        """
+        with self._frame_callback():
+            return self._frame().is_staged(value)
 
     def _emit(self, value: object) -> object:
         """Notify the Frame about a call whose host evaluation already occurred.
@@ -1169,11 +1192,15 @@ class Interpreter(Generic[V]):
             construct = created if created is not None else WhileConstruct[V]()
             self._construct_stack.append(construct)
             self._while_sites[thunk] = construct
-        # A language WhileConstruct may mutate its builder while activating.
-        # Treat an activation failure like every other Frame callback failure,
-        # even when host cleanup later suppresses the original exception.
-        with self._frame_callback():
+        try:
+            # The predicate is host code and may raise an exception that its
+            # native context manager legitimately suppresses. Only the
+            # language activation hook can partially mutate the builder.
             active = construct.test(thunk)
+        except BaseException:
+            if construct.activation_failed():
+                self._abandoned_staging = True
+            raise
         if (
             construct.is_staged()
             and construct.transfer_target_action() is TransferTargetAction.ACCEPT
@@ -1327,7 +1354,7 @@ class Interpreter(Generic[V]):
     ) -> dict[str, _LocalBinding]:
         """Validate and combine alternatives without publishing their bindings."""
         if else_ is not None:
-            staged_query = self._frame().is_staged
+            staged_query = self._is_staged
             for name, else_binding in else_.items():
                 then_binding = then.get(name)
                 if then_binding is not None and staged_query(then_binding.value) != staged_query(
@@ -1366,7 +1393,7 @@ class Interpreter(Generic[V]):
         Poison from either incoming path, or an absent binding on one path,
         remains control-dependent until an unconditional rebind replaces it.
         """
-        staged_query = self._frame().is_staged
+        staged_query = self._is_staged
         for name, binding in union.items():
             bound = binding.value
             if isinstance(bound, _JoinPoisonedHost) or staged_query(bound):
@@ -1429,7 +1456,7 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("conditional expression")
         self._reject_pending_result("conditional expression")
-        if self._frame().is_staged(predicate):
+        if self._is_staged(predicate):
             self._abandoned_staging = True
             raise InterpreterError(
                 "a conditional expression requires a host predicate; staged predicates "
@@ -1465,7 +1492,7 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("and")
         self._reject_pending_result("and")
-        if self._frame().is_staged(a):
+        if self._is_staged(a):
             rhs = thunk()
             with self._frame_callback():
                 return self._frame().logical_and(a, rhs)
@@ -1477,7 +1504,7 @@ class Interpreter(Generic[V]):
         """Evaluate ``or`` with a lazy right-hand thunk (as ``eval_and``)."""
         self._reject_finalized("or")
         self._reject_pending_result("or")
-        if self._frame().is_staged(a):
+        if self._is_staged(a):
             rhs = thunk()
             with self._frame_callback():
                 return self._frame().logical_or(a, rhs)
@@ -1489,7 +1516,7 @@ class Interpreter(Generic[V]):
         """Evaluate host negation or the Frame's staged negation."""
         self._reject_finalized("not")
         self._reject_pending_result("not")
-        if self._frame().is_staged(a):
+        if self._is_staged(a):
             with self._frame_callback():
                 return self._frame().logical_not(a)
         return not a
@@ -1605,6 +1632,7 @@ class Interpreter(Generic[V]):
         else:
             unwinding = exc is not None and any(e is not None for e in exc)
             if not unwinding and self._pending_result is not None:
+                construct.out_of_order_exit(exc)
                 raise InterpreterError(
                     f"the with cannot close while the staged "
                     f"{self._pending_result.kind} awaits its result "
