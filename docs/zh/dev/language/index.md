@@ -21,6 +21,8 @@
 
 - [内部外部 kernel 契约](07-external-kernel-contract.md)：v1 接口与 IR 语义原型。
 
+- [Collector 控制流](08-collector-control-flow.md)：谓词路由、源码完成状态和原生清理边界。
+
 ## 暂存值契约
 
 `language.facade` 定义现有 DSL 包装器的封闭集合。`language.protocol` 定义结构化
