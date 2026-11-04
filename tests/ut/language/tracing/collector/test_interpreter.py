@@ -13,7 +13,7 @@ objects, exact callback identity, the while's lazy staging decision, one
 representative loop iteration, transfers, and pending result constructs."""
 
 import pytest
-from pypto.language.tracing.collector import StatementDisposition
+from pypto.language.tracing.collector import StatementDisposition, instrument
 from pypto.language.tracing.collector.interface import (
     AwaitingResultBindings,
     BindingResult,
@@ -34,6 +34,7 @@ from pypto.language.tracing.collector.interpreter import (
     IfConstruct,
     Interpreter,
     InterpreterError,
+    TransferTargetAction,
     WhileConstruct,
     WithConstruct,
     ZeroOperandYieldAction,
@@ -87,6 +88,119 @@ def test_emit_passthrough():
     rt.enter_frame()
     assert rt._emit(42) == 42
     assert rt._emit(None) is None
+
+
+def test_legacy_frame_counts_host_results_as_statements():
+    class UserValue:
+        # A user object cannot exempt its call from ordinary statement
+        # accounting merely by resembling a language-specific marker.
+        annotation_state = True
+
+    class Frame(NullFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def kernel(producer):
+        producer()
+
+    assert instrument(kernel, Sema())(UserValue) is None
+    assert frame.interpreter.collected_statement()
+
+
+@pytest.mark.parametrize(
+    "order, before, final",
+    [
+        (("annotation", "annotation"), [False, False], False),
+        (("annotation", "statement"), [False, False], True),
+        (("statement", "annotation"), [False, True], True),
+    ],
+)
+def test_frame_disposition_owns_annotation_accounting(order, before, final):
+    annotation, statement = object(), object()
+    values = {"annotation": annotation, "statement": statement}
+    effects = []
+    states = []
+    emitted = []
+
+    class Frame(NullFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+        def expression_statement(self, interpreter, value, span=None) -> StatementDisposition | None:
+            states.append(interpreter.collected_statement())
+            if value is annotation:
+                return StatementDisposition.ANNOTATION_ONLY
+            emitted.append(value)
+            return StatementDisposition.STATEMENT
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def producer(value):
+        effects.append(value)
+        return value
+
+    def kernel(first, second):
+        producer(first)
+        producer(second)
+
+    expected = [values[name] for name in order]
+    assert instrument(kernel, Sema())(*expected) is None
+    assert effects == expected
+    assert states == before
+    assert emitted == [value for value in expected if value is statement]
+    assert frame.interpreter.collected_statement() is final
+
+
+@pytest.mark.parametrize("after_statement", [False, True])
+def test_frame_rejection_precedes_statement_accounting(after_statement):
+    error = ValueError("annotation rejected by Frame")
+    annotation, statement = object(), object()
+    effects = []
+
+    class Frame(NullFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+        def expression_statement(self, interpreter, value, span=None) -> StatementDisposition | None:
+            if value is annotation:
+                # A real metadata handler (such as func_attr) owns its own
+                # prologue validation; failed handling must not alter state.
+                raise error
+            return StatementDisposition.STATEMENT
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def producer(value):
+        effects.append(value)
+        return value
+
+    def first_event():
+        producer(annotation)
+
+    def later_event():
+        producer(statement)
+        producer(annotation)
+
+    kernel = later_event if after_statement else first_event
+    with pytest.raises(ValueError) as raised:
+        instrument(kernel, Sema())()
+    assert raised.value is error
+    assert effects == ([statement, annotation] if after_statement else [annotation])
+    assert frame.interpreter.collected_statement() is after_statement
 
 
 def test_return_forwards_single_tuple_none():
@@ -567,6 +681,33 @@ def _staged_interpreter() -> tuple[Interpreter[object], _StagedFrame]:
     return rt, sema.frames[-1]
 
 
+def test_staged_return_preserves_user_return_binding():
+    # Return diagnostics must not overwrite a parameter visible to the
+    # alternate staged branch, whose source path still needs collecting.
+    def kernel(predicate, __return__):
+        if predicate:
+            return 1
+        else:
+            return __return__
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker(), 99)
+    assert sema.frames[0].rets == [[1], [99]]
+
+
+def test_host_return_preserves_user_binding_during_finally():
+    observed = []
+
+    def kernel(__return__):
+        try:
+            return 1
+        finally:
+            observed.append(__return__)
+
+    assert instrument(kernel)(99) == 1
+    assert observed == [99]
+
+
 def test_staged_bind_reaches_frame():
     """The bind filter: a staged value reaches the Frame's
     ``bind`` (which returns the representation to store); a host value is
@@ -786,6 +927,301 @@ def test_staged_while_records_break_on_exact_construct():
     rt.exit_construct()
 
 
+@pytest.mark.parametrize("loop", ["for", "while"])
+def test_staged_loop_host_body_bindings_do_not_escape_zero_iteration(loop):
+    """A staged loop traces one body iteration, but the runtime may execute none.
+
+    Body-local host values therefore join with the pre-loop namespace using the
+    same deferred host-literal diagnostic as staged ``if`` joins.  Returning the
+    value must reject the unsound inline instead of publishing the representative
+    iteration's literal.
+    """
+
+    def kernel(values):
+        value = 0
+        if loop == "for":
+            for _ in values:
+                value = 7
+        else:
+            while values:
+                value = 7
+        return value
+
+    sema = _StagedSema()
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, sema)(_Marker())
+    assert sema.frames[0].rets == []
+    empty = [] if loop == "for" else False
+    assert kernel(empty) == instrument(kernel)(empty) == 0
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+@pytest.mark.parametrize(
+    "loop,branch",
+    [("for", "then"), ("for", "else"), ("for", "both"), ("for", "nested"), ("while", "then")],
+)
+def test_staged_loop_transfer_host_bindings_rejoin_at_loop_exit(loop, transfer, branch):
+    def kernel(values, predicate):
+        value = 0
+        if loop == "for":
+            for _ in values:
+                if predicate:
+                    if branch != "else":
+                        if branch == "nested":
+                            if predicate:
+                                value = 7
+                                if transfer == "break":
+                                    break
+                                continue
+                        value = 7
+                        if transfer == "break":
+                            break
+                        continue
+                elif branch in ("else", "both"):
+                    value = 7
+                    if transfer == "break":
+                        break
+                    continue
+                assert value == 0
+        else:
+            while values():
+                if predicate:
+                    value = 7
+                    if transfer == "break":
+                        break
+                    continue
+                assert value == 0
+        return value
+
+    # The terminating branch must not poison the live in-loop continuation,
+    # but its host binding must survive until the post-loop join diagnostic.
+    native_predicate = branch != "else" or loop == "while"
+    for invocation in (kernel, instrument(kernel)):
+        native_values = [1] if loop == "for" else iter([True, False]).__next__
+        assert invocation(native_values, native_predicate) == 7
+    sema = _StagedSema()
+    with pytest.raises(TypeError, match="host value"):
+        staged_values = _Marker() if loop == "for" else lambda: _Marker()
+        instrument(kernel, sema)(staged_values, _Marker())
+    assert sema.frames[0].rets == []
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+@pytest.mark.parametrize("host_transfer", [True, False])
+def test_staged_loop_transfer_rejects_mixed_staged_host_join(transfer, host_transfer):
+    class Frame(_StagedFrame):
+        def is_staged(self, value):
+            return isinstance(value, _Marker)
+
+    class Sema(_StagedSema):
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+    def kernel(values, predicate, staged_value):
+        value = 7
+        for _ in values:
+            if predicate:
+                if host_transfer:
+                    value = 7
+                else:
+                    value = staged_value
+                if transfer == "break":
+                    break
+                continue
+            if host_transfer:
+                value = staged_value
+            else:
+                value = 7
+        return value
+
+    for predicate in (True, False):
+        expected = 7 if predicate == host_transfer else 11
+        assert kernel([0], predicate, 11) == expected
+        assert instrument(kernel)([0], predicate, 11) == expected
+    sema = Sema()
+    with pytest.raises(TypeError, match="staged on one.*host value on the other"):
+        instrument(kernel, sema)(_Marker(), _Marker(), _Marker())
+    assert sema.frames[0].rets == []
+
+
+def test_staged_loop_return_host_bindings_do_not_rejoin():
+    def kernel(values, predicate):
+        value = 0
+        for _ in values:
+            if predicate:
+                value = 7
+                return value
+            assert value == 0
+        return value
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker(), _Marker())
+    assert sema.frames[0].rets == [[7], [0]]
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+@pytest.mark.parametrize("use", ["unchanged", "unused", "rebound"])
+def test_staged_loop_transfer_host_binding_controls(transfer, use):
+    def kernel(values, predicate):
+        value = 0
+        for _ in values:
+            if predicate:
+                value = 0 if use == "unchanged" else 7
+                if transfer == "break":
+                    break
+                continue
+        if use == "unused":
+            return 42
+        if use == "rebound":
+            value = 9
+        return value
+
+    expected = {"unchanged": 0, "unused": 42, "rebound": 9}[use]
+    assert instrument(kernel, _StagedSema())(_Marker(), _Marker()) == expected
+
+
+def test_staged_loop_transfer_binding_belongs_to_nearest_loop():
+    def kernel(values, predicate):
+        value = 0
+        for _ in values:
+            for _ in values:
+                if predicate:
+                    value = 7
+                    break
+            # This overwrites the inner loop's poison on every outer path.
+            # An inner transfer must not also be recorded on the outer loop.
+            value = 0
+        return value
+
+    assert instrument(kernel, _StagedSema())(_Marker(), _Marker()) == 0
+
+
+@pytest.mark.parametrize("loop", ["for", "while"])
+def test_staged_loop_fresh_host_binding_is_unbound_after_zero_iteration(loop):
+    def kernel(values):
+        if loop == "for":
+            for _ in values:
+                fresh = 7
+        else:
+            while values:
+                fresh = 7
+        return fresh
+
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker())
+    empty = [] if loop == "for" else False
+    with pytest.raises(UnboundLocalError):
+        kernel(empty)
+    with pytest.raises(UnboundLocalError):
+        instrument(kernel)(empty)
+
+
+@pytest.mark.parametrize("loop", ["for", "while"])
+def test_staged_loop_host_scratch_is_legal_when_unused_or_rebound(loop):
+    def unused(values):
+        if loop == "for":
+            for _ in values:
+                _scratch = 7
+        else:
+            while values:
+                _scratch = 7
+        return 42
+
+    def rebound(values):
+        value = 0
+        if loop == "for":
+            for _ in values:
+                value = 7
+        else:
+            while values:
+                value = 7
+        value = 9
+        return value
+
+    sema = _StagedSema()
+    assert instrument(unused, sema)(_Marker()) == 42
+    assert instrument(rebound, _StagedSema())(_Marker()) == 9
+
+
+@pytest.mark.parametrize("loop", ["for", "while"])
+def test_staged_loop_keeps_unchanged_host_literal(loop):
+    def kernel(values):
+        value = 7
+        if loop == "for":
+            for _ in values:
+                value = 7
+        else:
+            while values:
+                value = 7
+        return value
+
+    assert instrument(kernel, _StagedSema())(_Marker()) == 7
+
+
+@pytest.mark.parametrize("nesting", ["if_in_loop", "loop_in_if", "loop_in_loop"])
+def test_staged_loop_host_join_remains_in_enclosing_mapping(nesting):
+    def kernel(values):
+        value = 0
+        if nesting == "if_in_loop":
+            for _ in values:
+                if values:
+                    value = 7
+                else:
+                    value = 7
+        elif nesting == "loop_in_if":
+            if values:
+                for _ in values:
+                    value = 7
+            else:
+                assert value == 0
+        else:
+            for _ in values:
+                while values:
+                    value = 7
+        return value
+
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker())
+
+
+def test_staged_while_host_join_uses_activation_namespace():
+    predicates = iter([True, _Marker()])
+
+    def kernel():
+        value = 0
+        while next(predicates):
+            value = 7
+        return value
+
+    # The host iteration happens before activation; the staged body's literal
+    # agrees with that entry value, not the function's original zero.
+    assert instrument(kernel, _StagedSema())() == 7
+
+
+def test_staged_loop_cross_scope_keeps_ordinary_host_bindings():
+    class ScopeLoop(_StagedLoop):
+        def transfer_target_action(self):
+            return TransferTargetAction.CROSS
+
+    class ScopeFrame(_StagedFrame):
+        def create_for_construct(self, interpreter, iterable, span=None):
+            return ForOpen(ScopeLoop(self), "target")
+
+    class ScopeSema(_StagedSema):
+        def begin_frame(self):
+            return ScopeFrame()
+
+    def kernel(values):
+        value = 0
+        for _ in values:
+            value = 7
+        return value
+
+    assert instrument(kernel, ScopeSema())(_Marker()) == 7
+
+
 def test_loop_else_rejects_staged_close_allows_host():
     """The ``has_else`` static fact: closing a staged
     loop into its else suite is a loud rejection (the alternate break path
@@ -985,6 +1421,84 @@ def _pending_result_interpreter() -> tuple[Interpreter[object], _PendingResultFr
     rt = Interpreter(sema)
     rt.enter_frame()
     return rt, sema.frames[-1]
+
+
+def test_staged_loop_pending_results_discard_body_bindings():
+    sema = _PendingResultSema()
+
+    def result():
+        return _FinalResultValue(sema.frames[0].fors[0])
+
+    def kernel(values):
+        value = 0
+        for _ in values:
+            value = 7
+        _output = result()
+        return value
+
+    assert instrument(kernel, sema)(_Marker()) == 0
+    assert sema.frames[0].fors[0].completed
+
+
+def test_staged_loop_exception_discards_body_and_invalidates_trace():
+    class Suppress:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return True
+
+    def kernel(values):
+        value = 0
+        with Suppress():
+            for _ in values:
+                value = 7
+                raise ValueError("body failed")
+        return value
+
+    sema = _StagedSema()
+    with pytest.raises(InterpreterError, match="cannot resume a trace"):
+        instrument(kernel, sema)(_Marker())
+    assert sema.frames[0].rets == []
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "annotation", "yield"])
+def test_pending_expression_validation_remains_frame_owned(kind):
+    values = {name: object() for name in ("ordinary", "annotation", "yield")}
+    calls = []
+    effects = []
+    error = ValueError("yield-specific rejection" if kind == "yield" else "pending-result rejection")
+
+    class Frame(_PendingResultFrame):
+        def expression_statement(self, interpreter, value, span=None) -> StatementDisposition | None:
+            calls.append((value, interpreter.pending_result()))
+            if interpreter.pending_result() is not None:
+                # The collector must reach the language handler so yield
+                # keeps its own diagnosis; annotation classification is not
+                # permission to skip pending-result validation either.
+                raise error
+            return StatementDisposition.ANNOTATION_ONLY
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def producer():
+        effects.append("producer")
+        return values[kind]
+
+    def kernel(iterable):
+        for _ in iterable:
+            pass
+        producer()
+
+    with pytest.raises(ValueError) as raised:
+        instrument(kernel, Sema())(_Marker())
+    assert raised.value is error
+    assert effects == ["producer"]
+    assert calls == [(values[kind], frame.fors[0])]
 
 
 def test_result_bearing_close_is_exact_top_pending_result():
@@ -1337,6 +1851,567 @@ def test_nearest_zero_operand_yield_is_ordered_typed_selection():
     assert rt.nearest_zero_operand_yield() is None
 
 
+@pytest.mark.parametrize("name", ["_rt", "__doc__"])
+def test_instrumented_parameter_does_not_read_proxy_attributes(name):
+    # These are legal local names, not reserved collector implementation state.
+    def kernel_rt(_rt):
+        return _rt
+
+    def kernel_doc(__doc__):
+        return __doc__
+
+    kernel = kernel_rt if name == "_rt" else kernel_doc
+    assert instrument(kernel)(7) == kernel(7) == 7
+
+
+def test_nested_definition_default_walrus_obeys_staged_join():
+    def kernel(predicate):
+        if predicate:
+
+            def helper(value=(branch := 1)):
+                return value
+        else:
+
+            def helper(value=(branch := 2)):
+                return value
+
+        return branch
+
+    # Both defaults execute during tracing, but the runtime predicate is
+    # unknown. The second representative must not silently win as a native
+    # local; the existing host-value join policy rejects reading this binding.
+    assert kernel(True) == 1
+    assert kernel(False) == 2
+    sema = _StagedSema()
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, sema)(_Marker())
+    assert sema.frames[0].rets == []
+
+
+def test_lambda_default_walrus_obeys_staged_join():
+    def kernel(predicate):
+        if predicate:
+            (lambda value=(branch := 1): value)  # noqa: E731 - staged default is the subject
+        else:
+            (lambda value=(branch := 2): value)  # noqa: E731 - staged default is the subject
+        return branch
+
+    assert kernel(True) == 1
+    assert kernel(False) == 2
+    sema = _StagedSema()
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, sema)(_Marker())
+    assert sema.frames[0].rets == []
+
+
+def test_nested_staged_join_retains_incoming_host_poison():
+    def kernel(p, q):
+        x = 0
+        if p:
+            if q:
+                x = 1
+        else:
+            x = 1
+        return x
+
+    # The p-true/q-false path still needs x=0 even though both materialized
+    # branch representatives happen to carry 1 at the outer join.
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), _Marker())
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_staged_join_missing_host_binding_requires_rebind(rebind):
+    def kernel(p, overwrite):
+        if p:
+            x = 1
+        if overwrite:
+            x = 2
+        return x
+
+    if rebind:
+        assert instrument(kernel, _StagedSema())(_Marker(), True) == 2
+    else:
+        with pytest.raises(TypeError, match="host value"):
+            instrument(kernel, _StagedSema())(_Marker(), False)
+
+
+def test_suppressed_host_exception_restores_enclosing_construct():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel():
+        result = []
+        if True:
+            with suppress(ValueError):
+                for _ in [0]:
+                    raise ValueError("abandon loop")
+            result.append("then")
+        else:
+            result.append("else")
+        return result
+
+    assert instrument(kernel)() == kernel() == ["then"]
+
+
+def test_failed_with_entry_never_calls_exit():
+    from contextlib import suppress  # noqa: PLC0415
+
+    class FailsToEnter:
+        def __init__(self):
+            self.exits = 0
+
+        def __enter__(self):
+            raise ValueError("entry failed")
+
+        def __exit__(self, *exc):
+            self.exits += 1
+
+    def kernel(manager):
+        with suppress(ValueError):
+            with manager:
+                pass
+        return 5
+
+    manager = FailsToEnter()
+    assert instrument(kernel)(manager) == 5
+    assert manager.exits == 0
+
+
+def test_suppressed_staged_exception_cannot_resume_partial_trace():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel(p):
+        with suppress(ValueError):
+            if p:
+                raise ValueError("partial staged region")
+        return 5
+
+    # No rollback protocol exists for a Frame's partially emitted staged body.
+    # Reject resumption instead of making host and language stacks disagree.
+    with pytest.raises(InterpreterError, match="staged.*exception|exception.*staged"):
+        instrument(kernel, _StagedSema())(_Marker())
+
+
+def test_failed_staged_close_aborts_when_host_suppresses():
+    class FailingIf(_StagedIf):
+        def close(self):
+            raise RuntimeError("close failed")
+
+    class Frame(_StagedFrame):
+        def create_if_construct(self, interpreter, predicate, span=None):
+            if isinstance(predicate, _Marker):
+                construct = FailingIf(self)
+                self.ifs.append(construct)
+                return construct
+            return None
+
+    class Sema(_StagedSema):
+        def __init__(self):
+            super().__init__()
+            self.aborted = 0
+
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+        def abort(self):
+            self.aborted += 1
+
+    class Suppress:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return True
+
+    def kernel(predicate, manager):
+        with manager:
+            if predicate:
+                pass
+        return 99
+
+    sema = Sema()
+    with pytest.raises(InterpreterError, match="exception abandoned a staged"):
+        instrument(kernel, sema)(_Marker(), Suppress())
+    assert sema.aborted == 1
+
+
+@pytest.mark.parametrize("suppress_error", [False, True])
+def test_failed_staged_branch_settle_aborts(suppress_error):
+    from contextlib import nullcontext, suppress  # noqa: PLC0415
+
+    class Frame(_StagedFrame):
+        def __init__(self):
+            super().__init__()
+            self.finished = 0
+
+        def is_staged(self, value):
+            return isinstance(value, _Marker)
+
+        def finish(self):
+            self.finished += 1
+
+    class Sema(_StagedSema):
+        def __init__(self):
+            super().__init__()
+            self.aborted = 0
+
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+        def abort(self):
+            self.aborted += 1
+
+    def kernel(predicate, manager):
+        with manager:
+            if predicate:
+                _value = predicate
+            else:
+                _value = 1
+        return 7
+
+    # The staged/host join fails after the if's close succeeds. Suppressing
+    # that error must still abort the invocation, never finish a partial trace.
+    sema = Sema()
+    manager = suppress(TypeError) if suppress_error else nullcontext()
+    error = InterpreterError if suppress_error else TypeError
+    message = "exception abandoned a staged" if suppress_error else "staged.*host|host.*staged"
+    with pytest.raises(error, match=message):
+        instrument(kernel, sema)(_Marker(), manager)
+    assert sema.aborted == 1
+    assert sema.frames[0].finished == 0
+    assert sema.frames[0].rets == []
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("suppress_error", [False, True])
+def test_failed_frame_bind_aborts_even_when_host_suppresses(staged, suppress_error):
+    error = ValueError("binding rejected after a partial builder update")
+    cleanup = []
+
+    class Frame(_StagedFrame):
+        def __init__(self):
+            super().__init__()
+            self.finished = 0
+
+        def bind(self, interpreter, name, value, span=None):
+            if name == "_value":
+                raise error
+            return super().bind(interpreter, name, value, span)
+
+        def finish(self):
+            self.finished += 1
+
+    class Sema(_StagedSema):
+        def __init__(self):
+            super().__init__()
+            self.aborted = 0
+
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+        def abort(self):
+            self.aborted += 1
+
+    class Suppress:
+        def __init__(self):
+            self.errors = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, _exc_type, exc, _tb):
+            self.errors.append(exc)
+            return suppress_error
+
+    def kernel(predicate, manager):
+        if predicate:
+            with manager:
+                try:
+                    _value = 1
+                finally:
+                    cleanup.append("finally")
+        return 99
+
+    # The manager is inside the branch: suppressing the callback failure never
+    # crosses a staged construct's boundary. The binding owner must invalidate
+    # the Frame itself, while preserving native cleanup and the original error.
+    sema, manager = Sema(), Suppress()
+    expected = InterpreterError if suppress_error else ValueError
+    with pytest.raises(expected) as caught:
+        instrument(kernel, sema)(_Marker() if staged else True, manager)
+    if not suppress_error:
+        assert caught.value is error
+    assert manager.errors == [error]
+    assert cleanup == ["finally"]
+    assert sema.aborted == 1
+    assert sema.frames[0].finished == 0
+    assert sema.frames[0].rets == []
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("suppress_error", [False, True])
+def test_failed_expression_statement_aborts_even_when_host_suppresses(staged, suppress_error):
+    error = ValueError("expression callback rejected after a partial builder update")
+    cleanup = []
+
+    class Frame(_StagedFrame):
+        def __init__(self):
+            super().__init__()
+            self.finished = 0
+
+        def expression_statement(self, interpreter, value, span=None):
+            raise error
+
+        def finish(self):
+            self.finished += 1
+
+    class Sema(_StagedSema):
+        def __init__(self):
+            super().__init__()
+            self.aborted = 0
+
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+        def abort(self):
+            self.aborted += 1
+
+    class Suppress:
+        def __init__(self):
+            self.errors = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, _exc_type, exc, _tb):
+            self.errors.append(exc)
+            return suppress_error
+
+    def kernel(predicate, manager):
+        if predicate:
+            with manager:
+                try:
+                    object()
+                finally:
+                    cleanup.append("finally")
+        return 99
+
+    sema, manager = Sema(), Suppress()
+    expected = InterpreterError if suppress_error else ValueError
+    with pytest.raises(expected) as caught:
+        instrument(kernel, sema)(_Marker() if staged else True, manager)
+    if not suppress_error:
+        assert caught.value is error
+    assert manager.errors == [error]
+    assert cleanup == ["finally"]
+    assert sema.aborted == 1
+    assert sema.frames[0].finished == 0
+    assert sema.frames[0].rets == []
+
+
+def test_staged_join_definite_rebind_clears_nested_poison():
+    def kernel(p, q):
+        x = 0
+        if p:
+            if q:
+                x = 1
+            x = 2
+        else:
+            x = 2
+        return x
+
+    assert instrument(kernel, _StagedSema())(_Marker(), _Marker()) == 2
+
+
+def test_staged_join_unread_host_scratch_is_allowed():
+    def kernel(p):
+        if p:
+            _scratch = 4
+        return 5
+
+    assert instrument(kernel, _StagedSema())(_Marker()) == 5
+
+
+def test_failed_entry_is_removed_before_enclosing_exit_callback():
+    observed = []
+
+    class Frame(NullFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    class Outer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            observed.append(frame.interpreter.current_construct()._cm is self)
+            return True
+
+    class Inner:
+        def __enter__(self):
+            raise ValueError("entry failed")
+
+        def __exit__(self, *exc):
+            pytest.fail("exit after failed entry")
+
+    def kernel():
+        with Outer():
+            with Inner():
+                pass
+        return 5
+
+    assert instrument(kernel, Sema())() == 5
+    assert observed == [True]
+
+
+def test_exception_escaping_staged_region_preserves_original_error():
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    error = ValueError("original")
+
+    def kernel(p):
+        with nullcontext():
+            if p:
+                raise error
+
+    with pytest.raises(ValueError) as raised:
+        instrument(kernel, _StagedSema())(_Marker())
+    assert raised.value is error
+
+
+def test_broad_suppression_cannot_finalize_abandoned_staging():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel(p):
+        with suppress(Exception):
+            with suppress(ValueError):
+                if p:
+                    raise ValueError("partial")
+            return 5
+
+    with pytest.raises(InterpreterError, match="exception abandoned a staged"):
+        instrument(kernel, _StagedSema())(_Marker())
+
+
+@pytest.mark.parametrize("left,right", [(True, 1), (1, 1.0), (0.0, -0.0)])
+def test_staged_host_join_preserves_literal_type_and_representation(left, right):
+    def kernel(p, a, b):
+        if p:
+            x = a
+        else:
+            x = b
+        return type(x).__name__, repr(x)
+
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), left, right)
+
+
+def test_host_join_does_not_invoke_opaque_equality():
+    class Opaque:
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("host join must not execute user equality")
+
+    def kernel(p, a, b):
+        if p:
+            x = a
+        else:
+            x = b
+        return x
+
+    value = Opaque()
+    assert instrument(kernel, _StagedSema())(_Marker(), value, value) is value
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), Opaque(), Opaque())
+    # Immutable literal tuples remain valid without delegating equality to
+    # their elements' arbitrary protocols.
+    assert instrument(kernel, _StagedSema())(_Marker(), (2, "x"), tuple([2, "x"])) == (2, "x")
+
+
+def test_binding_classification_follows_branch_owner():
+    observed = []
+
+    class DiscardIf(_StagedIf):
+        def close(self):
+            return Closed(BranchDisposition.DISCARD)
+
+    class Frame(_StagedFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+        def create_if_construct(self, interpreter, predicate, span=None):
+            return DiscardIf(self) if isinstance(predicate, _Marker) else None
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def observe():
+        observed.append((frame.interpreter.current_binding("x"), frame.interpreter.host_bound_names()))
+
+    def kernel(p, staged):
+        x = 1
+        if p:
+            x = staged
+            assert x is staged
+        else:
+            observe()
+        observe()
+        return 0
+
+    assert instrument(kernel, Sema())(_Marker(), _Marker()) == 0
+    assert [binding for binding, _ in observed] == [(True, 1), (True, 1)]
+    assert all("x" in names for _, names in observed)
+
+
+@pytest.mark.parametrize("staged_result", [False, True])
+def test_committed_binding_retains_its_value_classification(staged_result):
+    observed = []
+
+    class Frame(_StagedFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def observe():
+        observed.append(frame.interpreter.current_binding("x"))
+
+    def kernel(p, value):
+        if p:
+            x = value
+        else:
+            x = value
+        observe()
+        return x
+
+    value = _Marker() if staged_result else 2
+    result = instrument(kernel, Sema())(_Marker(), value)
+    assert result is value
+    assert observed == [(not staged_result, value)]
+
+
 def test_host_fact_snapshot_restore_does_not_reclassify_shadowed_binding():
     # The compatibility API updates the currently visible owner only; discarding
     # that branch must reveal the original fact alongside the original value.
@@ -1349,6 +2424,706 @@ def test_host_fact_snapshot_restore_does_not_reclassify_shadowed_binding():
     assert rt.current_binding("x")[0]
     rt.eval_else()
     assert rt.current_binding("x") == (True, 1)
+
+
+@pytest.mark.parametrize("manager", [False, True])
+def test_abandoned_staging_runs_native_finally_without_language_events(manager):
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    events = []
+    error = ValueError("original")
+
+    def kernel(p):
+        try:
+            if manager:
+                with nullcontext():
+                    if p:
+                        raise error
+            elif p:
+                raise error
+        finally:
+            cleaned = 0
+            with nullcontext():
+                for i in [1, 2]:
+                    if i:
+                        cleaned += i
+            events.append(cleaned)
+
+    sema = _StagedSema()
+    with pytest.raises(ValueError) as caught:
+        instrument(kernel, sema)(_Marker())
+    assert caught.value is error
+    assert events == [3]
+    assert sema.frames[0].expression_statements == []
+
+
+def test_abandoned_cleanup_exception_replaces_original_natively():
+    events = []
+    replacement = LookupError("cleanup")
+
+    def kernel(p):
+        try:
+            if p:
+                raise ValueError("original")
+        finally:
+            events.append("cleanup")
+            raise replacement
+
+    with pytest.raises(LookupError) as caught:
+        instrument(kernel, _StagedSema())(_Marker())
+    assert caught.value is replacement
+    assert isinstance(caught.value.__context__, ValueError)
+    assert events == ["cleanup"]
+
+
+def test_finally_return_cannot_publish_abandoned_trace():
+    events = []
+
+    def kernel(p):
+        try:
+            if p:
+                raise ValueError("original")
+        finally:
+            events.append("cleanup")
+            return 7
+
+    with pytest.raises(InterpreterError, match="exception abandoned a staged"):
+        instrument(kernel, _StagedSema())(_Marker())
+    assert events == ["cleanup"]
+
+
+def test_staged_return_terminates_nested_host_suite_and_collects_alternative():
+    events = []
+
+    def kernel(p, value):
+        if p:
+            if True:
+                return value
+            events.append("dead")
+        else:
+            events.append("alternative")
+        return 0
+
+    sema = _StagedSema()
+    value = _Marker()
+    assert instrument(kernel, sema)(_Marker(), value) == 0
+    assert events == ["alternative"]
+    assert sema.frames[0].rets == [[value], [0]]
+
+
+def test_all_staged_branches_complete_without_trailing_return_or_side_effects():
+    events = []
+
+    def kernel(p, q):
+        if p:
+            if q:
+                return 1
+            else:
+                return 2
+            events.append("dead nested")
+        else:
+            return 3
+        events.append("dead function")
+        return 4
+
+    sema = _StagedSema()
+    assert instrument(kernel, sema)(_Marker(), _Marker()) is None
+    assert events == []
+    assert sema.frames[0].rets == [[1], [2], [3]]
+
+
+def test_only_live_branch_contributes_host_bindings():
+    def kernel(p):
+        if p:
+            value = "dead value"
+            return 1
+        else:
+            value = "live value"
+        return value
+
+    sema = _StagedSema()
+    assert instrument(kernel, sema)(_Marker()) == "live value"
+    assert sema.frames[0].rets == [[1], ["live value"]]
+
+
+@pytest.mark.parametrize("keyword", ["break", "continue"])
+@pytest.mark.parametrize("loop", ["for", "while"])
+def test_staged_loop_transfer_completes_only_current_branch(keyword, loop):
+    events = []
+
+    def kernel(p, values):
+        if loop == "for":
+            for _ in values:
+                if p:
+                    if keyword == "break":
+                        break
+                    else:
+                        continue
+                    events.append("dead branch")
+                else:
+                    events.append("alternative")
+                events.append("live suffix")
+        else:
+            while values:
+                if p:
+                    if keyword == "break":
+                        break
+                    else:
+                        continue
+                    events.append("dead branch")
+                else:
+                    events.append("alternative")
+                events.append("live suffix")
+        events.append("after loop")
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker(), _Marker())
+    assert events == ["alternative", "live suffix", "after loop"]
+    target = (sema.frames[0].fors if loop == "for" else sema.frames[0].whiles)[0]
+    assert (target.breaks, target.continues) == ((1, 0) if keyword == "break" else (0, 1))
+
+
+def test_staged_return_stops_host_iterator_before_next_fetch():
+    events = []
+
+    def values():
+        events.append("first")
+        yield 1
+        events.append("dead fetch")
+        yield 2
+
+    def kernel(p):
+        if p:
+            for i in values():
+                if i < 0:
+                    break
+                return i
+            else:
+                events.append("dead loop else")
+            events.append("dead suffix")
+        else:
+            events.append("alternative")
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker())
+    assert events == ["first", "alternative"]
+    assert sema.frames[0].rets == [[1]]
+
+
+@pytest.mark.parametrize("cleanup", ["with", "finally"])
+@pytest.mark.parametrize("keyword", ["return", "break", "continue"])
+def test_staged_transfer_rejects_pending_native_cleanup_before_emission(cleanup, keyword):
+    from contextlib import contextmanager  # noqa: PLC0415
+
+    events = []
+
+    @contextmanager
+    def manager():
+        try:
+            yield
+        finally:
+            events.append("cleanup")
+
+    def kernel(values):
+        for _ in values:
+            if cleanup == "with":
+                with manager():
+                    if keyword == "return":
+                        return 1
+                    if keyword == "break":
+                        break
+                    continue
+            else:
+                try:
+                    if keyword == "return":
+                        return 1
+                    if keyword == "break":
+                        break
+                    continue
+                finally:
+                    events.append("cleanup")
+
+    sema = _StagedSema()
+    with pytest.raises(InterpreterError, match=f"staged {keyword} across native cleanup"):
+        instrument(kernel, sema)(_Marker())
+    assert events == ["cleanup"]
+    frame = sema.frames[0]
+    assert frame.rets == []
+    assert frame.fors[0].breaks == frame.fors[0].continues == 0
+
+
+def test_staged_construct_close_is_not_native_cleanup():
+    events = []
+
+    def kernel(p):
+        with p:
+            return 1
+            events.append("dead")
+        events.append("dead suffix")
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker())
+    assert events == []
+    assert sema.frames[0].rets == [[1]]
+    assert sema.frames[0].withs[0].closed == 1
+
+
+@pytest.mark.parametrize("keyword", ["break", "continue"])
+def test_staged_transfer_inside_cleanup_owner_does_not_cross_it(keyword):
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    events = []
+
+    def kernel(values):
+        try:
+            with nullcontext():
+                for _ in values:
+                    if keyword == "break":
+                        break
+                    continue
+                    events.append("dead")
+                events.append("after loop")
+        finally:
+            events.append("cleanup")
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker())
+    assert events == ["after loop", "cleanup"]
+    target = sema.frames[0].fors[0]
+    assert (target.breaks, target.continues) == ((1, 0) if keyword == "break" else (0, 1))
+
+
+@pytest.mark.parametrize("keyword", ["break", "continue"])
+def test_unconditional_staged_transfer_skips_loop_body_suffix(keyword):
+    events = []
+
+    def kernel(values):
+        for _ in values:
+            if keyword == "break":
+                break
+            continue
+            events.append("dead")
+        events.append("after loop")
+
+    sema = _StagedSema()
+    instrument(kernel, sema)(_Marker())
+    assert events == ["after loop"]
+
+
+@pytest.mark.parametrize("operator", ["and", "or"])
+def test_predicate_context_keeps_frame_logical_dispatch(operator):
+    class Frame(_StagedFrame):
+        def is_staged(self, value):
+            return isinstance(value, _Marker)
+
+        def logical_and(self, a, b, span=None):
+            events.append(("and", a, b))
+            return a
+
+        def logical_or(self, a, b, span=None):
+            events.append(("or", a, b))
+            return a
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def kernel(p):
+        if operator == "and":
+            if p and True:
+                return 1
+            else:
+                return 2
+        elif p or False:
+            return 3
+        else:
+            return 4
+
+    events = []
+    frame = Frame()
+    p = _Marker()
+    instrument(kernel, Sema())(p)
+    assert events == [(operator, p, operator == "and")]
+    assert frame.rets == ([[1], [2]] if operator == "and" else [[3], [4]])
+
+
+@pytest.mark.parametrize("predicate_context", [False, True])
+@pytest.mark.parametrize("host_prefix", [None, False, True])
+def test_comparison_chain_uses_existing_frame_logical_dispatch(predicate_context, host_prefix):
+    events = []
+
+    class Predicate(_Marker):
+        def __bool__(self):
+            pytest.fail("staged comparison must not be truth-tested by Python")
+
+    class Operand:
+        def __init__(self, name):
+            self.name = name
+
+        def __lt__(self, other):
+            events.append(("compare", self.name, other.name))
+            if self.name == "a" and host_prefix is not None:
+                return host_prefix
+            return Predicate()
+
+    class Frame(_StagedFrame):
+        def is_staged(self, value):
+            return isinstance(value, Predicate)
+
+        def logical_and(self, a, b, span=None):
+            events.append(("and",))
+            assert isinstance(a, Predicate) and isinstance(b, Predicate)
+            return Predicate()
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def load(name):
+        events.append(("load", name))
+        return Operand(name)
+
+    def kernel():
+        if predicate_context:
+            if load("a") < load("b") < load("c") < load("d"):
+                return 1
+            else:
+                return 2
+        return load("a") < load("b") < load("c") < load("d")
+
+    result = instrument(kernel, Sema())()
+    if host_prefix is False:
+        assert result == (2 if predicate_context else False)
+        assert events == [("load", "a"), ("load", "b"), ("compare", "a", "b")]
+    else:
+        assert [event for event in events if event[0] == "load"] == [("load", name) for name in "abcd"]
+        assert [event for event in events if event[0] == "compare"] == [
+            ("compare", "a", "b"),
+            ("compare", "b", "c"),
+            ("compare", "c", "d"),
+        ]
+        assert events.count(("and",)) == (2 if host_prefix is None else 1)
+        if predicate_context:
+            assert frame.rets == [[1], [2]]
+        else:
+            assert isinstance(result, Predicate)
+
+
+def test_suppressed_unsupported_transfer_cannot_publish_fallthrough_trace():
+    from contextlib import suppress  # noqa: PLC0415
+
+    events = []
+
+    def kernel(values):
+        with suppress(InterpreterError):
+            for _ in values:
+                with suppress(InterpreterError):
+                    break
+                events.append("incorrect fallthrough")
+
+    with pytest.raises(InterpreterError, match="exception abandoned a staged"):
+        instrument(kernel, _StagedSema())(_Marker())
+    assert events == []
+
+
+@pytest.mark.parametrize("keyword", ["return", "break", "continue"])
+def test_loop_shaped_scope_does_not_consume_outer_completion(keyword):
+    class ScopeMarker(_Marker):
+        pass
+
+    class Scope(_StagedLoop):
+        def transfer_target_action(self):
+            return TransferTargetAction.CROSS
+
+    class Frame(_StagedFrame):
+        def create_for_construct(self, interpreter, iterable, span=None):
+            if isinstance(iterable, ScopeMarker):
+                scope = Scope(self)
+                self.fors.append(scope)
+                return ForOpen(scope, "target")
+            return super().create_for_construct(interpreter, iterable, span)
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    events = []
+
+    def kernel(values, scope):
+        for _ in values:
+            for _ in scope:
+                if keyword == "return":
+                    return 1
+                if keyword == "break":
+                    break
+                continue
+            events.append("dead outer body")
+        events.append("after loop")
+
+    frame = Frame()
+    instrument(kernel, Sema())(_Marker(), ScopeMarker())
+    assert events == ["after loop"]
+    outer, scope = frame.fors
+    assert scope.breaks == scope.continues == 0
+    assert outer.breaks == (keyword == "break")
+    assert outer.continues == (keyword == "continue")
+    assert frame.rets == ([[1]] if keyword == "return" else [])
+
+
+@pytest.mark.parametrize("keyword", ["break", "continue"])
+def test_staged_conditional_transfer_to_host_loop_is_explicitly_unsupported(keyword):
+    events = []
+
+    def kernel(p):
+        for i in range(2):
+            if p:
+                events.append(("then", i))
+                if keyword == "break":
+                    break
+                continue
+            else:
+                events.append(("else", i))
+            events.append(("tail", i))
+        events.append("after")
+
+    # A native transfer would skip the unknown alternative, so it must not
+    # silently escape the host loop when the predicate is staged.
+    sema = _StagedSema()
+    with pytest.raises(InterpreterError, match=f"native {keyword} targets a host loop"):
+        instrument(kernel, sema)(_Marker())
+    assert events == [("then", 0)]
+    assert sema.frames[0].rets == []
+
+    # Concrete host predicates still use Python's normal loop control.
+    for predicate in [False, True]:
+        events.clear()
+        kernel(predicate)
+        expected = list(events)
+        events.clear()
+        instrument(kernel, _StagedSema())(predicate)
+        assert events == expected
+
+
+@pytest.mark.parametrize("predicate_context", [False, True])
+@pytest.mark.parametrize("suppress_error", [False, True])
+def test_staged_conditional_expression_rejects_before_truth_test_or_arms(predicate_context, suppress_error):
+    events = []
+
+    class Predicate(_Marker):
+        def __bool__(self):
+            pytest.fail("staged conditional predicate must not be truth-tested")
+
+    class Frame(_StagedFrame):
+        def __init__(self):
+            super().__init__()
+            self.finished = 0
+
+        def is_staged(self, value):
+            return isinstance(value, Predicate)
+
+        def finish(self):
+            self.finished += 1
+
+    class Sema(_StagedSema):
+        def __init__(self):
+            super().__init__()
+            self.aborted = 0
+
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+        def abort(self):
+            self.aborted += 1
+
+    class Manager:
+        def __init__(self):
+            self.errors = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, _kind, error, _traceback):
+            self.errors.append(error)
+            return suppress_error
+
+    def arm(value):
+        events.append(value)
+        return value
+
+    def kernel(p, manager):
+        with manager:
+            try:
+                if predicate_context:
+                    if arm(1) if p else arm(2):
+                        events.append("selected")
+                else:
+                    return arm(1) if p else arm(2)
+            finally:
+                events.append("finally")
+        return 99
+
+    sema, manager = Sema(), Manager()
+    message = "cannot resume a trace" if suppress_error else "conditional expression requires a host"
+    with pytest.raises(InterpreterError, match=message) as caught:
+        instrument(kernel, sema)(Predicate(), manager)
+    assert len(manager.errors) == 1
+    assert isinstance(manager.errors[0], InterpreterError)
+    assert "conditional expression requires a host" in str(manager.errors[0])
+    if not suppress_error:
+        assert caught.value is manager.errors[0]
+    assert events == ["finally"]
+    assert sema.aborted == 1
+    assert sema.frames[0].finished == 0
+    assert sema.frames[0].rets == []
+
+
+@pytest.mark.parametrize("site", ["filter", "match"])
+def test_staged_comprehension_filter_and_match_guard_reject_before_truth_test(site):
+    class Predicate(_Marker):
+        def __bool__(self):
+            pytest.fail("staged predicate must not be truth-tested natively")
+
+    class Frame(_StagedFrame):
+        def is_staged(self, value):
+            return isinstance(value, Predicate)
+
+    class Sema(_StagedSema):
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+    def kernel(p):
+        if site == "filter":
+            return [item for item in [1] if p]
+        match 1:
+            case 1 if p:
+                return 1
+            case _:
+                return 0
+
+    with pytest.raises(InterpreterError, match="conditional expression requires a host"):
+        instrument(kernel, Sema())(Predicate())
+
+
+@pytest.mark.parametrize("kind", ["list", "set", "dict", "lambda", "generator", "nested_generator"])
+def test_native_comprehension_can_outlive_invocation(kind):
+    # Native helpers and deferred generators must not retain an interpreter
+    # merely because their bodies contain an eager filtered comprehension.
+    def kernel():
+        if kind == "nested_generator":
+            return ([value for value in row if value] for row in [[0, 1, 2]])
+        if kind == "list":
+
+            def helper(values):
+                return [value for value in values if value]
+
+            return helper
+        if kind == "set":
+
+            def helper(values):
+                return {value for value in values if value}
+
+            return helper
+        if kind == "dict":
+
+            def helper(values):
+                return {value: value for value in values if value}
+
+            return helper
+        if kind == "lambda":
+            return lambda values: [value for value in values if value]
+
+        def helper(values):
+            return (value for value in values if value)
+
+        return helper
+
+    escaped = instrument(kernel)()
+    if kind == "nested_generator":
+        assert list(escaped) == [[1, 2]]
+        return
+    result = escaped([0, 1, 2])
+    if kind in {"list", "lambda"}:
+        assert result == [1, 2]
+    elif kind == "set":
+        assert result == {1, 2}
+    elif kind == "dict":
+        assert result == {1: 1, 2: 2}
+    else:
+        assert list(result) == [1, 2]
+
+
+def test_nested_eager_kernel_comprehension_still_rejects_staged_filter():
+    class Predicate(_Marker):
+        def __bool__(self):
+            pytest.fail("staged predicate must not be truth-tested natively")
+
+    class Frame(_StagedFrame):
+        def is_staged(self, value):
+            return isinstance(value, Predicate)
+
+    class Sema(_StagedSema):
+        def begin_frame(self):
+            frame = Frame()
+            self.frames.append(frame)
+            return frame
+
+    def kernel(p):
+        return [[item for item in [1] if p] for _ in [0]]
+
+    with pytest.raises(InterpreterError, match="conditional expression requires a host"):
+        instrument(kernel, Sema())(Predicate())
+
+
+@pytest.mark.parametrize("truth", [False, True])
+@pytest.mark.parametrize("predicate_context", [False, True])
+def test_host_conditional_expression_preserves_short_circuit_walrus_and_lazy_arm(truth, predicate_context):
+    events = []
+
+    class Predicate:
+        def __bool__(self):
+            events.append("bool")
+            return truth
+
+    def arm(value):
+        events.append(value)
+        return value
+
+    def kernel(p):
+        bound = 0
+        if predicate_context:
+            if (bound := arm(1)) if p or False else (bound := arm(2)):
+                return bound
+        return (bound := arm(1)) if p or False else (bound := arm(2))
+
+    assert instrument(kernel)(Predicate()) == (1 if truth else 2)
+    assert events == ["bool", 1 if truth else 2]
+
+
+@pytest.mark.parametrize("kind", ["helper", "lambda", "generator"])
+def test_native_conditional_expression_can_outlive_invocation(kind):
+    def kernel():
+        if kind == "helper":
+
+            def helper(value):
+                return 1 if value else 2
+
+            return helper
+        if kind == "lambda":
+            return lambda value: 1 if value else 2
+        return (1 if value else 2 for value in [True, False])
+
+    escaped = instrument(kernel)()
+    if kind == "generator":
+        assert list(escaped) == [1, 2]
+    else:
+        assert escaped(True) == 1
+        assert escaped(False) == 2
 
 
 @pytest.mark.parametrize("state", ["pending", "closed"])
