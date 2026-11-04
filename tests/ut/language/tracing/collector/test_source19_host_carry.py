@@ -10,8 +10,7 @@
 """Source19 carry boundaries exercised through the portable collector."""
 
 import pytest
-
-pytest_plugins = ("test_portability",)
+from test_portability import host_carry_runtime
 
 
 def test_nested_lazy_while_captures_at_activation_and_restores_outer_boundary(host_carry_runtime):
