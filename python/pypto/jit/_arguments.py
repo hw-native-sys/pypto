@@ -189,15 +189,18 @@ def resolve_annotation(annotation: Any, ann_ns: Mapping[str, Any] | None) -> Any
         ann_ns: Namespace for string annotations, or None to leave them as-is
 
     Returns:
-        The resolved annotation object, or the original string when it cannot
-        be evaluated
+        The underlying annotation object, or the original string when it
+        cannot be evaluated. Direction wrappers retain their original type
+        through unwrap_direction; this AST frontend reads directions from source.
     """
+    from pypto.language.typing.direction import unwrap_direction  # noqa: PLC0415
+
     if not isinstance(annotation, str) or ann_ns is None:
-        return annotation
+        return unwrap_direction(annotation)
     try:
         # Trusted input: the kernel's own annotation source, evaluated in its
         # own globals+closure namespace (same as Python would).
-        return eval(annotation, dict(ann_ns))  # noqa: S307
+        return unwrap_direction(eval(annotation, dict(ann_ns)))  # noqa: S307
     except Exception:  # noqa: BLE001 - leave as string; callers treat it as "cannot infer"
         return annotation
 

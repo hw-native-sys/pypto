@@ -1362,10 +1362,11 @@ def _specialize_eager_tile_annotation(
         value = _eval_annotation(override.source, ann_globals)
         kind = _tile_metadata_kind(value)
         if kind != override.kind:
+            actual_kind = kind or type(value).__name__
             raise ValueError(
                 f"@pl.jit.inline helper '{ctx.source_def_name}' Tile parameter '{param_name}': "
                 f"metadata component {override.source!r} must retain its original "
-                f"{override.kind} kind, got {type(value).__name__}"
+                f"{override.kind} kind, got {actual_kind}"
             )
         rendered = _render_annotation_value(value)
         assert rendered is not None
