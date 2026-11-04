@@ -2665,6 +2665,14 @@ def test_host_fact_snapshot_restore_does_not_reclassify_shadowed_binding():
     assert rt.current_binding("x") == (True, 1)
 
 
+def test_host_bound_names_resolves_lazy_parameter_on_first_snapshot():
+    sema = _StagedSema()
+    rt = Interpreter(sema)
+    rt.enter_frame(increment=1)
+
+    assert rt.host_bound_names() == frozenset({"increment"})
+
+
 @pytest.mark.parametrize("manager", [False, True])
 def test_abandoned_staging_runs_native_finally_without_language_events(manager):
     from contextlib import nullcontext  # noqa: PLC0415

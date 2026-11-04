@@ -10,6 +10,7 @@
 """Contract tests for the shared staged-value protocol."""
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pypto.language as pl
 import pytest
@@ -25,6 +26,9 @@ from pypto.language.protocol import (
     is_staged,
     is_staged_annotation,
 )
+
+if TYPE_CHECKING:
+    from pypto.language.tracing.semantics import PtoFrame
 
 
 class _TraceIterable:
@@ -121,7 +125,7 @@ def test_context_function_attrs_use_builder_validation() -> None:
         _sema=SimpleNamespace(_builder=builder, _name="contract"),
         _require_rt=lambda: runtime,
     )
-    ctx = TraceContext(frame)
+    ctx = TraceContext(cast("PtoFrame", frame))
     with builder.function("contract"):
         ctx.collect_func_attr({"contract_key": 1})
         with pytest.raises(ParserSyntaxError, match="contract_key"):
@@ -144,7 +148,7 @@ def test_context_eval_checks_pending_state_before_emission() -> None:
         _reject_pending_carry=lambda reason: None,
         _require_no_pending_result=reject_pending,
     )
-    ctx = TraceContext(frame)
+    ctx = TraceContext(cast("PtoFrame", frame))
     expr = ir.ConstInt(7, DataType.INT32, ir.Span.unknown())
     with builder.function("contract") as func:
         with pytest.raises(ParserSyntaxError, match="Pending result"):

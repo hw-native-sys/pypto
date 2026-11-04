@@ -217,6 +217,7 @@ class Construct(Generic[V]):
         # through them.
         self._interface_tags: frozenset[str] = frozenset()
         self._host_carry_entry: frozenset[str] | None = None
+        self._staged_carry_entry: frozenset[str] | None = None
 
     def is_staged(self) -> bool:
         """Whether this Construct collects staged IR — its install-time
@@ -298,6 +299,10 @@ class IfConstruct(Construct[V]):
 
     def else_active(self) -> bool:
         return not self._guard
+
+    def restore_locals_after_join(self, then_live: bool, else_live: bool) -> None:
+        """Restore language-owned locals when a staged branch terminates."""
+        del then_live, else_live
 
 
 class ForConstruct(Construct[V]):
@@ -482,10 +487,15 @@ class _LocalBinding:
 
     Branch commit/discard moves both together; there is no invocation-global
     classification set that could disagree with the currently visible value.
+
+    Invocation parameters start with an unknown classification.  Their staged
+    status is resolved lazily when the tracing body asks for host-binding facts
+    so frame entry does not run user-facing classification before host cleanup
+    managers have entered.
     """
 
     value: object
-    is_host: bool
+    is_host: bool | None
 
 
 class _CompletionKind(Enum):
@@ -509,9 +519,11 @@ class _InvocationFrame(Generic[V]):
     __slots__ = ("ns", "sema_frame")
 
     def __init__(self, ns: dict[str, object], sema_frame: Frame[V]):
-        # Parameters have not passed through Frame.bind yet, matching the
-        # existing "was_host_bind" contract of current_binding.
-        self.ns = {name: _LocalBinding(value, False) for name, value in ns.items()}
+        # Parameters have not passed through Frame.bind yet. Defer their
+        # classification until host-binding facts are queried inside the body.
+        # Frame.is_staged can fail for a value whose error must be observed by
+        # an already-entered host cleanup manager.
+        self.ns = {name: _LocalBinding(value, None) for name, value in ns.items()}
         self.sema_frame = sema_frame
 
 
@@ -692,6 +704,10 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("source suite")
         return self._completion is None
+
+    def path_completed(self) -> bool:
+        """Whether the current staged branch has already terminated."""
+        return self._completion is not None
 
     @contextmanager
     def protected_scope(self) -> Iterator[None]:
@@ -1099,6 +1115,7 @@ class Interpreter(Generic[V]):
                 and opened.construct.transfer_target_action() is TransferTargetAction.ACCEPT
             ):
                 opened.construct._host_carry_entry = self.host_bound_names()
+                opened.construct._staged_carry_entry = self.staged_bound_names()
                 body: dict[str, _LocalBinding] = {}
                 self._loop_body_locals[opened.construct] = body
                 self._branch_locals.append(body)
@@ -1149,6 +1166,7 @@ class Interpreter(Generic[V]):
             and construct not in self._loop_body_locals
         ):
             construct._host_carry_entry = self.host_bound_names()
+            construct._staged_carry_entry = self.staged_bound_names()
             body: dict[str, _LocalBinding] = {}
             self._loop_body_locals[construct] = body
             self._branch_locals.append(body)
@@ -1762,7 +1780,10 @@ class Interpreter(Generic[V]):
                 then, else_ = then_mapping, active
             if pair[1] is None:
                 then_completion, active_completion = active_completion, None
+            then_live = then_completion is None
+            else_live = active_completion is None if else_ is not None else False
             if isinstance(result, Closed) and result.branches is BranchDisposition.COMMIT:
+                top.restore_locals_after_join(then_live, else_live)
                 if then_completion is None and active_completion is None:
                     self._merge_branch_locals(then, else_)
                 elif then_completion is None or active_completion is None:
@@ -1909,6 +1930,13 @@ class Interpreter(Generic[V]):
             return frame.ns[name].value
         return _UNBOUND
 
+    def _binding_is_host(self, bindings: dict[str, _LocalBinding], name: str, binding: _LocalBinding) -> bool:
+        """Resolve and cache a lazy invocation-parameter classification."""
+        if binding.is_host is None:
+            binding = _LocalBinding(binding.value, not self._is_staged(binding.value))
+            bindings[name] = binding
+        return bool(binding.is_host)
+
     def current_binding(self, name: str) -> tuple[bool, object | None]:
         """The current host-binding facts for ``name``.
 
@@ -1920,17 +1948,40 @@ class Interpreter(Generic[V]):
         frame = self._current_frame()
         for mapping in reversed(self._branch_locals):
             if name in mapping:
-                return (mapping[name].is_host, mapping[name].value)
+                binding = mapping[name]
+                return (self._binding_is_host(mapping, name, binding), binding.value)
         if name in frame.ns:
-            return (frame.ns[name].is_host, frame.ns[name].value)
+            binding = frame.ns[name]
+            return (self._binding_is_host(frame.ns, name, binding), binding.value)
         return (False, None)
 
     def host_bound_names(self) -> frozenset[str]:
         """A snapshot of the current frame's host-bound names."""
+        frame = self._current_frame()
+        visible: dict[str, _LocalBinding] = {}
+        for mapping in (frame.ns, *self._branch_locals):
+            for name, binding in mapping.items():
+                self._binding_is_host(mapping, name, binding)
+                # Lazy invocation-parameter classification replaces the binding
+                # in its owning mapping. Read that replacement so the snapshot
+                # carries the resolved ``is_host`` fact into staged-loop setup.
+                visible[name] = mapping[name]  # noqa: PLR1733 - lazy classification mutates the mapping
+        return frozenset(name for name, binding in visible.items() if binding.is_host)
+
+    def staged_bound_names(self) -> frozenset[str]:
+        """A snapshot of names holding staged values at loop activation."""
         visible = dict(self._current_frame().ns)
         for mapping in self._branch_locals:
             visible.update(mapping)
-        return frozenset(name for name, binding in visible.items() if binding.is_host)
+        return frozenset(name for name, binding in visible.items() if self._is_staged(binding.value))
+
+    def staged_loop_carried(self, name: str) -> bool:
+        """Whether ``name`` was a staged local before an active staged loop."""
+        for construct in reversed(self._construct_stack):
+            entry = construct._staged_carry_entry
+            if entry is not None:
+                return name in entry
+        return False
 
     def host_carried(self, name: str) -> bool:
         """Whether a name was host-bound when the innermost staged loop activated.

@@ -89,10 +89,15 @@ class InstrumentedFunction(Generic[V]):
         fn: types.FunctionType,
         prefix: str,
         sema: Sema[Any] | SemaFactory[Any] = _NULL_SEMA,
+        globals_source: dict[str, object] | None = None,
     ):
         self.fn = fn
         self.prefix = prefix
         self._sema_source = sema
+        # Keep the defining module mapping live so names installed after
+        # decoration remain visible to each invocation. ``instrument`` still
+        # stores a detached copy on ``fn`` for metadata and legacy callers.
+        self._globals_source = globals_source
         # surface the kernel's metadata (class attributes would shadow
         # __getattr__ delegation)
         self.__doc__ = fn.__doc__
@@ -115,7 +120,7 @@ class InstrumentedFunction(Generic[V]):
         # its Sema and inject a fresh interpreter through __call__.
         return types.MethodType(self, instance)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         sema = _acquire_sema(self._sema_source)
         rt = Interpreter(sema, source_file=self.fn.__code__.co_filename)
         if self.prefix in self.fn.__code__.co_freevars:
@@ -125,12 +130,14 @@ class InstrumentedFunction(Generic[V]):
             cells = dict(zip(self.fn.__code__.co_freevars, self.fn.__closure__ or ()))
             cells[self.prefix] = types.CellType(rt)
             closure = tuple(cells[name] for name in self.fn.__code__.co_freevars)
-            globals_ = self.fn.__globals__
+            # Keep preparation-time bindings stable while filling names that appeared later.
+            globals_ = {**self.fn.__globals__, **(self._globals_source or {})}
         else:
             # Preserve the instrument_source compatibility path, whose callers
             # materialize a plain function from a code object and expect the
             # wrapper to provide its generated global prefix.
-            globals_ = dict(self.fn.__globals__)
+            # Keep preparation-time bindings stable while filling names that appeared later.
+            globals_ = {**self.fn.__globals__, **(self._globals_source or {})}
             globals_[self.prefix] = rt
             closure = self.fn.__closure__
         fn = types.FunctionType(
@@ -336,7 +343,7 @@ def instrument(
     # Older Python versions do not expose this attribute.
     if sys.version_info >= (3, 12):
         fn.__type_params__ = kernel.__type_params__
-    return InstrumentedFunction(fn, prefix, sema)
+    return InstrumentedFunction(fn, prefix, sema, kernel.__globals__)
 
 
 def instrument_source(

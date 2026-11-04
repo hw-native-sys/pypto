@@ -143,6 +143,19 @@ def test_nested_definition_default_shadows_outer_kernel_local():
     assert collector.instrument(kernel)() == kernel() == ((2, 2), 7)
 
 
+def test_host_nested_helper_not_does_not_capture_interpreter():
+    def kernel():
+        def helper(value):
+            return not value
+
+        return helper
+
+    native = kernel()
+    traced = collector.instrument(kernel)()
+    assert native(False) is True
+    assert traced(False) is True
+
+
 def test_freevar_closure_equivalence():
     scale = 3
 
@@ -353,6 +366,16 @@ def test_signature_shapes_equivalence():
     assert k(1, 2, 9, 10, c=7, z=1) == kernel(1, 2, 9, 10, c=7, z=1)
 
 
+def test_keyword_self_parameter_equivalence():
+    """The wrapper receiver must not shadow a kernel keyword named ``self``."""
+
+    def kernel(*, self):
+        return self + 1
+
+    k = collector.instrument(kernel)
+    assert k(self=7) == kernel(self=7) == 8
+
+
 def test_repeated_calls_get_fresh_interpreter():
     """each call runs a fresh Interpreter — no cross-call state leaks."""
 
@@ -494,6 +517,20 @@ def test_wraps_wrapper_uses_code_name_for_source_lookup(tmp_path):
     assert kernel.__name__ == "kernel"
     assert kernel.__code__.co_name == "wrapper"
     assert collector.instrument(kernel)(4) == kernel(4) == 5
+
+
+def test_instrumented_kernel_sees_globals_bound_after_decoration(tmp_path):
+    kernel = _source_kernel(
+        tmp_path,
+        "from pypto.language.tracing import collector\n"
+        "@collector.instrument\n"
+        "def kernel():\n"
+        "    return Helper.value\n"
+        "class Helper:\n"
+        "    value = 7\n",
+    )
+
+    assert kernel() == 7
 
 
 def test_decorated_method_binding_and_signature():
@@ -3238,10 +3275,10 @@ def test_preparation_cache_eviction_preserves_runtime_bindings(tmp_path):
     second = collector.instrument(other)
     assert second.fn.__code__ is first.fn.__code__
     assert second() == 139
-    assert first() == 16  # Each preparation owns its globals snapshot.
+    assert first() == 106  # Calls observe globals added after preparation.
     assert kernel.__closure__ is not None
     kernel.__closure__[0].cell_contents = 7
-    assert first() == 20  # Cached code still binds the live closure cell.
+    assert first() == 110  # Cached code still binds the live closure cell.
     assert first.prefix not in first.fn.__globals__
     assert second.prefix not in second.fn.__globals__
     del first, second, other

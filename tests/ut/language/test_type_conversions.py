@@ -36,6 +36,7 @@ from pypto.language.typing.type_utils import (
 )
 
 if TYPE_CHECKING:
+    from pypto.language.tracing.semantics import PtoFrame
     from typing_extensions import assert_type
 
     def _check_heterogeneous_tuple_annotation(value: pl.Tuple[pl.Tensor, pl.Scalar]) -> None:
@@ -573,7 +574,7 @@ def test_shaped_writes_rebind_through_frame_and_reject_unsupported_windows(kind)
     with pytest.raises(TypeError, match="traced kernel"):
         target[1:3] = source
     context = BindingContext(target.unwrap())
-    token = set_active_frame(context)
+    token = set_active_frame(cast("PtoFrame", context))
     try:
         target[1:3] = source
         assert len(context.bindings) == 1
@@ -598,7 +599,7 @@ def test_array_host_update_and_traced_rebind():
     assert isinstance(array[0], pl.Scalar)
     original = array.unwrap()
     context = BindingContext(original)
-    token = set_active_frame(context)
+    token = set_active_frame(cast("PtoFrame", context))
     try:
         array[1] = 9
         assert array.unwrap() is original
@@ -611,9 +612,9 @@ def test_array_host_update_and_traced_rebind():
 
 def test_ambient_nested_context_restores_parent_on_exception():
     outer = BindingContext()
-    outer_token = set_active_frame(outer)
+    outer_token = set_active_frame(cast("PtoFrame", outer))
     try:
-        inner_token = set_active_frame(BindingContext())
+        inner_token = set_active_frame(cast("PtoFrame", BindingContext()))
         try:
             assert active_frame() is not outer
         finally:

@@ -998,7 +998,10 @@ def _route_predicate(ctx: _Ctx, e: ast.expr) -> ast.expr:
             orelse=_route_predicate(ctx, e.orelse),
         )
     if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
-        return _call(_rt_attr(ctx, "eval_not"), [_route_predicate(ctx, e.operand)])
+        operand = _route_predicate(ctx, e.operand)
+        if not ctx.kernel_execution:
+            return ast.UnaryOp(op=e.op, operand=operand)
+        return _call(_rt_attr(ctx, "eval_not"), [operand])
     return _route_expr(ctx, e)
 
 
@@ -1181,7 +1184,10 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
     # Value-producing ``not`` evaluates its operand as a value. Unlike an
     # if/while predicate, Python may truth-test a selected and/or operand again.
     if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
-        return _call(_rt_attr(ctx, "eval_not"), [_route_expr(ctx, e.operand)])
+        operand = _route_expr(ctx, e.operand)
+        if not ctx.kernel_execution:
+            return ast.UnaryOp(op=e.op, operand=operand)
+        return _call(_rt_attr(ctx, "eval_not"), [operand])
     # Input: ``-a``; output: ``-rt.vars.a``.
     if isinstance(e, ast.UnaryOp):
         return ast.UnaryOp(op=e.op, operand=_route_expr(ctx, e.operand))
