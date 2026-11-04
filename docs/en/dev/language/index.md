@@ -21,6 +21,8 @@ The Python DSL as the compiler sees it.
 
 - [Internal external-kernel contract](07-external-kernel-contract.md): v1 interfaces and IR semantic prototypes.
 
+- [Collector control flow](08-collector-control-flow.md): predicate routing, source completion, and native cleanup boundaries.
+
 ## Staged-value contract
 
 `language.facade` defines the closed vocabulary of existing DSL wrappers.
