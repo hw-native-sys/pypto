@@ -9,6 +9,25 @@ Preparation accepts indented function excerpts without removing whitespace
 inside literals, including multiline strings, bytes, and f-strings. Source
 events retain the original excerpt's columns and original file line numbers.
 
+When `instrument` decorates an instance method, instance access binds the receiver
+and class access leaves it explicit. Inherited methods use the same binding rule.
+Each bound call still acquires its Sema and creates a fresh interpreter; attribute
+lookup alone does neither. An outer `staticmethod` retains its normal nonbinding
+behavior.
+
+## Preparation caches
+
+Function-body lookup and source compilation each keep at most 1,024 entries in
+independent least-recently-used caches. Repeated preparation can reuse compiled
+code; an evicted entry is prepared again when needed. Existing instrumented
+functions remain usable after eviction. This bounds cache entries, not total
+process memory or the size of an individual source body.
+
+The caches retain source/code identity and compiled code, never runtime globals,
+default values, closure cells, or Sema instances. Each `instrument()` preparation
+binds the current globals and defaults; closure cells remain live, and each call
+creates its own interpreter and acquires its Sema.
+
 ## Predicate and value contexts
 
 `if`, `while`, comprehension filters, conditional-expression tests, and match

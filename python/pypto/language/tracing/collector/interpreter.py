@@ -334,6 +334,7 @@ class WhileConstruct(Construct[V]):
     def __init__(self) -> None:
         super().__init__()
         self._staged = False
+        self._activation_failed = False
 
     def is_staged(self) -> bool:
         return self._staged
@@ -343,10 +344,19 @@ class WhileConstruct(Construct[V]):
             # The representative body iteration already ran; terminate the host loop.
             return False
         pred = thunk()
-        if self._activate(pred):
+        self._activation_failed = False
+        try:
+            activated = self._activate(pred)
+        except BaseException:
+            self._activation_failed = True
+            raise
+        if activated:
             self._staged = True
             return True  # trace one representative staged body iteration
         return bool(pred)
+
+    def activation_failed(self) -> bool:
+        return self._activation_failed
 
     def _activate(self, pred: object) -> bool:
         """Protected staging hook: may this predicate activate the loop?
@@ -1113,11 +1123,15 @@ class Interpreter(Generic[V]):
             construct = created if created is not None else WhileConstruct[V]()
             self._construct_stack.append(construct)
             self._while_sites[thunk] = construct
-        # A language WhileConstruct may mutate its builder while activating.
-        # Treat an activation failure like every other Frame callback failure,
-        # even when host cleanup later suppresses the original exception.
-        with self._frame_callback():
+        try:
+            # The predicate is host code and may raise an exception that its
+            # native context manager legitimately suppresses. Only the
+            # language activation hook can partially mutate the builder.
             active = construct.test(thunk)
+        except BaseException:
+            if construct.activation_failed():
+                self._abandoned_staging = True
+            raise
         if (
             construct.is_staged()
             and construct.transfer_target_action() is TransferTargetAction.ACCEPT
