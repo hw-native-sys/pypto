@@ -150,23 +150,28 @@ def classify_op_errors(fn: _F) -> _F:
 
     @functools.wraps(fn)
     def wrapper(*args: object, **kwargs: object) -> object:
-        attrs = None if takes_attrs else kwargs.pop("attrs", None)
+        raw_attrs = kwargs.get("attrs") if takes_attrs else kwargs.pop("attrs", None)
+        attrs = None
         if active_frame() is None:
-            if attrs is not None:
-                attrs = normalize_call_attrs(attrs, f"{getattr(fn, '__name__', 'op')}")
+            if raw_attrs is not None:
+                attrs = normalize_call_attrs(raw_attrs, f"{getattr(fn, '__name__', 'op')}")
+                if takes_attrs:
+                    kwargs["attrs"] = attrs
             result = fn(*args, **kwargs)  # a direct host call: native exception
         else:
             try:
-                if attrs is not None:
-                    attrs = normalize_call_attrs(attrs, f"{getattr(fn, '__name__', 'op')}")
+                if raw_attrs is not None:
+                    attrs = normalize_call_attrs(raw_attrs, f"{getattr(fn, '__name__', 'op')}")
+                    if takes_attrs:
+                        kwargs["attrs"] = attrs
                 result = fn(*args, **kwargs)
-                if attrs is not None:
+                if attrs is not None and not takes_attrs:
                     result = attach_op_attrs(result, attrs)
             except (ParserError, *BUG_CLASS_EXCEPTIONS):
                 raise
             except (TypeError, ValueError) as exc:
                 raise InvalidOperationError(_op_call_message(fn, exc)) from exc
-        if attrs is not None and active_frame() is None:
+        if attrs is not None and not takes_attrs and active_frame() is None:
             result = attach_op_attrs(result, attrs)
         return result
 

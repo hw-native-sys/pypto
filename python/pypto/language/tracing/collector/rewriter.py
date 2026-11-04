@@ -2479,6 +2479,7 @@ def emit_kernel(
     future_annotations: bool = False,
     line_offset: int = 0,
     runtime_freevar: bool = False,
+    class_name: str | None = None,
 ) -> tuple[str, str]:
     """The driver-facing entry: instrument one top-level function definition.
 
@@ -2535,6 +2536,15 @@ def emit_kernel(
         type_comment=fn_def.type_comment,
     )
     _copy_type_params(fn_def, new_fn)
+    class_body: _AnyStmt = new_fn
+    if class_name is not None:
+        class_body = ast.ClassDef(
+            name=class_name,
+            bases=[],
+            keywords=[],
+            body=[new_fn],
+            decorator_list=[],
+        )
     # Input with free variable ``limit``; output includes an uncalled synthetic
     # environment binding ``limit`` before the rewritten function. The runtime
     # prefix uses the same closure mechanism when requested by the driver, so
@@ -2544,7 +2554,7 @@ def emit_kernel(
         env_body: list[_AnyStmt] = [
             _assign(_n_store(fv), ast.Constant(value=None)) for fv in scaffold_freevars
         ]
-        env_body.append(new_fn)
+        env_body.append(class_body)
         env = ast.FunctionDef(
             name=f"__collector_env_{name}",
             args=_empty_args(),
@@ -2555,7 +2565,7 @@ def emit_kernel(
         )
         module = ast.Module([env], [])
     else:
-        module = ast.Module([new_fn], [])
+        module = ast.Module([class_body], []) if class_name is not None else ast.Module([new_fn], [])
     # Manually built nodes carry no locations; unparse requires them present.
     ast.fix_missing_locations(module)
     return ast.unparse(module), prefix

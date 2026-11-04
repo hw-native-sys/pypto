@@ -43,7 +43,7 @@ V = TypeVar("V")
 
 # The default Sema source, typed at the Any domain so it can default a
 # generic parameter (``NullSema`` is stateless and safely shared).
-_NULL_SEMA: Sema[Any] = NullSema()
+_NULL_SEMA: Sema[Any] = cast("Sema[Any]", NullSema())
 
 
 def _abort_preserving(sema: Sema[V]) -> None:
@@ -88,7 +88,7 @@ class InstrumentedFunction(Generic[V]):
         self,
         fn: types.FunctionType,
         prefix: str,
-        sema: Sema[Any] | SemaFactory[Any] = _NULL_SEMA,
+        sema: Sema[V] | SemaFactory[V] = _NULL_SEMA,
     ):
         self.fn = fn
         self.prefix = prefix
@@ -190,7 +190,11 @@ _PREPARATION_CACHE_SIZE = 1024
 
 @functools.lru_cache(maxsize=_PREPARATION_CACHE_SIZE)
 def _prepared_body(
-    _code_identity: int, code: types.CodeType, name: str, runtime_freevar: bool
+    _code_identity: int,
+    code: types.CodeType,
+    name: str,
+    runtime_freevar: bool,
+    class_name: str | None = None,
 ) -> tuple[types.CodeType, str]:
     """The rewritten code and event prefix for one kernel body, memoized.
 
@@ -218,6 +222,7 @@ def _prepared_body(
         freevars=code.co_freevars,
         future_annotations=bool(code.co_flags & __future__.annotations.compiler_flag),
         runtime_freevar=runtime_freevar,
+        class_name=class_name,
     )
 
 
@@ -231,6 +236,7 @@ def _compile_instrumented(
     freevars: tuple[str, ...] = (),
     future_annotations: bool = False,
     runtime_freevar: bool = False,
+    class_name: str | None = None,
 ) -> tuple[types.CodeType, str]:
     """Rewrite and compile one function definition from original source text.
 
@@ -249,6 +255,7 @@ def _compile_instrumented(
         future_annotations,
         source_start - 1,
         runtime_freevar=runtime_freevar,
+        class_name=class_name,
     )
     emitted_tree = ast.parse(emitted)
     original_tree = _parse_function_source(source)
@@ -281,8 +288,8 @@ def _compile_instrumented(
 
 
 def instrument(
-    kernel: types.FunctionType, sema: Sema[Any] | SemaFactory[Any] = _NULL_SEMA
-) -> InstrumentedFunction[Any]:
+    kernel: types.FunctionType, sema: Sema[V] | SemaFactory[V] = _NULL_SEMA
+) -> InstrumentedFunction[V]:
     """Compile a kernel through the source rewriter and bind its Sema source.
 
     Instrumentation is performed when this function is called. ``sema`` is
@@ -301,7 +308,13 @@ def instrument(
     # a private globals mapping for each invocation, which isolates the
     # interpreter without adding a synthetic ``rt`` free variable to the
     # public function code object.
-    fn_code, prefix = _prepared_body(id(kernel.__code__), kernel.__code__, kernel.__code__.co_name, False)
+    qualname_parts = kernel.__qualname__.split(".")
+    class_name = qualname_parts[-2] if len(qualname_parts) > 1 else None
+    if class_name == "<locals>" or (class_name is not None and not class_name.isidentifier()):
+        class_name = None
+    fn_code, prefix = _prepared_body(
+        id(kernel.__code__), kernel.__code__, kernel.__code__.co_name, False, class_name
+    )
 
     # The rewritten body can drop annotation-only free variables. Align the
     # remaining closure cells by name rather than tuple position, and reject
@@ -362,6 +375,7 @@ def instrument_source(
         freevars=(),
         future_annotations=False,
         runtime_freevar=False,
+        class_name=None,
     )
 
 

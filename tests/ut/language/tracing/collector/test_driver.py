@@ -265,6 +265,18 @@ def test_attribute_access_equivalence():
     assert b1.v == b2.v == 3
 
 
+def test_instance_method_private_attribute_keeps_class_name_mangling():
+    class Kernel:
+        def __init__(self):
+            self.__value = 7
+
+        def read(self):
+            return self.__value
+
+    instance = Kernel()
+    assert collector.instrument(Kernel.read)(instance) == 7
+
+
 def test_nested_def_lambda_comprehension_equivalence():
     def kernel(x, data):
         def helper(v):

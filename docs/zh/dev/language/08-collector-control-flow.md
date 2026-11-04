@@ -157,3 +157,23 @@ Python 的异常替换和抑制规则。Frame 创建的分阶段构造保留独�
 
 带 else 语句块的分阶段循环仍不受支持。在激活分阶段执行时即拒绝，
 避免转移跳过 else 而绕过验证。
+
+## 声明驱动的 PTO 收集
+
+`pypto.language.tracing.entry` 将不可变的 `Param`/`Decl` 描述与准备好的
+`TracedCallable` 函数体组合。`entry.annotation.derive` 根据 Python 注解生成
+声明和扁平调用配方（invocation recipe）。现有的 `pl.function` 和 `pl.program`
+装饰器仍使用解析器。
+
+`TracedCallable.from_callable` 只准备一次插桩代码；每次 `invoke` 都创建新的
+参数变量、解释器、帧和 IR。全局变量、闭包单元和函数默认值保持实时引用。
+`from_string` 要求显式环境，并拒绝定义时默认值。配方中的直接 `Param` 占位符
+按声明所拥有的对象身份解析；容器作为宿主值传递，不递归遍历。异常逃逸时恢复
+先前的活动帧，不返回部分构建的函数。
+
+声明入口和注解入口在每个函数内统一具名参数存储的身份。局部 `MemRef` 声明
+注册名称，但不会成为运行时数据值，也不会修改宿主对象。分阶段整数槽位索引
+（staged slot index）保留为 IR 表达式。
+
+本层只收集 IR，不负责编译、可执行文件缓存或运行时参数分派。显式返回类型
+附加到收集后的函数；完整的参数与返回契约校验属于后续绑定层。

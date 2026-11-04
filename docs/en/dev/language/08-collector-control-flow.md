@@ -196,3 +196,28 @@ trace. Resumption outside cleanup is rejected. No partial result is published.
 
 A staged loop with an else suite remains unsupported. It is rejected when
 staging activates, before a transfer could skip the else and bypass validation.
+
+## Declaration-driven PTO collection
+
+`pypto.language.tracing.entry` combines immutable `Param`/`Decl` descriptions
+with a prepared `TracedCallable` body. `entry.annotation.derive` derives the
+declaration and a flat invocation recipe from Python annotations. The existing
+`pl.function` and `pl.program` decorators continue to use the parser.
+
+`TracedCallable.from_callable` prepares instrumentation once, then `invoke`
+creates fresh parameter variables, interpreter, frame, and IR for every call.
+Globals, closure cells, and callable defaults remain live. `from_string` requires
+an explicit environment and rejects definition-time defaults. Direct `Param`
+placeholders in the recipe resolve by declaration-owned identity; containers
+are host values and are not traversed. An escaping exception restores the
+previous active frame, and no partial function is returned.
+
+Named parameter storage is interned once per function across both declaration
+and annotation entry paths. Local `MemRef` declarations register their names
+without becoming runtime data values or mutating host objects. A staged integer
+slot index remains an IR expression.
+
+This layer collects IR; it does not compile, cache executables, or dispatch
+runtime arguments. Explicit return types are attached to the collected function;
+full argument and return-contract enforcement belongs to the subsequent binding
+layer.

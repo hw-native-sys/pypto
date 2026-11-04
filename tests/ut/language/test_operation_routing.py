@@ -149,7 +149,7 @@ def test_operation_attrs_normalize_explicit_attrs_and_preserve_trace_bind():
 
 def test_operation_attrs_errors_are_classified_for_explicit_attrs():
     tile = pl.tile.create([8, 8], pl.FP32)
-    token = set_active_frame(object())
+    token = set_active_frame(cast(Any, object()))
     try:
         with pytest.raises(InvalidOperationError, match="add.*string literals"):
             pl.tile.add(tile, tile, attrs=cast(Any, {1: "invalid"}))
@@ -169,10 +169,10 @@ def test_active_frame_error_boundary_restores_nested_context():
     with pytest.raises(ValueError, match="invalid operand"):
         failing_operation()
     outer = object()
-    outer_token = set_active_frame(outer)
+    outer_token = set_active_frame(cast(Any, outer))
     try:
         inner = object()
-        inner_token = set_active_frame(inner)
+        inner_token = set_active_frame(cast(Any, inner))
         try:
             with pytest.raises(InvalidOperationError, match="failing_operation"):
                 failing_operation()
