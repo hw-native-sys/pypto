@@ -30,6 +30,14 @@ scalars using the ordinary `compile()` argument rules.
 Warmup builds every required binary without initializing an NPU or executing a
 kernel. The build host still needs the target compiler, SDK and host runtime.
 
+The shared `pypto.runtime.jit_cache` module owns compile-request resolution,
+diagnostic bypass, tensor key metadata and resolved compile-option identity.
+`RunConfig` and `CompileOptions` use the same compiler keyword mapping. AST
+source/global provenance, scalar semantics, dependency layouts and artifact
+stores remain frontend-owned. Extracting this boundary preserves the existing
+serialized AST key order and tensor record name, so it does not invalidate
+persistent artifacts merely by moving the implementation.
+
 ## Request flow
 
 1. Capture specialization, source namespaces, effective compiler options and
