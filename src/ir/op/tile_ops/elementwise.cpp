@@ -1767,7 +1767,9 @@ REGISTER_OP("tile.fillpad")
       tile_view.valid_shape = tile_type->shape_;  // Expand valid_shape to full shape
       InheritTileViewLayout(tile_view, tile_type);
       tile_view.pad = pad_value;
-      return std::make_shared<TileType>(tile_type->shape_, tile_type->dtype_, tile_type->memref_, tile_view,
+      // fillpad writes a fresh destination; input MemRef metadata is inferred
+      // placement, not an explicit result-storage binding.
+      return std::make_shared<TileType>(tile_type->shape_, tile_type->dtype_, std::nullopt, tile_view,
                                         tile_type->memory_space_);
     });
 
@@ -1870,12 +1872,15 @@ REGISTER_OP("tile.fillpad_expand")
       }
 
       // After expand the entire destination tile is valid (the padding region is
-      // filled). Inherit the source layout; only the shape and pad change.
+      // filled). Inherit the source layout; only the shape and pad change. The
+      // destination is a fresh allocation, so do not carry the source MemRef
+      // into the result type: that metadata describes an inferred input
+      // placement, not an explicit result-storage binding.
       TileView tile_view;
       tile_view.valid_shape = new_shape;
       InheritTileViewLayout(tile_view, tile_type);
       tile_view.pad = pad_value;
-      return std::make_shared<TileType>(new_shape, tile_type->dtype_, tile_type->memref_, tile_view,
+      return std::make_shared<TileType>(new_shape, tile_type->dtype_, std::nullopt, tile_view,
                                         tile_type->memory_space_);
     });
 
