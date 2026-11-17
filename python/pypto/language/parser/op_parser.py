@@ -100,7 +100,7 @@ class OpParser:
             # String operands are attributes, not scalar IR expressions. Keep
             # positional and printer-emitted keyword spellings equivalent.
             return ir.create_op_call("reg.mem_bar", [], {"kind": kind}, span)
-        return self.dispatch_op(_dsl_reg, "pl.reg", name, call)
+        return self.dispatch_op(_dsl_reg, "pl.reg", name, call, bind_call_args=True)
 
     def parse_simt_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Parse the public and canonical SIMT operation spellings."""
@@ -575,6 +575,7 @@ class OpParser:
         *,
         expression_keywords: frozenset[str] = frozenset(),
         inferred_operand: str | None = None,
+        bind_call_args: bool = False,
     ) -> dict[str, Any]:
         """Parse keyword arguments for an operation call.
 
@@ -584,6 +585,7 @@ class OpParser:
             call: Call AST node
             expression_keywords: Operand names that use positional expression parsing.
             inferred_operand: Operand whose wrapper infers the dtype of Python constants.
+            bind_call_args: Bind nested calls before parsing the next operand.
 
         Returns:
             Dictionary of keyword argument names to values
@@ -612,6 +614,8 @@ class OpParser:
                 kwargs[key] = self.services.type_resolver.resolve_dtype(value)
             else:
                 kwargs[key] = self.parse_op_value(value, infer_dtype=key == inferred_operand)
+            if bind_call_args:
+                kwargs[key] = self.bind_call_arg(kwargs[key])
         return kwargs
 
     def parse_op_value(self, value: ast.expr, *, infer_dtype: bool = False) -> Any:
@@ -639,6 +643,15 @@ class OpParser:
         if isinstance(value, ast.List):
             return self.resolve_list_kwarg(value)
         return self.callbacks.expression(value)
+
+    def bind_call_arg(self, value: Any) -> Any:
+        """Evaluate a nested register operand before parsing its next sibling."""
+        if isinstance(value, ir.Call):
+            # A later tuple projection can emit a statement while parsing.
+            # Bind earlier reads (and Tile-valued stores) now so that emission
+            # cannot reorder them. Named operands and projections need no copy.
+            return self.services.builder.let("_reg_arg", value, span=value.span)
+        return value
 
     def resolve_unary_kwarg(self, value: ast.UnaryOp) -> Any:
         """Resolve a unary op kwarg value (e.g., -1)."""
@@ -744,6 +757,7 @@ class OpParser:
         expression_arg_indices: frozenset[int] = frozenset(),
         expression_keywords: frozenset[str] = frozenset(),
         preserve_omitted_kwargs: bool = False,
+        bind_call_args: bool = False,
     ) -> ir.Expr:
         """Dispatch an op call to a DSL wrapper module.
 
@@ -762,6 +776,7 @@ class OpParser:
             expression_arg_indices: Positional operand slots requiring typed expressions.
             expression_keywords: Keyword operands parsed as typed IR expressions.
             preserve_omitted_kwargs: Preserve implicit IR defaults during text round trips.
+            bind_call_args: Evaluate nested register operands in source order.
 
         Returns:
             IR expression from the operation.
@@ -781,17 +796,19 @@ class OpParser:
         is_tensor_gather_compare = module is _dsl_tensor and op_name == "gather_compare"
         for index, arg in enumerate(call.args):
             if expression_args or index in expression_arg_indices:
-                args.append(self.callbacks.expression(arg))
+                value = self.callbacks.expression(arg)
             elif is_tensor_gather_compare and index == 1:
                 # The source sets the dtype for Python thresholds, including captured integers.
                 # Use the same rules as kvalue= so explicitly typed IR values retain their dtype.
-                args.append(self.parse_op_value(arg, infer_dtype=True))
+                value = self.parse_op_value(arg, infer_dtype=True)
             else:
-                args.append(self.parse_op_positional_arg(arg))
+                value = self.parse_op_positional_arg(arg)
+            args.append(self.bind_call_arg(value) if bind_call_args else value)
         kwargs = self.parse_op_kwargs(
             call,
             expression_keywords=expression_keywords,
             inferred_operand="kvalue" if is_tensor_gather_compare else None,
+            bind_call_args=bind_call_args,
         )
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)

@@ -503,6 +503,88 @@ def kernel():
 """)
 
 
+@pytest.mark.parametrize("form", ["positional", "mixed", "keyword", "reversed", "nested"])
+def test_direct_pair_projection_preserves_sibling_memory_order(form):
+    prefix = """
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec]):
+    with pl.reg_scope():
+        ones = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
+        mask = pl.reg.full_mask(lanes=64)
+"""
+    read = "pl.reg.load(dst, lanes=64)"
+    pair = "pl.reg.mull(pl.reg.load(pl.reg.store(dst, value=ones), lanes=64), ones, mask)[0]"
+    expressions = {
+        "positional": f"pl.reg.add({read}, {pair})",
+        "mixed": f"pl.reg.add({read}, rhs={pair})",
+        "keyword": f"pl.reg.add(lhs={read}, rhs={pair})",
+        "reversed": f"pl.reg.add(rhs={read}, lhs={pair})",
+        "nested": f"pl.reg.add(pl.reg.add({read}, ones), {pair})",
+    }
+    direct = pl.parse(prefix + f"        result = {expressions[form]}\n")
+    expected = prefix + f"        before = {read}\n"
+    earlier = "before"
+    if form == "nested":
+        expected += "        nested = pl.reg.add(before, ones)\n"
+        earlier = "nested"
+    expected += """
+        written = pl.reg.store(dst, value=ones)
+        after = pl.reg.load(written, lanes=64)
+        pair = pl.reg.mull(after, ones, mask)
+"""
+    operands = f"pair[0], {earlier}" if form == "reversed" else f"{earlier}, pair[0]"
+    expected += f"        result = pl.reg.add({operands})\n"
+    # Keyword binding must not turn source evaluation order into signature order.
+    # The first load must observe the old buffer before the later store executes.
+    ir.assert_structural_equal(direct, pl.parse(expected), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("context", ["inline", "yield_assignment", "bare_yield", "init_values", "tuple"])
+@pytest.mark.parametrize("project_pair", [False, True])
+def test_reg_scope_siblings_read_before_aliased_store(context, project_pair):
+    prefix = """
+@pl.inline
+def combine(lhs, rhs):
+    return pl.reg.add(lhs, rhs)
+
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec], n: pl.Scalar[pl.INDEX]):
+    with pl.reg_scope():
+        ones = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
+        mask = pl.reg.full_mask(lanes=64)
+"""
+    before = "pl.reg.load(dst, lanes=64)"
+    after = "pl.reg.load(pl.reg.store(dst, value=ones), lanes=64)"
+    if project_pair:
+        after = f"pl.reg.mull({after}, ones, mask)[0]"
+
+    def statement(lhs: str) -> str:
+        if context == "inline":
+            return f"result = combine({lhs}, {after})"
+        if context == "init_values":
+            return (
+                f"for i, (a, b) in pl.range(n, init_values=({lhs}, {after})):\n"
+                "            x, y = pl.yield_(a, b)"
+            )
+        if context == "tuple":
+            return f"pair = ({lhs}, {after})"
+        target = "a, b = " if context == "yield_assignment" else ""
+        return f"{target}pl.yield_({lhs}, {after})"
+
+    indent = "        "
+    suffix = ""
+    if context in {"yield_assignment", "bare_yield"}:
+        prefix += "        if n > 0:\n"
+        indent += "    "
+        suffix = (
+            "\n        else:\n            a, b = pl.yield_(ones, ones)\n        result = pl.reg.add(a, b)"
+        )
+    direct = pl.parse(prefix + indent + statement(before) + suffix)
+    # Snapshot the first read explicitly before the second operand writes dst.
+    expected = pl.parse(prefix + f"{indent}before = {before}\n" + indent + statement("before") + suffix)
+    ir.assert_structural_equal(direct, expected, enable_auto_mapping=True)
+
+
 def test_manual_reg_scope_mem_bar_roundtrip():
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(src: pl.Tile[[64], pl.FP32, pl.MemorySpace.Vec]):

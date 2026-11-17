@@ -119,19 +119,18 @@ class ControlFlowParser:
             if len(yield_exprs) == 1:
                 self.flow.current_yield_types.setdefault(var_name, yield_exprs[0].type)
 
-    def parse_yield_assignment(self, target: ast.Tuple, value: ast.Call) -> None:
-        """Parse yield assignment: (a, b) = pl.yield_(x, y).
-
-        Args:
-            target: Tuple of target variable names
-            value: Call to pl.yield_()
-        """
-        # Parse yield expressions
+    def emit_yield(self, call: ast.Call) -> list[ir.Expr]:
+        """Emit a yield and return its operands for result type inference."""
+        # A single value has no siblings, and a printed yield already records the IR evaluation order.
+        parse = (
+            self.callbacks.expression
+            if len(call.args) < 2 or _is_dump_call(call, "yield_")
+            else self.callbacks.operand
+        )
         yield_exprs: list[ir.Expr] = []
-        for arg in value.args:
-            expr = self.callbacks.expression(arg)
-            # Deliberate backstop: the delegated parser's declared ir.Expr return
-            # is a lie for a few DSL constructors.
+        for arg in call.args:
+            expr = parse(arg)
+            # Some DSL constructors return Python values despite the callback's declared IR return type.
             if not isinstance(expr, ir.Expr):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ParserSyntaxError(
                     f"Yield argument must be an IR expression, got {type(expr)}",
@@ -139,10 +138,17 @@ class ControlFlowParser:
                     hint="Ensure yield arguments are valid expressions",
                 )
             yield_exprs.append(expr)
+        self.services.builder.emit(ir.YieldStmt(yield_exprs, self.services.span_tracker.get_span(call)))
+        return yield_exprs
 
-        # Emit yield statement
-        span = self.services.span_tracker.get_span(value)
-        self.services.builder.emit(ir.YieldStmt(yield_exprs, span))
+    def parse_yield_assignment(self, target: ast.Tuple, value: ast.Call) -> None:
+        """Parse yield assignment: (a, b) = pl.yield_(x, y).
+
+        Args:
+            target: Tuple of target variable names
+            value: Call to pl.yield_()
+        """
+        yield_exprs = self.emit_yield(value)
 
         # Track yielded variable names and types for if/for statement processing
         for i, elt in enumerate(target.elts):
@@ -436,7 +442,7 @@ class ControlFlowParser:
         """Parse a single keyword argument from a range-like iterator call."""
         if keyword.arg == "init_values":
             if isinstance(keyword.value, (ast.List, ast.Tuple)):
-                result["init_values"] = [self.callbacks.expression(elt) for elt in keyword.value.elts]
+                result["init_values"] = [self.callbacks.operand(elt) for elt in keyword.value.elts]
             else:
                 raise ParserSyntaxError(
                     "init_values must be a list or tuple",
@@ -594,7 +600,7 @@ class ControlFlowParser:
             if keyword.arg == "init_values":
                 if isinstance(keyword.value, (ast.List, ast.Tuple)):
                     for elt in keyword.value.elts:
-                        init_values.append(self.callbacks.expression(elt))
+                        init_values.append(self.callbacks.operand(elt))
                 else:
                     raise ParserSyntaxError(
                         "init_values must be a tuple or list",
@@ -999,15 +1005,7 @@ class ControlFlowParser:
         Returns:
             IR expression (first yielded value for single yield)
         """
-        span = self.services.span_tracker.get_span(call)
-        yield_exprs: list[ir.Expr] = []
-
-        for arg in call.args:
-            expr = self.callbacks.expression(arg)
-            yield_exprs.append(expr)
-
-        # Emit yield statement
-        self.services.builder.emit(ir.YieldStmt(yield_exprs, span))
+        yield_exprs = self.emit_yield(call)
 
         # Return first expression as the "value" of the yield, so an
         # assignment-form yield like `var = pl.yield_(expr)` binds `var` to

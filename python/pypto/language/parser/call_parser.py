@@ -1145,8 +1145,8 @@ class CallParser:
                 hint=f"Check the inline function's parameter list: {inline_func.param_names}",
             )
 
-        # Parse call arguments in the caller's context before entering inline scope
-        arg_exprs = [self.callbacks.expression(arg) for arg in call.args]
+        # Evaluate arguments in the caller before the inline body can read or overwrite their inputs.
+        arg_exprs = [self.callbacks.operand(arg) for arg in call.args]
 
         self.services.scope_manager.enter_scope("inline")
         for param_name, arg_expr in zip(inline_func.param_names, arg_exprs):

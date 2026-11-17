@@ -166,6 +166,7 @@ class ASTParser:
         )
         self.callbacks = ParseCallbacks(
             self.parse_expression,
+            self._parse_operand,
             self._can_fold_expr,
             self.parse_statement,
             self._parse_body_siblings,
@@ -727,15 +728,7 @@ class ASTParser:
         if isinstance(stmt.value, ast.Call):
             func = stmt.value.func
             if isinstance(func, ast.Attribute) and func.attr == "yield_":
-                # Handle yield assignment
-                yield_exprs: list[ir.Expr] = []
-                for arg in stmt.value.args:
-                    expr = self.parse_expression(arg)
-                    yield_exprs.append(expr)
-
-                # Emit yield statement
-                yield_span = self.span_tracker.get_span(stmt.value)
-                self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                yield_exprs = self.control.emit_yield(stmt.value)
                 self.control.track_yield_var(var_name, yield_exprs)
 
                 # Don't register in scope yet - will be done when if statement completes
@@ -1282,23 +1275,7 @@ class ASTParser:
                 if isinstance(stmt.value, ast.Call):
                     func = stmt.value.func
                     if isinstance(func, ast.Attribute) and func.attr == "yield_":
-                        # Handle yield assignment
-                        yield_exprs: list[ir.Expr] = []
-                        for arg in stmt.value.args:
-                            expr = self.parse_expression(arg)
-                            # Deliberate backstop: the delegated parser's declared ir.Expr
-                            # return is a lie for a few DSL constructors.
-                            if not isinstance(expr, ir.Expr):  # pyright: ignore[reportUnnecessaryIsInstance]
-                                raise ParserSyntaxError(
-                                    f"Yield argument must be an IR expression, got {type(expr)}",
-                                    span=self.span_tracker.get_span(arg),
-                                    hint="Ensure yield arguments are valid expressions",
-                                )
-                            yield_exprs.append(expr)
-
-                        # Emit yield statement
-                        yield_span = self.span_tracker.get_span(stmt.value)
-                        self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                        yield_exprs = self.control.emit_yield(stmt.value)
                         self.control.track_yield_var(var_name, yield_exprs)
 
                         # Don't register in scope yet - will be done when loop/if completes
@@ -1759,6 +1736,13 @@ class ASTParser:
         # Emit EvalStmt using builder method
         self.builder.eval_stmt(expr, span)
 
+    def _parse_operand(self, node: ast.expr) -> ir.Expr:
+        """Evaluate a register-scope operand before parsing its siblings or expanding an inline body."""
+        value = self.parse_expression(node)
+        if self.regions.is_inside_scope(ir.ScopeKind.Reg):
+            return self.ops.bind_call_arg(value)
+        return value
+
     def parse_expression(self, expr: ast.expr) -> ir.Expr:
         """Parse expression and return IR Expr.
 
@@ -2180,7 +2164,7 @@ class ASTParser:
             MakeTuple IR expression
         """
         span = self.span_tracker.get_span(node)
-        elements = [self.parse_expression(elt) for elt in node.elts]
+        elements = [self._parse_operand(elt) for elt in node.elts]
         return ir.MakeTuple(elements, span)
 
     def parse_list(self, list_node: ast.List) -> ir.MakeTuple:

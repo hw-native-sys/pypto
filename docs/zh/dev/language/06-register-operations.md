@@ -388,7 +388,11 @@ FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每�
 `low = pl.reg.mull(a, b, mask)[0]`，也可以将其用作另一个寄存器操作的参数。
 每次调用只求值一次；解析器先绑定双结果，再取出指定分量。需要复用两个结果时，
 可以绑定 `pair = pl.reg.mull(a, b, mask)` 后使用 `pair[0]` / `pair[1]`，
-或直接拆包。分别写两次调用仍会求值两次。跨 `if` 合流或循环传递时，必须先拆包为独立
+或直接拆包。分别写两次调用仍会求值两次。
+嵌套寄存器调用的操作数从左到右求值：先处理位置参数，再按书写顺序处理关键字参数。
+即使后面的操作数写入同一缓冲区，前面的 load 仍读取写入前的值。寄存器作用域内的
+内联调用参数、yield 值、序列字面量和循环初始值也按此顺序求值。
+跨 `if` 合流或循环传递时，必须先拆包为独立
 寄存器，例如 `low, high = pl.reg.mull(a, b, mask)`；校验器拒绝元组类型的
 合流结果和循环携带值。`mull` 的两部分保留输入的符号性。
 减法的进位掩码以 **true 表示无借位**，与控制执行的 mask 是两个不同参数。
@@ -401,6 +405,10 @@ FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每�
 执行阶段复用已保存的二进制产物，并拒绝编译。
 下文的 interleave 测试也支持在构建时添加 `--direct-index`，验证直接索引，
 包括 BF16 位保持和省略 mask 的路径。
+扩展测试中的 `projection_order_positional`、`projection_order_mixed`、
+`projection_order_keyword`、`projection_order_reversed` 和
+`projection_order_nested` 用例检查别名读取与写入的顺序。通过 `--cases` 选择这些
+用例，无需添加 `--direct-index`；它们始终使用直接投影。
 
 PyPTO 直接生成带 mask 的 interleave。`intlv`/`dintlv` 两个输出的非活动 lane
 均为零，活动 BF16 值保持原始位模式。省略 mask 时，所有 lane 均活动，并保留融合机会。
