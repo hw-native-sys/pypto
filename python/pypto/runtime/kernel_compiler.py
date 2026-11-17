@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,21 @@ from simpler_setup.compile_paths import compiler_visible_path
 from simpler_setup.toolchain import GxxToolchain
 
 logger = logging.getLogger(__name__)
+
+
+class RegisterSpillError(RuntimeError):
+    """Bisheng rejected an A5 VF helper because spilling needs VF stack space."""
+
+    def __init__(self, source: str, diagnostic: str) -> None:
+        super().__init__(
+            "RegisterSpillError [PYPTO-REG-SPILL]\n"
+            "A5 reg_scope compilation requires register spilling, "
+            "but register spilling is disabled by default.\n\n"
+            f"Helper: {source}\nStage: Bisheng device compilation\n\n"
+            f"Bisheng diagnostic:\n{diagnostic}\n\n"
+            "Reduce simultaneously live vector/predicate values or split the reg_scope.\n"
+            "To allow spilling, set allow_reg_spill=True in RunConfig or CompileOptions."
+        )
 
 
 class KernelCompiler:
@@ -328,6 +344,8 @@ class KernelCompiler:
             "native-vf-and-simt-object-abi-v2",
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
+            "reg-spill-policy-v1",
+            _vpto.REG_SPILL_GUARD_FLAG,
             "bisheng-memory-attrs-v1",
             check_ptoas_version(ptoas),
             result.stdout,
@@ -374,9 +392,14 @@ class KernelCompiler:
                 flags = tuple(flag for flag in flags if flag != _vpto.LLVM_IR_FLAG)
                 flags = (*flags, _vpto.DEVICE_OBJECT_FLAG, *_vpto.SIMT_OBJECT_FLAGS)
 
+            spill_flags = (
+                [f"--Xbisheng={_vpto.REG_SPILL_GUARD_FLAG}"]
+                if self.platform == "a5" and _vpto.REG_SPILL_DENY_MARKER in source_text.splitlines()
+                else []
+            )
             native = directory / f"vpto_{index}.native.o"
             native_data = self._run(
-                [ptoas, str(snapshot_path), *flags, "-o", str(native)],
+                [ptoas, str(snapshot_path), *flags, *spill_flags, "-o", str(native)],
                 native,
                 "VPTO native object compilation",
                 env={**os.environ, "ASCEND_HOME_PATH": str(Path(bisheng).parent.parent)},
