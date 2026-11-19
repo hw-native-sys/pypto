@@ -259,8 +259,8 @@ class KernelCompiler:
                 link_flags.append(f"--symbol-ordering-file={order}")
             if text_only:
                 # CANN headers may define unused allocated data (g_tilingKey).
-                # GC removes only unreachable sections. Any surviving data
-                # remains an error: the persistent loader retains only .text.
+                # GC removes only unreachable sections; it does not establish
+                # whether surviving compiler metadata is needed by the loader.
                 link_flags.append("--gc-sections")
             binary = self._run(
                 [
