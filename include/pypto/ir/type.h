@@ -291,6 +291,7 @@ struct TensorView {
       valid_shape;                ///< Valid shape for each dimension (optional, empty means use full shape)
   PadValue pad = PadValue::null;  ///< Pad mode for accesses outside valid_shape but within shape
   std::optional<int64_t> c0;      ///< NZ column block width; default inferred from dtype
+  bool nz_blocked = false;        ///< NZ shape and accesses use physical fractal coordinates
 
   /**
    * @brief Default constructor with ND layout and empty stride/valid_shape
@@ -304,9 +305,10 @@ struct TensorView {
    * @param layout Tensor layout type
    * @param valid_shape Valid shape for each dimension (optional, defaults to empty)
    * @param pad Pad mode (optional, defaults to PadValue::null)
+   * @param nz_blocked Whether the NZ view already has physical fractal coordinates
    */
   TensorView(std::vector<ExprPtr> stride, TensorLayout layout, std::vector<ExprPtr> valid_shape = {},
-             PadValue pad = PadValue::null, std::optional<int64_t> c0 = std::nullopt);
+             PadValue pad = PadValue::null, std::optional<int64_t> c0 = std::nullopt, bool nz_blocked = false);
 
   /**
    * @brief Constructor with integer stride and valid_shape (auto-converted to ConstInt)
@@ -315,10 +317,11 @@ struct TensorView {
    * @param layout Tensor layout type
    * @param valid_shape Valid shape for each dimension (int64, defaults to empty)
    * @param pad Pad mode (optional, defaults to PadValue::null)
+   * @param nz_blocked Whether the NZ view already has physical fractal coordinates
    */
   TensorView(const std::vector<int64_t>& stride, TensorLayout layout,
              const std::vector<int64_t>& valid_shape = {}, PadValue pad = PadValue::null,
-             std::optional<int64_t> c0 = std::nullopt);
+             std::optional<int64_t> c0 = std::nullopt, bool nz_blocked = false);
 
   /**
    * @brief Get field descriptors for reflection-based visitation
@@ -330,7 +333,8 @@ struct TensorView {
                            reflection::UsualField(&TensorView::layout, "layout"),
                            reflection::UsualField(&TensorView::valid_shape, "valid_shape"),
                            reflection::UsualField(&TensorView::pad, "pad"),
-                           reflection::UsualField(&TensorView::c0, "c0"));
+                           reflection::UsualField(&TensorView::c0, "c0"),
+                           reflection::UsualField(&TensorView::nz_blocked, "nz_blocked"));
   }
 };
 

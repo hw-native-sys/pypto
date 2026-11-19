@@ -191,12 +191,23 @@ class _TensorViewMeta(type):
         valid_shape: Sequence[Expr | int] | None = None,
         pad: PadValue = PadValue.null,
         c0: int | None = None,
+        *,
+        nz_blocked: bool = False,
     ) -> "_TensorViewBase":
-        if stride is None and layout is None and valid_shape is None and pad == PadValue.null and c0 is None:
+        if (
+            stride is None
+            and layout is None
+            and valid_shape is None
+            and pad == PadValue.null
+            and c0 is None
+            and not nz_blocked
+        ):
             return _TensorViewBase()
         if layout is None:
-            raise ValueError("layout is required when stride, valid_shape, or pad is provided")
-        return _TensorViewBase(_normalize_seq(stride), layout, _normalize_seq(valid_shape), pad, c0)
+            raise ValueError("layout is required when stride, valid_shape, pad, or nz_blocked is provided")
+        return _TensorViewBase(
+            _normalize_seq(stride), layout, _normalize_seq(valid_shape), pad, c0, nz_blocked=nz_blocked
+        )
 
 
 class TensorView(metaclass=_TensorViewMeta):

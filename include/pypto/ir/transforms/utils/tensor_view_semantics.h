@@ -32,10 +32,22 @@
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/type.h"
 
+namespace pypto::ir {
+class Program;
+}
+
 namespace pypto::ir::tensor_view_semantics {
 
 inline TensorLayout GetTensorLayout(const TensorType& type) {
   return type.tensor_view_ ? type.tensor_view_->layout : TensorLayout::ND;
+}
+
+/// Restore per-view provenance in IR written before that metadata was stored.
+/// Only explicitly stamped legacy functions supply evidence of blocked coordinates.
+std::shared_ptr<const Program> RestoreLegacyBlockedNzViews(const std::shared_ptr<const Program>& program);
+
+inline bool IsNzBlocked(const TensorType& tensor) {
+  return tensor.tensor_view_.has_value() && tensor.tensor_view_->nz_blocked;
 }
 
 /// Compute the product of static shape dimensions; returns -1 if any dim is dynamic.
