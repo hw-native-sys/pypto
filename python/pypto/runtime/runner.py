@@ -59,7 +59,7 @@ from pypto._target import (
     _warn_deprecated_platform,
 )
 from pypto.backend import BackendType
-from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
+from pypto.ir.pass_manager import InputLayoutPolicy, OptimizationStrategy, PassDumpLevel
 from pypto.pypto_core.passes import AutoSyncStrategy, DiagnosticCheckSet, DiagnosticPhase, MemoryPlanner
 
 from .device_tensor import DeviceTensor
@@ -403,6 +403,7 @@ class RunConfig:
     cache_config: CacheConfig | None = None
     distributed_config: "DistributedConfig | None" = None
     analyze_auto_scopes_for_deps: bool = False
+    input_layout_policy: InputLayoutPolicy | None = field(default=None, kw_only=True)
     memory_planner: MemoryPlanner | None = None
     sync_strategy: AutoSyncStrategy | None = None
     dump_ptoas_passes: bool = False
@@ -453,6 +454,7 @@ class RunConfig:
             cache_config: CacheConfig | None = ...,
             distributed_config: "DistributedConfig | None" = ...,
             analyze_auto_scopes_for_deps: bool = ...,
+            input_layout_policy: InputLayoutPolicy | None = ...,
             memory_planner: MemoryPlanner | None = ...,
             sync_strategy: AutoSyncStrategy | None = ...,
             dump_ptoas_passes: bool = ...,
@@ -607,6 +609,7 @@ class RunConfig:
             backend_type=self.backend_type,
             execution_mode=self.execution_mode,
             strategy=self.strategy,
+            input_layout_policy=self.input_layout_policy,
             dump_passes=self.dump_passes,
             dump_ptoas_passes=self.dump_ptoas_passes,
             profiling=self.compile_profiling,
@@ -928,6 +931,7 @@ class CompileOptions:
     diagnostic_phase: DiagnosticPhase | None = None
     disabled_diagnostics: DiagnosticCheckSet | None = None
     analyze_auto_scopes_for_deps: bool = False
+    input_layout_policy: InputLayoutPolicy | None = field(default=None, kw_only=True)
     # Absent rather than ``None`` in ``as_compile_kwargs`` when unset, so
     # ``ir.compile``'s own default applies. That is load-bearing for
     # ``memory_planner`` and ``enable_software_pipeline``: explicit values are
@@ -971,6 +975,7 @@ class CompileOptions:
             "output_dir",
             "memory_planner",
             "sync_strategy",
+            "input_layout_policy",
             "distributed_config",
             "enable_software_pipeline",
         ):
