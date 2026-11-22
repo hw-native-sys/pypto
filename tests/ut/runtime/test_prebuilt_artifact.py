@@ -124,6 +124,7 @@ def _generated(
             _chip(root / "next_levels" / name)
         meta.update(
             schema=_META_SCHEMA,
+            input_layouts=[],
             distributed_config=asdict(
                 distributed_config
                 or DistributedConfig(device_ids=[0, 1], runtime="test_runtime", aicpu_thread_num=2)
