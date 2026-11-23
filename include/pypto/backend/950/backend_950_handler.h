@@ -40,6 +40,8 @@ class Ascend950Handler : public BackendHandler {
  public:
   static const Ascend950Handler& Instance();
 
+  [[nodiscard]] bool SupportCcu() const override { return true; }
+
   [[nodiscard]] std::optional<SimtLimits> GetSimtLimits() const override;
 
   [[nodiscard]] std::string GetPtoTargetArch() const override {
