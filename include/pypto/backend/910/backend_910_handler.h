@@ -113,6 +113,8 @@ class Ascend910Handler : public BackendHandler {
     return SupportsAscendBf16AtomicAdd(AscendPtoTarget::kA2A3);
   }
 
+  [[nodiscard]] bool SupportsWideNzLoadGap() const override { return true; }
+
   // TStoreAccNz2nz uses a 12-bit nSize field and channel split for FP32 C0=8.
   [[nodiscard]] int GetAccToNzGmStoreMaxCols() const override {
     return GetAscend910L0Spec().acc_to_nz_gm_store_max_cols;
