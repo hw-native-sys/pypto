@@ -372,6 +372,12 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
+  static const backend::BackendHandler* GetConfiguredHandler() {
+    if (!backend::BackendConfig::IsConfigured()) return nullptr;
+    const auto* ctx = PassContext::Current();
+    return ctx ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
+  }
+
   /// Lower an Acc or boxed DMA store to NZ. Reuse the existing fourth operand
   /// for the physical partition; deriving it in the emitter from the 2-D tile
   /// would lose the NZ column-block / row-fractal axes.
@@ -638,8 +644,8 @@ class BlockNzMutator : public IRMutator {
     // otherwise (``src/backend/ascend/pto_ops_memory.cpp``). Measure the same
     // tuple: a narrowed valid_shape loads fewer row fractals and leaves a
     // larger gap than shapes alone would suggest.
-    if (!backend::BackendConfig::IsConfigured() ||
-        backend::BackendConfig::GetBackendType() != backend::BackendType::Ascend910) {
+    const auto* handler = GetConfiguredHandler();
+    if (!handler || !handler->SupportsWideNzLoadGap()) {
       CheckNzGmGapFitsBurstStride(tensor_type->shape_, args.size() >= 4 ? args[3] : args[2], op->span_);
     }
     return args;
