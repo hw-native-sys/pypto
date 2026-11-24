@@ -314,9 +314,13 @@ Pass LowerHostTensorCollectives();
  * Ring supports FP32 Sum with one group of P signal columns per block in
  * each of ``2*(P-1)+1`` rows for P ranks.
  *
- * ``pld.tensor.all_to_all_v`` is supported with a compile-time ``core_num``: the
- * pass folds the admitted block count ``B = CalAllToAllVBlocks(P, L)`` and launches
- * ``B`` blocks; a runtime ``core_num`` is rejected.
+ * ``pld.tensor.all_to_all_v`` is supported with either a compile-time or a
+ * runtime ``core_num``. A compile-time one folds the admitted block count
+ * ``B = CalAllToAllVBlocks(P, L)`` at lowering and launches ``B`` blocks; a
+ * runtime one emits the same formula as orchestration arithmetic over the
+ * signal's static ``NR`` and launches the computed ``B``. Dynamic parameter
+ * validity is the caller's responsibility; only compile-time values are
+ * diagnosed. The runtime still enforces launch admission.
  */
 Pass LowerL2TensorCollectives();
 
