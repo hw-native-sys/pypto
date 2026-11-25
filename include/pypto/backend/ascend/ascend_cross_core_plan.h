@@ -34,6 +34,8 @@ struct AscendCrossCoreSpec {
   bool requires_split_load_tpop_workaround = false;
   /// Mixed-kernel expansion cannot distribute a BF16 NZ Vec-to-Mat insert.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
+  /// Move a Mat Tile directly into per-lane UB scratch using Cube DMA.
+  bool supports_l1_to_ub_dma = false;
 };
 
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend910CrossCoreSpec();

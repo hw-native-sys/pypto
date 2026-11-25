@@ -79,10 +79,11 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
     return std::unordered_set<std::string>{
         validated("reg.mem_bar"), validated("tile.tpush_to_aiv"), validated("tile.tpush_to_aic"),
         validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"), validated("tile.store"),
-        validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
-        validated("tile.mark_remote_written"), validated("system.tfree_to_aic"),
-        validated("system.tfree_to_aiv"), validated("system.reserve_buffer"),
-        validated("system.import_peer_buffer"),
+        // An unused receive still completes the paired DMA protocol.
+        validated("tile.l1_dma_send"), validated("tile.l1_dma_receive"), validated("tile.assemble"),
+        validated("tile.tpush_to_aiv_direct"), validated("tile.mark_remote_written"),
+        validated("system.tfree_to_aic"), validated("system.tfree_to_aiv"),
+        validated("system.reserve_buffer"), validated("system.import_peer_buffer"),
         // Registering a module creates a worker-local runtime resource.
         validated("pld.system.register_ccu"),
         // TPUSH reads quantization state outside the SSA use graph.
