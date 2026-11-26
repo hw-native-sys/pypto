@@ -42,7 +42,8 @@ class KernelAbiVisitor : public ir::IRVisitor {
     abi_.uses_deferred_completion |= ir::IsOp(call, "pld.system.defer_wait");
     abi_.uses_urma_transfer |=
         ir::IsOp(call, "pld.tensor.put_async") || ir::IsOp(call, "pld.tensor.get_async") ||
-        ir::IsOp(call, "pld.system.make_session") || ir::IsOp(call, "pld.tile.get_async");
+        ir::IsOp(call, "pld.system.make_session") || ir::IsOp(call, "pld.tile.get_async") ||
+        ir::IsOp(call, "pld.tile.put_async");
     abi_.uses_spmd_block_ops |=
         ir::IsOp(call, "tile.get_block_idx") || ir::IsOp(call, "tile.get_block_num") ||
         ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");

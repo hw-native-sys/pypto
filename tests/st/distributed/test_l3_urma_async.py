@@ -1874,7 +1874,8 @@ def _build_local_async(case: str):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
     scatter_into_scratch = case == "scatter_get_plain_dst"
-    window_rows = 2 if registered_dst else 1
+    gather = case == "gather_put_registered_dst"
+    window_rows = 2 if registered_dst or gather else 1
     readback_row = window_rows - 1
 
     @pl.jit.incore
@@ -1937,6 +1938,21 @@ def _build_local_async(case: str):
         return data
 
     @pl.jit.incore
+    def gather_put_local(
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        # The mirror of scatter_get_local: PUT's window-bound endpoint is the
+        # destination, so the offset is taken from dst and re-based onto the peer.
+        ctx = pld.get_comm_ctx(data)
+        session = pld.system.make_session(ctx)
+        src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
+        _after, event = pld.tile.put_async(dst, 1 - pld.rank(ctx), src, session)
+        pld.system.defer_wait_event(event, session)
+        return data
+
+    @pl.jit.incore
     def readback(
         data: pl.Tensor[[window_rows, SIZE], pl.FP32],
         done: pld.DistributedTensor[[2, 1], pl.INT32],
@@ -1989,7 +2005,28 @@ def _build_local_async(case: str):
         done_signal = rendezvous(transferred, done)
         return readback(transferred, done_signal, out)
 
-    chip_orch = chip_scatter_get if registered_dst else (chip_put if case == "put_plain_src" else chip_get)
+    @pl.jit
+    def chip_gather_put(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        initialized = fill(inp, data)
+        ready_signal = rendezvous(initialized, ready)
+        transferred = gather_put_local(initialized, ready_signal)
+        done_signal = rendezvous(transferred, done)
+        return readback(transferred, done_signal, out)
+
+    chip_orch = {
+        "put_plain_src": chip_put,
+        "get_plain_dst": chip_get,
+        "scatter_get_registered_dst": chip_scatter_get,
+        "scatter_get_plain_dst": chip_get,
+        "gather_put_registered_dst": chip_gather_put,
+    }[case]
 
     @pl.jit.host
     def host_orch(
@@ -2012,7 +2049,14 @@ def _build_local_async(case: str):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 @pytest.mark.parametrize(
-    "case", ["put_plain_src", "get_plain_dst", "scatter_get_registered_dst", "scatter_get_plain_dst"]
+    "case",
+    [
+        "put_plain_src",
+        "get_plain_dst",
+        "scatter_get_registered_dst",
+        "scatter_get_plain_dst",
+        "gather_put_registered_dst",
+    ],
 )
 def test_plain_local_async_endpoint(test_config, device_ids, case):
     """The consumer reads the peer data after the transfer task completes."""
