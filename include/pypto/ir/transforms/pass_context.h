@@ -404,6 +404,14 @@ class PassContext {
    */
   static PassContext* Current();
 
+  /// Resolve the backend through the active context, falling back to the configured
+  /// backend for standalone passes. Raises ValueError if no backend is configured.
+  [[nodiscard]] static const backend::Backend* CurrentBackend();
+
+  /// Resolve the handler through the active context or, for standalone passes,
+  /// the configured backend. Raises ValueError if no backend is configured.
+  [[nodiscard]] static const backend::BackendHandler* CurrentBackendHandler();
+
   /// Access registered operator rules through the same target resolution as
   /// GetBackendHandler; this does not introduce per-context target ownership.
   [[nodiscard]] const backend::Backend* GetBackend() const;

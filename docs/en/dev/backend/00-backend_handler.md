@@ -87,6 +87,11 @@ read the runtime lane.
 
 ## Legacy handler interface
 
+Passes use `PassContext::CurrentBackend()` for typed extensions and
+`PassContext::CurrentBackendHandler()` for handler methods. Both use the active
+context when present and the configured backend when a pass runs standalone.
+A lookup without a configured backend raises `ValueError`.
+
 | Method | Purpose | `Backend910` | `Backend950` |
 | ------ | ------- | ------------ | ------------ |
 | `SupportCcu()` | Compiler-side CCU capability (source/runtime support separate) | `false` | `true` |

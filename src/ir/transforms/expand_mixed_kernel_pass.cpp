@@ -118,8 +118,7 @@ class NativeVecToMatTransferValidator : public IRVisitor {
       auto source = As<TileType>(call->args_[insert ? 1 : 0]->GetType());
       bool bf16_insert = false;
       if (source && insert && source->dtype_ == DataType::BF16 &&
-          PassContext::Current()
-              ->GetBackend()
+          PassContext::CurrentBackend()
               ->RequireExtension<backend::AscendCrossCoreSpec>()
               .rejects_mixed_bf16_nz_vec_to_mat_assemble) {
         const auto view = tile_view_semantics::GetEffectiveTileView(*source);
@@ -786,8 +785,7 @@ CallPtr CreateTpush(const std::string& op_name, const ExprPtr& tile, const Span&
                     int lane_stride = 0) {
   // The generated TPOP and AIV offsets already use the authored shard's bands.
   if (op_name == "tile.tpush_to_aiv" && split == kSplitUpDown && lane_stride == 0 &&
-      PassContext::Current()
-          ->GetBackend()
+      PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendCrossCoreSpec>()
           .splits_cube_to_vector_transport_in_hardware) {
     lane_stride = cross_core_pipe::GetA5C2VRowTailBoxStride(tile->GetType()).value_or(0);
@@ -976,8 +974,7 @@ MxV2CContracts BuildMxV2CContracts(const std::vector<FunctionPtr>& functions) {
   }
 
   MxV2CContracts contracts;
-  if (!has_mx_push || !PassContext::Current()
-                           ->GetBackend()
+  if (!has_mx_push || !PassContext::CurrentBackend()
                            ->RequireExtension<backend::AscendCrossCoreSpec>()
                            .requires_vto_c_fractal_adapt) {
     return contracts;
@@ -1291,8 +1288,7 @@ class AdaptManualVtoCPush : public IRMutator {
 
     // Backend gate lives here, not around the caller's loop: a program with no
     // hand-written push must not require a configured backend to walk this phase.
-    const auto& cross_core =
-        PassContext::Current()->GetBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
+    const auto& cross_core = PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
     if (!cross_core.requires_vto_c_fractal_adapt) {
       CHECK_SPAN(src_type->dtype_ != DataType::FP8E8M0, op->span_)
           << "Hand-written tile.tpush_to_aic does not support FP8E8M0 MX-scale tiles on this backend";
@@ -2128,8 +2124,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
                                    std::unordered_set<const Var*>& superseded_tpop_vars,
                                    const std::map<const Stmt*, GmSyncPush>& gm_sync_pushes,
                                    const std::map<const Stmt*, std::vector<GmSyncPop>>& gm_sync_pops) {
-  const auto& cross_core =
-      PassContext::Current()->GetBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
+  const auto& cross_core = PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
   // AIC keeps CUBE, skips VECTOR; AIV keeps VECTOR, skips CUBE
   CoreAffinity keep_affinity = (side == CoreSide::AIC) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   CoreAffinity skip_affinity = (side == CoreSide::AIC) ? CoreAffinity::VECTOR : CoreAffinity::CUBE;
@@ -2728,8 +2723,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   }
 
   const bool needs_dual_aiv_dispatch =
-      PassContext::Current()
-          ->GetBackend()
+      PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendTargetSpec>()
           .kernel_abi.requires_no_split_dual_aiv_dispatch &&
       (!func->GetSplitMode().has_value() || *func->GetSplitMode() == SplitMode::None);
@@ -2749,10 +2743,8 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
   std::unordered_set<const Var*> aiv_store_seeds;
-  const bool gm_pipe = PassContext::Current()
-                           ->GetBackend()
-                           ->RequireExtension<backend::AscendCrossCoreSpec>()
-                           .requires_gm_pipe_buffer;
+  const bool gm_pipe =
+      PassContext::CurrentBackend()->RequireExtension<backend::AscendCrossCoreSpec>().requires_gm_pipe_buffer;
   if (!gm_pipe) {
     stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
                                  func->params_, aiv_store_seeds);

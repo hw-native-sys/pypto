@@ -232,7 +232,7 @@ class SoftwarePipelineMutator : public IRMutator {
     plan.step = *step;
     plan.dynamic_trips = !stop.has_value();
     if (plan.dynamic_trips) {
-      const auto* backend = PassContext::Current()->GetBackend();
+      const auto* backend = PassContext::CurrentBackend();
       const auto* swp = backend->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
       if (!(swp && swp->supports_runtime_bound)) {
         return Decline(reason, "backend has not enabled runtime-bound local software pipelines");
@@ -371,7 +371,7 @@ class SoftwarePipelineMutator : public IRMutator {
     }
     // Fixed-address multi_tile buffers require their physical slot stride to
     // satisfy target alignment. This is an encoding check, not a UB budget.
-    const auto* handler = PassContext::Current()->GetBackendHandler();
+    const auto* handler = PassContext::CurrentBackendHandler();
     for (const auto& [owner, base] : plan.bases) {
       auto bytes =
           utils::StaticPhysicalAllocationBytes(As<TileType>(owner->GetType()), MemorySpace::Vec, handler);

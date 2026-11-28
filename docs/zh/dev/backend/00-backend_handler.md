@@ -69,6 +69,10 @@ lane 下发且读取运行时 lane 的内核，包装器移除 PTOAS 生成的�
 
 ## 原有 handler 接口
 
+pass 通过 `PassContext::CurrentBackend()` 查询后端扩展，通过
+`PassContext::CurrentBackendHandler()` 访问 handler。两者在有活动上下文时使用该上下文，
+独立运行 pass 时回退到已配置的后端。未配置后端时，查询会抛出 `ValueError`。
+
 | 方法 | 用途 | `Backend910` | `Backend950` |
 | ---- | ---- | ------------ | ------------ |
 | `SupportCcu()` | CCU 编译器能力（源码及运行支持另行交付） | `false` | `true` |
