@@ -400,9 +400,9 @@ _REJECTED = {
 """,
         "\n        width: pl.Scalar[pl.INDEX],",
         "",
-        "tensor.slice",
+        "a non-packed-stride tensor.slice",
     ),
-    # An implicit-stride parent requires tracing the slice back to its allocation.
+    # The slice type now exposes the static parent pitch to the collective deducer.
     "static_strided_slice": (_STRIDED + "        x = s\n", "", "", "tensor.slice"),
     # A direct transpose has a non-ND type the deducer rejects; a reshape hides it.
     "transpose_behind_reshape": (
@@ -444,15 +444,25 @@ _REJECTED = {
         "",
         "a DN-layout parameter 'dn'",
     ),
-    "assemble_into_slice": (_STRIDED + "        x = pl.assemble(s, inp, [0, 0])\n", _INP, "", "tensor.slice"),
+    "assemble_into_slice": (
+        _STRIDED + "        x = pl.assemble(s, inp, [0, 0])\n",
+        _INP,
+        "",
+        "a non-packed-stride tensor.slice",
+    ),
     # A kernel returns its Out argument, which here is the strided slice.
-    "kernel_out_result": (_STRIDED + "        x = self.fill(inp, s)\n", _INP, _FILL_KERNEL, "tensor.slice"),
+    "kernel_out_result": (
+        _STRIDED + "        x = self.fill(inp, s)\n",
+        _INP,
+        _FILL_KERNEL,
+        "a non-packed-stride tensor.slice",
+    ),
     # A tuple element of a kernel result is the argument returned at that position.
     "tuple_kernel_result": (
         _STRIDED + _FRESH + "        y, x = self.fill_pair(inp, f, s)\n",
         _INP,
         _PAIR_KERNEL,
-        "tensor.slice",
+        "a non-packed-stride tensor.slice",
     ),
     "submit_out_result": (
         _STRIDED
@@ -461,7 +471,7 @@ _REJECTED = {
 """,
         _INP,
         _FILL_KERNEL,
-        "tensor.slice",
+        "a non-packed-stride tensor.slice",
     ),
     "if_yield": (
         _STRIDED
@@ -496,14 +506,38 @@ _REJECTED = {
 }
 
 
+_PACKED_INPUT_ERROR = (
+    rf"input must be a packed row-major contiguous view; dim 0 has stride {2 * SIZE}, expected {SIZE}"
+)
+_REJECTED_DURING_TYPE_DEDUCTION = {
+    "static_strided_slice": _PACKED_INPUT_ERROR,
+    "behind_view": (
+        r"tensor\.view: shape reinterpret requires a packed source when the source has explicit stride"
+    ),
+    "behind_set_validshape": _PACKED_INPUT_ERROR,
+    "dn_slice_behind_nd_view": _PACKED_INPUT_ERROR,
+    "if_yield": _PACKED_INPUT_ERROR,
+    "loop_carry": _PACKED_INPUT_ERROR,
+    "zero_trip_initializer": _PACKED_INPUT_ERROR,
+}
+
+
 @pytest.mark.parametrize("case", list(_REJECTED))
 def test_operand_not_provably_row_major_is_rejected(case):
     """The kernel reads operands as dense row-major and a runtime verdict would be per rank
     (a one-sided rejection hangs the peers), so the lowering rejects any operand it cannot
     prove row-major, wherever the strided view enters."""
     body, params, kernels, op = _REJECTED[case]
+    deduction_error = _REJECTED_DURING_TYPE_DEDUCTION.get(case)
+    if deduction_error is not None:
+        # A static slice now carries its physical pitch. The producer or public
+        # collective rejects that descriptor before the lowering pass is reached.
+        with pytest.raises(InvalidOperationError, match=deduction_error):
+            _input_program(body, params, kernels)
+        return
+    program = _input_program(body, params, kernels)
     with pytest.raises(ValueError, match=_NOT_ROW_MAJOR.format(role="input", op=op)):
-        passes.lower_l2_tensor_collectives()(_input_program(body, params, kernels))
+        passes.lower_l2_tensor_collectives()(program)
 
 
 def test_slice_of_padded_stride_parameter_is_rejected_at_type_deduction():
@@ -594,7 +628,9 @@ def test_operand_carried_from_an_earlier_collective_is_traced():
     # would flag after the pass; run without it so the rejection is the operand check's.
     with (
         passes.PassContext([]),
-        pytest.raises(ValueError, match=_NOT_ROW_MAJOR.format(role="input", op="tensor.slice")),
+        pytest.raises(
+            ValueError, match=_NOT_ROW_MAJOR.format(role="input", op="a non-packed-stride tensor.slice")
+        ),
     ):
         passes.lower_l2_tensor_collectives()(Carried)
 
@@ -932,23 +968,30 @@ def test_indexed_strided_index_is_rejected():
     """The indexed kernel reads its sixth operand, `index`, as dense row-major too, so the
     check covers every kernel operand, not only the five the plain op has."""
 
-    @pl.program
-    class StridedIndex:
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self,
-            inp: pl.Tensor[[13, SIZE], pl.FP32],
-            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
-            signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
-            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            wide = pl.create_tensor([NR, 2 * MAX_RECV], dtype=pl.INT32)
-            index = pl.slice(wide, [NR, MAX_RECV], [0, 0])
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+    # The slice exposes pitch 2 * MAX_RECV during parsing, so the public
+    # collective rejects index before LowerL2TensorCollectives can run.
+    with pytest.raises(
+        InvalidOperationError,
+        match=(
+            rf"index must be a packed row-major contiguous view; dim 0 has stride "
+            rf"{2 * MAX_RECV}, expected {MAX_RECV}"
+        ),
+    ):
 
-    with pytest.raises(ValueError, match=_NOT_ROW_MAJOR.format(role="index", op="tensor.slice")):
-        passes.lower_l2_tensor_collectives()(StridedIndex)
+        @pl.program
+        class StridedIndex:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                inp: pl.Tensor[[13, SIZE], pl.FP32],
+                data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+                signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
+                counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+                recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+                wide = pl.create_tensor([NR, 2 * MAX_RECV], dtype=pl.INT32)
+                index = pl.slice(wide, [NR, MAX_RECV], [0, 0])
+                return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
 
 
 if __name__ == "__main__":

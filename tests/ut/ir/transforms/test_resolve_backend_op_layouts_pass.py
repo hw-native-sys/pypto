@@ -656,5 +656,69 @@ class Before:
         ir.assert_structural_equal(After, Expected)
 
 
+class TestDnVecLoadRepair:
+    """DN GM bytes need a natural ND load followed by a physical transpose."""
+
+    @pytest.mark.parametrize("row_offset,col_offset", [(0, 0), (8, 8)])
+    def test_load_swaps_coordinates_and_keeps_dense_result_descriptor(self, row_offset, col_offset):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                data: pl.Tensor[[64, 32], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ) -> pl.Tensor[[32, 16], pl.FP32]:
+                loaded: pl.Tile[[32, 16], pl.FP32, pl.MemorySpace.Vec, pl.TileView(stride=[16, 1])] = (
+                    pl.tile.load(
+                        data, [row_offset, col_offset], [32, 16], [32, 16], target_memory=pl.MemorySpace.Vec
+                    )
+                )
+                stored = pl.tile.store(loaded, [0, 0], out)
+                return stored
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                data: pl.Tensor[[64, 32], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
+                out: pl.Out[pl.Tensor[[32, 16], pl.FP32]],
+            ) -> pl.Tensor[[32, 16], pl.FP32]:
+                nd_source = pl.tensor.view(data, layout=pl.TensorLayout.ND)
+                natural = pl.tile.load(
+                    nd_source,
+                    [col_offset, row_offset],
+                    [16, 32],
+                    [16, 32],
+                    target_memory=pl.MemorySpace.Vec,
+                )
+                scratch = pl.tile.create([16, 32], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
+                loaded: pl.Tile[[32, 16], pl.FP32, pl.MemorySpace.Vec, pl.TileView(stride=[16, 1])] = (
+                    pl.tile.transpose(natural, 0, 1, scratch)
+                )
+                stored = pl.tile.store(loaded, [0, 0], out)
+                return stored
+
+        ir.assert_structural_equal(_run_pass(Before), Expected)
+
+    @pytest.mark.parametrize("target_memory", [pl.MemorySpace.Vec, pl.MemorySpace.Mat])
+    def test_partial_vec_and_mat_loads_keep_existing_lowering(self, target_memory):
+        """This bounded repair does not reinterpret partial or Mat layouts."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def repro(
+                self,
+                data: pl.Tensor[[64, 32], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
+            ):
+                loaded = pl.tile.load(  # noqa: F841
+                    data, [0, 0], [32, 16], [16, 16], target_memory=target_memory
+                )
+
+        ir.assert_structural_equal(_run_pass(Before), Before)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

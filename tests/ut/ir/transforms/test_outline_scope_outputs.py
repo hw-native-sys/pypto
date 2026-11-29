@@ -12,6 +12,8 @@
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.ir.printer import python_print
+from pypto.language.parser.text_parser import parse as text_parse
 
 
 def test_nested_scope_propagates_external_use():
@@ -154,6 +156,262 @@ def test_live_write_alias_remains_an_output():
 
     after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
     ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+
+
+def _outline_layout_output(before, expected, use_submit):
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    # Expected already declares distinct SSA bindings, including the symbols in
+    # parameter and return descriptors. Keep that contract independent of passes.
+    ir.assert_structural_equal(after, expected)
+    kernel = after.get_function("layout_kernel")
+    main = after.get_function("main")
+    assert kernel is not None and main is not None
+    calls = [
+        stmt.value
+        for stmt in ir.flatten_to_stmts(main.body)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, (ir.Call, ir.Submit))
+        and stmt.value.op.name == kernel.name
+    ]
+    assert len(calls) == 1
+    assert isinstance(calls[0], ir.Submit) == use_submit
+    assert "__FREE_VAR" not in python_print(after, format=False)
+    return kernel, main, calls[0]
+
+
+def _layout_symbols(ty):
+    assert isinstance(ty, ir.TensorType)
+    view = ty.tensor_view
+    assert view is not None
+    variables: set[int] = set()
+
+    class CollectLayoutVars(ir.IRVisitor):
+        def visit_var(self, op):
+            variables.add(op.unique_id)
+
+        def visit_iter_arg(self, op):
+            variables.add(op.unique_id)
+
+    collector = CollectLayoutVars()
+    for expr in [*view.stride, *view.valid_shape]:
+        collector.visit_expr(expr)
+    return variables
+
+
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"], ids=["call", "submit"])
+@pytest.mark.parametrize(
+    "metadata",
+    ["stride=[W, 1]", "valid_shape=[8, W]"],
+    ids=["stride-only", "valid-shape-only"],
+)
+def test_outlined_output_captures_layout_only_symbol(scope_suffix, metadata):
+    """A fixed logical shape cannot bind a symbol that appears only in its layout."""
+    # An alias preserves the partial valid region. A fixed-size store could
+    # grow an unknown valid width, obscuring the type-only capture contract.
+    before = text_parse(f"""
+W = pl.dynamic("W")
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        source: pl.Tensor[[8, W], pl.FP32],
+        work: pl.Tensor[[8, 256], pl.FP32, pl.TensorView({metadata})],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="layout_kernel"){scope_suffix}:
+            result = work
+        return result
+""")
+    assert isinstance(before, ir.Program)
+    dispatch = (
+        "result, tid = pl.submit(self.layout_kernel, W, work)"
+        if scope_suffix
+        else "result = self.layout_kernel(W, work)"
+    )
+    expected = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program(strict_ssa=True)
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def layout_kernel(
+        self, W: pl.Scalar[pl.INDEX],
+        work: pl.Tensor[[8, 256], pl.FP32, pl.TensorView({metadata})],
+    ) -> pl.Tensor[[8, 256], pl.FP32, pl.TensorView({metadata})]:
+        result = work
+        return work
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        source: pl.Tensor[[8, W], pl.FP32],
+        work: pl.Tensor[[8, 256], pl.FP32, pl.TensorView({metadata})],
+    ):
+        {dispatch}
+        return result
+""")
+
+    kernel, main, call = _outline_layout_output(before, expected, bool(scope_suffix))
+    # The unused source supplies W at the caller; it need not become a tensor
+    # argument to the outlined kernel. Its extent travels as an ordinary scalar.
+    assert len(kernel.params) == 2
+    assert isinstance(kernel.params[0].type, ir.ScalarType)
+    source_type = main.params[0].type
+    assert isinstance(source_type, ir.TensorType)
+    source_width = source_type.shape[1]
+    assert isinstance(source_width, ir.Var)
+    assert call.args[0].same_as(source_width)
+    callee_symbols = {kernel.params[0].unique_id}
+    assert _layout_symbols(kernel.params[1].type) == callee_symbols
+    assert _layout_symbols(kernel.return_types[0]) == callee_symbols
+    result_type = call.type.types[0] if isinstance(call.type, ir.TupleType) else call.type
+    assert _layout_symbols(result_type) == {source_width.unique_id}
+
+
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"], ids=["call", "submit"])
+def test_outlined_slice_output_keeps_parent_pitch_binding(scope_suffix):
+    """A real slice keeps W in its pitch after its logical width becomes 256."""
+    before = text_parse(f"""
+W = pl.dynamic("W")
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, source: pl.Tensor[[8, W], pl.FP32]):
+        view = pl.tensor.slice(source, [8, 256], [0, 0])
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="layout_kernel"){scope_suffix}:
+            value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
+            view = pl.store(value, [1, 0], view)
+        return view
+""")
+    assert isinstance(before, ir.Program)
+    dispatch = (
+        "result, tid = pl.submit(self.layout_kernel, W, view)"
+        if scope_suffix
+        else "result = self.layout_kernel(W, view)"
+    )
+    expected = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program(strict_ssa=True)
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def layout_kernel(
+        self, W: pl.Scalar[pl.INDEX],
+        view: pl.Out[pl.Tensor[[8, 256], pl.FP32, pl.TensorView(stride=[W, 1])]],
+    ) -> pl.Tensor[[8, 256], pl.FP32, pl.TensorView(stride=[W, 1])]:
+        value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
+        updated = pl.store(value, [1, 0], view)
+        stored = updated
+        return view
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, source: pl.Tensor[[8, W], pl.FP32]):
+        view = pl.tensor.slice(source, [8, 256], [0, 0])
+        {dispatch}
+        return result
+""")
+
+    kernel, main, call = _outline_layout_output(before, expected, bool(scope_suffix))
+    assert len(kernel.params) == 2
+    assert isinstance(kernel.params[0].type, ir.ScalarType)
+    tensor_type = kernel.params[1].type
+    assert isinstance(tensor_type, ir.TensorType)
+    assert [dim.value for dim in tensor_type.shape if isinstance(dim, ir.ConstInt)] == [8, 256]
+    assert _layout_symbols(tensor_type) == {kernel.params[0].unique_id}
+    source_type = main.params[0].type
+    assert isinstance(source_type, ir.TensorType)
+    source_width = source_type.shape[1]
+    assert isinstance(source_width, ir.Var)
+    assert call.args[0].same_as(source_width)
+    result_type = call.type.types[0] if isinstance(call.type, ir.TupleType) else call.type
+    assert _layout_symbols(result_type) == {source_width.unique_id}
+
+
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"], ids=["call", "submit"])
+def test_outlined_layout_output_closes_tensor_dim_dependency(scope_suffix):
+    """A tensor used only by a stride must precede the parameter that names it."""
+    before = text_parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        state: pl.Tensor[[512], pl.INT32],
+        work: pl.Tensor[
+            [8, 256], pl.FP32,
+            pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])
+        ],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="layout_kernel"){scope_suffix}:
+            value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
+            work = pl.store(value, [1, 0], work)
+        return work
+""")
+    assert isinstance(before, ir.Program)
+    dispatch = (
+        "result, tid = pl.submit(self.layout_kernel, state, work)"
+        if scope_suffix
+        else "result = self.layout_kernel(state, work)"
+    )
+    expected = pl.parse_program(f"""
+@pl.program(strict_ssa=True)
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def layout_kernel(
+        self,
+        state: pl.Tensor[[512], pl.INT32],
+        work: pl.Out[pl.Tensor[
+            [8, 256], pl.FP32,
+            pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])
+        ]],
+    ) -> pl.Tensor[
+        [8, 256], pl.FP32,
+        pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])
+    ]:
+        value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
+        updated = pl.store(value, [1, 0], work)
+        stored = updated
+        return work
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        state: pl.Tensor[[512], pl.INT32],
+        work: pl.Tensor[
+            [8, 256], pl.FP32,
+            pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])
+        ],
+    ):
+        {dispatch}
+        return result
+""")
+
+    kernel, main, call = _outline_layout_output(before, expected, bool(scope_suffix))
+    assert len(kernel.params) == 2
+    assert kernel.params[0].name_hint.startswith("state")
+    assert call.args[0].same_as(main.params[0])
+    callee_symbols = {kernel.params[0].unique_id}
+    assert _layout_symbols(kernel.params[1].type) == callee_symbols
+    assert _layout_symbols(kernel.return_types[0]) == callee_symbols
+    result_type = call.type.types[0] if isinstance(call.type, ir.TupleType) else call.type
+    assert _layout_symbols(result_type) == {main.params[0].unique_id}
+
+
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"], ids=["call", "submit"])
+def test_outlined_layout_symbol_requires_caller_binding(scope_suffix):
+    """A stride is not an extra descriptor channel for an unbound symbol."""
+    before = text_parse(f"""
+W = pl.dynamic("W")
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, work: pl.Tensor[[8, 256], pl.FP32, pl.TensorView(stride=[W, 1])]
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="layout_kernel"){scope_suffix}:
+            value = pl.load(work, [1, 0], [1, 16])
+""")
+    assert isinstance(before, ir.Program)
+    with pytest.raises(ValueError, match="no caller-side runtime binding"):
+        passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
 
 
 if __name__ == "__main__":

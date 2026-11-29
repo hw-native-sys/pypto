@@ -14,6 +14,8 @@
 
 本 Pass 是 **后端驱动** 的：被约束的 op 集合及其逐输入要求来自每个 op 的 `BackendOpRegistryEntry`（参见 `pto_ops_elementwise.cpp` 中的 `set_input_layout` / `set_output_layout`）。Pass 自身保持后端无关——新增一个被约束的 op 只需登记它的 layout spec，无需修改本 Pass。
 
+在上述使用点修复之前，本 pass 还会规范化从连续 DN 张量加载到 row-major Vec tile 的完整有效、静态二维 FP32 窗口：先将同一段源存储视为对应的 ND 张量，交换加载偏移和窗口的两个轴，再用带显式临时缓冲区的 `tile.transpose` 恢复所需的逻辑 tile。源张量继承的物理步长仍被保留。同形状 Vec `tile.move` 不执行这次物理转置，不能代替它。
+
 **前置要求**：
 
 - 在 `FlattenTileNdTo2D` 之后运行（假定 tile op 已为 2-D）。

@@ -79,15 +79,9 @@ void VisitShapeVars(const ExprPtr& root, std::unordered_set<const Expr*>& seen, 
   }
 }
 
-/// The extent ``assign``'s ``tensor.dim`` read already names, or null when the
-/// read is a genuine runtime read that must stay.
-///
-/// Mirrors ``ASTParser._fold_tensor_dim``: keep the two in step, since a shape
-/// this folds but the parser does not (or vice versa) is exactly the print/parse
-/// divergence the fold exists to prevent.
-ExprPtr FoldedDimExtent(const AssignStmtPtr& assign, const std::unordered_set<const Var*>& symbols,
-                        bool fold_constants) {
-  auto call = As<Call>(assign->value_);
+/// The physical extent selected by a literal tensor.dim axis. This only reads
+/// the operand's declared geometry; it never walks or rewrites its type.
+ExprPtr TensorDimExtent(const CallPtr& call) {
   if (!call || !IsOp(call, "tensor.dim") || call->args_.size() != 2) return nullptr;
   auto axis_const = As<ConstInt>(call->args_[1]);
   if (!axis_const) return nullptr;  // Runtime axis — not foldable.
@@ -98,10 +92,18 @@ ExprPtr FoldedDimExtent(const AssignStmtPtr& assign, const std::unordered_set<co
   if (axis < 0) axis += rank;
   // An out-of-range axis is the op's error to raise, not ours to fold.
   if (axis < 0 || axis >= rank) return nullptr;
-  const auto& extent = tensor_type->shape_[axis];
-  // Substitution can turn a helper's dynamic placeholder into a static actual
-  // extent. This value is equally safe to use in the cloned body's shapes.
-  if (fold_constants && As<ConstInt>(extent)) return extent;
+  return tensor_type->shape_[axis];
+}
+
+/// Keep signature-symbol folding aligned with ASTParser._fold_tensor_dim so
+/// print/parse preserves the same runtime dimension identity.
+ExprPtr FoldedDimExtent(const AssignStmtPtr& assign, const std::unordered_set<const Var*>& symbols,
+                        bool fold_constants) {
+  auto call = As<Call>(assign->value_);
+  if (fold_constants) {
+    if (auto constant = FoldConstantTensorDim(call)) return constant;
+  }
+  auto extent = TensorDimExtent(call);
   auto sym = AsVarLike(extent);
   // Only a symbol this signature declares: a local scalar in the shape may since
   // have been reassigned, so it is left alone.
@@ -199,6 +201,11 @@ class DimReadFolder : public IRMutator {
 };
 
 }  // namespace
+
+ExprPtr FoldConstantTensorDim(const CallPtr& call) {
+  auto extent = TensorDimExtent(call);
+  return As<ConstInt>(extent) ? extent : nullptr;
+}
 
 /// Establish the Orchestration normal form: a param's declared extent *is* its
 /// runtime extent, so a ``tensor.dim`` read of it mints a second IR name for one

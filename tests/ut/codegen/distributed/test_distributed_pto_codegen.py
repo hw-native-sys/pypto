@@ -84,7 +84,7 @@ def _generate_mlir_a5(program_cls) -> str:
         backend.set_backend_type(BackendType.Ascend910)
 
 
-def _generate_outlined_waiter_mlir(program_cls) -> str:
+def _lower_outlined_waiter(program_cls) -> ir.Program:
     """Run production waiter outlining before the fully instrumented pipeline.
 
     Default orders hierarchy outlining before InCore outlining.  These focused
@@ -95,7 +95,11 @@ def _generate_outlined_waiter_mlir(program_cls) -> str:
     """
     outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(program_cls))
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
-    optimized = pm.run_passes(outlined)
+    return pm.run_passes(outlined)
+
+
+def _generate_outlined_waiter_mlir(program_cls) -> str:
+    optimized = _lower_outlined_waiter(program_cls)
     incore = [
         func
         for func in optimized.functions.values()
@@ -281,13 +285,14 @@ def test_defer_wait_zero_extends_unsigned_expected_before_runtime_range_check():
 
 def test_defer_wait_guards_dynamic_offsets_against_runtime_valid_shape():
     """Each dynamic coordinate is checked against zero and the logical valid extent."""
-    valid_rows = pl.dynamic("DEFER_VALID_ROWS")
+    valid_rows = pl.dynamic("valid_rows")
 
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
+            valid_rows: pl.Scalar[pl.INDEX],
             signal: pld.DistributedTensor[
                 [8, 4],
                 pl.INT32,
@@ -302,16 +307,50 @@ def test_defer_wait_guards_dynamic_offsets_against_runtime_valid_shape():
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="kernel"):
                 pld.system.defer_wait(signal, offsets=[row, 0], expected=1, cmp=pld.WaitCmp.Ge)
 
-    # A type-only DynVar currently has no module-level declaration in printed
-    # IR, so use the normal structural verifier without RoundtripInstrument.
+    # ChipTensor has no valid-extent field. The caller must supply this bound
+    # explicitly, and outlining must pass that same scalar to the waiter.
     ctx = _core_passes.PassContext(
         [_core_passes.VerificationInstrument(_core_passes.VerificationMode.BEFORE_AND_AFTER)]
     )
     with ctx:
-        kernel = _split_module(_generate_outlined_waiter_mlir(P))["kernel"]
+        optimized = _lower_outlined_waiter(P)
+        main = optimized.get_function("main")
+        waiter = optimized.get_function("kernel")
+        assert main is not None and waiter is not None
+        caller_extent = main.params[0]
+        assert isinstance(caller_extent.type, ir.ScalarType)
+        assert caller_extent.type.dtype == pl.INDEX
+
+        class WaiterCalls(ir.IRVisitor):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def visit_call(self, op):
+                if isinstance(op.op, ir.GlobalVar) and op.op.name == "kernel":
+                    self.calls.append(op)
+                super().visit_call(op)
+
+        calls = WaiterCalls()
+        calls.visit_function(main)
+        assert len(calls.calls) == 1
+        extent_index = next(
+            index
+            for index, param in enumerate(waiter.params)
+            if isinstance(param.type, ir.ScalarType) and param.type.dtype == pl.INDEX
+        )
+        assert calls.calls[0].args[extent_index].same_as(caller_extent)
+        signal_param = next(param for param in waiter.params if isinstance(param.type, ir.TensorType))
+        signal_type = signal_param.type
+        assert isinstance(signal_type, ir.TensorType)
+        signal_view = signal_type.tensor_view
+        assert signal_view is not None
+        assert signal_view.valid_shape[0].same_as(waiter.params[extent_index])
+        waiter_program = ir.Program([waiter], waiter.name, optimized.span)
+        kernel = _split_module(codegen.PTOCodegen().generate(waiter_program))["kernel"]
     assert re.search(r"arith\.cmpi slt, %[A-Za-z0-9_.$]+, %c0_index : index", kernel)
-    # The type-only valid_shape symbol is materialized as a dynamic index
-    # parameter; the upper-bound check must use it instead of physical shape 8.
+    # The explicit valid extent is a dynamic index parameter; the upper-bound
+    # check must use it instead of physical shape 8.
     assert re.search(r"arith\.cmpi sge, %[A-Za-z0-9_.$]+, %arg1 : index", kernel)
     assert "arith.select" in kernel and "%cn1_index" in kernel
 

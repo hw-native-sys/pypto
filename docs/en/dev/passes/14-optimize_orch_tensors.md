@@ -74,9 +74,13 @@ Refined output view types propagate through store results, local aliases, tuple 
 
 **Problem**: When orchestration passes a sliced tensor (`tensor.slice`) as an `In` argument to an InCore function, the InCore function's parameter has contiguous strides (computed from its own shape), not the parent tensor's strides. This causes incorrect memory access when the slice is a non-contiguous view of the parent.
 
-**Solution**: Analyze `tensor.slice(parent, size, offset)` patterns in orchestration. When a slice result is passed as an `In` argument to an InCore call, attach the parent tensor's shape-derived strides via `TensorView` on the InCore function's `In` param type, so `tile.load` uses the correct memory layout.
+**Solution**: Resolve the actual argument's physical storage through orchestration views and aliases. For InCore `In` and `InOut` parameters, both ordinary calls and `Submit` validate explicit layout contracts. Implicit packed ND/DN layouts use the callee's own dimensions only when each invocation agrees with the runtime wrapper's dimension sources. The wrapper uses an explicit scalar parameter when supplied; otherwise it selects the first invertible tensor-shape source in parameter order, including `Out` parameters. Other layouts require one static physical layout shared by all callers. Conflicts are diagnosed instead of discarding stride information.
+
+Same-rank rectangular ND/DN slices establish their effective parent strides before outlining; packed results may retain the implicit canonical representation. Inline expansion re-deduces dependent tensor result types, and outlining captures existing runtime values needed by shape, stride, and valid-shape expressions. Strides do not provide new dimension bindings. Thus `reshape(backing[:4, :], [32, 4096])` and `backing[:, :4096]`, for packed `backing: [32, 32768]`, have row pitches `4096` and `32768`. Automatic outlining and deduplication can distinguish these layouts while still sharing equal layouts.
 
 Refined input view types also propagate through local aliases, tuple construction, and tuple projections, so subsequent uses retain the parent strides and assignments remain type-symmetric.
+
+An unconstrained packed ND `Out`/`InOut` writeback from an InCore producer may retain its typed static packed pitch when caller-side shape and stride facts do not contradict it. This applies to the returned alias only. Symbolic pitches and aliases participating in caller or loop constraints retain the actual storage analysis.
 
 Explicit AIV callees also receive physical strides for sliced `In`, `InOut`, and
 caller-supplied `Out` arguments, including `Submit` calls. Analysis follows nested
@@ -84,12 +88,16 @@ slices, aliases (including host `tensor.write`, `tensor.assemble`, and `tensor.e
 nested tuple projections, returned parameter writebacks, and explicit
 dropped axes. Both literal and tuple-valued slice shapes are accepted. Distributed
 tensor parameters retain their kind and window-buffer identity. Non-inlined Graph
-parameters receive storage metadata from their first caller; subsequent callers
-constrain the same records. Cached return storage preserves views created inside
-Graph helpers without rescanning their bodies. Graph-to-AIV forwarding and returned
-views therefore enforce consistent physical strides across callers. Forwarded tuples
-follow the declared return slots, and slice provenance from later callers reaches
-previously analyzed consumers. Parameter
+parameters combine storage constraints from all callers. Parameters proved to have
+packed ND storage retain the helper's own dimensions rather than adopting the first
+caller's numeric pitch. Common dimension bindings are established after all callers
+have been analyzed. Return propagation follows declared return slots when a result
+is proven to alias a parameter, including `Out`/`InOut` writebacks and tuple projections.
+Each such result resolves to the current call's supplied storage or to `Submit`'s
+allocated `Out` storage. Graph-to-AIV forwarding of these parameter aliases is checked
+for layout consistency across callers. General specialization of computed views
+returned by retained Graph helpers is outside this contract. Slice provenance from
+later callers reaches previously analyzed consumers. Parameter
 references in function attributes (including external return contracts) are remapped
 with the refined parameters. The analysis preserves the
 parent's ND/DN layout and strides rather than recomputing them from the window's
@@ -98,8 +106,7 @@ the resolved layout to ND, matching slice type deduction; dropping only leading
 axes preserves DN. Metadata-only transpose and view operations derive storage from
 their source, including non-trailing axis swaps. Shape/dtype reinterprets must
 meet the operator's packed-storage contract after slice strides are resolved.
-In orchestration, the additional reshape constraint is checked only when its result reaches an AIV
-operand; unrelated InCore and unused reshape paths retain their existing behavior.
+In orchestration, the resolved packed-storage constraint is checked when a reshape result reaches an InCore or AIV operand; unused reshape paths retain their existing behavior.
 Refined types propagate through AIV For/While carries (including nested tuples), loop results, matching branch joins, and SIMT launch arguments and their
 SSA results. Metadata views inside AIV bodies and result-alias operations re-deduce their result types from the refined
 arguments while preserving call attributes. Loop backedges and branch yields must agree with the refined storage

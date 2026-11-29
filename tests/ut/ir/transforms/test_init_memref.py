@@ -766,9 +766,15 @@ class TestSliceView:
                 if isinstance(op.value, ir.Call) and op.value.op.name == ir.get_op("tensor.slice").name:
                     tensor = op.var.type
                     assert isinstance(tensor, ir.TensorType) and tensor.memref is not None
-                    assert tensor.tensor_view is not None
                     refs.append(tensor.memref)
-                    strides.append([cast(ir.ConstInt, axis).value for axis in tensor.tensor_view.stride])
+                    view = tensor.tensor_view
+                    if view is None:
+                        # Dropping the row axis leaves a packed 1D view whose
+                        # unit stride is implicit in its canonical type.
+                        assert len(tensor.shape) == 1
+                        strides.append([1])
+                    else:
+                        strides.append([cast(ir.ConstInt, axis).value for axis in view.stride])
                 super().visit_assign_stmt(op)
 
         Slices().visit_stmt(func.body)

@@ -34,6 +34,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -296,9 +297,22 @@ TypePtr DeduceTensorSliceType(const std::vector<ExprPtr>& args,
   const TensorLayout result_layout = trailing_plane_intact ? source_layout : TensorLayout::ND;
 
   std::vector<ExprPtr> result_strides;
-  if (const auto& view = tensor_type->tensor_view_;
-      view && HasRectangularSliceStrides(tensor_type, full_shape.size(), offsets.size())) {
-    result_strides = ApplyDropDims(view->stride, drop_dims);
+  const bool rectangular = full_shape.size() == source_rank && offsets.size() == source_rank;
+  if (rectangular && (source_layout == TensorLayout::ND || source_layout == TensorLayout::DN)) {
+    // A rectangle retains its parent's physical pitch, including when the
+    // parent spells packed storage implicitly. Recomputing from the window's
+    // narrower shape would describe different bytes before kernel outlining.
+    const auto& source_view = tensor_type->tensor_view_;
+    const auto parent_strides =
+        source_view && !source_view->stride.empty()
+            ? source_view->stride
+            : tensor_view_semantics::BuildLogicalStridesFromLayout(tensor_type->shape_, source_layout);
+    result_strides = ApplyDropDims(parent_strides, drop_dims);
+    // Packed slabs and no-op views need no explicit stride. Keep their compact
+    // type spelling so equivalent dynamic packed kernels can still be shared.
+    const auto packed_strides =
+        tensor_view_semantics::BuildLogicalStridesFromLayout(new_shape, result_layout);
+    if (AreExprVectorsEqual(result_strides, packed_strides)) result_strides.clear();
   }
   std::optional<TensorView> result_tv;
   if (!result_strides.empty() || result_layout != TensorLayout::ND ||

@@ -40,6 +40,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/call_shape_binding.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -2354,7 +2355,8 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
   if (return_types.empty() && !validate_inline_tiles) return return_types;
   const auto scalar_views = CollectScalarTileViewExprs(callee_params, args, scalar_args);
   if (is_inline) RefineScalarTileViewBindings(scalar_views, scalar_args, var_map, constraints);
-  if (var_map.empty()) return return_types;
+  // Even static shapes can retain tensor.dim(formal) in return metadata, so
+  // an empty dimension map does not imply that the return types are caller-bound.
 
   var_collectors::VarDefUseCollector strict_vars;
   if (is_inline) {
@@ -2443,10 +2445,25 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
     }
   }
 
+  // Preserve transitive dimension substitution (A -> 2*B, B -> 16), while
+  // keeping formal tensor identities intact through their embedded types.
+  // Then replace tensor operands once, without reapplying callee bindings inside
+  // caller arguments. Merging the stages would either leave B unresolved or
+  // freshen a caller tensor. This is alpha-renaming, not inference from strides.
+  CallShapeMap tensor_args;
+  for (size_t i = 0; i < callee_params.size(); ++i) {
+    const auto& param = callee_params[i];
+    if (!param || !args[i] || !AsTensorTypeLike(param->GetType()) || !AsTensorTypeLike(args[i]->GetType())) {
+      continue;
+    }
+    var_map.emplace(param.get(), param);
+    tensor_args.emplace(param.get(), args[i]);
+  }
+  CallShapeInstantiation tensor_instantiation(std::move(tensor_args));
   std::vector<TypePtr> result;
   result.reserve(return_types.size());
   for (const auto& rt : return_types) {
-    result.push_back(SubstituteCallReturnType(rt, var_map));
+    result.push_back(tensor_instantiation.InstantiateType(SubstituteCallReturnType(rt, var_map)));
   }
   return result;
 }

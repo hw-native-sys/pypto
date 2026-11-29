@@ -950,5 +950,105 @@ class Prog:
     assert valid_rows.value == 16
 
 
+def _return_tensor_dim_source(ty, field):
+    assert isinstance(ty, ir.TensorType)
+    if field == "shape":
+        expr = ty.shape[0]
+    else:
+        view = ty.tensor_view
+        assert view is not None
+        expr = view.stride[0] if field == "stride" else view.valid_shape[0]
+    assert isinstance(expr, ir.Call)
+    assert expr.op.name == ir.get_op("tensor.dim").name
+    return expr.args[0]
+
+
+@pytest.mark.parametrize("symbolic_shape", [False, True], ids=["static-shape", "shape-binding"])
+@pytest.mark.parametrize("field", ["shape", "stride", "valid_shape"])
+def test_return_tensor_dim_rebinds_operand_without_freshening_actual(field, symbolic_shape):
+    """Dimension substitution and operand alpha-renaming must retain the caller's tensor identity."""
+    span = ir.Span.unknown()
+    extent = 512 if field == "stride" else 16
+    symbol = ir.Var("N", ir.ScalarType(pl.INDEX), span)
+    formal = ir.Var("state", ir.TensorType([symbol if symbolic_shape else extent], pl.INT32), span)
+    actual = ir.Var("caller_state", ir.TensorType([extent], pl.INT32), span)
+    read = ir.op.tensor.dim(formal, 0)
+    rows: ir.Expr | int = symbol if symbolic_shape else 32
+    if field == "shape":
+        rows = read
+    shape = [rows, 64]
+    view = ir.TensorView(
+        stride=[read, 1] if field == "stride" else [],
+        layout=ir.TensorLayout.ND,
+        valid_shape=[read, 64] if field == "valid_shape" else [],
+    )
+    return_type = ir.TensorType(shape, pl.FP32, tensor_view=view)
+
+    (deduced,) = ir.deduce_call_return_type([formal], [actual], [return_type])
+
+    assert _return_tensor_dim_source(deduced, field).same_as(actual)
+    assert read.args[0].same_as(formal)
+    if symbolic_shape and field != "shape":
+        assert isinstance(deduced, ir.TensorType)
+        assert isinstance(deduced.shape[0], ir.ConstInt)
+        assert deduced.shape[0].value == extent
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_call_and_submit_return_layout_references_caller_tensor(submit):
+    """Static extents still require rebinding tensor.dim operands before result tuple packing."""
+    dispatch = "pl.submit(self.kernel, caller_state, work)" if submit else "self.kernel(caller_state, work)"
+    program = pl.parse_program(f"""
+@pl.program
+class Prog:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        state: pl.Tensor[[512], pl.INT32],
+        work: pl.Tensor[[8, 256], pl.FP32,
+                        pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])],
+    ) -> pl.Tensor[[8, 256], pl.FP32,
+                   pl.TensorView(stride=[pl.tensor.dim(state, 0), 1])]:
+        return work
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        caller_state: pl.Tensor[[512], pl.INT32],
+        work: pl.Tensor[[8, 256], pl.FP32,
+                        pl.TensorView(stride=[pl.tensor.dim(caller_state, 0), 1])],
+    ):
+        result = {dispatch}
+        return result
+""")
+    main = program.get_function("main")
+    kernel = program.get_function("kernel")
+    assert main is not None and kernel is not None
+    calls: list[ir.Call | ir.Submit] = []
+
+    class CollectCalls(ir.IRVisitor):
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                calls.append(op)
+            super().visit_call(op)
+
+        def visit_submit(self, op):
+            calls.append(op)
+            super().visit_submit(op)
+
+    CollectCalls().visit_stmt(main.body)
+    assert len(calls) == 1
+    assert isinstance(calls[0], ir.Submit) == submit
+    result_type = calls[0].type
+    if submit:
+        assert isinstance(result_type, ir.TupleType)
+        assert len(result_type.types) == 2
+        result_type = result_type.types[0]
+    source = _return_tensor_dim_source(result_type, "stride")
+    assert source.same_as(main.params[0])
+    assert not source.same_as(kernel.params[0])
+    _assert_roundtrips(program)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

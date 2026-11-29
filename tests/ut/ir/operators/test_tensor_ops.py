@@ -2913,6 +2913,12 @@ def test_tensor_slice_keeps_nz_layout():
     call = ir.op.tensor.slice(_view_var([512, 256], ir.TensorLayout.NZ), [256, 128], [0, 0])
 
     assert _layout_of(call) == ir.TensorLayout.NZ
+    result_type = call.type
+    assert isinstance(result_type, ir.TensorType)
+    view = result_type.tensor_view
+    assert view is not None
+    # Blocked-layout legalization supplies NZ strides later.
+    assert list(view.stride) == []
 
 
 def test_tensor_slice_keeps_layout_when_only_leading_axes_are_dropped():
@@ -2979,7 +2985,7 @@ def test_tensor_slice_drop_dims_rejects_rank_zero_result():
 
 
 def test_tensor_slice_empty_drop_dims_is_backward_compatible():
-    """drop_dims=None / [] keeps the legacy 3-arg result type (no tensor_view)."""
+    """drop_dims=None / [] retain the same 3-arg call and physical window layout."""
     span = ir.Span.unknown()
     tensor_var = ir.Var("t", ir.TensorType([64, 64], DataType.FP32), span)
     call_none = ir.op.tensor.slice(tensor_var, [8, 16], [0, 0])
@@ -2988,8 +2994,11 @@ def test_tensor_slice_empty_drop_dims_is_backward_compatible():
         assert len(call.args) == 3
         result_type = call.type
         assert isinstance(result_type, ir.TensorType)
-        assert result_type.tensor_view is None
+        # Empty drop_dims does not repack the narrowed columns to pitch 16.
+        assert result_type.tensor_view is not None
+        assert _const_int_values(result_type.tensor_view.stride) == [64, 1]
         assert [d.value for d in result_type.shape if isinstance(d, ir.ConstInt)] == [8, 16]
+    ir.assert_structural_equal(call_none.type, call_empty.type)
 
 
 def test_tensor_slice_drop_dims_print_parse_roundtrip():
@@ -3044,11 +3053,14 @@ def test_tensor_slice_default_pad_is_null():
     """tensor.slice without pad_value defaults to PadValue.null (backward compat)."""
     tensor_var = _make_slice_tensor_var()
 
-    # No tensor_view created when both valid_shape and pad_value are absent.
+    # Narrowed columns retain the parent's pitch even without padding metadata.
     call = tensor.slice(tensor_var, [8, 16], [0, 0])
     result_type = call.type
     assert isinstance(result_type, ir.TensorType)
-    assert result_type.tensor_view is None
+    assert result_type.tensor_view is not None
+    assert _const_int_values(result_type.tensor_view.stride) == [32, 1]
+    assert list(result_type.tensor_view.valid_shape) == []
+    assert result_type.tensor_view.pad == ir.PadValue.null
 
     # With only valid_shape provided, tensor_view is present and pad defaults to null.
     call_vs = tensor.slice(tensor_var, [8, 16], [0, 0], valid_shape=[8, 4])
@@ -3147,8 +3159,11 @@ def test_tensor_slice_full_source_stays_fully_valid():
 
     result_type = call.type
     assert isinstance(result_type, ir.TensorType)
-    # Full validity is the redundant encoding, so the view collapses away.
-    assert result_type.tensor_view is None
+    # Full validity is redundant, but the narrowed window still has pitch 64.
+    assert result_type.tensor_view is not None
+    assert _const_int_values(result_type.tensor_view.stride) == [64, 1]
+    assert list(result_type.tensor_view.valid_shape) == []
+    assert result_type.tensor_view.pad == ir.PadValue.null
 
 
 def test_tensor_slice_partial_source_narrows_result():
@@ -3315,15 +3330,20 @@ def test_tensor_slice_clamp_narrows_at_the_col_edge():
 
 
 def test_tensor_slice_clamp_is_a_no_op_for_an_in_bounds_window():
-    """Clamping an in-bounds window changes nothing."""
+    """Clamping an in-bounds window changes neither validity nor physical pitch."""
     span = ir.Span.unknown()
     tensor_var = ir.Var("t", ir.TensorType([64, 64], DataType.FP32), span)
 
     call = ir.op.tensor.slice(tensor_var, [16, 32], [8, 0], clamp=True)
+    unclamped = ir.op.tensor.slice(tensor_var, [16, 32], [8, 0])
 
     result_type = call.type
     assert isinstance(result_type, ir.TensorType)
-    assert result_type.tensor_view is None
+    assert result_type.tensor_view is not None
+    assert _const_int_values(result_type.tensor_view.stride) == [64, 1]
+    assert list(result_type.tensor_view.valid_shape) == []
+    assert result_type.tensor_view.pad == ir.PadValue.null
+    ir.assert_structural_equal(result_type, unclamped.type)
 
 
 def test_tensor_slice_drop_dims_allowed_when_axis_stays_fully_valid():

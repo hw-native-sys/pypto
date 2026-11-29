@@ -224,9 +224,8 @@ class DynOrchTransposeAddTestCase(PTOTestCase):
     swap of shape/raw_shape/offset), and forwards the resulting ``[cols, rows]`` views to
     a 2D InCore add kernel.
 
-    Because ``Tensor::transpose`` only swaps metadata and the kernel performs an
-    element-wise add (which is layout-agnostic at the byte level), the bit pattern of
-    ``c`` equals the bit pattern of ``a + b`` re-laid out to ``[cols, rows]``.
+    Distinct values at every input position require the kernel to honor the DN
+    input views and produce the logical transposed sum in packed ND output.
     """
 
     __test__ = False
@@ -245,25 +244,28 @@ class DynOrchTransposeAddTestCase(PTOTestCase):
         return f"dyn_orch_transpose_add_{self._rows}x{self._cols}"
 
     def define_tensors(self) -> list[TensorSpec]:
+        a = torch.arange(self._rows * self._cols, dtype=torch.float32).reshape(self._rows, self._cols)
         return [
-            TensorSpec("a", [self._rows, self._cols], DataType.FP32, init_value=2.0),
-            TensorSpec("b", [self._rows, self._cols], DataType.FP32, init_value=3.0),
+            TensorSpec("a", [self._rows, self._cols], DataType.FP32, init_value=a),
+            TensorSpec("b", [self._rows, self._cols], DataType.FP32, init_value=3 * a + 7),
             TensorSpec("c", [self._cols, self._rows], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:
         rows = self._rows
         cols = self._cols
+        KM = pl.dynamic("KM")
+        KN = pl.dynamic("KN")
 
         @pl.program
         class DynOrchTransposeAddProgram:
             @pl.function(type=pl.FunctionType.InCore)
             def add_kernel(
                 self,
-                a: pl.Tensor[[M, N], pl.FP32],
-                b: pl.Tensor[[M, N], pl.FP32],
-                c: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-            ) -> pl.Tensor[[M, N], pl.FP32]:
+                a: pl.Tensor[[KM, KN], pl.FP32],
+                b: pl.Tensor[[KM, KN], pl.FP32],
+                c: pl.Out[pl.Tensor[[KM, KN], pl.FP32]],
+            ) -> pl.Tensor[[KM, KN], pl.FP32]:
                 """Add two dynamic-shape 2D tiles element-wise."""
                 a_tile = pl.load(a, [0, 0], [cols, rows], target_memory=pl.MemorySpace.Vec)
                 b_tile = pl.load(b, [0, 0], [cols, rows])
@@ -276,18 +278,17 @@ class DynOrchTransposeAddTestCase(PTOTestCase):
                 self,
                 a: pl.Tensor[[M, N], pl.FP32],
                 b: pl.Tensor[[M, N], pl.FP32],
-                c: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-            ) -> pl.Tensor[[M, N], pl.FP32]:
-                a_t: pl.Tensor[[cols, rows], pl.FP32] = pl.transpose(a, axis1=0, axis2=1)
-                b_t: pl.Tensor[[cols, rows], pl.FP32] = pl.transpose(b, axis1=0, axis2=1)
+                c: pl.Out[pl.Tensor[[N, M], pl.FP32]],
+            ) -> pl.Tensor[[N, M], pl.FP32]:
+                a_t = pl.transpose(a, axis1=0, axis2=1)
+                b_t = pl.transpose(b, axis1=0, axis2=1)
                 c_out = self.add_kernel(a_t, b_t, c)
                 return c_out
 
         return DynOrchTransposeAddProgram
 
     def compute_expected(self, tensors, params=None):
-        rows, cols = self._rows, self._cols
-        tensors["c"][:] = (tensors["a"] + tensors["b"]).reshape(-1).reshape(cols, rows)
+        tensors["c"][:] = tensors["a"].T + tensors["b"].T
 
 
 class DynOrchValidShapeAddTestCase(PTOTestCase):

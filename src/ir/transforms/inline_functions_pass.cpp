@@ -724,6 +724,16 @@ class NestedInlineCallHoister : public IRMutator {
 // describe different buffers, so operator results follow their actual operands.
 // =============================================================================
 
+bool ContainsTensorType(const TypePtr& type) {
+  if (AsTensorTypeLike(type)) return true;
+  if (auto tuple = As<TupleType>(type)) {
+    for (const auto& element : tuple->types_) {
+      if (ContainsTensorType(element)) return true;
+    }
+  }
+  return false;
+}
+
 // Inline arguments retain their caller-owned views, but the declared physical
 // Tile contract must be checked before replacing a formal with its actual.
 bool ContainsTileType(const TypePtr& type) {
@@ -905,13 +915,23 @@ class InlineCallsMutator : public IRMutator {
       auto& registry = OpRegistry::GetInstance();
       const auto& entry = registry.GetEntry(call->op_->name_);
       if (entry.RequiresExplicitType()) return call;
-      // Static operations untouched by substitution retain their descriptors.
-      // Writebacks and dynamic results need operand-specific specialization.
-      if (call == op && !entry.GetOutputReusesInputArg() &&
-          var_collectors::CollectTypeVars(call->GetType()).empty()) {
-        return call;
+      const bool tensor_result = ContainsTensorType(call->GetType());
+      // A clone's tensor descriptors may still reflect the formal's layout.
+      // Static Tile/Reg descriptors can instead contain explicit annotations.
+      const bool static_result =
+          !entry.GetOutputReusesInputArg() && var_collectors::CollectTypeVars(call->GetType()).empty();
+      if (static_result && !(retype_cloned_calls_ && tensor_result)) {
+        if (call == op) return call;
+        if (!tensor_result) {
+          // A nested tensor view may change without changing the fresh tile it
+          // loads. Keep the declared descriptor only when inference confirms
+          // that the operand change leaves the operation's result unchanged.
+          auto previous_type = registry.Create(op->op_->name_, op->args_, op->kwargs_, op->span_)->GetType();
+          type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
+          if (structural_equal(type, previous_type)) return call;
+        }
       }
-      type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
+      if (!type) type = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_)->GetType();
     }
     // Some ops infer UnknownType and rely on an explicit result annotation.
     if (!type || As<UnknownType>(type)) return call;
@@ -1268,7 +1288,13 @@ class InlineCallsMutator : public IRMutator {
     // serve subsequent call sites. Process the body before wiring its returns.
     retained_.push_back(renamed_body);
     for (auto& binding : arg_bindings) binding = VisitStmt(binding);
+    // DeepClone has already substituted actual operands, so pointer identity
+    // within this visit cannot show whether a static call's cached result type
+    // came from a different formal layout. Reuse normal tensor type deduction
+    // for the clone, preserving the outer mode for nested inline bodies.
+    const bool previous_retype = std::exchange(retype_cloned_calls_, true);
     renamed_body = VisitStmt(renamed_body);
+    retype_cloned_calls_ = previous_retype;
 
     std::unordered_set<const Var*> unbound_dimensions;
     for (const auto& param : callee->params_) {
@@ -1535,6 +1561,7 @@ class InlineCallsMutator : public IRMutator {
   const std::unordered_set<const Var*> caller_dim_symbols_;
   bool fold_param_dims_;
   bool validate_tile_args_;
+  bool retype_cloned_calls_ = false;
   std::unordered_set<const Var*> caller_dimensions_;
   size_t splice_count_ = 0;
   bool changed_ = false;

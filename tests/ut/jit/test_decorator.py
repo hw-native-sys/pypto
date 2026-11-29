@@ -6842,7 +6842,8 @@ class TestRuntimeSizedLocalExtents:
             out: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
         ):
             n = pl.tensor.dim(src, 0) // 2
-            block = pl.slice(src, [n, n], [0, 0])
+            flat = pl.reshape(src, [pl.tensor.dim(src, 0) * pl.tensor.dim(src, 1)])
+            block = pl.slice(flat, [n * n], [0])
             view = pl.reshape(block, [n, n])
             return square_tile_dep(view, out)
 
@@ -6855,6 +6856,28 @@ class TestRuntimeSizedLocalExtents:
         first, second = param_type.shape
         assert isinstance(first, ir.Var) and isinstance(second, ir.Var)
         assert first.unique_id == second.unique_id
+
+    def test_descriptor_reshape_noncontiguous_square_is_rejected(self):
+        """A square type does not make a quadrant physically contiguous."""
+
+        @jit.incore
+        def square_tile_dep(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+            value = pl.load(x, [0, 0], [2, 2])
+            pl.store(value, [0, 0], out)
+            return out
+
+        @jit
+        def entry(
+            src: pl.Tensor[[_PAGES_3033, _PAGES_3033], pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+        ):
+            n = pl.tensor.dim(src, 0) // 2
+            block = pl.slice(src, [n, n], [0, 0])
+            view = pl.reshape(block, [n, n])
+            return square_tile_dep(view, out)
+
+        with pytest.raises(ValueError, match="tensor.reshape requires packed ND storage"):
+            entry.lower()
 
     def test_descriptor_reshape_alias_snapshots_scalar_rebindings(self):
         """An alias keeps its old expression when its source scalar is rebound or becomes unknown."""

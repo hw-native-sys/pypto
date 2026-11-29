@@ -5684,6 +5684,18 @@ class TestConvertFlatGatherOp:
                     "valid",
                     tensor_ops.set_validshape(local, 3, 16 if source_mode.startswith("strided") else 32),
                 )
+            if source_mode.startswith("strided"):
+                # Model IR supplied by an earlier transform. The nonpacked
+                # computed tensor becomes an on-chip Tile before gather is
+                # lowered; the converter must pack that Tile and recheck it.
+                # Direct nonpacked GM gather remains rejected by the public op.
+                call = ir.Call(
+                    ir.get_op("tensor.gather"),
+                    [local, ins[1]],
+                    ir.TensorType([1, 16], dtype),
+                    ir.Span.unknown(),
+                )
+                return ib.let("y", call)
             return ib.let("y", tensor_ops.gather(local, index=ins[1]))
 
         before = _make_before(in_specs=specs, out_shape=[1, 16], out_dtype=dtype, body=before_body)

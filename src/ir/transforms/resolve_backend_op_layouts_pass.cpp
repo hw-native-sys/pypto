@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -194,6 +195,10 @@ class BackendLayoutRepairMutator : public IRMutator {
       return IRMutator::VisitStmt_(op);
     }
 
+    if (auto rewritten = RewriteDnVecLoad(op, call)) {
+      return rewritten;
+    }
+
     auto* layout_spec = backend::GetBackend()->GetTileLayoutSpec(call->op_->name_);
     auto result_tile_type = As<TileType>(op->var_->GetType());
     if (!layout_spec || !NeedsRepair(call, result_tile_type, *layout_spec)) {
@@ -342,6 +347,115 @@ class BackendLayoutRepairMutator : public IRMutator {
   }
 
  private:
+  StmtPtr RewriteDnVecLoad(const AssignStmtPtr& assign, const CallPtr& call) {
+    if (!IsOp(call, "tile.load") || call->args_.size() != 4) {
+      return nullptr;
+    }
+    auto source = AsTensorTypeLike(call->args_[0]->GetType());
+    auto result = As<TileType>(assign->var_->GetType());
+    if (!source || source->shape_.size() != 2 || !result || result->shape_.size() != 2 ||
+        result->memory_space_ != MemorySpace::Vec || result->dtype_ != DataType::FP32) {
+      return nullptr;
+    }
+    const auto source_view = source->tensor_view_.value_or(TensorView{});
+    if (source_view.layout != TensorLayout::DN) {
+      return nullptr;
+    }
+
+    // TLOAD cannot convert DN GM into an ordinary ND Vec tile. Keep this
+    // repair to packed 2D, full-valid FP32 windows whose two axes satisfy
+    // TTRANS alignment; partial/padded and explicit non-dense tiles retain
+    // their existing lowering.
+    const auto& source_stride = source_view.stride;
+    if (!source_stride.empty() && !tile_view_semantics::ShapeExprListsEquivalent(
+                                      source_stride, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                         source->shape_, TensorLayout::DN))) {
+      return nullptr;
+    }
+    auto view = tile_view_semantics::GetEffectiveTileView(*result);
+    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
+        view.fractal != TileView{}.fractal || view.compact != CompactMode::null ||
+        view.pad != PadValue::null || (view.start_offset && !IsConstValue(view.start_offset, 0)) ||
+        !tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, result->shape_) ||
+        (!view.stride.empty() && !tile_view_semantics::ShapeExprListsEquivalent(
+                                     view.stride, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                      result->shape_, TensorLayout::ND)))) {
+      return nullptr;
+    }
+    for (const auto& dim : result->shape_) {
+      auto extent = As<ConstInt>(dim);
+      if (!extent || extent->value_ <= 0 || extent->value_ % 8 != 0) {
+        return nullptr;
+      }
+    }
+    auto window = ExtractTupleElements(call->args_[2], 2);
+    auto valid = ExtractTupleElements(call->args_[3], 2);
+    if (!tile_view_semantics::ShapeExprListsEquivalent(window, result->shape_) ||
+        !tile_view_semantics::ShapeExprListsEquivalent(valid, window)) {
+      return nullptr;
+    }
+
+    const auto& span = call->span_;
+    auto& registry = OpRegistry::GetInstance();
+    std::vector<StmtPtr> rewritten;
+    auto bind = [&](const ExprPtr& value, const std::string& qualifier) {
+      auto var =
+          std::make_shared<Var>(NextTempName(assign->var_->name_hint_, {qualifier}), value->GetType(), span);
+      rewritten.push_back(std::make_shared<AssignStmt>(var, value, assign->span_));
+      return var;
+    };
+
+    // The canonical-pair ND view aliases the same bytes with exchanged axes.
+    // Exchange the window coordinates too, load naturally, then transpose
+    // the actual Vec data back to the original logical shape.
+    auto nd_source = bind(
+        registry.Create("tensor.view", {call->args_[0]}, {{"layout", TensorLayout::ND}}, span), "nd_source");
+    auto args = call->args_;
+    args[0] = nd_source;
+    for (size_t i = 1; i < args.size(); ++i) {
+      auto dims = ExtractTupleElements(args[i], 2);
+      std::swap(dims[0], dims[1]);
+      args[i] = MakeShapeTuple(dims, span);
+    }
+    auto load_kwargs = call->kwargs_;
+    bool has_target_memory = false;
+    for (const auto& kwarg : load_kwargs) {
+      if (kwarg.first == "target_memory") {
+        has_target_memory = true;
+        break;
+      }
+    }
+    // Memory-space inference has already run; an inferred Vec load need not
+    // carry a target_memory keyword, but the new temporary must be resolved.
+    if (!has_target_memory) {
+      load_kwargs.emplace_back("target_memory", MemorySpace::Vec);
+    }
+    auto inferred_load = As<Call>(registry.Create("tile.load", args, load_kwargs, span));
+    INTERNAL_CHECK_SPAN(inferred_load, span) << "tile.load must produce a Call";
+    auto natural_load =
+        std::make_shared<Call>(inferred_load->op_, inferred_load->args_, inferred_load->kwargs_, call->attrs_,
+                               inferred_load->GetType(), span);
+    auto loaded = bind(natural_load, "nd_load");
+    std::swap(window[0], window[1]);
+    auto scratch =
+        bind(registry.Create("tile.create", {MakeShapeTuple(window, span)},
+                             {{"dtype", result->dtype_}, {"target_memory", MemorySpace::Vec}}, span),
+             "transpose_scratch");
+    auto transpose = As<Call>(registry.Create("tile.transpose",
+                                              {loaded, std::make_shared<ConstInt>(0, DataType::INDEX, span),
+                                               std::make_shared<ConstInt>(1, DataType::INDEX, span), scratch},
+                                              span));
+    INTERNAL_CHECK_SPAN(transpose, span) << "tile.transpose must produce a Call";
+
+    // The logical result is unchanged. Retain its declared dense descriptor
+    // and allocation identity rather than leaking temporary load metadata.
+    auto replacement = MutableCopy(assign);
+    replacement->value_ = std::make_shared<Call>(transpose->op_, transpose->args_, transpose->kwargs_,
+                                                 transpose->attrs_, assign->var_->GetType(), span);
+    rewritten.push_back(std::move(replacement));
+    return MakeSeqOrSingle(std::move(rewritten), assign->span_);
+  }
+
   size_t temp_var_id_ = 0;
 };
 

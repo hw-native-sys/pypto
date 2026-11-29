@@ -627,7 +627,7 @@ class StoreEvalToAssignMutator : public IRMutator {
   std::unordered_set<const Var*> claimed_;
 };
 
-/// Collect tensor operands in shape expressions without traversing their types.
+/// Collect tensor operands in type expressions without traversing their types.
 class TensorTypeDependencyCollector : public IRVisitor {
  public:
   std::vector<const Var*> tensors;
@@ -678,7 +678,7 @@ VarPtr DescriptorBoundSymbol(const ExprPtr& dim) {
  * defined inside the body can never also be read ahead of that definition.
  * The traversal order deliberately mirrors ``VarDefUseCollector`` so the
  * derived parameter order is unchanged except that tensors referenced by a
- * captured variable's shape precede that variable. Definitions are recorded
+ * captured variable's type precede that variable. Definitions are recorded
  * after the assigned value is visited, matching ``SSAVerifier``.
  */
 class UpwardExposedUseCollector : public IRVisitor {
@@ -692,43 +692,43 @@ class UpwardExposedUseCollector : public IRVisitor {
   /// outside it — i.e. the subtree captures rather than defines it.
   [[nodiscard]] bool IsExternal(const Var* var) const { return live_in_.count(var) > 0; }
 
-  /// Close the capture set over tensor shape dependencies. Preserve descriptor
-  /// extraction for supported invertible dimensions: a shape-only symbol may
-  /// have no caller-side scalar to pass. Other expressions (e.g. rows =
-  /// ceildiv(B, 16) * 16 + T * 4) need the original symbols passed explicitly.
-  void CaptureShapeDependencies(const std::unordered_set<const Var*>& runtime_bindings) {
+  /// Close captures over tensor shape and layout expressions. Only supported
+  /// invertible shape dimensions can bind a symbol from a descriptor; a stride
+  /// or valid-shape expression does not provide that inverse. Other symbols
+  /// need an existing caller-side value passed through the scalar parameters.
+  void CaptureTypeDependencies(const std::unordered_set<const Var*>& runtime_bindings) {
     std::unordered_set<const Var*> descriptor_bound;
     var_collectors::VarDefUseCollector dependencies;
     for (const Var* var : ordered) {
       if (auto type = AsTensorTypeLike(var->GetType())) {
         for (const auto& dim : type->shape_) {
           if (auto symbol = DescriptorBoundSymbol(dim)) descriptor_bound.insert(symbol.get());
-          dependencies.VisitExpr(dim);
         }
+        var_collectors::VisitTypeExprFields(dependencies, var->GetType());
       }
     }
-    std::vector<const Var*> shape_params;
-    std::unordered_set<const Var*> shape_param_set;
+    std::vector<const Var*> type_params;
+    std::unordered_set<const Var*> type_param_set;
     for (const Var* var : dependencies.var_uses_ordered) {
       if (!As<ScalarType>(var->GetType())) continue;
       if (descriptor_bound.count(var) && !IsExternal(var)) continue;
       RecordUse(var);
       if (IsExternal(var)) {
         CHECK_SPAN(runtime_bindings.count(var) > 0, var->span_)
-            << "Cannot capture dynamic shape symbol '" << var->name_hint_
-            << "': no caller-side runtime binding is available for this non-invertible shape. "
+            << "Cannot capture dynamic type symbol '" << var->name_hint_
+            << "': no caller-side runtime binding is available for this shape or layout expression. "
                "Pass the symbol as an explicit scalar parameter or expose it as a bare tensor "
                "parameter dimension";
-        shape_params.push_back(var);
-        shape_param_set.insert(var);
+        type_params.push_back(var);
+        type_param_set.insert(var);
       }
     }
     // Explicit scalar parameters must precede annotations that reference them
     // in printable IR. Runtime dispatch still partitions tensors before scalars.
     for (const Var* var : ordered) {
-      if (!shape_param_set.count(var)) shape_params.push_back(var);
+      if (!type_param_set.count(var)) type_params.push_back(var);
     }
-    ordered = std::move(shape_params);
+    ordered = std::move(type_params);
   }
 
  protected:
@@ -792,12 +792,12 @@ class UpwardExposedUseCollector : public IRVisitor {
  private:
   void RecordUse(const Var* var) {
     if (var && defined_.count(var) == 0 && live_in_.insert(var).second) {
-      // A retained tensor.dim in a captured type names another tensor. Capture
-      // that tensor before its dependent parameter so the outlined signature
-      // is self-contained. Bare dimension symbols remain signature-bound.
-      if (auto type = AsTensorTypeLike(var->GetType())) {
+      // A retained tensor.dim in a shape, stride, or valid-shape expression
+      // names another tensor. Capture it first so the outlined signature is
+      // self-contained. Bare dimension symbols remain signature-bound.
+      if (AsTensorTypeLike(var->GetType())) {
         TensorTypeDependencyCollector dependencies;
-        for (const auto& dim : type->shape_) dependencies.VisitExpr(dim);
+        var_collectors::VisitTypeExprFields(dependencies, var->GetType());
         for (const Var* dependency : dependencies.tensors) RecordUse(dependency);
       }
       ordered.push_back(var);
@@ -1595,7 +1595,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // substitution and the call-site lookup below.
   UpwardExposedUseCollector live_in;
   live_in.VisitStmt(scope_body);
-  live_in.CaptureShapeDependencies(runtime_bindings_);
+  live_in.CaptureTypeDependencies(runtime_bindings_);
 
   std::vector<VarPtr> input_vars;
   for (const Var* var_ptr : live_in.ordered) {

@@ -14,6 +14,8 @@ After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D fo
 
 The pass is **backend-driven**: the set of constrained ops and their per-input requirements come from each op's `BackendOpRegistryEntry` (see `set_input_layout` / `set_output_layout` in `pto_ops_elementwise.cpp`). The pass code itself stays backend-agnostic — adding a new constrained op only requires registering its layout spec, not editing this pass.
 
+Before these consumer repairs, the pass also normalizes full-valid, static 2-D FP32 loads from packed DN tensors into row-major Vec tiles. It views the same source bytes as the corresponding ND tensor, swaps the load's offsets and window axes, then uses `tile.transpose` with explicit scratch to restore the requested logical tile. The source's inherited physical pitch is preserved. A same-shape Vec `tile.move` is insufficient because it does not perform this physical transpose.
+
 **Requirements**:
 
 - Run after `FlattenTileNdTo2D` (assumes 2-D tile ops).
