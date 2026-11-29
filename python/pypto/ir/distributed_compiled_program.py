@@ -418,10 +418,7 @@ class DistributedCompiledProgram:
         entry = meta_path.parent / "orchestration" / "host_orch.py"
         external = any(p.is_distributed for p in param_infos)
         if external and raw["schema"] in (_EXTERNAL_META_SCHEMA, _META_SCHEMA):
-            if (
-                not entry.is_file()
-                or raw.get("entry_digest") != _host_entry_digest(entry, param_infos)
-            ):
+            if not entry.is_file() or raw.get("entry_digest") != _host_entry_digest(entry, param_infos):
                 raise ValueError("External window parameter metadata disagrees with the generated HOST entry")
         elif (
             external
