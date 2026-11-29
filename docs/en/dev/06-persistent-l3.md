@@ -96,6 +96,23 @@ dispatch contract as ordinary runs: up to two PyPTO metadata frames may be
 published, while the backend's negotiated depth determines how many device
 runs can actually overlap.
 
+## Static rank descriptor replay
+
+A low-level HOST entry can opt in with
+`pypto.runtime.static_rank_orchestration`. Apply it to the entry callable
+that the artifact exports. Use it for a tensor-only entry whose stable
+bindings determine one independent local chip submission per rank, in order.
+It may also request stable program-owned domains through the supplied
+provider and add references to the dispatch keepalive.
+
+With persistent execution and window reset disabled, the first call builds
+and submits the graph normally. Later calls with the same bindings replay
+the descriptors through ordinary Simpler submission. Replay re-enrolls
+retained domains in the current run and preserves the current call config.
+Changed bindings or domain instances need a new capture. Scalar input
+parameters, externally provided windows, SUB_WORKER callbacks, DFX and
+runtimes without argument snapshots use ordinary dispatch.
+
 ## Runtime dependency
 
 This implementation does not modify Simpler. Each request uses the public

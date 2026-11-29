@@ -38,6 +38,8 @@ import torch
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
+from .prepared_decode import load as _load_prepared_decode
+from .prepared_decode import record_chip_task
 from .runtime_base import Worker
 from .window_sources import normalize_window_sources
 
@@ -322,11 +324,11 @@ class _RetainedDomainLease:
 
     def __init__(self, handle: Any) -> None:
         """Wrap a retained CommDomain handle without taking release ownership."""
-        self._handle = handle
+        self.handle = handle
 
     def __enter__(self) -> Any:
         """Return the retained CommDomain handle to generated orchestration."""
-        return self._handle
+        return self.handle
 
     def __exit__(self, *_exc: Any) -> bool:
         """Leave the generated scope without releasing the retained handle."""
@@ -1132,7 +1134,9 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     worker = _resolve_chip_worker(orch, worker)
     base = config.output_prefix
     if not base:
-        return orch.submit_next_level(callable_id, task_args, config, worker=worker)
+        handle = orch.submit_next_level(callable_id, task_args, config, worker=worker)
+        record_chip_task(orch, callable_id, task_args, config, worker)
+        return handle
     idx_map = getattr(orch, "_dfx_dispatch_idx", None)
     if idx_map is None:
         # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
@@ -2158,8 +2162,18 @@ class DistributedWorker(Worker):
                         )
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
+                window_requirements = entry_window_requirements(entry_fn, infos)
                 self._states[prog] = {
-                    "window_requirements": entry_window_requirements(entry_fn, infos),
+                    "window_requirements": window_requirements,
+                    "prepared_decode": (
+                        _load_prepared_decode(entry_fn, infos)
+                        if self._persistent
+                        and not self._reset_persistent_windows
+                        and not window_requirements
+                        and not source_keys
+                        and not sub_worker_fns
+                        else None
+                    ),
                     "entry_fn": entry_fn,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
@@ -2559,18 +2573,36 @@ class DistributedWorker(Worker):
             if program_domains and self._reset_persistent_windows:
                 self._reset_persistent_domains(orch, program_domains, reset_buffers)
             _reset_dfx_dispatch_state(orch, state["chip_cids"], dispatch_idx=self._dfx_dispatch_idx)
-            state["entry_fn"](
-                orch,
-                _args,
-                call_config,
-                tensors=tensors,
-                callables=state["chip_cids"],
-                sub_ids=state["sub_ids"],
-                _keep=keepalive,
-                world_size=state["device_nums"],
-                _domain_provider=domain_provider,
-                **({"_window_sources": state["window_sources"]} if state["window_sources"] else {}),
-            )
+
+            def call_entry(provider: Callable[..., _RetainedDomainLease]) -> None:
+                state["entry_fn"](
+                    orch,
+                    _args,
+                    call_config,
+                    tensors=tensors,
+                    callables=state["chip_cids"],
+                    sub_ids=state["sub_ids"],
+                    _keep=keepalive,
+                    world_size=state["device_nums"],
+                    _domain_provider=provider,
+                    **({"_window_sources": state["window_sources"]} if state["window_sources"] else {}),
+                )
+
+            prepared_decode = state.get("prepared_decode")
+            if prepared_decode is None or call_config.output_prefix:
+                call_entry(domain_provider)
+            else:
+                prepared_decode.submit(
+                    orch,
+                    call_config,
+                    tensors,
+                    keepalive,
+                    world_size=state["device_nums"],
+                    live_domains=lambda: self._w.live_domains,
+                    domain_prefix=program_id,
+                    provider=domain_provider,
+                    entry=call_entry,
+                )
 
         try:
             if "entry_args" in state:
@@ -3517,6 +3549,10 @@ class DistributedWorker(Worker):
         self._persistent_domains_by_program.clear()
         if self._close_complete:
             self._device_buffers.clear()
+            for state in self._states.values():
+                prepared_decode = state.get("prepared_decode")
+                if prepared_decode is not None:
+                    prepared_decode.clear()
         return first_error
 
     def __enter__(self) -> DistributedWorker:
