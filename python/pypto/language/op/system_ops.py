@@ -422,6 +422,7 @@ def tpush_to_aiv(
     offset: Sequence[IntLike] | None = None,
     aiv_subblockid: int | None = None,
     st_phase: STPhase = STPhase.Unspecified,
+    pre_relu: bool = False,
     span: Span | None = None,
 ) -> Call:
     """Push tile data from AIC to AIV.
@@ -462,6 +463,7 @@ def tpush_to_aiv(
         st_phase: Direct FIXPIPE writeback phase. With ``STPhase.Final``, the exact
             Final accumulator is drained to a complete destination at offset
             [0, 0], checking and clearing its hardware unit flag.
+        pre_relu: Apply ReLU during a direct single-lane BF16 writeback.
         span: Optional source span.
     """
     return _ir_ops.tpush_to_aiv(
@@ -473,6 +475,7 @@ def tpush_to_aiv(
         offset=None if offset is None else [x.unwrap() if isinstance(x, Scalar) else x for x in offset],
         aiv_subblockid=aiv_subblockid,
         st_phase=st_phase,
+        pre_relu=pre_relu,
         span=span,
     )
 

@@ -150,6 +150,7 @@ from ._tile_memory import _ir_ops as _ir_ops
 from ._tile_memory import alloc as alloc
 from ._tile_memory import arange as arange
 from ._tile_memory import assemble as assemble
+from ._tile_memory import bind_scale_addr as bind_scale_addr
 from ._tile_memory import ci as ci
 from ._tile_memory import concat as concat
 from ._tile_memory import create as create
@@ -222,6 +223,7 @@ __all__ = [
     "mark_remote_written",
     "extract",
     "extract_into",
+    "bind_scale_addr",
     "scatter_update",
     "concat",
     "move",

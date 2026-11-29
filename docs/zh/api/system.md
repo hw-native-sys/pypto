@@ -43,10 +43,11 @@ odd split 3/4 限制。
 
 在 A5 上，`pl.system.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid=1)`
 从 AIC 通过 FixPipe 直写 AIV1。此写法接受编译期 Python 整数 0 或 1，
-将完整的 FP32 Acc 转成同形状的连续 BF16 Vec tile，写入偏移为
-`[0, 0]`，行跨度按 32 字节对齐。若 mailbox 是切片，编译器还必须能证明
+将 FP32 Acc 转成同物理形状的连续 BF16 Vec tile，写入偏移为
+`[0, 0]`。Acc 的有效行数必须等于物理行数。有效列数可以缩小回写范围，
+须为物理宽度内 16 的正整数倍。行跨度按 32 字节对齐。若 mailbox 是切片，编译器还必须能证明
 其起始地址按 32 字节对齐。调用方负责匹配对端 UB 地址，并显式
-同步生产与消费。
+同步生产与消费。设置 `pre_relu=True` 可以在同一次单 lane FixPipe 回写中执行 ReLU。
 该矩阵描述编译器契约；设备执行需要分别验证每个架构。
 
 | 路径 | A3 | A5 |

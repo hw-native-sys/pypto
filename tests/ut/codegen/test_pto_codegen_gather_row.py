@@ -66,10 +66,10 @@ def _build_program(*, transpose: bool):
     return Program
 
 
-def _codegen_incore(program) -> str:
+def _codegen_incore(program, target=BackendType.Ascend910) -> str:
     """Run the Default pipeline + PTO codegen, returning the InCore kernel's MLIR."""
     backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend910)
+    backend.set_backend_type(target)
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     optimized = pm.run_passes(program)
     gen = codegen.PTOCodegen()
@@ -259,3 +259,34 @@ def test_gather_row_static_valid_shape_stays_static():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.ptoas_compile
+def test_gather_row_keeps_batch_stride_for_nd2nz(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(
+            self,
+            pages: pl.Tensor[[16, 64, 64], pl.UINT8],
+            first: pl.Scalar[pl.INDEX],
+            gap: pl.Scalar[pl.INDEX],
+        ):
+            pair = pl.tensor.view(pages, [2, 64, 64], offsets=[first, 0, 0], steps=[gap, 1, 1])
+            target = pl.tile.create([256, 64], dtype=pl.UINT8, target_memory=pl.Mem.Mat)
+            pl.tile.gather_row(target, pair, [128, 0], [0, 0, 0], [2, 64, 64])
+
+    # Retain the GM matrix shape and its dynamic step while flattening the
+    # destination window. A 2D tensor view would lose the physical page gap.
+    mlir = _codegen_incore(Program, BackendType.Ascend950)
+    assert mlir.count("pto.tload") == 1
+    assert "!pto.partition_tensor_view<2x64x64xui8>" in mlir
+    assert "sizes [128, 64]" in mlir
+
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    pto = tmp_path / "batched_gather.pto"
+    cpp = tmp_path / "batched_gather.cpp"
+    pto.write_text(mlir)
+    pto_backend._run_ptoas(str(pto), str(cpp), ["--pto-level=level3", "--pto-arch=a5"])
+    assert "Shape<1, 1, 2, 64, 64>" in cpp.read_text()

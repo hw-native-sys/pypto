@@ -35,7 +35,9 @@
  */
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -130,6 +132,46 @@ static void CheckMxScaleGather(const std::vector<ExprPtr>& args, const TensorTyp
   }
 }
 
+static void CheckBatchedGather(const std::vector<ExprPtr>& args, const TileTypePtr& dst, TensorLayout layout,
+                               bool transpose) {
+  const auto& span = args[1]->span_;
+  const auto dst_view = tile_view_semantics::GetEffectiveTileView(*dst);
+  CHECK_SPAN(layout == TensorLayout::ND && !transpose && dst->GetMemorySpace() == MemorySpace::Mat &&
+                 dst->shape_.size() == 2 && dst_view.blayout == TileLayout::col_major &&
+                 dst_view.slayout == TileLayout::row_major && dst_view.fractal == 512 &&
+                 !dst->dtype_.IsPackedFp4(),
+             span)
+      << "Rank-3 gather_row requires an ND source, an NZ Mat destination and transpose=False";
+  const auto dst_offset = As<MakeTuple>(args[2]);
+  const auto src_offset = As<MakeTuple>(args[3]);
+  const auto shape = As<MakeTuple>(args[4]);
+  const auto valid = args.size() == 6 ? As<MakeTuple>(args[5]) : shape;
+  CHECK_SPAN(dst_offset && dst_offset->elements_.size() == 2 && src_offset &&
+                 src_offset->elements_.size() == 3 && shape && shape->elements_.size() == 3 && valid &&
+                 tile_view_semantics::ShapeExprListsEquivalent(valid->elements_, shape->elements_),
+             span)
+      << "Rank-3 gather_row requires a 2D destination offset and 3D source offsets and full static shapes";
+  const auto batch = As<ConstInt>(shape->elements_[0]);
+  const auto rows = As<ConstInt>(shape->elements_[1]);
+  const auto columns = As<ConstInt>(shape->elements_[2]);
+  const auto alignment = tile_view_semantics::GetBoxedTileAlignment(*dst);
+  CHECK_SPAN(batch && rows && columns && alignment && batch->value_ > 0 && batch->value_ <= 65535 &&
+                 rows->value_ > 0 && rows->value_ <= 16384 && rows->value_ % alignment->rows == 0 &&
+                 columns->value_ > 0 && columns->value_ % alignment->cols == 0 &&
+                 rows->value_ <= std::numeric_limits<int64_t>::max() / batch->value_,
+             span)
+      << "Rank-3 gather_row batches must be positive and each matrix must cover complete NZ boxes";
+  const int64_t extents[] = {batch->value_ * rows->value_, columns->value_};
+  for (size_t axis = 0; axis < 2; ++axis) {
+    const auto capacity = As<ConstInt>(dst->shape_[axis]);
+    const auto start = As<ConstInt>(dst_offset->elements_[axis]);
+    CHECK_SPAN(capacity && extents[axis] <= capacity->value_ &&
+                   (!start || (start->value_ >= 0 && start->value_ <= capacity->value_ - extents[axis])),
+               args[0]->span_)
+        << "Rank-3 gather_row flattened window exceeds the destination";
+  }
+}
+
 static TypePtr DeduceTileGatherRowType(const std::vector<ExprPtr>& args,
                                        const std::vector<std::pair<std::string, std::any>>& kwargs,
                                        const std::string& op_name) {
@@ -161,6 +203,7 @@ static TypePtr DeduceTileGatherRowType(const std::vector<ExprPtr>& args,
 
   CheckGatherRowOperands(args, kwargs, op_name);
   if (mx_scale) CheckMxScaleGather(args, src_type, *src_view, dst_type, transpose);
+  if (src_type->shape_.size() == 3) CheckBatchedGather(args, dst_type, layout, transpose);
 
   // DPS: the result is the destination accumulator, written in place. The
   // optional valid_shape narrows only *this* transfer — the accumulator keeps

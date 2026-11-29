@@ -28,7 +28,7 @@ from pypto.language.typing.type_utils import (  # noqa: PLC2701 — the shared s
     _tile_types_differ_only_by_unset_memory_space,
     _types_match,
 )
-from pypto.pypto_core import ir
+from pypto.pypto_core import arith, ir
 
 # The parser lane's public spellings of the shared seam's comparison family:
 # one implementation (``typing.type_utils``), re-exposed under the names the
@@ -196,11 +196,16 @@ class ShapeDimAliasExpander(ir.IRMutator):
     def views_match(self, lhs: ir.TensorView, rhs: ir.TensorView) -> bool:
         if lhs.layout != rhs.layout or lhs.pad != rhs.pad:
             return False
+        analyzer = arith.Analyzer()
         for left, right in ((lhs.stride, rhs.stride), (lhs.valid_shape, rhs.valid_shape)):
-            if len(left) != len(right) or any(
-                not ir.structural_equal(self.visit_expr(a), self.visit_expr(b)) for a, b in zip(left, right)
-            ):
+            if len(left) != len(right):
                 return False
+            for a, b in zip(left, right):
+                expanded_a, expanded_b = self.visit_expr(a), self.visit_expr(b)
+                if not ir.structural_equal(expanded_a, expanded_b) and not analyzer.can_prove_equal(
+                    expanded_a, expanded_b
+                ):
+                    return False
         return True
 
     def visit_var(self, op: ir.Var) -> ir.Expr:

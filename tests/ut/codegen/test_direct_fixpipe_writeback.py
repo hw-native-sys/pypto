@@ -124,9 +124,12 @@ def test_direct_final_qk_writeback(tmp_path):
     assert "TMOV<STPhase::Final" in cpp and "AccToVecMode::DualModeSplitM" in cpp
 
 
-@pytest.mark.parametrize("lane, final", [(0, False), (1, False), (1, True)])
-def test_direct_bf16_writeback_to_selected_aiv(tmp_path, lane, final):
+@pytest.mark.parametrize(
+    "lane, final, relu", [(0, False, False), (1, False, False), (1, True, False), (0, False, True)]
+)
+def test_direct_bf16_writeback_to_selected_aiv(tmp_path, lane, final, relu):
     phase = ", st_phase=pl.STPhase.Final" if final else ""
+    activation = ", pre_relu=True" if relu else ""
     matmul_phase = ", acc_phase=pl.AccPhase.Partial" if final else ""
     accumulate = "acc = pl.tile.matmul_acc(acc, lhs, rhs, acc_phase=pl.AccPhase.Final)" if final else ""
     program = pl.parse_program(f"""
@@ -140,7 +143,7 @@ class Program:
         acc = pl.tile.matmul(lhs, rhs{matmul_phase})
         {accumulate}
         mailbox = pl.tile.create([96, 256], pl.BF16, target_memory=pl.Mem.Vec)
-        pl.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid={lane}{phase})
+        pl.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid={lane}{phase}{activation})
 """)
     printed = ir.python_print(program)
     assert f"aiv_subblockid={lane}" in printed
@@ -158,7 +161,65 @@ class Program:
     cpp = compile_native(tmp_path, mlir).read_text()
     assert f"AccToVecMode::SingleModeVec{lane}" in cpp
     assert "bfloat16_t" in cpp
+    assert ("ReluPreMode::NormalRelu" in cpp) == relu
     assert ("TMOV<STPhase::Final" in cpp) == final
+
+
+def test_direct_bf16_writeback_preserves_pitch_for_partial_columns(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, columns: pl.Scalar[pl.INDEX]):
+            acc = pl.tile.create([64, 512], pl.FP32, target_memory=pl.Mem.Acc)
+            partial = pl.set_validshape(acc, 64, columns)
+            mailbox = pl.tile.create([64, 512], pl.BF16, target_memory=pl.Mem.Vec)
+            pl.tpush_to_aiv(partial, split=0, dst=mailbox, aiv_subblockid=0)
+
+    mlir = generated_mlir(Program)
+    move = next(line for line in mlir.splitlines() if "accToVecMode" in line)
+    assert "loc=acc, dtype=f32, rows=64, cols=512" in move
+    assert "loc=vec, dtype=bf16, rows=64, cols=512" in move
+    cpp = compile_native(tmp_path, mlir).read_text()
+    assert "SetValidShape" in cpp and "AccToVecMode::SingleModeVec0" in cpp
+
+
+def test_aiv_assemble_flat_mat_stage(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, src: pl.Tensor[[1, 1024], pl.BF16], stage: pl.Scalar[pl.INDEX]):
+            values = pl.tile.load(src, [0, 0], [1, 1024], target_memory=pl.Mem.Vec)
+            stages = pl.tile.create([4, 1024], pl.BF16, target_memory=pl.Mem.Mat, flat_layout=True)
+            stages = pl.tile.assemble(stages, values, [stage, 0])
+            pl.system.set_intra_block(8, pipe=pl.PipeType.MTE3)
+
+    mlir = generated_mlir(Program)
+    subview = next(line for line in mlir.splitlines() if "pto.subview" in line)
+    assert subview.count("loc=mat") == 2
+    assert "sizes [1, 1024]" in subview
+    cpp = compile_native(tmp_path, mlir).read_text()
+    assert "TMOV(" in cpp
+
+
+def test_packed_query_extract_binds_scale_before_copy(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, sf: pl.Tensor[[128, 4], pl.FP8E8M0, pl.MX_A_ND], group: pl.Scalar[pl.INDEX]):
+            payload = pl.tile.create([64, 128], pl.FP4E2M1X2, target_memory=pl.Mem.Mat)
+            q_tile = pl.tile.extract(payload, group * 32, 0, [32, 128], target_memory=pl.Mem.Left)
+            scales = pl.tile.load(sf, [0, 0], [128, 4], target_memory=pl.Mem.Mat)
+            bound = pl.tile.bind_scale_addr(q_tile, [64, 4], target_memory=pl.Mem.LeftScale)
+            _copied = pl.tile.extract_into(bound, scales, group * 64, 0)
+
+    mlir = generated_mlir(Program)
+    lines = mlir.splitlines()
+    data, scale = [i for i, line in enumerate(lines) if "pto.textract " in line]
+    binding = next(i for i, line in enumerate(lines) if "pto.tget_scale_addr " in line)
+    assert data < binding < scale
+    assert "loc=left" in lines[data] and "loc=scaling" in lines[scale]
+    cpp = compile_native(tmp_path, mlir).read_text()
+    assert cpp.count("TEXTRACT(") == 2
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])

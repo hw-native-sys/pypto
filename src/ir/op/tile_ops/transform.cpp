@@ -909,9 +909,18 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
            "load or convert the source to the destination layout first";
     const size_t packed_axis = src_view.blayout == TileLayout::col_major ? 0 : 1;
     const auto packed_offset = As<ConstInt>(args[packed_axis + 1]);
-    CHECK_SPAN(packed_offset && packed_offset->value_ == 0, args[packed_axis + 1]->span_)
-        << "tile.extract: PTOAS v0.67 packed FP4 extraction requires zero offset on the packed axis; "
-           "its native offset conversion disagrees with carrier dimensions";
+    // The A5 Mat-to-Left lowering converts carrier offsets to logical rows.
+    // One 16-row NZ block occupies 8 carriers.
+    const auto& offset = args[packed_axis + 1];
+    const auto alignment = std::make_shared<ConstInt>(8, DataType::INDEX, offset->span_);
+    const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, offset->span_);
+    const bool aligned_mat_left = packed_axis == 0 && src_type->GetMemorySpace() == MemorySpace::Mat &&
+                                  target == MemorySpace::Left &&
+                                  DimensionsEqual(MakeFloorMod(offset, alignment, offset->span_), zero);
+    CHECK_SPAN(aligned_mat_left || (packed_offset && packed_offset->value_ == 0),
+               args[packed_axis + 1]->span_)
+        << "tile.extract: packed FP4 extraction requires zero offset on the packed axis, "
+           "except 8-carrier-aligned Mat-to-Left rows";
   }
 
   // A partial Mat->L0A/L0B extract is a compact boundary transfer, not a

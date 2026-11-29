@@ -482,6 +482,7 @@ REGISTER_OP("tile.tpush_to_aiv_direct")
     .set_attr<int>("split")
     .set_attr<int>("st_phase")
     .set_attr<int>("aiv_subblockid")
+    .set_attr<bool>("pre_relu")
     .no_memory_spec()
     .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
       CHECK(args.size() == 3) << "Direct tpush_to_aiv requires tile, dst, and offset";
@@ -510,6 +511,8 @@ REGISTER_OP("tile.tpush_to_aiv_direct")
       CHECK(split == 0 || split == 1) << "Direct tpush_to_aiv requires split=1 or split=0";
       CHECK(IsValidSTPhase(phase)) << "Direct tpush_to_aiv has invalid st_phase";
       const bool single_lane = split == 0;
+      CHECK(single_lane || !GetKwargOr<bool>(kwargs, "pre_relu", false))
+          << "Direct tpush_to_aiv pre_relu requires a BF16 destination and split=0";
       if (single_lane) {
         const int lane = GetKwargOr<int>(kwargs, "aiv_subblockid", -1);
         CHECK(lane == 0 || lane == 1) << "Direct tpush_to_aiv split=0 requires aiv_subblockid 0 or 1";
@@ -532,8 +535,15 @@ REGISTER_OP("tile.tpush_to_aiv_direct")
         auto a = As<ConstInt>(acc->shape_[i]);
         auto valid = As<ConstInt>(acc_view.valid_shape[i]);
         auto index = As<ScalarType>(offset->elements_[i]->GetType());
-        CHECK(d && a && valid && d->value_ > 0 && a->value_ > 0 && valid->value_ == a->value_)
-            << "Direct tpush_to_aiv requires static destination dimensions and fully valid source";
+        CHECK(d && a && d->value_ > 0 && a->value_ > 0)
+            << "Direct tpush_to_aiv requires static physical dimensions";
+        if (single_lane && i == 1) {
+          CHECK(!valid || (valid->value_ > 0 && valid->value_ <= a->value_ && valid->value_ % 16 == 0))
+              << "Single-lane writeback requires valid columns aligned to 16 within the source tile";
+        } else {
+          CHECK(valid && valid->value_ == a->value_)
+              << "Direct tpush_to_aiv requires fully valid source rows (and columns for split=1)";
+        }
         CHECK(index && (index->dtype_ == DataType::INDEX || index->dtype_ == DataType::INT64 ||
                         index->dtype_ == DataType::INT32))
             << "Direct tpush_to_aiv offsets must be integer scalars";

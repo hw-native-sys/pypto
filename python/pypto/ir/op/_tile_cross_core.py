@@ -113,6 +113,7 @@ def tpush_to_aiv(
     offset: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
     aiv_subblockid: int | None = None,
     st_phase: STPhase = STPhase.Unspecified,
+    pre_relu: bool = False,
     span: Span | None = None,
 ) -> Call:
     """Push tile data from AIC to AIV, via a FIFO or a caller-addressed UB mailbox.
@@ -138,6 +139,7 @@ def tpush_to_aiv(
             direct BF16 write with split=0 and offset [0, 0].
         st_phase: Unit-flag-aware direct FIXPIPE phase. Final requires a complete
             destination at zero offset. FIFO mode does not accept Final.
+        pre_relu: Apply ReLU during a direct single-lane BF16 writeback.
         span: Optional source span.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
@@ -146,6 +148,8 @@ def tpush_to_aiv(
             raise ValueError("Direct tpush_to_aiv with dst cannot use FIFO id or lane_stride")
         indices = _to_make_tuple((0, 0) if offset is None else offset, actual_span)
         direct_kwargs: dict[str, Any] = {"split": split, "st_phase": int(st_phase)}
+        if pre_relu:
+            direct_kwargs["pre_relu"] = True
         if aiv_subblockid is not None:
             if type(aiv_subblockid) is not int:
                 raise TypeError("Direct tpush_to_aiv aiv_subblockid must be a compile-time Python int")
@@ -162,6 +166,8 @@ def tpush_to_aiv(
         )
     if offset is not None or st_phase != STPhase.Unspecified:
         raise ValueError("tpush_to_aiv offset/st_phase require an explicit dst")
+    if pre_relu:
+        raise ValueError("tpush_to_aiv pre_relu requires an explicit BF16 dst and split=0")
     if aiv_subblockid is not None:
         raise ValueError("tpush_to_aiv requires an explicit dst when using aiv_subblockid")
     kwargs: dict[str, Any] = {"split": split}

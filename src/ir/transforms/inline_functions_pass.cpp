@@ -905,6 +905,10 @@ class InlineCallsMutator : public IRMutator {
       auto& registry = OpRegistry::GetInstance();
       const auto& entry = registry.GetEntry(call->op_->name_);
       if (entry.RequiresExplicitType()) return call;
+      // A tile.create result can carry the author's layout and a runtime
+      // allocation slot. The mutator already remaps both its shape and slot;
+      // deducing the default layout again would overwrite the annotation.
+      if (IsOp(call, "tile.create")) return call;
       // Static operations untouched by substitution retain their descriptors.
       // Writebacks and dynamic results need operand-specific specialization.
       if (call == op && !entry.GetOutputReusesInputArg() &&

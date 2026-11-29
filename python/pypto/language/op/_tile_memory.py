@@ -400,6 +400,12 @@ def gather_row(  # noqa: PLR0913
     The caller computes the physical ``src_offset`` and the destination slot.
     Each call writes into ``dst`` in place and preserves the other windows.
 
+    On A5, an ND source of rank 3 can transfer fully valid matrices to a
+    2D NZ Mat tile in one batch. Supply ``[batch, row, col]`` source offsets
+    and shapes and ``[row, col]`` destination offsets. Consecutive matrices
+    fill consecutive destination row bands, even when their GM stride
+    includes a gap. Each band and destination offset must be box-aligned.
+
     On A5, a packed ``MX_A_ND`` FP8E8M0 tensor or local distributed shard can
     fill a window of an A/ZZ Mat tile (row-major block and storage layouts,
     fractal 32). Both operands must be fully valid. Use ``transpose=False``
@@ -470,6 +476,23 @@ def extract(
         target_memory=target_memory,
     )
     return Tile(expr=call_expr)
+
+
+def bind_scale_addr(
+    payload: Tile,
+    shape: Sequence[IntLike],
+    valid_shape: Sequence[IntLike] | None = None,
+    *,
+    target_memory: MemorySpace,
+) -> Tile:
+    """Create an A5 MX scale tile at the address paired with an L0 payload.
+
+    The returned tile aliases paired scale storage. Populate it with
+    :func:`extract_into` before issuing an MX matmul.
+    """
+    dims = _normalize_intlike(shape)
+    valid = dims if valid_shape is None else _normalize_intlike(valid_shape)
+    return Tile(expr=_ir_ops.bind_scale_addr(payload.unwrap(), dims, valid, target_memory=target_memory))
 
 
 def extract_into(dst: Tile, src: Tile, index_row: IntLike, index_col: IntLike) -> Tile:

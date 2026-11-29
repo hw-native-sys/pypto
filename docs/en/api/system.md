@@ -44,11 +44,14 @@ still apply, including the restriction on odd V2C push codes 3/4.
 
 On A5, `pl.system.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid=1)`
 selects AIV1 for a direct FixPipe writeback from AIC. This form takes a
-compile-time Python integer 0 or 1 and converts the entire FP32 Acc into
-a same-shaped contiguous BF16 Vec mailbox at offset `[0, 0]`. The row pitch
+compile-time Python integer 0 or 1 and converts FP32 Acc into a contiguous
+BF16 Vec mailbox with the same physical shape at offset `[0, 0]`. The Acc
+must have full valid rows. Its valid column count can narrow the writeback
+and must be a positive multiple of 16 within the physical width. The row pitch
 must be 32-byte aligned. For a mailbox slice, the compiler must also be able
 to prove 32-byte alignment of its base address. The caller supplies the peer
 UB address and orders the producer and consumer with explicit synchronization.
+Set `pre_relu=True` to apply ReLU in the same single-lane FixPipe writeback.
 The matrix describes compiler contracts; device execution needs separate
 validation for each architecture.
 

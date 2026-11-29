@@ -151,6 +151,25 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
          "lower to pto.tinsert; the epilogue would be dropped";
 
   const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
+  const bool a5_bf16_flat_mat_insert =
+      codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
+      source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16 &&
+      source_view.blayout == ir::TileLayout::row_major && source_view.slayout == ir::TileLayout::none_box;
+  if (a5_bf16_flat_mat_insert) {
+    CHECK_SPAN(codegen.IsAIVFunction() && target == dst, op->span_)
+        << "tile.assemble: A5 BF16 ND Vec->Mat insertion requires an in-place Mat target in an AIV function";
+    const auto rows =
+        source_tile_type->shape_.size() == 2 ? As<ir::ConstInt>(source_tile_type->shape_[0]) : nullptr;
+    const auto cols =
+        source_view.valid_shape.size() == 2 ? As<ir::ConstInt>(source_view.valid_shape[1]) : nullptr;
+    const auto column = As<ir::ConstInt>(offset_tuple->elements_[1]);
+    CHECK_SPAN(rows && rows->value_ == 1 && cols && cols->value_ > 0 && cols->value_ % 16 == 0 && column &&
+                   column->value_ % 16 == 0,
+               op->span_)
+        << "tile.assemble: A5 BF16 ND Vec->Mat insertion requires one source row and 32-byte-aligned "
+           "valid width and column offset";
+  }
   const bool a5_bf16_mat_insert =
       codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
       source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
@@ -390,18 +409,15 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   // space, AND the whole tile config (it compares TileBufConfigAttr as one attr).
   // For a same-config assemble the source equals the result (guaranteed by
   // CheckSubviewTileCompat above), so seeding from the source is unchanged behavior.
-  // For a cross-space Acc->Mat assemble the Acc source and Mat result differ, so
-  // build the view from the *result* and keep only the source's physical window
-  // size (rows/cols; valid extents are applied below). Every dtype/layout/fractal/
-  // pad/space field then comes from the base by construction — no field-by-field
-  // patch to keep in sync, and it stays correct if a future IR change permits a
-  // requantising Acc->Mat (TMovOp::isAccToMat imposes no element-type constraint).
+  // For cross-space inserts, build the view from the Mat result and keep the
+  // source's physical window size. The view inherits the base's address space
+  // and tile config while the move keeps its original source type.
   auto view_type_info =
       codegen::ExtractTileTypeInfo(*source_tile_type, codegen.GetTypeString(source_tile_type->dtype_));
   auto view_memory_space = source_tile_type->memory_space_.value();
-  if (cross_space_acc_to_mat) {
+  if (cross_space_acc_to_mat || a5_bf16_flat_mat_insert) {
     INTERNAL_CHECK_SPAN(result_tile_type->memory_space_.has_value(), op->span_)
-        << "tile.assemble cross-space Acc->Mat result must carry a memory space for pto.subview result "
+        << "tile.assemble cross-space result must carry a memory space for pto.subview result "
            "typing";
     const int64_t window_rows = view_type_info.rows;
     const int64_t window_cols = view_type_info.cols;
@@ -504,16 +520,27 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     if (k == "transpose") transpose = AnyCast<bool>(v, "transpose");
   }
 
+  // The A5 multi-ND instruction keeps the batch stride in the GM partition
+  // and appends each matrix along NZ rows. Only flatten the destination.
+  const bool batched = src_tensor_type->shape_.size() == 3;
+  if (batched) {
+    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
+        << "Rank-3 gather_row requires A5 multi-ND loads";
+  }
+  const size_t matrix_axis = batched ? 1 : 0;
+
   // Constant `shapes`, and static valid under transpose, are op preconditions the
   // deducer already rejected with a user-facing message (DeduceTileGatherRowType).
   // Reaching codegen without them means a pass built the call, i.e. a compiler bug.
-  auto r_const = ir::As<ir::ConstInt>(shapes->elements_[0]);
-  auto c_const = ir::As<ir::ConstInt>(shapes->elements_[1]);
+  auto r_const = ir::As<ir::ConstInt>(shapes->elements_[matrix_axis]);
+  auto c_const = ir::As<ir::ConstInt>(shapes->elements_[matrix_axis + 1]);
   INTERNAL_CHECK_SPAN(r_const && c_const, op->span_)
       << "Internal error: tile.gather_row shapes must be compile-time constants for pto.subview sizes";
+  const auto batch = batched ? ir::As<ir::ConstInt>(shapes->elements_[0]) : nullptr;
+  const int64_t rows = batch ? batch->value_ * r_const->value_ : r_const->value_;
   // Destination subview shape: transpose maps a GM row [r, c] to an L1 column [c, r].
-  const int64_t sv_rows = transpose ? c_const->value_ : r_const->value_;
-  const int64_t sv_cols = transpose ? r_const->value_ : c_const->value_;
+  const int64_t sv_rows = transpose ? c_const->value_ : rows;
+  const int64_t sv_cols = transpose ? rows : c_const->value_;
 
   // Transfer extent in *GM partition* order. transpose presents the GM row [r, c]
   // as a DN column, so the source order is swapped there — and that swap makes
@@ -521,8 +548,12 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // both cases (same rule as sv_rows/sv_cols above).
   const std::vector<ExprPtr> xfer_elems =
       transpose ? std::vector<ExprPtr>{valid->elements_[1], valid->elements_[0]} : valid->elements_;
-  auto vr_const = ir::As<ir::ConstInt>(xfer_elems[0]);
-  auto vc_const = ir::As<ir::ConstInt>(xfer_elems[1]);
+  const auto dst_valid =
+      batched ? std::vector<ExprPtr>{std::make_shared<ir::ConstInt>(rows, DataType::INDEX, op->span_),
+                                     xfer_elems[2]}
+              : xfer_elems;
+  auto vr_const = ir::As<ir::ConstInt>(dst_valid[0]);
+  auto vc_const = ir::As<ir::ConstInt>(dst_valid[1]);
   INTERNAL_CHECK_SPAN(!transpose || (vr_const && vc_const), op->span_)
       << "Internal error: tile.gather_row transpose=True requires a static valid_shape";
 
@@ -598,7 +629,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // Cube FP4 subview operands must use the same logical units as its type.
   // Keep the GM partition in carrier units; non-FP4/Vec paths reuse the
   // original SSA extents and avoid redundant casts.
-  const auto pto_valid = codegen::GetPtoTileCoordinates(*dst_tile_type, xfer_elems);
+  const auto pto_valid = codegen::GetPtoTileCoordinates(*dst_tile_type, dst_valid);
   const auto dst_valid_codes = pto_valid == xfer_elems ? xfer_codes : GetSizeCodes(pto_valid, codegen);
   const auto pto_shape = codegen::GetPtoTileCoordinates(
       *dst_tile_type, {std::make_shared<ir::ConstInt>(phys_rows, DataType::INDEX, op->span_),
@@ -1702,8 +1733,10 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     if (single_lane || final) {
       // The destination dtype selects conversion and Final selects the unit flag on TMOV.
       const char* phase_attr = final ? ", stPhase = #pto<st_phase final>" : "";
+      const char* relu_attr =
+          op->GetKwarg<bool>("pre_relu", false) ? ", reluPreMode = #pto<relu_pre_mode normal_relu>" : "";
       codegen.Emit("pto.tmov ins(" + acc_code + " : " + acc_type + ") outs(" + dst_code + " : " + dst_type +
-                   ") {" + mode + phase_attr + "}");
+                   ") {" + mode + phase_attr + relu_attr + "}");
     } else {
       // This manually addressed primitive has an explicit in-bounds offset
       // contract. Cast to index without the partition_view helper's runtime
@@ -1758,7 +1791,19 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     const size_t source_index = explicit_destination ? 1 : 0;
     std::string src = codegen.GetExprAsCode(op->args_[source_index]);
     std::string src_type = codegen.GetExprTypeAnnotation(op->args_[source_index]);
-    const auto offsets = GetSizeCodes({op->args_[source_index + 1], op->args_[source_index + 2]}, codegen);
+    auto row_offset = op->args_[source_index + 1];
+    const auto source_tile = As<ir::TileType>(op->args_[source_index]->GetType());
+    const auto result_tile = As<ir::TileType>(op->GetType());
+    if (codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" && source_tile && result_tile &&
+        source_tile->dtype_.IsPackedFp4() && source_tile->GetMemorySpace() == ir::MemorySpace::Mat &&
+        result_tile->GetMemorySpace() == ir::MemorySpace::Left &&
+        ir::tile_view_semantics::GetEffectiveTileView(*source_tile).blayout == ir::TileLayout::col_major) {
+      // TEXTRACT's operand is a logical row coordinate. The Python offset
+      // counts FP4 carriers, and PTOAS preserves the scalar operand as given.
+      row_offset =
+          ir::MakeMul(row_offset, std::make_shared<ir::ConstInt>(2, DataType::INDEX, op->span_), op->span_);
+    }
+    const auto offsets = GetSizeCodes({row_offset, op->args_[source_index + 2]}, codegen);
 
     std::string result_target = codegen.GetCurrentResultTarget();
     std::string result_type = codegen.GetCurrentResultTileBufTypeStringFromTileType();
