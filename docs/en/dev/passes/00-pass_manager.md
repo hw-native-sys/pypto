@@ -127,9 +127,9 @@ struct PassProperties {
 | OutlineGraphScopes | SSAForm | SSAForm, GraphOutlined | — |
 | OutlineIncoreScopes | SSAForm | SSAForm, SplitIncoreOrch, AivSplitValid | — |
 | OutlineClusterScopes | SSAForm | SSAForm, ClusterOutlined | — |
-| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | ConvertTensorToTileOps | SSAForm, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, IncoreTileOps, NormalizedStmtStructure, AivSplitValid | AivSplitValid |
 | OptimizeOrchTensors | SplitIncoreOrch, IncoreTileOps | SplitIncoreOrch, IncoreTileOps | — |
+| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | LowerCompositeOps | — | — | — |
 | FlattenTileNdTo2D | SSAForm, IncoreTileOps, NormalizedStmtStructure | SSAForm, TileOps2D, NormalizedStmtStructure | — |
 | LegalizeTileCast | — | — | — |
@@ -500,6 +500,10 @@ The `Default` pipeline starts with
 for `InlineFunctions` on TMR and preserves them for outlining and boundary
 legalization on HBG. The scope outliners for SIMT and registers run before
 `InlineFunctions`.
+
+After outlining, `ConvertTensorToTileOps` materializes output arguments. `OptimizeOrchTensors`
+resolves physical strides from the orchestration call sites before `DeduplicateOutlinedKernels`
+compares the resulting signatures.
 
 The PTO-oriented tile stage of `Default` is:
 

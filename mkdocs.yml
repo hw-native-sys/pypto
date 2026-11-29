@@ -323,9 +323,9 @@ nav:
           - en/dev/passes/09-outline_graph_scopes.md
           - en/dev/passes/10-outline_incore_scopes.md
           - en/dev/passes/11-outline_cluster_scopes.md
-          - en/dev/passes/12-deduplicate_outlined_kernels.md
           - en/dev/passes/13-convert_tensor_to_tile_ops.md
           - en/dev/passes/14-optimize_orch_tensors.md
+          - en/dev/passes/12-deduplicate_outlined_kernels.md
           - en/dev/passes/15-lower_composite_ops.md
           - en/dev/passes/16-flatten_tile_nd_to_2d.md
           - en/dev/passes/17-block_nz_tensor_views.md

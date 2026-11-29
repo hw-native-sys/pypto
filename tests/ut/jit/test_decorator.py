@@ -6826,8 +6826,9 @@ class TestRuntimeSizedLocalExtents:
 
         assert isinstance(entry.specialize(), ir.Program)
 
-    def test_descriptor_reshape_repeated_snapshot_square_tile_dep(self):
-        """The shared square type also survives verified lowering with fixed-size tile computation."""
+    @pytest.mark.parametrize("crop", [False, True], ids=["packed_square", "cropped_square"])
+    def test_descriptor_reshape_repeated_snapshot_square_tile_dep(self, crop):
+        """Preserve the shared square extent and check whether its underlying rows are packed."""
 
         @jit.incore
         def square_tile_dep(x: pl.Tensor, out: pl.Out[pl.Tensor]):
@@ -6846,7 +6847,21 @@ class TestRuntimeSizedLocalExtents:
             view = pl.reshape(block, [n, n])
             return square_tile_dep(view, out)
 
-        program = entry.lower()
+        @jit
+        def packed_entry(
+            src: pl.Tensor[[_PAGES_3033, _PAGES_3033], pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 2], pl.FP32]],
+        ):
+            n = pl.tensor.dim(src, 0)
+            view = pl.reshape(src, [n, n])
+            return square_tile_dep(view, out)
+
+        if crop:
+            with pytest.raises(ValueError, match=r"tensor\.reshape requires packed ND storage"):
+                entry.lower()
+            program = entry.specialize()
+        else:
+            program = packed_entry.lower()
         assert isinstance(program, ir.Program)
         kernel = program.get_function("square_tile_dep")
         assert kernel is not None

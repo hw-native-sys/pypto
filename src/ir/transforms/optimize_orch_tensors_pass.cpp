@@ -23,6 +23,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -63,27 +64,6 @@ FunctionPtr FindFunction(const ProgramPtr& program, const std::string& name) {
     if (func->name_ == name) return func;
   }
   return nullptr;
-}
-
-/// Compute row-major strides from a shape: [D1*D2*...*Dn, D2*...*Dn, ..., 1].
-/// Returns empty vector if any dimension is not a ConstInt.
-std::vector<ExprPtr> ComputeRowMajorStrides(const std::vector<ExprPtr>& shape) {
-  std::vector<int64_t> dims;
-  dims.reserve(shape.size());
-  for (const auto& dim : shape) {
-    auto ci = As<ConstInt>(dim);
-    if (!ci) return {};
-    dims.push_back(ci->value_);
-  }
-
-  size_t ndim = dims.size();
-  std::vector<ExprPtr> strides(ndim);
-  int64_t product = 1;
-  for (size_t i = ndim; i > 0; --i) {
-    strides[i - 1] = std::make_shared<ConstInt>(product, DataType::INDEX, Span::unknown());
-    product *= dims[i - 1];
-  }
-  return strides;
 }
 
 /// Preserve assignment symmetry when input/output stride refinement rewrites
@@ -826,226 +806,135 @@ class IterArgReuseOptimizer {
 // ============================================================================
 // Pattern 2: AssembleParentStridesOptimizer
 //
-// Cross-function analysis: scans orchestration for
-//   tensor.assemble(parent, incore_result, offset)
-// where incore_result comes from an InCore call. Records the parent
-// tensor's shape. Then updates the InCore function's Out param
-// TensorType to carry parent-derived strides via TensorView.
+// Trace each call result to its assemble destination. A standalone result
+// uses its own packed allocation. Both paths constrain the same kernel ABI.
 // ============================================================================
+
+struct OutputLayout {
+  std::vector<ExprPtr> strides;
+  TensorLayout layout;
+  bool packed;
+  bool consistent = true;
+};
+
+// Orchestration joins can acquire more producers after their first use (a
+// loop backedge or a later Graph caller). Record edges while resolving values,
+// then push each destination's layout backwards to the actual dispatch sites.
+class OutputDestinations {
+ public:
+  size_t Seed(size_t source) {
+    const auto id = nodes_.size();
+    nodes_.emplace_back();
+    AddSource(id, source);
+    return id;
+  }
+
+  void AddSource(size_t node, size_t source) {
+    if (node && source && node != source) nodes_[node].sources.push_back(source);
+  }
+
+  size_t Register(const Expr* dispatch, size_t ret) {
+    auto [entry, inserted] = calls_[dispatch].try_emplace(ret, 0);
+    if (inserted) entry->second = Seed(0);
+    return entry->second;
+  }
+
+  size_t Forward(const Expr* dispatch, size_t ret, size_t source) {
+    if (!source) return 0;
+    const auto id = Register(dispatch, ret);
+    if (nodes_[id].sources.empty()) {
+      AddSource(id, source);
+      forwarded_.push_back(id);
+    }
+    return id;
+  }
+
+  void Assemble(size_t producer, const TensorTypePtr& source, std::vector<ExprPtr> strides,
+                TensorLayout layout, bool consistent, std::optional<size_t> constraint) {
+    if (!producer || !source) return;
+    const auto rank = source->shape_.size();
+    if (strides.size() < rank) consistent = false;
+    if (strides.size() > rank) {
+      strides.erase(strides.begin(), strides.end() - static_cast<std::ptrdiff_t>(rank));
+    }
+    const auto declared = source->tensor_view_ ? source->tensor_view_->layout : TensorLayout::ND;
+    const bool packed = consistent && layout == declared &&
+                        AreExprVectorsEqual(strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                         source->shape_, declared));
+    demands_.push_back({producer, {std::move(strides), layout, packed, consistent}, constraint});
+  }
+
+  void Propagate(const std::vector<bool>& conflicts) {
+    std::vector<size_t> pending;
+    for (auto& demand : demands_) {
+      if (demand.constraint && conflicts[*demand.constraint]) {
+        demand.layout.consistent = false;
+        demand.layout.packed = false;
+      }
+      if (Merge(nodes_[demand.producer].required, demand.layout)) pending.push_back(demand.producer);
+    }
+    while (!pending.empty()) {
+      const auto id = pending.back();
+      pending.pop_back();
+      const auto& required = nodes_[id].required;
+      if (!required) continue;
+      for (auto source : nodes_[id].sources) {
+        if (Merge(nodes_[source].required, *required)) pending.push_back(source);
+      }
+    }
+    // Each invocation of a Graph represents a distinct use of its result.
+    // An invocation without an assemble must preserve the standalone write
+    // even if another invocation redirected the same helper's output.
+    for (const auto id : forwarded_) {
+      if (!nodes_[id].required) pending.push_back(id);
+    }
+    while (!pending.empty()) {
+      const auto id = pending.back();
+      pending.pop_back();
+      if (nodes_[id].standalone) continue;
+      nodes_[id].standalone = true;
+      for (const auto source : nodes_[id].sources) pending.push_back(source);
+    }
+  }
+
+  bool Standalone(size_t producer) const { return nodes_[producer].standalone; }
+
+  const std::optional<OutputLayout>& Required(size_t producer) const { return nodes_[producer].required; }
+
+ private:
+  static bool Merge(std::optional<OutputLayout>& dst, const OutputLayout& next) {
+    if (!dst) {
+      dst = next;
+      return true;
+    }
+    const bool consistent = dst->consistent && next.consistent && dst->layout == next.layout &&
+                            AreExprVectorsEqual(dst->strides, next.strides);
+    const bool packed = dst->packed && next.packed && dst->layout == next.layout;
+    const bool changed = consistent != dst->consistent || packed != dst->packed;
+    dst->consistent = consistent;
+    dst->packed = packed;
+    return changed;
+  }
+
+  struct Node {
+    std::vector<size_t> sources;
+    std::optional<OutputLayout> required;
+    bool standalone = false;
+  };
+  struct Demand {
+    size_t producer;
+    OutputLayout layout;
+    std::optional<size_t> constraint;
+  };
+  std::vector<Node> nodes_{1};  // 0 has no producer.
+  std::unordered_map<const Expr*, std::unordered_map<size_t, size_t>> calls_;
+  std::vector<Demand> demands_;
+  std::vector<size_t> forwarded_;
+};
 
 class AssembleParentStridesOptimizer {
  public:
-  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names) {
-    auto parent_shapes = Analyze(program, incore_names);
-    if (parent_shapes.empty()) return program;
-
-    std::vector<FunctionPtr> new_functions;
-    for (const auto& [gvar, func] : program->functions_) {
-      new_functions.push_back(func);
-    }
-
-    Apply(new_functions, incore_names, parent_shapes);
-
-    return std::make_shared<Program>(new_functions, program->name_, program->span_);
-  }
-
- private:
-  using ParentShapeMap = std::unordered_map<std::string, std::unordered_map<size_t, std::vector<ExprPtr>>>;
-
-  // -- Analysis: IRVisitor that tracks InCore call results and finds assemble patterns --
-
-  class AssembleAnalyzer : public IRVisitor {
-   public:
-    AssembleAnalyzer(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names)
-        : program_(program), incore_names_(incore_names) {}
-
-    const ParentShapeMap& result() const { return result_; }
-
-   protected:
-    void VisitStmt_(const AssignStmtPtr& op) override {
-      auto call = As<Call>(op->value_);
-      if (!call) {
-        // Check for TupleGetItem extracting from an InCore call result
-        auto tgi = As<TupleGetItemExpr>(op->value_);
-        if (tgi) {
-          auto src_var = AsVarLike(tgi->tuple_);
-          if (src_var) {
-            auto it = var_to_incore_return_.find(src_var.get());
-            if (it != var_to_incore_return_.end()) {
-              var_to_incore_return_[op->var_.get()] = {it->second.func_name,
-                                                       static_cast<size_t>(tgi->index_)};
-            }
-          }
-        }
-        return;
-      }
-
-      // Check if this is an InCore call
-      auto fname = GetCallFuncName(call);
-      if (incore_names_.count(fname)) {
-        auto incore_func = FindFunction(program_, fname);
-        if (incore_func && incore_func->return_types_.size() == 1) {
-          var_to_incore_return_[op->var_.get()] = {fname, 0};
-        } else if (incore_func && incore_func->return_types_.size() > 1) {
-          var_to_incore_return_[op->var_.get()] = {fname, SIZE_MAX};
-        }
-        return;
-      }
-
-      // Check if this is a tensor.assemble(parent, source, offset)
-      if (!std::dynamic_pointer_cast<const GlobalVar>(call->op_) && IsOp(call, "tensor.assemble") &&
-          call->args_.size() == 3) {
-        auto parent_var = AsVarLike(call->args_[0]);
-        auto source_var = AsVarLike(call->args_[1]);
-        if (!parent_var || !source_var) return;
-
-        auto src_it = var_to_incore_return_.find(source_var.get());
-        if (src_it == var_to_incore_return_.end()) return;
-        if (src_it->second.return_index == SIZE_MAX) return;
-
-        auto parent_tensor_type = As<TensorType>(parent_var->GetType());
-        if (!parent_tensor_type) return;
-
-        result_[src_it->second.func_name][src_it->second.return_index] = parent_tensor_type->shape_;
-      }
-    }
-
-   private:
-    struct IncoreReturnInfo {
-      std::string func_name;
-      size_t return_index;
-    };
-
-    const ProgramPtr& program_;
-    const std::unordered_set<std::string>& incore_names_;
-    std::unordered_map<const Var*, IncoreReturnInfo> var_to_incore_return_;
-    ParentShapeMap result_;
-  };
-
-  /// Analyze orchestration functions for tensor.assemble patterns.
-  ParentShapeMap Analyze(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names) {
-    AssembleAnalyzer analyzer(program, incore_names);
-    for (const auto& [gvar, func] : program->functions_) {
-      if (incore_names.count(func->name_)) continue;
-      analyzer.VisitStmt(func->body_);
-    }
-    return analyzer.result();
-  }
-
-  static std::vector<ExprPtr> ComputeStrides(const std::vector<ExprPtr>& shape) {
-    return ComputeRowMajorStrides(shape);
-  }
-
-  // -- Mutation: IRMutator that propagates updated param types through tile.store --
-
-  class ParamStrideUpdateMutator : public IRMutator {
-   public:
-    void AddSubstitution(const Var* old_ptr, const VarPtr& new_var) {
-      subs_[old_ptr] = new_var;
-      refined_vars_.insert(new_var.get());
-    }
-
-   protected:
-    ExprPtr VisitExpr_(const VarPtr& op) override {
-      auto it = subs_.find(op.get());
-      if (it != subs_.end()) return it->second;
-      auto remap_it = var_remap_.find(op.get());
-      if (remap_it != var_remap_.end()) return remap_it->second;
-      return op;
-    }
-
-    StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-      auto assign = RetypeStrideRefinedAssignment(op, As<AssignStmt>(IRMutator::VisitStmt_(op)), var_remap_);
-      if (assign->var_.get() != op->var_.get()) refined_vars_.insert(assign->var_.get());
-
-      auto call = As<Call>(assign->value_);
-      if (!call || !IsOp(call, "tile.store") || call->args_.size() < 3) return assign;
-
-      auto out_var = AsVarLike(call->args_[2]);
-      if (!out_var || !refined_vars_.count(out_var.get())) return assign;
-
-      auto out_type = out_var->GetType();
-      auto new_call = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, out_type, call->span_);
-      auto new_var = std::make_shared<Var>(assign->var_->name_hint_, out_type, assign->var_->span_);
-      var_remap_[op->var_.get()] = new_var;
-      refined_vars_.insert(new_var.get());
-      auto result = MutableCopy(assign);
-      result->var_ = new_var;
-      result->value_ = new_call;
-      return result;
-    }
-
-   private:
-    std::unordered_map<const Var*, VarPtr> subs_;
-    std::unordered_set<const Var*> refined_vars_;
-    std::unordered_map<const Var*, VarPtr> var_remap_;
-  };
-
-  /// Apply assemble parent strides to InCore functions.
-  void Apply(std::vector<FunctionPtr>& functions, const std::unordered_set<std::string>& incore_names,
-             const ParentShapeMap& parent_shapes) {
-    for (auto& func : functions) {
-      if (!incore_names.count(func->name_)) continue;
-
-      auto ps_it = parent_shapes.find(func->name_);
-      if (ps_it == parent_shapes.end()) continue;
-      const auto& return_idx_to_shape = ps_it->second;
-
-      auto out_mappings = BuildOutParamReturnMappings(func);
-      if (out_mappings.empty()) continue;
-
-      bool changed = false;
-      std::vector<VarPtr> new_params = func->params_;
-
-      for (const auto& opm : out_mappings) {
-        auto shape_it = return_idx_to_shape.find(opm.return_index);
-        if (shape_it == return_idx_to_shape.end()) continue;
-
-        auto full_strides = ComputeStrides(shape_it->second);
-        if (full_strides.empty()) continue;
-
-        auto tensor_type = As<TensorType>(func->params_[opm.param_index]->GetType());
-        if (!tensor_type) continue;
-
-        // Extract trailing strides matching the output tensor's rank.
-        // For a 3D parent [B, M, N] with strides [M*N, N, 1] and a 2D output [M', N'],
-        // we need the last 2 strides: [N, 1].
-        size_t out_rank = tensor_type->shape_.size();
-        if (out_rank > full_strides.size()) continue;
-        std::vector<ExprPtr> strides(full_strides.end() - static_cast<std::ptrdiff_t>(out_rank),
-                                     full_strides.end());
-
-        // Materialising the parent's strides says nothing about byte order, so
-        // keep whatever layout the parameter already declared. Hard-coding ND
-        // silently retyped an NZ or MX parameter and left the call site's
-        // argument disagreeing with it.
-        const TensorLayout param_layout =
-            tensor_type->tensor_view_ ? tensor_type->tensor_view_->layout : TensorLayout::ND;
-        TensorView view(std::move(strides), param_layout);
-        auto new_type = std::make_shared<TensorType>(tensor_type->shape_, tensor_type->dtype_,
-                                                     tensor_type->memref_, std::move(view));
-        auto new_param = std::make_shared<Var>(func->params_[opm.param_index]->name_hint_, new_type,
-                                               func->params_[opm.param_index]->span_);
-
-        changed = true;
-        new_params[opm.param_index] = new_param;
-      }
-
-      if (!changed) continue;
-
-      ParamStrideUpdateMutator mutator;
-      for (size_t i = 0; i < func->params_.size(); ++i) {
-        if (new_params[i].get() != func->params_[i].get()) {
-          mutator.AddSubstitution(func->params_[i].get(), new_params[i]);
-        }
-      }
-      auto new_body = mutator.VisitStmt(func->body_);
-
-      func = std::make_shared<Function>(func->name_, new_params, func->param_directions_, func->return_types_,
-                                        new_body, func->span_, func->func_type_, func->level_, func->role_,
-                                        func->attrs_, func->requires_runtime_binding_, func->ir_stage_);
-    }
-  }
+  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names);
 };
 
 // ============================================================================
@@ -1464,17 +1353,15 @@ class AssembleLoopRewriter {
 // ============================================================================
 // Pattern 4: SliceInputStridesOptimizer
 //
-// Cross-function analysis: scans orchestration for
-//   tensor.slice(parent, size, offset)
-// where the slice result is passed as an In argument to an InCore call.
-// Records the parent tensor's shape. Then updates the InCore function's
-// In param TensorType to carry parent-derived strides via TensorView.
+// Resolve GM storage across every orchestration path before specializing a kernel.
+// A generated kernel has one addressing contract for each formal parameter.
 // ============================================================================
 
 class SliceInputStridesOptimizer {
  public:
-  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names) {
-    auto input_shapes = Analyze(program, incore_names);
+  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names,
+                 OutputDestinations* outputs = nullptr) {
+    auto input_shapes = Analyze(program, incore_names, outputs);
     if (input_shapes.empty()) return program;
 
     std::vector<FunctionPtr> new_functions;
@@ -1488,8 +1375,7 @@ class SliceInputStridesOptimizer {
   }
 
  private:
-  // func_name -> { param_index -> metadata }. Legacy InCore entries carry
-  // parent shapes; explicit AIV entries carry resolved physical strides.
+  // func_name -> { param_index -> resolved physical strides and layout }.
   struct InputMetadata {
     std::vector<ExprPtr> dimensions;
     TensorLayout layout = TensorLayout::ND;
@@ -1521,8 +1407,9 @@ class SliceInputStridesOptimizer {
 
   class SliceAnalyzer : public IRVisitor {
    public:
-    SliceAnalyzer(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names)
-        : program_(program), incore_names_(incore_names) {
+    SliceAnalyzer(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names,
+                  OutputDestinations* outputs = nullptr)
+        : program_(program), incore_names_(incore_names), outputs_(outputs) {
       for (const auto& [gvar, func] : program->functions_) functions_.emplace(func->name_, func);
     }
 
@@ -1602,7 +1489,10 @@ class SliceInputStridesOptimizer {
       for (size_t i = 0; i < constraints_.size(); ++i) {
         for (const auto parent : constraints_[i].parents) dependents[parent].push_back(i);
         pitch_conflict[i] = !constraints_[i].consistent;
-        if (constraints_[i].sliced || !constraints_[i].packed_nd || pitch_conflict[i]) pending.push_back(i);
+        if (constraints_[i].sliced || !constraints_[i].packed_nd || pitch_conflict[i] ||
+            constraints_[i].shape_changes) {
+          pending.push_back(i);
+        }
       }
       while (!pending.empty()) {
         auto index = pending.back();
@@ -1613,16 +1503,20 @@ class SliceInputStridesOptimizer {
           const bool conflict = pitch_conflict[dependent] || pitch_conflict[index];
           const bool packed_nd = child.packed_nd && constraints_[index].packed_nd &&
                                  !(child.uses_inherited_pitch && pitch_conflict[index]);
+          const bool shape_changes = child.shape_changes || constraints_[index].shape_changes;
           if (sliced == child.sliced && packed_nd == child.packed_nd &&
-              conflict == pitch_conflict[dependent]) {
+              conflict == pitch_conflict[dependent] && shape_changes == child.shape_changes) {
             continue;
           }
           child.sliced = sliced;
+          child.shape_changes = shape_changes;
           child.packed_nd = packed_nd;
           pitch_conflict[dependent] = conflict;
           pending.push_back(dependent);
         }
       }
+      if (outputs_) RecordOutputSites(pitch_conflict);
+      auto consensus = CollectStaticConsensus(pitch_conflict);
       for (const auto& root : external_roots_) {
         const auto& binding = aiv_bindings_.at(root.function->name_).at(root.param);
         const bool runtime_strides =
@@ -1639,6 +1533,7 @@ class SliceInputStridesOptimizer {
       ValidateConstraints(descriptor_roots_, false);
       ValidateConstraints(std::move(constraint_roots_), true);
 
+      ApplyStaticConsensus(consensus);
       for (const auto& [name, params] : aiv_bindings_) {
         for (const auto& [index, binding] : params) {
           if (!binding.sliced && (!binding.constraint || !constraints_[*binding.constraint].sliced)) continue;
@@ -1674,61 +1569,37 @@ class SliceInputStridesOptimizer {
       auto value = ResolveStorage(op->value_);
       IRVisitor::VisitStmt_(op);
       BindStorage(op->var_.get(), std::move(value));
-      auto call = As<Call>(op->value_);
-      if (!call) return;
-
-      // Track tensor.slice(parent, size, offset) results
-      if (!std::dynamic_pointer_cast<const GlobalVar>(call->op_) && IsOp(call, "tensor.slice") &&
-          call->args_.size() >= 3) {
-        auto parent_var = AsVarLike(call->args_[0]);
-        if (parent_var) {
-          auto parent_tensor_type = As<TensorType>(parent_var->GetType());
-          if (parent_tensor_type) {
-            var_to_parent_shape_[op->var_.get()] = parent_tensor_type->shape_;
-          }
-        }
-        return;
-      }
-
-      // Check InCore calls: map sliced In arguments to parent shapes
-      auto fname = GetCallFuncName(call);
-      if (!incore_names_.count(fname)) return;
-
-      const auto found = functions_.find(fname);
-      if (found == functions_.end()) return;
-      const auto& incore_func = found->second;
-      if (incore_func->func_type_ == FunctionType::AIV) return;  // handled for Call and Submit below
-
-      for (size_t i = 0; i < call->args_.size() && i < incore_func->param_directions_.size(); ++i) {
-        if (incore_func->param_directions_[i] != ParamDirection::In) continue;
-
-        auto arg_var = AsVarLike(call->args_[i]);
-        if (!arg_var) continue;
-
-        auto it = var_to_parent_shape_.find(arg_var.get());
-        if (it == var_to_parent_shape_.end()) continue;
-
-        auto conflict_key = fname + ":" + std::to_string(i);
-        if (conflicted_.count(conflict_key)) continue;
-
-        auto& entry = result_[fname][i].dimensions;
-        if (entry.empty()) {
-          entry = it->second;
-        } else if (!ShapesMatch(entry, it->second)) {
-          conflicted_.insert(conflict_key);
-          entry.clear();
-        }
-      }
     }
 
     void VisitExpr_(const CallPtr& op) override {
+      if (outputs_ && IsOp(op, "tensor.assemble")) {
+        const auto parent = ResolveStorage(op->args_[0]);
+        outputs_->Assemble(ResolveStorage(op->args_[1]).producer, AsTensorTypeLike(op->args_[1]->GetType()),
+                           parent.strides, parent.layout, parent.consistent, parent.constraint);
+      }
       AnalyzeCall(op->op_, op->args_, op->span_, false);
       IRVisitor::VisitExpr_(op);
+      // A pre-SSA Out/InOut scalar call may overwrite a known local extent.
+      // A Submit copies scalar arguments.
+      if (!As<GlobalVar>(op->op_)) return;
+      auto callee = functions_.find(op->op_->name_);
+      if (callee == functions_.end()) return;
+      const auto& directions = callee->second->param_directions_;
+      for (size_t i = 0; i < op->args_.size() && i < directions.size(); ++i) {
+        if (directions[i] != ParamDirection::In && As<ScalarType>(op->args_[i]->GetType())) {
+          if (auto var = AsVarLike(op->args_[i])) BindStorage(var.get(), {});
+        }
+      }
     }
 
     void VisitExpr_(const SubmitPtr& op) override {
       AnalyzeCall(op->op_, op->args_, op->span_, true);
       IRVisitor::VisitExpr_(op);
+    }
+
+    void VisitStmt_(const EvalStmtPtr& op) override {
+      if (outputs_) ResolveStorage(op->expr_);
+      IRVisitor::VisitStmt_(op);
     }
 
     void VisitStmt_(const ReturnStmtPtr& op) override {
@@ -1791,6 +1662,10 @@ class SliceInputStridesOptimizer {
    private:
     struct LazyTuple;
     struct Storage {
+      size_t producer = 0;
+      bool fresh_allocation = false;
+      ConstIntPtr constant;
+      std::vector<ExprPtr> shape;
       std::vector<ExprPtr> strides;
       TensorLayout layout = TensorLayout::ND;
       bool sliced = false;
@@ -1817,7 +1692,40 @@ class SliceInputStridesOptimizer {
       std::vector<size_t> parents;
       bool uses_inherited_pitch = false;
       bool requires_packed_nd = false;
+      bool shape_changes = false;
+      // Graph slots share a group while every invocation supplies the same descriptor.
+      size_t descriptor_group = 0;
     };
+    // Record the actual storage and the per-dispatch wrapper proof separately.
+    // Two packed tensors may have different pitches when the kernel recovers
+    // their different widths at runtime.
+    struct OutputSite {
+      ExprPtr dispatch;
+      FunctionPtr callee;
+      size_t index;
+      size_t supplied;
+      size_t return_index;
+      Storage storage;
+    };
+    struct StaticSite {
+      const Function* callee;
+      size_t index;
+      Storage storage;
+      std::vector<ExprPtr> expected;
+      bool implicit;
+      bool runtime_packed;
+      std::vector<std::pair<std::optional<size_t>, bool>> shared_dimensions;
+    };
+    struct Consensus {
+      const StaticSite* first;
+      bool implicit = true;
+      bool consistent = true;
+    };
+    struct DimensionBindings {
+      std::unordered_map<const Var*, ExprPtr> values;
+      std::unordered_map<const Var*, std::pair<size_t, std::optional<size_t>>> sources;
+    };
+
     struct ExternalRoot {
       const Function* function;
       size_t param;
@@ -1953,6 +1861,7 @@ class SliceInputStridesOptimizer {
       auto& constraint = constraints_[index];
       constraint.consistent &= yielded.consistent && initial.layout == yielded.layout &&
                                AreExprVectorsEqual(initial.strides, yielded.strides);
+      constraint.shape_changes |= !AreExprVectorsEqual(initial.shape, yielded.shape);
       constraint.sliced |= initial.sliced || yielded.sliced;
       constraint.packed_nd &= initial.packed_nd && yielded.packed_nd;
       if (yielded.constraint) constraint.parents.push_back(*yielded.constraint);
@@ -1982,6 +1891,9 @@ class SliceInputStridesOptimizer {
     }
 
     Storage SeedStorage(Storage value, const Span& span) {
+      // Loop carries and Graph formals may later receive a different scalar.
+      value.constant.reset();
+      if (outputs_ && !value.strides.empty()) value.producer = outputs_->Seed(value.producer);
       if (value.elements || value.lazy) {
         auto node = std::make_unique<LazyTuple>();
         node->initial = value;
@@ -1997,6 +1909,9 @@ class SliceInputStridesOptimizer {
     }
 
     Storage MergeStorage(Storage value, const Storage& other, const Span& span, bool backedge = false) {
+      if (value.constant && (!other.constant || !AreExprsEqual(value.constant, other.constant))) {
+        value.constant.reset();
+      }
       if (value.elements || value.lazy) {
         if ((value.lazy && value.lazy == other.lazy) ||
             (value.elements && value.elements == other.elements)) {
@@ -2016,6 +1931,11 @@ class SliceInputStridesOptimizer {
           node.projected[index] = MergeStorage(element, alternate, span, true);
         }
       } else if (!value.strides.empty()) {
+        if (outputs_) {
+          if (!backedge) value.producer = outputs_->Seed(value.producer);
+          outputs_->AddSource(value.producer, other.producer);
+          value.fresh_allocation &= other.fresh_allocation;
+        }
         if (!backedge) AddConstraint(value, span);
         if (value.constraint) Constrain(*value.constraint, value, other);
         value.sliced |= other.sliced;
@@ -2065,6 +1985,7 @@ class SliceInputStridesOptimizer {
       }
       auto tensor = AsTensorTypeLike(type);
       if (!tensor) return info;
+      info.shape = tensor->shape_;
       const auto layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : TensorLayout::ND;
       info.layout = layout;
       if (layout == TensorLayout::ND || layout == TensorLayout::DN) {
@@ -2108,14 +2029,77 @@ class SliceInputStridesOptimizer {
           if (param) {
             if (auto storage =
                     ArgumentStorage(callee, call->args_, supplied, *param, As<Submit>(expr) != nullptr)) {
+              const auto producer = value.producer;
               value = *storage;
+              // After Pattern 2, a generated Out slot carries the addressing
+              // used by the writer. Its backing allocation may have a wider
+              // descriptor than the tensor just written. Alias returns (In/
+              // InOut, Graph and opaque kernels) still carry the actual view.
+              if (!outputs_ && callee->func_type_ == FunctionType::InCore &&
+                  callee->param_directions_[*param] == ParamDirection::Out) {
+                auto written = TypeStorage(callee->params_[*param]->GetType());
+                if (std::all_of(written.strides.begin(), written.strides.end(),
+                                [](const auto& stride) { return As<ConstInt>(stride) != nullptr; })) {
+                  value = std::move(written);
+                }
+              }
+              if (producer) value.producer = producer;
+            }
+            if (outputs_ && callee->func_type_ == FunctionType::InCore &&
+                callee->param_directions_[*param] == ParamDirection::Out &&
+                AsTensorTypeLike(callee->params_[*param]->GetType())) {
+              value.producer = outputs_->Register(expr.get(), i);
+              if (output_sites_
+                      .try_emplace(value.producer, OutputSite{expr, callee, *param, supplied, i, value})
+                      .second) {
+                const auto type = AsTensorTypeLike(callee->params_[*param]->GetType());
+                const auto dynamic = [](const ExprPtr& dim) { return !As<ConstInt>(dim); };
+                const auto& declared = type->tensor_view_;
+                if (std::any_of(type->shape_.begin(), type->shape_.end(), dynamic) ||
+                    (declared && std::any_of(declared->stride.begin(), declared->stride.end(), dynamic))) {
+                  auto& dims = output_dimensions_[expr.get()];
+                  if (!dims) dims = WrapperDimensions(*callee, call->args_, supplied);
+                }
+              }
+              value.fresh_allocation = false;
             }
           }
+        }
+        if (outputs_ && callee->func_type_ == FunctionType::Graph) {
+          value.producer = outputs_->Forward(expr.get(), i, value.producer);
         }
         results.push_back(std::move(value));
       }
       if (As<Submit>(expr)) results.emplace_back();  // TASK_ID has no tensor storage.
       return results;
+    }
+
+    // Snapshot scalar extents at their definition. In particular, dim(a, 1)
+    // reads the descriptor bound to a here, even if a is reassigned later.
+    ConstIntPtr ConstantExtent(const ExprPtr& expr) {
+      if (auto value = As<ConstInt>(expr)) return value;
+      if (auto found = storage_.find(expr.get()); found != storage_.end()) {
+        return found->second.constant;
+      }
+      if (auto binary = As<BinaryExpr>(expr)) {
+        auto lhs = ConstantExtent(binary->left_);
+        if (!lhs) return nullptr;
+        auto rhs = ConstantExtent(binary->right_);
+        return rhs ? As<ConstInt>(
+                         arith::TryConstFoldBinary(binary->GetKind(), lhs, rhs, GetScalarDtype(binary)))
+                   : nullptr;
+      }
+      if (auto call = As<Call>(expr); call && IsOp(call, "tensor.dim") && call->args_.size() == 2) {
+        auto dim = As<ConstInt>(call->args_[1]);
+        auto tensor = ResolveStorage(call->args_[0]);
+        // A window can clamp at runtime, and a later Graph caller or loop
+        // backedge may supply a different shape.
+        if (dim && dim->value_ >= 0 && static_cast<size_t>(dim->value_) < tensor.shape.size() &&
+            !tensor.sliced && !tensor.constraint) {
+          return As<ConstInt>(tensor.shape[dim->value_]);
+        }
+      }
+      return nullptr;
     }
 
     Storage ResolveStorage(const ExprPtr& expr) {
@@ -2145,8 +2129,18 @@ class SliceInputStridesOptimizer {
         return info;
       }
       auto info = TypeStorage(expr->GetType());
+      if (As<ScalarType>(expr->GetType())) {
+        info.constant = ConstantExtent(expr);
+        return info;
+      }
+      if (auto call = As<Call>(expr); outputs_ && call && IsOp(call, "tensor.create")) {
+        info.fresh_allocation = true;
+        return info;
+      }
       if (auto call = As<Call>(expr); call && IsOp(call, "tensor.slice")) {
         info = ResolveStorage(call->args_[0]);
+        info.producer = 0;  // A partial result cannot select a whole output destination.
+        info.fresh_allocation = false;
         info.sliced = true;
         const auto shape_type = As<TupleType>(call->args_[1]->GetType());
         INTERNAL_CHECK_SPAN(shape_type, call->span_) << "tensor.slice shape must have tuple type";
@@ -2176,6 +2170,7 @@ class SliceInputStridesOptimizer {
         // inner axis could therefore shrink while still inheriting the original
         // pitch. Only admit slabs retaining every inner extent at offset zero.
         const auto result = AsTensorTypeLike(expr->GetType());
+        if (result) info.shape = result->shape_;
         const auto offsets = ExtractTupleElements(call->args_[2], shape.size());
         bool seen_leading = false;
         bool full_inner_axes = shape.size() == source_rank && offsets.size() == source_rank;
@@ -2225,6 +2220,11 @@ class SliceInputStridesOptimizer {
               auto inferred =
                   OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
               info = TypeStorage(inferred->GetType());
+              for (auto* values : {&info.shape, &info.strides}) {
+                for (auto& extent : *values) {
+                  if (auto constant = ConstantExtent(extent)) extent = constant;
+                }
+              }
               info.sliced = source.sliced;
               info.packed_nd &= source.packed_nd;
               info.consistent = source.consistent;
@@ -2256,11 +2256,253 @@ class SliceInputStridesOptimizer {
       // Synthesized outputs allocate shape/dtype only, hence packed row-major
       // storage regardless of an explicit view on the formal parameter.
       Storage value;
+      value.shape = tensor->shape_;
       value.packed_nd = true;
       value.strides = tensor_view_semantics::BuildLogicalStridesFromLayout(tensor->shape_, TensorLayout::ND);
       value.sliced = tensor->tensor_view_ && (!tensor->tensor_view_->stride.empty() ||
                                               tensor->tensor_view_->layout != TensorLayout::ND);
       return value;
+    }
+
+    // The generated wrapper takes explicit scalar arguments first, then recovers
+    // each remaining symbol from a tensor descriptor. Infer bindings per tensor:
+    // two actuals with the same formal W must not independently select two Ws.
+    DimensionBindings WrapperDimensions(const Function& callee, const std::vector<ExprPtr>& args,
+                                        size_t supplied) {
+      DimensionBindings bindings;
+      for (size_t i = 0; i < supplied; ++i) {
+        if (As<ScalarType>(callee.params_[i]->GetType())) {
+          bindings.values.emplace(callee.params_[i].get(), args[i]);
+          bindings.sources.emplace(callee.params_[i].get(), std::make_pair(i, std::nullopt));
+        }
+      }
+      for (size_t i = 0; i < supplied; ++i) {
+        const auto& formal = callee.params_[i];
+        auto formal_type = AsTensorTypeLike(formal->GetType());
+        if (!formal_type || std::all_of(formal_type->shape_.begin(), formal_type->shape_.end(),
+                                        [](const auto& dim) { return As<ConstInt>(dim) != nullptr; })) {
+          continue;
+        }
+        // A Graph formal is only an annotation; the runtime sees its caller's
+        // descriptor. Use the resolved logical shape, excluding unrelated
+        // metadata (strides and valid_shape cannot supply wrapper dimensions).
+        auto actual = ResolveStorage(args[i]);
+        auto signature = std::make_shared<TensorType>(formal_type->shape_, formal_type->dtype_);
+        auto descriptor = std::make_shared<TensorType>(actual.shape, formal_type->dtype_);
+        auto source = std::make_shared<Var>(formal->name_hint_, signature, formal->span_);
+        auto value = std::make_shared<Var>(formal->name_hint_, descriptor, args[i]->span_);
+        auto inferred = DeduceCallTypeBindings({source}, {value});
+        var_collectors::VarDefUseCollector symbols;
+        for (const auto& dim : formal_type->shape_) symbols.VisitExpr(dim);
+        for (const auto* var : symbols.var_uses_ordered) {
+          auto extent = inferred.find(var);
+          if (extent != inferred.end() && bindings.values.emplace(var, extent->second).second) {
+            bindings.sources.emplace(var, std::make_pair(i, actual.constraint));
+          }
+        }
+      }
+      return bindings;
+    }
+
+    void RecordStaticSite(const Function& callee, size_t index, const TensorTypePtr& formal,
+                          const TensorTypePtr& actual, const Storage& info, const std::vector<ExprPtr>& args,
+                          size_t supplied, std::optional<DimensionBindings>& dimensions) {
+      const auto& view = formal->tensor_view_;
+      CHECK_SPAN(!view || view->layout == info.layout, *info.span)
+          << callee.name_ << ": tensor argument disagrees with the parameter's explicit layout";
+      // NZ / MX arguments have non-affine physical storage. The type verifier
+      // and blocked-layout lowering own those contracts.
+      if (info.layout != TensorLayout::ND && info.layout != TensorLayout::DN) return;
+      auto instantiate = [&](const ExprPtr& expr) {
+        if (As<ConstInt>(expr)) return expr;
+        if (!dimensions) dimensions = WrapperDimensions(callee, args, supplied);
+        return transform_utils::Substitute(expr, dimensions->values);
+      };
+      auto shape = formal->shape_;
+      for (auto& extent : shape) extent = instantiate(extent);
+      if (view && !view->stride.empty()) {
+        auto declared = view->stride;
+        for (auto& stride : declared) stride = instantiate(stride);
+        CHECK_SPAN(AreExprVectorsEqual(declared, info.strides), *info.span)
+            << callee.name_ << ": tensor argument disagrees with the parameter's explicit physical strides";
+      }
+      const auto expected = tensor_view_semantics::BuildLogicalStridesFromLayout(shape, info.layout);
+      const auto formal_packed =
+          tensor_view_semantics::BuildLogicalStridesFromLayout(formal->shape_, info.layout);
+      bool implicit = expected.size() == info.strides.size() && info.consistent;
+      bool runtime_packed = implicit && !view && info.packed_nd;
+      bool dynamic = false;
+      var_collectors::VarDefUseCollector pitch_symbols;
+      for (size_t axis = 0; implicit && axis < expected.size(); ++axis) {
+        // An implicit view never addresses a nonzero index on a singleton axis.
+        // An explicit stride annotation above is still a strict contract.
+        const auto extent = As<ConstInt>(shape[axis]);
+        const auto actual_extent =
+            axis < actual->shape_.size() ? As<ConstInt>(actual->shape_[axis]) : nullptr;
+        if (!view && extent && extent->value_ == 1 && actual_extent && actual_extent->value_ == 1) continue;
+        implicit = AreExprsEqual(expected[axis], info.strides[axis]);
+        if (!As<ConstInt>(formal_packed[axis])) {
+          dynamic = true;
+          pitch_symbols.VisitExpr(formal_packed[axis]);
+        } else if (axis + 1 < expected.size()) {
+          // Across an unresolved join, a fixed outer pitch cannot be derived
+          // from packed storage alone.
+          runtime_packed = false;
+        }
+      }
+      // A shifted inner crop can clamp to a smaller width at runtime while
+      // its raw parent pitch stays fixed. Never infer a dynamic packed ND
+      // stride from an apparent shape match on that path.
+      if (dynamic && info.layout == TensorLayout::ND && !info.packed_nd) implicit = false;
+      const bool singleton_row = !view && info.layout == TensorLayout::ND && !shape.empty() &&
+                                 std::all_of(shape.begin(), shape.end() - 1, [](const auto& dim) {
+                                   auto value = As<ConstInt>(dim);
+                                   return value && value->value_ == 1;
+                                 });
+      StaticSite site{&callee,  index,    info,
+                      expected, implicit, implicit && (singleton_row || (dynamic && runtime_packed)),
+                      {}};
+      if (implicit && dimensions) {
+        for (const auto* symbol : pitch_symbols.var_uses_ordered) {
+          auto binding = dimensions->sources.find(symbol);
+          if (binding == dimensions->sources.end()) continue;
+          const auto& [source, constraint] = binding->second;
+          if (source == index || (!info.constraint && !constraint)) continue;
+          const auto other = AsTensorTypeLike(callee.params_[source]->GetType());
+          const bool same_axes = other && AreExprVectorsEqual(formal->shape_, other->shape_);
+          site.shared_dimensions.emplace_back(constraint, same_axes);
+        }
+      }
+      static_sites_.push_back(std::move(site));
+    }
+
+    // Once backedges and Graph calls are known, a write into an assemble
+    // destination replaces the temporary's storage. An independent output
+    // keeps its actual allocation. Both use the same wrapper/ABI proof as In.
+    void RecordOutputSites(const std::vector<bool>& pitch_conflict) {
+      outputs_->Propagate(pitch_conflict);
+      for (const auto& entry : output_sites_) {
+        const auto producer = entry.first;
+        const auto& site = entry.second;
+        const auto formal = AsTensorTypeLike(site.callee->params_[site.index]->GetType());
+        if (formal->tensor_view_ && formal->tensor_view_->layout != TensorLayout::ND &&
+            formal->tensor_view_->layout != TensorLayout::DN) {
+          continue;
+        }
+        auto info = site.storage;
+        info.span = &site.dispatch->span_;
+        auto call = transform_utils::AsCallOrSubmitView(site.dispatch);
+        const auto actual =
+            site.index < site.supplied ? AsTensorTypeLike(call->args_[site.index]->GetType()) : formal;
+        auto record = [&](const Storage& storage) {
+          RecordStaticSite(*site.callee, site.index, formal, actual, storage, call->args_, site.supplied,
+                           output_dimensions_[site.dispatch.get()]);
+        };
+        if (const auto& required = outputs_->Required(producer)) {
+          auto dest = info;
+          dest.strides = required->strides;
+          dest.layout = required->layout;
+          dest.consistent = required->consistent;
+          dest.packed_nd = required->packed && required->layout == TensorLayout::ND;
+          dest.constraint.reset();
+          record(dest);
+          if (!outputs_->Standalone(producer)) continue;
+        }
+        auto result_type = site.dispatch->GetType();
+        if (auto tuple = As<TupleType>(result_type); tuple && site.return_index < tuple->types_.size()) {
+          result_type = tuple->types_[site.return_index];
+        }
+        auto written = AsTensorTypeLike(result_type);
+        if (written && actual && !actual->tensor_view_ && info.packed_nd && !info.constraint &&
+            !info.sliced && info.shape.size() == written->shape_.size() &&
+            info.shape.size() == formal->shape_.size()) {
+          // A standalone write determines the contents of a fresh allocation.
+          // For a caller-provided packed output, a shared symbolic extent in
+          // its declaration follows the instantiated return type of this
+          // dispatch. Keep unrelated or concrete destination extents intact.
+          for (size_t i = 0; i < info.shape.size(); ++i) {
+            if (info.fresh_allocation ||
+                (!As<ConstInt>(info.shape[i]) && AreExprsEqual(info.shape[i], formal->shape_[i]))) {
+              info.shape[i] = written->shape_[i];
+            }
+          }
+          info.strides = tensor_view_semantics::BuildLogicalStridesFromLayout(info.shape, info.layout);
+        }
+        record(info);
+      }
+    }
+
+    using StaticConsensus = std::unordered_map<std::string, std::unordered_map<size_t, Consensus>>;
+
+    StaticConsensus CollectStaticConsensus(const std::vector<bool>& pitch_conflict) {
+      StaticConsensus result;
+      for (const auto& site : static_sites_) {
+        const auto& info = site.storage;
+        bool implicit = site.implicit;
+        const size_t missing = constraints_.size();
+        const size_t node = info.constraint.value_or(missing);
+        const size_t group = node == missing ? 0 : constraints_[node].descriptor_group;
+        const bool varying_pitch = node != missing && pitch_conflict[node];
+        for (const auto& [source, same_axes] : site.shared_dimensions) {
+          const size_t other = source.value_or(missing);
+          const bool same_descriptor =
+              same_axes && other != missing &&
+              (other == node || (group && group == constraints_[other].descriptor_group));
+          // A packed target can change width independently of the descriptor
+          // providing W. The first invocation's matching width is insufficient.
+          if (!same_descriptor &&
+              (varying_pitch || (other != missing && constraints_[other].shape_changes))) {
+            implicit = false;
+          }
+        }
+        if (node != missing) {
+          const bool runtime = implicit && site.runtime_packed && constraints_[node].packed_nd;
+          (runtime ? descriptor_roots_ : constraint_roots_).push_back(node);
+          implicit &= runtime || !pitch_conflict[node];
+        }
+        auto& slot = result[site.callee->name_].try_emplace(site.index, Consensus{&site}).first->second;
+        slot.implicit &= implicit && slot.first->storage.layout == info.layout;
+        slot.consistent &= info.consistent && slot.first->storage.layout == info.layout &&
+                           AreExprVectorsEqual(slot.first->storage.strides, info.strides);
+      }
+      return result;
+    }
+
+    void ApplyStaticConsensus(const StaticConsensus& result) {
+      // Report a dispatch in program order, independent of unordered map iteration.
+      for (const auto& site : static_sites_) {
+        const auto& name = site.callee->name_;
+        const auto index = site.index;
+        const auto& binding = result.at(name).at(index);
+        if (binding.first != &site) continue;
+        const auto& info = site.storage;
+        const auto formal = AsTensorTypeLike(site.callee->params_[index]->GetType());
+        if (binding.implicit) {
+          if (!formal->tensor_view_ && info.layout != TensorLayout::ND) {
+            result_[name][index] = {{}, info.layout};
+          }
+          continue;
+        }
+        CHECK_SPAN(binding.consistent, *info.span)
+            << name << ": conflicting physical strides or layouts for tensor parameter '"
+            << site.callee->params_[index]->name_hint_
+            << "'; this parameter requires one consistent static stride "
+               "and layout across all call sites; "
+               "pass the full parent tensor with parent-relative indices or use @pl.jit.inline";
+        CHECK_SPAN(!info.strides.empty() &&
+                       std::all_of(info.strides.begin(), info.strides.end(),
+                                   [](const auto& stride) { return As<ConstInt>(stride) != nullptr; }),
+                   *info.span)
+            << name << ": tensor parameter '" << site.callee->params_[index]->name_hint_
+            << "' cannot prove that the " << (info.packed_nd ? "packed argument" : "argument")
+            << "'s physical strides " << FormatShape(info.strides) << " match the wrapper's strides "
+            << FormatShape(site.expected)
+            << "; this call requires static physical strides. Pass the full "
+               "parent tensor with parent-relative indices or use @pl.jit.inline";
+        if (!formal->tensor_view_ || formal->tensor_view_->stride.empty()) {
+          result_[name][index] = {info.strides, info.layout};
+        }
+      }
     }
 
     void AnalyzeCall(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span, bool submit) {
@@ -2273,6 +2515,7 @@ class SliceInputStridesOptimizer {
       const auto supplied = args.size() >= ctx && args.size() <= params.size() ? args.size() - ctx : 0;
       if (!incore_names_.count(callee->name_)) {
         auto& bindings = caller_bindings_[callee->name_];
+        std::unordered_map<size_t, std::unordered_map<const Expr*, size_t>> groups;
         for (size_t i = 0; i < params.size() - ctx; ++i) {
           auto value = ArgumentStorage(callee, args, supplied, i, submit);
           if (!value) continue;
@@ -2282,13 +2525,25 @@ class SliceInputStridesOptimizer {
           } else {
             binding->second = MergeStorage(binding->second, *value, span, true);
           }
+          if (i < supplied && binding->second.constraint) {
+            auto& group = constraints_[*binding->second.constraint].descriptor_group;
+            auto [entry, fresh] = groups[group].try_emplace(args[i].get(), next_descriptor_group_);
+            if (fresh) ++next_descriptor_group_;
+            group = entry->second;
+          }
         }
         AnalyzeFunction(callee);
         return;
       }
-      if (callee->func_type_ != FunctionType::AIV) return;
-      // Include omitted Out slots before the CommCtx suffix in consensus.
+      if (outputs_) return;
+      const bool external = callee->HasAttr(kAttrExternalSource);
+      std::optional<DimensionBindings> dimensions;
+      // Submit may allocate omitted Out slots before the CommCtx suffix.
       for (size_t i = 0; i < params.size() - ctx; ++i) {
+        if (callee->func_type_ == FunctionType::InCore &&
+            callee->param_directions_[i] == ParamDirection::Out) {
+          continue;  // Output storage is inferred by Pattern 2.
+        }
         auto tensor = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
         if (!tensor) continue;
         // Blocked layouts have their own legalization; their logical strides
@@ -2298,6 +2553,17 @@ class SliceInputStridesOptimizer {
         auto value = ArgumentStorage(callee, args, supplied, i, submit);
         if (!value) continue;
         auto info = *value;
+        info.span = &span;
+        // AIV Out includes runtime-allocated Submit slots and follows its
+        // existing output descriptor contract. This pass specializes inputs.
+        if (!external && callee->param_directions_[i] != ParamDirection::Out) {
+          auto formal = AsTensorTypeLike(params[i]->GetType());
+          if (formal && (!formal->tensor_view_ || formal->tensor_view_->layout == TensorLayout::ND ||
+                         formal->tensor_view_->layout == TensorLayout::DN)) {
+            RecordStaticSite(*callee, i, formal, tensor, info, args, supplied, dimensions);
+          }
+          continue;
+        }
         if (info.constraint) {
           if (callee->HasAttr(kAttrExternalSource)) {
             external_roots_.push_back({callee.get(), i, *info.constraint});
@@ -2317,8 +2583,8 @@ class SliceInputStridesOptimizer {
 
     const ProgramPtr& program_;
     const std::unordered_set<std::string>& incore_names_;
-    std::unordered_map<const Var*, std::vector<ExprPtr>> var_to_parent_shape_;
-    std::unordered_set<std::string> conflicted_;
+    size_t next_descriptor_group_ = 1;
+    std::vector<StaticSite> static_sites_;
     InputShapeMap result_;
     std::unordered_map<std::string, FunctionPtr> functions_;
     Bindings storage_;
@@ -2329,6 +2595,9 @@ class SliceInputStridesOptimizer {
     std::unordered_set<std::string> analyzing_;
     std::unordered_set<std::string> analyzed_;
     std::string current_function_;
+    OutputDestinations* outputs_;
+    std::unordered_map<size_t, OutputSite> output_sites_;
+    std::unordered_map<const Expr*, std::optional<DimensionBindings>> output_dimensions_;
     std::unordered_map<std::string, std::unordered_map<size_t, Storage>> aiv_bindings_;
     std::unordered_map<const Function*, std::vector<std::optional<size_t>>> return_params_;
     std::vector<std::unique_ptr<LazyTuple>> lazy_tuples_;
@@ -2338,17 +2607,16 @@ class SliceInputStridesOptimizer {
     std::vector<size_t> descriptor_roots_;
   };
 
-  InputShapeMap Analyze(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names) {
+  InputShapeMap Analyze(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names,
+                        OutputDestinations* outputs) {
     return_lineage::ScopedTraceCache trace_cache;
-    SliceAnalyzer analyzer(program, incore_names);
+    SliceAnalyzer analyzer(program, incore_names, outputs);
     analyzer.AnalyzeFunctions();
     return analyzer.result();
   }
 
   class InParamSubstitutionMutator : public IRMutator {
    public:
-    explicit InParamSubstitutionMutator(bool refine_metadata) : refine_metadata_(refine_metadata) {}
-
     void AddSubstitution(const Var* old_ptr, const VarPtr& new_var) { subs_[old_ptr] = new_var; }
 
    protected:
@@ -2404,11 +2672,10 @@ class SliceInputStridesOptimizer {
     ExprPtr VisitExpr_(const CallPtr& op) override {
       auto call = As<Call>(IRMutator::VisitExpr_(op));
       if (call.get() != op.get() &&
-          (ResultAliasedArgIndex(call) ||
-           (refine_metadata_ && (IsTensorMetadataView(call) || IsOp(call, "tensor.slice"))))) {
+          (ResultAliasedArgIndex(call) || (IsTensorMetadataView(call) || IsOp(call, "tensor.slice")))) {
         // Metadata views change shape/layout without being whole-value aliases.
         // Both kinds must infer from the refined operands, preserving attributes.
-        if (refine_metadata_ && IsOp(call, "tensor.reshape")) {
+        if (IsOp(call, "tensor.reshape")) {
           auto tensor = AsTensorTypeLike(call->args_[0]->GetType());
           INTERNAL_CHECK_SPAN(tensor, call->span_) << "tensor.reshape source must have tensor type";
           const auto& view = tensor->tensor_view_;
@@ -2497,7 +2764,6 @@ class SliceInputStridesOptimizer {
       return result;
     }
 
-    bool refine_metadata_;
     std::unordered_map<const Type*, TypePtr> effective_types_;
     std::unordered_map<const Var*, VarPtr> subs_;
   };
@@ -2515,64 +2781,20 @@ class SliceInputStridesOptimizer {
       std::vector<VarPtr> new_params = func->params_;
 
       for (const auto& [param_idx, metadata] : param_idx_to_shape) {
-        const auto& parent_shape = metadata.dimensions;
-        if (parent_shape.empty()) continue;  // conflicted or not from slice
-        if (param_idx >= func->params_.size()) continue;
-
-        auto full_strides =
-            func->func_type_ == FunctionType::AIV ? parent_shape : ComputeRowMajorStrides(parent_shape);
-        if (full_strides.empty()) continue;
-
-        auto tensor_type = AsTensorTypeLike(func->params_[param_idx]->GetType());
-        if (!tensor_type) continue;
-
-        // An explicit AIV declaration must agree with the caller's storage.
-        if (func->func_type_ == FunctionType::AIV && tensor_type->tensor_view_) {
-          CHECK_SPAN(tensor_type->tensor_view_->layout == metadata.layout, func->params_[param_idx]->span_)
-              << "AIV tensor argument disagrees with the parameter's explicit layout; "
-                 "declare the actual storage layout or pass a matching tensor";
-        }
-        if (tensor_type->tensor_view_.has_value() && !tensor_type->tensor_view_->stride.empty()) {
-          CHECK_SPAN(func->func_type_ != FunctionType::AIV ||
-                         (ShapesMatch(tensor_type->tensor_view_->stride, full_strides) &&
-                          tensor_type->tensor_view_->layout == metadata.layout),
+        const auto tensor_type = AsTensorTypeLike(func->params_[param_idx]->GetType());
+        const auto& declared = tensor_type->tensor_view_;
+        CHECK_SPAN(!declared || declared->layout == metadata.layout, func->params_[param_idx]->span_)
+            << "Tensor argument disagrees with the parameter's explicit layout";
+        if (declared && !declared->stride.empty()) {
+          CHECK_SPAN(AreExprVectorsEqual(declared->stride, metadata.dimensions),
                      func->params_[param_idx]->span_)
-              << "AIV sliced tensor argument disagrees with the parameter's explicit physical strides";
+              << "Tensor argument disagrees with the parameter's explicit physical strides";
           continue;
         }
-
-        // NZ bytes are fractal-blocked, so the parent's logical row-major strides
-        // do not describe them. BlockNzTensorViews derives the real strides from
-        // the blocked shape and refuses an explicit one; stamping them here made
-        // it blame the user for a stride they never wrote.
-        const auto& param_view = tensor_type->tensor_view_;
-        if (param_view.has_value() && param_view->layout == TensorLayout::NZ) continue;
-
-        size_t in_rank = tensor_type->shape_.size();
-        if (in_rank > full_strides.size()) continue;
-        std::vector<ExprPtr> strides(full_strides.end() - static_cast<std::ptrdiff_t>(in_rank),
-                                     full_strides.end());
-
-        // AIV metadata resolves the physical layout as well as its strides.
-        // Legacy InCore metadata contains only a parent shape, so that path
-        // retains the layout already declared on the parameter.
-        const TensorLayout param_layout =
-            func->func_type_ == FunctionType::AIV
-                ? metadata.layout
-                : (tensor_type->tensor_view_ ? tensor_type->tensor_view_->layout : TensorLayout::ND);
-        TensorView view =
-            tensor_type->tensor_view_.value_or(TensorView(std::vector<ExprPtr>{}, param_layout));
-        view.layout = param_layout;
-        view.stride = std::move(strides);
-        TypePtr new_type;
-        if (auto distributed = As<DistributedTensorType>(tensor_type)) {
-          new_type = std::make_shared<DistributedTensorType>(tensor_type->shape_, tensor_type->dtype_,
-                                                             tensor_type->memref_, std::move(view),
-                                                             distributed->window_buffer_);
-        } else {
-          new_type = std::make_shared<TensorType>(tensor_type->shape_, tensor_type->dtype_,
-                                                  tensor_type->memref_, std::move(view));
-        }
+        auto view = declared.value_or(TensorView(std::vector<ExprPtr>{}, metadata.layout));
+        view.layout = metadata.layout;
+        view.stride = metadata.dimensions;
+        const auto new_type = WithView(tensor_type, std::move(view));
         auto new_param = std::make_shared<Var>(func->params_[param_idx]->name_hint_, new_type,
                                                func->params_[param_idx]->span_);
 
@@ -2582,7 +2804,7 @@ class SliceInputStridesOptimizer {
 
       if (!changed) continue;
 
-      InParamSubstitutionMutator mutator(func->func_type_ == FunctionType::AIV);
+      InParamSubstitutionMutator mutator;
       for (size_t i = 0; i < func->params_.size(); ++i) {
         if (new_params[i].get() != func->params_[i].get()) {
           mutator.AddSubstitution(func->params_[i].get(), new_params[i]);
@@ -2594,6 +2816,23 @@ class SliceInputStridesOptimizer {
     }
   }
 };
+
+ProgramPtr AssembleParentStridesOptimizer::Run(const ProgramPtr& program,
+                                               const std::unordered_set<std::string>& incore_names) {
+  auto device_names = incore_names;
+  bool has_output = false;
+  for (const auto& [symbol, func] : program->functions_) {
+    if (func->func_type_ == FunctionType::AIV) device_names.insert(func->name_);
+    if (func->func_type_ == FunctionType::InCore &&
+        std::find(func->param_directions_.begin(), func->param_directions_.end(), ParamDirection::Out) !=
+            func->param_directions_.end()) {
+      has_output = true;
+    }
+  }
+  if (!has_output) return program;
+  OutputDestinations outputs;
+  return SliceInputStridesOptimizer().Run(program, device_names, &outputs);
+}
 
 }  // namespace
 

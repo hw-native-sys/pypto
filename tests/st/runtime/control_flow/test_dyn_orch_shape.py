@@ -54,6 +54,7 @@ from examples.models.paged_attention import (
     kernel_softmax_prepare,
 )
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
+from pypto import ir
 from pypto.runtime.runner import RunConfig
 
 M = pl.dynamic("M")
@@ -807,7 +808,7 @@ class TestDynOrchShapeOperations:
     )
     def test_dyn_orch_paged_attention(
         self,
-        test_runner,
+        tmp_path,
         platform,
         batch,
         num_heads,
@@ -816,27 +817,27 @@ class TestDynOrchShapeOperations:
         context_len,
         max_model_len,
     ):
-        """Test paged attention with fully dynamic dims in the orchestration signature.
-
-        The a5sim variant exercises a CPU sim path bug (TMATMUL bf16
-        unsupported) and is skipped at runtime until that is resolved. The
-        onboard a5 variant is intentionally **not** skipped so real hardware
-        coverage is preserved.
-        """
-        if platform == "a5sim":
-            pytest.skip("CPU sim path bug: TMATMUL does not support bf16 data type")
-        result = test_runner.run(
-            DynOrchPagedAttentionTestCase(
-                batch=batch,
-                num_heads=num_heads,
-                head_dim=head_dim,
-                block_size=block_size,
-                context_len=context_len,
-                max_model_len=max_model_len,
-                platform=platform,
-            )
+        """A sample with HD=128 cannot establish that every runtime row has pitch 128."""
+        case = DynOrchPagedAttentionTestCase(
+            batch=batch,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            block_size=block_size,
+            context_len=context_len,
+            max_model_len=max_model_len,
+            platform=platform,
         )
-        assert result.passed, f"Dyn orch paged attention test failed: {result.error}"
+        diagnostic = (
+            r"kernel_online_update: tensor parameter 'dst[^']*'.*physical strides \[HD, 1\]"
+            r".*wrapper's strides \[128, 1\]"
+        )
+        with pytest.raises(ValueError, match=diagnostic):
+            ir.compile(
+                case.get_program(),
+                output_dir=str(tmp_path),
+                backend_type=case.config.backend_type,
+                execution_mode=case.config.execution_mode,
+            )
 
 
 if __name__ == "__main__":

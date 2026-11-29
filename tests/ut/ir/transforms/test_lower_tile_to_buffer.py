@@ -852,8 +852,7 @@ def test_call_attributes_outside_lowering_contract_keep_whole_kernel_on_tile(pla
     ir.assert_structural_equal(*outputs, enable_auto_mapping=True)
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
-def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
+def _assemble_into_3d_parent(parent_width):
     @pl.program
     class AssembleOutput:
         @pl.function(type=pl.FunctionType.InCore)
@@ -869,18 +868,34 @@ def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
         def main(
             self,
             source: pl.Tensor[[4, 16], pl.FP32],
-            output: pl.Out[pl.Tensor[[2, 4, 16], pl.FP32]],
-        ) -> pl.Tensor[[2, 4, 16], pl.FP32]:
+            output: pl.Out[pl.Tensor[[2, 4, parent_width], pl.FP32]],
+        ) -> pl.Tensor[[2, 4, parent_width], pl.FP32]:
             for index in pl.range(2):
                 chunk = pl.create_tensor([4, 16], dtype=pl.FP32)
                 chunk = self.compute(source, chunk)
                 output = pl.assemble(output, chunk, [index, 0, 0])
             return output
 
+    return AssembleOutput
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_packed_gm_return_remains_eligible_for_buffer_ir(planner):
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
+        result = PassManager(OptimizationStrategy.Default).run_passes(_assemble_into_3d_parent(16))
+    function = result.get_function("compute")
+    assert function is not None and function.attrs["buffer_ir_selected"] is True
+    assert function.ir_stage == ir.FunctionIRStage.Buffer
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
+    # The rank-2 result is packed at 16, while each destination row has pitch 32.
+    program = _assemble_into_3d_parent(32)
     outputs = []
     for enabled in (False, True):
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
-            result = PassManager(OptimizationStrategy.Default).run_passes(AssembleOutput)
+            result = PassManager(OptimizationStrategy.Default).run_passes(program)
         function = result.get_function("compute")
         assert function is not None
         if enabled:

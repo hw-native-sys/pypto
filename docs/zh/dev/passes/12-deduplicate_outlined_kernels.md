@@ -1,8 +1,8 @@
 # DeduplicateOutlinedKernels
 
-在 tensor pipeline 的 `OutlineClusterScopes` 后、`ConvertTensorToTileOps` 前执行。
-它在同一 Program 内复用函数定义，保留每个 Call 和 Submit：两个等价 kernel 合并为
-一个定义，但仍执行两次。
+默认流水线在 `OptimizeOrchTensors` 之后运行本 pass，此时提取出的内核已带有调用点要求的物理步长。
+即使计算和逻辑形状相同，步长或布局不同的内核也会保留各自的定义。等价内核共享一个定义，每个 Call 和
+Submit 仍各执行一次。本 pass 也可以单独用于 tensor IR。
 
 ```python
 # Before

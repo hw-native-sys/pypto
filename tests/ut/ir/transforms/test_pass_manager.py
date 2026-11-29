@@ -19,9 +19,9 @@ TENSOR_ONLY_PASSES = [
     "OutlineGraphScopes",
     "OutlineIncoreScopes",
     "OutlineClusterScopes",
-    "DeduplicateOutlinedKernels",
     "ConvertTensorToTileOps",
     "OptimizeOrchTensors",
+    "DeduplicateOutlinedKernels",
 ]
 
 TENSOR_OPTIMIZATION_PASSES = [

@@ -18,6 +18,7 @@ the conditions under which optional or backend-dependent passes run.
   receiving a page number for every invocation.
 - Documentation numbers are reading-order labels, not absolute execution slots:
   repeated utility passes and conditional passes can make those numbers differ.
+- The filenames for entries 12–14 retain their original numbers to preserve links.
 - If a pipeline pass has no page yet, reserve its number and note the gap in the
   index so subsequent page numbers remain aligned.
 
@@ -47,9 +48,9 @@ Keep the English and Chinese documentation synchronized.
 | 09 | [OutlineGraphScopes](09-outline_graph_scopes.md) | Outlines `pl.graph` regions into `FunctionType.Graph` functions, converging the scope form with `@pl.jit.graph` |
 | 10 | [OutlineIncoreScopes](10-outline_incore_scopes.md) | Outlines InCore scopes into separate functions |
 | 11 | [OutlineClusterScopes](11-outline_cluster_scopes.md) | Outlines Cluster scopes into Group functions and standalone Spmd scopes into Spmd functions |
-| 12 | [DeduplicateOutlinedKernels](12-deduplicate_outlined_kernels.md) | Reuses closed outlined kernels and exclusive Group bundles while preserving every dispatch |
-| 13 | [ConvertTensorToTileOps](13-convert_tensor_to_tile_ops.md) | Converts tensor ops to tile ops in InCore functions, updating orchestration call sites |
-| 14 | [OptimizeOrchTensors](14-optimize_orch_tensors.md) | Eliminates redundant orchestration allocations and improves data flow |
+| 12 | [ConvertTensorToTileOps](13-convert_tensor_to_tile_ops.md) | Converts tensor ops to tile ops in InCore functions, updating orchestration call sites |
+| 13 | [OptimizeOrchTensors](14-optimize_orch_tensors.md) | Eliminates redundant orchestration allocations and improves data flow |
+| 14 | [DeduplicateOutlinedKernels](12-deduplicate_outlined_kernels.md) | Reuses closed outlined kernels and exclusive Group bundles while preserving every dispatch |
 | 15 | [LowerCompositeOps](15-lower_composite_ops.md) | Decomposes composite tile / distributed ops into primitives |
 | 16 | [FlattenTileNdTo2D](16-flatten_tile_nd_to_2d.md) | Flattens 3D+ tile operations to 2D by merging all but the last dimension |
 | 17 | [BlockNzTensorViews](17-block_nz_tensor_views.md) | Rewrites logical `pl.NZ` tensors into pto-isa's blocked rank-5 form and retargets their `tile.load` coordinates |

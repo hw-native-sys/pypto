@@ -14,6 +14,7 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
   集中记录，不为每次调用分配独立的页面编号。
 - 文档编号表示阅读顺序，不是绝对执行位置；重复调用的工具 pass 和条件执行的 pass
   可能使两者不同。
+- 第 12 至 14 项沿用原文件名，以保留现有链接。
 - 如果某个流水线 pass 尚无独立页面，请预留其编号并在索引中注明缺口，保持后续页面编号对齐。
 
 新增、删除或调整 pass 顺序时，请更新受影响的页面编号、本索引、pass manager 概述、
@@ -41,9 +42,9 @@ PyPTO IR 变换的参考文档，按阅读顺序组织。实际执行顺序请�
 | 09 | [OutlineGraphScopes](09-outline_graph_scopes.md) | 把 `pl.graph` 区域外提为 `FunctionType.Graph` 函数，使作用域形式与 `@pl.jit.graph` 汇聚 |
 | 10 | [OutlineIncoreScopes](10-outline_incore_scopes.md) | 把 InCore 作用域外提为独立函数 |
 | 11 | [OutlineClusterScopes](11-outline_cluster_scopes.md) | 把 Cluster 作用域外提为 Group 函数，独立 Spmd 作用域外提为 Spmd 函数 |
-| 12 | [DeduplicateOutlinedKernels](12-deduplicate_outlined_kernels.md) | 合并闭合的 outlined kernel 与独占 Group 单元，保留每次调用 |
-| 13 | [ConvertTensorToTileOps](13-convert_tensor_to_tile_ops.md) | 在 InCore 函数中把 tensor 算子转为 tile 算子，并更新编排层调用点 |
-| 14 | [OptimizeOrchTensors](14-optimize_orch_tensors.md) | 消除编排层冗余分配并改善数据流 |
+| 12 | [ConvertTensorToTileOps](13-convert_tensor_to_tile_ops.md) | 在 InCore 函数中把 tensor 算子转为 tile 算子，并更新编排层调用点 |
+| 13 | [OptimizeOrchTensors](14-optimize_orch_tensors.md) | 消除编排层冗余分配并改善数据流 |
+| 14 | [DeduplicateOutlinedKernels](12-deduplicate_outlined_kernels.md) | 合并闭合的 outlined kernel 与独占 Group 单元，保留每次调用 |
 | 15 | [LowerCompositeOps](15-lower_composite_ops.md) | 把复合 tile / 分布式算子分解为基础原语 |
 | 16 | [FlattenTileNdTo2D](16-flatten_tile_nd_to_2d.md) | 合并除最后一维外的所有维度，把 3D+ tile 操作拍平为 2D |
 | 17 | [BlockNzTensorViews](17-block_nz_tensor_views.md) | 把逻辑 `pl.NZ` 张量改写为 pto-isa 的分块 rank-5 形式，并同步改写其 `tile.load` 坐标 |

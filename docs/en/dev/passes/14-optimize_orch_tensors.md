@@ -10,7 +10,7 @@ After `ConvertTensorToTileOps`, orchestration functions allocate output tensors 
 
 - Input IR must have InCore scopes outlined with tile ops (run `ConvertTensorToTileOps` first)
 
-**When to use**: Run immediately after `ConvertTensorToTileOps` and before `FlattenTileNdTo2D`.
+The default pipeline runs this pass immediately after `ConvertTensorToTileOps` and before `DeduplicateOutlinedKernels`.
 
 ## API
 
@@ -56,9 +56,12 @@ for i in pl.range(N, init_values=[init_buf]):
 
 ### Pattern 2: Assemble Parent Strides (AssembleParentStridesOptimizer)
 
-**Problem**: When orchestration scatters InCore results into a larger tensor via `tensor.assemble`, the InCore function's `tile.store` doesn't know the parent tensor's strides, which can lead to suboptimal memory layout.
-
-**Solution**: Analyze `tensor.assemble(parent, incore_result, offset)` patterns in orchestration. Attach the parent tensor's shape as `TensorView` strides on the InCore function's `Out` param type, so `tile.store` can use the correct memory layout.
+For each InCore output, every Call and Submit contributes its destination strides. A result
+assembled into a parent view uses the physical strides of the corresponding parent axes.
+A standalone result contributes its own packed strides. Matching packed destinations keep
+the implicit layout. A common static non-packed stride is attached to the `Out` parameter
+so `tile.store` addresses the parent correctly. Conflicting destinations for one shared
+kernel produce a compile-time error.
 
 Refined output view types propagate through store results, local aliases, tuple construction, and projections. Subsequent loads and stores through those values retain the parent-derived strides, and assignments remain type-symmetric even without windowization.
 
@@ -72,22 +75,29 @@ Refined output view types propagate through store results, local aliases, tuple 
 
 ### Pattern 4: Slice Input Strides (SliceInputStridesOptimizer)
 
-**Problem**: When orchestration passes a sliced tensor (`tensor.slice`) as an `In` argument to an InCore function, the InCore function's parameter has contiguous strides (computed from its own shape), not the parent tensor's strides. This causes incorrect memory access when the slice is a non-contiguous view of the parent.
-
-**Solution**: Analyze `tensor.slice(parent, size, offset)` patterns in orchestration. When a slice result is passed as an `In` argument to an InCore call, attach the parent tensor's shape-derived strides via `TensorView` on the InCore function's `In` param type, so `tile.load` uses the correct memory layout.
+Every Call and Submit contributes the physical layout of each InCore or AIV `In` and `InOut`
+argument. Packed inputs keep implicit strides when each call supplies the dimensions used
+by the kernel. For example, a packed `[8, W]` argument has row stride `W`. Passing it to a
+parameter whose compiled signature is `[8, 256]` causes a compile-time error unless `W` is provably 256. For
+an unknown width, declare the parameter as `[8, W]` so the wrapper reads the width from
+its descriptor.
+When a call requires non-packed storage, every caller must agree on the
+same static strides and layout. A mismatch with another caller or with an explicit formal
+view produces a compile-time error, as does a dynamic non-packed pitch. Use separate
+outlined scopes (including `@pl.jit.inline`) or pass the full parent and relative offsets
+when the same computation needs different physical strides.
 
 Refined input view types also propagate through local aliases, tuple construction, and tuple projections, so subsequent uses retain the parent strides and assignments remain type-symmetric.
 
-Explicit AIV callees also receive physical strides for sliced `In`, `InOut`, and
-caller-supplied `Out` arguments, including `Submit` calls. Analysis follows nested
+For AIV callees, this analysis also includes caller-supplied `Out` arguments. Analysis follows nested
 slices, aliases (including host `tensor.write`, `tensor.assemble`, and `tensor.expand_clone` results),
 nested tuple projections, returned parameter writebacks, and explicit
 dropped axes. Both literal and tuple-valued slice shapes are accepted. Distributed
 tensor parameters retain their kind and window-buffer identity. Non-inlined Graph
 parameters receive storage metadata from their first caller; subsequent callers
 constrain the same records. Cached return storage preserves views created inside
-Graph helpers without rescanning their bodies. Graph-to-AIV forwarding and returned
-views therefore enforce consistent physical strides across callers. Forwarded tuples
+Graph helpers without rescanning their bodies. Views passed through Graph helpers or returned
+from them participate in caller stride checks. Forwarded tuples
 follow the declared return slots, and slice provenance from later callers reaches
 previously analyzed consumers. Parameter
 references in function attributes (including external return contracts) are remapped
@@ -98,8 +108,7 @@ the resolved layout to ND, matching slice type deduction; dropping only leading
 axes preserves DN. Metadata-only transpose and view operations derive storage from
 their source, including non-trailing axis swaps. Shape/dtype reinterprets must
 meet the operator's packed-storage contract after slice strides are resolved.
-In orchestration, the additional reshape constraint is checked only when its result reaches an AIV
-operand; unrelated InCore and unused reshape paths retain their existing behavior.
+Orchestration checks this reshape constraint when the result reaches an analyzed kernel operand.
 Refined types propagate through AIV For/While carries (including nested tuples), loop results, matching branch joins, and SIMT launch arguments and their
 SSA results. Metadata views inside AIV bodies and result-alias operations re-deduce their result types from the refined
 arguments while preserving call attributes. Loop backedges and branch yields must agree with the refined storage
@@ -109,9 +118,6 @@ Tuple carries allocate constraints lazily for projected elements; reusing a wide
 tuple across loops does not eagerly copy every tensor leaf.
 For example, an `[8, 256]` window of a `[10, 288]` parent retains `[288, 1]`.
 
-This AIV refinement requires static physical strides consistent across every
-call to the same parameter. Mixed dense/sliced calls with different pitches,
-dynamic pitches, and conflicting explicit parameter strides or layouts are diagnosed.
 External C++ AIV kernels may use runtime pitch when every reaching operand
 has packed ND storage and the formal accepts packed ND. For example, selecting
 one rank from a packed `[ranks, batch, width]` table preserves a dense
@@ -344,11 +350,11 @@ The `tensor.create` is eliminated; the iter-arg buffer is reused across iteratio
 | --------- | ---- |
 | `IterArgReuseOptimizer` | Pattern 1 — merges Out params into In params for loop-carried buffers |
 | `AssembleParentStridesOptimizer` | Pattern 2 — attaches parent strides via TensorView |
-| `SliceInputStridesOptimizer` | Pattern 4 — attaches parent strides to In params via TensorView for slice patterns |
+| `SliceInputStridesOptimizer` | Pattern 4 — resolves input strides across kernel calls |
 | `AssembleLoopRewriter` | Pattern 3 — rewrites tile.assemble loops to tile.store loops |
 | `window_externalization::ApplyWindowExternalization` | Pattern 5 module — rewrites eligible local Out writes and eligible In-window consumers to explicit call-site slices |
 | `BuildOutParamReturnMappings` | Shared helper — maps Out params to return indices via tile.store |
-| `ComputeRowMajorStrides` | Shared helper — computes row-major strides from a shape |
+| `BuildLogicalStridesFromLayout` | Computes packed strides from the shape and ND or DN layout |
 
 ## Scope
 

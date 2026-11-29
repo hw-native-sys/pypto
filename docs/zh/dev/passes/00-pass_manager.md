@@ -125,9 +125,9 @@ struct PassProperties {
 | OutlineGraphScopes | SSAForm | SSAForm, GraphOutlined | — |
 | OutlineIncoreScopes | SSAForm | SSAForm, SplitIncoreOrch, AivSplitValid | — |
 | OutlineClusterScopes | SSAForm | SSAForm, ClusterOutlined | — |
-| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | ConvertTensorToTileOps | SSAForm, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, IncoreTileOps, NormalizedStmtStructure, AivSplitValid | AivSplitValid |
 | OptimizeOrchTensors | SplitIncoreOrch, IncoreTileOps | SplitIncoreOrch, IncoreTileOps | — |
+| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | LowerCompositeOps | — | — | — |
 | FlattenTileNdTo2D | SSAForm, IncoreTileOps, NormalizedStmtStructure | SSAForm, TileOps2D, NormalizedStmtStructure | — |
 | LegalizeTileCast | — | — | — |
@@ -493,6 +493,9 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 `Default` 流水线先运行 [LowerGraphForRuntime](01-lower_graph_for_runtime.md)。
 TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给作用域提取和
 边界合法化。SIMT 和寄存器作用域的提取均在 `InlineFunctions` 前运行。
+
+作用域提取后，`ConvertTensorToTileOps` 为输出补上实参。`OptimizeOrchTensors` 根据编排层调用点确定物理步长，
+随后 `DeduplicateOutlinedKernels` 才比较各内核的签名。
 
 `Default` 的 PTO tile 阶段顺序为：
 

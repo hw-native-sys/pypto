@@ -10,7 +10,7 @@
 
 - 输入 IR 必须已完成 InCore 作用域提取和 tile 转换（需先运行 `ConvertTensorToTileOps`）
 
-**使用时机**：在 `ConvertTensorToTileOps` 之后、`FlattenTileNdTo2D` 之前运行。
+默认流水线在 `ConvertTensorToTileOps` 之后、`DeduplicateOutlinedKernels` 之前运行本 pass。
 
 ## API
 
@@ -56,9 +56,10 @@ for i in pl.range(N, init_values=[init_buf]):
 
 ### 模式 2：Assemble 父张量步长（AssembleParentStridesOptimizer）
 
-**问题**：当编排函数通过 `tensor.assemble` 将 InCore 结果分散到更大的张量时，InCore 函数的 `tile.store` 不知道父张量的步长，可能导致次优的内存布局。
-
-**方案**：分析编排函数中的 `tensor.assemble(parent, incore_result, offset)` 模式，将父张量的形状作为 `TensorView` 步长附加到 InCore 函数的 `Out` 参数类型上，使 `tile.store` 能使用正确的内存布局。
+对 InCore 的每个输出，编译器会检查每处 Call 和 Submit 的写入目标。若结果通过 `tensor.assemble`
+写入父视图，使用父视图对应轴的物理步长。独立返回的结果使用自身的紧致步长。各处都紧致时保留隐式布局。
+若各处需要同一组静态非紧致步长，则将它们标在 `Out` 参数上，使 `tile.store` 写入正确的位置。
+同一共享内核的输出若要求不同步长，编译器会报错。
 
 细化后的输出视图类型会传播到存储结果、局部别名、元组构造和投影。通过这些值进行的后续加载和存储保留父张量推导的步长，即使未启用窗口化（windowization），赋值两侧也保持类型对称。
 
@@ -72,34 +73,35 @@ for i in pl.range(N, init_values=[init_buf]):
 
 ### 模式 4：切片输入步长（SliceInputStridesOptimizer）
 
-**问题**：当编排函数将切片张量（`tensor.slice`）作为 `In` 参数传递给 InCore 函数时，InCore 函数的参数使用连续步长（从自身形状计算），而非父张量的步长。当切片是父张量的非连续视图时，这会导致错误的内存访问。
-
-**方案**：分析编排函数中的 `tensor.slice(parent, size, offset)` 模式。当切片结果作为 `In` 参数传递给 InCore 调用时，将父张量形状推导出的步长通过 `TensorView` 附加到 InCore 函数的 `In` 参数类型上，使 `tile.load` 能使用正确的内存布局。
+对 InCore 或 AIV 的每个 `In`、`InOut` 参数，编译器会检查所有 Call 和 Submit 实参的物理布局。
+当每次调用都能提供内核计算步长所用的维度时，紧致张量保留隐式步长。例如，紧致实参 `[8, W]` 的行步长为 `W`。
+若特化后的内核签名为 `[8, 256]`，编译器必须能证明 `W` 等于 256，否则会报错。若 `W` 在编译时未知，
+可将形参声明为 `[8, W]`，让内核包装函数从实参的描述符读取宽度。只要一处需要非紧致存储，
+所有调用就必须具备同一组静态步长和布局。实参与显式形参视图不符、调用间布局冲突或非紧致步长为动态值时，
+编译器会报错。相同计算若需处理不同步长，可以在各调用点使用 `pl.at` 或 `@pl.jit.inline` 辅助函数，
+也可传入完整父张量并使用相对偏移。
 
 细化后的输入视图类型也会传播到局部别名、元组构造和元组投影，使后续使用保留父张量步长，并保持赋值两侧类型对称。
 
 `tensor.write`、`tensor.assemble` 和 `tensor.expand_clone` 等宿主写回结果保留其目标存储的别名关系。
-显式 AIV 被调函数也会获得切片 `In`、`InOut` 和调用者提供的 `Out` 参数的物理步长，
-包括 `Submit` 调用。分析跟踪嵌套切片、别名、嵌套元组投影、返回的参数写回和显式删除的轴；
+对 AIV，分析还覆盖由调用者提供的 `Out` 参数。分析跟踪嵌套切片、别名、嵌套元组投影、返回的参数写回和显式删除的轴；
 切片形状支持字面量和元组值。分布式张量参数保留原类型及窗口缓冲区标识。未内联的 Graph
 函数从首次调用获取存储元数据，后续调用对同一记录施加一致性约束。缓存的返回存储元数据
-保留 Graph 内部创建的视图，无需重新遍历函数体；Graph 到 AIV 的转发和返回视图都要求
-调用者之间的物理步长一致。转发元组按声明的返回槽位展开，后续调用引入的切片来源信息
+保留 Graph 内部创建的视图，无需重新遍历函数体。经 Graph 转发或返回的视图也参与调用点步长检查。
+转发元组按声明的返回槽位展开，后续调用引入的切片来源信息
 也会传递到已经分析的使用者。函数属性中的参数引用（包括外部函数返回契约）会随细化后的参数一起重映射。分析保留父张量的
 ND/DN 布局和步长，而不使用窗口的逻辑形状重新计算。删除末尾布局平面上的轴或重解释
 秩时，解析后的布局按 slice 类型推导规则变为 ND；仅删除前导轴时保留 DN。仅修改元数据的 transpose/view 操作
 从源存储推导物理步长，包括非末尾轴的交换。解析切片步长后，形状或数据类型重解释必须满足
-对应算子的连续存储约束。在编排中，新增的 reshape 约束仅在结果流向 AIV 参数时检查；
-不相关的 InCore 路径和未使用的 reshape 结果保持原有行为。细化后的类型会传播到 AIV 的 For/While
+对应算子的连续存储约束。编排层在 reshape 结果传给参与分析的内核参数时检查这一约束。
+细化后的类型会传播到 AIV 的 For/While
 循环携带值（包括嵌套元组）、循环结果、类型一致的分支合并值，以及 SIMT launch 参数及其 SSA 结果。
 AIV 函数体内的元数据视图和结果别名算子根据细化后的参数重新推导结果类型，同时保留调用属性。
 SIMT helper 特化前，循环回边和分支 yield 必须与细化后的存储类型一致。合并时比较实际物理
 步长，因此隐式连续类型与等价的显式连续视图相容。元组携带值仅为实际投影的元素惰性创建
 约束；多个循环复用宽元组时，不会逐次复制全部张量叶节点。例如，`[10, 288]` 父张量上的 `[8, 256]` 窗口保留 `[288, 1]` 步长。
 
-这项 AIV 细化要求物理步长为静态值，且同一参数在所有调用处一致。不同跨度的连续张量与
-切片混用、动态跨度以及与参数显式步长或布局冲突的情况都会报错。仅声明布局也构成存储约束：
-运行时分配的 ND 输出不能满足 DN 形参，即使该形参未声明步长。
+仅声明布局也构成存储约束。即使形参未声明步长，运行时分配的 ND 输出传入 DN 形参也会报错。
 外部 C++ AIV 核的形参接受连续 ND 布局，且所有到达该实参的路径均已证明为连续 ND 存储时，可使用运行时步长。
 例如从连续的 `[ranks, batch, width]` 表中选取一个 rank 后，得到的 `[batch, width]` 块仍连续，行步长为 `width`。
 裁剪或移动内轴，或者其他调用点、循环回边改变了派生窗口所继承的步长时，仍需静态步长特化。
@@ -320,11 +322,11 @@ class After:
 | ---- | ---- |
 | `IterArgReuseOptimizer` | 模式 1 — 合并 Out 参数到 In 参数以复用循环携带缓冲区 |
 | `AssembleParentStridesOptimizer` | 模式 2 — 通过 TensorView 附加父张量步长 |
-| `SliceInputStridesOptimizer` | 模式 4 — 通过 TensorView 为切片输入的 In 参数附加父张量步长 |
+| `SliceInputStridesOptimizer` | 模式 4 — 根据所有内核调用点确定输入步长 |
 | `AssembleLoopRewriter` | 模式 3 — 将 tile.assemble 循环重写为 tile.store 循环 |
 | `window_externalization::ApplyWindowExternalization` | 模式 5 模块 — 将 eligible 的局部 Out 写和 eligible In-window consumer 改写为显式 callsite slice |
 | `BuildOutParamReturnMappings` | 共享辅助函数 — 通过 tile.store 映射 Out 参数到返回索引 |
-| `ComputeRowMajorStrides` | 共享辅助函数 — 从形状计算行主序步长 |
+| `BuildLogicalStridesFromLayout` | 根据形状与 ND 或 DN 布局计算紧致步长 |
 
 ## 作用范围
 

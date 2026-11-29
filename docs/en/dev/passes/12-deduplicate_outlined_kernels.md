@@ -1,8 +1,9 @@
 # DeduplicateOutlinedKernels
 
-Runs after `OutlineClusterScopes` and before `ConvertTensorToTileOps` in the tensor
-pipeline. It shares definitions inside one Program and preserves every Call and
-Submit. Two equivalent kernels become one definition with two executions.
+In the default pipeline, this pass follows `OptimizeOrchTensors`. Outlined kernels now carry
+any physical strides required by their callers. Two otherwise identical kernels with different
+strides or layouts keep separate definitions. Equivalent kernels share one definition while
+each Call or Submit still executes. The pass can also run directly on tensor IR.
 
 ```python
 # Before
