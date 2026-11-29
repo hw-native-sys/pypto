@@ -537,11 +537,13 @@ def test_reload_platform_warns_but_explicit_mode_and_metadata_are_silent(compile
     assert (tmp_path / _DISTRIBUTED_META_FILENAME).read_bytes() == metadata
 
 
-def _packing_artifact(tmp_path, logical_shape, dtype, target):
+def _packing_artifact(tmp_path, logical_shape, dtype, target, *, external_window=False):
     world_size = 1 if len(logical_shape) == 2 else logical_shape[0]
     weight = ParamInfo("weight_0", ParamDirection.In, logical_shape, dtype, "ND")
     scales = ParamInfo("scales", ParamDirection.In, (world_size, 1), DataType.FP32, "ND")
-    fixed = ParamInfo("fixed_nz", ParamDirection.In, logical_shape, dtype, "ND")
+    fixed = ParamInfo(
+        "fixed_nz", ParamDirection.In, logical_shape, dtype, "ND", is_distributed=external_window
+    )
     params = [weight, scales, fixed]
     layouts = {0: _make_layout(0, "weight", weight, target)}
     host = tmp_path / "orchestration" / "host_orch.py"
@@ -559,6 +561,29 @@ def _packing_artifact(tmp_path, logical_shape, dtype, target):
     )
     compiled._persist_metadata()
     return compiled
+
+
+def test_reload_legacy_layout_schema_four(tmp_path):
+    compiled = _packing_artifact(tmp_path, (2, 32, 96), DataType.BF16, "NZ")
+    path = tmp_path / _DISTRIBUTED_META_FILENAME
+    meta = json.loads(path.read_text())
+    meta["schema"] = 4
+    path.write_text(json.dumps(meta))
+    assert DistributedCompiledProgram.from_dir(tmp_path).input_layouts == compiled.input_layouts
+
+
+def test_window_and_selected_weight_reload_together(tmp_path):
+    compiled = _packing_artifact(tmp_path, (2, 32, 96), DataType.BF16, "NZ", external_window=True)
+    path = tmp_path / _DISTRIBUTED_META_FILENAME
+    meta = json.loads(path.read_text())
+    assert meta["schema"] == 5
+    restored = DistributedCompiledProgram.from_dir(tmp_path)
+    assert restored.input_layouts == compiled.input_layouts
+    assert restored._get_metadata()[0][-1].is_distributed
+    del meta["entry_digest"]
+    path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="External window parameter metadata"):
+        DistributedCompiledProgram.from_dir(tmp_path)
 
 
 def _blocked_offset_oracle(logical):

@@ -130,6 +130,7 @@ def _make_layout(index: int, name: str, param: _ParamInfo, layout: str) -> Distr
     shape = param.shape
     if (
         param.direction != ParamDirection.In
+        or param.is_distributed
         or param.layout != "ND"
         or shape is None
         or len(shape) not in (2, 3, 4)
@@ -183,8 +184,8 @@ def _validate_input_layouts(
     host = lowered_entries[0]
     if host.name != original.name:
         raise ValueError("Distributed input layout requires the lowered HOST entry to preserve its identity")
-    original_params, _, _ = _extract_func_param_infos(original)
-    lowered_params, _, _ = _extract_func_param_infos(host)
+    original_params, _, _ = _extract_func_param_infos(original, host_entry=True)
+    lowered_params, _, _ = _extract_func_param_infos(host, host_entry=True)
     if len(original_params) != len(lowered_params):
         raise ValueError("Distributed input layout must preserve the complete HOST transport signature")
     for before, after in zip(original_params, lowered_params, strict=True):
@@ -195,8 +196,10 @@ def _validate_input_layouts(
             and before.direction == ParamDirection.In
             and after.direction in (ParamDirection.Out, ParamDirection.InOut)
         )
-        if (before.dtype, before.shape, before.layout) != (after.dtype, after.shape, after.layout) or (
-            before.direction != after.direction and not inferred_write
+        if (
+            (before.dtype, before.shape, before.layout) != (after.dtype, after.shape, after.layout)
+            or before.is_distributed != after.is_distributed
+            or (before.direction != after.direction and not inferred_write)
         ):
             raise ValueError(
                 f"Distributed input layout must preserve the HOST transport signature for {before.name!r}"
@@ -316,7 +319,7 @@ def _bind_layout_entry(
 ) -> None:
     if layouts:
         assert world_size is not None
-        params, _, _ = _extract_func_param_infos(_host_entries(lowered)[0])
+        params, _, _ = _extract_func_param_infos(_host_entries(lowered)[0], host_entry=True)
         files[_HOST_PATH] = _artifact_marker(params, layouts, world_size).decode() + files[_HOST_PATH]
     if invalidated:
         # Compile-only or removed chip tasks may leave a configuration from a
