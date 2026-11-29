@@ -40,6 +40,8 @@ from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
+from .prepared_decode import load as _load_prepared_decode
+from .prepared_decode import record_chip_task
 from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file, _warn_ignored_aicpu_thread_num
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
@@ -1194,7 +1196,10 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     worker = _resolve_chip_worker(orch, worker)
     base = config.output_prefix
     if not base:
-        return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+        handle = orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
+        if not bindings:
+            record_chip_task(orch, callable_id, task_args, config, worker)
+        return handle
     idx_map = getattr(orch, "_dfx_dispatch_idx", None)
     if idx_map is None:
         # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
@@ -2247,8 +2252,18 @@ class DistributedWorker(Worker):
                         )
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
+                window_requirements = entry_window_requirements(entry_fn, infos)
                 self._states[prog] = {
-                    "window_requirements": entry_window_requirements(entry_fn, infos),
+                    "window_requirements": window_requirements,
+                    "prepared_decode": (
+                        _load_prepared_decode(entry_fn, infos)
+                        if self._persistent
+                        and not self._reset_persistent_windows
+                        and not window_requirements
+                        and not source_keys
+                        and not sub_worker_fns
+                        else None
+                    ),
                     "entry_fn": entry_fn,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
@@ -3568,6 +3583,10 @@ class DistributedWorker(Worker):
             self._named_host_buffers.clear()
         if self._close_complete:
             self._device_buffers.clear()
+            for state in self._states.values():
+                prepared_decode = state.get("prepared_decode")
+                if prepared_decode is not None:
+                    prepared_decode.clear()
         return first_error
 
     def __enter__(self) -> DistributedWorker:
