@@ -154,7 +154,8 @@ FP8 到 FP32 同样选择原生扩宽指令。若 FP4 数据存储于 UINT8 Tile
 `tile.reinterpret_view` 创建同形状的 packed FP4 Tile 别名。
 
 BF16 Vec NZ Tile 选择 `compact=pl.CompactMode.row_plus_one` 时，要求逻辑
-形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。实际分配
+形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。View 的
+`start_offset` 必须为零或省略。实际分配
 `(rows + 1) * cols * 2` 字节。可直接写入：
 `reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`。
 offset 是**物理 BF16 元素索引**，不是逻辑 ND 索引。每个 32 字节块落在下一个
@@ -163,7 +164,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 `pto.tinsert` 将有效 NZ 数据搬入标准 Mat NZ Tile，跳过源 padding。
 
 | 逻辑形状 | UB 字节数 | block_stride |
-| --- | ---: | ---: |
+| -------- | --------: | -----------: |
 | [16, 512] | 17,408 | 17 |
 | [32, 128] | 8,448 | 33 |
 

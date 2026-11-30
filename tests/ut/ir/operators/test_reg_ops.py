@@ -117,7 +117,10 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
     offset = (rows - 1) * 16 + (cols - 128) * (rows + 1)
     value = vec(128, dtype=DataType.BF16)
     stored = call("store", [dst, integer(offset), value], block_stride=rows + 1)
-    assert stored.type.tile_view.compact == ir.CompactMode.row_plus_one
+    stored_type = stored.type
+    assert isinstance(stored_type, ir.TileType)
+    assert stored_type.tile_view is not None
+    assert stored_type.tile_view.compact == ir.CompactMode.row_plus_one
     with pytest.raises(ValueError, match=r"rows \+ 1"):
         call("store", [dst, integer(0), value], block_stride=rows)
     with pytest.raises(ValueError, match="padding"):
@@ -128,8 +131,10 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
         call("load", [dst, integer(0)], lanes=64)
 
 
-def test_row_plus_one_bf16_panel_geometry():
+@pytest.mark.parametrize("start_offset", [None, 0])
+def test_row_plus_one_bf16_panel_geometry(start_offset):
     view = ir.TileView(
+        start_offset=start_offset,
         blayout=ir.TileLayout.col_major,
         slayout=ir.TileLayout.row_major,
         fractal=512,
@@ -146,6 +151,23 @@ def test_row_plus_one_bf16_panel_geometry():
             ir.TileType(shape, dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
     with pytest.raises(ValueError, match="RowPlusOne"):
         ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Mat)
+
+
+@pytest.mark.parametrize("start_offset", [1, 16, -1, "dynamic"])
+def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
+    if start_offset == "dynamic":
+        start_offset = ir.Var("origin", ir.ScalarType(DataType.INDEX), SPAN)
+    view = ir.TileView(
+        start_offset=start_offset,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    # Register stores use physical offsets relative to the full padded tile.
+    # Nonzero origins would shift the row and potentially cross into padding.
+    with pytest.raises(ValueError, match="RowPlusOne.*start_offset"):
+        ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
 
 
 def test_broadcast_one_lane_register_reduction():

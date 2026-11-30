@@ -146,10 +146,17 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
   const auto rows = As<ConstInt>(shape[0]);
   const auto cols = As<ConstInt>(shape[1]);
   // Every NZ panel spans 32 bytes per logical row (16 BF16 or 32 FP8 elements).
-  const int64_t panel_cols = 32 / dtype.GetByte();
+  const int64_t panel_cols = dtype == DataType::BF16 ? 16 : 32;
   CHECK(rows && cols && rows->value_ > 0 && cols->value_ > 0 && rows->value_ % 16 == 0 &&
         cols->value_ % panel_cols == 0)
       << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by " << panel_cols;
+  // BF16 register stores address the full padded NZ allocation in physical
+  // element coordinates. A nonzero (or unknown) view origin would shift the
+  // row/panel alignment and can bypass the store's padding and bounds checks.
+  if (dtype == DataType::BF16 && view.start_offset) {
+    const auto origin = As<ConstInt>(view.start_offset);
+    CHECK(origin && origin->value_ == 0) << "BF16 RowPlusOne requires zero start_offset";
+  }
   // The producer and split transfer must derive the same padded pitch.
   CHECK(view.valid_shape.empty()) << "RowPlusOne requires the full logical tile to be valid";
 }

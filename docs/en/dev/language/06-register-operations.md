@@ -173,7 +173,8 @@ alias with `tile.reinterpret_view`.
 
 A fully valid static BF16 Vec NZ Tile with `compact=pl.CompactMode.row_plus_one`
 has logical dimensions `[rows, cols]`, where both dimensions are multiples of
-16. The buffer occupies `(rows + 1) * cols * 2` bytes. Write it directly with
+16 and the view must have zero (or omitted) `start_offset`. The buffer
+occupies `(rows + 1) * cols * 2` bytes. Write it directly with
 `reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`.
 The offset is a **physical BF16 element index**, not a logical ND index. Each
 32-byte block lands in the same row of the next NZ panel; static offsets must
@@ -183,7 +184,7 @@ insert the valid NZ payload into a standard Mat NZ tile using `pto.tinsert`;
 the source pitch includes padding while the Mat pitch does not.
 
 | Logical shape | UB bytes | Block stride |
-| --- | ---: | ---: |
+| ------------- | -------: | -----------: |
 | [16, 512] | 17,408 | 17 |
 | [32, 128] | 8,448 | 33 |
 

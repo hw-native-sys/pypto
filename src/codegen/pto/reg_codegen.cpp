@@ -424,6 +424,14 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   const auto& args = call->args_;
+  // DSL and Builder elide identity conversions, but a typed deserialized Call
+  // can still reach this emitter. Keep the logical lanes and physical bits
+  // unchanged rather than treating a packed FP4 identity as a native decode.
+  if (ir::IsOp(call, "reg.convert") && ir::As<ir::RegType>(args[0]->GetType())->GetDType() ==
+                                           ir::As<ir::RegType>(validated->GetType())->GetDType()) {
+    BindVarToMlir(result, GetExprAsCode(args[0]));
+    return true;
+  }
   if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
@@ -539,7 +547,8 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     BindVarToMlir(result, name);
     return true;
   }
-  if (ir::IsOp(call, "reg.convert") && ir::As<ir::RegType>(args[0]->GetType())->GetDType().IsPackedFp4()) {
+  if (ir::IsOp(call, "reg.convert") && ir::As<ir::RegType>(args[0]->GetType())->GetDType().IsPackedFp4() &&
+      ir::As<ir::RegType>(validated->GetType())->GetDType() == DataType::BF16) {
     // VMI vcvt preserves its element count. The native conversion row takes
     // packed FP4 carriers to bf16x2; reinterpret the pair to ordinary BF16 lanes.
     auto src = ir::As<ir::RegType>(args[0]->GetType());

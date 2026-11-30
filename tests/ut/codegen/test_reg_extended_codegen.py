@@ -551,6 +551,7 @@ def kernel({params}):
     consumer = pl.tile.add(out, out)
 """
     )
+    assert isinstance(function, ir.Function)
     printed = python_print(function, format=False)
     ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
     program = lower(function)
@@ -614,6 +615,7 @@ def kernel(row_offset: pl.Scalar[pl.INDEX]):
     result = pl.tile.assemble(l1, nz, [row_offset, 0])
 """
     )
+    assert isinstance(function, ir.Function)
     printed = python_print(function, format=False)
     ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
     program = lower(function)
