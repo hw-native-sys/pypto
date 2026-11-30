@@ -735,7 +735,8 @@ On A5, a vector loop can carry the result of a Cube store to a shared output.
 When the store and the loop write disjoint regions of the same two-dimensional
 output view, the AIV loop starts from the output parameter. The Cube computation
 and its store execute once on AIC. An overlapping or unprovable write in this
-pattern requires explicit ordering.
+pattern requires explicit ordering. A Cube read of that output also requires
+explicit ordering because it can overlap a vector write.
 
 ## Implementation
 

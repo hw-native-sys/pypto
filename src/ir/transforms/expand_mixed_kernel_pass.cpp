@@ -1412,19 +1412,29 @@ struct GmAccess {
   bool top_level;
 };
 
+struct GmAccessPhase {
+  std::vector<GmAccess> stores;
+  std::vector<GmAccess> loads;
+};
+
 // A removed Cube store can seed an AIV loop which only writes the same output.
 // Its destination handle is sufficient if the writes cannot touch the same elements.
-void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* origin,
+void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
                                const std::unordered_set<const Var*>& vector_store_initializers,
                                bool is_unescaped_parameter, std::unordered_set<const Var*>& seeds) {
   // An unrelated write can precede the producer on either core. Match the SSA
   // result actually carried by a vector loop before checking all other writes.
+  const auto& stores = phase.stores;
   auto seed = std::find_if(stores.begin(), stores.end(), [&](const GmAccess& write) {
     const auto assign = As<AssignStmt>(write.stmt);
     return write.affinity == CoreAffinity::CUBE && assign &&
            vector_store_initializers.count(assign->var_.get());
   });
   if (seed == stores.end()) return;
+  // Disjoint stores alone do not order a Cube read against a later vector write.
+  CHECK_SPAN(phase.loads.empty(), seed->stmt->span_)
+      << "Cannot order a Cube read of '" << origin->name_hint_
+      << "' against the AIV output loop; use explicit AIC/AIV kernels for ordered accesses";
 
   const auto producer = As<AssignStmt>(seed->stmt);
   const auto dest = AsVarLike(seed->call->args_[2]);
@@ -1473,11 +1483,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     return it == tensor_sources.end() ? TensorSource{var, nullptr} : it->second;
   };
   std::unordered_set<const Var*> vector_store_initializers;
-  struct Phase {
-    std::vector<GmAccess> stores;
-    std::vector<GmAccess> loads;
-  };
-  std::unordered_map<const Var*, Phase> phases;
+  std::unordered_map<const Var*, GmAccessPhase> phases;
   std::vector<const Var*> origin_order;
   std::unordered_set<const Var*> escaped;
   std::unordered_set<const Var*> carried_origins;
@@ -1666,19 +1672,19 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   for (const Var* origin : origin_order) {
     const auto& phase = phases.at(origin);
     if (phase.stores.empty()) continue;
-    if (phase.loads.empty()) {
+    const bool vector_reads = std::any_of(phase.loads.begin(), phase.loads.end(), [](const GmAccess& a) {
+      return a.affinity == CoreAffinity::VECTOR;
+    });
+    if (!vector_reads) {
       CollectDisjointOutputSeed(
-          phase.stores, origin, vector_store_initializers,
+          phase, origin, vector_store_initializers,
           parameters.count(origin) && !escaped.count(origin) && !ambiguous_origins.count(origin),
           aiv_store_seeds);
       continue;
     }
     const bool cube_writes = std::any_of(phase.stores.begin(), phase.stores.end(),
                                          [](const GmAccess& a) { return a.affinity == CoreAffinity::CUBE; });
-    const bool vector_reads = std::any_of(phase.loads.begin(), phase.loads.end(), [](const GmAccess& a) {
-      return a.affinity == CoreAffinity::VECTOR;
-    });
-    if (!cube_writes || !vector_reads) continue;
+    if (!cube_writes) continue;
     const auto tensor = As<TensorType>(origin->GetType());
     bool supported = tensor && tensor->shape_.size() == 2 && !escaped.count(origin) &&
                      !carried_origins.count(origin) && !authored_pipe && !has_split_consumers;

@@ -129,28 +129,60 @@ def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
             _expand_raw(before)
         return
 
-    after = _expand_raw(before)
-    aic, aiv = after.get_function("main_aic"), after.get_function("main_aiv")
-    assert aic is not None and aiv is not None
-    matmul = ir.get_op("tile.matmul").name
-    store_op = ir.get_op("tile.store").name
-    cube = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(aic.body)]
-    assert cube.count(matmul) == cube.count(store_op) == cube.count(ir.get_op("tile.tpush_to_aiv").name) == 1
-    stmts = _flatten_top_level_stmts(aiv.body)
-    vector = [_get_stmt_op_name(stmt) for stmt in stmts]
-    assert vector.count(ir.get_op("tile.tpop_from_aic").name) == 1
-    assert matmul not in vector and store_op not in vector
-    (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
-    (carry,) = loop.iter_args
-    assert carry.initValue.same_as(aiv.params[2])
+    output = "pld.DistributedTensor[[32, 64], pl.BF16]" if distributed else "pl.Tensor[[32, 64], pl.BF16]"
+    params = f"x: pl.Tensor[[32, 64], pl.BF16], w: pl.Tensor[[64, 64], pl.BF16], y: pl.Out[{output}]"
     if nested:
-        (loop,) = (stmt for stmt in _flatten_top_level_stmts(loop.body) if isinstance(stmt, ir.ForStmt))
-        (inner_carry,) = loop.iter_args
-        assert inner_carry.initValue.same_as(carry)
-        carry = inner_carry
-    (store,) = (stmt for stmt in _flatten_top_level_stmts(loop.body) if _get_stmt_op_name(stmt) == store_op)
-    assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
-    assert store.value.args[2].same_as(carry)
+        writes = """
+            for quarter, (inner,) in pl.range(2, init_values=(outer,)):
+                row = half * 16 + quarter * 8
+                chunk = pl.tile.slice(data, [8, 32], [row, 0])
+                stored = pl.store(chunk, [row, 32], inner)
+                block = pl.yield_(stored)
+            updated = block"""
+    else:
+        writes = """
+            chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 32], outer)
+            updated = stored"""
+
+    expected = pl.parse_program(f"""
+import pypto.language.distributed as pld
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        buf = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+        pl.system.aic_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
+        lm = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rm = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.move(lm, target_memory=pl.Mem.Left)
+        rhs = pl.move(rm, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        prefix = pl.set_validshape(acc, 32, 32)
+        written = pl.store(prefix, [0, 0], y)
+        tail = pl.tile.slice(acc, [32, 32], [0, 32])
+        pl.tpush_to_aiv(tail, split=0)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        buf = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=8192, base=-1)
+        pl.system.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
+        data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec,
+                      pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)] = (
+            pl.tpop_from_aic(split=0)
+        )
+        for half, (outer,) in pl.range(2, init_values=(y,)):{writes}
+            result = pl.yield_(updated)
+        pl.system.tfree_to_aic(data)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, w, y)
+        self.main_aiv(x, w, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
 
 
 @pytest.mark.parametrize(
@@ -198,25 +230,42 @@ class Before:
             _expand_raw(before)
         return
 
-    after = _expand_raw(before)
-    aic, aiv = after.get_function("main_aic"), after.get_function("main_aiv")
-    assert aic is not None and aiv is not None
-    store = ir.get_op("tile.store").name
-    matmul = ir.get_op("tile.matmul").name
-    cube_ops = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(aic.body)]
-    stmts = _flatten_top_level_stmts(aiv.body)
-    vector_ops = [_get_stmt_op_name(stmt) for stmt in stmts]
-    assert cube_ops.count(matmul) == 1 and matmul not in vector_ops
-    assert cube_ops.count(store) == (2 if earlier_tile == "cube" else 1)
-    assert vector_ops.count(store) == (1 if earlier_tile == "vec" else 0)
-    (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
-    seed = loop.iter_args[0].initValue
-    # The split may retain plain SSA copies between the parameter and the loop.
-    for stmt in reversed(stmts):
-        if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(seed):
-            assert isinstance(stmt.value, ir.Var)
-            seed = stmt.value
-    assert seed.same_as(aiv.params[1])
+    output = "pl.Tensor[[32, 96], pl.BF16]"
+    params = f"x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[{output}]"
+    prior_cube = "prior = pl.store(cube, [0, 32], y)" if earlier_tile == "cube" else ""
+    prior_vec = "prior = pl.store(vec, [0, 32], y)" if earlier_tile == "vec" else ""
+    aliases = {"alias": "copied = y\n        alias = copied", "original_copy": "original_copy = y"}
+    seed = loop_seed if loop_seed in aliases else "y"
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        cube = pl.matmul(lhs, rhs)
+        {prior_cube}
+        written = pl.store(cube, [0, 0], y)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        {prior_vec}
+        {aliases.get(loop_seed, "")}
+        for half, (carry,) in pl.range(2, init_values=({seed},)):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 64], carry)
+            result = pl.yield_(stored)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, y)
+        self.main_aiv(x, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
 
 
 @pytest.mark.parametrize("column", [32, 16])
@@ -254,15 +303,84 @@ def test_cube_store_seed_passes_through_loop_result(column):
         with pytest.raises(ValueError, match="disjoint.*output loop"):
             _expand_raw(Before)
         return
-    after = _expand_raw(Before)
-    aiv = after.get_function("main_aiv")
-    assert aiv is not None
-    stmts = _flatten_top_level_stmts(aiv.body)
-    ops = [_get_stmt_op_name(stmt) for stmt in stmts]
-    assert ir.get_op("tile.matmul").name not in ops and ir.get_op("tile.store").name not in ops
-    passthrough, writer = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
-    assert passthrough.iter_args[0].initValue.same_as(aiv.params[1])
-    assert writer.iter_args[0].initValue.same_as(passthrough.return_vars[0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main_aic(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            for i, (handle,) in pl.range(count, init_values=(written,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                _passed = pl.yield_(selected)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def main_aiv(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            for i, (handle,) in pl.range(count, init_values=(y,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                passed = pl.yield_(selected)
+            for half, (dest,) in pl.range(2, init_values=(passed,)):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                stored = pl.store(chunk, [half * 16, 32], dest)
+                result = pl.yield_(stored)
+            return result
+
+        @pl.function(type=pl.FunctionType.Group)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            self.main_aic(x, y, count)
+            self.main_aiv(x, y, count)
+            return y
+
+    ir.assert_structural_equal(_expand_raw(Before), Expected)
+
+
+def test_cube_read_of_inout_before_vector_output_loop():
+    """The Cube read touches the vector write region, so write disjointness alone is insufficient."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, y: pl.InOut[pl.Tensor[[32, 64], pl.BF16]]) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(y, [0, 32], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            y = pl.store(product, [0, 0], y)
+            data = pl.move(product, target_memory=pl.Mem.Vec)
+            for half in pl.range(2):
+                chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+                y = pl.store(chunk, [half * 16, 32], y)
+            return y
+
+    with pytest.raises(ValueError, match="Cube read.*output loop"):
+        _expand_raw(Before)
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():
