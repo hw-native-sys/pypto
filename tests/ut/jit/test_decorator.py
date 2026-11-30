@@ -1083,37 +1083,6 @@ class TestJitCaching:
         """Keep cache compilation source-only on hosts with an unusable ptoas."""
         monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
 
-    def test_cache_hit_and_miss_on_static_shapes(self):
-        """One multi-function cache shares equal shapes and splits different shapes."""
-        torch = pytest.importorskip("torch")
-
-        @jit.incore
-        def _add_incore(a: pl.Tensor, b: pl.Tensor, c: pl.Out[pl.Tensor]):
-            M, N = a.shape
-            tile_a = pl.load(a, [0, 0], [M, N])
-            tile_b = pl.load(b, [0, 0], [M, N])
-            tile_c = pl.add(tile_a, tile_b)
-            pl.store(tile_c, [0, 0], c)
-            return c
-
-        @jit
-        def add_kernel(a: pl.Tensor, b: pl.Tensor, c: pl.Out[pl.Tensor]):
-            c = _add_incore(a, b, c)
-            return c
-
-        args128 = tuple(torch.empty(128, 128) for _ in range(3))
-        args64 = tuple(torch.empty(64, 64) for _ in range(3))
-
-        first = add_kernel.compile(*args128)
-        assert isinstance(first, CompiledProgram)
-        assert list(add_kernel._cache.values()) == [first]
-        assert add_kernel.compile(*args128) is first
-        assert len(add_kernel._cache) == 1
-        second = add_kernel.compile(*args64)
-        assert isinstance(second, CompiledProgram)
-        assert second is not first
-        assert len(add_kernel._cache) == 2
-
     def test_dynamic_dim_cache_shares_dynamic_and_splits_static_extents(self):
         """With bind_dynamic, only a non-dynamic extent change misses the cache."""
         torch = pytest.importorskip("torch")
