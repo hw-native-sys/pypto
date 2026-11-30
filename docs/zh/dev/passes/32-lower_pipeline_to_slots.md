@@ -67,7 +67,7 @@ compile/RunConfig 未指定时继承当前 context。已有 context 时显式传
 只有预取和尾部计算、没有稳态循环的短流水也使用同一机制。
 
 `tests/ut/codegen/test_software_pipeline_codegen.py` 中的 PTOAS 契约测试复用已有的
-CPU 编译回归步骤：`pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile`。
+CPU 编译回归步骤：`pytest tests/ut/ --require-ptoas -m ptoas_compile`。
 该步骤使用固定版本的汇编器，无需设备运行时、CANN 或 NPU。普通单测在缺少 PTOAS 时
 可以跳过这些测试；`--require-ptoas` 会让缺失或不兼容的汇编器直接导致 CI 失败。
 

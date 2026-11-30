@@ -18,6 +18,7 @@ two retiled programs differ only in that reduction statement.
 """
 
 import re
+from functools import cache
 
 import pypto.language as pl
 import pytest
@@ -1330,20 +1331,63 @@ class _CanonicalMadOperands(ir.IRVisitor):
 
 # The stored legacy dbC switch no longer drives AutoTile's automatic pipeline
 # recognizer. Its on/off contract is tested separately in test_auto_tile_matmul_l0.
+# Every shape is checked through the full pipeline under both in-tree planners.
+# The native tests sample both planners across the shape matrix, retaining the
+# cross-product for the complex M/K tail and INT8 boxed-N boundary. The peeled
+# #2232 / M-N boundary kernels also have on-device coverage under both planners
+# in tests/st/runtime/ops/test_auto_tile_matmul.py.
+_CANONICAL_SELECTED_K_CASES = (
+    # (id, (M, N, source K, repetitions, int8), native planners)
+    ("k-only", (128, 256, 128, 8, False), (passes.MemoryPlanner.PYPTO,)),
+    # The old recursive call discarded selected K=16.
+    ("recursive-k", (64, 384, 96, 3, False), (passes.MemoryPlanner.DSA_RP,)),
+    ("boxed-n-full-k", (80, 288, 80, 3, False), (passes.MemoryPlanner.PYPTO,)),
+    ("k-tail", (128, 256, 80, 3, False), (passes.MemoryPlanner.DSA_RP,)),
+    (
+        "m-and-k-tail",
+        (272, 384, 176, 3, False),
+        (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP),
+    ),
+    # #2232: INT32 accumulator has 32 physical rows.
+    ("int8-wide-n", (16, 1152, 128, 8, True), (passes.MemoryPlanner.PYPTO,)),
+    # INT8 boundary: physical N=32, valid N=16.
+    (
+        "int8-boxed-n",
+        (272, 144, 384, 2, True),
+        (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP),
+    ),
+)
+
+
+@pytest.fixture(scope="module")
+def canonical_selected_k_codegen():
+    """Reuse immutable emitted MLIR when both UT and native tests run together.
+
+    Compile lazily in the requesting test's ordinary pass-verification context;
+    no IR nodes or backend state survive in the cache. Running only the marked
+    native tests still exercises the complete pipeline for their own cases.
+    """
+
+    @cache
+    def emit(M, N, K, R, int8, planner):
+        _backend.reset_for_testing()
+        _backend.set_backend_type(BackendType.Ascend910)
+        before = _canonical_selected_k_input(M, N, K, R, int8=int8)
+        with passes.PassContext([ir.make_roundtrip_instrument()], memory_planner=planner):
+            allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
+        return codegen.PTOCodegen().generate(allocated, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+
+    return emit
+
+
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(
     "M,N,K,R,int8",
-    [
-        (128, 256, 128, 8, False),  # K-only rewrite: source output already fits L0C.
-        (64, 384, 96, 3, False),  # Old recursive call discarded selected k=16.
-        (80, 288, 80, 3, False),  # A boxed N boundary with full-K blocks.
-        (128, 256, 80, 3, False),  # Selected k=32 with a 16-wide K tail.
-        (272, 384, 176, 3, False),  # M boundary plus separately allocated K-tail operands.
-        (16, 1152, 128, 8, True),  # #2232: INT32 accumulator has 32 physical rows.
-        (272, 144, 384, 2, True),  # INT8 boundary: physical N=32, valid N=16.
-    ],
+    [pytest.param(*shape, id=name) for name, shape, _ in _CANONICAL_SELECTED_K_CASES],
 )
-def test_canonical_selected_k_survives_boundaries_and_native_codegen(M, N, K, R, int8, planner, tmp_path):
+def test_canonical_selected_k_survives_boundaries_and_codegen(
+    M, N, K, R, int8, planner, canonical_selected_k_codegen
+):
     """Preserve selected K with PyPTO-owned placement, not PTOAS-managed allocation."""
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
@@ -1360,18 +1404,37 @@ def test_canonical_selected_k_survives_boundaries_and_native_codegen(M, N, K, R,
         assert len(_collect_store_calls(after)) == ((M + expected.m - 1) // expected.m) * (
             (N + expected.n - 1) // expected.n
         )
-        allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
-    mlir = codegen.PTOCodegen().generate(allocated, emit_tile_addr=True)
+    mlir = canonical_selected_k_codegen(M, N, K, R, int8, planner)
     assert "pto.tmatmul" in mlir
     native_ks = {int(k) for k in re.findall(r"!pto.tile_buf<loc=left,[^>]*cols=(\d+)", mlir)}
     assert native_ks == expected_ks
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+
+
+def _assemble_canonical_mlir(mlir, tmp_path, *, level):
     source = tmp_path / "canonical_selected_k.pto"
     output = tmp_path / "canonical_selected_k.cpp"
     source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
+    _run_ptoas(str(source), str(output), ["--pto-arch=a2", f"--pto-level={level}", "--enable-insert-sync"])
     assert output.is_file()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "M,N,K,R,int8,planner",
+    [
+        pytest.param(*shape, planner, id=f"{name}-{planner.name.lower()}")
+        for name, shape, native_planners in _CANONICAL_SELECTED_K_CASES
+        for planner in native_planners
+    ],
+)
+def test_native_canonical_selected_k_boundaries(
+    M, N, K, R, int8, planner, canonical_selected_k_codegen, tmp_path
+):
+    """The selected K schedule also assembles with in-tree-planner addresses."""
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    mlir = canonical_selected_k_codegen(M, N, K, R, int8, planner)
+    _assemble_canonical_mlir(mlir, tmp_path, level="level3")
 
 
 def test_k_only_canonical_fold_preserves_declared_accumulator_slots():
@@ -1479,20 +1542,21 @@ def test_k_only_canonical_fold_preserves_declared_operand_slots(planner, operand
     ir.assert_structural_equal(after, before)
 
 
-def test_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(tmp_path):
+def test_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(canonical_selected_k_codegen):
+    """The legacy PTOAS planner's boundary schedule reaches codegen."""
+    mlir = canonical_selected_k_codegen(272, 384, 176, 3, False, passes.MemoryPlanner.PTOAS)
+    assert "pto.tmatmul" in mlir
+
+
+@pytest.mark.ptoas_compile
+def test_native_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(
+    canonical_selected_k_codegen, tmp_path
+):
     """Retain PTOAS's working schedule instead of its known 76-KiB Left overflow."""
-    _backend.reset_for_testing()
-    _backend.set_backend_type(BackendType.Ascend910)
-    before = _canonical_selected_k_input(272, 384, 176, 3)
-    with passes.PassContext([ir.make_roundtrip_instrument()], memory_planner=passes.MemoryPlanner.PTOAS):
-        allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
-    mlir = codegen.PTOCodegen().generate(allocated, emit_tile_addr=False)
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "compatible.pto", tmp_path / "compatible.cpp"
-    source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level2", "--enable-insert-sync"])
-    assert output.is_file()
+    mlir = canonical_selected_k_codegen(272, 384, 176, 3, False, passes.MemoryPlanner.PTOAS)
+    _assemble_canonical_mlir(mlir, tmp_path, level="level2")
 
 
 def test_unknown_canonical_trip_count_keeps_selected_k_without_assuming_repetition(capfd):

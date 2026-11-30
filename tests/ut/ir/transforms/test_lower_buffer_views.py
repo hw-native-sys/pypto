@@ -186,11 +186,21 @@ class ReshapedLoad:
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
-    "planned,dtype_name",
-    [(False, dtype) for dtype in ("FP16", "BF16", "FP32", "INT32")] + [(True, "FP32")],
+    "planned,dtype_name,native_ptoas",
+    [(False, dtype, False) for dtype in ("FP16", "BF16", "FP32", "INT32")]
+    + [(True, "FP32", False)]
+    # The raw byte-storage native tests exercise every dtype, address mode
+    # and offset. Retain representative generated reshape programs here.
+    + [pytest.param(planned, "FP32", True, marks=pytest.mark.ptoas_compile) for planned in (False, True)],
+    indirect=["native_ptoas"],
 )
 def test_automatic_views_compile_without_new_allocations_or_data_copies(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, planned: bool, dtype_name: str
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+    planned: bool,
+    dtype_name: str,
+    native_ptoas: bool,
 ) -> None:
     addressed = planner != passes.MemoryPlanner.PTOAS
     if planned:
@@ -206,15 +216,16 @@ def test_automatic_views_compile_without_new_allocations_or_data_copies(
     assert text.count("pto.subview") == (1 if planned else 0)
     assert text.count("pto.treshape") == (3 if planned else 2)
     assert "pto.tmov" not in text and "pto.textract" not in text
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "lowered_views.pto", tmp_path / "lowered_views.cpp"
-    source.write_text(text)
-    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
-    )
-    assert "TRESHAPE(" in output.read_text()
+    if native_ptoas:
+        source, output = tmp_path / "lowered_views.pto", tmp_path / "lowered_views.cpp"
+        source.write_text(text)
+        arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
+        _run_ptoas(
+            str(source),
+            str(output),
+            [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"],
+        )
+        assert "TRESHAPE(" in output.read_text()
 
 
 _WINDOW_PROGRAMS = """
@@ -282,23 +293,42 @@ def _lower_default(program: ir.Program, planner: passes.MemoryPlanner) -> ir.Pro
         return _verify_round_trip(buffer_recipe_pipeline().run(program))
 
 
-def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addressed: bool) -> str:
+def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addressed: bool, native: bool) -> str:
     text = codegen.PTOCodegen().generate(program, emit_tile_addr=False, emit_source_loc=False)
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "window.pto", tmp_path / "window.cpp"
-    source.write_text(text)
-    arch = "a2" if backend == BackendType.Ascend910 else "a5"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
-    )
+    if native:
+        source, output = tmp_path / "window.pto", tmp_path / "window.cpp"
+        source.write_text(text)
+        arch = "a2" if backend == BackendType.Ascend910 else "a5"
+        _run_ptoas(
+            str(source),
+            str(output),
+            [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"],
+        )
     return text
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize(
+    "ascend_backend,planner,native_ptoas",
+    [
+        (backend, planner, False)
+        for backend in (BackendType.Ascend910, BackendType.Ascend950)
+        for planner in _PLANNERS
+    ]
+    + [
+        # The public slice/assemble ST covers A2/A3 with PYPTO and PTOAS.
+        # Retain the low-level DSA_RP case and explicit A5 Buffer lowering.
+        pytest.param(
+            BackendType.Ascend910, passes.MemoryPlanner.DSA_RP, True, marks=pytest.mark.ptoas_compile
+        ),
+        *[
+            pytest.param(BackendType.Ascend950, planner, True, marks=pytest.mark.ptoas_compile)
+            for planner in _PLANNERS
+        ],
+    ],
+    indirect=["ascend_backend", "native_ptoas"],
+)
 def test_slice_and_assemble_become_use_site_windows(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner
+    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, native_ptoas: bool
 ) -> None:
     program = _window_program("StaticWindow")
     addressed = planner != passes.MemoryPlanner.PTOAS
@@ -308,13 +338,13 @@ def test_slice_and_assemble_become_use_site_windows(
     typed = [call for call in windows if _buffer_type(call).dtype == DataType.FP32]
     assert len(typed) == 2 and all(len(call.args) == 3 for call in typed)
     assert len(_calls(lowered, "buffer.copy")) == 1
-    text = _compile(tmp_path, lowered, ascend_backend, addressed)
+    text = _compile(tmp_path, lowered, ascend_backend, addressed, native_ptoas)
     assert "valid [" in text and "pto.tmov ins(" in text
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_runtime_slice_offset_stays_an_operand_of_its_window(
-    tmp_path: Path, ascend_backend: BackendType
+    tmp_path: Path, ascend_backend: BackendType, native_ptoas: bool
 ) -> None:
     lowered = _lower_default(_window_program("RuntimeWindow"), passes.MemoryPlanner.PTOAS)
     (window,) = [
@@ -322,9 +352,10 @@ def test_runtime_slice_offset_stays_an_operand_of_its_window(
     ]
     offsets = window.args[1]
     assert isinstance(offsets, ir.MakeTuple) and not isinstance(offsets.elements[0], ir.ConstInt)
-    _compile(tmp_path, lowered, ascend_backend, addressed=False)
+    _compile(tmp_path, lowered, ascend_backend, addressed=False, native=native_ptoas)
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_runtime_window_destination_is_separated_from_parent(
     tmp_path: Path,
@@ -333,8 +364,10 @@ def test_runtime_window_destination_is_separated_from_parent(
 ) -> None:
     # Low-level pipelines also constrain the whole parent's allocation when
     # the window offset is unknown. Default selection still excludes this form.
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
     lowered = _lower_default(_window_program("RuntimeWindow"), planner)
-    _compile(tmp_path, lowered, ascend_backend, addressed=True)
+    _compile(tmp_path, lowered, ascend_backend, addressed=True, native=True)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
@@ -343,14 +376,19 @@ def test_runtime_window_destination_is_separated_from_parent(
 # set_validshape narrows them, then the sum states its own.
 @pytest.mark.parametrize("name,updates", [("RuntimeValid", 2), ("NarrowedValid", 3)])
 def test_runtime_valid_extents_update_the_handle_metadata(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, name: str, updates: int
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+    name: str,
+    updates: int,
+    native_ptoas: bool,
 ) -> None:
     lowered = _lower_default(_window_program(name), planner)
     assert len(_calls(lowered, "buffer.set_validshape")) == updates
     dynamic = [call for call in _calls(lowered, "buffer.alloc") if -1 in list(_buffer_type(call).valid_shape)]
     extents = [call.args[0] for call in dynamic]
     assert extents and all(isinstance(value, ir.MakeTuple) and len(value.elements) == 2 for value in extents)
-    text = _compile(tmp_path, lowered, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
+    text = _compile(tmp_path, lowered, ascend_backend, planner != passes.MemoryPlanner.PTOAS, native_ptoas)
     assert "v_row=?, v_col=?" in text and text.count("pto.set_validshape") == updates
 
 
@@ -375,7 +413,7 @@ def test_rank_reducing_slice_is_rejected_even_when_type_inference_pads_to_rank_t
 @pytest.mark.parametrize("valid", ["[16, cols]", "[rows, 32]", "[rows, cols]"])
 @pytest.mark.parametrize("operation", ["pl.add(window, window)", "pl.add(window, loaded)", "pl.exp(window)"])
 def test_runtime_valid_window_arithmetic_compiles(
-    tmp_path: Path, ascend_backend: BackendType, valid: str, operation: str
+    tmp_path: Path, ascend_backend: BackendType, valid: str, operation: str, native_ptoas: bool
 ) -> None:
     program = pl.parse_program(f"""
 @pl.program
@@ -393,7 +431,7 @@ class WindowArithmetic:
 """)
     lowered = _lower_default(program, passes.MemoryPlanner.PTOAS)
     assert not _calls(lowered, "buffer.copy")
-    text = _compile(tmp_path, lowered, ascend_backend, addressed=False)
+    text = _compile(tmp_path, lowered, ascend_backend, addressed=False, native=native_ptoas)
     assert "pto.subview" in text and "pto.set_validshape" in text
 
 
@@ -401,7 +439,7 @@ class WindowArithmetic:
 @pytest.mark.parametrize("valid", ["[16, cols]", "[rows, 32]", "[rows, cols]"])
 @pytest.mark.parametrize("source", ["loaded", "window"])
 def test_runtime_valid_assemble_compiles(
-    tmp_path: Path, ascend_backend: BackendType, valid: str, source: str
+    tmp_path: Path, ascend_backend: BackendType, valid: str, source: str, native_ptoas: bool
 ) -> None:
     program = pl.parse_program(f"""
 @pl.program
@@ -421,14 +459,14 @@ class RuntimeAssemble:
     lowered = _lower_default(program, passes.MemoryPlanner.PTOAS)
     (copy,) = _calls(lowered, "buffer.copy")
     ir.assert_structural_equal(copy.args[0].type, copy.args[1].type)
-    text = _compile(tmp_path, lowered, ascend_backend, addressed=False)
+    text = _compile(tmp_path, lowered, ascend_backend, addressed=False, native=native_ptoas)
     assert "pto.tmov ins(" in text
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_assemble_preserves_a_partially_valid_target(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner
+    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, native_ptoas: bool
 ) -> None:
     @pl.program
     class GrowValidTarget:
@@ -447,7 +485,13 @@ def test_assemble_preserves_a_partially_valid_target(
     assert copies
     for copy in copies:
         ir.assert_structural_equal(copy.args[0].type, copy.args[1].type)
-    text = _compile(tmp_path, lowered, ascend_backend, addressed=planner != passes.MemoryPlanner.PTOAS)
+    text = _compile(
+        tmp_path,
+        lowered,
+        ascend_backend,
+        addressed=planner != passes.MemoryPlanner.PTOAS,
+        native=native_ptoas,
+    )
     assert "pto.tmov ins(" in text
 
 

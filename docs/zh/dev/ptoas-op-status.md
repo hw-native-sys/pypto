@@ -22,11 +22,11 @@ lowering/compiler plumbing 使用的额外内部 op 未纳入，也不列 VPTO�
 
 ## 内存规划视图编译看护（Planner View Compilation Guard）
 
-`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
-`fillpad_inplace` 的内存规划和视图回归测试：
+`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，运行
+`fillpad_inplace` 的内存规划和视图回归测试及其他带标记的编译测试：
 
 ```bash
-python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -v
+python -m pytest tests/ut/ --require-ptoas -m ptoas_compile -v
 ```
 
 当 PTOAS 缺失、无法运行或版本低于支持范围时，`--require-ptoas` 会在测试初始化阶段失败，
@@ -45,12 +45,14 @@ tile 范围。这保留了后续 `set_validshape` 更新，包括运行时边界
 可能不同。现有静态视图调用方保留原有行为。Fillpad 仅在 PTOAS 内存规划路径使用此辅助函数；
 PYPTO 和 DSA_RP 保留通过显式地址表示别名的生成方式。
 
-扩展看护时，在 `tests/ut/codegen/` 下的回归测试上添加 `@pytest.mark.ptoas_compile`。
+扩展看护时，在 `tests/ut/` 下的回归测试上添加 `@pytest.mark.ptoas_compile`。
 测试必须断言相关的生成代码语义，并实际调用 PTOAS 编译；标记只负责选择测试。
-CI 会发现该目录下所有带此标记的测试，因此新增算子或测试文件无须修改工作流。
+CI 会发现整个 UT 目录树中的标记测试，包括 IR、JIT 和 backend 测试。
+独立的 IR 断言应保留在普通 UT 中，使其在没有 PTOAS 时仍能通过；
+只选择必要的 native 编译用例交给编译器看护。
 CI 中应保留 `--require-ptoas`，确保编译器不可用时失败。
 
-安装运行时之后，同一 CI 作业还会在两个模拟器上显式使用 PTOAS 内存规划，
+同一 CI 作业还会在两个模拟器上显式使用 PTOAS 内存规划，
 运行现有的 `fillpad_inplace` 数值测试：
 
 ```bash
