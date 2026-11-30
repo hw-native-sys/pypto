@@ -47,16 +47,15 @@ void PTOCodegen::EmitUrmaMakeSession(const ir::CallPtr& op) {
 
 // Shared by both directions. pld.tile.get_async and pld.tile.put_async have the
 // same op shape - result arity 2, tuple element 0 aliasing args_[0] and element 1
-// carrying the event, session at args_[3] - so only two things differ: which
-// endpoint is window-bound and supplies the CommContext, and which adapter the
-// emitted call names.
+// carrying the event and session at args_[3]. The remote endpoint supplies
+// the CommContext, and each direction names its own adapter.
 void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
   const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
   const auto* op_name = is_put ? "pld.tile.put_async" : "pld.tile.get_async";
-  CHECK_SPAN(GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
-      << op_name << " requires the A5 backend";
+  const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
+  CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
   INTERNAL_CHECK_SPAN(dst && src, op->span_) << kind << " endpoints must be materialized tensor variables";
   // The first tuple element borrows the submitted destination's view and storage.
   // The result var must be bound: an unbound transfer lowers to an EvalStmt, where
@@ -116,13 +115,11 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto buffer = ir::AsTensorTypeLike((*scratch)->GetType());
   const auto extent =
       buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
-  const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
-  CHECK_SPAN(
-      urma && extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
-      op->span_)
+  CHECK_SPAN(extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
+             op->span_)
       << "URMA descriptor scratch must cover every physical sender";
   // PUT writes into the remote window through dst; GET reads the remote window
-  // through src. The CommContext comes from whichever endpoint is window-bound.
+  // through src. Use the CommContext of the remote window.
   const auto* remote = is_put ? dst.get() : src.get();
   const auto comm_ctx = GetCommCtxSSAFor(remote);
   // Interpolating an empty context would emit a call with a missing operand and

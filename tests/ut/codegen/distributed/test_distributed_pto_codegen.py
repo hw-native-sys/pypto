@@ -2658,7 +2658,7 @@ def _gather_put_program():
         def kernel(
             self,
             dst: pld.DistributedTensor[[64], pl.FP32],
-            src: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
             peer: pl.Scalar[pl.INT32],
         ):
             ctx = pld.system.get_comm_ctx(dst)
@@ -2697,6 +2697,31 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     assert "pipe_barrier(PIPE_ALL);" not in adapter
 
 
+def test_urma_gather_put_orders_producer_store_before_submission():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            window: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(window))
+            src = pl.tensor.view(window, [1, 32], offsets=[0, 0])
+            dst = pl.tensor.view(window, [1, 32], offsets=[1, 0])
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    store = mlir.index("pto.tstore")
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32", store)
+    producer_release = mlir[store:submit]
+    assert producer_release.index("pto.cmo.cacheinvalid") < producer_release.index(
+        "pto.fence.barrier_all #pto.fence_scope<gm>"
+    ), mlir
+
+
 def test_urma_gather_put_reuses_session_and_destination():
     """Two PUTs on one session differ only in peer, and the destination is reused.
 
@@ -2722,7 +2747,9 @@ def test_urma_gather_put_single_segment_byte_limit(elements):
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
-            self, dst: pld.DistributedTensor[[elements], pl.UINT8], src: pl.Tensor[[elements], pl.UINT8]
+            self,
+            dst: pld.DistributedTensor[[elements], pl.UINT8],
+            src: pld.DistributedTensor[[elements], pl.UINT8],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(dst))
             _after, event = pld.tile.put_async(dst, 1, src, session)
@@ -2746,7 +2773,9 @@ def test_urma_gather_put_wait_event_has_no_backend_lowering():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
+        def kernel(
+            self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
+        ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             _, event = pld.tile.put_async(dst, 1, src, session)
             pld.system.wait_event(event)

@@ -84,9 +84,13 @@ TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args,
   auto dst_type = As<DistributedTensorType>(args[0]->GetType());
   CHECK_SPAN(dst_type, args[0]->span_) << kPutAsyncOp << " dst must be a window-bound DistributedTensor, got "
                                        << args[0]->GetType()->TypeName();
-  auto src_type = AsTensorTypeLike(args[2]->GetType());
+  auto src_type = As<DistributedTensorType>(args[2]->GetType());
   CHECK_SPAN(src_type, args[2]->span_)
-      << kPutAsyncOp << " src must be a Tensor, got " << args[2]->GetType()->TypeName();
+      << kPutAsyncOp
+      << " src must be a window-bound DistributedTensor: the A5 URMA ISA requires the local "
+         "endpoint to lie in a registered memory region, and PyPTO does not yet register an "
+         "ordinary Tensor's storage with URMA, got "
+      << args[2]->GetType()->TypeName();
   CHECK_SPAN(dst_type->dtype_ == src_type->dtype_, args[0]->span_)
       << kPutAsyncOp << " dst and src must have the same element type, got dst "
       << args[0]->GetType()->TypeName() << " vs src " << args[2]->GetType()->TypeName();
@@ -158,7 +162,7 @@ REGISTER_OP("pld.tile.put_async")
     .set_op_category("DistributedOp")
     .add_argument("dst", "Remote window-bound GM destination")
     .add_argument("peer", "Remote rank for this submission")
-    .add_argument("src", "Local GM source with the destination's shape and dtype")
+    .add_argument("src", "Local window-bound GM source with the destination's shape and dtype")
     .add_argument("session", "URMA session for the destination communication domain")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()

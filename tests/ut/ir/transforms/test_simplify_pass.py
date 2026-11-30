@@ -2446,7 +2446,11 @@ class TestScalarDCE:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, dst: pl.Tensor[[32], pl.FP16], src: pld.DistributedTensor[[32], pl.FP16]):
+            def kernel(
+                self,
+                dst: pl.Tensor[[32], pl.FP16],
+                src: pld.DistributedTensor[[32], pl.FP16],
+            ):
                 ctx = pld.system.get_comm_ctx(src)
                 session = pld.system.make_session(ctx)
                 next_dst, _event = pld.tile.get_async(dst, 1, src, session)
@@ -2461,7 +2465,11 @@ class TestScalarDCE:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, dst: pld.DistributedTensor[[32], pl.FP16], src: pl.Tensor[[32], pl.FP16]):
+            def kernel(
+                self,
+                dst: pld.DistributedTensor[[32], pl.FP16],
+                src: pld.DistributedTensor[[32], pl.FP16],
+            ):
                 ctx = pld.system.get_comm_ctx(dst)
                 session = pld.system.make_session(ctx)
                 _out, sent = pld.tile.put_async(dst, 1, src, session)

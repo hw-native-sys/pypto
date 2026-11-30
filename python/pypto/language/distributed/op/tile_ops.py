@@ -42,26 +42,25 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
 
 
 def put_async(
-    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
+    dst: DistributedTensor, peer: IntLike, src: DistributedTensor, session: AsyncSession
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Submit a single-peer PUT from a dense local GM view to a remote window.
 
     The current A5 Gather PUT ISA requires dst and src to use the same communication domain.
     The full src range must lie in the session's local registered memory region (MR), and the
-    full dst range in the peer's MR for that session. A plain Tensor can serve as src when
-    its storage meets this requirement.
+    full dst range in the peer's MR for that session.
 
     Args:
         dst: Window-bound destination on the remote rank.
         peer: Rank receiving the transfer.
-        src: Local GM source with the same shape and dtype as dst.
+        src: Local window-bound GM source with the same shape and dtype as dst.
         session: AIV-local URMA session created by pld.system.make_session.
 
     Returns:
         The destination alias and its completion event. Pass the event to wait_event or defer_wait_event.
     """
-    (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
-    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))
+    dst_expr, src_expr = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst, src=src)
+    call = _ir_tile.put_async(dst_expr, _unwrap(peer), src_expr, _unwrap(session))
     return _wrap_async_transfer_result(dst, call)
 
 
