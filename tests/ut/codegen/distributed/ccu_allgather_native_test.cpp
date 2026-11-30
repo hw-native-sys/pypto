@@ -253,7 +253,8 @@ inline void Copy(const Address& dst, const LocalAddr& src, const Variable& bytes
   const auto slot = model::peer_slots[model::next_slot];
   const auto offset = *src.addr.cell - model::input_base;
   assert(offset == model::copied_bytes[slot]);
-  assert(offset + bytes.value <= model::block_bytes);
+  assert(offset <= model::block_bytes);
+  assert(bytes.value <= model::block_bytes - offset);
   assert(*dst.cell == model::output_bases[slot] + model::source_rank * model::block_bytes + offset);
   if (!model::dry_run)
     std::memcpy(reinterpret_cast<void*>(*dst.cell), reinterpret_cast<const void*>(*src.addr.cell),
@@ -393,8 +394,10 @@ int main() {
   assert(kernel->parameter_size == (9 + 3 * TEST_RANKS) * 8 && kernel->parameter_alignment == 64);
   assert(kernel->registration_argument_count == 1 && kernel->task_argument_count == 2);
   assert(kernel->capability_flags == SIMPLER_CCU_KERNEL_CAP_THREE_EVENTS);
-  assert(std::memcmp(base + kernel->entry_symbol_offset, "pypto_ccu_allgather_test",
-                     kernel->entry_symbol_size) == 0);
+  constexpr char kExpectedEntry[] = "pypto_ccu_allgather_test";
+  constexpr auto kEntrySize = sizeof(kExpectedEntry) - 1;  // The ABI excludes the trailing NUL.
+  assert(kernel->entry_symbol_size == kEntrySize);
+  assert(std::memcmp(base + kernel->entry_symbol_offset, kExpectedEntry, kEntrySize) == 0);
   for (uint32_t rank = 0; rank < TEST_RANKS; ++rank) {
     for (bool failure : {false, true}) RunCase(rank, 7, failure, false, 3, true);
     for (uint64_t count : {7U, 64U, 16384U, 16391U, 32767U, 262144U, 262151U, 278528U, 278535U, 524288U}) {

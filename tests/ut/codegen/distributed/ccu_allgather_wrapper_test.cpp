@@ -49,8 +49,10 @@ struct CcuCallArg {
 using Arg = simpler::ccu::CcuCallArg;
 std::array<Arg, 8 + 2 * TEST_RANKS> captured;
 int64_t* original_args;
+unsigned submission_count;
 inline bool submit_ccu_mission(AsyncCtx& ctx, const CommContext* comm, uint32_t id,
                                const Arg (&args)[8 + 2 * TEST_RANKS]) {
+  ++submission_count;
   assert(ctx.original == original_args);
   assert(comm == reinterpret_cast<const CommContext*>(original_args[4]));
   assert(id == 7);
@@ -59,6 +61,13 @@ inline bool submit_ccu_mission(AsyncCtx& ctx, const CommContext* comm, uint32_t 
 }
 
 #include "generated_kernel.inc"
+
+void RunKernel(int64_t* args) {
+  original_args = args;
+  submission_count = 0;
+  kernel_entry(args);
+  assert(submission_count == 1);
+}
 
 void SetWindowBases(CommContext& comm, uint64_t base) {
   for (uint32_t peer = 0; peer < comm.rankNum; ++peer) {
@@ -84,8 +93,7 @@ void CheckLargeRow(uint64_t bytes) {
   SetWindowBases(comm, base);
   int64_t args[]{reinterpret_cast<int64_t>(&input), reinterpret_cast<int64_t>(&target), 0, 0,
                  reinterpret_cast<int64_t>(&comm)};
-  original_args = args;
-  kernel_entry(args);
+  RunKernel(args);
   CheckScheduleArgKinds();
   assert(captured[1].value == bytes && captured[2].value == bytes * (TEST_RANKS - 1));
   assert(captured[3].value == bytes / pypto_ccu::kSegmentBytes);
@@ -125,8 +133,7 @@ int main() {
       SetWindowBases(comm, base);
       int64_t args[]{reinterpret_cast<int64_t>(&input), reinterpret_cast<int64_t>(&target), 0, 0,
                      reinterpret_cast<int64_t>(&comm)};
-      original_args = args;
-      kernel_entry(args);
+      RunKernel(args);
       CheckScheduleArgKinds();
       for (uint64_t i = 0; i < TEST_RANKS * count; ++i) assert(dst[i] == 0xdead);
       assert(captured[0].kind == Arg::Kind::Window && captured[0].rank == rank);
