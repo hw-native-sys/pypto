@@ -120,7 +120,7 @@ def _build_host_allgather_program():
 
         for r in pl.range(pld.world_size()):
             stage = pld.window(stage_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[r], stage, r, pld.world_size(), device=r)
+            publish_orch(inputs[r], stage, r, pl.cast(pld.world_size(), pl.INT32), device=r)
 
         stage = pld.window(stage_buf, [1, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf, [pld.world_size(), SIZE], dtype=pl.FP32)
@@ -129,7 +129,7 @@ def _build_host_allgather_program():
         data = pld.tensor.allgather(stage, data, signal)
 
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[r], pld.world_size(), device=r)
+            consume_orch(data, outputs[r], pl.cast(pld.world_size(), pl.INT32), device=r)
 
         return outputs
 
@@ -199,22 +199,22 @@ def _build_host_allgather_signal_reuse_program():
         # Round 1 — distinct stage/data windows per round, ONE shared signal.
         for r in pl.range(pld.world_size()):
             stage = pld.window(stage_buf_1, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[0, r], stage, r, pld.world_size(), device=r)
+            publish_orch(inputs[0, r], stage, r, pl.cast(pld.world_size(), pl.INT32), device=r)
         stage = pld.window(stage_buf_1, [1, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf_1, [pld.world_size(), SIZE], dtype=pl.FP32)
         data = pld.tensor.allgather(stage, data, signal)
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[0, r], pld.world_size(), device=r)
+            consume_orch(data, outputs[0, r], pl.cast(pld.world_size(), pl.INT32), device=r)
 
         # Round 2 — reuse the same signal.
         for r in pl.range(pld.world_size()):
             stage = pld.window(stage_buf_2, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[1, r], stage, r, pld.world_size(), device=r)
+            publish_orch(inputs[1, r], stage, r, pl.cast(pld.world_size(), pl.INT32), device=r)
         stage = pld.window(stage_buf_2, [1, SIZE], dtype=pl.FP32)
         data = pld.window(data_buf_2, [pld.world_size(), SIZE], dtype=pl.FP32)
         data = pld.tensor.allgather(stage, data, signal)
         for r in pl.range(pld.world_size()):
-            consume_orch(data, outputs[1, r], pld.world_size(), device=r)
+            consume_orch(data, outputs[1, r], pl.cast(pld.world_size(), pl.INT32), device=r)
         return outputs
 
     return host_orch

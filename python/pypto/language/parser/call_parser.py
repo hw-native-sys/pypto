@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from pypto._function_attrs import EXTERNAL_RETURN_PARAMS_ATTR
 from pypto.language import _dump
+from pypto.language.scalar_conversion import conversion_temp_name
 from pypto.pypto_core import DataType, ir
 
 from .attr_parser import AttrParser
@@ -306,25 +307,37 @@ class CallParser:
         as_submit: bool,
     ) -> tuple[list[ir.Var], list[ir.Expr]]:
         """Pair callee params with actual args for return-type substitution."""
-        if not as_submit or len(args) == len(func_obj.params):
-            return list(func_obj.params), args
+        bindings = CallParser.call_arg_bindings(func_obj, args, as_submit=as_submit)
+        return [binding[1] for binding in bindings], [binding[3] for binding in bindings]
 
-        callee_params: list[ir.Var] = []
-        paired_args: list[ir.Expr] = []
-        arg_idx = 0
-        for param_idx, (param, direction) in enumerate(zip(func_obj.params, func_obj.param_directions)):
-            if direction in (ir.ParamDirection.Out, ir.ParamDirection.InOut):
-                remaining_required = sum(
-                    1
-                    for d in func_obj.param_directions[param_idx + 1 :]
-                    if d not in (ir.ParamDirection.Out, ir.ParamDirection.InOut)
-                )
-                if len(args) - arg_idx <= remaining_required:
-                    continue
-            callee_params.append(param)
-            paired_args.append(args[arg_idx])
-            arg_idx += 1
-        return callee_params, paired_args
+    @staticmethod
+    def call_arg_bindings(
+        func_obj: ir.Function,
+        args: list[ir.Expr],
+        *,
+        as_submit: bool,
+    ) -> list[tuple[int, ir.Var, ir.ParamDirection, ir.Expr]]:
+        """Return call-site indexes paired with their effective callee params."""
+        # Submit.args covers a positional prefix and, after distributed
+        # lowering, a trailing CommCtx suffix. Output directions do not shift
+        # supplied arguments. See the Submit contract in ir/expr.h.
+        context_count = 0
+        if as_submit and len(args) != len(func_obj.params):
+            for param in reversed(func_obj.params):
+                if not isinstance(param.type, ir.CommCtxType):
+                    break
+                context_count += 1
+        prefix_count = len(args) - context_count
+        gap = len(func_obj.params) - len(args)
+        return [
+            (
+                index,
+                func_obj.params[index if index < prefix_count else index + gap],
+                func_obj.param_directions[index if index < prefix_count else index + gap],
+                arg,
+            )
+            for index, arg in enumerate(args)
+        ]
 
     def validate_kernel_call_arity(
         self,
@@ -456,6 +469,7 @@ class CallParser:
         # their indices for the arg_direction_overrides attr.
         unwrapped_args, no_dep_indices = self.strip_call_arg_markers(arg_nodes)
         args = [self.callbacks.expression(arg) for arg in unwrapped_args]
+        args = self.coerce_declared_scalar_args(func_obj, args, method_name, span, as_submit=as_submit)
         # ``pl.submit`` parses the optional ``deps=[tid, ...]`` (explicit-edge
         # attr) and ``dumps=[tensor, ...]`` (selective dump) kwargs. A plain
         # Call recovers its selective-dump targets from the machine-only
@@ -567,6 +581,43 @@ class CallParser:
             predicate=predicate,
             extra_attrs=extra_attrs,
         )
+
+    def coerce_declared_scalar_args(
+        self,
+        func: ir.Function | None,
+        args: list[ir.Expr],
+        fn_name: str,
+        span: ir.Span,
+        *,
+        as_submit: bool = False,
+    ) -> list[ir.Expr]:
+        """Apply annotated-binding conversion to supplied call arguments.
+
+        A converted scalar is bound before the call so the task ABI receives a
+        variable or literal. Non-scalar metadata stays with native call deduction.
+        """
+        if func is None:
+            return args
+
+        converted = list(args)
+        for arg_index, param, direction, arg in self.call_arg_bindings(func, args, as_submit=as_submit):
+            # A shifted non-scalar argument belongs to the existing call/submit
+            # structural validation. Scalar tuple elements still recurse through
+            # the shared converter below.
+            if isinstance(param.type, ir.ScalarType) and not isinstance(
+                arg.type, (ir.ScalarType, ir.UnknownType)
+            ):
+                continue
+            value = self.services.type_resolver.convert_annotation_scalars(
+                arg, param.type, f"{fn_name}_{param.name_hint}", self.services.builder, direction=direction
+            )
+            if isinstance(value, ir.Cast):
+                scalar_type = value.type
+                assert isinstance(scalar_type, ir.ScalarType)
+                name = conversion_temp_name(param.name_hint, scalar_type.dtype)
+                value = self.services.builder.let(name, value, span=span)
+            converted[arg_index] = value
+        return converted
 
     def effective_return_types(self, func: ir.Function | None) -> list[ir.Type]:
         """Effective callee return types for cross-function call type inference.
@@ -1102,6 +1153,7 @@ class CallParser:
         self.validate_call_arg_count(func_name, ext_func, len(call.args), span)
 
         args = [self.callbacks.expression(arg) for arg in call.args]
+        args = self.coerce_declared_scalar_args(ext_func, args, func_name, span, as_submit=False)
 
         gvar = ir.GlobalVar(func_name)
         return_types = self.effective_return_types(ext_func)
@@ -1158,7 +1210,7 @@ class CallParser:
         self.inline.inline_return_expr = None
 
         prev_closure_vars = self.services.expr_evaluator.closure_vars
-        self.services.expr_evaluator.closure_vars = {**inline_func.closure_vars, **prev_closure_vars}
+        self.services.expr_evaluator.closure_vars = inline_func.closure_for_call(prev_closure_vars)
 
         prev_span_state = (
             self.services.span_tracker.source_file,
@@ -1171,12 +1223,28 @@ class CallParser:
         self.services.span_tracker.line_offset = inline_func.line_offset
         self.services.span_tracker.col_offset = inline_func.col_offset
 
+        previous_returns = self.function.declared_return_types
         try:
+            for param, arg in zip(inline_func.func_def.args.args, arg_exprs):
+                if param.annotation is None:
+                    continue
+                declared, direction = self.services.type_resolver.resolve_param_type(param.annotation)
+                value = self.services.type_resolver.convert_annotation_scalars(
+                    arg, declared, param.arg, self.services.builder, direction=direction
+                )
+                self.services.scope_manager.define_var(param.arg, value, allow_redef=True)
+            self.function.declared_return_types = []
+            if inline_func.func_def.returns is not None:
+                declared_return = self.services.type_resolver.resolve_type(inline_func.func_def.returns)
+                self.function.declared_return_types = (
+                    declared_return if isinstance(declared_return, list) else [declared_return]
+                )
             for i, stmt in enumerate(inline_func.func_def.body):
                 if i == 0 and self.is_docstring(stmt):
                     continue
                 self.callbacks.statement(stmt)
         finally:
+            self.function.declared_return_types = previous_returns
             # Restore parser state
             (
                 self.services.span_tracker.source_file,

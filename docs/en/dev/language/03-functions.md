@@ -599,9 +599,15 @@ class MyModel:
 **Rules:**
 
 - Argument count must match parameter list exactly
-- Closure variables from the inline definition site are available
+- Closure variables from the inline definition site are available; caller closure
+  bindings take precedence when names overlap
 - Inline functions can be called multiple times (each expansion is independent)
 - Nested inline calls are supported
+- Program dependency ordering follows `self.method` references inside expanded
+  inline bodies using the same closure lookup as expansion. Acyclic callees with
+  inferred returns are parsed before their callers, including when a macro hides
+  the call, so declared scalar conversions do not depend on method order or on
+  whether the result is assigned, annotated, or passed directly as an argument.
 
 ## Complete Example
 
