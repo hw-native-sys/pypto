@@ -1430,7 +1430,7 @@ void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* o
   if (!seeds_vector_store) return;
 
   const auto dest = AsVarLike(first.call->args_[2]);
-  const auto tensor = As<TensorType>(origin->GetType());
+  const auto tensor = AsTensorTypeLike(origin->GetType());
   bool safe = first.top_level && dest.get() == origin && is_unescaped_parameter && tensor &&
               tensor->shape_.size() == 2 && structural_equal(producer->var_->GetType(), dest->GetType());
   if (safe && tensor->tensor_view_) {

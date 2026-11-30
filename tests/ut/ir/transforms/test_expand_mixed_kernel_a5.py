@@ -22,6 +22,7 @@ import re
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
 
@@ -57,7 +58,8 @@ def _expand_raw(program):
 
 @pytest.mark.parametrize("column", [32, 16])
 @pytest.mark.parametrize("nested", [False, True])
-def test_cube_store_seeds_vector_output_loop(column, nested):
+@pytest.mark.parametrize("distributed", [False, True])
+def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
     """A loop carries the output handle across the split, not the Cube computation (#3511)."""
 
     @pl.inline
@@ -76,36 +78,58 @@ def test_cube_store_seeds_vector_output_loop(column, nested):
 
     write = write_quarters if nested else write_half
 
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.InCore)
-        def main(
-            self,
-            x: pl.Tensor[[32, 64], pl.BF16],
-            w: pl.Tensor[[64, 64], pl.BF16],
-            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
-        ) -> pl.Tensor[[32, 64], pl.BF16]:
-            lhs_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
-            rhs_mat = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
-            lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
-            rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
-            acc = pl.matmul(lhs, rhs)
-            # The 64-column accumulator stores only columns [0, 32). Even with a
-            # dynamic row, column 32 separates the writes and column 16 overlaps.
-            prefix = pl.set_validshape(acc, 32, 32)
-            y = pl.store(prefix, [0, 0], y)
-            tail = pl.tile.slice(acc, [32, 32], [0, 32])
-            data = pl.move(tail, target_memory=pl.Mem.Vec)
-            for half in pl.range(2):
-                y = write(data, half, y)
-            return y
+    @pl.inline
+    def compute(x, w, y):
+        lhs_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs_mat = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        # The 64-column accumulator stores only columns [0, 32). Even with a
+        # dynamic row, column 32 separates the writes and column 16 overlaps.
+        prefix = pl.set_validshape(acc, 32, 32)
+        y = pl.store(prefix, [0, 0], y)
+        tail = pl.tile.slice(acc, [32, 32], [0, 32])
+        data = pl.move(tail, target_memory=pl.Mem.Vec)
+        for half in pl.range(2):
+            y = write(data, half, y)
+        return y
+
+    if distributed:
+
+        @pl.program
+        class Distributed:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[32, 64], pl.BF16],
+                w: pl.Tensor[[64, 64], pl.BF16],
+                y: pl.Out[pld.DistributedTensor[[32, 64], pl.BF16]],
+            ) -> pld.DistributedTensor[[32, 64], pl.BF16]:
+                return compute(x, w, y)
+
+        before = Distributed
+    else:
+
+        @pl.program
+        class Local:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[32, 64], pl.BF16],
+                w: pl.Tensor[[64, 64], pl.BF16],
+                y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            ) -> pl.Tensor[[32, 64], pl.BF16]:
+                return compute(x, w, y)
+
+        before = Local
 
     if column < 32:
         with pytest.raises(ValueError, match="disjoint.*output loop"):
-            _expand_raw(Before)
+            _expand_raw(before)
         return
 
-    after = _expand_raw(Before)
+    after = _expand_raw(before)
     aic, aiv = after.get_function("main_aic"), after.get_function("main_aiv")
     assert aic is not None and aiv is not None
     matmul = ir.get_op("tile.matmul").name
