@@ -2361,6 +2361,32 @@ def test_nz_rejects_batch_arithmetic_outside_signed_index_or_result_range(operat
 
 
 @pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("zero_first", [False, True], ids=["zero-right", "zero-left"])
+def test_nz_rejects_uint64_max_batch_outside_signed_index_range(zero_first):
+    """Unsigned Max selects 2**63 over zero in either operand order."""
+    span = ir.Span.unknown()
+    dtype = DataType.UINT64
+    zero = ir.ConstInt(0, dtype, span)
+    large = ir.Add(ir.ConstInt((1 << 63) - 1, dtype, span), ir.ConstInt(1, dtype, span), dtype, span)
+    left, right = (zero, large) if zero_first else (large, zero)
+    batch = ir.Max(left, right, dtype, span)
+    program = _nz_store_program(output_shape=(2, 64, 64), offsets=(batch, 0, 0))
+    with passes.PassContext([]), pytest.raises(ValueError, match="non-negative leading batch"):
+        passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_nz_accepts_uint64_max_batch_within_signed_index_range():
+    span = ir.Span.unknown()
+    dtype = DataType.UINT64
+    batch = ir.Max(ir.ConstInt(0, dtype, span), ir.ConstInt(1, dtype, span), dtype, span)
+    program = _nz_store_program(output_shape=(2, 64, 64), offsets=(batch, 0, 0))
+    with passes.PassContext([]):
+        after = passes.block_nz_tensor_views()(program)
+    ir.assert_structural_equal(_elements(_store_call(after).args[1])[0], batch)
+
+
+@pytest.mark.usefixtures("ascend_backend")
 def test_rejects_acc_nz_store_with_dynamic_source_shape():
     rows = ir.Var("rows", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
     # Keep both dimensions Expr-valued so native construction reaches the NZ

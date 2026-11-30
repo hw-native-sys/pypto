@@ -287,6 +287,10 @@ class OffsetProof {
       case ObjectKind::Min:
         return NonNegative(bin->left_) && NonNegative(bin->right_);
       case ObjectKind::Max:
+        // An unsigned maximum can select a high-bit operand that becomes a negative index.
+        if (GetScalarDtype(bin) == DataType::UINT64) {
+          return NonNegative(bin->left_) && NonNegative(bin->right_);
+        }
         return LiteralValue(bin->left_).value_or(-1) >= 0 || LiteralValue(bin->right_).value_or(-1) >= 0 ||
                NonNegative(bin->left_) || NonNegative(bin->right_);
       case ObjectKind::FloorDiv:

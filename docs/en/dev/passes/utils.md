@@ -131,7 +131,8 @@ cyclic parameter dependencies cannot establish a fact.
 The sign proof checks that each integer literal it uses fits its declared dtype.
 For signed integers narrower than 32 bits and for `UINT64`, it requires an
 upper bound on sums and products that fits both the result dtype and signed
-64-bit index range. For `INT32`, `INT64`, and `INDEX`, it assumes index
+64-bit index range. For `UINT64` `Max`, both operands must provably fit in
+the signed 64-bit index range. For `INT32`, `INT64`, and `INDEX`, it assumes index
 arithmetic does not wrap.
 
 ## Other Shared Utilities
