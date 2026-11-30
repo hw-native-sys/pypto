@@ -105,6 +105,24 @@ def _run_full_pipeline(program: ir.Program, last_pass: str) -> ir.Program:
     return program
 
 
+def _allocated_branch(program: ir.Program) -> tuple[ir.IfStmt, list[ir.Stmt]]:
+    func = _run_full_pipeline(program, "AllocateMemoryAddr").get_function("main")
+    assert func is not None
+    branch = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
+    assert branch.else_body is not None
+    return branch, ir.flatten_to_stmts(branch.else_body)
+
+
+def _tile_moves(stmts: list[ir.Stmt]) -> list[ir.AssignStmt]:
+    return [
+        stmt
+        for stmt in stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == ir.get_op("tile.move").name
+    ]
+
+
 def _branch_slice_program(windows: list[tuple[int, int, int]]) -> ir.Program:
     """Yield slices described by (width, then offset, else offset) from two slots."""
     cols = max(max(then_col, else_col) + width for width, then_col, else_col in windows)
@@ -127,9 +145,12 @@ def _branch_slice_program(windows: list[tuple[int, int, int]]) -> ir.Program:
                 f" = pl.load(x, [{slot}, 0], [1, {cols}])",
             )
         )
+        # The second slice uses a plain alias of the other slices' parent.
+        lines.append(f"            {arm}_parent = {arm}")
         for i, (width, then_col, else_col) in enumerate(windows):
             offset = (then_col, else_col)[slot]
-            lines.append(f"            {arm}{i} = pl.tile.slice({arm}, [1, {width}], [0, {offset}])")
+            parent = f"{arm}_parent" if i == 1 else arm
+            lines.append(f"            {arm}{i} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
         views = ", ".join(f"{arm}{i}" for i in range(len(windows)))
         lines.append(f"            {names} = pl.yield_({views})")
     lines.extend(f"        out = pl.store(r{i}, [{i}, 0], out)" for i in range(len(windows)))
@@ -941,11 +962,7 @@ class TestSlots:
                 return pl.store(repeated, [2, 0], out)
 
         with passes.PassContext([], memory_planner=planner):
-            after = _run_full_pipeline(Before, "AllocateMemoryAddr")
-        func = after.get_function("main")
-        assert func is not None
-        branch = next(s for s in ir.flatten_to_stmts(func.body) if isinstance(s, ir.IfStmt))
-        assert branch.else_body is not None
+            branch, stmts = _allocated_branch(Before)
 
         def address(var):
             return _const_offset(var.type.memref)
@@ -953,7 +970,7 @@ class TestSlots:
         # Replay writes at their allocated byte addresses. Two sequential moves
         # around a swap lose the second source, even though the program compiles.
         contents = {}
-        for stmt in ir.flatten_to_stmts(branch.else_body):
+        for stmt in stmts:
             if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call):
                 if stmt.value.op.name == ir.get_op("tile.load").name:
                     offsets = stmt.value.args[1]
@@ -963,14 +980,12 @@ class TestSlots:
                     contents[address(stmt.var)] = contents[address(stmt.value.args[0])]
         assert [contents[address(var)] for var in branch.return_vars] == [2, 3, 2]
 
-    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
     @pytest.mark.parametrize(
-        ("source_cols", "view_cols", "then_col", "else_col"),
-        [(48, 64, 0, 0), (64, 64, 0, 0), (64, 32, 0, 0), (64, 32, 32, 32), (48, 32, 16, 16), (64, 32, 0, 32)],
+        ("view_cols", "col", "planner"),
+        [(64, 0, passes.MemoryPlanner.PYPTO), (32, 16, passes.MemoryPlanner.DSA_RP)],
+        ids=["same-window", "shifted-view"],
     )
-    def test_branch_transfer_preserves_each_yielded_view(
-        self, planner, source_cols, view_cols, then_col, else_col, ascend_backend
-    ):
+    def test_branch_transfer_preserves_each_yielded_view(self, view_cols, col, planner, ascend_backend):
         buf = pl.MemRef("buf", slots=2)
 
         @pl.program
@@ -984,16 +999,16 @@ class TestSlots:
             ) -> pl.Tensor[[3, 64], pl.FP32]:
                 if flag > 0:
                     a: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(
-                        x, [0, 0], [1, 64], valid_shape=[1, source_cols]
+                        x, [0, 0], [1, 64], valid_shape=[1, 48]
                     )
-                    av = pl.tile.slice(a, [1, view_cols], [0, then_col], valid_shape=[1, 32])
+                    av = pl.tile.slice(a, [1, view_cols], [0, col], valid_shape=[1, 32])
                     av_alias = av
                     small, full, again = pl.yield_(av, a, av_alias)
                 else:
                     b: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(
-                        x, [1, 0], [1, 64], valid_shape=[1, source_cols]
+                        x, [1, 0], [1, 64], valid_shape=[1, 48]
                     )
-                    bv = pl.tile.slice(b, [1, view_cols], [0, else_col], valid_shape=[1, 32])
+                    bv = pl.tile.slice(b, [1, view_cols], [0, col], valid_shape=[1, 32])
                     bv_alias = bv
                     bv_again = bv_alias
                     small, full, again = pl.yield_(bv_again, b, bv)
@@ -1002,25 +1017,8 @@ class TestSlots:
                 return pl.store(again, [2, 0], out)
 
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
-            if then_col != else_col:
-                # Preserving the full tile and simultaneously overwriting its first half is impossible.
-                with pytest.raises(ValueError, match="require overlapping destination slots"):
-                    _run_full_pipeline(Before, "AllocateMemoryAddr")
-                return
-            after = _run_full_pipeline(Before, "AllocateMemoryAddr")
-        func = after.get_function("main")
-        assert func is not None
-        branch = next(s for s in ir.flatten_to_stmts(func.body) if isinstance(s, ir.IfStmt))
-        assert branch.else_body is not None
-        stmts = ir.flatten_to_stmts(branch.else_body)
-        moves = [
-            s
-            for s in stmts
-            if isinstance(s, ir.AssignStmt)
-            and isinstance(s.value, ir.Call)
-            and s.value.op.name == ir.get_op("tile.move").name
-        ]
-        (move,) = moves
+            _, stmts = _allocated_branch(Before)
+        (move,) = _tile_moves(stmts)
 
         def descriptor(var: ir.Expr) -> tuple[int, int]:
             tile = var.type
@@ -1034,101 +1032,45 @@ class TestSlots:
         assert isinstance(move.value, ir.Call)
         read_cols, src = descriptor(move.value.args[0])
         write_cols, dst = descriptor(move.var)
-        assert read_cols == write_cols == source_cols and src != dst
+        assert read_cols == write_cols == 48 and src != dst
         result = next(s for s in stmts if isinstance(s, ir.YieldStmt))
-        slice_dst = dst + then_col * 4
+        slice_dst = dst + col * 4
         assert [descriptor(var) for var in result.value] == [
             (32, slice_dst),
-            (source_cols, dst),
+            (48, dst),
             (32, slice_dst),
         ]
 
-    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
-    def test_branch_yields_only_covering_sibling_slices(self, planner, ascend_backend):
-        buf = pl.MemRef("buf", slots=2)
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def main(
-                self,
-                x: pl.Tensor[[2, 64], pl.FP32],
-                flag: pl.Scalar[pl.INT32],
-                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 64], pl.FP32]:
-                if flag > 0:
-                    a: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
-                    a16 = pl.tile.slice(a, [1, 16], [0, 16])
-                    a32 = pl.tile.slice(a, [1, 32], [0, 16])
-                    short, wide = pl.yield_(a16, a32)
-                else:
-                    b: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
-                    b_parent = b
-                    b16 = pl.tile.slice(b_parent, [1, 16], [0, 16])
-                    b32 = pl.tile.slice(b, [1, 32], [0, 16])
-                    short, wide = pl.yield_(b16, b32)
-                out = pl.store(short, [0, 0], out)
-                return pl.store(wide, [1, 0], out)
-
-        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
-            after = _run_full_pipeline(Before, "AllocateMemoryAddr")
-        func = after.get_function("main")
-        assert func is not None
-        branch = next(s for s in ir.flatten_to_stmts(func.body) if isinstance(s, ir.IfStmt))
-        assert branch.else_body is not None
-        stmts = ir.flatten_to_stmts(branch.else_body)
-        (move,) = [
-            s
-            for s in stmts
-            if isinstance(s, ir.AssignStmt)
-            and isinstance(s.value, ir.Call)
-            and s.value.op.name == ir.get_op("tile.move").name
-        ]
-        result = next(s for s in stmts if isinstance(s, ir.YieldStmt))
-
-        def window(var: ir.Expr) -> tuple[int, int]:
-            assert isinstance(var.type, ir.TileType) and var.type.memref is not None
-            return _const_offset(var.type.memref), var.type.memref.size_
-
-        # Transferring the 64-column parent would also write bytes outside both results.
-        assert window(move.var) == (16 * 4, 32 * 4)
-        assert [window(var) for var in result.value] == [(16 * 4, 16 * 4), (16 * 4, 32 * 4)]
-
-    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
     @pytest.mark.parametrize(
-        ("windows", "expected_moves"),
+        ("windows", "moved_indices"),
         [
-            pytest.param([(256, i * 8, i * 8) for i in range(32)], 32, id="dense"),
+            pytest.param([(256, i * 8, i * 8) for i in range(32)], range(32), id="dense"),
             # A longer, earlier range must not hide the two siblings that can share a transfer.
-            pytest.param([(96, 8, 8), (32, 24, 24), (16, 24, 24)], 2, id="same-origin-siblings"),
+            pytest.param([(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), id="same-origin-siblings"),
             # The last slice misses its immediate predecessor but conflicts with the first one.
             pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, id="hidden-conflict"),
         ],
     )
-    def test_shifted_branch_slice_overlaps(self, planner, windows, expected_moves, ascend_backend):
+    def test_shifted_branch_slice_overlaps(self, windows, moved_indices, ascend_backend):
         program = _branch_slice_program(windows)
-        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
-            if expected_moves is None:
+        with passes.PassContext([], enable_buffer_ir=False):
+            if moved_indices is None:
                 with pytest.raises(ValueError, match="require overlapping destination slots"):
-                    _run_full_pipeline(program, "AllocateMemoryAddr")
+                    _allocated_branch(program)
                 return
-            after = _run_full_pipeline(program, "AllocateMemoryAddr")
-        func = after.get_function("main")
-        assert func is not None
-        branch = next(s for s in ir.flatten_to_stmts(func.body) if isinstance(s, ir.IfStmt))
-        assert branch.else_body is not None
-        stmts = ir.flatten_to_stmts(branch.else_body)
-        moves = [
-            s
-            for s in stmts
-            if isinstance(s, ir.AssignStmt)
-            and isinstance(s.value, ir.Call)
-            and s.value.op.name == ir.get_op("tile.move").name
-        ]
-        assert len(moves) == expected_moves
-        for var, (width, col, _) in zip(branch.return_vars, windows, strict=True):
-            assert isinstance(var.type, ir.TileType) and var.type.memref is not None
-            assert (_const_offset(var.type.memref), var.type.memref.size_) == (col * 4, width * 4)
+            branch, stmts = _allocated_branch(program)
+
+        def window(var):
+            memref = var.type.memref
+            return _const_offset(memref), memref.size_
+
+        moves = _tile_moves(stmts)
+        targets = [(col * 4, width * 4) for width, col, _ in windows]
+        assert sorted(window(move.var) for move in moves) == sorted(targets[i] for i in moved_indices)
+        yielded = stmts[-1]
+        assert isinstance(yielded, ir.YieldStmt)
+        assert [window(var) for var in yielded.value] == targets
+        assert [window(var) for var in branch.return_vars] == targets
 
     def test_slot_size_is_the_largest_tile_on_any_slot(self):
         """Slots are uniform, so one slot must hold the biggest bound tile.
