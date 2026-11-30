@@ -1756,6 +1756,32 @@ class TestMultiFuncIntegration:
         assert "add_incore" in func_names
         assert "add_entry" in func_names
 
+    def test_multi_func_cache_hit(self, monkeypatch, tmp_path):
+        """A static JIT entry with a closure-captured dependency reuses its real compiled program."""
+        torch = pytest.importorskip("torch")
+        monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
+
+        @jit.incore
+        def relu_incore(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+            M, N = x.shape
+            t = pl.load(x, [0, 0], [M, N])
+            r = pl.relu(t)
+            pl.store(r, [0, 0], out)
+            return out
+
+        @jit
+        def relu_entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+            out = relu_incore(x, out)
+            return out
+
+        x = torch.randn(16, 16)
+        out = torch.empty(16, 16)
+        compiled = relu_entry.compile(x, out)
+        assert isinstance(compiled, CompiledProgram)
+        assert list(relu_entry._cache.values()) == [compiled]
+        assert relu_entry.compile(x, out) is compiled
+        assert len(relu_entry._cache) == 1
+
     def test_multi_func_structural_equal_to_program(self):
         """Multi-function JIT output matches hand-written @pl.program structurally."""
         torch = pytest.importorskip("torch")

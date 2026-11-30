@@ -90,11 +90,15 @@ class TestCompileReturnsCompiledProgram:
         args48 = tuple(torch.empty(48, 48, dtype=torch.float32) for _ in range(3))
         monkeypatch.setattr(add_kernel, "_cache", {})
 
-        # Explicit default config is consumed by JIT, not forwarded to the kernel.
-        config = RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.SIM)
+        # Legacy and explicit target configs must be consumed by JIT, not
+        # forwarded to the kernel, and share the real compiled artifact.
+        with pytest.warns(DeprecationWarning, match=r"RunConfig\(platform="):
+            config = RunConfig(platform="a2a3sim")
         first = add_kernel.compile(*args32, config=config)
         assert isinstance(first, CompiledProgram)
         assert list(add_kernel._cache.values()) == [first]
+        explicit_config = RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.SIM)
+        assert add_kernel.compile(*args32, config=explicit_config) is first
         assert add_kernel.compile(*args32) is first
         assert len(add_kernel._cache) == 1
         # Explicit program dispatch must not clear the compile() cache.

@@ -75,25 +75,13 @@ def _program(addressed: bool, byte_offset: int) -> ir.Program:
     return ir.Program([function], "BufferViews", _SPAN)
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize(
-    "addressed,byte_offset,native",
-    [
-        (False, 0, False),
-        (False, 64, False),
-        (True, 0, False),
-        (True, 64, False),
-        # The raw native-form suite covers the complete address/offset grid.
-        # Also assemble emitted Buffer artifacts at each planner level.
-        pytest.param(False, 0, True, marks=pytest.mark.ptoas_compile),
-        pytest.param(True, 64, True, marks=pytest.mark.ptoas_compile),
-    ],
-)
+@pytest.mark.parametrize("addressed", [False, True])
+@pytest.mark.parametrize("byte_offset", [0, 64])
 def test_buffer_views_round_trip_and_emit_one_native_operation_per_call(
-    tmp_path: Path, ascend_backend: BackendType, addressed: bool, byte_offset: int, native: bool
+    tmp_path: Path, ascend_backend: BackendType, addressed: bool, byte_offset: int
 ) -> None:
-    if native and find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
     program = _program(addressed, byte_offset)
     restored = ir.deserialize(ir.serialize(program))
     assert isinstance(restored, ir.Program)
@@ -111,8 +99,8 @@ def test_buffer_views_round_trip_and_emit_one_native_operation_per_call(
     assert len(aliases) == 2 and aliases[1][1] == aliases[0][0]
     assert f"outs({aliases[0][0]} : " in text
     assert f"pto.tstore ins({aliases[1][0]} : " in text
-    if not native:
-        return
+    if find_ptoas_binary() is None:
+        return  # The IR assertions above do not require PTOAS.
     source = tmp_path / "buffer_views.pto"
     output = tmp_path / "buffer_views.cpp"
     source.write_text(text)
@@ -125,15 +113,9 @@ def test_buffer_views_round_trip_and_emit_one_native_operation_per_call(
     assert "TMOV(" not in cpp and "TEXTRACT(" not in cpp
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize(
-    "native", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)], ids=["ir", "native"]
-)
-def test_narrowed_static_subview_emits_native_valid_extents(
-    tmp_path: Path, ascend_backend: BackendType, native: bool
-):
-    if native and find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def test_narrowed_static_subview_emits_native_valid_extents(tmp_path: Path, ascend_backend: BackendType):
     root_type = ir.BufferType([8, 32], DataType.FP32, ir.MemorySpace.Vec)
     view_type = ir.BufferType([8, 32], DataType.FP32, ir.MemorySpace.Vec, valid_shape=[4, 16])
     root, view = ir.Var("root", root_type, _SPAN), ir.Var("view", view_type, _SPAN)
@@ -169,8 +151,8 @@ def test_narrowed_static_subview_emits_native_valid_extents(
         ir.Program([function], "NarrowedSubview", _SPAN), emit_source_loc=False
     )
     assert re.search(r"pto.subview .* valid \[.*\].*v_row=4, v_col=16", text)
-    if not native:
-        return
+    if find_ptoas_binary() is None:
+        return  # The IR assertions above do not require PTOAS.
     source, output_file = tmp_path / "narrowed.pto", tmp_path / "narrowed.cpp"
     source.write_text(text)
     arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"

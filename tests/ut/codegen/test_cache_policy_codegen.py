@@ -519,15 +519,15 @@ class ReadWritePolicy:
 
 
 @pytest.mark.parametrize(
-    "policy, explicit_default",
+    "policy",
     [
-        (pl.CachePolicy.NORMAL_FIRST_VICTIM, False),
-        (pl.CachePolicy.NORMAL_PERSISTENT, True),
+        pl.CachePolicy.NORMAL_FIRST_VICTIM,
+        pl.CachePolicy.NORMAL_LAST_VICTIM,
+        pl.CachePolicy.NORMAL_PERSISTENT,
     ],
 )
+@pytest.mark.parametrize("explicit_default", [False, True])
 def test_scope_cache_policy_survives_assemble_and_store_rebindings(policy, explicit_default):
-    # The cross-core ST exercises every normal policy and override combination.
-    # Keep representative cases here for the additional explicit GM alias.
     override = ", cache=pl.CachePolicy.DEFAULT" if explicit_default else ""
     program = pl.parse_program(f"""
 @pl.program
@@ -554,24 +554,16 @@ class ScopedRebind:
 
 
 @pytest.mark.parametrize(
-    "policy, loop_kind, read_kind",
+    "policy",
     [
-        (policy, loop_kind, "synthesized")
-        for policy in (
-            pl.CachePolicy.NORMAL_FIRST_VICTIM,
-            pl.CachePolicy.NORMAL_LAST_VICTIM,
-            pl.CachePolicy.NORMAL_PERSISTENT,
-        )
-        for loop_kind in ("for", "while")
-    ]
-    + [
-        (pl.CachePolicy.NORMAL_FIRST_VICTIM, "for", "explicit"),
-        (pl.CachePolicy.NORMAL_PERSISTENT, "while", "explicit_default"),
+        pl.CachePolicy.NORMAL_FIRST_VICTIM,
+        pl.CachePolicy.NORMAL_LAST_VICTIM,
+        pl.CachePolicy.NORMAL_PERSISTENT,
     ],
 )
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+@pytest.mark.parametrize("read_kind", ["explicit", "explicit_default", "synthesized"])
 def test_scope_cache_policy_survives_loop_results(policy, loop_kind, read_kind):
-    # Preserve the synthesized post-loop read matrix, which is not covered by
-    # the explicit-read cross-core ST, and sample both scalar-bound loop forms.
     loop = (
         "for i, (carried,) in pl.range(steps, init_values=(out,)):"
         if loop_kind == "for"
@@ -643,20 +635,8 @@ def test_a2a3_rejects_all_explicit_store_hints(hint):
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-@pytest.mark.parametrize(
-    "load_hint,store_hint",
-    # The full non-default matrix already checks emitted ISA hints and results
-    # on A5/A5sim in test_cross_core.py::test_l2_hints_preserve_results.
-    # Keep both DEFAULT axes to check each hint and its direct PTO rebuild;
-    # one pair with both directions hinted also exercises the rebuild path.
-    [
-        pytest.param(load_hint, store_hint, id=f"{load_hint.name}-{store_hint.name}")
-        for load_hint in _LOAD_POLICIES
-        for store_hint in _STORE_POLICIES
-        if pl.CachePolicy.DEFAULT in (load_hint, store_hint)
-        or (load_hint, store_hint) == (pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_CLEAN)
-    ],
-)
+@pytest.mark.parametrize("load_hint", _LOAD_POLICIES)
+@pytest.mark.parametrize("store_hint", _STORE_POLICIES)
 def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, store_hint):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
