@@ -194,13 +194,22 @@ generated entry; all sites are pinned to RFC #2521's worked-example table.
 | compile-time `signal` stride `S < B` | rejected — `B` is the folded block count (see *Launch width*), not the raw `core_num` |
 | runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility (RFC #2521 frozen item #10); the runtime still rejects an over-capacity sync-start launch at submit |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
-| collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
+| unsupported collective, or a supported one in an expression position with no statement of its own, left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
 
 The residual check runs over every orchestration body except a HOST
 orchestrator (which defers to its own rail, five passes later). InCore bodies
 are not checked: the composite rail
 ([`LowerCompositeOps`](15-lower_composite_ops.md)) owns those and already ran 26
 passes earlier, so re-reporting them here would blame the wrong pass.
+
+A supported collective nested under another expression is **extracted** into its
+own assignment statement before lowering, with every call-like subexpression of
+that value hoisted in evaluation order. This keeps a direct call on unflattened
+IR working (the default pipeline's `FlattenCallExpr` normally does this first).
+A statement whose expressions contain no nested collective is left untouched, so
+the pipeline's flattened input lowers exactly as before. Positions with no
+statement of their own -- a yield value or a loop/if condition -- are not
+rewritten and are reported by the residual check.
 
 ## What this pass does *not* do
 

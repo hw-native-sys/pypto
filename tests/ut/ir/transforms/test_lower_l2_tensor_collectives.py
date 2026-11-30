@@ -691,13 +691,14 @@ def test_unsupported_collective_in_a_chip_body_is_named():
         passes.lower_l2_tensor_collectives()(ChipAllReduce)
 
 
-def test_nested_supported_collective_names_the_real_cause():
-    """A supported collective nested in an expression must not look unsupported.
+def test_nested_supported_collective_is_extracted_and_lowered():
+    """A supported collective nested under another call is lowered, not rejected.
 
-    This pass rewrites a collective only when it is a statement value. A nested
-    one is legal IR -- the normal pipeline's FlattenCallExpr hoists calls before
-    this pass -- so a standalone run has to name that precondition instead of
-    reporting the operator as unsupported.
+    Standalone callers may hold unflattened IR (the default pipeline runs
+    FlattenCallExpr first). The pass extracts the nested collective into its own
+    statement, where the existing lowering handlers pick it up, and keeps the
+    surrounding call's argument order -- so the exchange runs before the
+    consumer that takes its result.
     """
 
     @pl.program
@@ -726,8 +727,113 @@ def test_nested_supported_collective_names_the_real_cause():
                 pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=2), out
             )
 
-    with pytest.raises(ValueError, match="direct value of an AssignStmt"):
-        passes.lower_l2_tensor_collectives()(NestedCollective)
+    after = passes.lower_l2_tensor_collectives()(NestedCollective)
+    pipeline = _get_func(after, "chip_pipeline")
+    assert pipeline is not None
+    names = _callee_names(pipeline)
+    assert _ALL_TO_ALL_V not in names, names
+    assert names.index(_KERNEL_NAME) < names.index("consume_step"), names
+    _assert_no_nested_call_like(pipeline.body)
+    # The launch legalizer requires NoNestedCalls and ReturnParamsExplicit.
+    passes.legalize_spmd_launches()(after)
+
+
+def test_nested_collective_with_a_runtime_width_is_guarded():
+    """Extraction keeps the runtime-width prelude and the launch guard intact."""
+
+    @pl.program
+    class NestedRuntimeWidth:
+        @pl.function(type=pl.FunctionType.InCore)
+        def consume_step(
+            self,
+            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
+        ) -> pl.Tensor[[TOTAL, SIZE], pl.FP32]:
+            chunk = pl.load(data, [0, 0], [TOTAL, SIZE])
+            out = pl.store(chunk, [0, 0], out)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
+            n: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[TOTAL, SIZE], pl.FP32]:
+            return self.consume_step(
+                pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n), out
+            )
+
+    after = passes.lower_l2_tensor_collectives()(NestedRuntimeWidth)
+    pipeline = _get_func(after, "chip_pipeline")
+    assert pipeline is not None
+    assert _ALL_TO_ALL_V not in _callee_names(pipeline)
+    # A runtime B cannot be proven positive; the legalizer emits the guard.
+    legalized = passes.legalize_spmd_launches()(after)
+    legalized_pipeline = _get_func(legalized, "chip_pipeline")
+    assert legalized_pipeline is not None
+    guards: list[ir.IfStmt] = []
+
+    class _Ifs(ir.IRVisitor):
+        def visit_if_stmt(self, op: ir.IfStmt) -> None:
+            guards.append(op)
+            super().visit_if_stmt(op)
+
+    _Ifs().visit_stmt(legalized_pipeline.body)
+    assert guards, legalized_pipeline.body
+    _assert_no_nested_call_like(legalized_pipeline.body)
+
+
+def test_nested_collective_as_a_collective_operand_is_lowered():
+    """A collective nested inside another collective's operand is extracted too."""
+
+    @pl.program
+    class NestedOperand:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+            return pld.tensor.all_to_all_v(
+                stage,
+                pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=2),
+                signal,
+                counts,
+                recv,
+                core_num=2,
+            )
+
+    after = passes.lower_l2_tensor_collectives()(NestedOperand)
+    pipeline = _get_func(after, "chip_pipeline")
+    assert pipeline is not None
+    names = _callee_names(pipeline)
+    assert names.count(_KERNEL_NAME) == 2, names
+    assert _ALL_TO_ALL_V not in names, names
+    _assert_no_nested_call_like(pipeline.body)
+
+
+def test_direct_collectives_emit_no_extraction_temporaries():
+    """Extraction is a no-op for the statement shapes the pipeline produces."""
+    after = passes.lower_l2_tensor_collectives()(_build_program(core_num=1))
+    pipeline = _get_func(after, "chip_pipeline")
+    assert pipeline is not None
+    var_names: list[str] = []
+
+    class _Vars(ir.IRVisitor):
+        def visit_var(self, op: ir.Var) -> None:
+            var_names.append(op.name_hint)
+            super().visit_var(op)
+
+    _Vars().visit_stmt(pipeline.body)
+    assert not [n for n in var_names if n.startswith("a2av_nested_")], var_names
 
 
 def _build_exchange(nr: int, signal_stride: int, core_num):

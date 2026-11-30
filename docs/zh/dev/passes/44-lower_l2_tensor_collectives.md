@@ -176,12 +176,18 @@ RFC #2521 的算例表固定。
 | 编译期 `signal` 步长 `S < B` | 拒绝 —— `B` 是折叠后的 block 数（见 *启动宽度*），不是原始 `core_num` |
 | 运行期 `core_num` / signal 步长 | 不在此诊断 —— 动态有效性由调用方负责（RFC #2521 冻结项 #10）；runtime 仍会在提交时拒绝超容量的 sync-start 启动 |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
-| 集合通信残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
+| 不支持的集合通信，或处于没有独立语句的表达式位置的受支持集合通信，残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
 
 残留检查覆盖除 HOST orchestrator 之外的每个 orchestration 函数体（HOST 交由自己的
 通路处理，在五个 pass 之后）。InCore 函数体不检查：它们归 composite 通路
 （[`LowerCompositeOps`](15-lower_composite_ops.md)）所有，且该 pass 早在 26 个
 pass 之前就已运行，在这里重复报告会指向错误的 pass。
+
+嵌套在另一个表达式下的受支持集合通信会在降级前被**提取**到自己的赋值语句中，该表达式的
+所有 call-like 子表达式按求值顺序提升。这样直接对未扁平化 IR 调用本 pass 仍然可用（默认
+pipeline 的 `FlattenCallExpr` 通常已先完成此步）。表达式不含嵌套集合通信的语句保持
+原样，因此 pipeline 的已扁平化输入与之前完全一致地降级。没有独立语句的位置——yield
+值或 loop/if 条件——不会被改写，由残留检查报告。
 
 ## 本 pass 不做的事
 

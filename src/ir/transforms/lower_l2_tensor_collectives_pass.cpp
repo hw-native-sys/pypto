@@ -68,6 +68,7 @@
  * argument directions and task dependencies derived like any other kernel call.
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
@@ -114,6 +115,13 @@ using op_predicates::IsManagedTensorCollective;
 
 /// Continuous and indexed all-to-all-v share the managed task lowering.
 constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
+
+/// The managed collectives this rail lowers. Distinct from the broader family
+/// predicate (``IsManagedTensorCollective``), which also covers operators other
+/// rails own: this one selects what may appear as a lowered task here.
+[[nodiscard]] bool IsManagedCollective(const CallPtr& call) {
+  return call && call->op_ && (IsOp(call, kAllToAllV) || IsOp(call, "pld.tensor.indexed_all_to_all_v"));
+}
 
 /// A CHIP/L2 orchestration body. HOST orchestrators are excluded by level —
 /// they keep their own fan-out rail.
@@ -423,19 +431,181 @@ class BindCallsToVars : public IRMutator {
   std::function<ExprPtr(const ExprPtr&)> bind_;
 };
 
+/// Every name already visible in ``func``: its parameters and every Var in its
+/// body. Synthesized bindings are drawn from this set so they cannot shadow a
+/// user variable.
+[[nodiscard]] std::unordered_set<std::string> CollectVisibleNames(const FunctionPtr& func) {
+  std::unordered_set<std::string> names;
+  for (const auto& param : func->params_) names.insert(param->name_hint_);
+  var_collectors::VarDefUseCollector collector;
+  collector.VisitStmt(func->body_);
+  for (const Var* var : collector.GetAllVarRefs()) names.insert(var->name_hint_);
+  return names;
+}
+
+/// True when ``expr`` contains a lowered managed collective at any depth.
+class ManagedCollectiveProbe : public IRVisitor {
+ public:
+  bool found = false;
+
+ protected:
+  void VisitExpr_(const CallPtr& op) override {
+    if (IsManagedCollective(op)) {
+      found = true;
+      return;
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+};
+
+[[nodiscard]] bool ExprContainsManagedCollective(const ExprPtr& expr) {
+  ManagedCollectiveProbe probe;
+  probe.VisitExpr(expr);
+  return probe.found;
+}
+
+/// Rewrite a CHIP orchestration body so that a supported managed collective
+/// nested under another expression becomes the direct value of a synthesized
+/// assignment, which the lowering handlers already rewrite. A standalone
+/// caller of this pass may hold unflattened IR -- the default pipeline's
+/// FlattenCallExpr normally hoists nested calls first -- so this keeps the
+/// pass' own contract instead of requiring another pass.
+///
+/// A statement whose expressions contain no nested managed collective is
+/// returned unchanged, so the pipeline's lowered output is unaffected. A
+/// Call/Submit at the root of a value keeps its position: the existing handlers
+/// own it (result naming, launch lifting, and a Submit's declarative fields);
+/// only its arguments are inspected. A collective cannot legally live in the
+/// trailing ``core_num``, but its arguments' calls are hoisted as one
+/// source-ordered batch regardless, to keep evaluation order.
+///
+/// Expression positions outside AssignStmt/EvalStmt/ReturnStmt values (yield
+/// values, loop and if conditions) are deliberately not rewritten; the pass'
+/// residual check still reports a collective there.
+class NestedCollectiveExtractor : public IRMutator {
+ public:
+  explicit NestedCollectiveExtractor(std::unordered_set<std::string> visible_names)
+      : names_(std::move(visible_names)) {}
+
+ protected:
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    std::vector<StmtPtr> prefix;
+    auto value = ExtractFromValue(op->value_, &prefix);
+    if (value.get() == op->value_.get()) return IRMutator::VisitStmt_(op);
+    prefix.push_back(std::make_shared<AssignStmt>(op->var_, value, op->span_, op->leading_comments_));
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
+  }
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
+    std::vector<StmtPtr> prefix;
+    auto expr = ExtractFromValue(op->expr_, &prefix);
+    if (expr.get() == op->expr_.get()) return IRMutator::VisitStmt_(op);
+    prefix.push_back(std::make_shared<EvalStmt>(expr, op->span_, op->leading_comments_));
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
+  }
+
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override {
+    std::vector<StmtPtr> prefix;
+    std::vector<ExprPtr> values;
+    values.reserve(op->value_.size());
+    bool changed = false;
+    // Returned values evaluate in source order; the prefix accumulates in it.
+    for (const auto& value : op->value_) {
+      auto extracted = ExtractFromValue(value, &prefix);
+      changed = changed || extracted.get() != value.get();
+      values.push_back(std::move(extracted));
+    }
+    if (!changed) return IRMutator::VisitStmt_(op);
+    prefix.push_back(std::make_shared<ReturnStmt>(std::move(values), op->span_, op->leading_comments_));
+    return SeqStmts::Flatten(std::move(prefix), op->span_);
+  }
+
+ private:
+  /// A Call/Submit at the value's root keeps its position: it may be void, and
+  /// a Submit's declarative fields (deps, core_num, predicate) must stay
+  /// untouched. Only its arguments can hide a collective; hoisting every call
+  /// in them preserves argument order. Any other value that contains a
+  /// collective has every call-like subexpression hoisted.
+  [[nodiscard]] ExprPtr ExtractFromValue(const ExprPtr& value, std::vector<StmtPtr>* prefix) {
+    if (auto call = As<Call>(value); call) {
+      if (!AnyArgumentContainsManagedCollective(call->args_)) return value;
+      return HoistCallArguments(call, prefix);
+    }
+    if (auto submit = As<Submit>(value); submit) {
+      if (!AnyArgumentContainsManagedCollective(submit->args_)) return value;
+      return HoistCallArguments(submit, prefix);
+    }
+    if (!ExprContainsManagedCollective(value)) return value;
+    return HoistCalls(value, prefix);
+  }
+
+  [[nodiscard]] static bool AnyArgumentContainsManagedCollective(const std::vector<ExprPtr>& args) {
+    return std::any_of(args.begin(), args.end(), ExprContainsManagedCollective);
+  }
+
+  /// Bind every Call/Submit inside ``call_like``'s argument list -- not the
+  /// call-like node itself -- in evaluation order.
+  template <typename CallLikeT>
+  [[nodiscard]] std::shared_ptr<const CallLikeT> HoistCallArguments(
+      const std::shared_ptr<const CallLikeT>& call_like, std::vector<StmtPtr>* prefix) {
+    std::vector<ExprPtr> args = call_like->args_;
+    bool changed = false;
+    for (auto& arg : args) {
+      auto hoisted = HoistCalls(arg, prefix);
+      changed = changed || hoisted.get() != arg.get();
+      arg = std::move(hoisted);
+    }
+    if (!changed) return call_like;
+    auto rebuilt = MutableCopy(call_like);
+    rebuilt->args_ = std::move(args);
+    return rebuilt;
+  }
+
+  /// Bind every Call/Submit subexpression to a fresh Var in evaluation order.
+  /// Managed collectives are bound unchanged: the synthesized assignment makes
+  /// them direct statement values, where the lowering handlers pick them up.
+  [[nodiscard]] ExprPtr HoistCalls(const ExprPtr& value, std::vector<StmtPtr>* prefix) {
+    BindCallsToVars hoister([this, prefix](const ExprPtr& call) {
+      auto var = std::make_shared<Var>(FreshName(), call->GetType(), call->span_);
+      prefix->push_back(std::make_shared<AssignStmt>(var, call, call->span_));
+      return var;
+    });
+    return hoister.VisitExpr(value);
+  }
+
+  /// ``a2av_nested_N`` is unique across the function and its generated names.
+  /// It carries no ``__``: ``auto_name::Parse`` treats the first one as the
+  /// auto-suffix boundary (see LowerL2TensorCollectivesMutator::FreshGeneratedName).
+  [[nodiscard]] std::string FreshName() {
+    while (true) {
+      auto name = "a2av_nested_" + std::to_string(next_id_++);
+      if (names_.insert(name).second) return name;
+    }
+  }
+
+  std::unordered_set<std::string> names_;
+  int64_t next_id_ = 0;
+};
+
+/// Rewrite ``func``'s body with NestedCollectiveExtractor. Returns ``func``
+/// unchanged when every collective is already a direct statement value.
+[[nodiscard]] FunctionPtr ExtractNestedCollectives(const FunctionPtr& func) {
+  NestedCollectiveExtractor extractor(CollectVisibleNames(func));
+  auto body = extractor.VisitStmt(func->body_);
+  if (body.get() == func->body_.get()) return func;
+  auto extracted = MutableCopy(func);
+  extracted->body_ = std::move(body);
+  return extracted;
+}
+
 class LowerL2TensorCollectivesMutator : public IRMutator {
  public:
   LowerL2TensorCollectivesMutator(std::map<std::string, FunctionPtr>* kernels, const FunctionPtr& func,
                                   ProgramPtr program)
-      : kernels_(kernels), body_(func->body_), program_(std::move(program)) {
-    // Seed the generated-name set with every name already visible in the
-    // function, so a user variable literally called ``a2av_result_0`` cannot be
-    // shadowed by a synthesized prelude binding.
-    for (const auto& param : func->params_) generated_names_.insert(param->name_hint_);
-    var_collectors::VarDefUseCollector collector;
-    collector.VisitStmt(body_);
-    for (const Var* var : collector.GetAllVarRefs()) generated_names_.insert(var->name_hint_);
-  }
+      : generated_names_(CollectVisibleNames(func)),
+        kernels_(kernels),
+        body_(func->body_),
+        program_(std::move(program)) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
@@ -552,10 +722,6 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
   }
 
  private:
-  [[nodiscard]] static bool IsManagedCollective(const CallPtr& call) {
-    return call && call->op_ && (IsOp(call, kAllToAllV) || IsOp(call, "pld.tensor.indexed_all_to_all_v"));
-  }
-
   /// @p original is the call as written: its operands name Vars of the body the
   /// ValueSourceIndex was built from, whereas @p call_in's may be rewritten ones.
   [[nodiscard]] CallPtr LowerCollective(const CallPtr& call_in, const CallPtr& original) {
@@ -1193,8 +1359,13 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
       new_functions[gvar] = func;
       continue;
     }
-    LowerL2TensorCollectivesMutator mutator(&kernels, func, program);
-    auto new_func = mutator.VisitFunction(func);
+    // A standalone caller may pass unflattened IR. Hoist a nested managed
+    // collective into its own statement first, where the lowering handlers
+    // below rewrite it; a body whose collectives are already statement values
+    // is returned unchanged, so the pipeline's output is unaffected.
+    auto extracted = ExtractNestedCollectives(func);
+    LowerL2TensorCollectivesMutator mutator(&kernels, extracted, program);
+    auto new_func = mutator.VisitFunction(extracted);
     new_functions[gvar] = new_func;
     if (new_func.get() != func.get()) modified = true;
   }
