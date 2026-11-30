@@ -54,8 +54,10 @@ def _tensor_key(value: Any) -> tuple[Any, ...]:
 class _Capture:
     orch: Any
     config: Any
-    ranks: list[tuple[int, Any, Any]] = field(default_factory=list)
-    domains: dict[str, tuple[dict[str, Any], Any]] = field(default_factory=dict)
+    ranks: list[tuple[int, Any, Any]] = field(default_factory=list[tuple[int, Any, Any]])
+    domains: dict[str, tuple[dict[str, Any], Any]] = field(
+        default_factory=dict[str, tuple[dict[str, Any], Any]]
+    )
     eligible: bool = True
 
 
