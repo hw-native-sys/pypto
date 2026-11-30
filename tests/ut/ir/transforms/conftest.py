@@ -12,6 +12,7 @@
 import pytest
 from pypto import backend as _backend
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 
 
 @pytest.fixture(autouse=True)
@@ -27,3 +28,19 @@ def ascend950_backend():
         yield
     finally:
         _backend.reset_for_testing()
+
+
+@pytest.fixture(
+    params=[False, pytest.param(True, marks=pytest.mark.ptoas_compile)],
+    ids=["ir", "native"],
+)
+def native_ptoas(request: pytest.FixtureRequest) -> bool:
+    """Collect IR checks separately from optional native assembly checks.
+
+    Only the native variant needs an assembler and only that variant is
+    selected by the required-PTOAS CI job. Never skip the IR assertions just
+    because PTOAS is absent.
+    """
+    if request.param and find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    return bool(request.param)

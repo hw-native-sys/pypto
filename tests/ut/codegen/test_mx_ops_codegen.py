@@ -996,6 +996,7 @@ class Program:
         assert mlir.count("pto.tmatmul.mx ") == 1
         _assemble_mx(mlir, tmp_path)
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_KEEP])
     def test_mx_scale_load_preserves_layout_with_explicit_l2_hint(self, tmp_path, planner, hint):
@@ -2398,6 +2399,7 @@ class TestMxANDScaleCodegen:
         assert "!pto.partition_tensor_view<32x72x!pto.f8E8M0>" not in tload
         assert "loc=mat, dtype=!pto.f8E8M0, rows=32, cols=72" in mlir
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     def test_compact_a_scales_load_directly_to_zz_mat(self, tmp_path, planner):
         """Keep row-major scale ABI and load the dynamic tail on AIC, without Vec packing."""
@@ -2427,7 +2429,7 @@ class TestMxANDScaleCodegen:
         assert "arith.floordivsi" not in mlir
         assert "!pto.partition_tensor_view<?x72x!pto.f8E8M0>" in mlir
         if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
+            return  # Preserve the MLIR layout and dynamic-extent checks above.
         cpp = pto_backend._compile_pto_module(mlir, "mx_a_nd_compact", str(tmp_path), planner)
         assert "pto::Layout::MX_A_ND" in cpp
         assert "TLOAD(" in cpp

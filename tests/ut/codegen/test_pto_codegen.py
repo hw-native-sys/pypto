@@ -1059,8 +1059,13 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
-def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
+@pytest.mark.parametrize(
+    "native", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)], ids=["ir", "native"]
+)
+def test_scalar_pointer_load_store_ptoas(tmp_path, dtype, native):
     """Tensor scalar accesses emit the explicit PTOAS pointer offset type."""
+    if native and find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
     tensor_type = ir.TensorType([4, 8], dtype)
     ib = IRBuilder()
     with ib.function("scalar_copy", type=ir.FunctionType.InCore) as f:
@@ -1083,8 +1088,8 @@ def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     assert "pto.load_scalar" not in mlir
     assert "pto.store_scalar" not in mlir
 
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    if not native:
+        return
     cpp = pto_backend._compile_pto_module(mlir, "scalar_copy", str(tmp_path))
     assert "scalar_copy" in cpp
 
@@ -4444,8 +4449,13 @@ def test_pto_codegen_tensor_dim_in_parameter_shape(extent_kind, axis):
 
 
 @pytest.mark.parametrize("dtype", [DataType.UINT8, DataType.UINT32, DataType.UINT64])
-def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path, dtype):
+@pytest.mark.parametrize(
+    "native", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)], ids=["ir", "native"]
+)
+def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path, dtype, native):
     """Unsigned constant extents must become INDEX without an invalid cast."""
+    if native and find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
     span = ir.Span.unknown()
     # The Expr overload requires every dimension to be an Expr, including the
     # fixed trailing dimension; mixing a Python int selects neither overload.
@@ -4460,8 +4470,8 @@ def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path, dtype):
     mlir = _generate_mlir(ir.Program([f.get_result()], "UnsignedDim", span))
     assert "arith.constant 8 : index" in mlir
     assert not re.search(r"arith.index_cast[^\n]*: ui\d+ to index", mlir)
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    if not native:
+        return
     cpp = pto_backend._compile_pto_module(mlir, "unsigned_dim", str(tmp_path))
     assert "unsigned_dim" in cpp
 

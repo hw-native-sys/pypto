@@ -413,6 +413,9 @@ def test_explicit_load_hint_is_not_silently_dropped(load_hint):
         assert "l2_hint = #pto.load_l2_hint" not in mlir
     else:
         assert _hint_attr("load", _LOAD_HINTS[load_hint]) in mlir
+    assert OFFSET_PARAM not in mlir
+    assert BYPASS_ATTR not in mlir
+    assert "__pypto_l2_hint" not in mlir
 
 
 @pytest.mark.parametrize("store_hint", _STORE_POLICIES)
@@ -434,6 +437,9 @@ def test_explicit_store_hint_is_not_silently_dropped(store_hint):
         assert "l2_hint = #pto.store_l2_hint" not in mlir
     else:
         assert _hint_attr("store", _STORE_HINTS[store_hint]) in mlir
+    assert OFFSET_PARAM not in mlir
+    assert BYPASS_ATTR not in mlir
+    assert "__pypto_l2_hint" not in mlir
 
 
 def test_explicit_hint_overrides_scope_cache_declaration():
@@ -635,9 +641,22 @@ def test_a2a3_rejects_all_explicit_store_hints(hint):
         _incore_mlir(HintedStore)
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-@pytest.mark.parametrize("load_hint", _LOAD_POLICIES)
-@pytest.mark.parametrize("store_hint", _STORE_POLICIES)
+@pytest.mark.parametrize(
+    "load_hint,store_hint",
+    # The full non-default matrix already checks emitted ISA hints and results
+    # on A5/A5sim in test_cross_core.py::test_l2_hints_preserve_results.
+    # Keep both DEFAULT axes to check each hint and its direct PTO rebuild;
+    # one pair with both directions hinted also exercises the rebuild path.
+    [
+        pytest.param(load_hint, store_hint, id=f"{load_hint.name}-{store_hint.name}")
+        for load_hint in _LOAD_POLICIES
+        for store_hint in _STORE_POLICIES
+        if pl.CachePolicy.DEFAULT in (load_hint, store_hint)
+        or (load_hint, store_hint) == (pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_CLEAN)
+    ],
+)
 def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, store_hint):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
@@ -681,6 +700,7 @@ def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, stor
     assert (tmp_path / "ptoas" / "hinted_transfers.cpp").read_text() == cpp
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("load_hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NORMAL_LAST_VICTIM])
 def test_l2_hints_stay_with_transfers_in_control_flow(tmp_path, planner, load_hint):
@@ -718,6 +738,7 @@ def test_l2_hints_stay_with_transfers_in_control_flow(tmp_path, planner, load_hi
     assert "__pypto_l2_hint" not in cpp
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("with_relu", [False, True])
 @pytest.mark.parametrize("policy", _STORE_POLICIES)
@@ -802,6 +823,7 @@ def test_store_l2_hint_preserves_phase_in_pto_ir(planner):
     assert _hint_attr("store", "NormalFirstVictim") in mlir
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_native_ptoas_phase_store_preserves_l2_hint(tmp_path, planner):
     """Use a legal A5 matrix producer to check the real phase-bearing ISA call."""

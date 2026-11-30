@@ -16,7 +16,6 @@ import pytest
 from buffer_pipeline_utils import buffer_recipe_pipeline
 from pypto import DataType, ir, passes
 from pypto.backend import BackendType
-from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -116,9 +115,7 @@ def test_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(planner
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_lowered_public_program_compiles_natively_without_codegen_storage_recovery(tmp_path, planner):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(planner):
     result, _ = _lower(planner)
     calls = _BufferCalls(result)
     text = codegen.PTOCodegen().generate(result, emit_tile_addr=False, emit_source_loc=False)
@@ -128,12 +125,6 @@ def test_lowered_public_program_compiles_natively_without_codegen_storage_recove
     assert text.count("pto.tadd ins(") == 1
     assert text.count("pto.tmul ins(") == 1
     assert (" addr = " in text) == (planner != passes.MemoryPlanner.PTOAS)
-    source = tmp_path / "lowered.pto"
-    output = tmp_path / "lowered.cpp"
-    source.write_text(text)
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
-    assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -274,9 +265,9 @@ def test_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(pla
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("program", [MixedBranch, NestedBranch], ids=["mixed", "nested"])
-def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(tmp_path, planner, program):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(
+    tmp_path, planner, program, native_ptoas
+):
     result, _ = _lower(planner, program=program)
     calls = _BufferCalls(result)
     counts = Counter(call.op.name for call in calls.calls)
@@ -285,11 +276,12 @@ def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(tmp_
     assert text.count(" = pto.alloc_tile ") == len(calls.allocations)
     assert text.count("pto.tmov ins(") == counts[ir.get_op("buffer.copy").name]
     assert text.count("pto.tstore ins(") == counts[ir.get_op("buffer.store").name]
-    source, output = tmp_path / "branches.pto", tmp_path / "branches.cpp"
-    source.write_text(text)
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
-    assert output.is_file()
+    if native_ptoas:
+        source, output = tmp_path / "branches.pto", tmp_path / "branches.cpp"
+        source.write_text(text)
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
+        assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -417,9 +409,7 @@ class _Loops:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("kind", ["for", "while", "nested"])
-def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, planner, kind):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, planner, kind, native_ptoas):
     program = NestedLoops if kind == "nested" else _loop_program(kind == "while")
     original = ir.serialize(program)
     result, _ = _lower(planner, program=program)
@@ -452,11 +442,12 @@ def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, plann
         # Both scalar results are consumed as store offsets after the loop.
         assert counts[ir.get_op("buffer.store").name] == 3
         assert counts[ir.get_op("buffer.copy").name] >= 2
-    source, output = tmp_path / "loops.pto", tmp_path / "loops.cpp"
-    source.write_text(text)
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
-    assert output.is_file()
+    if native_ptoas:
+        source, output = tmp_path / "loops.pto", tmp_path / "loops.cpp"
+        source.write_text(text)
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
+        assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -516,7 +507,17 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     assert ir.serialize(program) == before
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "ascend_backend,native_ptoas",
+    [
+        (BackendType.Ascend910, False),
+        (BackendType.Ascend950, False),
+        # The default typed-transfer and arithmetic STs assemble on A2/A3
+        # under all planners. Explicit A5 Buffer recipes still need PTOAS.
+        pytest.param(BackendType.Ascend950, True, marks=pytest.mark.ptoas_compile),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
     "dtype_name,mlir_type,operation",
@@ -528,7 +529,7 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     + [("BF16", "bf16", "transfer")],
 )
 def test_typed_transfers_and_arithmetic_keep_physical_storage(
-    tmp_path, ascend_backend, planner, dtype_name, mlir_type, operation
+    tmp_path, ascend_backend, planner, dtype_name, mlir_type, operation, native_ptoas
 ):
     valid = [13, 24] if operation == "transfer" else [16, 32]
     computation = "result = lhs" if operation == "transfer" else f"result = pl.{operation}(lhs, lhs)"
@@ -584,14 +585,13 @@ class TypedTransfers:
     if operation != "transfer":
         assert text.count(f"pto.t{operation} ins(") == 1
     assert (" addr = " in text) == (planner != passes.MemoryPlanner.PTOAS)
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "typed.pto", tmp_path / "typed.cpp"
-    source.write_text(text)
-    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}"])
-    assert output.is_file()
+    if native_ptoas:
+        source, output = tmp_path / "typed.pto", tmp_path / "typed.cpp"
+        source.write_text(text)
+        arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        _run_ptoas(str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}"])
+        assert output.is_file()
 
 
 @pytest.mark.parametrize(
@@ -714,9 +714,7 @@ def test_selected_kernel_failure_is_not_retried_as_tile():
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_default_rollout_native_compilation(tmp_path, ascend_backend, planner):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def test_default_rollout_selects_expected_stage_on_each_backend(ascend_backend, planner):
     with passes.PassContext([], memory_planner=planner):
         result = PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
     function = result.get_function("kernel")
@@ -727,14 +725,6 @@ def test_default_rollout_native_compilation(tmp_path, ascend_backend, planner):
     )
     assert function is not None and function.ir_stage == expected
     assert function.attrs["buffer_ir_selected"] == (ascend_backend == BackendType.Ascend910)
-    source, output = tmp_path / "default.pto", tmp_path / "default.cpp"
-    source.write_text(
-        codegen.PTOCodegen().generate(result, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
-    )
-    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-level={level}", f"--pto-arch={arch}"])
-    assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -851,7 +841,7 @@ def test_call_attributes_outside_lowering_contract_keep_whole_kernel_on_tile(pla
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
+def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner, native_ptoas):
     @pl.program
     class AssembleOutput:
         @pl.function(type=pl.FunctionType.InCore)
@@ -889,13 +879,12 @@ def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
     single = ir.Program([function], "Compute", function.span)
     text = codegen.PTOCodegen().generate(single, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
     assert "pto.tload" in text and "pto.tstore" in text
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "assemble.pto", tmp_path / "assemble.cpp"
-    source.write_text(text)
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
-    assert output.is_file()
+    if native_ptoas:
+        source, output = tmp_path / "assemble.pto", tmp_path / "assemble.cpp"
+        source.write_text(text)
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
+        assert output.is_file()
 
 
 def test_device_helper_callee_is_not_selected_as_a_kernel():

@@ -44,7 +44,6 @@ import pytest
 from pypto import backend as _backend
 from pypto import ir, passes
 from pypto.backend import BackendType
-from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen
@@ -4784,11 +4783,8 @@ def _assert_finalized_cast_scratch(program, *, narrowed):
     return lhs.type
 
 
-def _native_cast_fold(program, planner, backend_type, tmp_path):
-    """Run the complete pipeline and pinned native assembler, without a device."""
-
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def _storage_codegen(program, planner):
+    """Run allocation and emit MLIR independently of the native assembler."""
     with passes.PassContext([], memory_planner=planner):
         after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
     functions = [
@@ -4799,6 +4795,12 @@ def _native_cast_fold(program, planner, backend_type, tmp_path):
     assert functions
     fixed = planner != passes.MemoryPlanner.PTOAS
     mlir = codegen.PTOCodegen().generate(ir.Program(functions, "review", after.span), emit_tile_addr=fixed)
+    return after, mlir
+
+
+def _assemble_storage(mlir, planner, backend_type, tmp_path):
+    """Assemble only in the marked native variants."""
+    fixed = planner != passes.MemoryPlanner.PTOAS
     source = tmp_path / "review.pto"
     output = tmp_path / "review.cpp"
     source.write_text(mlir)
@@ -4808,7 +4810,18 @@ def _native_cast_fold(program, planner, backend_type, tmp_path):
         str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}", "--enable-insert-sync"]
     )
     assert output.is_file()
-    return mlir
+
+
+def _native_storage(program, planner, backend_type, tmp_path):
+    _, mlir = _storage_codegen(program, planner)
+    _assemble_storage(mlir, planner, backend_type, tmp_path)
+
+
+_STORAGE_PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
+
+
+def _storage_test_param(*values, native):
+    return pytest.param(*values, native, marks=pytest.mark.ptoas_compile if native else ())
 
 
 @pytest.mark.parametrize(
@@ -4917,14 +4930,23 @@ def test_chained_cast_preserves_declared_slot(planner, m, n):
     assert result_type.memref.slot_index_.value == 0
 
 
-@pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
-)
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 @pytest.mark.parametrize(
-    "valid_m,valid_n", [(7, 32), (16, 17), (16, 32)], ids=["partial-M", "partial-N", "full-control"]
+    "planner,valid_m,valid_n,native_ptoas",
+    [
+        _storage_test_param(planner, m, n, native=native)
+        for planner in _STORAGE_PLANNERS
+        for m, n in ((7, 32), (16, 17), (16, 32))
+        for native in (False, True)
+        # Keep every partial shape under each planner. The full-valid control
+        # needs both native allocation modes, not both in-tree planners.
+        if not native or (m, n) != (16, 32) or planner != passes.MemoryPlanner.DSA_RP
+    ],
+    indirect=("native_ptoas",),
 )
-def test_fits_cast_preserves_partial_valid_shape(planner, backend_type, valid_m, valid_n, tmp_path):
+def test_fits_cast_preserves_partial_valid_shape(
+    planner, backend_type, valid_m, valid_n, tmp_path, native_ptoas
+):
     """A fully allocated Mat scratch must retain the cast's logical rectangle."""
     _backend.reset_for_testing()
     _backend.set_backend_type(backend_type)
@@ -4947,6 +4969,9 @@ def test_fits_cast_preserves_partial_valid_shape(planner, backend_type, valid_m,
             result = pl.tile.matmul(cb, dt)
             return pl.store(result, [0, 0], out)
 
+    if native_ptoas:
+        _native_storage(Before, planner, backend_type, tmp_path)
+        return
     before = passes.convert_to_ssa()(Before)
     _verify_cast_fold_source(before)
     with passes.PassContext([], memory_planner=planner):
@@ -4958,14 +4983,13 @@ def test_fits_cast_preserves_partial_valid_shape(planner, backend_type, valid_m,
         isinstance(dim, ir.ConstInt) and dim.value == extent
         for dim, extent in zip(shape, (valid_m, valid_n), strict=True)
     )
-    _native_cast_fold(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize(
     "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
 )
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-def test_fits_cast_preserves_symbolic_rows(planner, backend_type, tmp_path):
+def test_fits_cast_preserves_symbolic_rows(planner, backend_type, tmp_path, native_ptoas):
     """Narrowing a Mat scratch must preserve the original runtime row extent."""
     _backend.reset_for_testing()
     _backend.set_backend_type(backend_type)
@@ -4989,6 +5013,9 @@ def test_fits_cast_preserves_symbolic_rows(planner, backend_type, tmp_path):
             result = pl.tile.matmul(cb, dt)
             return pl.store(result, [0, 0], out)
 
+    if native_ptoas:
+        _native_storage(Before, planner, backend_type, tmp_path)
+        return
     before = passes.convert_to_ssa()(Before)
     _verify_cast_fold_source(before)
     with passes.PassContext([], memory_planner=planner):
@@ -4997,7 +5024,6 @@ def test_fits_cast_preserves_symbolic_rows(planner, backend_type, tmp_path):
     func = next(iter(after.functions.values()))
     assert tile.tile_view is not None and tile.tile_view.valid_shape
     assert tile.tile_view.valid_shape[0].same_as(func.params[-1])
-    _native_cast_fold(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize("capture_is_operand", [False, True])
@@ -5292,45 +5318,33 @@ def _storage_verify_source(program):
     passes.verify_properties(props, program, "storage input before AutoTile")
 
 
-def _storage_native(program, planner, backend_type, tmp_path):
-    """Run the complete pipeline and pinned native assembler, without a device."""
-
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    with passes.PassContext([], memory_planner=planner):
-        after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
-    functions = [
-        func
-        for func in after.functions.values()
-        if func.func_type in (ir.FunctionType.InCore, ir.FunctionType.AIC, ir.FunctionType.AIV)
-    ]
-    assert functions
-    fixed = planner != passes.MemoryPlanner.PTOAS
-    mlir = codegen.PTOCodegen().generate(ir.Program(functions, "review", after.span), emit_tile_addr=fixed)
-    source = tmp_path / "review.pto"
-    output = tmp_path / "review.cpp"
-    source.write_text(mlir)
-    arch = "a2" if backend_type == BackendType.Ascend910 else "a5"
-    level = "level3" if fixed else "level2"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}", "--enable-insert-sync"]
-    )
-    assert output.is_file()
-    return after
-
-
 @pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    "planner,M,N,K,valid_rows,native_ptoas",
+    [
+        _storage_test_param(planner, m, n, k, rows, native=native)
+        for planner in _STORAGE_PLANNERS
+        for m, n, k in ((16, 128, 64), (16, 128, 512), (128, 128, 352))
+        for rows in (None, 7)
+        for native in (False, True)
+        if not native
+        or (
+            # PTOAS K-loop declarations are rejected in Python codegen, not
+            # by the assembler. Keep these as pure negative cases only.
+            not (planner == passes.MemoryPlanner.PTOAS and k == 512)
+            # Sample both in-tree planners, and cross them for narrowed K
+            # loops and head/tail placement. Retain PTOAS where supported.
+            and (
+                planner == passes.MemoryPlanner.PTOAS
+                or (rows is not None and k != 64)
+                or planner == (passes.MemoryPlanner.PYPTO if rows is None else passes.MemoryPlanner.DSA_RP)
+            )
+        )
+    ],
+    indirect=("native_ptoas",),
 )
-@pytest.mark.parametrize(
-    "M,N,K",
-    [(16, 128, 64), (16, 128, 512), (128, 128, 352)],
-    ids=["untiled-control", "K-loop", "INT8-head-and-tail"],
-)
-@pytest.mark.parametrize("valid_rows", [None, 7], ids=["full-valid", "partial-valid"])
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 def test_storage_k_tiling_preserves_declared_result_slots(
-    planner, M, N, K, valid_rows, backend_type, tmp_path
+    planner, M, N, K, valid_rows, backend_type, tmp_path, native_ptoas
 ):
     """Rewriting a fresh matmul must preserve the author's output allocation."""
     _backend.reset_for_testing()
@@ -5361,6 +5375,9 @@ def test_storage_k_tiling_preserves_declared_result_slots(
             o1 = pl.store(c1, [0, 0], out1)
             return o0, o1
 
+    if native_ptoas:
+        _native_storage(Before, planner, backend_type, tmp_path)
+        return
     before = passes.convert_to_ssa()(Before)
     _storage_verify_source(before)
     with passes.PassContext([], memory_planner=planner):
@@ -5391,9 +5408,9 @@ def test_storage_k_tiling_preserves_declared_result_slots(
         # Preserving the declaration exposes the existing unsupported slotted
         # loop-phi composition instead of silently coalescing both slots.
         with pytest.raises(ValueError, match="slots=2.*carried out of an if or a loop as a phi"):
-            _storage_native(Before, planner, backend_type, tmp_path)
+            _storage_codegen(Before, planner)
     else:
-        allocated = _storage_native(Before, planner, backend_type, tmp_path)
+        allocated, _ = _storage_codegen(Before, planner)
         allocated_stores = [
             stmt.value
             for stmt in _storage_assignments(allocated)
@@ -5410,31 +5427,45 @@ def test_storage_k_tiling_preserves_declared_result_slots(
         assert indices == [0, 1]
 
 
+def _snapshot_must_reject(variant, m):
+    return m == 256 and variant not in (
+        "different-slot-control",
+        "early-store-control",
+        "no-access-control",
+        "atomic-store-control",
+        "output-alias-safe-control",
+    )
+
+
+@pytest.mark.parametrize("planner", _STORAGE_PLANNERS)
 @pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
-)
-@pytest.mark.parametrize(
-    "variant,M,K",
+    "variant,M,K,native_ptoas",
     [
-        ("same-slot-delayed", 256, 64),
-        ("different-slot-control", 256, 64),
-        ("early-store-control", 256, 64),
-        ("same-slot-delayed", 32, 512),
-        ("alias-view-delayed", 256, 64),
-        ("nested-view-delayed", 256, 64),
-        ("plain-alias-delayed", 256, 64),
-        ("dynamic-slot-delayed", 256, 64),
-        ("output-alias-delayed", 256, 64),
-        ("output-alias-dynamic-delayed", 256, 64),
-        ("output-alias-safe-control", 256, 64),
-        ("output-alias-delayed", 32, 512),
-        ("nested-write-delayed", 256, 64),
-        ("argument-write-delayed", 256, 64),
-        ("no-access-control", 256, 64),
-        ("atomic-store-control", 256, 64),
+        _storage_test_param(variant, m, k, native=native)
+        for variant, m, k in (
+            ("same-slot-delayed", 256, 64),
+            ("different-slot-control", 256, 64),
+            ("early-store-control", 256, 64),
+            ("same-slot-delayed", 32, 512),
+            ("alias-view-delayed", 256, 64),
+            ("nested-view-delayed", 256, 64),
+            ("plain-alias-delayed", 256, 64),
+            ("dynamic-slot-delayed", 256, 64),
+            ("output-alias-delayed", 256, 64),
+            ("output-alias-dynamic-delayed", 256, 64),
+            ("output-alias-safe-control", 256, 64),
+            ("output-alias-delayed", 32, 512),
+            ("nested-write-delayed", 256, 64),
+            ("argument-write-delayed", 256, 64),
+            ("no-access-control", 256, 64),
+            ("atomic-store-control", 256, 64),
+        )
+        for native in (False, True)
+        if not native or (not _snapshot_must_reject(variant, m) and variant != "no-access-control")
     ],
+    indirect=("native_ptoas",),
 )
-def test_storage_mn_fold_preserves_input_snapshot(planner, variant, M, K, tmp_path):
+def test_storage_mn_fold_preserves_input_snapshot(planner, variant, M, K, tmp_path, native_ptoas):
     """Moving an output grid cannot extend an input read beyond its slot write."""
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
@@ -5513,15 +5544,11 @@ class Before:
 {output_alias}{early}{writer}{late}        return od_final, oc
 """
     before = passes.convert_to_ssa()(pl.parse_program(source))
+    if native_ptoas:
+        _native_storage(before, planner, BackendType.Ascend910, tmp_path)
+        return
     _storage_verify_source(before)
-    unsafe = M == 256 and variant not in (
-        "different-slot-control",
-        "early-store-control",
-        "no-access-control",
-        "atomic-store-control",
-        "output-alias-safe-control",
-    )
-    if unsafe:
+    if _snapshot_must_reject(variant, M):
         with (
             passes.PassContext([], memory_planner=planner),
             pytest.raises(ValueError, match="input snapshot.*no full-output K-only plan fits"),
@@ -5545,7 +5572,6 @@ class Before:
         # slot liveness validation conservatively rejects even this unused
         # tile.create sharing the live slot; that contract is outside this fix.
         return
-    _storage_native(before, planner, BackendType.Ascend910, tmp_path)
     if variant in ("same-slot-delayed", "output-alias-delayed", "early-store-control"):
         assert first_read < overwrite, "AutoTile reads the old slot only after it was overwritten"
 
@@ -5583,10 +5609,18 @@ def test_storage_delayed_fold_does_not_cross_ring_release(planner):
 
 
 @pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    "planner,native_ptoas",
+    [
+        _storage_test_param(planner, native=native)
+        for planner in _STORAGE_PLANNERS
+        for native in (False, True)
+        # PTOAS rejects the pinned form before native assembly.
+        if not native or planner != passes.MemoryPlanner.PTOAS
+    ],
+    indirect=("native_ptoas",),
 )
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_path):
+def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_path, native_ptoas):
     _backend.reset_for_testing()
     _backend.set_backend_type(backend_type)
 
@@ -5609,6 +5643,9 @@ def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_p
             result = pl.store(c, [0, 0], out)
             return result
 
+    if native_ptoas:
+        _native_storage(Before, planner, backend_type, tmp_path)
+        return
     before = passes.convert_to_ssa()(Before)
     _storage_verify_source(before)
     with passes.PassContext([], memory_planner=planner):
@@ -5623,9 +5660,9 @@ def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_p
     assert owners[0].type.memref.is_pinned_
     if planner == passes.MemoryPlanner.PTOAS:
         with pytest.raises(ValueError, match="single-slot declared allocation.*not supported"):
-            _storage_native(Before, planner, backend_type, tmp_path)
+            _storage_codegen(Before, planner)
         return
-    allocated = _storage_native(Before, planner, backend_type, tmp_path)
+    allocated, _ = _storage_codegen(Before, planner)
     stores = [
         stmt.value
         for stmt in _storage_assignments(allocated)
@@ -5818,11 +5855,20 @@ if __name__ == "__main__":
 
 
 @pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+    "planner,M,native_ptoas",
+    [
+        _storage_test_param(planner, m, native=native)
+        for planner in _STORAGE_PLANNERS
+        for m in (1, 16)
+        for native in (False, True)
+        # Sub-fractal M needs all native planners; the aligned control needs
+        # both address modes but not another in-tree allocation permutation.
+        if not native or m == 1 or planner != passes.MemoryPlanner.DSA_RP
+    ],
+    indirect=("native_ptoas",),
 )
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-@pytest.mark.parametrize("M", [1, 16])
-def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tmp_path):
+def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tmp_path, native_ptoas):
     """An explicit result slot does not mandate an aligned M/N tiling grid."""
     _backend.reset_for_testing()
     _backend.set_backend_type(backend_type)
@@ -5844,10 +5890,12 @@ def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tm
             result = pl.store(c, [0, 0], out)
             return result
 
+    if native_ptoas:
+        _native_storage(Before, planner, backend_type, tmp_path)
+        return
     with passes.PassContext([], memory_planner=planner):
         after = passes.auto_tile_matmul_l0()(Before)
     ir.assert_structural_equal(after, Before)
-    _storage_native(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ import re
 import subprocess
 import textwrap
 import warnings
+from itertools import product
 
 import pypto
 import pypto.language as pl
@@ -3199,23 +3200,45 @@ class Program:
         assert "rows=16, cols=128" in destination
         assert "pto.subview" not in mlir
 
-    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-    @pytest.mark.parametrize("dtype", [pl.FP32, pl.FP16, pl.BF16])
     @pytest.mark.parametrize(
-        ("rows", "cols", "row_offset", "col_offset", "valid_rows", "valid_cols"),
+        "backend_type,dtype,geometry",
         [
-            (16, 512, 0, 128, 16, 128),
-            (16, 512, 0, 0, 16, 128),
-            (32, 512, 16, 128, 8, 96),
-            (16, 128, 0, 0, 16, 128),
-            (16, 512, 0, 1, 16, 128),
+            pytest.param(
+                backend_type,
+                dtype,
+                geometry,
+                marks=()
+                if backend_type == BackendType.Ascend910 and case == "unaligned_offset"
+                else pytest.mark.ptoas_compile,
+                id=f"{backend_type.name}-{dtype}-{case}",
+            )
+            for backend_type, (dtype, case, geometry) in product(
+                (BackendType.Ascend910, BackendType.Ascend950),
+                [
+                    # test_assemble.py::test_vec_assemble_columns covers all
+                    # three aligned windows at every float dtype on both
+                    # architectures; retain representative native TINSERTs.
+                    (pl.FP32, "columns", (16, 512, 0, 128, 16, 128)),
+                    (pl.FP16, "zero_offset", (16, 512, 0, 0, 16, 128)),
+                    (pl.BF16, "narrow_valid", (32, 512, 16, 128, 8, 96)),
+                    *[
+                        (dtype, "whole_tile", (16, 128, 0, 0, 16, 128))
+                        for dtype in (pl.FP32, pl.FP16, pl.BF16)
+                    ],
+                    *[
+                        (dtype, "unaligned_offset", (16, 512, 0, 1, 16, 128))
+                        for dtype in (pl.FP32, pl.FP16, pl.BF16)
+                    ],
+                ],
+            )
         ],
-        ids=["columns", "zero_offset", "narrow_valid", "whole_tile", "unaligned_offset"],
     )
-    def test_vec_assemble_ptoas(
-        self, tmp_path, backend_type, dtype, rows, cols, row_offset, col_offset, valid_rows, valid_cols
-    ):
+    def test_vec_assemble_ptoas(self, tmp_path, backend_type, dtype, geometry):
         """Issue #2717: a destination window must retain its parent's row pitch."""
+        rows, cols, row_offset, col_offset, valid_rows, valid_cols = geometry
+        reject_unaligned = backend_type == BackendType.Ascend910 and col_offset == 1
+        if not reject_unaligned and find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
 
         @pl.program
         class Prog:
@@ -3236,22 +3259,25 @@ class Program:
         # Buffer IR; runtime tests separately cover the default pipeline.
         with passes.PassContext([], enable_buffer_ir=False):
             optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
-        if backend_type == BackendType.Ascend910 and col_offset == 1:
+        if reject_unaligned:
             # A5 supports unaligned insertion; A2/A3 would assert on device.
             with pytest.raises(ValueError, match="32-byte-aligned column offset"):
                 codegen.PTOCodegen().generate(optimized)
             return
         mlir = codegen.PTOCodegen().generate(optimized)
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
         # Checking only the logical subview types missed the failure: PTOAS
         # restores the destination's physical dimensions before verifying TMOV.
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert "TINSERT(" in cpp
 
     @pytest.mark.parametrize("dtype", [pl.INT8, pl.UINT8, pl.INT16, pl.INT32])
-    def test_integer_whole_tile_assemble_retains_tmov(self, tmp_path, dtype):
+    @pytest.mark.parametrize(
+        "native", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)], ids=["ir", "native"]
+    )
+    def test_integer_whole_tile_assemble_retains_tmov(self, tmp_path, dtype, native):
         """Integer TMOVs must not inherit the narrower TINSERT type contract."""
+        if native and find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
 
         @pl.program
         class Prog:
@@ -3269,8 +3295,8 @@ class Program:
 
         mlir = self._generate_mlir(Prog)
         assert "pto.tinsert" not in mlir
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
+        if not native:
+            return
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert "TMOV(" in cpp
 
@@ -7491,17 +7517,16 @@ class TestA5MixedFp8MatmulCodegen:
 
         return Bias
 
+    _FORMS = [
+        ("base", "pto.tmatmul ", "TMATMUL("),
+        ("acc", "pto.tmatmul.acc", "TMATMUL_ACC("),
+        ("bias", "pto.tmatmul.bias", "TMATMUL_BIAS("),
+    ]
+
     @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
-    @pytest.mark.parametrize(
-        "form,pto_op,isa_macro",
-        [
-            ("base", "pto.tmatmul ", "TMATMUL("),
-            ("acc", "pto.tmatmul.acc", "TMATMUL_ACC("),
-            ("bias", "pto.tmatmul.bias", "TMATMUL_BIAS("),
-        ],
-    )
+    @pytest.mark.parametrize("form,pto_op", [(form, pto_op) for form, pto_op, _ in _FORMS])
     def test_mixed_fp8_operand_dtypes_reach_the_instruction(
-        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
+        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
     ):
         mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
@@ -7511,11 +7536,25 @@ class TestA5MixedFp8MatmulCodegen:
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
 
-        # Validate the same MLIR with the real assembler when it is available.
-        # No second lowering is needed, and the IR assertions run without PTOAS.
-        if find_ptoas_binary() is not None:
-            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-            assert isa_macro in cpp
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        "pair,form_info",
+        [
+            # Keep every form for the pairs absent from the A5 matmul ST.
+            *product((_A5_PAIRS[0], _A5_PAIRS[4]), _FORMS),
+            # The three mixed/E5M2 pairs have a full device ST matrix; retain
+            # one native mnemonic check per pair and instruction form here.
+            *zip(_A5_PAIRS[1:4], _FORMS),
+        ],
+    )
+    def test_mixed_fp8_matmul_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        lhs_dtype, rhs_dtype, _, _ = pair
+        form, _, isa_macro = form_info
+        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert isa_macro in cpp
 
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_mixed_fp8_matmul_is_rejected_on_a2a3(self, form):
@@ -7648,9 +7687,9 @@ class TestA5GemvCodegen:
     ]
 
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
-    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    @pytest.mark.parametrize("form,pto_op", [(form, pto_op) for form, pto_op, _ in _FORMS])
     def test_fp8_operand_dtypes_reach_the_instruction(
-        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
+        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
     ):
         mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
@@ -7660,16 +7699,41 @@ class TestA5GemvCodegen:
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
 
-        # Reuse the emitted module for the optional native compiler assertion.
-        if find_ptoas_binary() is not None:
-            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-            assert isa_macro in cpp
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        "pair,form_info",
+        [
+            # A5 ST exercises the complete four-pair FP8 matrix, but torch
+            # cannot construct HF8. Retain all HF8 forms and representatives
+            # of the FP8 pairs for native mnemonic validation.
+            *product((_FP8_PAIRS[4],), _FORMS),
+            *zip(_FP8_PAIRS[:3], _FORMS),
+            (_FP8_PAIRS[3], _FORMS[0]),
+        ],
+    )
+    def test_fp8_gemv_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        lhs_dtype, rhs_dtype, _, _ = pair
+        form, _, isa_macro = form_info
+        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert isa_macro in cpp
 
-    @pytest.mark.parametrize(("dtype", "out_dtype", "dtype_text"), _WIDE_PAIRS)
-    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
-    def test_wide_gemv_compiles_with_native_ptoas(
-        self, tmp_path, dtype, out_dtype, dtype_text, form, pto_op, isa_macro
-    ):
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        "pair,form_info",
+        [
+            # test_gemv_a5.py::test_pre_existing_dtypes_still_run executes all
+            # wide dtype/form combinations. Check one representative per dtype
+            # here, covering each native instruction and the integer Acc path.
+            (_WIDE_PAIRS[0], _FORMS[0]),
+            (_WIDE_PAIRS[1], _FORMS[2]),
+            (_WIDE_PAIRS[2], _FORMS[1]),
+            (_WIDE_PAIRS[3], _FORMS[1]),
+        ],
+    )
+    def test_wide_gemv_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
         """The dtypes A5 always had, which the Acc bridge unblocked along with the new ones.
 
         Before `EmitStaticValidGemvAccView`, every one of these was rejected by
@@ -7677,12 +7741,14 @@ class TestA5GemvCodegen:
         rhs[K,N], and dst[M,N]" -- the same message the FP8 pairs got, because the
         trigger is the 16-row dst Acc box and not the operand dtype.
         """
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        dtype, out_dtype, dtype_text = pair
+        form, pto_op, isa_macro = form_info
         mlir = self._generate_mlir(self._gemv_program(dtype, dtype, form, out_dtype))
         line = next(line for line in mlir.splitlines() if pto_op in line)
         assert f"loc=left, dtype={dtype_text}" in line
         assert f"loc=right, dtype={dtype_text}" in line
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert isa_macro in cpp
 

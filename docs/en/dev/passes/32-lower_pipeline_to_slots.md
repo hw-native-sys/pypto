@@ -71,7 +71,7 @@ This also applies to short pipelines containing only preload and drain phases.
 
 The PTOAS contracts in `tests/ut/codegen/test_software_pipeline_codegen.py` use
 the existing CPU compilation-regression step:
-`pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile`.
+`pytest tests/ut/ --require-ptoas -m ptoas_compile`.
 This step uses the pinned assembler without requiring a device runtime, CANN or
 an NPU. Ordinary unit runs can skip these contracts when PTOAS is unavailable;
 `--require-ptoas` makes a missing or incompatible assembler fail CI.
