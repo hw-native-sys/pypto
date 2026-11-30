@@ -120,12 +120,19 @@ auto used = memref_collectors::CollectUsedBasePtrs(func->body_);
 Its `Facts()` callbacks borrow the store and look up unique scalar definitions,
 symbolic loop starts and steps, block indices and counts, and distinct scalar
 arguments at `Call` and `Submit` sites. Submit arguments account for omitted
-outputs before trailing communication contexts.
+outputs before trailing communication contexts. A binding or caller argument
+carries facts only if its integer value is preserved in the destination dtype.
 
 `IsProvableMultipleOf` checks power-of-two alignment. `IsProvableNonNegative`
 checks sign. Both follow every source of an outlined parameter and share a
 256-node budget within each proof. Ambiguous bindings, unknown sources and
 cyclic parameter dependencies cannot establish a fact.
+
+The sign proof checks that each integer literal it uses fits its declared dtype.
+For signed integers narrower than 32 bits and for `UINT64`, it requires an
+upper bound on sums and products that fits both the result dtype and signed
+64-bit index range. For `INT32`, `INT64`, and `INDEX`, it assumes index
+arithmetic does not wrap.
 
 ## Other Shared Utilities
 

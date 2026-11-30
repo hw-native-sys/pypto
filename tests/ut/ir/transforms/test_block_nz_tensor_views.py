@@ -908,7 +908,8 @@ def test_nz_submit_proves_kernel_column_from_caller():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(self, weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT32]):
-            col = pl.max(0, pl.min(task, 7)) * 64
+            clamped = pl.max(pl.const(0, pl.INT32), pl.min(task, pl.const(7, pl.INT32)))
+            col = clamped * pl.const(64, pl.INT32)
             with pl.manual_scope():
                 _ = pl.submit(self.kernel, weight, col)
 
@@ -925,11 +926,92 @@ def test_nz_rejects_one_unproven_caller():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(self, weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT32]):
-            self.kernel(weight, pl.max(0, task) * 64)
-            self.kernel(weight, task * 64)
+            self.kernel(weight, pl.max(pl.const(0, pl.INT32), task) * pl.const(64, pl.INT32))
+            self.kernel(weight, task * pl.const(64, pl.INT32))
 
     with pytest.raises(ValueError, match="non-negative"):
         _run(Grid)
+
+
+def test_nz_rejects_narrowing_caller_among_valid_sources():
+    @pl.program
+    class Grid:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], col: pl.Scalar[pl.INT8]):
+            _ = pl.load(weight, [0, col], [256, 64], target_memory=pl.Mem.Mat)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT32]):
+            self.kernel(weight, pl.const(64, pl.INT8))
+            clamped = pl.max(pl.const(0, pl.INT32), pl.min(task, pl.const(3, pl.INT32)))
+            self.kernel(weight, clamped * pl.const(64, pl.INT32))
+
+    with passes.PassContext([]), pytest.raises(ValueError, match="multiple of"):
+        passes.block_nz_tensor_views()(Grid)
+
+
+@pytest.mark.parametrize("limit", [None, 8, 7], ids=["unbounded", "wraps-at-128", "fits-at-112"])
+def test_nz_int8_caller_product_requires_non_overflowing_bound(limit):
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], col: pl.Scalar[pl.INT8]):
+        _ = pl.load(weight, [0, col], [256, 64], target_memory=pl.Mem.Mat)
+
+    span = kernel.span
+    dtype = DataType.INT8
+    weight = ir.Var("weight", kernel.params[0].type, span)
+    task = ir.Var("task", ir.ScalarType(dtype), span)
+    bounded = task if limit is None else ir.Min(task, ir.ConstInt(limit, dtype, span), dtype, span)
+    clamped = ir.Max(ir.ConstInt(0, dtype, span), bounded, dtype, span)
+    col = ir.Mul(clamped, ir.ConstInt(16, dtype, span), dtype, span)
+    call = ir.Call(ir.GlobalVar(kernel.name), [weight, col], span)
+    caller = ir.Function(
+        "main", [weight, task], [], ir.EvalStmt(call, span), span, pl.FunctionType.Orchestration
+    )
+    program = ir.Program([kernel, caller], "Int8Product", span)
+    with passes.PassContext([]):
+        if limit == 7:
+            load = _nz_load(passes.block_nz_tensor_views()(program))
+            assert isinstance(_elements(load.args[1])[1], ir.FloorDiv)
+        else:
+            with pytest.raises(ValueError, match="non-negative"):
+                passes.block_nz_tensor_views()(program)
+
+
+def _block_nz_with_literal_callers(kernel: ir.Function, values: Sequence[int]) -> ir.Call:
+    span = kernel.span
+    weight = ir.Var("weight", kernel.params[0].type, span)
+    scalar = kernel.params[1].type
+    assert isinstance(scalar, ir.ScalarType)
+    calls: list[ir.Stmt] = [
+        ir.EvalStmt(
+            ir.Call(ir.GlobalVar(kernel.name), [weight, ir.ConstInt(value, scalar.dtype, span)], span), span
+        )
+        for value in values
+    ]
+    caller = ir.Function("main", [weight], [], ir.SeqStmts(calls, span), span, pl.FunctionType.Orchestration)
+    with passes.PassContext([]):
+        return _nz_load(passes.block_nz_tensor_views()(ir.Program([kernel, caller], "ManySources", span)))
+
+
+def test_nz_literal_factor_and_clamp_bypass_large_caller_set():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(weight: pl.Tensor[[16, 307200], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT32]):
+        col = pl.max(task, pl.const(0, pl.INT32)) * pl.const(64, pl.INT32)
+        _ = pl.load(weight, [0, col], [16, 64], target_memory=pl.Mem.Mat)
+
+    load = _block_nz_with_literal_callers(kernel, range(0, 300 * 16, 16))
+    assert isinstance(_elements(load.args[1])[1], ir.FloorDiv)
+
+
+def test_nz_literal_upper_bound_survives_large_caller_set():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(weight: pl.Tensor[[16, 256], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT8]):
+        clamped = pl.max(pl.min(task, pl.const(7, pl.INT8)), pl.const(0, pl.INT8))
+        col = clamped * pl.const(16, pl.INT8)
+        _ = pl.load(weight, [0, col], [16, 64], target_memory=pl.Mem.Mat)
+
+    load = _block_nz_with_literal_callers(kernel, [i % 128 for i in range(300)])
+    assert isinstance(_elements(load.args[1])[1], ir.FloorDiv)
 
 
 @pytest.mark.parametrize("reassigned", [False, True], ids=["same-source", "ambiguous-source"])
@@ -2235,15 +2317,47 @@ def test_rejects_acc_nz_store_with_unknown_column_offset():
 
 
 @pytest.mark.parametrize("operation", [ir.FloorDiv, ir.FloorMod])
+@pytest.mark.parametrize(
+    ("dtype", "divisor_dtype"),
+    [(DataType.INT8, DataType.INT8), (DataType.INT32, DataType.INT8), (DataType.INT8, DataType.INT32)],
+    ids=["both-narrow", "narrow-literal", "narrow-result"],
+)
 @pytest.mark.usefixtures("ascend_backend")
-def test_nz_rejects_divisor_that_wraps_in_the_offset_dtype(operation):
+def test_nz_rejects_divisor_that_wraps_in_literal_or_result_dtype(operation, dtype, divisor_dtype):
     span = ir.Span.unknown()
-    dtype = DataType.INT8
     # 256 is positive in the stored int64 literal, but lowers to zero in i8.
-    result = operation(ir.ConstInt(0, dtype, span), ir.ConstInt(256, dtype, span), dtype, span)
+    result = operation(ir.ConstInt(0, dtype, span), ir.ConstInt(256, divisor_dtype, span), dtype, span)
     aligned = ir.Mul(result, ir.ConstInt(8, dtype, span), dtype, span)
     with passes.PassContext([]), pytest.raises(ValueError, match="non-negative"):
         passes.block_nz_tensor_views()(_nz_store_program(offsets=(0, aligned)))
+
+
+def test_nz_rejects_bound_literal_outside_its_declared_dtype():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(weight: pl.Tensor[[16, 512], pl.BF16, pl.NZ]):
+        factor = pl.const(128, pl.INT8)
+        _ = pl.load(weight, [0, factor * pl.const(16, pl.INT8)], [16, 64], target_memory=pl.Mem.Mat)
+
+    with passes.PassContext([]), pytest.raises(ValueError, match="non-negative"):
+        passes.block_nz_tensor_views()(ir.Program([kernel], "InvalidLiteral", kernel.span))
+
+
+@pytest.mark.parametrize(
+    ("operation", "dtype", "left", "right"),
+    [
+        (ir.Add, DataType.INT8, 127, 1),
+        (ir.Add, DataType.UINT64, (1 << 63) - 1, 1),
+        (ir.Mul, DataType.UINT64, 1 << 62, 2),
+    ],
+    ids=["int8-add", "uint64-add", "uint64-mul"],
+)
+@pytest.mark.usefixtures("ascend_backend")
+def test_nz_rejects_batch_arithmetic_outside_signed_index_or_result_range(operation, dtype, left, right):
+    span = ir.Span.unknown()
+    batch = operation(ir.ConstInt(left, dtype, span), ir.ConstInt(right, dtype, span), dtype, span)
+    program = _nz_store_program(output_shape=(2, 64, 64), offsets=(batch, 0, 0))
+    with passes.PassContext([]), pytest.raises(ValueError, match="non-negative leading batch"):
+        passes.block_nz_tensor_views()(program)
 
 
 @pytest.mark.usefixtures("ascend_backend")

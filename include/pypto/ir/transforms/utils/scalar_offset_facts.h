@@ -41,7 +41,7 @@ struct ScalarOffsetFacts {
 
 class ScalarOffsetFactStore {
  public:
-  explicit ScalarOffsetFactStore(ProgramPtr program);
+  explicit ScalarOffsetFactStore(const ProgramPtr& program);
   // The callbacks borrow this store, which must outlive the rewrite using them.
   [[nodiscard]] ScalarOffsetFacts Facts() const;
 

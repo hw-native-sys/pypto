@@ -13,16 +13,48 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/core.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::scalar_offset_facts {
+
+namespace {
+
+bool CanPreserveScalarFacts(const ExprPtr& source, DataType target_dtype) {
+  if (!source || !target_dtype.IsInt()) return false;
+  auto source_type = As<ScalarType>(source->GetType());
+  if (!source_type || !source_type->dtype_.IsInt()) return false;
+  const auto src_dtype = source_type->dtype_;
+  if (auto c = As<ConstInt>(source)) {
+    return arith::detail::ConstIntFitsDtype(c->value_, src_dtype) &&
+           arith::detail::ConstIntFitsDtype(c->value_, target_dtype);
+  }
+  if (src_dtype.IsSignedInt() == target_dtype.IsSignedInt()) {
+    return src_dtype.GetBit() <= target_dtype.GetBit();
+  }
+  return src_dtype.IsUnsignedInt() && src_dtype.GetBit() < target_dtype.GetBit();
+}
+
+}  // namespace
 
 class ScalarOffsetFactStore::Collector : public IRVisitor {
  public:
@@ -52,7 +84,8 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (op->var_ && As<ScalarType>(op->var_->GetType()) && RecordBinding(op->var_)) {
+    auto var_type = op->var_ ? As<ScalarType>(op->var_->GetType()) : nullptr;
+    if (var_type && RecordBinding(op->var_) && CanPreserveScalarFacts(op->value_, var_type->dtype_)) {
       store_.definitions_[op->var_] = op->value_;
       auto call = As<Call>(op->value_);
       if (call && (IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num") ||
@@ -93,8 +126,9 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   void RecordSource(const VarPtr& param, const ExprPtr& source) {
-    if (!param || !As<ScalarType>(param->GetType())) return;
-    if (!source) {
+    auto param_type = param ? As<ScalarType>(param->GetType()) : nullptr;
+    if (!param_type) return;
+    if (!CanPreserveScalarFacts(source, param_type->dtype_)) {
       store_.unknown_params_.insert(param);
     } else if (seen_sources_[param].insert(source.get()).second) {
       store_.parameter_sources_[param].push_back(source);
@@ -150,7 +184,7 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   std::unordered_map<VarPtr, std::unordered_set<const Expr*>> seen_sources_;
 };
 
-ScalarOffsetFactStore::ScalarOffsetFactStore(ProgramPtr program) {
+ScalarOffsetFactStore::ScalarOffsetFactStore(const ProgramPtr& program) {
   if (program) Collector(*this, program).VisitProgram(program);
 }
 
@@ -178,7 +212,18 @@ bool IsPowerOfTwo(int64_t value) { return value > 0 && (value & (value - 1)) == 
 
 bool IsPositiveDivisor(const ConstIntPtr& divisor, const ExprPtr& expr) {
   return divisor && divisor->value_ > 0 &&
+         arith::detail::ConstIntFitsDtype(divisor->value_, divisor->dtype()) &&
          arith::detail::ConstIntFitsDtype(divisor->value_, GetScalarDtype(expr));
+}
+
+std::optional<int64_t> LiteralValue(const ExprPtr& expr) {
+  auto c = As<ConstInt>(expr);
+  if (c && arith::detail::ConstIntFitsDtype(c->value_, c->dtype())) return c->value_;
+  return std::nullopt;
+}
+
+bool AllowsIndexWidthNoWrapAssumption(DataType dtype) {
+  return (dtype.IsSignedInt() && dtype.GetBit() >= 32) || (dtype.IsUnsignedInt() && dtype.GetBit() < 64);
 }
 
 // A proof owns its recursion stack and shares one node budget across all
@@ -193,12 +238,18 @@ class OffsetProof {
     auto prove = [&](const ExprPtr& e) { return MultipleOf(e, divisor); };
     // Exact Var deliberately excludes loop-carried IterArgs, whose incoming
     // value says nothing about later iterations.
-    if (auto var = As<Var>(expr)) return ProveBinding(var, prove);
+    if (auto var = As<Var>(expr)) return ProveBinding(var, true, prove);
     auto bin = As<BinaryExpr>(expr);
     if (!bin) return false;
     switch (bin->GetKind()) {
-      case ObjectKind::Mul:
-        return prove(bin->left_) || prove(bin->right_);
+      case ObjectKind::Mul: {
+        auto aligned_literal = [divisor](const ExprPtr& operand) {
+          auto c = As<ConstInt>(operand);
+          return c && c->value_ % divisor == 0;
+        };
+        return aligned_literal(bin->left_) || aligned_literal(bin->right_) || prove(bin->left_) ||
+               prove(bin->right_);
+      }
       case ObjectKind::Add:
       case ObjectKind::Sub:
       case ObjectKind::Min:
@@ -217,20 +268,27 @@ class OffsetProof {
 
   bool NonNegative(const ExprPtr& expr) {
     if (!expr || --budget_ < 0) return false;
-    if (auto c = As<ConstInt>(expr)) return c->value_ >= 0;
+    if (auto value = LiteralValue(expr)) return *value >= 0;
     if (auto var = As<Var>(expr)) {
       return (facts_.is_non_negative && facts_.is_non_negative(var)) ||
-             ProveBinding(var, [this](const ExprPtr& e) { return NonNegative(e); });
+             ProveBinding(var, AllowsIndexWidthNoWrapAssumption(GetScalarDtype(var)),
+                          [this](const ExprPtr& e) { return NonNegative(e); });
     }
     auto bin = As<BinaryExpr>(expr);
     if (!bin) return false;
     switch (bin->GetKind()) {
       case ObjectKind::Add:
-      case ObjectKind::Mul:
+      case ObjectKind::Mul: {
+        if (!NonNegative(bin->left_) || !NonNegative(bin->right_)) return false;
+        // Guarded strides and loop indices assume non-wrapping signed index arithmetic (32 bits or wider).
+        if (AllowsIndexWidthNoWrapAssumption(GetScalarDtype(bin))) return true;
+        return ArithmeticUpperBound(bin).has_value();
+      }
       case ObjectKind::Min:
         return NonNegative(bin->left_) && NonNegative(bin->right_);
       case ObjectKind::Max:
-        return NonNegative(bin->left_) || NonNegative(bin->right_);
+        return LiteralValue(bin->left_).value_or(-1) >= 0 || LiteralValue(bin->right_).value_or(-1) >= 0 ||
+               NonNegative(bin->left_) || NonNegative(bin->right_);
       case ObjectKind::FloorDiv:
         return IsPositiveDivisor(As<ConstInt>(bin->right_), bin) && NonNegative(bin->left_);
       case ObjectKind::FloorMod:
@@ -243,9 +301,86 @@ class OffsetProof {
   }
 
  private:
+  // The caller has already established that both operands are non-negative.
+  std::optional<int64_t> ArithmeticUpperBound(const BinaryExprPtr& bin) {
+    auto left = TryUpperBound(bin->left_);
+    if (!left || *left < 0) return std::nullopt;
+    auto right = TryUpperBound(bin->right_);
+    if (!right || *right < 0) return std::nullopt;
+    int64_t result;
+    if (bin->GetKind() == ObjectKind::Add) {
+      if (arith::AddWouldOverflow(*left, *right)) return std::nullopt;
+      result = *left + *right;
+    } else {
+      if (arith::MulWouldOverflow(*left, *right)) return std::nullopt;
+      result = *left * *right;
+    }
+    if (arith::detail::ConstIntFitsDtype(result, GetScalarDtype(bin))) return result;
+    return std::nullopt;
+  }
+
+  std::optional<int64_t> TryUpperBound(const ExprPtr& expr) {
+    if (!expr || --budget_ < 0) return std::nullopt;
+    if (auto value = LiteralValue(expr)) return value;
+    if (auto var = As<Var>(expr)) {
+      std::optional<int64_t> maximum;
+      const bool bounded = ProveBinding(var, false, [&](const ExprPtr& source) {
+        auto bound = TryUpperBound(source);
+        if (!bound) return false;
+        if (!maximum || *maximum < *bound) maximum = bound;
+        return true;
+      });
+      return bounded ? maximum : std::nullopt;
+    }
+    auto bin = As<BinaryExpr>(expr);
+    if (!bin) return std::nullopt;
+    switch (bin->GetKind()) {
+      case ObjectKind::Min: {
+        auto left = LiteralValue(bin->left_);
+        auto right = LiteralValue(bin->right_);
+        if (left && right) return std::min(*left, *right);
+        if (left || right) {
+          // A literal already bounds the minimum. Spend at most half the remaining
+          // budget refining it so a costly sibling cannot starve the enclosing proof.
+          const int reserve = budget_ - budget_ / 2;
+          budget_ -= reserve;
+          auto other = TryUpperBound(left ? bin->right_ : bin->left_);
+          budget_ = reserve + std::max(0, budget_);
+          const int64_t literal = left ? *left : *right;
+          return other ? std::min(literal, *other) : literal;
+        }
+        left = TryUpperBound(bin->left_);
+        right = TryUpperBound(bin->right_);
+        if (left && right) return std::min(*left, *right);
+        return left ? left : right;
+      }
+      case ObjectKind::Max: {
+        auto left = TryUpperBound(bin->left_);
+        if (!left) return std::nullopt;
+        if (auto right = TryUpperBound(bin->right_)) return std::max(*left, *right);
+        return std::nullopt;
+      }
+      case ObjectKind::FloorMod:
+      case ObjectKind::FloorDiv: {
+        auto denom = As<ConstInt>(bin->right_);
+        if (!IsPositiveDivisor(denom, bin)) return std::nullopt;
+        if (bin->GetKind() == ObjectKind::FloorMod) return denom->value_ - 1;
+        auto left = TryUpperBound(bin->left_);
+        if (left && *left >= 0) return *left / denom->value_;
+        return std::nullopt;
+      }
+      case ObjectKind::Add:
+      case ObjectKind::Mul:
+        if (NonNegative(bin->left_) && NonNegative(bin->right_)) return ArithmeticUpperBound(bin);
+        return std::nullopt;
+      default:
+        return std::nullopt;
+    }
+  }
+
   template <typename Predicate>
-  bool ProveBinding(const VarPtr& var, Predicate prove) {
-    if (facts_.loop_range) {
+  bool ProveBinding(const VarPtr& var, bool allow_loop_range, Predicate prove) {
+    if (allow_loop_range && facts_.loop_range) {
       auto [start, step] = facts_.loop_range(var);
       if (start && step && prove(start) && prove(step)) return true;
     }
