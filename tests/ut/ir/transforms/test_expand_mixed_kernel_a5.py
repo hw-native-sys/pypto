@@ -219,6 +219,52 @@ class Before:
     assert seed.same_as(aiv.params[1])
 
 
+@pytest.mark.parametrize("column", [32, 16])
+def test_cube_store_seed_passes_through_loop_result(column):
+    """A dynamic loop can return the same output handle after zero or more iterations."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            for i, (handle,) in pl.range(count, init_values=(written,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                passed = pl.yield_(selected)
+            for half in pl.range(2):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                passed = pl.store(chunk, [half * 16, column], passed)
+            return passed
+
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(Before)
+        return
+    after = _expand_raw(Before)
+    aiv = after.get_function("main_aiv")
+    assert aiv is not None
+    stmts = _flatten_top_level_stmts(aiv.body)
+    ops = [_get_stmt_op_name(stmt) for stmt in stmts]
+    assert ir.get_op("tile.matmul").name not in ops and ir.get_op("tile.store").name not in ops
+    passthrough, writer = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
+    assert passthrough.iter_args[0].initValue.same_as(aiv.params[1])
+    assert writer.iter_args[0].initValue.same_as(passthrough.return_vars[0])
+
+
 def test_explicit_nz_gather_keeps_the_producer_tile():
     """Fused NZ producers cross into ordinary Mat slots without a second TMOV."""
 

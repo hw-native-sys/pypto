@@ -1465,12 +1465,12 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   // A store defines a new source even though its allocation root is unchanged.
   struct TensorSource {
     const Var* value;
-    bool through_carry;
+    const Var* carry;  // Nearest active carry, preserved by plain copies.
   };
   std::unordered_map<const Var*, TensorSource> tensor_sources;
   auto source_of = [&](const Var* var) {
     auto it = tensor_sources.find(var);
-    return it == tensor_sources.end() ? TensorSource{var, false} : it->second;
+    return it == tensor_sources.end() ? TensorSource{var, nullptr} : it->second;
   };
   std::unordered_set<const Var*> vector_store_initializers;
   struct Phase {
@@ -1500,15 +1500,36 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       if (AsTensorTypeLike(var->GetType())) uses_of_origins.insert(root(var));
     }
   };
-  auto yield_root = [&](const YieldStmtPtr& yield, size_t index) -> const Var* {
+  auto yielded_var = [](const YieldStmtPtr& yield, size_t index) -> VarPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
-    const auto var = AsVarLike(yield->value_[index]);
-    return var ? root(var.get()) : nullptr;
+    return AsVarLike(yield->value_[index]);
+  };
+  auto join_tensor_paths = [&](const VarPtr& result, const VarPtr& lhs, const VarPtr& rhs,
+                               const Var* loop_carry) {
+    if (!AsTensorTypeLike(result->GetType())) return;
+    const Var* lhs_root = lhs ? root(lhs.get()) : nullptr;
+    const Var* rhs_root = rhs ? root(rhs.get()) : nullptr;
+    if (!lhs_root || lhs_root != rhs_root) {
+      if (lhs_root) ambiguous_origins.insert(lhs_root);
+      if (rhs_root) ambiguous_origins.insert(rhs_root);
+      return;
+    }
+    roots[result.get()] = lhs_root;
+    // Two writes can share an allocation while defining different values. A
+    // control-flow result preserves a store identity only if both paths agree.
+    const auto left = source_of(lhs.get());
+    const auto right = source_of(rhs.get());
+    // A sibling carry can change on later iterations even if it started at
+    // the same value. Only forward this slot, or the same incoming SSA source.
+    if (left.value == right.value &&
+        (left.carry == right.carry || (loop_carry && right.carry == loop_carry))) {
+      tensor_sources.emplace(result.get(), left);
+    }
   };
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
       if (auto init = AsVarLike(arg->initValue_); init && AsTensorTypeLike(init->GetType())) {
-        tensor_sources.emplace(arg.get(), TensorSource{source_of(init.get()).value, true});
+        tensor_sources.emplace(arg.get(), TensorSource{source_of(init.get()).value, arg.get()});
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
@@ -1520,16 +1541,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     const auto yield = transform_utils::GetLastYieldStmt(loop->body_);
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       const auto init = AsVarLike(loop->iter_args_[i]->initValue_);
-      const Var* yielded = yield_root(yield, i);
-      // The zero-iteration path returns the initializer. A loop return has
-      // one allocation origin only when entry and exit agree; never infer it
-      // from the initializer alone if a carry can rebind to another tensor.
-      if (init && yielded == root(init.get())) {
-        roots[loop->return_vars_[i].get()] = yielded;
-      } else {
-        if (init) ambiguous_origins.insert(root(init.get()));
-        if (yielded) ambiguous_origins.insert(yielded);
-      }
+      // Zero iterations return the initializer; otherwise the loop returns its yield.
+      join_tensor_paths(loop->return_vars_[i], init, yielded_var(yield, i), loop->iter_args_[i].get());
     }
   };
   std::function<void(const std::vector<StmtPtr>&, bool)> collect;
@@ -1572,7 +1585,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
           const auto affinity = stmt_map.at(stmt.get());
           if (store && affinity == CoreAffinity::VECTOR) {
             const auto source = source_of(tensor.get());
-            if (source.through_carry) vector_store_initializers.insert(source.value);
+            if (source.carry) vector_store_initializers.insert(source.value);
           }
           // An ignored store result does not remove its memory effect. Record
           // Eval accesses before marking them unsupported, so an all-bare
@@ -1608,14 +1621,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
         const auto else_yield =
             branch->else_body_ ? transform_utils::GetLastYieldStmt(*branch->else_body_) : nullptr;
         for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-          const Var* lhs = yield_root(then_yield, i);
-          const Var* rhs = yield_root(else_yield, i);
-          if (lhs && lhs == rhs) {
-            roots[branch->return_vars_[i].get()] = lhs;
-          } else {
-            if (lhs) ambiguous_origins.insert(lhs);
-            if (rhs) ambiguous_origins.insert(rhs);
-          }
+          join_tensor_paths(branch->return_vars_[i], yielded_var(then_yield, i), yielded_var(else_yield, i),
+                            nullptr);
         }
       } else if (auto reg = As<RegScopeStmt>(stmt)) {
         var_collectors::VarDefUseCollector uses;
