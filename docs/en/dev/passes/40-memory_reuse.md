@@ -211,7 +211,7 @@ arm. After the join, a write to that slot still conflicts if the yielded value i
 Scaling buffers retain their asynchronous TPUSH lifetime.
 When a branch returns two tiles in swapped slots, the compiler uses a temporary to preserve both values.
 If a branch yields a tile and its slice, assigning the slice to another name before the yield
-preserves its offset and valid shape. Both results can share a single transfer.
+preserves its offset and valid shape. Both results can share a single transfer. This also works across nested conditionals when both inner arms return the same view of the corresponding tile. If only two slices with the same origin are returned, the wider, fully valid slice can supply the narrower one. Partially overlapping slices can be copied separately when every shared destination byte comes from the same source byte. Inconsistent offsets still raise an error.
 For overlapping branch results with known byte offsets, the pass sorts the destination ranges
 and sweeps them once. Even when every result overlaps every other result, the number of
 destination comparisons grows linearly with the number of results.

@@ -169,6 +169,45 @@ class TestBasicUnroll:
         assert isinstance(ret, ir.ReturnStmt) and isinstance(ret.value[0], ir.Call)
         assert ret.value[0].args[0] is branch.return_vars[0]
 
+    def test_reassignment_across_runtime_loop_keeps_declared_slot(self, tmp_path):
+        buf = pl.MemRef("buf", slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[2, 64], pl.FP32],
+                steps: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                for k in pl.range(2):
+                    for i in pl.unroll(2):
+                        v: pl.Tile[[1, 64], pl.FP32, buf[i], pl.Mem.Vec] = pl.load(x, [i, 0], [1, 64])
+                        out = pl.store(v, [i, 0], out)
+                keep: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                v: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                out = pl.store(v, [0, 0], out)
+                out = pl.store(keep, [1, 0], out)
+                while steps > 0:
+                    w: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    out = pl.store(w, [1, 0], out)
+                    steps = steps - pl.const(1, pl.INT32)
+                for j in pl.unroll(2):
+                    w: pl.Tile[[1, 64], pl.FP32, buf[j], pl.Mem.Vec] = pl.load(x, [j, 0], [1, 64])
+                    out = pl.store(w, [j, 0], out)
+                return out
+
+        func = _unroll_and_ssa(Before).get_function("main")
+        assert func is not None
+        # Top-level loads are keep, the reassigned v, and the two versions of w.
+        assert [
+            _declared_slot(stmt)
+            for stmt in ir.flatten_to_stmts(func.body)
+            if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType)
+        ] == [1, 0, 0, 1]
+        ir.compile(Before, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True)
+
     def test_unroll_preserves_fixed_slot_accumulator(self):
         """Reassigning a tile with a fixed slot still updates its original binding before SSA."""
 

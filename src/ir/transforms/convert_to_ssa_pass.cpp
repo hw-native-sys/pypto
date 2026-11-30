@@ -499,7 +499,9 @@ class SSAConverter {
     // the new RHS is not a request to reuse that old binding (views commonly
     // omit MemRefs). Explicit annotations travel on the RHS Call instead.
     auto lhs_type = op->var_->GetType();
-    if (cur_.count(key) && GetTypeMemRef(lhs_type)) {
+    // Exiting a loop or switching arms restores cur_, but a parser Var that
+    // already received a version is still a reassignment at its next definition.
+    if ((cur_.count(key) || ver_.count(key)) && GetTypeMemRef(lhs_type)) {
       lhs_type = CloneTypeWithMemRef(lhs_type, std::nullopt);
     }
     auto authoritative_type = GetAuthoritativeAssignmentType(lhs_type, val);

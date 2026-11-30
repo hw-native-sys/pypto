@@ -211,7 +211,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto result = IRMutator::VisitStmt_(op);
     if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
-      RecordBranchView(As<AssignStmt>(result));
+      const auto assignment = As<AssignStmt>(result);
+      RecordBranchView(assignment->var_, assignment->value_);
     }
     if (selections_ || fixup_if_stmts_) return result;
 
@@ -468,6 +469,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       }
     }
 
+    if (fixup_if_stmts_ && then_yield && else_yield) {
+      RecordJoinedViews(then_yield, else_yield, new_return_vars);
+    }
     if (!body_changed) return result;
 
     // Rebuild else body with tile.move stmts inserted before yield
@@ -506,7 +510,13 @@ class YieldFixupMutator : public StorageBoundaryMutator {
           // when both branches place each view at the same offset within the paired roots.
           const bool aligned =
               common_root && SamePhysicalWindow(aligned_roots[copy.index], aligned_roots[other]);
-          CHECK_SPAN(same_windows || can_rebuild || aligned, if_stmt->span_)
+          // Shifted slices returned by a nested join may have no common descriptor
+          // to replay. Keep both copies if their physical byte mappings agree.
+          CHECK_SPAN(same_windows || can_rebuild || aligned ||
+                         (other < then_yield->value_.size() &&
+                          CopiesAgreeOnOverlap(copy.source, copy.moved_var, else_yield->value_[other],
+                                               then_yield->value_[other])),
+                     if_stmt->span_)
               << "Branch results '" << new_return_vars[copy.index]->name_hint_ << "' and '"
               << new_return_vars[other]->name_hint_ << "' require overlapping destination slots";
           if (repeated.count(copy.index) || repeated.count(other)) continue;
@@ -626,19 +636,19 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return it == branch_aliases_.end() ? var : it->second;
   }
 
-  void RecordBranchView(const AssignStmtPtr& assignment) {
-    const auto tile = GetTileTypeWithMemRef(assignment->var_->GetType());
+  void RecordBranchView(const VarPtr& var, const ExprPtr& value) {
+    const auto tile = GetTileTypeWithMemRef(var->GetType());
     if (!tile) return;
-    if (const auto alias = AsVarLike(assignment->value_)) {
+    if (const auto alias = AsVarLike(value)) {
       const auto parent = GetTileTypeWithMemRef(alias->GetType());
       if (SameKnownTileMemorySpace(tile, parent) &&
           SamePhysicalWindow(GetDefinedMemRef(tile), GetDefinedMemRef(parent)) &&
           structural_equal(tile, parent)) {
-        branch_aliases_.emplace(assignment->var_.get(), BranchValue(alias));
+        branch_aliases_.emplace(var.get(), BranchValue(alias));
       }
       return;
     }
-    const auto call = As<Call>(assignment->value_);
+    const auto call = As<Call>(value);
     if (!call || !call->op_ || call->args_.empty() ||
         !op_predicates::IsBufferAliasingViewOp(call->op_->name_) ||
         OpRegistry::GetInstance().GetEntry(call->op_->name_).GetExecutionMemoryAccessEvidence() !=
@@ -673,8 +683,94 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     const auto it = branch_views_.find(input.get());
     const auto cover = SamePhysicalWindow(window, GetDefinedMemRef(parent))
                            ? (it == branch_views_.end() ? input : it->second.cover)
-                           : assignment->var_;
-    branch_views_.emplace(assignment->var_.get(), BranchView{call, BranchViewRoot(input), cover, offset});
+                           : var;
+    branch_views_.emplace(var.get(), BranchView{call, BranchViewRoot(input), cover, offset});
+  }
+
+  using ViewRecipe = std::pair<CallPtr, ExprPtr>;  // View call and its byte offset from the yielded parent.
+
+  // Express each yielded view in terms of an available result. When the
+  // original parent stays in the arm, a fully valid sibling slice at the
+  // same origin can supply the smaller descriptor instead.
+  std::vector<ViewRecipe> YieldedViewRecipes(const YieldStmtPtr& yield) const {
+    std::set<VarPtr> yielded;
+    for (const auto& expr : yield->value_) yielded.insert(BranchValue(expr));
+    using Origin = std::pair<VarPtr, uint64_t>;
+    std::map<Origin, VarPtr> covers;
+    std::vector<ViewRecipe> recipes(yield->value_.size());
+    std::vector<std::pair<size_t, Origin>> siblings;
+    for (size_t i = 0; i < recipes.size(); ++i) {
+      const auto var = BranchValue(yield->value_[i]);
+      const auto view = branch_views_.find(var.get());
+      if (view == branch_views_.end()) continue;
+      const auto& call = view->second.call;
+      const auto parent = BranchValue(call->args_.front());
+      if (yielded.count(parent)) {
+        recipes[i] = {call, view->second.offset};
+      } else if (IsOp(call, "tile.slice")) {
+        // The hash indexes candidates. SliceFromCoveringSibling proves the address and shape.
+        const Origin origin{parent, structural_hash(view->second.offset)};
+        siblings.emplace_back(i, origin);
+        const auto tile = GetTileTypeWithMemRef(var->GetType());
+        if (!CanCoverSiblingSlices(call, tile)) continue;
+        auto& cover = covers[origin];
+        if (!cover || GetDefinedMemRef(tile)->size_ >
+                          GetDefinedMemRef(GetTileTypeWithMemRef(cover->GetType()))->size_) {
+          cover = var;
+        }
+      }
+    }
+    for (const auto& [i, origin] : siblings) {
+      const auto cover = covers.find(origin);
+      const auto var = BranchValue(yield->value_[i]);
+      if (cover != covers.end() && cover->second != var) {
+        recipes[i] = {SliceFromCoveringSibling(cover->second, var), MakeZeroByteOffset()};
+      }
+    }
+    return recipes;
+  }
+
+  // A nested if can return both a tile and a view of that tile. Keep a recipe
+  // for the joined view only when both paths apply the same descriptor operation
+  // to the corresponding joined parent. An outer transfer can then replay it.
+  void RecordJoinedViews(const YieldStmtPtr& left, const YieldStmtPtr& right,
+                         const std::vector<VarPtr>& results) {
+    if (results.size() < 2 || branch_views_.empty()) return;
+    using Sources = std::pair<VarPtr, VarPtr>;
+    std::map<Sources, size_t> positions;
+    const size_t count = std::min({left->value_.size(), right->value_.size(), results.size()});
+    for (size_t i = 0; i < count; ++i) {
+      positions.emplace(Sources{BranchValue(left->value_[i]), BranchValue(right->value_[i])}, i);
+    }
+
+    const auto left_views = YieldedViewRecipes(left);
+    const auto right_views = YieldedViewRecipes(right);
+    std::vector<bool> visited(count);
+    const auto record = [&](const auto& self, size_t i) -> void {
+      if (visited[i]) return;
+      visited[i] = true;
+      const auto& [lhs, left_offset] = left_views[i];
+      const auto& [rhs, right_offset] = right_views[i];
+      if (!lhs || !rhs || !structural_equal(left_offset, right_offset)) return;
+      const auto parents = Sources{BranchValue(lhs->args_.front()), BranchValue(rhs->args_.front())};
+      const auto parent = positions.find(parents);
+      if (parent == positions.end()) return;
+      const auto type = CloneTypeWithoutMemRef(results[i]->GetType());
+      if (!structural_equal(CloneTypeWithoutMemRef(lhs->GetType()), type) ||
+          !structural_equal(CloneTypeWithoutMemRef(rhs->GetType()), type)) {
+        return;
+      }
+      self(self, parent->second);  // A view may precede its parent in the result tuple.
+      const auto rebound = [&](const CallPtr& call) {
+        auto args = call->args_;
+        args.front() = results[parent->second];
+        return std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_,
+                                      results[i]->GetType(), call->span_);
+      };
+      const auto view = rebound(lhs);
+      if (structural_equal(view, rebound(rhs))) RecordBranchView(results[i], view);
+    };
+    for (size_t i = 0; i < count; ++i) record(record, i);
   }
 
   // Project a descendant's window onto a relocated ancestor. A sibling outside that
@@ -695,6 +791,16 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return it == branch_views_.end() ? value : it->second.root;
   }
 
+  static bool CanCoverSiblingSlices(const CallPtr& slice, const TileTypePtr& tile) {
+    if (slice->args_.size() > 4) {
+      const auto dropped = As<MakeTuple>(slice->args_[4]);
+      if (!dropped || !dropped->elements_.empty()) return false;
+    }
+    const auto parent = GetTileTypeWithMemRef(slice->args_.front()->GetType());
+    return parent->shape_.size() == tile->shape_.size() &&
+           ValidExtentsEqual(GetValidShape(tile), tile->shape_);
+  }
+
   // Two slices at the same origin may be siblings even when one contains all the
   // other's bytes. Recreate the smaller descriptor at offset zero in the moved
   // sibling so both results depend on one write to the declared slot.
@@ -710,15 +816,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     }
     const auto tile = GetTileTypeWithMemRef(cover->GetType());
     const auto view = GetTileTypeWithMemRef(value->GetType());
-    if (outer->args_.size() > 4) {
-      const auto dropped = As<MakeTuple>(outer->args_[4]);
-      if (!dropped || !dropped->elements_.empty()) return nullptr;
-    }
     const auto shape = As<MakeTuple>(inner->args_.at(1));
-    const auto parent = GetTileTypeWithMemRef(outer->args_.front()->GetType());
-    if (!shape || parent->shape_.size() != tile->shape_.size() ||
-        shape->elements_.size() != tile->shape_.size() ||
-        !ValidExtentsEqual(GetValidShape(tile), tile->shape_) ||
+    if (!CanCoverSiblingSlices(outer, tile) || !shape || shape->elements_.size() != tile->shape_.size() ||
         GetDefinedMemRef(view)->size_ > GetDefinedMemRef(tile)->size_ ||
         CompareBaseAddress(GetDefinedMemRef(view), GetDefinedMemRef(tile)) != AddressRelation::kSame) {
       return nullptr;

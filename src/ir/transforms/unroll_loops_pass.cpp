@@ -56,21 +56,21 @@ int64_t GetConstIntValue(const ExprPtr& expr, const std::string& what) {
 }
 
 // A pre-SSA name has the type of its first definition. When an assignment in
-// either arm selects a slot with an unrolled index, SSA needs a shared name
+// one of several control-flow scopes selects a slot with an unrolled index, SSA needs a shared name
 // independent of that slot and each definition must retain its own storage.
 class BranchSlotIndex : public IRVisitor {
  public:
   std::unordered_set<const Var*> Find(const StmtPtr& body) {
     VisitStmt(body);
     std::unordered_set<const Var*> result;
-    if (indices_.empty() || cross_branch_.empty()) return result;
+    if (indices_.empty() || cross_scope_.empty()) return result;
     for (const auto& [slot, vars] : slot_vars_) {
       var_collectors::VarDefUseCollector refs;
       refs.VisitExpr(slot);
       for (const auto* ref : refs.var_uses) {
         if (indices_.count(ref)) {
           for (const auto* var : vars) {
-            if (cross_branch_.count(var)) result.insert(var);
+            if (cross_scope_.count(var)) result.insert(var);
           }
           break;
         }
@@ -86,9 +86,9 @@ class BranchSlotIndex : public IRVisitor {
     if (!tile || !tile->memref_ || !(*tile->memref_)->is_pinned_) return;
 
     const auto* var = op->var_.get();
-    const auto first = first_arm_.emplace(var, arm_).first;
-    if (first->second != arm_) cross_branch_.insert(var);
-    // A fixed first declaration still establishes the defining arm. Later explicit
+    const auto first = first_scope_.emplace(var, scope_).first;
+    if (first->second != scope_) cross_scope_.insert(var);
+    // A fixed first declaration still establishes the defining scope. Later explicit
     // annotations live on the RHS call or on the temporary for an annotated alias.
     RecordSlot(var, *tile->memref_);
     if (auto rhs = GetTypeMemRef(op->value_->GetType()); rhs && (*rhs)->is_pinned_) {
@@ -97,33 +97,53 @@ class BranchSlotIndex : public IRVisitor {
   }
 
   void VisitExpr_(const VarPtr& op) override {
-    const auto first = first_arm_.find(op.get());
-    // A read dominated by its declaration still sees that arm's value.
-    if (first != first_arm_.end() && first->second && !active_arms_.count(first->second)) {
-      cross_branch_.insert(op.get());
+    const auto first = first_scope_.find(op.get());
+    // A read dominated by its declaration still sees that scope's value.
+    if (first != first_scope_.end() && first->second && !active_scopes_.count(first->second)) {
+      cross_scope_.insert(op.get());
     }
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    VisitArm(op->then_body_);
-    if (op->else_body_) VisitArm(*op->else_body_);
+    VisitScope(op->then_body_);
+    if (op->else_body_) VisitScope(*op->else_body_);
     for (const auto& var : op->return_vars_) VisitExpr(var);
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
-    if (op->kind_ == ForKind::Unroll) indices_.insert(op->loop_var_.get());
-    IRVisitor::VisitStmt_(op);
+    if (op->kind_ == ForKind::Unroll) {
+      indices_.insert(op->loop_var_.get());
+      IRVisitor::VisitStmt_(op);
+      return;
+    }
+    VisitExpr(op->loop_var_);
+    VisitExpr(op->start_);
+    VisitExpr(op->stop_);
+    VisitExpr(op->step_);
+    VisitRuntimeLoop(op);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    VisitExpr(op->condition_);
+    VisitRuntimeLoop(op);
   }
 
  private:
-  void VisitArm(const StmtPtr& body) {
-    auto outer = arm_;
-    arm_ = body.get();
-    active_arms_.insert(arm_);
+  template <typename LoopPtr>
+  void VisitRuntimeLoop(const LoopPtr& loop) {
+    for (const auto& arg : loop->iter_args_) VisitExpr(arg);
+    VisitScope(loop->body_);
+    for (const auto& var : loop->return_vars_) VisitExpr(var);
+  }
+
+  void VisitScope(const StmtPtr& body) {
+    auto outer = scope_;
+    scope_ = body.get();
+    active_scopes_.insert(scope_);
     VisitStmt(body);
-    active_arms_.erase(arm_);
-    arm_ = outer;
+    active_scopes_.erase(scope_);
+    scope_ = outer;
   }
 
   void RecordSlot(const Var* var, const MemRefPtr& memref) {
@@ -132,11 +152,11 @@ class BranchSlotIndex : public IRVisitor {
     }
   }
 
-  const Stmt* arm_{nullptr};
-  std::unordered_set<const Stmt*> active_arms_;
+  const Stmt* scope_{nullptr};
+  std::unordered_set<const Stmt*> active_scopes_;
   std::unordered_set<const Var*> indices_;
-  std::unordered_map<const Var*, const Stmt*> first_arm_;
-  std::unordered_set<const Var*> cross_branch_;
+  std::unordered_map<const Var*, const Stmt*> first_scope_;
+  std::unordered_set<const Var*> cross_scope_;
   std::unordered_map<ExprPtr, std::unordered_set<const Var*>> slot_vars_;
 };
 

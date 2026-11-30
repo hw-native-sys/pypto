@@ -123,40 +123,51 @@ def _tile_moves(stmts: list[ir.Stmt]) -> list[ir.AssignStmt]:
     ]
 
 
-def _branch_slice_program(windows: list[tuple[int, int, int]], swap: bool) -> ir.Program:
-    """Yield (width, then offset, else offset) slices from one or both slots."""
+def _branch_slice_program(
+    windows: list[tuple[int, int, int]], swap: bool, *, nested: bool = False
+) -> ir.Program:
+    """Yield (width, then offset, else offset) slices, optionally through a three-way branch."""
     cols = max(max(then_col, else_col) + width for width, then_col, else_col in windows)
     groups = 2 if swap else 1
+    slots = 3 if nested else 2
     count = groups * len(windows)
     names = ", ".join(f"r{i}" for i in range(count))
     lines = [
         "import pypto.language as pl",
-        'buf = pl.MemRef("buf", slots=2)',
+        f'buf = pl.MemRef("buf", slots={slots})',
         "@pl.program",
         "class BranchSlices:",
         "    @pl.function(type=pl.FunctionType.InCore)",
-        f"    def main(self, x: pl.Tensor[[2, {cols}], pl.FP32], flag: pl.Scalar[pl.INT32],",
+        f"    def main(self, x: pl.Tensor[[{slots}, {cols}], pl.FP32], flag: pl.Scalar[pl.INT32],",
         f"             out: pl.Out[pl.Tensor[[{count}, {cols}], pl.FP32]])"
         f" -> pl.Tensor[[{count}, {cols}], pl.FP32]:",
     ]
-    for arm, condition in enumerate(("if flag > 0:", "else:")):
-        lines.append(f"        {condition}")
+    conditions = ("if flag > 0:", "if flag == 0:", "else:") if nested else ("if flag > 0:", "else:")
+    inner_names = ", ".join(f"inner{i}" for i in range(count))
+    for arm, condition in enumerate(conditions):
+        if nested and arm == 1:
+            lines.append("        else:")
+        inner_arm = nested and arm > 0
+        body = [f"        {condition}"]
         views = []
         for group in range(groups):
-            slot = (arm + group) % 2
+            slot = (arm + group) % slots
             root = f"tile_{arm}_{group}"
-            lines.append(
+            body.append(
                 f"            {root}: pl.Tile[[1, {cols}], pl.FP32, buf[{slot}], pl.Mem.Vec]"
                 f" = pl.load(x, [{group}, 0], [1, {cols}])"
             )
-            lines.append(f"            {root}_alias = {root}")
+            body.append(f"            {root}_alias = {root}")
             for i, (width, then_col, else_col) in enumerate(windows):
-                offset = (then_col, else_col)[arm]
+                offset = then_col if arm == 0 else else_col
                 parent = f"{root}_alias" if i == 1 else root
                 view = f"{root}_{i}"
-                lines.append(f"            {view} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
+                body.append(f"            {view} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
                 views.append(view)
-        lines.append(f"            {names} = pl.yield_({', '.join(views)})")
+        body.append(f"            {inner_names if inner_arm else names} = pl.yield_({', '.join(views)})")
+        lines.extend("    " + line if inner_arm else line for line in body)
+    if nested:
+        lines.append(f"            {names} = pl.yield_({inner_names})")
     lines.extend(f"        out = pl.store(r{i}, [{i}, 0], out)" for i in range(count))
     lines.append("        return out")
     return pl.parse_program("\n".join(lines))
@@ -1046,18 +1057,116 @@ class TestSlots:
         ]
 
     @pytest.mark.parametrize(
-        ("windows", "moved_indices", "swap"),
+        ("outer_col", "planner"),
         [
-            pytest.param([(256, i * 8, i * 8) for i in range(16)], range(16), True, id="dense-swap"),
+            (16, passes.MemoryPlanner.PYPTO),
+            (16, passes.MemoryPlanner.DSA_RP),
+            (0, passes.MemoryPlanner.PYPTO),
+        ],
+        ids=["pypto", "dsa-rp", "conflicting"],
+    )
+    def test_nested_branch_returns_tile_and_slice(self, outer_col, planner, ascend_backend):
+        buf = pl.MemRef("buf", slots=3)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[3, 64], pl.FP32],
+                mode: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
+            ) -> pl.Tensor[[2, 64], pl.FP32]:
+                if mode == 0:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[0], pl.Mem.Vec] = pl.load(x, [0, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, outer_col])
+                elif mode == 1:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[1], pl.Mem.Vec] = pl.load(x, [1, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, 16])
+                else:
+                    t: pl.Tile[[1, 64], pl.FP32, buf[2], pl.Mem.Vec] = pl.load(x, [2, 0], [1, 64])
+                    s = pl.tile.slice(t, [1, 32], [0, 16])
+                out = pl.store(t, [0, 0], out)
+                return pl.store(s, [1, 0], out)
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            if outer_col != 16:
+                with pytest.raises(ValueError, match="require overlapping destination slots"):
+                    _allocated_branch(Before)
+                return
+            _, stmts = _allocated_branch(Before)
+
+        def windows(body):
+            copies = []
+            for move in _tile_moves(body):
+                assert isinstance(move.value, ir.Call) and isinstance(move.var.type, ir.TileType)
+                src = move.value.args[0].type
+                dst = move.var.type.memref
+                assert isinstance(src, ir.TileType) and src.memref is not None and dst is not None
+                copies.append((_const_offset(src.memref), _const_offset(dst), dst.size_))
+            return sorted(copies)
+
+        inner = next(stmt for stmt in stmts if isinstance(stmt, ir.IfStmt))
+        assert inner.else_body is not None
+        # Each join copies the full tile once and reconstructs the slice 64 bytes into it.
+        assert windows(ir.flatten_to_stmts(inner.else_body)) == [(512, 256, 256)]
+        assert windows(stmts) == [(256, 0, 256)]
+        result = next(stmt for stmt in stmts if isinstance(stmt, ir.YieldStmt))
+        yielded_windows = []
+        for var in result.value:
+            tile = var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None
+            yielded_windows.append((_const_offset(tile.memref), tile.memref.size_))
+        assert sorted(yielded_windows) == [(0, 256), (64, 128)]
+
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_nested_branch_returns_only_sibling_slices(self, planner, ascend_backend):
+        program = _branch_slice_program([(16, 16, 16), (32, 16, 16)], swap=False, nested=True)
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            _, outer = _allocated_branch(program)
+        inner = next(stmt for stmt in outer if isinstance(stmt, ir.IfStmt))
+        assert inner.else_body is not None
+        for arm in (ir.flatten_to_stmts(inner.else_body), outer):
+            (move,) = _tile_moves(arm)
+            tile = move.var.type
+            assert isinstance(tile, ir.TileType) and tile.memref is not None and tile.memref.size_ == 128
+            result = next(stmt for stmt in arm if isinstance(stmt, ir.YieldStmt))
+            windows = []
+            for var in result.value:
+                view = var.type
+                assert isinstance(view, ir.TileType) and view.memref is not None
+                windows.append((_const_offset(view.memref), view.memref.size_))
+            dst = _const_offset(tile.memref)
+            assert windows == [(dst, 64), (dst, 128)]
+
+    @pytest.mark.parametrize(
+        ("windows", "moved_indices", "swap", "nested_planner"),
+        [
+            pytest.param([(256, i * 8, i * 8) for i in range(16)], range(16), True, None, id="dense-swap"),
             # A longer, earlier range must not hide the two siblings that can share a transfer.
-            pytest.param([(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), False, id="same-origin-siblings"),
+            pytest.param(
+                [(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), False, None, id="same-origin-siblings"
+            ),
             # The last slice misses its immediate predecessor but conflicts with the first one.
-            pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, False, id="hidden-conflict"),
+            pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, False, None, id="hidden-conflict"),
+            pytest.param(
+                [(32, 0, 0), (32, 16, 16)], (0, 1), False, passes.MemoryPlanner.PYPTO, id="nested-shift"
+            ),
+            pytest.param(
+                [(32, 0, 8), (32, 16, 24)], (0, 1), False, passes.MemoryPlanner.DSA_RP, id="nested-translated"
+            ),
+            pytest.param(
+                [(32, 0, 0), (32, 16, 8)], None, False, passes.MemoryPlanner.PYPTO, id="nested-conflict"
+            ),
         ],
     )
-    def test_shifted_branch_slice_overlaps(self, windows, moved_indices, swap, ascend_backend):
-        program = _branch_slice_program(windows, swap)
-        with passes.PassContext([], enable_buffer_ir=False):
+    def test_shifted_branch_slice_overlaps(
+        self, windows, moved_indices, swap, nested_planner, ascend_backend
+    ):
+        program = _branch_slice_program(windows, swap, nested=nested_planner is not None)
+        with passes.PassContext(
+            [], memory_planner=nested_planner or passes.MemoryPlanner.PYPTO, enable_buffer_ir=False
+        ):
             if moved_indices is None:
                 with pytest.raises(ValueError, match="require overlapping destination slots"):
                     _allocated_branch(program)
@@ -1078,7 +1187,9 @@ class TestSlots:
             ]
 
         dst = load_addresses(ir.flatten_to_stmts(branch.then_body))
-        src = load_addresses(stmts)
+        # An inner join places its results in its then arm's slots.
+        inner = next((stmt for stmt in stmts if isinstance(stmt, ir.IfStmt)), None)
+        src = load_addresses(ir.flatten_to_stmts(inner.then_body) if inner is not None else stmts)
         targets = [(base + col * 4, width * 4) for base in dst for width, col, _ in windows]
         moves = _tile_moves(stmts)
         writes = [window(move.var) for move in moves]

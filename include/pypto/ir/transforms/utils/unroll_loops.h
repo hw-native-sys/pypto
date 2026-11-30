@@ -17,7 +17,7 @@
 
 namespace pypto::ir::transform_utils {
 /// Keep iteration-dependent storage on the declaring assignment when a mutable
-/// name spans conditional arms. The builder also needs this invariant before verification.
+/// name spans conditional arms or a runtime loop boundary. The builder needs this before verification.
 StmtPtr PrepareUnrolledBranchBindings(const StmtPtr& body);
 /// Expand static unroll loops before isolated helper SSA conversion.
 FunctionPtr UnrollFunction(const FunctionPtr& function);
