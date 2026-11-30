@@ -216,3 +216,7 @@ def test_dfx_uses_original_entry_even_after_a_warm_capture(monkeypatch, tmp_path
     _submit(worker, state, arg)
     assert len(builds) == 2
     assert [row[3] for row in worker._w.dispatches] == ["", "", str(tmp_path), str(tmp_path), "", ""]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
