@@ -280,13 +280,13 @@ def test_uncalled_collective_does_not_provision_domains(
                         self.chip,
                         [x],
                         pld.DistributedTensor[[16], pl.FP32],
-                        attrs={"device": pl.const(0, pl.INDEX)},
+                        attrs={"worker": pl.const(0, pl.INDEX)},
                     )
                     pl._dump.call(
                         self.chip,
                         [y],
                         pld.DistributedTensor[[16], pl.FP32],
-                        attrs={"device": pl.const(1, pl.INDEX)},
+                        attrs={"worker": pl.const(1, pl.INDEX)},
                     )
 
     functions = [f for f in Before.functions.values() if f.name not in {"unused", "unused_ccu"}]
@@ -411,14 +411,14 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                         [a],
                         pl._dump.CcuRegistration,
                         kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
-                        attrs={"device": pl.const(0, pl.INDEX)},
+                        attrs={"worker": pl.const(0, pl.INDEX)},
                     )
                     reg1 = pl._dump.call(
                         "pld.system.register_ccu",
                         [a],
                         pl._dump.CcuRegistration,
                         kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
-                        attrs={"device": pl.const(1, pl.INDEX)},
+                        attrs={"worker": pl.const(1, pl.INDEX)},
                     )
                     b = pl._dump.alloc_window_buffer(64, name="b")
                     c = pl._dump.alloc_window_buffer(8, name="c")

@@ -258,22 +258,22 @@ InOut 调度效果，即使 native allgather 不打包它。方向和依赖先�
 沿 SSA 别名、Tensor 视图和函数返回参数别名，在每个 HOST dispatch 解析窗口。
 同一次请求的所有窗口（包括 signal）必须同域；一个 CHIP 的不同请求可以使用不同域。
 
-每个被使用的 `(device, domain, CHIP callable, 原生 CCU 模块)` 组合，在代表 allocation 之后、
+每个被使用的 `(worker, domain, CHIP callable, 原生 CCU 模块)` 组合，在代表 allocation 之后、
 所属域内插入 HOST 内部操作：
 
 ```text
-reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {device=0}
-reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {device=1}
+reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=0}
+reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=1}
 for rank in range(2):
     window = pld.tensor.window(buffer, ...)
     if rank == 0:
         reg = reg0
     else:
         reg = reg1
-    chip(window, ..., device=rank, ccu_bindings=[reg])
+    chip(window, ..., worker=rank, ccu_bindings=[reg])
 ```
 
-`device` 必填，每次注册返回该 worker 的本地 handle。所有可能首次创建的注册必须先于
+`worker` 必填，每次注册返回该 worker 的本地 handle。所有可能首次创建的注册必须先于
 本轮第一次任务提交，即使 HOST 有多个 rank 提交循环。窗口创建与 rank 循环保留，
 仅在提交处按 rank 选择对应 handle。若 allocation 在首次提交之后才可用，则拒绝新增
 CCU 注册。同一域中，使用同一 CHIP callable、原生 CCU 模块和 worker 的提交复用一个句柄。
@@ -286,7 +286,7 @@ CCU 注册。同一域中，使用同一 CHIP callable、原生 CCU 模块和 wo
 
 HOST Python 生成 `domain.get_or_register_ccu(callables[name], ccu_id=N, worker=rank)`，
 并向同一 rank 的 `_submit_chip` 传递 `ccu_bindings=[local_registration, ...]`。
-序列是去重后的启动需求集合，下标和顺序没有身份含义。IR 的 `device` 映射为 runtime `worker`。
+序列是去重后的启动需求集合，下标和顺序没有身份含义。IR 的 `worker` 属性指定运行时 worker。
 register 通过 `chip_callee` 显式指定消费它的 callable。CCU 编号与 AIV `func_id` 一样，
 在每个 callable 内按首次使用顺序分配。CHIP codegen 只生成一份注册表，打包与 wrapper
 常量使用该表，HOST codegen 直接读取同一结果。相同定义在不同 callable 中可以编号不同，

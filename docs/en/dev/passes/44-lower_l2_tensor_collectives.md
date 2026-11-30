@@ -304,22 +304,22 @@ parameter aliases to resolve each collective's windows at each HOST dispatch.
 All operands of one request, including signal, must resolve to the same domain;
 one CHIP can contain requests for different domains.
 
-For each used `(device, domain, CHIP callable, native CCU module)` combination, the pass inserts a
+For each used `(worker, domain, CHIP callable, native CCU module)` combination, the pass inserts a
 HOST-only operation after its representative allocation and inside the domain:
 
 ```text
-reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {device=0}
-reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {device=1}
+reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=0}
+reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=1}
 for rank in range(2):
     window = pld.tensor.window(buffer, ...)
     if rank == 0:
         reg = reg0
     else:
         reg = reg1
-    chip(window, ..., device=rank, ccu_bindings=[reg])
+    chip(window, ..., worker=rank, ccu_bindings=[reg])
 ```
 
-`device` is required. Each registration returns that worker's local handle.
+`worker` is required. Each registration returns that worker's local handle.
 All potentially new registrations precede the run's first task submission, even
 when several rank loops dispatch tasks. Window construction and rank loops stay
 intact; a rank selector at each dispatch chooses its local handles. Allocations
@@ -339,7 +339,7 @@ Generated HOST Python calls
 `domain.get_or_register_ccu(callables[name], ccu_id=N, worker=rank)` and passes
 `ccu_bindings=[local_registration, ...]` to `_submit_chip` for the same rank.
 The sequence is a deduplicated launch requirement set; its positions and order
-have no identity meaning. The IR `device` attr maps to runtime `worker`.
+have no identity meaning. The IR `worker` attr selects the runtime worker.
 The register op explicitly names its consuming `chip_callee`. Like AIV `func_id`,
 CCU IDs are assigned on first use within each callable. CHIP codegen produces one
 registration table for packaging and wrapper constants; HOST codegen consumes

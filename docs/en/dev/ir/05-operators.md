@@ -999,5 +999,5 @@ conversion are documented in the [SIMT math contract](11-simt.md#math-bit-operat
 ### Internal CCU registration
 
 `pld.system.register_ccu(allocation, callee="symbol", chip_callee="chip") -> CcuRegistrationType` is compiler-only. The Ptr must trace to `alloc_window_buffer` in a live `CommDomainScopeStmt`; `callee` resolves to a `FunctionType.CCU` declaration; `chip_callee` names its consuming CHIP callable.
-Registration has resource/failure effects preserved by DCE. Its required `device` Expr attr selects one domain member and returns that device's local registration without launching a mission.
+Registration has resource/failure effects preserved by DCE. Its required `worker` Expr attr selects one domain member and returns that device's local registration without launching a mission.
 Consumers must submit on the same device. See [CCU lowering](../passes/44-lower_l2_tensor_collectives.md#ccu-allgather).

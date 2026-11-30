@@ -279,7 +279,7 @@ class HostBindings : public IRVisitor {
           << "register_ccu requires a HOST local registration result";
       CHECK_SPAN(!submitted_ && depth_ == 0, op->span_)
           << "CCU registrations must precede the first task submission";
-      auto device = ResolveDevice(call->GetAttr<ExprPtr>(kAttrDevice), op->span_);
+      auto device = ResolveDevice(call->GetAttr<ExprPtr>(kAttrWorker), op->span_);
       CheckMembers(device, domain->second, op->span_);
       auto chip = program_->GetFunction(call->GetKwarg<std::string>("chip_callee"));
       CHECK_SPAN(chip && chip->level_ == Level::CHIP && IsOrchestrationLike(chip->func_type_), op->span_)
@@ -416,7 +416,7 @@ class HostBindings : public IRVisitor {
     if (callee && callee->level_ != Level::HOST) submitted_ = true;
     auto uses = uses_.find(call->op_->name_);
     if (uses == uses_.end()) return;
-    auto device = ResolveDevice(call->template GetAttr<ExprPtr>(kAttrDevice), call->span_);
+    auto device = ResolveDevice(call->template GetAttr<ExprPtr>(kAttrWorker), call->span_);
     std::vector<VarPtr> handles;
     const auto refs =
         verify_ ? call->template GetAttr<std::vector<VarPtr>>(kAttrCcuBindings) : std::vector<VarPtr>{};
@@ -461,7 +461,7 @@ class HostBindings : public IRVisitor {
         auto invoke = MutableCopy(OpRegistry::GetInstance().Create(
             "pld.system.register_ccu", {allocation},
             {{"callee", use.definition}, {"chip_callee", call->op_->name_}}, call->span_));
-        invoke->attrs_.emplace_back(kAttrDevice, device.expr);
+        invoke->attrs_.emplace_back(kAttrWorker, device.expr);
         auto registration = std::make_shared<AssignStmt>(reg, invoke, call->span_);
         after_alloc[allocation.get()].push_back(registration);
       }
@@ -565,7 +565,7 @@ class Rewrite : public IRMutator {
     if (it == plan_.bindings.end()) return nullptr;
     auto call = As<Call>(expr);
     auto device =
-        call ? call->GetAttr<ExprPtr>(kAttrDevice) : As<Submit>(expr)->GetAttr<ExprPtr>(kAttrDevice);
+        call ? call->GetAttr<ExprPtr>(kAttrWorker) : As<Submit>(expr)->GetAttr<ExprPtr>(kAttrWorker);
     auto handles = it->second.begin()->second;
     StmtPtr select;
     if (it->second.size() > 1) {

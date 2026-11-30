@@ -301,11 +301,11 @@ def test_reject_invalid_registration_device(ascend_backend, error):
         def visit_call(self, op):
             if op.op.name == ir.get_op("pld.system.register_ccu").name and error != "other_rank_handle":
                 attrs = dict(op.attrs)
-                if attrs["device"].value == 0:
+                if attrs["worker"].value == 0:
                     if error == "missing_device":
-                        del attrs["device"]
+                        del attrs["worker"]
                     else:
-                        attrs["device"] = ir.ConstInt(
+                        attrs["worker"] = ir.ConstInt(
                             9 if error == "outside_domain" else 1, pl.INDEX, op.span
                         )
                     return ir.Call(op.op, op.args, op.kwargs, attrs, op.type, op.span)
