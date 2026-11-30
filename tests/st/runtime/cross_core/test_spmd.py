@@ -225,8 +225,6 @@ class SPMDEscalating5Program:
         return out
 
 
-# MixedKernel SPMD: InCore with split=UP_DOWN containing matmul + add
-# 4 blocks, each processes a [64, 64] row slice: out[i] = a[i] @ b + bias[i]
 MIX_M_PER_BLOCK = 64
 MIX_K = 64
 MIX_N = 64
@@ -234,50 +232,26 @@ MIX_BLOCKS = 4
 MIX_TOTAL_M = MIX_BLOCKS * MIX_M_PER_BLOCK  # 256
 
 
-@pl.program
-class SPMDMixedKernelProgram:
-    """SPMD MixedKernel: 4 blocks each compute a [64, 64] matmul + bias add.
+@pl.jit
+def spmd_mixed_kernel(
+    a: pl.Tensor[[MIX_TOTAL_M, MIX_K], pl.FP32],
+    b: pl.Tensor[[MIX_K, MIX_N], pl.FP32],
+    bias: pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32],
+    out: pl.Out[pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32]],
+) -> pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32]:
+    """Launch four blocks that each compute a row slice of a @ b + bias."""
+    for block in pl.spmd(MIX_BLOCKS):
+        row_offset = block * MIX_M_PER_BLOCK
+        a_tile = pl.slice(a, [MIX_M_PER_BLOCK, MIX_K], [row_offset, 0])
+        accumulator = pl.matmul(a_tile, b)
 
-    Uses InCore with split=UP_DOWN to enable AIC/AIV mixed kernel split
-    under SPMD dispatch. Each block computes:
-        out[block_slice] = a[block_slice] @ b + bias[block_slice]
-    """
-
-    @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
-    def matmul_bias(
-        self,
-        a: pl.Tensor[[256, 64], pl.FP32],
-        b: pl.Tensor[[64, 64], pl.FP32],
-        bias: pl.Tensor[[256, 64], pl.FP32],
-        out: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
-    ) -> pl.Tensor[[256, 64], pl.FP32]:
-        block_idx = pl.tile.get_block_idx()
-        row_offset = block_idx * 64
-
-        # Cube: matmul → AIC
-        tile_a_l1 = pl.load(a, [row_offset, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
-        tile_b_l1 = pl.load(b, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
-        tile_a_l0a = pl.move(tile_a_l1, target_memory=pl.MemorySpace.Left)
-        tile_b_l0b = pl.move(tile_b_l1, target_memory=pl.MemorySpace.Right)
-        tile_mm = pl.matmul(tile_a_l0a, tile_b_l0b)
-
-        # Vector: add bias → AIV
-        tile_bias = pl.load(bias, [row_offset, 0], [64, 64])
-        tile_out = pl.add(tile_mm, tile_bias)
-        out = pl.store(tile_out, [row_offset, 0], out)
-        return out
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def orchestrator(
-        self,
-        a: pl.Tensor[[256, 64], pl.FP32],
-        b: pl.Tensor[[64, 64], pl.FP32],
-        bias: pl.Tensor[[256, 64], pl.FP32],
-        out: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
-    ) -> pl.Tensor[[256, 64], pl.FP32]:
-        with pl.spmd(4):
-            out = self.matmul_bias(a, b, bias, out)
-        return out
+        # Each AIV lane's bias and output rows match its half of the cube accumulator.
+        for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+            lane_row = row_offset + lane * (MIX_M_PER_BLOCK // 2)
+            shard = pl.aiv_shard(accumulator)
+            bias_tile = pl.slice(bias, [MIX_M_PER_BLOCK // 2, MIX_N], [lane_row, 0])
+            out = pl.assemble(out, pl.add(shard, bias_tile), [lane_row, 0])
+    return out
 
 
 # sync_start test: mirrors simpler spmd_sync_start test pattern
@@ -554,7 +528,7 @@ class SPMDMixedKernelTestCase(_BaseSPMDTestCase):
         ]
 
     def get_program(self) -> Any:
-        return SPMDMixedKernelProgram
+        return spmd_mixed_kernel.specialize()
 
     def compute_expected(self, tensors, params=None):
         tensors["out"][:] = torch.matmul(tensors["a"], tensors["b"]) + tensors["bias"]
