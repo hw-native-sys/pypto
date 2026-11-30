@@ -565,7 +565,9 @@ def test_mx_scale_extract_accepts_dominating_reshape(tmp_path, planner):
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("side, offset", [("left", 128), ("left", 512), ("right", 128)])
 @pytest.mark.parametrize("write_into", [False, True])
-def test_mx_scale_extract_uses_runtime_binding_for_boxed_l0_subview(tmp_path, planner, side, offset, write_into):
+def test_mx_scale_extract_uses_runtime_binding_for_boxed_l0_subview(
+    tmp_path, planner, side, offset, write_into
+):
     # Boxed K windows have physical offsets different from their logical
     # MemRef offsets. The scale write must follow the emitted subview handle.
     a_k = offset + 128 if side == "left" else 128
@@ -577,7 +579,11 @@ def test_mx_scale_extract_uses_runtime_binding_for_boxed_l0_subview(tmp_path, pl
             if write_into
             else "parent = pl.move(am, pl.Mem.Left)"
         )
-        data = [parent, f"a0 = pl.tile.slice(parent, [64, 128], [0, {offset}])", "b0 = pl.move(bm, pl.Mem.Right)"]
+        data = [
+            parent,
+            f"a0 = pl.tile.slice(parent, [64, 128], [0, {offset}])",
+            "b0 = pl.move(bm, pl.Mem.Right)",
+        ]
         if write_into:
             data.append(f"a0 = pl.tile.extract_into(a0, am, 0, {offset})")
     else:
