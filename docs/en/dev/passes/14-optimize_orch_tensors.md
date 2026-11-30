@@ -56,12 +56,14 @@ for i in pl.range(N, init_values=[init_buf]):
 
 ### Pattern 2: Assemble Parent Strides (AssembleParentStridesOptimizer)
 
-For each returned InCore output, every Call and Submit contributes its destination strides. A result
-assembled into a parent view uses the physical strides of the corresponding parent axes.
-A standalone result contributes its own packed strides. Matching packed destinations keep
+For each returned `Out` of a generated InCore, AIC, or AIV kernel, every Call and Submit
+contributes the strides of its destination. An assembled result uses its parent view's strides.
+A standalone result uses the physical strides of the supplied or allocated buffer. For example,
+a `[4, 32]` output written into a `[4, 64]` buffer has row stride 64. Matching packed destinations keep
 the implicit layout. A common static non-packed stride is attached to the `Out` parameter
-so `tile.store` addresses the parent correctly. Conflicting destinations for one shared
-kernel produce a compile-time error.
+so `tile.store` addresses the parent correctly. When the wrapper takes a symbolic width from
+another argument, the destination's row pitch must also be provable at that call site.
+Conflicting destinations for one shared kernel produce a compile-time error.
 
 Refined output view types propagate through store results, local aliases, tuple construction, and projections. Subsequent loads and stores through those values retain the parent-derived strides, and assignments remain type-symmetric even without windowization.
 
@@ -75,9 +77,8 @@ Refined output view types propagate through store results, local aliases, tuple 
 
 ### Pattern 4: Slice Input Strides (SliceInputStridesOptimizer)
 
-Every Call and Submit contributes the physical layout of each InCore or AIV `In` and `InOut`
-argument. This check also covers InCore `Out` parameters that the kernel writes without
-returning. Packed inputs keep implicit strides when each call supplies the dimensions used
+For generated InCore, AIC, and AIV kernels, every Call and Submit contributes the physical
+layout of its `In` and `InOut` arguments and any `Out` written without being returned. Packed inputs keep implicit strides when each call supplies the dimensions used
 by the kernel. For example, a packed `[8, W]` argument has row stride `W`. Passing it to a
 parameter whose compiled signature is `[8, 256]` causes a compile-time error unless `W` is provably 256. For
 an unknown width, declare the parameter as `[8, W]` so the wrapper reads the width from
@@ -91,7 +92,7 @@ when the same computation needs different physical strides.
 
 Refined input view types also propagate through local aliases, tuple construction, and tuple projections, so subsequent uses retain the parent strides and assignments remain type-symmetric.
 
-For AIV callees, this analysis also includes caller-supplied `Out` arguments. Analysis follows nested
+The analysis follows nested
 slices, aliases (including host `tensor.write`, `tensor.assemble`, and `tensor.expand_clone` results),
 nested tuple projections, returned parameter writebacks, and explicit
 dropped axes. Both literal and tuple-valued slice shapes are accepted. Distributed
@@ -111,8 +112,8 @@ axes preserves DN. Metadata-only transpose and view operations derive storage fr
 their source, including non-trailing axis swaps. Shape/dtype reinterprets must
 meet the operator's packed-storage contract after slice strides are resolved.
 Orchestration checks this reshape constraint when the result reaches an analyzed kernel operand.
-Refined types propagate through AIV For/While carries (including nested tuples), loop results, matching branch joins, and SIMT launch arguments and their
-SSA results. Metadata views inside AIV bodies and result-alias operations re-deduce their result types from the refined
+Refined types propagate through kernel For/While carries (including nested tuples), loop results, matching branch joins, and SIMT launch arguments and their
+SSA results. Metadata views inside kernel bodies and result-alias operations re-deduce their result types from the refined
 arguments while preserving call attributes. Loop backedges and branch yields must agree with the refined storage
 types before SIMT helper specialization. Join checks compare effective physical
 strides, so implicit packed types and equivalent explicit packed views agree.
@@ -120,7 +121,7 @@ Tuple carries allocate constraints lazily for projected elements; reusing a wide
 tuple across loops does not eagerly copy every tensor leaf.
 For example, an `[8, 256]` window of a `[10, 288]` parent retains `[288, 1]`.
 
-External C++ AIV kernels may use runtime pitch when every reaching operand
+External C++ AIC and AIV kernels may use runtime pitch when every reaching operand
 has packed ND storage and the formal accepts packed ND. For example, selecting
 one rank from a packed `[ranks, batch, width]` table preserves a dense
 `[batch, width]` block with row pitch `width`. A cropped or shifted inner axis,
@@ -129,7 +130,7 @@ backedge, still requires static stride specialization.
 A layout-only declaration is still a storage contract: runtime-allocated ND outputs
 cannot satisfy a DN formal, even when it declares no stride.
 Loop-carried and branch-merged tensors must agree on physical strides at every
-yield, including when the AIV call is inside the loop. Returning an `Out` or
+yield, including when the kernel call is inside the loop. Returning an `Out` or
 `InOut` argument forwards its caller-side strides to subsequent consumers;
 `Submit` retains its allocated-output gap, context suffix, and task ID. Runtime-allocated
 outputs contribute packed strides to consensus, retaining known strides even when a
@@ -362,6 +363,7 @@ The `tensor.create` is eliminated; the iter-arg buffer is reused across iteratio
 
 | Function type | Action |
 | ------------- | ------ |
-| InCore / outlined non-builtin callee | Params/body rewritten (Patterns 1, 3, 4, 5) |
+| InCore | Loop rewrites (1, 3), physical strides (2, 4), opt-in windows (5) |
+| AIC / AIV | Physical strides (2, 4) and opt-in windows (5). External kernels follow their descriptor contract. |
 | Orchestration / Opaque | Call sites rewritten (Patterns 1, 2, 5) |
 | Group | Unchanged |

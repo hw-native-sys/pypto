@@ -934,7 +934,7 @@ class OutputDestinations {
 
 class AssembleParentStridesOptimizer {
  public:
-  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& incore_names);
+  ProgramPtr Run(const ProgramPtr& program, const std::unordered_set<std::string>& stride_targets);
 };
 
 // ============================================================================
@@ -1392,12 +1392,12 @@ class SliceInputStridesOptimizer {
     return true;
   }
 
-  static TypePtr WithView(const TensorTypePtr& tensor, TensorView view) {
+  static TypePtr WithView(const TensorTypePtr& tensor, const std::vector<ExprPtr>& shape, TensorView view) {
     if (auto distributed = As<DistributedTensorType>(tensor)) {
-      return std::make_shared<DistributedTensorType>(tensor->shape_, tensor->dtype_, tensor->memref_,
-                                                     std::move(view), distributed->window_buffer_);
+      return std::make_shared<DistributedTensorType>(shape, tensor->dtype_, tensor->memref_, std::move(view),
+                                                     distributed->window_buffer_);
     }
-    return std::make_shared<TensorType>(tensor->shape_, tensor->dtype_, tensor->memref_, std::move(view));
+    return std::make_shared<TensorType>(shape, tensor->dtype_, tensor->memref_, std::move(view));
   }
 
   static bool IsTensorMetadataView(const CallPtr& call) {
@@ -1468,7 +1468,7 @@ class SliceInputStridesOptimizer {
           << "Tensor stride propagation requires an acyclic orchestration call graph";
       // Parameters exist before any branch, even without caller-derived storage.
       // Seed them so non-SSA parameter writes remain visible at branch joins.
-      for (const auto& param : func->params_) BindStorage(param.get(), TypeStorage(param->GetType()));
+      for (const auto& param : func->params_) BindStorage(param.get(), StorageAtDefinition(param->GetType()));
       if (auto bindings = caller_bindings_.find(func->name_); bindings != caller_bindings_.end()) {
         for (const auto& [index, value] : bindings->second) BindStorage(func->params_[index].get(), value);
       }
@@ -1518,7 +1518,7 @@ class SliceInputStridesOptimizer {
       if (outputs_) RecordOutputSites(pitch_conflict);
       auto consensus = CollectStaticConsensus(pitch_conflict);
       for (const auto& root : external_roots_) {
-        const auto& binding = aiv_bindings_.at(root.function->name_).at(root.param);
+        const auto& binding = external_bindings_.at(root.function->name_).at(root.param);
         const bool runtime_strides =
             UsesRuntimeDescriptor(*root.function, root.param) ||
             UsesPackedRuntimeStrides(*root.function, root.param, binding, pitch_conflict);
@@ -1526,7 +1526,7 @@ class SliceInputStridesOptimizer {
         roots.push_back(root.constraint);
       }
       // Loop backedges are known only after visiting their bodies. Validate the
-      // constraints reachable from AIV operands once, including operands used
+      // constraints reachable from kernel operands once, including operands used
       // inside the loop. Indexed edges permit cycles without a fixed-point walk.
       // Extern operands can keep different pitches after a join, but a
       // zero-copy reshape still needs packed input on every incoming path.
@@ -1534,7 +1534,7 @@ class SliceInputStridesOptimizer {
       ValidateConstraints(std::move(constraint_roots_), true);
 
       ApplyStaticConsensus(consensus);
-      for (const auto& [name, params] : aiv_bindings_) {
+      for (const auto& [name, params] : external_bindings_) {
         for (const auto& [index, binding] : params) {
           if (!binding.sliced && (!binding.constraint || !constraints_[*binding.constraint].sliced)) continue;
           const auto& function = *functions_.at(name);
@@ -1549,12 +1549,12 @@ class SliceInputStridesOptimizer {
             continue;
           }
           CHECK_SPAN(binding.consistent && !binding.strides.empty(), *binding.span)
-              << "AIV sliced tensor argument requires one consistent static stride per parameter across "
-                 "all call sites; pass the full parent tensor and use parent-relative indices instead";
+              << "External kernel sliced tensor argument requires one consistent static stride per parameter "
+                 "across all call sites; pass the full parent tensor and use parent-relative indices instead";
           for (const auto& stride : binding.strides) {
             CHECK_SPAN(As<ConstInt>(stride), *binding.span)
-                << "AIV sliced tensor argument requires static physical strides; pass the full parent "
-                   "tensor and use parent-relative indices instead";
+                << "External kernel sliced tensor argument requires static physical strides; pass the full "
+                   "parent tensor and use parent-relative indices instead";
           }
           result_[name][index] = {binding.strides, binding.layout};
         }
@@ -1663,8 +1663,7 @@ class SliceInputStridesOptimizer {
     struct LazyTuple;
     struct Storage {
       size_t producer = 0;
-      bool fresh_allocation = false;
-      ConstIntPtr constant;
+      ExprPtr scalar_value;
       std::vector<ExprPtr> shape;
       std::vector<ExprPtr> strides;
       TensorLayout layout = TensorLayout::ND;
@@ -1704,7 +1703,6 @@ class SliceInputStridesOptimizer {
       FunctionPtr callee;
       size_t index;
       size_t supplied;
-      size_t return_index;
       Storage storage;
     };
     struct StaticSite {
@@ -1765,8 +1763,8 @@ class SliceInputStridesOptimizer {
       return dynamic;
     }
     using ValueGroups = std::vector<Storage>;
-    using Bindings = std::unordered_map<const Expr*, Storage>;
-    using UndoBindings = std::unordered_map<const Expr*, std::optional<Storage>>;
+    using Bindings = std::unordered_map<const Var*, Storage>;
+    using UndoBindings = std::unordered_map<const Var*, std::optional<Storage>>;
     struct BranchResult {
       ValueGroups yielded;
       Bindings bindings;
@@ -1806,18 +1804,23 @@ class SliceInputStridesOptimizer {
       }
     }
 
-    Storage CurrentStorage(const Expr* expr) {
+    Storage CurrentStorage(const Var* expr) {
       if (auto found = storage_.find(expr); found != storage_.end()) {
         return found->second;
       }
       return TypeStorage(expr->GetType());
     }
 
-    void BindStorage(const Expr* expr, Storage value) {
+    void BindStorage(const Var* expr, Storage value) {
       if (!branch_undo_.empty() && !branch_undo_.back().count(expr)) {
         auto previous = storage_.find(expr);
         branch_undo_.back().emplace(
             expr, previous == storage_.end() ? std::nullopt : std::optional<Storage>(previous->second));
+      }
+      if (!value.scalar_value && As<ScalarType>(expr->GetType())) {
+        // A pre-SSA Var can be assigned again. Tensor descriptors keep the
+        // value of an unknown scalar at this definition, just as they keep constants.
+        value.scalar_value = std::make_shared<Var>(expr->name_hint_, expr->GetType(), expr->span_);
       }
       storage_[expr] = std::move(value);
     }
@@ -1895,7 +1898,7 @@ class SliceInputStridesOptimizer {
 
     Storage SeedStorage(Storage value, const Span& span) {
       // Loop carries and Graph formals may later receive a different scalar.
-      value.constant.reset();
+      value.scalar_value.reset();
       if (outputs_ && !value.strides.empty()) value.producer = outputs_->Seed(value.producer);
       if (value.elements || value.lazy) {
         auto node = std::make_unique<LazyTuple>();
@@ -1912,8 +1915,8 @@ class SliceInputStridesOptimizer {
     }
 
     Storage MergeStorage(Storage value, const Storage& other, const Span& span, bool backedge = false) {
-      if (value.constant && (!other.constant || !AreExprsEqual(value.constant, other.constant))) {
-        value.constant.reset();
+      if (value.scalar_value && !AreExprsEqual(value.scalar_value, other.scalar_value)) {
+        value.scalar_value.reset();
       }
       if (value.elements || value.lazy) {
         if ((value.lazy && value.lazy == other.lazy) ||
@@ -1937,7 +1940,6 @@ class SliceInputStridesOptimizer {
         if (outputs_) {
           if (!backedge) value.producer = outputs_->Seed(value.producer);
           outputs_->AddSource(value.producer, other.producer);
-          value.fresh_allocation &= other.fresh_allocation;
         }
         if (!backedge) AddConstraint(value, span);
         if (value.constraint) Constrain(*value.constraint, value, other);
@@ -2033,6 +2035,7 @@ class SliceInputStridesOptimizer {
       }
       auto returned = returned_storage_.find(callee->name_);
       const auto return_values = returned == returned_storage_.end() ? ValueGroups{} : returned->second;
+      const bool generated_kernel = IsInCoreType(callee->func_type_) && !callee->HasAttr(kAttrExternalSource);
       const auto& param_indices = GetReturnParams(callee).by_result;
       // CallerSuppliedArg's prefix contract, computed once for all results.
       // Submit may leave runtime-allocated Out slots before the CommCtx suffix.
@@ -2054,8 +2057,7 @@ class SliceInputStridesOptimizer {
               // used by the writer. Its backing allocation may have a wider
               // descriptor than the tensor just written. Alias returns (In/
               // InOut, Graph and opaque kernels) still carry the actual view.
-              if (!outputs_ && callee->func_type_ == FunctionType::InCore &&
-                  callee->param_directions_[*param] == ParamDirection::Out) {
+              if (!outputs_ && generated_kernel && callee->param_directions_[*param] == ParamDirection::Out) {
                 auto written = TypeStorage(callee->params_[*param]->GetType());
                 if (std::all_of(written.strides.begin(), written.strides.end(),
                                 [](const auto& stride) { return As<ConstInt>(stride) != nullptr; })) {
@@ -2064,12 +2066,10 @@ class SliceInputStridesOptimizer {
               }
               if (producer) value.producer = producer;
             }
-            if (outputs_ && callee->func_type_ == FunctionType::InCore &&
-                callee->param_directions_[*param] == ParamDirection::Out &&
+            if (outputs_ && generated_kernel && callee->param_directions_[*param] == ParamDirection::Out &&
                 AsTensorTypeLike(callee->params_[*param]->GetType())) {
               value.producer = outputs_->Register(expr.get(), i);
-              if (output_sites_
-                      .try_emplace(value.producer, OutputSite{expr, callee, *param, supplied, i, value})
+              if (output_sites_.try_emplace(value.producer, OutputSite{expr, callee, *param, supplied, value})
                       .second) {
                 const auto type = AsTensorTypeLike(callee->params_[*param]->GetType());
                 const auto dynamic = [](const ExprPtr& dim) { return !As<ConstInt>(dim); };
@@ -2080,7 +2080,6 @@ class SliceInputStridesOptimizer {
                   if (!dims) dims = WrapperDimensions(*callee, call->args_, supplied);
                 }
               }
-              value.fresh_allocation = false;
             }
           }
         }
@@ -2097,8 +2096,8 @@ class SliceInputStridesOptimizer {
     // reads the descriptor bound to a here, even if a is reassigned later.
     ConstIntPtr ConstantExtent(const ExprPtr& expr) {
       if (auto value = As<ConstInt>(expr)) return value;
-      if (auto found = storage_.find(expr.get()); found != storage_.end()) {
-        return found->second.constant;
+      if (auto found = storage_.find(AsVarLike(expr).get()); found != storage_.end()) {
+        return As<ConstInt>(found->second.scalar_value);
       }
       if (auto binary = As<BinaryExpr>(expr)) {
         auto lhs = ConstantExtent(binary->left_);
@@ -2121,8 +2120,45 @@ class SliceInputStridesOptimizer {
       return nullptr;
     }
 
+    ExprPtr NormalizeExtent(const ExprPtr& expr) {
+      if (auto constant = ConstantExtent(expr)) return constant;
+      if (auto var = AsVarLike(expr)) {
+        const auto found = storage_.find(var.get());
+        if (found != storage_.end() && found->second.scalar_value) return found->second.scalar_value;
+        return var;
+      }
+      var_collectors::VarDefUseCollector symbols;
+      symbols.VisitExpr(expr);
+      std::unordered_map<const Var*, ExprPtr> values;
+      for (const auto* var : symbols.var_uses_ordered) {
+        const auto found = storage_.find(var);
+        if (found != storage_.end() && found->second.scalar_value) {
+          values.emplace(var, found->second.scalar_value);
+        }
+      }
+      return values.empty() ? expr : transform_utils::Substitute(expr, values);
+    }
+
+    std::vector<ExprPtr> NormalizeExtents(std::vector<ExprPtr> values) {
+      for (auto& value : values) value = NormalizeExtent(value);
+      return values;
+    }
+
+    // TypeStorage caches only type facts. Snapshot caller-local constants when
+    // a tensor is defined, before a later assignment can change their meaning.
+    Storage StorageAtDefinition(const TypePtr& type) {
+      auto info = TypeStorage(type);
+      if (!AsTensorTypeLike(type)) return info;
+      info.shape = NormalizeExtents(std::move(info.shape));
+      info.strides = NormalizeExtents(std::move(info.strides));
+      info.packed_nd = info.layout == TensorLayout::ND &&
+                       AreExprVectorsEqual(info.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                             info.shape, TensorLayout::ND));
+      return info;
+    }
+
     Storage ResolveStorage(const ExprPtr& expr) {
-      if (auto found = storage_.find(expr.get()); found != storage_.end()) {
+      if (auto found = storage_.find(AsVarLike(expr).get()); found != storage_.end()) {
         return found->second;
       }
       if (auto item = As<TupleGetItemExpr>(expr)) {
@@ -2147,28 +2183,25 @@ class SliceInputStridesOptimizer {
         info.elements = std::make_shared<const std::vector<Storage>>(std::move(results));
         return info;
       }
-      auto info = TypeStorage(expr->GetType());
+      auto info = StorageAtDefinition(expr->GetType());
       if (As<ScalarType>(expr->GetType())) {
-        info.constant = ConstantExtent(expr);
-        return info;
-      }
-      if (auto call = As<Call>(expr); outputs_ && call && IsOp(call, "tensor.create")) {
-        info.fresh_allocation = true;
+        info.scalar_value = ConstantExtent(expr);
         return info;
       }
       if (auto call = As<Call>(expr); call && IsOp(call, "tensor.slice")) {
         info = ResolveStorage(call->args_[0]);
         info.producer = 0;  // A partial result cannot select a whole output destination.
-        info.fresh_allocation = false;
         info.sliced = true;
         const auto shape_type = As<TupleType>(call->args_[1]->GetType());
         INTERNAL_CHECK_SPAN(shape_type, call->span_) << "tensor.slice shape must have tuple type";
-        const auto shape = ExtractTupleElements(call->args_[1], shape_type->types_.size());
+        const auto shape = NormalizeExtents(ExtractTupleElements(call->args_[1], shape_type->types_.size()));
         const auto dropped =
             ParseSliceDropDims(call->args_.size() > 4 ? call->args_[4] : nullptr, shape, "tensor.slice");
         const auto source = AsTensorTypeLike(call->args_[0]->GetType());
         INTERNAL_CHECK_SPAN(source, call->span_) << "tensor.slice source must have tensor type";
         const auto source_rank = source->shape_.size();
+        const auto source_shape =
+            info.shape.size() == source_rank ? info.shape : NormalizeExtents(source->shape_);
         // Match DeduceTensorSliceType: DN describes the trailing plane and
         // survives only a same-rank window that drops leading axes alone.
         bool trailing_plane_intact = shape.size() == source_rank && shape.size() - dropped.size() >= 2;
@@ -2189,7 +2222,7 @@ class SliceInputStridesOptimizer {
         // inner axis could therefore shrink while still inheriting the original
         // pitch. Only admit slabs retaining every inner extent at offset zero.
         const auto result = AsTensorTypeLike(expr->GetType());
-        if (result) info.shape = result->shape_;
+        if (result) info.shape = NormalizeExtents(result->shape_);
         const auto offsets = ExtractTupleElements(call->args_[2], shape.size());
         bool seen_leading = false;
         bool full_inner_axes = shape.size() == source_rank && offsets.size() == source_rank;
@@ -2199,13 +2232,13 @@ class SliceInputStridesOptimizer {
                 std::find(dropped.begin(), dropped.end(), static_cast<int64_t>(axis)) == dropped.end();
             continue;
           }
-          const auto offset = As<ConstInt>(offsets[axis]);
-          full_inner_axes = offset && offset->value_ == 0 && AreExprsEqual(shape[axis], source->shape_[axis]);
+          const auto offset = ConstantExtent(offsets[axis]);
+          full_inner_axes = offset && offset->value_ == 0 && AreExprsEqual(shape[axis], source_shape[axis]);
         }
         info.packed_nd =
             info.packed_nd && full_inner_axes && result && info.layout == TensorLayout::ND &&
             AreExprVectorsEqual(info.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                  result->shape_, TensorLayout::ND));
+                                                  info.shape, TensorLayout::ND));
         RecordInheritedPitch(info, call->span_);
       } else {
         if (auto call = As<Call>(expr)) {
@@ -2213,19 +2246,22 @@ class SliceInputStridesOptimizer {
             auto source = ResolveStorage(call->args_[0]);
             auto tensor = AsTensorTypeLike(call->args_[0]->GetType());
             if (tensor && !source.strides.empty()) {
+              const auto source_shape = source.shape.size() == tensor->shape_.size()
+                                            ? source.shape
+                                            : NormalizeExtents(tensor->shape_);
               auto view = tensor->tensor_view_.value_or(TensorView(std::vector<ExprPtr>{}, source.layout));
               view.layout = source.layout;
               view.stride = source.strides;
               // Shape-bearing ND views also lower to Tensor::reshape. Record
-              // their constraints on the result for reachable AIV operands.
+              // their constraints on the result for reachable kernel operands.
               const bool requires_packed_nd =
                   IsOp(call, "tensor.reshape") ||
                   (IsOp(call, "tensor.view") && call->args_.size() >= 2 && info.layout == TensorLayout::ND &&
                    (!tensor->tensor_view_ || tensor->tensor_view_->layout == TensorLayout::ND));
               if (requires_packed_nd &&
-                  (source.layout != TensorLayout::ND ||
+                  ((source.sliced && !source.packed_nd) || source.layout != TensorLayout::ND ||
                    !AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                            tensor->shape_, TensorLayout::ND)))) {
+                                                            source_shape, TensorLayout::ND)))) {
                 info.sliced = source.sliced;
                 info.consistent = false;
                 info.packed_nd = false;
@@ -2234,18 +2270,15 @@ class SliceInputStridesOptimizer {
                 return info;
               }
               auto args = call->args_;
-              args[0] = std::make_shared<Var>("view_source", WithView(tensor, std::move(view)),
+              args[0] = std::make_shared<Var>("view_source", WithView(tensor, source_shape, std::move(view)),
                                               call->args_[0]->span_);
               auto inferred =
                   OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
-              info = TypeStorage(inferred->GetType());
-              for (auto* values : {&info.shape, &info.strides}) {
-                for (auto& extent : *values) {
-                  if (auto constant = ConstantExtent(extent)) extent = constant;
-                }
-              }
+              info = StorageAtDefinition(inferred->GetType());
               info.sliced = source.sliced;
-              info.packed_nd &= source.packed_nd;
+              // A transpose can turn DN back into packed ND. A window may
+              // still clamp at runtime despite its nominal shape and strides.
+              if (source.sliced) info.packed_nd &= source.packed_nd;
               info.consistent = source.consistent;
               info.constraint = source.constraint;
               if (requires_packed_nd && info.constraint) {
@@ -2291,7 +2324,7 @@ class SliceInputStridesOptimizer {
       DimensionBindings bindings;
       for (size_t i = 0; i < supplied; ++i) {
         if (As<ScalarType>(callee.params_[i]->GetType())) {
-          bindings.values.emplace(callee.params_[i].get(), args[i]);
+          bindings.values.emplace(callee.params_[i].get(), NormalizeExtent(args[i]));
           bindings.sources.emplace(callee.params_[i].get(), std::make_pair(i, std::nullopt));
         }
       }
@@ -2315,8 +2348,16 @@ class SliceInputStridesOptimizer {
         for (const auto& dim : formal_type->shape_) symbols.VisitExpr(dim);
         for (const auto* var : symbols.var_uses_ordered) {
           auto extent = inferred.find(var);
-          if (extent != inferred.end() && bindings.values.emplace(var, extent->second).second) {
+          if (extent == inferred.end()) continue;
+          const auto descriptor_extent = NormalizeExtent(extent->second);
+          const auto [binding, inserted] = bindings.values.emplace(var, descriptor_extent);
+          if (inserted) {
             bindings.sources.emplace(var, std::make_pair(i, actual.constraint));
+          } else if (As<ScalarType>(callee.params_[bindings.sources.at(var).first]->GetType())) {
+            CHECK_SPAN(ProveValidExtentEqual(binding->second, descriptor_extent) != ProofResult::kFalse,
+                       args[i]->span_)
+                << callee.name_ << ": explicit scalar dimension '" << var->name_hint_
+                << "' disagrees with the tensor extent of '" << formal->name_hint_ << "'";
           }
         }
       }
@@ -2446,26 +2487,8 @@ class SliceInputStridesOptimizer {
           record(dest);
           if (!outputs_->Standalone(producer)) continue;
         }
-        auto result_type = site.dispatch->GetType();
-        if (auto tuple = As<TupleType>(result_type); tuple && site.return_index < tuple->types_.size()) {
-          result_type = tuple->types_[site.return_index];
-        }
-        auto written = AsTensorTypeLike(result_type);
-        if (written && actual && !actual->tensor_view_ && info.packed_nd && !info.constraint &&
-            !info.sliced && info.shape.size() == written->shape_.size() &&
-            info.shape.size() == formal->shape_.size()) {
-          // A standalone write determines the contents of a fresh allocation.
-          // For a caller-provided packed output, a shared symbolic extent in
-          // its declaration follows the instantiated return type of this
-          // dispatch. Keep unrelated or concrete destination extents intact.
-          for (size_t i = 0; i < info.shape.size(); ++i) {
-            if (info.fresh_allocation ||
-                (!As<ConstInt>(info.shape[i]) && AreExprsEqual(info.shape[i], formal->shape_[i]))) {
-              info.shape[i] = written->shape_[i];
-            }
-          }
-          info.strides = tensor_view_semantics::BuildLogicalStridesFromLayout(info.shape, info.layout);
-        }
+        // A return type may be instantiated from another argument. It cannot
+        // establish the physical pitch of an independently allocated destination.
         record(info);
       }
     }
@@ -2589,10 +2612,9 @@ class SliceInputStridesOptimizer {
       // Submit may allocate omitted Out slots before the CommCtx suffix.
       for (size_t i = 0; i < params.size() - ctx; ++i) {
         const bool is_out = callee->param_directions_[i] == ParamDirection::Out;
-        const bool incore = callee->func_type_ == FunctionType::InCore;
-        // Only a returned Out can be redirected to an assemble destination by
-        // Pattern 2. All other tensor parameters use their actual argument.
-        if (incore && is_out && GetReturnParams(callee).is_returned[i]) continue;
+        // Pattern 2 owns generated, returned Out parameters, including writes
+        // redirected to an assemble destination. Externals use their descriptor ABI.
+        if (!external && is_out && GetReturnParams(callee).is_returned[i]) continue;
         auto tensor = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
         if (!tensor) continue;
         // Blocked layouts have their own legalization; their logical strides
@@ -2603,8 +2625,7 @@ class SliceInputStridesOptimizer {
         if (!value) continue;
         auto info = *value;
         info.span = &span;
-        // Generated AIV Out slots retain their existing descriptor contract.
-        if (!external && (incore || !is_out)) {
+        if (!external) {
           auto formal = AsTensorTypeLike(params[i]->GetType());
           if (formal && (!formal->tensor_view_ || formal->tensor_view_->layout == TensorLayout::ND ||
                          formal->tensor_view_->layout == TensorLayout::DN)) {
@@ -2612,15 +2633,8 @@ class SliceInputStridesOptimizer {
           }
           continue;
         }
-        if (info.constraint) {
-          if (callee->HasAttr(kAttrExternalSource)) {
-            external_roots_.push_back({callee.get(), i, *info.constraint});
-          } else {
-            constraint_roots_.push_back(*info.constraint);
-          }
-        }
-        info.span = &span;
-        auto [binding, inserted] = aiv_bindings_[op->name_].emplace(i, info);
+        if (info.constraint) external_roots_.push_back({callee.get(), i, *info.constraint});
+        auto [binding, inserted] = external_bindings_[op->name_].emplace(i, info);
         if (!inserted) {
           binding->second.consistent &=
               binding->second.layout == info.layout && ShapesMatch(binding->second.strides, info.strides);
@@ -2646,7 +2660,7 @@ class SliceInputStridesOptimizer {
     OutputDestinations* outputs_;
     std::unordered_map<size_t, OutputSite> output_sites_;
     std::unordered_map<const Expr*, std::optional<DimensionBindings>> output_dimensions_;
-    std::unordered_map<std::string, std::unordered_map<size_t, Storage>> aiv_bindings_;
+    std::unordered_map<std::string, std::unordered_map<size_t, Storage>> external_bindings_;
     std::unordered_map<const Function*, ReturnParams> return_params_;
     std::vector<std::unique_ptr<LazyTuple>> lazy_tuples_;
     std::vector<StrideConstraint> constraints_;
@@ -2766,7 +2780,7 @@ class SliceInputStridesOptimizer {
         auto view = tensor->tensor_view_.value_or(TensorView(std::vector<ExprPtr>{}, TensorLayout::ND));
         if (view.stride.empty() && (view.layout == TensorLayout::ND || view.layout == TensorLayout::DN)) {
           view.stride = tensor_view_semantics::BuildLogicalStridesFromLayout(tensor->shape_, view.layout);
-          result = WithView(tensor, std::move(view));
+          result = WithView(tensor, tensor->shape_, std::move(view));
         }
       } else if (auto tuple = As<TupleType>(type)) {
         std::vector<TypePtr> elements;
@@ -2842,7 +2856,7 @@ class SliceInputStridesOptimizer {
         auto view = declared.value_or(TensorView(std::vector<ExprPtr>{}, metadata.layout));
         view.layout = metadata.layout;
         view.stride = metadata.dimensions;
-        const auto new_type = WithView(tensor_type, std::move(view));
+        const auto new_type = WithView(tensor_type, tensor_type->shape_, std::move(view));
         auto new_param = std::make_shared<Var>(func->params_[param_idx]->name_hint_, new_type,
                                                func->params_[param_idx]->span_);
 
@@ -2866,20 +2880,16 @@ class SliceInputStridesOptimizer {
 };
 
 ProgramPtr AssembleParentStridesOptimizer::Run(const ProgramPtr& program,
-                                               const std::unordered_set<std::string>& incore_names) {
-  auto device_names = incore_names;
-  bool has_output = false;
+                                               const std::unordered_set<std::string>& stride_targets) {
   for (const auto& [symbol, func] : program->functions_) {
-    if (func->func_type_ == FunctionType::AIV) device_names.insert(func->name_);
-    if (func->func_type_ == FunctionType::InCore &&
+    if (stride_targets.count(func->name_) && !func->HasAttr(kAttrExternalSource) &&
         std::find(func->param_directions_.begin(), func->param_directions_.end(), ParamDirection::Out) !=
             func->param_directions_.end()) {
-      has_output = true;
+      OutputDestinations outputs;
+      return SliceInputStridesOptimizer().Run(program, stride_targets, &outputs);
     }
   }
-  if (!has_output) return program;
-  OutputDestinations outputs;
-  return SliceInputStridesOptimizer().Run(program, device_names, &outputs);
+  return program;
 }
 
 }  // namespace
@@ -2892,9 +2902,10 @@ namespace pass {
 
 Pass OptimizeOrchTensors() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
-    // Collect InCore function names
     std::unordered_set<std::string> incore_names;
+    std::unordered_set<std::string> stride_targets;
     for (const auto& [gvar, func] : program->functions_) {
+      if (IsInCoreType(func->func_type_)) stride_targets.insert(func->name_);
       if (func->func_type_ == FunctionType::InCore) {
         incore_names.insert(func->name_);
       }
@@ -2904,17 +2915,12 @@ Pass OptimizeOrchTensors() {
     auto p1 = IterArgReuseOptimizer().Run(program, incore_names);
 
     // Pattern 2: Assemble parent strides (sees Pattern 1 results)
-    auto p2 = AssembleParentStridesOptimizer().Run(p1, incore_names);
+    auto p2 = AssembleParentStridesOptimizer().Run(p1, stride_targets);
 
     // Pattern 3: Assemble-loop rewrite (sees Pattern 2 results)
     auto p3 = AssembleLoopRewriter().Run(p2, incore_names);
 
-    // Explicit AIV functions bypass the InCore lowering patterns above, but
-    // still need sliced storage metadata at their call boundary.
-    auto stride_targets = incore_names;
-    for (const auto& [gvar, func] : p3->functions_) {
-      if (func->func_type_ == FunctionType::AIV) stride_targets.insert(func->name_);
-    }
+    // Pattern 4: Physical input and unreturned output layouts for all device kernels.
     auto p4 = SliceInputStridesOptimizer().Run(p3, stride_targets);
 
     // Optional Pattern 5 module: default off unless a kernel explicitly opts in.

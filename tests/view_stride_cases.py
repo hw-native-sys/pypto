@@ -30,6 +30,8 @@ def make_stride_views(first_packed: bool, second_packed: bool, direct: bool = Fa
         out1: pl.Out[pl.Tensor[[32, 4096], pl.FP32]],
         out2: pl.Out[pl.Tensor[[32, 4096], pl.FP32]],
     ):
+        # Reshaping four full rows gives a packed [32, 4096] ND view with row stride 4096.
+        # Slicing the first 4096 columns keeps the backing tensor's row stride of 32768.
         if first_packed:
             first = pl.reshape(backing[:4, :], [32, 4096])
         else:
