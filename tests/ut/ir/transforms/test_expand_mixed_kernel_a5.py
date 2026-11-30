@@ -153,6 +153,59 @@ def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
     assert store.value.args[2].same_as(carry)
 
 
+@pytest.mark.parametrize(
+    ("earlier_tile", "earlier_column", "cube_dest", "loop_seed", "supported"),
+    [
+        ("vec", 32, "y", "written", True),
+        ("vec", 0, "y", "written", False),
+        ("vec", 32, "prior", "written", False),
+        ("cube", 32, "y", "written", False),
+        # Same allocation, different SSA seed. The loop already uses the parameter.
+        ("cube", 32, "y", "y", True),
+    ],
+)
+def test_output_loop_seed_after_an_earlier_store(
+    earlier_tile, earlier_column, cube_dest, loop_seed, supported
+):
+    """An earlier write must neither hide the Cube seed nor be replayed on the other core."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[32, 32], pl.BF16],
+             y: pl.Out[pl.Tensor[[32, 96], pl.BF16]]) -> pl.Tensor[[32, 96], pl.BF16]:
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        cube = pl.matmul(lhs, rhs)
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        prior = pl.store({earlier_tile}, [0, {earlier_column}], y)
+        written = pl.store(cube, [0, 0], {cube_dest})
+        for half in pl.range(2):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            {loop_seed} = pl.store(chunk, [half * 16, 64], {loop_seed})
+        return {loop_seed}
+""")
+    if not supported:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(before)
+        return
+
+    after = _expand_raw(before)
+    aic, aiv = after.get_function("main_aic"), after.get_function("main_aiv")
+    assert aic is not None and aiv is not None
+    store = ir.get_op("tile.store").name
+    matmul = ir.get_op("tile.matmul").name
+    cube_ops = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(aic.body)]
+    stmts = _flatten_top_level_stmts(aiv.body)
+    vector_ops = [_get_stmt_op_name(stmt) for stmt in stmts]
+    assert cube_ops.count(matmul) == 1 and matmul not in vector_ops
+    assert cube_ops.count(store) == (2 if earlier_tile == "cube" else 1)
+    assert vector_ops.count(store) == (1 if earlier_tile == "vec" else 0)
+    (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
+    assert loop.iter_args[0].initValue.same_as(aiv.params[1])
+
+
 def test_explicit_nz_gather_keeps_the_producer_tile():
     """Fused NZ producers cross into ordinary Mat slots without a second TMOV."""
 

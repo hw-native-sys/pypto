@@ -1415,23 +1415,21 @@ struct GmAccess {
 // A removed Cube store can seed an AIV loop which only writes the same output.
 // Its destination handle is sufficient if the writes cannot touch the same elements.
 void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* origin,
+                               const std::unordered_set<const Var*>& vector_store_initializers,
                                bool is_unescaped_parameter, std::unordered_map<const Var*, VarPtr>& seeds) {
-  const auto& first = stores.front();
-  auto producer = As<AssignStmt>(first.stmt);
-  if (first.affinity != CoreAffinity::CUBE || !producer) return;
-  const bool seeds_vector_store = std::any_of(stores.begin(), stores.end(), [&](const GmAccess& write) {
-    if (write.affinity != CoreAffinity::VECTOR) return false;
-    // An inner loop can receive the shared output through outer loop carries.
-    for (auto carry = As<IterArg>(write.call->args_[2]); carry; carry = As<IterArg>(carry->initValue_)) {
-      if (carry->initValue_ == producer->var_) return true;
-    }
-    return false;
+  // An unrelated write can precede the producer on either core. Match the SSA
+  // result actually carried by a vector loop before checking all other writes.
+  auto seed = std::find_if(stores.begin(), stores.end(), [&](const GmAccess& write) {
+    const auto assign = As<AssignStmt>(write.stmt);
+    return write.affinity == CoreAffinity::CUBE && assign &&
+           vector_store_initializers.count(assign->var_.get());
   });
-  if (!seeds_vector_store) return;
+  if (seed == stores.end()) return;
 
-  const auto dest = AsVarLike(first.call->args_[2]);
+  const auto producer = As<AssignStmt>(seed->stmt);
+  const auto dest = AsVarLike(seed->call->args_[2]);
   const auto tensor = AsTensorTypeLike(origin->GetType());
-  bool safe = first.top_level && dest.get() == origin && is_unescaped_parameter && tensor &&
+  bool safe = seed->top_level && dest.get() == origin && is_unescaped_parameter && tensor &&
               tensor->shape_.size() == 2 && structural_equal(producer->var_->GetType(), dest->GetType());
   if (safe && tensor->tensor_view_) {
     const auto& view = *tensor->tensor_view_;
@@ -1439,11 +1437,10 @@ void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* o
            (view.stride.empty() ||
             tensor_view_semantics::IsCanonicalView(tensor->shape_, view.stride, view.layout, false));
   }
-  for (size_t i = 1; safe && i < stores.size(); ++i) {
-    const auto& write = stores[i];
-    safe = write.affinity == CoreAffinity::VECTOR && DisjointStoreRegions(first.call, write.call);
+  for (auto it = stores.begin(); safe && it != stores.end(); ++it) {
+    if (it != seed) safe = it->affinity == CoreAffinity::VECTOR && DisjointStoreRegions(seed->call, it->call);
   }
-  CHECK_SPAN(safe, first.stmt->span_)
+  CHECK_SPAN(safe, seed->stmt->span_)
       << "Cannot prove disjoint writes for the AIV output loop seeded by a Cube store to '"
       << origin->name_hint_ << "'; use explicit AIC/AIV kernels for ordered writes";
   seeds.emplace(producer->var_.get(), dest);
@@ -1464,6 +1461,10 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                                           bool has_split_consumers, const std::vector<VarPtr>& params,
                                           std::unordered_map<const Var*, VarPtr>& aiv_store_seeds) {
   std::unordered_map<const Var*, const Var*> roots;
+  // Unlike an allocation root, the initializer preserves the defining store's
+  // SSA identity. Resolve it once on loop entry and share it across nested stores.
+  std::unordered_map<const Var*, const Var*> carry_initializers;
+  std::unordered_set<const Var*> vector_store_initializers;
   struct Phase {
     std::vector<GmAccess> stores;
     std::vector<GmAccess> loads;
@@ -1499,6 +1500,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
       if (auto init = AsVarLike(arg->initValue_); init && AsTensorTypeLike(init->GetType())) {
+        const auto outer = carry_initializers.find(init.get());
+        carry_initializers.emplace(arg.get(), outer == carry_initializers.end() ? init.get() : outer->second);
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
@@ -1559,6 +1562,10 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
           if (!phases.count(origin)) origin_order.push_back(origin);
           auto& phase = phases[origin];
           const auto affinity = stmt_map.at(stmt.get());
+          if (store && affinity == CoreAffinity::VECTOR) {
+            auto carry = carry_initializers.find(tensor.get());
+            if (carry != carry_initializers.end()) vector_store_initializers.insert(carry->second);
+          }
           // An ignored store result does not remove its memory effect. Record
           // Eval accesses before marking them unsupported, so an all-bare
           // producer phase cannot disappear at the empty-side check below.
@@ -1646,7 +1653,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     if (phase.stores.empty()) continue;
     if (phase.loads.empty()) {
       CollectDisjointOutputSeed(
-          phase.stores, origin,
+          phase.stores, origin, vector_store_initializers,
           parameters.count(origin) && !escaped.count(origin) && !ambiguous_origins.count(origin),
           aiv_store_seeds);
       continue;
