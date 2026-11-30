@@ -18,7 +18,7 @@ import json
 import operator
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -75,6 +75,7 @@ class DomainDeclaration:
 @dataclass(frozen=True)
 class DomainPlan:
     declarations: tuple[DomainDeclaration, ...]
+    dispatch_scratch: bool = False
 
     def warm(self, provider: Callable[..., Any]) -> None:
         """Only allocate declared resources; never execute a Host graph to prewarm."""
@@ -202,12 +203,21 @@ def _domain_plan(fn: ast.FunctionDef, world_size: int) -> DomainPlan:
             and isinstance(arg.value.slice, ast.Name)
             and arg.value.slice.id in ranks
         )
-        if not (rank or context):
+        if isinstance(arg, ast.UnaryOp) and isinstance(arg.op, ast.USub):
+            literal, maximum = arg.operand, 2**31
+        else:
+            literal, maximum = arg, 2**31 - 1
+        integer_constant = (
+            isinstance(literal, ast.Constant) and type(literal.value) is int and 0 <= literal.value <= maximum
+        )
+        if not (rank or context or integer_constant):
             raise ValueError("Unknown scalar resource provenance")
     return DomainPlan(tuple(domains.values()))
 
 
 def _artifact_files(root: Path) -> list[Path]:
+    from ._prebuilt import BINARY_MANIFEST, BuildKind, _read_json, read_prebuilt  # noqa: PLC0415
+
     files = [
         p
         for folder in (root / "orchestration", root / "next_levels")
@@ -219,7 +229,14 @@ def _artifact_files(root: Path) -> list[Path]:
     ]
     if (root / "distributed_meta.json").is_file():
         files.append(root / "distributed_meta.json")
-    if not any(p.suffix == ".so" and "next_levels" in p.relative_to(root).parts for p in files):
+    if (root / BINARY_MANIFEST).is_file():
+        manifest = _read_json(root)
+        platform = manifest["platform"]
+        if not isinstance(platform, str) or not platform:
+            raise ValueError(f"Invalid prebuilt platform: {root}")
+        read_prebuilt(root, platform, BuildKind.DISTRIBUTED)
+        files.append(root / BINARY_MANIFEST)
+    elif not any(p.suffix == ".so" and "next_levels" in p.relative_to(root).parts for p in files):
         raise ValueError("A resource contract requires final native callable binaries")
     return sorted(files)
 
@@ -232,7 +249,12 @@ def _fingerprint(root: Path, dependencies: tuple[Path, ...]) -> str:
 
 
 def write_resource_contract(
-    output_dir: Path, *, complete_resources: bool, external_dependencies: tuple[Path, ...], world_size: int
+    output_dir: Path,
+    *,
+    complete_resources: bool,
+    external_dependencies: tuple[Path, ...],
+    world_size: int,
+    dispatch_scratch: bool = False,
 ) -> None:
     """Record a trusted producer's explicit complete-resource promise.
 
@@ -240,9 +262,13 @@ def write_resource_contract(
     covered by orchestration/, next_levels/, or distributed_meta.json. Unknown
     dependency closure must not be declared complete. Platform runtime ABI and
     provenance remain independently validated. No opaque behavior is inferred.
+    Set dispatch_scratch only when every declared window can use independent
+    backing per dispatch and neither reads nor conveys state across calls.
     """
     if complete_resources is not True:
         raise ValueError("The complete-resource producer promise must be explicit")
+    if type(dispatch_scratch) is not bool:
+        raise ValueError("dispatch_scratch must be a boolean")
     if type(world_size) is not int or world_size <= 0:
         raise ValueError("world_size must be a positive integer")
     root = output_dir.resolve(strict=True)
@@ -259,8 +285,9 @@ def write_resource_contract(
         raise ValueError("Expected one Host entry with supported static domain declarations")
     dependencies = tuple(p.resolve(strict=True) for p in external_dependencies)
     contract = {
-        "schema": 1,
+        "schema": 2,
         "promise": "declared-device-domains-and-task-args",
+        "dispatch_scratch": dispatch_scratch,
         "entry": candidates[0].name,
         "world_size": world_size,
         "dependencies": [str(p) for p in dependencies],
@@ -285,11 +312,14 @@ def load_domain_plan(entry: Any, path: Path, world_size: int) -> DomainPlan | No
     try:
         contract = json.loads((path.parent / RESOURCE_CONTRACT_FILE).read_text())
         if (
-            contract["schema"] != 1
+            contract["schema"] not in (1, 2)
             or contract["promise"] != "declared-device-domains-and-task-args"
             or contract["entry"] != entry.__name__
             or contract["world_size"] != world_size
         ):
+            return None
+        dispatch_scratch = contract["dispatch_scratch"] if contract["schema"] == 2 else False
+        if type(dispatch_scratch) is not bool:
             return None
         dependencies = tuple(Path(p) for p in contract["dependencies"])
         if any(not p.is_absolute() for p in dependencies):
@@ -298,7 +328,7 @@ def load_domain_plan(entry: Any, path: Path, world_size: int) -> DomainPlan | No
             return None
         tree = ast.parse(path.read_bytes())
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry.__name__)
-        return _domain_plan(fn, world_size)
+        return replace(_domain_plan(fn, world_size), dispatch_scratch=dispatch_scratch)
     except (
         OSError,
         ValueError,
@@ -331,9 +361,8 @@ def entry_has_control_effects(entry: Any, path: Path) -> bool:
         "_submit_sub",
         "add_chip_tensor_arg",
         "make_tensor_arg",
-        "check_window_capacity",
     }
-    graph_methods = {"add_tensor", "add_scalar", "append", "tensor", "scope_begin", "scope_end"}
+    graph_methods = {"add_tensor", "add_scalar", "tensor", "scope_begin", "scope_end"}
     try:
         tree = ast.parse(path.read_bytes())
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry.__name__)

@@ -122,6 +122,8 @@ class _ImmediateNativeHandle:
     """Minimal Simpler RunHandle stand-in used by prepared-worker tests."""
 
     done = True
+    _run_id: int | None = None
+    _on_result: Callable[[], None] | None = None
 
     def __init__(self, **kwargs):
         _bind_native(self, kwargs)
@@ -220,8 +222,20 @@ def test_exportable_allocation_and_retirement_preserve_distributed_owner(kernel_
     backend.close.assert_called_once()
 
 
+class _UnconfirmedReclamation(RuntimeError):
+    pass
+
+
 @pytest.fixture
-def patched_setup():
+def native_completion_protocol(monkeypatch):
+    module = ModuleType("simpler.worker")
+    setattr(module, "RunReclamationUnconfirmed", _UnconfirmedReclamation)
+    monkeypatch.setitem(sys.modules, "simpler.worker", module)
+    return module
+
+
+@pytest.fixture
+def patched_setup(native_completion_protocol):
     """Patch every setup helper so DistributedWorker() does no real work.
 
     Yields a dict of the mocks so individual tests can assert call counts.
@@ -5213,6 +5227,7 @@ def test_persistent_submit_forwards_shared_window_args_and_completion(patched_se
         assert args.add_scalar.call_count == 4
         assert callable(kwargs["completion_callback"])
     assert seen[0][1]["success_predecessor"] is None
+    assert first_native.finalized
     assert seen[1][1]["success_predecessor"] is first_native
 
 
@@ -5348,7 +5363,9 @@ def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup,
 
 
 @pytest.mark.parametrize("directory, expected", [(1, 1), (2, 2), (7, 3)])
-def test_dispatch_frame_capacity_uses_host_bytes_and_native_directory(monkeypatch, directory, expected):
+def test_dispatch_frame_capacity_uses_host_bytes_and_native_directory(
+    monkeypatch, native_completion_protocol, directory, expected
+):
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
 
     class Backend:
@@ -5382,7 +5399,9 @@ def test_dispatch_frame_capacity_uses_host_bytes_and_native_directory(monkeypatc
 @pytest.mark.parametrize(
     "shared, observable, expected", [(True, True, 4), (False, True, 64), (True, False, 1)]
 )
-def test_dispatch_frame_budget_accounts_shared_storage_descriptors(monkeypatch, shared, observable, expected):
+def test_dispatch_frame_budget_accounts_shared_storage_descriptors(
+    monkeypatch, native_completion_protocol, shared, observable, expected
+):
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
 
     class Backend:
@@ -5424,7 +5443,7 @@ def test_dispatch_frame_budget_accounts_shared_storage_descriptors(monkeypatch, 
         assert worker._pool_budget["host_extra_descriptors"] == (28 if observable else 0)
 
 
-def test_declared_device_cost_limits_host_replication_before_fork(monkeypatch):
+def test_declared_device_cost_limits_host_replication_before_fork(monkeypatch, native_completion_protocol):
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
 
     class Backend:
@@ -5494,10 +5513,48 @@ def test_domain_pool_capacity_uses_weakest_rank_budget(monkeypatch, extra_copies
     worker._prewarm_dispatch_domains()
     expected = 1 + (extra_copies or 0)
     assert calls == list(range(expected))
-    assert len(worker._dispatch_frames) == expected
+    assert len(worker._dispatch_frames) == 7
     assert len(state["domain_pool_ids"]) == expected
     if extra_copies is not None:
-        assert worker._pool_budget["device_rank_1_frame_bytes"] == cost
+        assert worker._pool_budget["device_p_rank_1_frame_bytes"] == cost
+
+
+def test_large_scratch_program_does_not_reduce_other_programs_to_one_slot(monkeypatch):
+    import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
+
+    mib = 1024 * 1024
+    sizes = {"prefill": 800 * mib, "decode": 13 * mib}
+    calls = []
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._persistent = True
+    worker._active_dispatch_handles = set()
+    worker._accepting_dispatches = False
+    worker._pool_budget = {}
+    worker._dispatch_frames = [dr._DispatchFrame(i) for i in range(2)]
+    worker._persistent_domains_by_program = {}
+    worker._states = {
+        _fake_compiled([], []): {
+            "persistent_id": name,
+            "domain_plan": object(),
+            "base_tensor_frames": ({}, {}),
+        }
+        for name in sizes
+    }
+    worker.dc = DistributedConfig(device_ids=[0, 1])
+    worker._w = SimpleNamespace(device_memory_info=lambda rank: SimpleNamespace(free_bytes=4096 * mib))
+
+    def prewarm(state, slot):
+        name = state["persistent_id"]
+        calls.append((name, slot))
+        handle = SimpleNamespace(
+            contexts={rank: SimpleNamespace(actual_window_size=sizes[name]) for rank in (0, 1)}
+        )
+        worker._persistent_domains_by_program[f"{name}:frame{slot}"] = {"comm": ((), handle)}
+
+    monkeypatch.setattr(worker, "_prewarm_domain_frame", prewarm)
+    worker._prewarm_dispatch_domains()
+    assert calls == [("prefill", 0), ("decode", 0), ("decode", 1)]
+    assert [len(state["domain_pool_ids"]) for state in worker._states.values()] == [1, 2]
 
 
 def test_completion_reaper_retires_any_terminal_frame_without_oldest_wait():
@@ -5617,6 +5674,22 @@ def test_worker_without_native_event_api_preserves_mainline_dispatch(patched_set
     backend.cancel_wait_any.assert_not_called()
 
 
+def test_worker_without_reclamation_outcome_uses_legacy_submit(
+    patched_setup, native_completion_protocol, monkeypatch
+):
+    monkeypatch.delattr(native_completion_protocol, "RunReclamationUnconfirmed")
+    compiled = _fake_compiled([], [])
+    backend = patched_setup["worker"]
+    backend.submit.side_effect = lambda fn: _ImmediateNativeHandle()
+    patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+
+    with DistributedWorker(compiled, persistent=True) as worker:
+        assert not worker._completion_events
+        worker.submit(compiled).result()
+
+    backend.wait_any.assert_not_called()
+
+
 def test_submit_failure_does_not_repeat_native_completion_cleanup(domain_pool, monkeypatch):
     env = domain_pool
     cleanup = []
@@ -5637,14 +5710,67 @@ def test_submit_failure_does_not_repeat_native_completion_cleanup(domain_pool, m
     assert not env.worker._active_dispatch_handles
 
 
+def test_unconfirmed_native_callback_retains_frame_after_submit_error(domain_pool, monkeypatch):
+    env = domain_pool
+    cleanup = MagicMock()
+    monkeypatch.setattr(env.worker, "_release_persistent_reset_buffers", cleanup)
+
+    error = ValueError("graph failed")
+
+    def reject(_fn, **kwargs):
+        kwargs["completion_callback"](_UnconfirmedReclamation())
+        raise error
+
+    env.backend.submit.side_effect = reject
+    with pytest.raises(ValueError, match="graph failed") as exc_info:
+        env.worker.submit(env.compiled, _resident(env.worker, (16, 16)))
+    assert exc_info.value is error
+    (frame,) = [frame for frame in env.worker._dispatch_frames if frame.in_use]
+    assert frame.abandoned and frame.keepalive and frame.cleanup
+    assert not env.worker._active_dispatch_handles
+    cleanup.assert_not_called()
+
+    # The native framework close can confirm reclamation and still return the original failure.
+    monkeypatch.setattr(type(env.backend), "_close_framework", lambda _backend: error, raising=False)
+    with pytest.raises(ValueError, match="graph failed") as close_info:
+        env.worker.close()
+    assert close_info.value is error
+    assert not frame.in_use and not frame.keepalive and not frame.cleanup
+    cleanup.assert_not_called()
+
+
+def test_dynamic_domain_fallback_submits_without_a_settled_predecessor(patched_setup):
+    compiled = _fake_compiled([], [])
+    backend = patched_setup["worker"]
+    patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+    submissions = []
+
+    def submit(fn, **kwargs):
+        assert kwargs["success_predecessor"] is None
+        fn(backend._orch, None, None)
+        native = _ImmediateNativeHandle(**kwargs)
+        submissions.append(native)
+        return native
+
+    backend.submit.side_effect = submit
+    with DistributedWorker(compiled, persistent=True) as worker:
+        worker.submit(compiled)
+        second = worker.submit(compiled)
+        assert worker._reset_persistent_windows
+        assert submissions[0].finalized
+        assert worker._success_predecessor is submissions[1]
+        second.result()
+
+
 @pytest.fixture
-def domain_pool(monkeypatch, patched_setup):
+def domain_pool(monkeypatch, patched_setup, request):
     import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
     from pypto.runtime.communication_resources import DomainDeclaration, DomainPlan  # noqa: PLC0415
 
     calls = []
     declarations = []
     allocations = []
+    window_reads = []
     spec = SimpleNamespace(name="window", dtype="opaque", count=64, nbytes=64)
 
     def entry(
@@ -5665,8 +5791,12 @@ def domain_pool(monkeypatch, patched_setup):
             name="comm", workers=list(range(world_size)), window_size=64, buffers=[spec]
         ) as domain:
             calls.append(domain)
+            window_reads.append(domain.contents)
 
-    plan = DomainPlan((DomainDeclaration("comm", (0,), 64, (("window", "opaque", 64, 64),)),))
+    plan = DomainPlan(
+        (DomainDeclaration("comm", (0,), 64, (("window", "opaque", 64, 64),)),),
+        dispatch_scratch=getattr(request, "param", True),
+    )
     monkeypatch.setattr(
         sys.modules["simpler.task_interface"], "CommBufferSpec", SimpleNamespace, raising=False
     )
@@ -5676,10 +5806,13 @@ def domain_pool(monkeypatch, patched_setup):
     backend.device_memory_info.return_value = SimpleNamespace(free_bytes=1 << 30)
 
     def allocate(**kwargs):
+        if kwargs["name"] in backend._live_domains:
+            return backend._live_domains[kwargs["name"]]
         handle = SimpleNamespace(
             name=kwargs["name"],
             retain_after_run=True,
             freed=False,
+            contents=0,
             contexts={0: SimpleNamespace(actual_window_size=64)},
         )
         handle.release = lambda: setattr(handle, "freed", True)
@@ -5709,6 +5842,7 @@ def domain_pool(monkeypatch, patched_setup):
             calls=calls,
             declarations=declarations,
             allocations=allocations,
+            window_reads=window_reads,
         )
     finally:
         worker.close()
@@ -5721,10 +5855,51 @@ def test_domain_pool_keeps_each_frame_bound_to_its_own_domain(domain_pool):
     arg = _resident(env.worker, (16, 16))
     first = env.worker.submit(env.compiled, arg)
     second = env.worker.submit(env.compiled, arg)
+    assert not first._native_handle.finalized
     assert env.declarations == [(env.allocations[0],), (env.allocations[1],)]
     assert env.calls == env.allocations
     first.result()
     second.result()
+
+
+@pytest.mark.parametrize("domain_pool", [False], indirect=True)
+def test_complete_resource_contract_preserves_stateful_window_between_queued_calls(domain_pool):
+    env = domain_pool
+    assert not env.allocations
+    arg = _resident(env.worker, (16, 16))
+    first = env.worker.submit(env.compiled, arg)
+    original = env.calls[0]
+    first._native_handle._on_result = lambda: setattr(original, "contents", 7)
+
+    second = env.worker.submit(env.compiled, arg)
+    second.result()
+
+    assert original.contents == 7
+    assert env.calls == [original, original]
+    assert env.window_reads == [0, 7]
+    assert env.allocations == [original]
+    assert not env.declarations
+
+
+def test_native_run_id_survives_background_retirement(domain_pool):
+    env = domain_pool
+
+    def submit(fn, **kwargs):
+        fn(env.orch, None, None)
+        native = _ImmediateNativeHandle(**kwargs)
+        native._run_id = 41
+        native._on_result = lambda: setattr(native, "_run_id", None)
+        return native
+
+    env.backend.submit.side_effect = submit
+    handle = env.worker.submit(env.compiled, _resident(env.worker, (16, 16)))
+    native = handle._native_handle
+
+    handle._result(None, observe_error=False)
+
+    assert handle._native_handle is None
+    assert native._run_id is None
+    assert handle.native_run_id == 41
 
 
 def test_close_wakes_a_submitter_waiting_for_frame_capacity(patched_setup):

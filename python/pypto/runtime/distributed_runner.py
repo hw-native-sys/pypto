@@ -165,7 +165,9 @@ class DistributedRunHandle:
     ) -> None:
         self._owner_ref = weakref.ref(worker)
         self._worker: DistributedWorker | None = worker
-        self._native_handle = native_handle
+        self._native_handle: Any | None = None
+        self._native_run_id: int | None = None
+        self._install_native_handle(native_handle)
         self._frame: _DispatchFrame | None = frame
         self._dispatch_id = dispatch_id
         self._postprocess = postprocess
@@ -198,6 +200,7 @@ class DistributedRunHandle:
         handle._owner_ref = weakref.ref(worker)
         handle._worker = worker
         handle._native_handle = None
+        handle._native_run_id = None
         handle._frame = None
         handle._dispatch_id = 0
         handle._postprocess = None
@@ -217,6 +220,18 @@ class DistributedRunHandle:
         new worker starts a profiling session in the same output root.
         """
         return self._capture_directory
+
+    @property
+    def native_run_id(self) -> int | None:
+        """Native tracing identity, when the runtime exposes one, even after retirement."""
+        return self._native_run_id
+
+    def _install_native_handle(self, native: Any) -> None:
+        # Snapshot before publishing the live handle to the completion reaper.
+        run_id = getattr(native, "_run_id", None)
+        if type(run_id) is int:
+            self._native_run_id = run_id
+        self._native_handle = native
 
     @property
     def done(self) -> bool:
@@ -312,7 +327,9 @@ class DistributedRunHandle:
         frame = self._frame
         # Simpler can publish a terminal error without confirming cancellation.
         # Its whole-worker close then owns physical reclamation, including reset buffers.
-        abandoned = getattr(native_handle, "_finalization_abandoned", False) is True
+        abandoned = (frame is not None and frame.abandoned) or (
+            getattr(native_handle, "_finalization_abandoned", False) is True
+        )
         if worker is not None and frame is not None and not abandoned and not self._native_finalizes:
             try:
                 worker._run_dispatch_cleanup(frame.cleanup)
@@ -2189,22 +2206,19 @@ class DistributedWorker(Worker):
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
                 window_requirements = entry_window_requirements(entry_fn, infos)
+                host_entry_path = prog.output_dir / "orchestration" / "host_orch.py"
+                plan = (
+                    load_domain_plan(entry_fn, host_entry_path, len(prog._distributed_config.device_ids))
+                    if self._persistent and not self._reset_persistent_windows and not window_requirements
+                    else None
+                )
                 self._states[prog] = {
                     "window_requirements": window_requirements,
                     "entry_fn": entry_fn,
                     "alloc_fn": alloc_fn,
-                    "domain_controls": entry_has_control_effects(
-                        entry_fn, prog.output_dir / "orchestration" / "host_orch.py"
-                    ),
-                    "domain_plan": (
-                        load_domain_plan(
-                            entry_fn,
-                            prog.output_dir / "orchestration" / "host_orch.py",
-                            len(prog._distributed_config.device_ids),
-                        )
-                        if self._persistent and not self._reset_persistent_windows and not window_requirements
-                        else None
-                    ),
+                    "domain_controls": plan is not None
+                    or entry_has_control_effects(entry_fn, host_entry_path),
+                    "domain_plan": plan if plan is not None and plan.dispatch_scratch else None,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "call_config": _make_call_config(prog._distributed_config),
@@ -2300,6 +2314,7 @@ class DistributedWorker(Worker):
         self._dispatch_cv = threading.Condition()
         self._dispatch_frames = [_DispatchFrame(0)]
         self._completion_events = False
+        self._unconfirmed_reclamation: type[BaseException] | None = None
         self._completion_thread: threading.Thread | None = None
         self._completion_stop = False
         self._success_predecessor: Any | None = None
@@ -2347,7 +2362,11 @@ class DistributedWorker(Worker):
     def _configure_dispatch_frames(self) -> None:
         """Prebuild bounded Host resources before fork; never replicate model inputs."""
         backend_type = cast("type[Any]", type(self._w))
-        self._completion_events = all(
+        reclamation = getattr(sys.modules.get("simpler.worker"), "RunReclamationUnconfirmed", None)
+        self._unconfirmed_reclamation = (
+            reclamation if isinstance(reclamation, type) and issubclass(reclamation, BaseException) else None
+        )
+        self._completion_events = self._unconfirmed_reclamation is not None and all(
             callable(getattr(backend_type, name, None))
             for name in ("wait_any", "wake_wait_any", "cancel_wait_any")
         )
@@ -2377,26 +2396,36 @@ class DistributedWorker(Worker):
         # Host intermediates must exist before fork. Apply the declared minimum
         # device cost before duplicating them; actual mappings and free-memory
         # telemetry can reduce this upper bound again after initialization.
-        declared_costs: dict[int, int] = {}
-        for state in self._states.values():
-            plan = state.get("domain_plan")
-            if plan is None:
-                continue
-            for domain in plan.declarations:
-                for rank in domain.workers:
-                    declared_costs[rank] = (
-                        declared_costs.get(rank, 0) + domain.window_size + DOMAIN_CONTEXT_RESERVE_BYTES
-                    )
-        for cost in declared_costs.values():
-            capacity = min(capacity, 1 + DEVICE_DOMAIN_CACHE_LIMIT_BYTES // cost)
         if capacity < 1:
             raise RuntimeError("Simpler exposes no dispatch resource identities")
-        self._allocate_extra_dispatch_frames(capacity)
+        # A program's device windows can bound its own pre-fork Host
+        # copies. The shared Host frame directory must fit the largest
+        # eligible program, even when other programs can only use slot 0.
+        for state in self._states.values():
+            declared_costs: dict[int, int] = {}
+            plan = state.get("domain_plan")
+            if plan is not None:
+                for domain in plan.declarations:
+                    for rank in domain.workers:
+                        declared_costs[rank] = (
+                            declared_costs.get(rank, 0) + domain.window_size + DOMAIN_CONTEXT_RESERVE_BYTES
+                        )
+            largest_cost = max(declared_costs.values(), default=0)
+            state["host_frame_capacity"] = (
+                min(capacity, 1 + DEVICE_DOMAIN_CACHE_LIMIT_BYTES // largest_cost)
+                if largest_cost
+                else capacity
+            )
+        self._allocate_extra_dispatch_frames(
+            max((s["host_frame_capacity"] for s in self._states.values()), default=capacity)
+        )
 
     def _allocate_extra_dispatch_frames(self, capacity: int) -> None:
         for slot in range(1, capacity):
             self._dispatch_frames.append(_DispatchFrame(slot))
             for state in self._states.values():
+                if slot >= state.get("host_frame_capacity", capacity):
+                    continue
                 tensors: dict[str, Any] = {}
                 if state["alloc_fn"] is not None:
                     _call_alloc_intermediates(state["alloc_fn"], tensors, state["device_nums"])
@@ -2467,11 +2496,6 @@ class DistributedWorker(Worker):
 
         return provide
 
-    def _limit_dispatch_frames(self, capacity: int) -> None:
-        self._dispatch_frames = self._dispatch_frames[:capacity]
-        for state in self._states.values():
-            state["base_tensor_frames"] = state["base_tensor_frames"][:capacity]
-
     def _prewarm_domain_frame(self, state: dict[str, Any], slot: int) -> None:
         namespace = f"{state['persistent_id']}:frame{slot}"
 
@@ -2487,54 +2511,67 @@ class DistributedWorker(Worker):
         if self._active_dispatch_handles or self._accepting_dispatches:
             raise RuntimeError("Communication domain pools must be prewarmed before dispatch admission")
         states = [s for s in self._states.values() if s.get("domain_plan") is not None]
-        memory_before: dict[int, int] = {}
-        if states:
-            try:
-                memory_before = {
-                    rank: int(self._w.device_memory_info(rank).free_bytes)
-                    for rank in range(len(self.dc.device_ids))
-                }
-            except NotImplementedError:
-                # Simulators expose no physical-memory budget. Retain only the
-                # baseline copy rather than inventing free-memory telemetry.
-                self._limit_dispatch_frames(1)
+        if not states:
+            return
+
+        def available_device_bytes() -> dict[int, int]:
+            return {
+                rank: int(self._w.device_memory_info(rank).free_bytes)
+                for rank in range(len(self.dc.device_ids))
+            }
+
+        try:
+            memory_before = available_device_bytes()
+        except NotImplementedError:
+            # An unmeasured device budget grants only the baseline set.
+            memory_before = {}
+        costs: list[tuple[dict[str, Any], dict[int, int]]] = []
         for state in states:
             self._prewarm_domain_frame(state, 0)
-        if memory_before:
-            per_rank: dict[int, int] = {}
-            for state in states:
-                domains = self._persistent_domains_by_program[f"{state['persistent_id']}:frame0"]
-                for _spec, handle in domains.values():
-                    for rank, context in handle.contexts.items():
-                        # Reserve 2 MiB for each opaque context. This policy
-                        # allowance is separate from the measured window.
-                        per_rank[rank] = (
-                            per_rank.get(rank, 0)
-                            + int(context.actual_window_size)
-                            + DOMAIN_CONTEXT_RESERVE_BYTES
-                        )
-            capacity = len(self._dispatch_frames)
-            for rank, cost in per_rank.items():
-                info = self._w.device_memory_info(rank)
-                # The observed free-memory delta also includes domain contexts
-                # and allocator alignment. Concurrent external allocations can
-                # overestimate this cost; window mappings are a lower bound.
-                cost = max(cost, memory_before[rank] - int(info.free_bytes))
-                budget = min(
-                    DEVICE_DOMAIN_CACHE_LIMIT_BYTES, int(info.free_bytes) // FREE_MEMORY_CACHE_DIVISOR
-                )
-                if cost <= 0:
-                    raise RuntimeError("Communication domain has no accountable physical mapping")
-                capacity = min(capacity, 1 + budget // cost)
-                self._pool_budget[f"device_rank_{rank}_extra_bytes"] = budget
-                self._pool_budget[f"device_rank_{rank}_frame_bytes"] = cost
-            self._limit_dispatch_frames(capacity)
+            state["domain_pool_ids"] = (f"{state['persistent_id']}:frame0",)
+            if memory_before:
+                memory_after = available_device_bytes()
+                costs.append((state, self._domain_frame_costs(state, memory_before, memory_after)))
+                memory_before = memory_after
+
+        remaining = {
+            rank: min(DEVICE_DOMAIN_CACHE_LIMIT_BYTES, max(0, free) // FREE_MEMORY_CACHE_DIVISOR)
+            for rank, free in memory_before.items()
+        }
+        for rank, budget in remaining.items():
+            self._pool_budget[f"device_rank_{rank}_extra_bytes"] = budget
+        # Offer one extra slot per program per round. Charge every funded set
+        # to a shared per-rank budget without charging it to unrelated programs.
+        costs.sort(key=lambda item: max(item[1].values()))
+        for slot in range(1, len(self._dispatch_frames)):
+            for state, per_rank in costs:
+                if slot >= len(state["base_tensor_frames"]) or len(state["domain_pool_ids"]) != slot:
+                    continue
+                if any(remaining[rank] < cost for rank, cost in per_rank.items()):
+                    continue
+                self._prewarm_domain_frame(state, slot)
+                state["domain_pool_ids"] += (f"{state['persistent_id']}:frame{slot}",)
+                for rank, cost in per_rank.items():
+                    remaining[rank] -= cost
         for state in states:
-            for frame in self._dispatch_frames[1:]:
-                self._prewarm_domain_frame(state, frame.slot_id)
-            state["domain_pool_ids"] = tuple(
-                f"{state['persistent_id']}:frame{f.slot_id}" for f in self._dispatch_frames
-            )
+            state["base_tensor_frames"] = state["base_tensor_frames"][: len(state["domain_pool_ids"])]
+
+    def _domain_frame_costs(
+        self, state: dict[str, Any], memory_before: dict[int, int], memory_after: dict[int, int]
+    ) -> dict[int, int]:
+        program_id = state["persistent_id"]
+        per_rank: dict[int, int] = {}
+        for _spec, handle in self._persistent_domains_by_program[f"{program_id}:frame0"].values():
+            for rank, context in handle.contexts.items():
+                per_rank[rank] = (
+                    per_rank.get(rank, 0) + int(context.actual_window_size) + DOMAIN_CONTEXT_RESERVE_BYTES
+                )
+        if not per_rank:
+            raise RuntimeError("Communication domain has no accountable physical mapping")
+        for rank, cost in per_rank.items():
+            per_rank[rank] = max(cost, memory_before[rank] - memory_after[rank])
+            self._pool_budget[f"device_{program_id}_rank_{rank}_frame_bytes"] = per_rank[rank]
+        return per_rank
 
     def _start_completion_reaper(self) -> None:
         self._completion_thread = threading.Thread(
@@ -2579,8 +2616,9 @@ class DistributedWorker(Worker):
             )
         return runtime_name
 
-    def _acquire_dispatch_frame(self) -> tuple[_DispatchFrame, int]:
+    def _acquire_dispatch_frame(self, slot_count: int | None = None) -> tuple[_DispatchFrame, int]:
         """Select an idle frame or wait for retirement before preparing the dispatch."""
+        eligible = self._dispatch_frames[:slot_count]
         while True:
             with self._dispatch_cv:
                 self._raise_persistent_error()
@@ -2588,7 +2626,7 @@ class DistributedWorker(Worker):
                     raise RuntimeError("DistributedWorker.submit() called while the worker is closing")
                 if any(frame.abandoned for frame in self._dispatch_frames):
                     raise RuntimeError("DistributedWorker has an abandoned native run; close the worker")
-                frame = next((candidate for candidate in self._dispatch_frames if not candidate.in_use), None)
+                frame = next((candidate for candidate in eligible if not candidate.in_use), None)
                 if frame is not None:
                     if frame.cleanup:
                         raise RuntimeError(
@@ -2644,7 +2682,8 @@ class DistributedWorker(Worker):
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
                 frame.handle = None
-        self._release_unpublished_dispatch_frame(frame)
+        if not frame.abandoned:
+            self._release_unpublished_dispatch_frame(frame)
 
     def _accepted_native_handles(self) -> set[Any] | None:
         """Snapshot all accepted runs, including those retained for whole-worker teardown."""
@@ -2846,14 +2885,15 @@ class DistributedWorker(Worker):
                 raise RuntimeError("A pooled communication dispatch requires its owning frame")
             program_id = pool_ids[frame_slot]
         program_domains = domains_by_program.get(program_id)
-        if self._success_predecessor is not None:
-            if (pool_ids is None and state.get("domain_controls", True)) or (
-                self._reset_persistent_windows and program_domains
-            ):
-                # Unknown declarations and reset controls cannot safely prepare
-                # beside active device work. Keep this dependency fallback out
-                # of the resource-backed pool's nonblocking submission path.
-                self._success_predecessor.result()
+        predecessor = self._success_predecessor
+        if predecessor is not None and (
+            (pool_ids is None and state.get("domain_controls", True))
+            or (self._reset_persistent_windows and program_domains)
+        ):
+            # Settle the dependency before dynamic allocation or reset so the
+            # graph callback can use the ordinary device control path.
+            predecessor.result()
+            predecessor = None
         reset_buffers: dict[int, Any] = {}
 
         def release_reset_buffers() -> None:
@@ -2904,7 +2944,7 @@ class DistributedWorker(Worker):
             native = self._w.submit(
                 run_request,
                 *args,
-                success_predecessor=self._success_predecessor,
+                success_predecessor=predecessor,
                 completion_callback=completion_callback,
             )
             self._success_predecessor = native
@@ -2970,6 +3010,9 @@ class DistributedWorker(Worker):
         """Install or recover the native handle for one published frame."""
 
         def finalize(error: BaseException | None) -> None:
+            if self._unconfirmed_reclamation is not None and isinstance(error, self._unconfirmed_reclamation):
+                frame.abandoned = True
+                return
             self._run_dispatch_cleanup(frame.cleanup)
             if error is None and handle._postprocess is not None:
                 handle._postprocess()
@@ -2977,7 +3020,7 @@ class DistributedWorker(Worker):
         handle._native_finalizes = self._persistent and self._completion_events
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(
+            native = self._submit_prepared_native(
                 state,
                 tensors,
                 call_config,
@@ -2986,9 +3029,10 @@ class DistributedWorker(Worker):
                 frame_slot=frame.slot_id,
                 completion_callback=finalize if handle._native_finalizes else None,
             )
+            handle._install_native_handle(native)
         except BaseException as exc:
             if handle._native_handle is None:
-                handle._native_handle = self._recover_accepted_native_handle(accepted_before)
+                handle._install_native_handle(self._recover_accepted_native_handle(accepted_before))
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
@@ -3651,7 +3695,7 @@ class DistributedWorker(Worker):
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
 
-        frame, dispatch_id = self._acquire_dispatch_frame()
+        frame, dispatch_id = self._acquire_dispatch_frame(len(state["base_tensor_frames"]))
         call_config, capture_directory, two_pass_swimlane = self._prepare_dispatch_config(
             compiled, config, dispatch_id
         )
@@ -3702,7 +3746,7 @@ class DistributedWorker(Worker):
                 self._submit_native_dispatch(handle, frame, pass_state, tensors, pass_config)
                 return handle
             except BaseException:
-                if frame.handle is None and frame.in_use:
+                if frame.handle is None and frame.in_use and not frame.abandoned:
                     self._release_unpublished_dispatch_frame(frame)
                 raise
 
@@ -3872,11 +3916,21 @@ class DistributedWorker(Worker):
 
     def _close_native_worker(self, first_error: BaseException | None) -> BaseException | None:
         """Confirm teardown before dropping resources of an unfenced run."""
+        has_abandoned = any(frame.abandoned for frame in self._dispatch_frames)
         try:
-            self._w.close()
+            worker_type = cast("type[Any]", type(self._w))
+            close_with_proof: Callable[[Any], BaseException | None] | None = getattr(
+                worker_type, "_close_framework", None
+            )
+            if has_abandoned and callable(close_with_proof):
+                close_error = close_with_proof(self._w)
+                if close_error is not None:
+                    first_error = self._remember_close_error(first_error, close_error)
+            else:
+                self._w.close()
         except BaseException as exc:  # noqa: BLE001 - keep the first dispatch or teardown error
             first_error = self._remember_close_error(first_error, exc)
-            if any(frame.abandoned for frame in self._dispatch_frames):
+            if has_abandoned:
                 return first_error
         else:
             with self._domain_gate:

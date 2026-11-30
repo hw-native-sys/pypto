@@ -9,12 +9,14 @@
 
 """Resource contracts bind explicit promises; static warmup never runs a Host body."""
 
+import json
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from pypto.runtime._prebuilt import BINARY_MANIFEST, write_chip_binaries
 from pypto.runtime.communication_resources import (
     RESOURCE_CONTRACT_FILE,
     entry_has_control_effects,
@@ -48,8 +50,14 @@ def artifact(tmp_path):
     return root, host, SimpleNamespace(__name__="entry")
 
 
-def issue(root: Path, dependencies=()):
-    write_resource_contract(root, complete_resources=True, external_dependencies=dependencies, world_size=2)
+def issue(root: Path, dependencies=(), *, dispatch_scratch=False):
+    write_resource_contract(
+        root,
+        complete_resources=True,
+        external_dependencies=dependencies,
+        world_size=2,
+        dispatch_scratch=dispatch_scratch,
+    )
 
 
 def test_contract_requires_explicit_promise_and_final_binary(artifact):
@@ -70,6 +78,7 @@ def test_static_plan_never_executes_host_graph(artifact, monkeypatch):
     issue(root)
     plan = load_domain_plan(entry, host, 2)
     assert plan is not None
+    assert not plan.dispatch_scratch
     assert plan.declarations[0].workers == (0, 1)
     captures = []
 
@@ -160,3 +169,63 @@ def test_control_free_entry_is_distinguished_from_unknown_control_helpers(artifa
     assert not entry_has_control_effects(entry, host)
     host.write_text("def entry(orch):\n    unknown_helper(orch)\n")
     assert entry_has_control_effects(entry, host)
+
+
+@pytest.mark.parametrize("call", ["receiver.append(1)", "check_window_capacity(orch)"])
+def test_unknown_receiver_or_global_helper_is_not_control_free(artifact, call):
+    _root, host, entry = artifact
+    host.write_text(f"def entry(orch, receiver):\n    {call}\n")
+    assert entry_has_control_effects(entry, host)
+
+
+@pytest.mark.parametrize("literal", ["1", "2", "-1", "-2147483648"])
+def test_scratch_contract_accepts_signed_integer_literal_scalars(artifact, literal):
+    root, host, entry = artifact
+    host.write_text(HOST_SOURCE.replace("args.add_scalar(rank)", f"args.add_scalar({literal})"))
+    issue(root, dispatch_scratch=True)
+    plan = load_domain_plan(entry, host, 2)
+    assert plan is not None and plan.dispatch_scratch
+
+
+def test_legacy_completeness_manifest_cannot_opt_into_scratch(artifact):
+    root, host, entry = artifact
+    issue(root, dispatch_scratch=True)
+    manifest = host.parent / RESOURCE_CONTRACT_FILE
+    record = json.loads(manifest.read_text())
+    record["schema"] = 1
+    manifest.write_text(json.dumps(record))
+    plan = load_domain_plan(entry, host, 2)
+    assert plan is not None and not plan.dispatch_scratch
+
+
+@pytest.mark.parametrize("changed", ["binary_manifest.json", "next_levels/chip/prebuilt/kernel_0.bin"])
+def test_prebuilt_only_contract_binds_manifest_and_binary(artifact, changed):
+    root, host, entry = artifact
+    chip = root / "next_levels" / "chip"
+    (chip / "orchestration" / "chip.so").unlink()
+    (chip / "kernel_config.py").touch()
+    write_chip_binaries(
+        chip,
+        "a2a3",
+        {"function_name": "entry", "source": "orch.cpp"},
+        [({"func_id": 1}, b"final kernel")],
+        b"final host callable",
+        "host_build_graph",
+        {},
+    )
+    child_manifest = json.loads((chip / BINARY_MANIFEST).read_text())
+    (root / BINARY_MANIFEST).write_text(
+        json.dumps(
+            {
+                "schema": child_manifest["schema"],
+                "platform": "a2a3",
+                "chips": ["chip"],
+            }
+        )
+    )
+    issue(root, dispatch_scratch=True)
+    plan = load_domain_plan(entry, host, 2)
+    assert plan is not None and plan.dispatch_scratch
+    path = root / changed
+    path.write_bytes(path.read_bytes() + b" ")
+    assert load_domain_plan(entry, host, 2) is None
