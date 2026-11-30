@@ -43,6 +43,9 @@ std::string RegisterElement(DataType dtype) {
   if (dtype == DataType::FP16) return "f16";
   if (dtype == DataType::BF16) return "bf16";
   if (dtype == DataType::FP8E4M3FN) return "f8E4M3FN";
+  if (dtype == DataType::FP8E5M2) return "f8E5M2";
+  if (dtype == DataType::FP4E2M1X2) return "!pto.f4E2M1x2";
+  if (dtype == DataType::FP4E1M2X2) return "!pto.f4E1M2x2";
   return "f32";
 }
 
@@ -533,6 +536,20 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     auto name = NewNamedTemp(result->name_hint_);
     Emit(name + " = " + spec->emitter + " " + addr->second + "[" + offset + "] : " + ptr_type +
          ", index -> " + GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
+    BindVarToMlir(result, name);
+    return true;
+  }
+  if (ir::IsOp(call, "reg.convert") && ir::As<ir::RegType>(args[0]->GetType())->GetDType().IsPackedFp4()) {
+    // VMI vcvt preserves its element count. The native conversion row takes
+    // packed FP4 carriers to bf16x2; reinterpret the pair to ordinary BF16 lanes.
+    auto src = ir::As<ir::RegType>(args[0]->GetType());
+    auto pair_type = "!pto.vmi.vreg<" + std::to_string(src->GetShape()) + "x!pto.bf16x2>";
+    auto pair = NewNamedTemp("reg_fp4_pair");
+    auto name = NewNamedTemp(result->name_hint_);
+    Emit(pair + " = pto.vmi.vcvt " + GetExprAsCode(args[0]) + " : " + operand_type(args[0]) + " -> " +
+         pair_type);
+    Emit(name + " = pto.vmi.vinterpret_cast " + pair + " : " + pair_type + " -> " +
+         GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
     BindVarToMlir(result, name);
     return true;
   }

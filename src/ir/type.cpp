@@ -138,15 +138,18 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
   if (!tile_view || tile_view->compact != CompactMode::row_plus_one) return;
 
   const auto& view = *tile_view;
-  CHECK((!memory_space || *memory_space == MemorySpace::Vec) && dtype == DataType::FP8E4M3FN &&
-        view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
-      << "RowPlusOne requires an FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+  CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
+        (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16) && view.blayout == TileLayout::col_major &&
+        view.slayout == TileLayout::row_major && view.fractal == 512)
+      << "RowPlusOne requires a BF16 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
   CHECK(shape.size() == 2) << "RowPlusOne requires a static 2D tile shape";
   const auto rows = As<ConstInt>(shape[0]);
   const auto cols = As<ConstInt>(shape[1]);
+  // Every NZ panel spans 32 bytes per logical row (16 BF16 or 32 FP8 elements).
+  const int64_t panel_cols = 32 / dtype.GetByte();
   CHECK(rows && cols && rows->value_ > 0 && cols->value_ > 0 && rows->value_ % 16 == 0 &&
-        cols->value_ % 32 == 0)
-      << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by 32";
+        cols->value_ % panel_cols == 0)
+      << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by " << panel_cols;
   // The producer and split transfer must derive the same padded pitch.
   CHECK(view.valid_shape.empty()) << "RowPlusOne requires the full logical tile to be valid";
 }
