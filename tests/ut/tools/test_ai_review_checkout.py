@@ -180,6 +180,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
         "GITHUB_REPOSITORY_ID": "42",
         "GITHUB_RUN_ID": "111",
         "GITHUB_RUN_ATTEMPT": "2",
+        "GEMINI_JOB_DEADLINE": str(int(driver.time.time()) + job["timeout-minutes"] * 60),
         "PR_NUMBER": "12",
         "RUNNER_TEMP": str(tmp_path),
         "BASE_SHA": base,
@@ -346,10 +347,12 @@ except subprocess.CalledProcessError as error:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         ) as process:
+            stream = process.stdout
+            assert stream is not None
 
             def next_phase(expected):
-                assert select.select([process.stdout], [], [], 10)[0], expected
-                assert expected in process.stdout.readline().decode()
+                assert select.select([stream], [], [], 10)[0], expected
+                assert expected in stream.readline().decode()
 
             try:
                 next_phase("review waiting for ci.lock")
@@ -368,6 +371,17 @@ except subprocess.CalledProcessError as error:
     assert "private detail" not in output and "agy_started_at" not in output
 
 
+def test_gemini_does_not_launch_when_the_first_call_will_not_fit(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setenv("GEMINI_JOB_DEADLINE", str(1000 + 31 * 60 - 1))
+    monkeypatch.setattr(driver.time, "time", lambda: 1000)
+    with pytest.raises(driver.ReviewResultError, match="Insufficient Gemini job time for the first call"):
+        driver.run_review_turn(tmp_path, ["review-session"], "")
+    assert not (tmp_path / "attempt-1").exists()
+
+
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "expected_calls"),
     [
@@ -376,6 +390,7 @@ except subprocess.CalledProcessError as error:
         ("timeout", 3, 1),
         ("nonretryable", 3, 1),
         ("low_budget", 3, 1),
+        ("late_wakeup", 3, 1),
         ("no_summary", 3, 1),
         ("invalid_output", 0, 1),
         ("persistent", 3, 2),
@@ -390,10 +405,20 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
     monkeypatch.setenv("HOME", str(tmp_path))
     for key, value in (("GITHUB_REPOSITORY_ID", "42"), ("GITHUB_RUN_ID", "111"), ("GITHUB_RUN_ATTEMPT", "2")):
         monkeypatch.setenv(key, value)
-    monkeypatch.setenv("GEMINI_JOB_DEADLINE", "2400" if scenario == "low_budget" else "4000")
-    monkeypatch.setattr(driver.time, "time", lambda: 1000)
+    now = 1000
+    remaining = 31 * 60 if scenario == "low_budget" else 31 * 60 + 10
+    monkeypatch.setenv("GEMINI_JOB_DEADLINE", str(now + remaining))
+    monkeypatch.setattr(driver.time, "time", lambda: now)
     sleeps = []
-    monkeypatch.setattr(driver.time, "sleep", sleeps.append)
+
+    def sleep(delay):
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+        if scenario == "late_wakeup":
+            now += 1
+
+    monkeypatch.setattr(driver.time, "sleep", sleep)
     calls = []
     session = "12345678-1234-1234-1234-123456789abc"
     valid = {"verdict": "pass", "summary": "Reviewed.", "findings": []}
@@ -449,9 +474,11 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
         if exit_code:
             assert failure.value.returncode == exit_code
     assert len(calls) == expected_calls
-    assert sleeps == [10] * (expected_calls - 1)
+    assert sleeps == ([10] if expected_calls == 2 or scenario == "late_wakeup" else [])
     log = capsys.readouterr().err
     assert "private diagnostic" not in log
+    if scenario in {"low_budget", "late_wakeup"}:
+        assert "Insufficient Gemini job time for a second call" in log
     assert ("diagnostics unavailable" if scenario == "no_summary" else "UNAVAILABLE") in log
 
 

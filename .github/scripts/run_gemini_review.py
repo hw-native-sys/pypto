@@ -32,8 +32,9 @@ from publish_ai_review import GEMINI_MARKER, MAX_BYTES, parse_review, unique_obj
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 POLICY = Path(__file__).resolve().parents[1]
 PRINT_TIMEOUT = "20m"
-# Allow the host's 21-minute deadline and three minutes for verification and cleanup.
-MIN_RETRY_SECONDS = 24 * 60
+# Reserve 21m for the host, 6m40s for uploads and backoff, 2m for Docker cleanup,
+# and 1m20s for result verification and other overhead.
+MIN_CALL_MINUTES = 31
 RETRY_DELAY_SECONDS = 10
 AGY_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
 NATIVE_STATUSES = {"SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"}
@@ -341,6 +342,14 @@ def extract_result(path: Path, previous: str) -> tuple[str, str]:
 
 
 def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple[str, str]:
+    try:
+        latest_start = int(os.environ["GEMINI_JOB_DEADLINE"]) - MIN_CALL_MINUTES * 60
+    except (KeyError, ValueError):
+        raise ReviewResultError("Missing or invalid Gemini job deadline") from None
+    if time.time() > latest_start:
+        raise ReviewResultError(
+            f"Insufficient Gemini job time for the first call ({MIN_CALL_MINUTES} minutes required)"
+        )
     attempt = 1
     while True:
         results = workdir / f"attempt-{attempt}"
@@ -354,15 +363,19 @@ def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple
             service_failure = isinstance(error, (subprocess.CalledProcessError, UnsuccessfulTurn))
             if attempt == 2 or not retryable or not service_failure:
                 raise
-            deadline = int(os.environ.get("GEMINI_JOB_DEADLINE", "0"))
-            if deadline - time.time() < MIN_RETRY_SECONDS + RETRY_DELAY_SECONDS:
-                print("Insufficient Gemini job time for a second call", file=sys.stderr)
-                raise
-            print("Retrying a transient Gemini failure in 10 seconds", file=sys.stderr)
-            time.sleep(RETRY_DELAY_SECONDS)
-            if deadline - time.time() < MIN_RETRY_SECONDS:
-                raise
-            attempt += 1
+            if time.time() + RETRY_DELAY_SECONDS <= latest_start:
+                print(
+                    f"Retrying a transient Gemini failure in {RETRY_DELAY_SECONDS} seconds", file=sys.stderr
+                )
+                time.sleep(RETRY_DELAY_SECONDS)
+                if time.time() <= latest_start:
+                    attempt += 1
+                    continue
+            print(
+                f"Insufficient Gemini job time for a second call ({MIN_CALL_MINUTES} minutes required)",
+                file=sys.stderr,
+            )
+            raise
 
 
 def review(workdir: Path, model: str, effort: str) -> bool:

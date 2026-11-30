@@ -505,8 +505,10 @@ CI passes `--print-timeout 20m`. The host allows 21 minutes for that call and th
 50 minutes including checkout and the wait for the shared lock. On failure, the driver reads
 `~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
 and logs the exit status, timeout flag and recognized error codes with their retry flags.
-It retries once after 10 seconds only for an explicitly retryable failure with at least
-24 minutes left after that delay. A print timeout ends the review for this run.
+Each call requires at least 31 minutes left in the job, including 21 minutes for the host and
+10 minutes for result verification, upload retries and cleanup. For an explicitly retryable
+failure, the driver checks the budget before and after a 10-second wait and retries at most once.
+A print timeout ends the review for this run.
 
 The Actions log records when the driver waits for and acquires `ci.lock`, and when each
 host launcher call starts and exits. The exit line includes the status and elapsed time.
