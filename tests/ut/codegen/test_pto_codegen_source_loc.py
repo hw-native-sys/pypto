@@ -47,15 +47,19 @@ with open(_THIS_FILE) as _source:
 _LOC_RE = re.compile(r' loc\("((?:[^"\\]|\\.)*)":(\d+):(\d+)\)$')
 
 
-def _generate(program_cls, *, emit_source_loc: bool = True) -> str:
-    """Run the Default pipeline and PTO codegen over the first function."""
+def _lower_first_function(program_cls) -> ir.Program:
+    """Run the Default pipeline and return the first lowered function."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program_cls)
     funcs = list(optimized.functions.values())
     assert funcs, "Program has no functions"
-    single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
-    return codegen.PTOCodegen().generate(single, emit_source_loc=emit_source_loc)
+    return ir.Program([funcs[0]], funcs[0].name, optimized.span)
+
+
+def _generate(program_cls, *, emit_source_loc: bool = True) -> str:
+    """Run the Default pipeline and PTO codegen over the first function."""
+    return codegen.PTOCodegen().generate(_lower_first_function(program_cls), emit_source_loc=emit_source_loc)
 
 
 def _is_structural(line: str) -> bool:
@@ -191,15 +195,14 @@ class ControlFlowProg:
 class TestSourceLocEmission:
     """Every emitted operation carries a location naming this test file."""
 
-    def test_every_operation_carries_a_loc(self):
+    def test_elementwise_operation_locations(self):
+        """All locations name valid, precise source spans; constants stay unannotated."""
         mlir = _generate(ElementwiseProg)
         ops = [ln for ln in mlir.splitlines() if _is_operation(ln)]
         assert ops, f"no operations found in:\n{mlir}"
         missing = [ln.strip() for ln in ops if not _LOC_RE.search(ln)]
         assert not missing, f"operations without loc(): {missing}"
 
-    def test_loc_names_this_source_file(self):
-        mlir = _generate(ElementwiseProg)
         for line in mlir.splitlines():
             match = _LOC_RE.search(line)
             if match is None:
@@ -208,15 +211,8 @@ class TestSourceLocEmission:
             assert int(match.group(2)) > 0
             assert int(match.group(3)) > 0
 
-    def test_loc_names_the_statement_not_the_def_line(self):
-        """Regression guard for the statement-span fallback.
-
-        ``ConvertTensorToTileOps`` rebuilds these tile ops carrying the enclosing
-        function's span. Reading ``Call::span_`` alone would report the ``def``
-        line for every one of them; codegen must fall back to the statement span.
-        """
-        mlir = _generate(ElementwiseProg)
-
+        # ConvertTensorToTileOps rebuilds these tile ops carrying the enclosing
+        # function's span; codegen must fall back to the actual statement span.
         def loc_line_of(op_name: str) -> int:
             line = next(ln for ln in mlir.splitlines() if op_name in ln)
             match = _LOC_RE.search(line)
@@ -228,6 +224,16 @@ class TestSourceLocEmission:
         # Distinct statements must not collapse onto one line.
         assert loc_line_of("pto.tadd") != loc_line_of("pto.texp")
 
+        # arith.constant is deduplicated across uses, so no one span fits it.
+        constants = [ln for ln in mlir.splitlines() if "arith.constant" in ln]
+        assert constants, f"no constants section in:\n{mlir}"
+        assert not [ln.strip() for ln in constants if "loc(" in ln]
+
+        # Unknown/synthesized spans must never create bogus locations.
+        assert 'loc("":' not in mlir
+        assert not re.search(r"loc\(\"[^\"]*\":-?0*:", mlir)
+        assert ":-1:" not in mlir
+
     def test_structural_lines_carry_no_loc(self):
         """A brace or block label with a trailing loc(...) is a parse error."""
         mlir = _generate(ControlFlowProg)
@@ -235,13 +241,6 @@ class TestSourceLocEmission:
         assert any("scf.for" in ln for ln in structural), f"no scf.for region in:\n{mlir}"
         offenders = [ln.strip() for ln in structural if "loc(" in ln]
         assert not offenders, f"structural lines must not carry loc(): {offenders}"
-
-    def test_constants_carry_no_loc(self):
-        """arith.constant is deduplicated across uses, so no span fits it."""
-        mlir = _generate(ElementwiseProg)
-        constants = [ln for ln in mlir.splitlines() if "arith.constant" in ln]
-        assert constants, f"no constants section in:\n{mlir}"
-        assert not [ln.strip() for ln in constants if "loc(" in ln]
 
 
 class TestPrologueSpan:
@@ -333,8 +332,11 @@ class TestSourceLocDisabled:
 
     @pytest.mark.parametrize("program_cls", [ElementwiseProg, ControlFlowProg])
     def test_disabled_output_is_the_loc_stripped_output(self, program_cls):
-        with_loc = _generate(program_cls, emit_source_loc=True)
-        without_loc = _generate(program_cls, emit_source_loc=False)
+        # The location flag affects only emission, not the lowering pipeline.
+        # Generate both modes from the same IR with separate emitter instances.
+        optimized = _lower_first_function(program_cls)
+        with_loc = codegen.PTOCodegen().generate(optimized, emit_source_loc=True)
+        without_loc = codegen.PTOCodegen().generate(optimized, emit_source_loc=False)
         assert "loc(" not in without_loc
         stripped = "\n".join(_LOC_RE.sub("", ln) for ln in with_loc.splitlines())
         assert stripped == without_loc.rstrip("\n")
@@ -346,14 +348,6 @@ class TestUnknownSpan:
     def test_unknown_span_emits_no_loc(self):
         span = ir.Span.unknown()
         assert not span.is_valid() or not span.filename
-
-    def test_synthesized_ops_do_not_invent_a_location(self):
-        """Ops whose span is unknown are simply left unannotated."""
-        mlir = _generate(ElementwiseProg)
-        # A location is never emitted with an empty filename or a non-positive line.
-        assert 'loc("":' not in mlir
-        assert not re.search(r"loc\(\"[^\"]*\":-?0*:", mlir)
-        assert ":-1:" not in mlir
 
 
 class TestMultiLineStatements:

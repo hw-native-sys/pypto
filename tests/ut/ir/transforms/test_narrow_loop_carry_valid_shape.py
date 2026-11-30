@@ -285,7 +285,7 @@ _TENSOR_PREFIX = (
 )
 
 
-def _lower(kernel, stop_after="flatten_tile_nd_to_2d"):
+def _lower(kernel, stop_after="flatten_tile_nd_to_2d", *, after_pass=None):
     """Run the Default prefix up to and including @p stop_after.
 
     Every pass runs under the UT-wide ``BEFORE_AND_AFTER`` verification installed by
@@ -298,6 +298,8 @@ def _lower(kernel, stop_after="flatten_tile_nd_to_2d"):
     program = _jit_program(kernel)
     for name in _TENSOR_PREFIX:
         program = getattr(passes, name)()(program)
+        if after_pass is not None:
+            after_pass(name, program)
         if name == stop_after:
             break
     return program
@@ -421,10 +423,18 @@ def test_flatten_repairs_an_nd_seeded_carry():
     assert _tile_view(stored).slayout == ir.TileLayout.row_major
     assert stored.memory_space == ir.MemorySpace.Acc
 
+    # The narrowed seed is declared, not only stamped on the type. A later
+    # rededuction reads compact=True, and set_validshape inherits that mode.
+    compact_creates = [call for call in _calls(after, _TILE_CREATE_OP) if call.kwargs.get("compact")]
+    assert len(compact_creates) == 1, "the re-declared seed is the only compact tile.create"
+    assert compact_creates[0].kwargs.get("target_memory") == ir.MemorySpace.Acc
+    aliases = _calls(after, _TILE_SET_VALIDSHAPE_OP)
+    assert aliases, "the compact box is narrowed through tile.set_validshape"
+    assert any(_tile_view(alias.type).compact == ir.CompactMode.normal for alias in aliases)
 
-def test_ssa_reconciles_fresh_tensor_matmul_carry_valid_shape():
+
+def _assert_ssa_reconciles_fresh_tensor_matmul_carry_valid_shape(after):
     """The new tensor result view agrees across seed, branches and carry before lowering."""
-    after = _lower(create_tensor_seeded_acc_2d, stop_after="convert_to_ssa")
     carries = [arg for loop in _loops(after) for arg in loop.iter_args if isinstance(arg.type, ir.TensorType)]
     assert len(carries) == 1
     view = carries[0].type.tensor_view
@@ -434,7 +444,7 @@ def test_ssa_reconciles_fresh_tensor_matmul_carry_valid_shape():
     ir.assert_structural_equal(pl.parse(ir.python_print(after)), after)
 
 
-def test_convert_tensor_to_tile_ops_repairs_a_2d_seeded_carry():
+def test_ssa_and_convert_tensor_to_tile_ops_repair_a_2d_seeded_carry():
     """A 2D seed is narrowed one pass earlier, so it is repaired one pass earlier.
 
     ``tensor.matmul`` already propagates valid M/N, but the carry still inherits
@@ -442,7 +452,18 @@ def test_convert_tensor_to_tile_ops_repairs_a_2d_seeded_carry():
     narrowed Acc metadata. Stopping the prefix there pins that the repair happens
     in the same pass rather than several passes downstream.
     """
-    after = _lower(create_tensor_seeded_acc_2d, stop_after="convert_tensor_to_tile_ops")
+    checked_ssa = False
+
+    def verify_ssa(name, program):
+        nonlocal checked_ssa
+        if name == "convert_to_ssa":
+            _assert_ssa_reconciles_fresh_tensor_matmul_carry_valid_shape(program)
+            checked_ssa = True
+
+    after = _lower(
+        create_tensor_seeded_acc_2d, stop_after="convert_tensor_to_tile_ops", after_pass=verify_ssa
+    )
+    assert checked_ssa
     stored = _stored_tile_type(after)
 
     assert not _is_const(_valid_rows(stored), M_TILE)
@@ -508,25 +529,6 @@ def test_predicated_split_k_declines_unproven_initialization(options):
     assert stores
     assert all(_is_const(_valid_rows(store.args[0].type), 64) for store in stores)
     assert not [call for call in _calls(lowered, _TILE_CREATE_OP) if call.kwargs.get("compact")]
-
-
-def test_seed_is_redeclared_as_a_compact_narrowed_box():
-    """The narrowed seed is declared, not stamped: ``tile.create(compact=True)``.
-
-    A pass-applied type refinement is discarded the moment a later pass re-deduces the
-    call (``InferTileMemorySpace`` does), whereas the kwarg is re-read by the deducer.
-    ``tile.set_validshape`` then inherits the mode onto the narrowed view without
-    re-interpreting bytes it did not write.
-    """
-    after = _lower(create_tensor_seeded_acc)
-
-    compact_creates = [call for call in _calls(after, _TILE_CREATE_OP) if call.kwargs.get("compact")]
-    assert len(compact_creates) == 1, "the re-declared seed is the only compact tile.create"
-    assert compact_creates[0].kwargs.get("target_memory") == ir.MemorySpace.Acc
-
-    aliases = _calls(after, _TILE_SET_VALIDSHAPE_OP)
-    assert aliases, "the compact box is narrowed through tile.set_validshape"
-    assert any(_tile_view(alias.type).compact == ir.CompactMode.normal for alias in aliases)
 
 
 def test_a_repaired_carry_reaches_a_later_loops_carry():

@@ -266,37 +266,14 @@ class TestAutoTileMatmulL0KOnly:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Expected)
 
-    def test_plain_matmul_k_loop_keeps_one_acc_buffer(self):
-        """The generated fresh K-loop reaches memory planning on ONE L0C buffer.
-
-        This is the property the predicated body buys.  ``tile.matmul_acc``
-        declares ``set_output_reuses_input(0)``, so the ``tile.create`` seed,
-        the per-iteration result, the yield and the loop's ``return_var`` are
-        one Acc allocation by construction — no coalescing repair, and no
-        Acc->Acc ``tile.move`` (which no supported target can even emit).
-
-        Checked on both planners: PYPTO runs MemoryReuse, DSA_RP skips it and
-        leaves MaterializeSemanticAliases as the only aliasing step.
-        """
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat: pl.Tile[[16, 2048], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat
-                )
-                rhs_mat: pl.Tile[[2048, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat
-                )
-                c: pl.Tile[[16, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
+        # This same skinny GEMM also pins idempotence and the single Acc
+        # allocation through both memory planners; reuse its already-tiled IR.
+        with pytest.raises(ValueError, match="Structural mismatch"):
+            ir.assert_structural_equal(After, Before)
+        original = ir.serialize(After)
+        twice = passes.auto_tile_matmul_l0()(After)
+        ir.assert_structural_equal(twice, After)
+        assert ir.serialize(After) == original
 
         def assert_single_acc_buffer(after: ir.Program, planner: str) -> None:
             printed = ir.python_print(after)
@@ -312,7 +289,7 @@ class TestAutoTileMatmulL0KOnly:
                 f"Acc->Acc copy is not realizable:\n{printed}"
             )
 
-        tiled = passes.auto_tile_matmul_l0()(Before)
+        tiled = After
 
         with passes.PassContext([], passes.VerificationLevel.BASIC):
             pypto_after = passes.memory_reuse()(
@@ -682,42 +659,6 @@ class TestAutoTileMatmulL0KOnly:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Before)
 
-    def test_pass_idempotent(self):
-        """Running the pass twice produces the same result as running it once.
-
-        After the first rewrite, the only ``tile.matmul`` is inside the
-        K-loop's then-branch over slices of shape [16, 256] / [256, 64] which
-        are already L0-sized, so the second run sees a no-op.  We also assert
-        the first run *did* change the IR so a regression where the pass
-        becomes a no-op overall still fails the test."""
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat: pl.Tile[[16, 2048], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat
-                )
-                rhs_mat: pl.Tile[[2048, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat
-                )
-                c: pl.Tile[[16, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
-
-        once = passes.auto_tile_matmul_l0()(Before)
-        # First run must have rewritten — otherwise the idempotency check is
-        # vacuously true.
-        with pytest.raises(ValueError, match="Structural mismatch"):
-            ir.assert_structural_equal(once, Before)
-        twice = passes.auto_tile_matmul_l0()(once)
-        ir.assert_structural_equal(twice, once)
-
     def test_non_aligned_K_left_untouched(self):
         """Non-16-aligned K has no valid L0 K-tiling: any peeled tail or whole-K block
         would have non-16-aligned (non-fractal) tile cols that ptoas rejects, so the
@@ -794,35 +735,10 @@ class TestAutoTileMatmulL0KOnly:
         # covers the *remaining* full blocks, so K is still covered exactly once.
         assert printed.index("pl.tile.matmul_bias(") < printed.index("pl.pipeline("), printed
         assert "pl.pipeline(256, 2048, 256" in printed, printed
+        # The pinned A2/A3 ISA supports this FP32 Mat-to-Bias move.
         assert printed.count("pl.tile.move(bias_mat, target_memory=pl.Mem.Bias)") == 1
         assert "pl.tile.extract(bias_mat" not in printed
         _assert_ssa_valid(After, "test_matmul_bias_k_split_applies_bias_once")
-
-    def test_matmul_bias_a2a3_float_mat_bias_is_supported(self):
-        """The pinned A2/A3 ISA supports an FP32 Mat-to-Bias move."""
-        _backend.reset_for_testing()
-        _backend.set_backend_type(BackendType.Ascend910)
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                bias: pl.Tensor[[1, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat = pl.tile.load(lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat)
-                rhs_mat = pl.tile.load(rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat)
-                bias_mat = pl.tile.load(bias, [0, 0], [1, 64], target_memory=pl.Mem.Mat)
-                c = pl.tile.matmul_bias(lhs_mat, rhs_mat, bias_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
-
-        printed = ir.python_print(passes.auto_tile_matmul_l0()(Before))
-        assert "pl.tile.matmul_acc(" in printed
-        assert "pl.tile.move(bias_mat, target_memory=pl.Mem.Bias)" in printed
 
     def test_matmul_bias_a2a3_int_k_split_is_supported(self):
         """A2/A3 supports the INT32 Mat-to-Bias path used by INT8 matmul."""
@@ -4038,11 +3954,10 @@ class TestAutoTileMatmulL0FitsL0cCastFold:
 class TestAutoTileMatmulL0OperandKAlignment:
     """The chooser's K grid comes from the emitted L0 operand layouts."""
 
-    @pytest.mark.parametrize("dbc", [False, True])
     @pytest.mark.parametrize(
         "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
     )
-    def test_int8_padded_n_problem_keeps_legal_k(self, planner, dbc):
+    def test_int8_padded_n_problem_keeps_legal_k(self, planner):
         """The sweep's logical N=400 case formerly selected illegal k=48.
 
         This pass-only assertion isolates K alignment; correctness of the padded
@@ -4065,7 +3980,9 @@ class TestAutoTileMatmulL0OperandKAlignment:
                 acc = pl.tile.matmul(at, bt)
                 return pl.store(acc, [0, 0], out)
 
-        with passes.PassContext([], memory_planner=planner, enable_pypto_l0c_double_buffer=dbc):
+        # The legacy dbC flag is computationally disabled; dedicated tests
+        # below pin its on/off contract. The K-alignment test varies planner.
+        with passes.PassContext([], memory_planner=planner):
             after = passes.auto_tile_matmul_l0()(Before)
 
         class Matmuls(ir.IRVisitor):

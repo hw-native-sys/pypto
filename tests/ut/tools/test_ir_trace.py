@@ -350,8 +350,6 @@ def test_entry_points_preserve_main_exit_codes(command: list[str], tmp_path: Pat
     )
     output = tmp_path / "trace.html"
 
-    # Exercise each actual launcher: in-process SystemExit alone would not
-    # establish the installed console script's exit status and stderr.
     success = subprocess.run(
         [*command, str(dump), "--output", str(output)],
         check=False,
@@ -370,6 +368,7 @@ def test_entry_points_preserve_main_exit_codes(command: list[str], tmp_path: Pat
         capture_output=True,
         text=True,
     )
+
     assert success.returncode == 0
     assert output.read_text(encoding="utf-8").startswith("<!doctype html>")
     assert domain_error.returncode == 1

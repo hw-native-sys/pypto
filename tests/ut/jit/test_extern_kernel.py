@@ -879,13 +879,13 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
 
     generic = make_entry(False)
     complete = make_entry(True)
-    complete_program = complete.specialize()
-    ir.assert_structural_equal(generic.specialize(), complete_program)
     generated = tmp_path / "generated"
     compiled = complete.compile(
         config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated))
     )
-    ir.assert_structural_equal(compiled.program, complete_program)
+    # The real compilation retains its pre-pass input. Compare that program
+    # directly rather than specializing the complete declaration a second time.
+    ir.assert_structural_equal(compiled.program, generic.specialize())
     orchestration = (generated / "orchestration" / "entry.cpp").read_text()
     actual = re.findall(r"params_t\d+\.add_input\((\w+)\);", orchestration)
     assert actual == list(consumed), orchestration
@@ -1046,10 +1046,6 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
     buffers = {"first": first, "second": second}
     args = (first, second, *(torch.empty_like(buffers[name]) for name in returned))
     program = positional.specialize(*args)
-    # Positional and reversed keyword calls must bind the same buffers. Once
-    # the resulting IR is equal, compiling both would repeat the pipeline.
-    keyword_program = keyword.specialize(*args)
-    ir.assert_structural_equal(program, keyword_program)
     # A positional Out/InOut guess gives result0 the INT8 scratch buffer's
     # metadata. Equal-shaped outputs would hide this even when buffers are right.
     for i, name in enumerate(returned):
@@ -1058,7 +1054,9 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
         ir.assert_structural_equal(fn.params[0].type, expected[name])
         ir.assert_structural_equal(fn.params[0].type, fn.params[1].type)
     compiled = keyword.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
-    ir.assert_structural_equal(compiled.program, keyword_program)
+    # Positional and reversed keyword calls must bind the same buffers in the
+    # actual compilation input; do not specialize the keyword declaration twice.
+    ir.assert_structural_equal(compiled.program, program)
 
 
 @pytest.mark.parametrize(

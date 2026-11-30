@@ -121,8 +121,8 @@ def _run_default_pipeline(program: ir.Program) -> ir.Program:
     return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
 
 
-def test_cache_kwarg_reaches_the_end_of_the_pipeline():
-    """The declared tensor's GM read still carries ``cache`` after all 47 passes."""
+def test_declared_cache_policy_survives_pipeline_without_leaking():
+    """The declared tensor's GM read retains cache; other operands and carriers do not."""
     after = _run_default_pipeline(_demo_program(declare=True))
     loads = _loads_by_source(after)
 
@@ -132,16 +132,17 @@ def test_cache_kwarg_reaches_the_end_of_the_pipeline():
     assert b_loads, "the declared tensor is never loaded — the guard would pass vacuously"
     assert all(load.kwargs.get("cache") == _BYPASS for load in b_loads)
 
-
-def test_only_the_declared_tensor_is_annotated():
-    """The declaration names one tensor: the other operand's load stays plain."""
-    after = _run_default_pipeline(_demo_program(declare=True))
-    loads = _loads_by_source(after)
-
     undeclared = [name for name in loads if not name.startswith("b")]
     assert undeclared, "expected at least one load of an undeclared tensor"
     for name in undeclared:
         assert all("cache" not in load.kwargs for load in loads[name]), f"'{name}' was annotated"
+
+    # Both declaration carriers must be consumed. Later passes change the
+    # parameter list, so stale indices could silently name a different tensor.
+    for func in after.functions.values():
+        attrs = dict(func.attrs)
+        assert "cache_policy" not in attrs, f"stale param indices on '{func.name}'"
+        assert "cache_policy_vars" not in attrs, f"stale scope declaration on '{func.name}'"
 
 
 def test_undeclared_program_carries_no_cache_kwarg():
@@ -152,23 +153,6 @@ def test_undeclared_program_carries_no_cache_kwarg():
     assert loads, "expected the pipeline to emit loads"
     for calls in loads.values():
         assert all("cache" not in load.kwargs for load in calls)
-
-
-def test_no_carrier_attr_outlives_its_consumer():
-    """Both intermediate carriers are consumed: the scope attr at pass 8, the
-    param-index function attr at pass 10.
-
-    Param indices in particular must not survive — passes after 10 append to
-    param lists (InjectGMPipeBuffer, MaterializeDistTensorCtx) and prepend onto
-    them (MaterializeValidShapeSymbols), so a surviving index would silently
-    name the wrong tensor.
-    """
-    after = _run_default_pipeline(_demo_program(declare=True))
-
-    for func in after.functions.values():
-        attrs = dict(func.attrs)
-        assert "cache_policy" not in attrs, f"stale param indices on '{func.name}'"
-        assert "cache_policy_vars" not in attrs, f"stale scope declaration on '{func.name}'"
 
 
 if __name__ == "__main__":

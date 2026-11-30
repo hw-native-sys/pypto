@@ -707,14 +707,8 @@ class TestPtoasPlannerEmitsMultiBuffer:
         region = allocs[0].split("=")[0].strip()
         assert all(region in get for get in gets), f"every slot must come from {region}:\n{mlir}"
 
-    def test_rotating_slot_index_reaches_ptoas_as_an_index(self):
-        """The slot operand is the index itself, not the byte offset.
-
-        ptoas matches the slot's affine form (`iv % N`) to decide whether two
-        accesses can touch the same slot, and that is what earns the per-slot
-        event ids. Handing it a byte offset (`i % 2 * 16384`) would defeat it.
-        """
-        mlir = _codegen(RotatingSlot, passes.MemoryPlanner.PTOAS)
+        # PTOAS matches the affine slot index (`iv % N`) to derive per-slot
+        # event IDs, so the operand must not be scaled to a byte offset.
         _assert_logical_slot_index(mlir)
 
     def test_constant_slots_share_one_region(self):
@@ -725,6 +719,10 @@ class TestPtoasPlannerEmitsMultiBuffer:
         assert len(gets) == 2, f"expected one get per slot:\n{mlir}"
         slots = {get.split("[")[1].split("]")[0] for get in gets}
         assert len(slots) == 2, f"the two slots must be distinct:\n{mlir}"
+        # A slot handle is taken from the region, never allocated beside it.
+        get_handles = {get.split("=")[0].strip() for get in gets}
+        allocated = {ln.split("=")[0].strip() for ln in _lines(mlir, "pto.alloc_tile")}
+        assert not (get_handles & allocated), f"a slot handle must have exactly one definition:\n{mlir}"
 
     def test_complementary_writes_in_one_iteration_use_both_slots(self):
         mlir = _codegen(CoLiveSlotsInLoop, passes.MemoryPlanner.PTOAS)
@@ -780,13 +778,6 @@ class TestPtoasPlannerEmitsMultiBuffer:
         mlir = _codegen(SequentialSlotsInSiblingLoops, passes.MemoryPlanner.PTOAS)
         assert len(_lines(mlir, "pto.alloc_multi_tile")) == 1, mlir
         assert len(_lines(mlir, "pto.multi_tile_get")) == 2, mlir
-
-    def test_slot_tiles_take_no_alloc_tile(self):
-        """A slot is taken from the region, never allocated beside it."""
-        mlir = _codegen(ConstantSlots, passes.MemoryPlanner.PTOAS)
-        get_handles = {get.split("=")[0].strip() for get in _lines(mlir, "pto.multi_tile_get")}
-        allocated = {ln.split("=")[0].strip() for ln in _lines(mlir, "pto.alloc_tile")}
-        assert not (get_handles & allocated), f"a slot handle must have exactly one definition:\n{mlir}"
 
 
 class TestFallbacks:
@@ -1178,14 +1169,8 @@ class TestSlotGeometrySurvivesInitMemRef:
         )
         assert {off.value for off in offsets if isinstance(off, ir.ConstInt)} == {0, 64 * 64 * 4}
 
-    def test_resolved_slot_round_trips_through_the_printer(self):
-        """A post-InitMemRef dump reparses as the same slot, not a bare offset.
-
-        Structural equality compares the slot fields, so dropping them on the way
-        out would make the round trip report a MemRef mismatch — and codegen would
-        read the reparsed program as N unrelated allocations.
-        """
-        after = passes.init_mem_ref()(ConstantSlots)
+        # A post-InitMemRef dump must reparse as the same slots rather than
+        # N unrelated allocations; structural equality compares these fields.
         dumped = after.as_python()
         assert "slots=2" in dumped, f"the printed MemRef must carry its slot count:\n{dumped}"
         ir.assert_structural_equal(pl.parse_program(dumped), after)
@@ -1252,24 +1237,16 @@ class TestPipelineLowersToARegion:
     """``pl.pipeline`` reaches codegen as one region, not as F copies of the body."""
 
     def test_emits_one_region_sized_to_the_stage_count(self):
+        """One slotted region, raw index selection and one unreplicated body."""
         mlir = _codegen(PipelinedLoad, passes.MemoryPlanner.PTOAS)
         regions = _lines(mlir, "pto.alloc_multi_tile")
         assert len(regions) == 1, f"expected exactly one region:\n{mlir}"
         assert "count=2" in regions[0], regions[0]
 
-    def test_takes_one_slot_per_iteration(self):
-        """One `multi_tile_get` per iteration is the shape ptoas guards correctly."""
-        mlir = _codegen(PipelinedLoad, passes.MemoryPlanner.PTOAS)
+        # One get per iteration, using the logical slot rather than byte offset.
         assert len(_lines(mlir, "pto.multi_tile_get")) == 1, mlir
-
-    def test_slot_operand_is_the_affine_index_not_a_byte_offset(self):
-        """ptoas matches `i % 2` to earn the rotation its dynamic event ids."""
-        mlir = _codegen(PipelinedLoad, passes.MemoryPlanner.PTOAS)
         _assert_logical_slot_index(mlir)
 
-    def test_the_body_is_not_replicated(self):
-        """One load in the loop, and the loop still strides by its original step."""
-        mlir = _codegen(PipelinedLoad, passes.MemoryPlanner.PTOAS)
         # Two tloads total: the seed before the loop, and the one in the body.
         assert len(_lines(mlir, "pto.tload")) == 2, mlir
         loops = _lines(mlir, "scf.for")
@@ -1291,14 +1268,8 @@ class TestPipelineLowersToARegion:
         assert "count=2" in regions[0], regions[0]
         assert len(_lines(mlir, "pto.multi_tile_get")) == 1, mlir
 
-    def test_a_stepped_slot_is_the_counter_modulo_the_stage_count(self):
-        """The slot is a remainder over the *counter*, never over the raw iv.
-
-        ``i`` takes ``0/64/128/192`` here, so ``i % 2`` is ``0`` every time: the
-        same slot each iteration, and no ping-pong. The counter ``(i - start) / step``
-        is ``0, 1, 2, 3``, so the slot rotates ``0, 1, 0, 1``.
-        """
-        mlir = _codegen(SteppedPipelinedLoad, passes.MemoryPlanner.PTOAS)
+        # The slot must use the counter `(i - start) / step`, not the raw IV:
+        # `i % 2` is always zero for 0/64/128/192, while the counter rotates.
         get = _lines(mlir, "pto.multi_tile_get")[0]
         slot_ssa = get.split("[")[1].split("]")[0]
         definition = next(
@@ -1321,9 +1292,7 @@ class TestPipelineLowersToARegion:
             f"the slot operand must not be scaled to a byte offset: {definition}"
         )
 
-    def test_a_stepped_loop_keeps_its_own_step(self):
-        """One body, and the loop still strides by the user's step."""
-        mlir = _codegen(SteppedPipelinedLoad, passes.MemoryPlanner.PTOAS)
+        # One body, and the loop must still stride by the user's step.
         loops = _lines(mlir, "scf.for")
         assert len(loops) == 1, mlir
         assert "step %c64_index" in loops[0], f"a slotted loop keeps its step:\n{loops[0]}"

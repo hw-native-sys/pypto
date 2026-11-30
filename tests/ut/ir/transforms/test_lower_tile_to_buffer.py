@@ -75,10 +75,7 @@ def _lower(planner, enabled=True, program=StraightLine):
     return result, manager.get_pass_names()
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
-def test_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(planner):
-    original = ir.serialize(StraightLine)
-    result, names = _lower(planner)
+def _assert_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(result, names, planner, original):
     assert names[-1] == "LowerTileToBuffer"
     assert names.index("VerifyTileStorage") < names.index("LowerTileToBuffer")
     if planner != passes.MemoryPlanner.PTOAS:
@@ -118,7 +115,15 @@ def test_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(planner
 def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(
     tmp_path, planner, native_ptoas
 ):
-    result, _ = _lower(planner)
+    original = ir.serialize(StraightLine) if not native_ptoas else None
+    result, names = _lower(planner)
+    if not native_ptoas:
+        assert original is not None
+        immutable = ir.serialize(result)
+        _assert_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(
+            result, names, planner, original
+        )
+        assert ir.serialize(result) == immutable
     calls = _BufferCalls(result)
     text = codegen.PTOCodegen().generate(result, emit_tile_addr=False, emit_source_loc=False)
     assert text.count(" = pto.alloc_tile ") == len(calls.allocations)
@@ -241,11 +246,9 @@ class _Branches:
         self.yields = [body for branch in self.branches for body in (branch.then_body, branch.else_body)]
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
-@pytest.mark.parametrize("program", [MixedBranch, NestedBranch], ids=["mixed", "nested"])
-def test_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(planner, program):
-    before = ir.serialize(program)
-    result, _ = _lower(planner, program=program)
+def _assert_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(
+    result, planner, program, before
+):
     _BufferCalls(result)
     regions = _Branches(result)
     assert len(regions.branches) == (1 if program is MixedBranch else 2)
@@ -277,7 +280,15 @@ def test_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(pla
 def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(
     tmp_path, planner, program, native_ptoas
 ):
+    before = ir.serialize(program) if not native_ptoas else None
     result, _ = _lower(planner, program=program)
+    if not native_ptoas:
+        assert before is not None
+        immutable = ir.serialize(result)
+        _assert_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(
+            result, planner, program, before
+        )
+        assert ir.serialize(result) == immutable
     calls = _BufferCalls(result)
     counts = Counter(call.op.name for call in calls.calls)
     text = codegen.PTOCodegen().generate(result, emit_source_loc=False)

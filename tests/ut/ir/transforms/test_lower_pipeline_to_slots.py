@@ -230,36 +230,23 @@ class TestGating:
         assert len(_pipeline_loops(after)) == 1, "the loop must stay Pipeline for LowerPipelineLoops"
         assert "pipeline_origins" not in after.as_python()
 
-    def test_ptoas_planner_slots_the_load_and_demotes_the_loop(self):
-        """Under PTOAS the load takes a slot and the loop stops being a Pipeline."""
-        after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
-        assert set(_slotted_memrefs(after)) == {"t"}
-        assert _pipeline_loops(after) == [], "a slotted loop carries its ping-pong in the slots"
-        assert "pipeline_origins" not in after.as_python(), "PTOAS does not enter PyPTO memory reuse"
-
-    def test_body_is_not_replicated(self):
-        """One body, not F copies — the whole point of the transform."""
+    def test_ptoas_single_load_slot_contract(self):
+        """PTOAS demotes the loop, keeps one body and binds its load to a pinned i % 2 slot."""
         before_loads = _load_count(SingleLoad)
         after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
-        assert _load_count(after) == before_loads
-
-
-class TestBinding:
-    """The slot geometry written onto the tile's TileType."""
-
-    def test_slot_count_pinning_and_load_only_binding(self):
-        after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
         slots = _slotted_memrefs(after)
+        assert set(slots) == {"t"}
+        assert _pipeline_loops(after) == [], "a slotted loop carries its ping-pong in the slots"
+        assert "pipeline_origins" not in after.as_python(), "PTOAS does not enter PyPTO memory reuse"
+        assert _load_count(after) == before_loads
         assert slots["t"].slot_count_ == 2
         # Pin the declaration so InitMemRef treats it as the author's allocation.
         assert slots["t"].is_pinned_
         # Only load buffers need per-stage privacy; slotting all compute tiles overflows.
         assert "e" not in slots
 
-    def test_slot_index_is_the_induction_variable_modulo_the_stage_count(self):
-        """ptoas matches the index's affine form, so it must be literally ``i % 2``."""
-        after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
-        index = _slotted_memrefs(after)["t"].slot_index_
+        # ptoas matches the index's affine form, so it must be literally i % 2.
+        index = slots["t"].slot_index_
         assert index is not None
         assert isinstance(index, ir.FloorMod)
         dividend = index.left
@@ -272,6 +259,13 @@ class TestBinding:
         divisor = index.right
         assert isinstance(divisor, ir.ConstInt), f"the modulus must be a literal, got {divisor}"
         assert divisor.value == 2
+
+        reparsed = pl.parse_program(after.as_python())
+        ir.assert_structural_equal(reparsed, after)
+
+
+class TestBinding:
+    """The slot geometry written onto the tile's TileType."""
 
     def test_load_addressed_through_a_loop_carried_iter_arg_takes_a_slot(self):
         """``off`` is a loop-carried IterArg, so this load reads different data every
@@ -298,12 +292,6 @@ class TestBinding:
 
         after = _run_to_slots(Before, passes.MemoryPlanner.PTOAS)
         assert set(_slotted_memrefs(after)) == {"carried_load", "good"}
-
-    def test_survives_print_parse_roundtrip(self):
-        """A slotted dump must reparse as the same slot."""
-        after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
-        reparsed = pl.parse_program(after.as_python())
-        ir.assert_structural_equal(reparsed, after)
 
 
 # (start, stop, step, stage, expected slot per iteration)

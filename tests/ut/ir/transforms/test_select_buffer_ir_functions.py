@@ -87,6 +87,13 @@ def _kernel(program: ir.Program) -> ir.Function:
     return function
 
 
+def _assert_scalar_conversion_in_debug(kernel):
+    a = torch.linspace(-1, 1, 512).reshape(16, 32)
+    out = torch.empty_like(a)
+    kernel(a, a, 2, out)
+    torch.testing.assert_close(out, a * 2)
+
+
 # An omitted enable_buffer_ir argument and explicit True configure the same
 # PassContext. MixedRollout tests both spellings for every planner; the recipe
 # matrix only needs the default Buffer path and the distinct disabled path.
@@ -122,6 +129,10 @@ def test_default_recipes_select_emit_roundtrip_and_execute(planner, enabled, ope
     exec(torch_codegen(program), namespace)  # noqa: S102
     namespace["kernel"](a, b, scalar, out)
     torch.testing.assert_close(out, expected)
+    if operation == "muls":
+        # The FP32 scalar conversion case uses precisely this default recipe;
+        # replay its independent numeric inputs without recompiling the kernel.
+        _assert_scalar_conversion_in_debug(namespace["kernel"])
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
@@ -199,16 +210,13 @@ def test_arithmetic_dtype_contract_is_narrower_than_transfer(planner, dtype, ope
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-@pytest.mark.parametrize("scalar_dtype", ["INT32", "INT64", "INDEX", "FP16", "BF16", "FP32"])
+@pytest.mark.parametrize("scalar_dtype", ["INT32", "INT64", "INDEX", "FP16", "BF16"])
 def test_element_scalar_conversion_runs_in_debug(planner, scalar_dtype):
     program = _lower(_program("muls", scalar_dtype=scalar_dtype), planner)
     assert _kernel(program).ir_stage == ir.FunctionIRStage.Buffer
-    a = torch.linspace(-1, 1, 512).reshape(16, 32)
-    out = torch.empty_like(a)
     namespace = {}
     exec(torch_codegen(program), namespace)  # noqa: S102
-    namespace["kernel"](a, a, 2, out)
-    torch.testing.assert_close(out, a * 2)
+    _assert_scalar_conversion_in_debug(namespace["kernel"])
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -1345,7 +1353,7 @@ class RemainingViews:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("dtype,scale", [("FP16", 16), ("FP32", 8)])
-@pytest.mark.parametrize("kind", ["slice_valid", "slice_drop", "assemble"])
+@pytest.mark.parametrize("kind", ["slice_valid", "assemble"])
 @pytest.mark.parametrize("offset_kind", ["raw", "aligned", "misaligned", "constant"])
 def test_window_selection_proves_byte_alignment(planner, dtype, scale, kind, offset_kind):
     offset = {
@@ -1358,9 +1366,8 @@ def test_window_selection_proves_byte_alignment(planner, dtype, scale, kind, off
         body = f"""window = pl.tile.slice(whole, [16, 32], [0, 0])
         value = pl.tile.assemble(whole, window, [row, {offset}])"""
     else:
-        drop = ", drop_dims=[]" if kind == "slice_drop" else ""
-        body = f"value = pl.tile.slice(whole, [16, 32], [row, {offset}], valid_shape=[16, cols]{drop})"
-    program = pl.parse_program(f"""
+        body = f"value = pl.tile.slice(whole, [16, 32], [row, {offset}], valid_shape=[16, cols])"
+    source = f"""
 @pl.program
 class WindowAlignment:
     @pl.function(type=pl.FunctionType.InCore)
@@ -1372,7 +1379,15 @@ class WindowAlignment:
         whole = pl.load(x, [0, 0], [64, 64])
         {body}
         return pl.store(value, [0, 0], out)
-""")
+"""
+    program = pl.parse_program(source)
+    if kind == "slice_valid":
+        # Empty drop_dims and its omission produce exactly the same IR; test
+        # both parser spellings, but run the alignment pipeline only once.
+        explicit_empty = pl.parse_program(
+            source.replace("valid_shape=[16, cols])", "valid_shape=[16, cols], drop_dims=[])")
+        )
+        ir.assert_structural_equal(program, explicit_empty)
     expected = ir.FunctionIRStage.Buffer if offset_kind == "aligned" else ir.FunctionIRStage.Functional
     assert _kernel(_lower(program, planner)).ir_stage == expected
 

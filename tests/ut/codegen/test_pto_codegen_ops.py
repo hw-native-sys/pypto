@@ -5613,6 +5613,9 @@ class TestColReductionCodegen:
         mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
         assert "isBinary = true" in mlir, f"Expected isBinary = true in codegen output:\n{mlir}"
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
+        assert "isBinary = true" in tcolsum_line, tcolsum_line
 
     def test_a5_binary_col_sum_rejects_dynamic_valid_shape(self):
         @pl.program
