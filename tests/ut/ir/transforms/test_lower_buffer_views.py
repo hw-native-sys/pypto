@@ -186,13 +186,8 @@ class ReshapedLoad:
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
-    "planned,dtype_name,native_ptoas",
-    [(False, dtype, False) for dtype in ("FP16", "BF16", "FP32", "INT32")]
-    + [(True, "FP32", False)]
-    # The raw byte-storage native tests exercise every dtype, address mode
-    # and offset. Retain representative generated reshape programs here.
-    + [pytest.param(planned, "FP32", True, marks=pytest.mark.ptoas_compile) for planned in (False, True)],
-    indirect=["native_ptoas"],
+    "planned,dtype_name",
+    [(False, dtype) for dtype in ("FP16", "BF16", "FP32", "INT32")] + [(True, "FP32")],
 )
 def test_automatic_views_compile_without_new_allocations_or_data_copies(
     tmp_path: Path,
@@ -307,26 +302,8 @@ def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addresse
     return text
 
 
-@pytest.mark.parametrize(
-    "ascend_backend,planner,native_ptoas",
-    [
-        (backend, planner, False)
-        for backend in (BackendType.Ascend910, BackendType.Ascend950)
-        for planner in _PLANNERS
-    ]
-    + [
-        # The public slice/assemble ST covers A2/A3 with PYPTO and PTOAS.
-        # Retain the low-level DSA_RP case and explicit A5 Buffer lowering.
-        pytest.param(
-            BackendType.Ascend910, passes.MemoryPlanner.DSA_RP, True, marks=pytest.mark.ptoas_compile
-        ),
-        *[
-            pytest.param(BackendType.Ascend950, planner, True, marks=pytest.mark.ptoas_compile)
-            for planner in _PLANNERS
-        ],
-    ],
-    indirect=["ascend_backend", "native_ptoas"],
-)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
 def test_slice_and_assemble_become_use_site_windows(
     tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, native_ptoas: bool
 ) -> None:

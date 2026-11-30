@@ -4061,9 +4061,7 @@ def test_jit_while_graph_capture_becomes_taskid_carry(iterations):
         chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
 
 
-# The zero-trip graph (1, 0) is exercised end to end by the ST
-# test_zero_trip_graph_capture_keeps_latest_dependency in test_graph_execution.py.
-@pytest.mark.parametrize("setup_iterations,graph_iterations", [(0, 4), (1, 4)])
+@pytest.mark.parametrize("setup_iterations,graph_iterations", [(0, 4), (1, 0), (1, 4)])
 def test_jit_independent_capture_compiles_across_empty_sibling_loops(setup_iterations, graph_iterations):
     """A fresh nonempty capture must not require a previous loop to execute."""
 

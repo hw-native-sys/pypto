@@ -12,20 +12,23 @@
 import pytest
 
 
+@pytest.mark.parametrize("route", ["statement", "dynamic"])
 @pytest.mark.parametrize("optimize", ["0", "1", "2"])
 def test_optional_runtime_guard_records_all_caught_imports(
-    run_without_optional_runtime, monkeypatch, optimize
+    run_without_optional_runtime, monkeypatch, optimize, route
 ):
     """The guard must record every blocked root even when ImportError is swallowed."""
     modules = ["torch_npu", "simpler", "simpler_setup", "_task_interface", "pypto._torch_npu"]
     monkeypatch.setenv("PYTHONOPTIMIZE", optimize)
-    # Exercise the complete blocked-root list in each optimization mode without
-    # starting a separate interpreter (and importing PyPTO) for every root.
+    # Exercise the complete blocked-root list independently through each import
+    # API and optimization mode. A non-fatal import must still be recorded, so
+    # catching an ImportError allows us to check every root in one interpreter.
+    import_source = "exec(f'import {module}')" if route == "statement" else "importlib.import_module(module)"
     result = run_without_optional_runtime(f"""
 import importlib
 for module in {modules!r}:
     try:
-        importlib.import_module(module)
+        {import_source}
     except ImportError:
         pass
 """)
@@ -34,21 +37,16 @@ for module in {modules!r}:
 
 
 @pytest.mark.parametrize("route", ["statement", "dynamic"])
+@pytest.mark.parametrize("optimize", ["0", "1", "2"])
 @pytest.mark.parametrize(
-    "module,optimize",
-    [
-        ("torch_npu", "0"),
-        ("torch_npu", "1"),
-        ("torch_npu", "2"),
-        ("pypto._torch_npu", "0"),
-    ],
+    "module", ["torch_npu", "simpler", "simpler_setup", "_task_interface", "pypto._torch_npu"]
 )
 def test_optional_runtime_import_attempt_is_detected(
     run_without_optional_runtime, monkeypatch, module, route, optimize
 ):
-    """Uncaught imports fail through both Python import APIs, for root and dotted names."""
-    # The optimization-level behavior is independent of the requested module:
-    # the explicit guard checks run for all roots in the caught-import test above.
+    """Every blocked module fails through both uncaught Python import APIs."""
+    # Unlike the caught-import batch, each of these exercises a fresh
+    # interpreter's uncaught-exception finalizer for the specific module.
     monkeypatch.setenv("PYTHONOPTIMIZE", optimize)
     source = (
         f"import {module}"
@@ -57,8 +55,7 @@ def test_optional_runtime_import_attempt_is_detected(
     )
     result = run_without_optional_runtime(source)
     assert result.returncode != 0
-    assert "Optional runtime imports attempted:" in result.stderr
-    assert module in result.stderr
+    assert f"Optional runtime imports attempted: {[module]!r}" in result.stderr
 
 
 def test_optional_runtime_guard_allows_program_configuration(run_without_optional_runtime):

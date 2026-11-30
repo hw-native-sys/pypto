@@ -879,9 +879,13 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
 
     generic = make_entry(False)
     complete = make_entry(True)
-    ir.assert_structural_equal(generic.specialize(), complete.specialize())
+    complete_program = complete.specialize()
+    ir.assert_structural_equal(generic.specialize(), complete_program)
     generated = tmp_path / "generated"
-    complete.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    compiled = complete.compile(
+        config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated))
+    )
+    ir.assert_structural_equal(compiled.program, complete_program)
     orchestration = (generated / "orchestration" / "entry.cpp").read_text()
     actual = re.findall(r"params_t\d+\.add_input\((\w+)\);", orchestration)
     assert actual == list(consumed), orchestration
@@ -1044,7 +1048,8 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
     program = positional.specialize(*args)
     # Positional and reversed keyword calls must bind the same buffers. Once
     # the resulting IR is equal, compiling both would repeat the pipeline.
-    ir.assert_structural_equal(program, keyword.specialize(*args))
+    keyword_program = keyword.specialize(*args)
+    ir.assert_structural_equal(program, keyword_program)
     # A positional Out/InOut guess gives result0 the INT8 scratch buffer's
     # metadata. Equal-shaped outputs would hide this even when buffers are right.
     for i, name in enumerate(returned):
@@ -1052,7 +1057,8 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
         assert fn is not None
         ir.assert_structural_equal(fn.params[0].type, expected[name])
         ir.assert_structural_equal(fn.params[0].type, fn.params[1].type)
-    keyword.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+    compiled = keyword.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+    ir.assert_structural_equal(compiled.program, keyword_program)
 
 
 @pytest.mark.parametrize(

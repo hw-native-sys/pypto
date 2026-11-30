@@ -115,7 +115,9 @@ def test_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(planner
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(planner):
+def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(
+    tmp_path, planner, native_ptoas
+):
     result, _ = _lower(planner)
     calls = _BufferCalls(result)
     text = codegen.PTOCodegen().generate(result, emit_tile_addr=False, emit_source_loc=False)
@@ -125,6 +127,13 @@ def test_lowered_public_program_emits_native_ops_without_codegen_storage_recover
     assert text.count("pto.tadd ins(") == 1
     assert text.count("pto.tmul ins(") == 1
     assert (" addr = " in text) == (planner != passes.MemoryPlanner.PTOAS)
+    if native_ptoas:
+        source = tmp_path / "lowered.pto"
+        output = tmp_path / "lowered.cpp"
+        source.write_text(text)
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
+        assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -507,17 +516,7 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     assert ir.serialize(program) == before
 
 
-@pytest.mark.parametrize(
-    "ascend_backend,native_ptoas",
-    [
-        (BackendType.Ascend910, False),
-        (BackendType.Ascend950, False),
-        # The default typed-transfer and arithmetic STs assemble on A2/A3
-        # under all planners. Explicit A5 Buffer recipes still need PTOAS.
-        pytest.param(BackendType.Ascend950, True, marks=pytest.mark.ptoas_compile),
-    ],
-    indirect=True,
-)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
     "dtype_name,mlir_type,operation",
@@ -714,7 +713,9 @@ def test_selected_kernel_failure_is_not_retried_as_tile():
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_default_rollout_selects_expected_stage_on_each_backend(ascend_backend, planner):
+def test_default_rollout_selects_expected_stage_on_each_backend(
+    tmp_path, ascend_backend, planner, native_ptoas
+):
     with passes.PassContext([], memory_planner=planner):
         result = PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
     function = result.get_function("kernel")
@@ -725,6 +726,15 @@ def test_default_rollout_selects_expected_stage_on_each_backend(ascend_backend, 
     )
     assert function is not None and function.ir_stage == expected
     assert function.attrs["buffer_ir_selected"] == (ascend_backend == BackendType.Ascend910)
+    if native_ptoas:
+        source, output = tmp_path / "default.pto", tmp_path / "default.cpp"
+        source.write_text(
+            codegen.PTOCodegen().generate(result, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        )
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
+        _run_ptoas(str(source), str(output), [f"--pto-level={level}", f"--pto-arch={arch}"])
+        assert output.is_file()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)

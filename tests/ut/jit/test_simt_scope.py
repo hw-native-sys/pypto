@@ -17,7 +17,6 @@ import runpy
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pypto.language as pl
 import pytest
@@ -915,6 +914,7 @@ def test_public_strided_simt_compile(tmp_path, dims):
         backend.reset_for_testing()
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     "script",
     [
@@ -926,26 +926,22 @@ def test_public_strided_simt_compile(tmp_path, dims):
     ],
 )
 def test_public_simt_examples_compile_without_device(script, monkeypatch, capsys):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
     example = Path(__file__).resolve().parents[3] / "examples/a5" / script
 
     def reject_execution(*args, **kwargs):
         raise AssertionError("Bare example invocation must compile without loading or executing on a device")
 
-    # The examples CI sweep compiles these same bare invocations with PTOAS.
-    # Here only exercise the CLI contract: request compilation, never load or
-    # run the returned program, and explain how to opt in to execution.
-    compiled = MagicMock(spec=CompiledProgram, side_effect=reject_execution)
-    compiled.load.side_effect = reject_execution
-    compile_kernel = MagicMock(return_value=compiled)
+    # The examples CI sweep executes these same bare invocations with PTOAS,
+    # but cannot distinguish artifact preparation from device access. Keep the
+    # actual compile path while explicitly forbidding loading or dispatch.
     monkeypatch.setattr(sys, "argv", [str(example)])
-    monkeypatch.setattr(decorator.JITFunction, "compile", compile_kernel)
+    monkeypatch.setattr(CompiledProgram, "load", reject_execution)
+    monkeypatch.setattr(CompiledProgram, "__call__", reject_execution)
     backend.reset_for_testing()
     try:
         runpy.run_path(str(example), run_name="__main__")
-        compile_kernel.assert_called_once()
-        config = compile_kernel.call_args.kwargs["config"]
-        assert config.backend_type == backend.BackendType.Ascend950
-        assert config.execution_mode == ExecutionMode.ONBOARD
         assert "compiled; pass --device" in capsys.readouterr().out
     finally:
         backend.reset_for_testing()

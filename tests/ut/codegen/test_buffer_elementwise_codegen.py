@@ -488,29 +488,11 @@ def test_reciprocal_allows_independent_explicit_destinations(addressed):
     assert "pto.tmov" not in text
 
 
-@pytest.mark.parametrize(
-    "ascend_backend,planner,suffix,native",
-    [
-        pytest.param(
-            backend_type,
-            planner,
-            suffix,
-            native,
-            marks=pytest.mark.ptoas_compile if native else (),
-            id=f"{backend_type.name}-{planner.name}-{suffix}",
-        )
-        for backend_idx, backend_type in enumerate(_BACKENDS)
-        for planner_idx, planner in enumerate(_PLANNERS)
-        for suffix_idx, suffix in enumerate(("get_block_idx", "get_block_num", "get_subblock_idx"))
-        # Every backend/planner reaches actual PTOAS and all query runtime
-        # ABI entries are checked. The full IR contract still runs in UT.
-        for native in (suffix_idx == (backend_idx + planner_idx) % 3,)
-    ],
-    indirect=["ascend_backend"],
-)
-def test_spmd_queries_use_buffer_value_contract_and_runtime_abi(
-    ascend_backend, planner, suffix, native, tmp_path
-):
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("suffix", ["get_block_idx", "get_block_num", "get_subblock_idx"])
+def test_spmd_queries_use_buffer_value_contract_and_runtime_abi(ascend_backend, planner, suffix, tmp_path):
     program = pl.parse_program(f"""
 @pl.program
 class SpmdQuery:
@@ -537,8 +519,8 @@ class SpmdQuery:
     assert f"{parameter}: i32" in text
     assert f"arith.index_cast {parameter} : i32 to index" in text
     assert f"pto.{suffix}" not in text
-    if not native or find_ptoas_binary() is None:
-        return
+    if find_ptoas_binary() is None:
+        return  # The IR assertions above do not require PTOAS.
     source, output = tmp_path / "query.pto", tmp_path / "query.cpp"
     source.write_text(text)
     level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"

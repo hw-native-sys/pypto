@@ -25,11 +25,9 @@ pytestmark = pytest.mark.usefixtures("ascend_backend")
 _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
 _ROWS = (("min", "add"), ("prod", "mul"), ("sum", "max"), ("max", "min"))
 
-# tests/st/runtime/ops/test_buffer_default_rollout.py already assembles and
-# executes default row/column/transpose compute with both IR modes, each
-# planner and the same valid rectangles/transpose shapes. Keep the per-op
-# IR/MLIR assertions here; native UTs below target the missing allocator
-# paths and explicit A5 recipes instead of duplicating that device matrix.
+# STs exercise the related compute paths on device. Retain the isolated
+# serialize/deserialize and direct assembler matrices too: the JIT route is
+# not a substitute for assembling the UT's exact lowered artifact.
 
 
 def _lower(program, planner, enabled):
@@ -98,7 +96,9 @@ class RowCompute:
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 @pytest.mark.parametrize("reduction,broadcast", _ROWS)
-def test_default_row_compute_matches_tile_and_buffer(planner, valid, reduction, broadcast):
+def test_default_row_compute_matches_tile_and_buffer(
+    planner, valid, reduction, broadcast, compute_mlir_cache
+):
     source = torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02 + 0.99
     rows, cols = valid
     active = source[:rows, :cols]
@@ -127,27 +127,27 @@ def test_default_row_compute_matches_tile_and_buffer(planner, valid, reduction, 
             torch.testing.assert_close(output, expected)
         # The second store observes the old input after scratch and destination
         # writes, while sentinel cells expose any enlarged valid rectangle.
-        text = _emit(restored, planner)
+        key = ("row", planner, valid, reduction, broadcast, enabled)
+        text = _cached_emit(compute_mlir_cache, key, planner, lambda: restored)
         assert text.count(f"pto.trow{reduction} ins(") == 1
         assert text.count(f"pto.trowexpand{broadcast} ins(") == 1
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize(
-    "reduction,broadcast,valid,planner",
-    [
-        ("sum", "max", (16, 64), passes.MemoryPlanner.PYPTO),
-        ("sum", "max", (13, 57), passes.MemoryPlanner.DSA_RP),
-        ("max", "min", (13, 57), passes.MemoryPlanner.PTOAS),
-    ],
-)
-def test_native_row_compute_pairs_not_in_system_matrix(tmp_path, reduction, broadcast, valid, planner):
-    # The ST covers the min/add and prod/mul combinations. Exercise the
-    # distinct sum/max and max/min dataflow through both compiler routes.
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
+@pytest.mark.parametrize("reduction,broadcast", _ROWS)
+def test_native_row_compute(tmp_path, planner, valid, reduction, broadcast, compute_mlir_cache):
     _require_native()
     for enabled in (False, True):
-        lowered = _lower(_row_program(reduction, broadcast, valid), planner, enabled)
-        _assemble(tmp_path, _emit(_roundtrip(lowered), planner), planner, enabled)
+        key = ("row", planner, valid, reduction, broadcast, enabled)
+        text = _cached_emit(
+            compute_mlir_cache,
+            key,
+            planner,
+            lambda: _roundtrip(_lower(_row_program(reduction, broadcast, valid), planner, enabled)),
+        )
+        _assemble(tmp_path, text, planner, enabled)
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -237,27 +237,21 @@ def test_default_column_compute_matches_tile_and_buffer(
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize(
-    "planner,valid,reduction,broadcast",
-    [
-        (passes.MemoryPlanner.PYPTO, (13, 57), "prod", "div"),
-        (passes.MemoryPlanner.DSA_RP, (13, 57), "min", "mul"),
-        (passes.MemoryPlanner.PTOAS, (16, 64), "max", "sub"),
-    ],
-)
-def test_native_column_compute_without_preserving_source(
-    tmp_path, planner, valid, reduction, broadcast, compute_mlir_cache
-):
-    """Sample the memory-reuse path absent from the live-source column ST."""
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
+@pytest.mark.parametrize("reduction,broadcast", _COLUMNS)
+@pytest.mark.parametrize("preserve", [False, True])
+def test_native_column_compute(tmp_path, planner, valid, reduction, broadcast, preserve, compute_mlir_cache):
+    """Native placement differs when the isolated source is live or dead."""
     _require_native()
     for enabled in (False, True):
-        key = ("column", planner, valid, reduction, broadcast, False, enabled)
+        key = ("column", planner, valid, reduction, broadcast, preserve, enabled)
         text = _cached_emit(
             compute_mlir_cache,
             key,
             planner,
             lambda: _roundtrip(
-                _lower(_column_program(reduction, broadcast, valid, preserve=False), planner, enabled)
+                _lower(_column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled)
             ),
         )
         _assemble(tmp_path, text, planner, enabled)
@@ -297,7 +291,7 @@ class TransposeCompute:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("shape", [(16, 32), (32, 64), (24, 40)])
-def test_default_transpose_reuses_planned_scratch_and_preserves_input(planner, shape):
+def test_default_transpose_reuses_planned_scratch_and_preserves_input(planner, shape, compute_mlir_cache):
     source = torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape)
     for enabled in (False, True):
         lowered = _lower(_transpose_program(shape), planner, enabled)
@@ -311,12 +305,29 @@ def test_default_transpose_reuses_planned_scratch_and_preserves_input(planner, s
         namespace["kernel"](source, output, old)
         torch.testing.assert_close(output, source.T)
         torch.testing.assert_close(old, source)
-        text = _emit(restored, planner)
+        key = ("transpose", planner, shape, enabled)
+        text = _cached_emit(compute_mlir_cache, key, planner, lambda: restored)
         assert text.count("pto.ttrans ins(") == 1
         if enabled:
             printed = ir.python_print(restored)
             assert "buffer.transpose(" in printed
             assert "tile.transpose(" not in printed
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("shape", [(16, 32), (32, 64), (24, 40)])
+def test_native_transpose_compute(tmp_path, planner, shape, compute_mlir_cache):
+    _require_native()
+    for enabled in (False, True):
+        key = ("transpose", planner, shape, enabled)
+        text = _cached_emit(
+            compute_mlir_cache,
+            key,
+            planner,
+            lambda: _roundtrip(_lower(_transpose_program(shape), planner, enabled)),
+        )
+        _assemble(tmp_path, text, planner, enabled)
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -373,21 +384,8 @@ def test_explicit_a5_compute_keeps_default_boundary(
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize(
-    "kind,operation,planner",
-    [
-        (kind, operation, planner)
-        for index, (kind, operation) in enumerate(_A5_COMPUTE)
-        for planner in (
-            # Every operation reaches both PTOAS-managed and explicit address
-            # assembly. Rotate the in-tree planner, retaining both for
-            # product reductions and transpose with their scratch constraints.
-            _PLANNERS
-            if kind == "transpose" or operation[0] == "prod"
-            else (passes.MemoryPlanner.PTOAS, _PLANNERS[index % 2])
-        )
-    ],
-)
+@pytest.mark.parametrize("kind,operation", _A5_COMPUTE)
+@pytest.mark.parametrize("planner", _PLANNERS)
 def test_native_explicit_a5_compute(tmp_path, ascend_backend, kind, operation, planner, compute_mlir_cache):
     _require_native()
     assert ascend_backend == BackendType.Ascend950
@@ -443,21 +441,9 @@ def test_column_reduction_dead_source_uses_disjoint_destination(
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize(
-    "reduction,valid,planner",
-    [
-        ("sum", (16, 64), passes.MemoryPlanner.PYPTO),
-        ("sum", (13, 57), passes.MemoryPlanner.PTOAS),
-        ("max", (16, 64), passes.MemoryPlanner.DSA_RP),
-        ("max", (13, 57), passes.MemoryPlanner.PYPTO),
-        ("min", (16, 64), passes.MemoryPlanner.PTOAS),
-        ("min", (13, 57), passes.MemoryPlanner.DSA_RP),
-        ("prod", (16, 64), passes.MemoryPlanner.DSA_RP),
-        # Cross all planners for the ragged product, which exercises the
-        # scratch/consecutive allocation and valid-extent constraints together.
-        *(("prod", (13, 57), planner) for planner in _PLANNERS),
-    ],
-)
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("reduction", ["sum", "max", "min", "prod"])
+@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 def test_native_column_reduction_dead_source(tmp_path, reduction, valid, planner, compute_mlir_cache):
     """Cover the reduction-only allocation path not exercised by the live-source ST."""
     _require_native()

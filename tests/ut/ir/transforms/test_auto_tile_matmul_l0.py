@@ -4931,18 +4931,9 @@ def test_chained_cast_preserves_declared_slot(planner, m, n):
 
 
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("planner", _STORAGE_PLANNERS)
 @pytest.mark.parametrize(
-    "planner,valid_m,valid_n,native_ptoas",
-    [
-        _storage_test_param(planner, m, n, native=native)
-        for planner in _STORAGE_PLANNERS
-        for m, n in ((7, 32), (16, 17), (16, 32))
-        for native in (False, True)
-        # Keep every partial shape under each planner. The full-valid control
-        # needs both native allocation modes, not both in-tree planners.
-        if not native or (m, n) != (16, 32) or planner != passes.MemoryPlanner.DSA_RP
-    ],
-    indirect=("native_ptoas",),
+    "valid_m,valid_n", [(7, 32), (16, 17), (16, 32)], ids=["partial-M", "partial-N", "full-control"]
 )
 def test_fits_cast_preserves_partial_valid_shape(
     planner, backend_type, valid_m, valid_n, tmp_path, native_ptoas
@@ -5326,19 +5317,9 @@ def _storage_verify_source(program):
         for m, n, k in ((16, 128, 64), (16, 128, 512), (128, 128, 352))
         for rows in (None, 7)
         for native in (False, True)
-        if not native
-        or (
-            # PTOAS K-loop declarations are rejected in Python codegen, not
-            # by the assembler. Keep these as pure negative cases only.
-            not (planner == passes.MemoryPlanner.PTOAS and k == 512)
-            # Sample both in-tree planners, and cross them for narrowed K
-            # loops and head/tail placement. Retain PTOAS where supported.
-            and (
-                planner == passes.MemoryPlanner.PTOAS
-                or (rows is not None and k != 64)
-                or planner == (passes.MemoryPlanner.PYPTO if rows is None else passes.MemoryPlanner.DSA_RP)
-            )
-        )
+        # PTOAS K-loop declarations are rejected in Python codegen, not
+        # by the assembler. Keep these as pure negative cases only.
+        if not native or not (planner == passes.MemoryPlanner.PTOAS and k == 512)
     ],
     indirect=("native_ptoas",),
 )
@@ -5854,19 +5835,8 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-@pytest.mark.parametrize(
-    "planner,M,native_ptoas",
-    [
-        _storage_test_param(planner, m, native=native)
-        for planner in _STORAGE_PLANNERS
-        for m in (1, 16)
-        for native in (False, True)
-        # Sub-fractal M needs all native planners; the aligned control needs
-        # both address modes but not another in-tree allocation permutation.
-        if not native or m == 1 or planner != passes.MemoryPlanner.DSA_RP
-    ],
-    indirect=("native_ptoas",),
-)
+@pytest.mark.parametrize("planner", _STORAGE_PLANNERS)
+@pytest.mark.parametrize("M", [1, 16])
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tmp_path, native_ptoas):
     """An explicit result slot does not mandate an aligned M/N tiling grid."""

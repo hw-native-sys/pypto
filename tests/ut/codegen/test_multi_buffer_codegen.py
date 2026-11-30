@@ -1442,28 +1442,11 @@ def test_corrected_slot_preserves_native_dynamic_events(tmp_path, program):
         )
 
 
-def _native_representative(*values, native: bool, case_id: str):
-    """Keep the full IR matrix while selecting a smaller native CI matrix."""
-    return pytest.param(*values, native, marks=pytest.mark.ptoas_compile if native else (), id=case_id)
-
-
-@pytest.mark.parametrize(
-    "M,N,K,dbc,backend_type,native",
-    [
-        _native_representative(
-            *shape,
-            dbc,
-            backend_type,
-            # Both backends and every shape reach PTOAS, with both dbC modes.
-            native=dbc == bool((shape_idx + backend_idx) % 2),
-            case_id=f"{backend_type.name}-{shape}-{'dbC-enabled' if dbc else 'single-C'}",
-        )
-        for shape_idx, shape in enumerate(((48, 416, 96), (512, 32, 96), (48, 416, 160)))
-        for backend_idx, backend_type in enumerate((BackendType.Ascend910, BackendType.Ascend950))
-        for dbc in (False, True)
-    ],
-)
-def test_int8_auto_tile_k_matches_native_operand_boxing(M, N, K, dbc, backend_type, native, tmp_path):
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dbc", [False, True], ids=["single-C", "dbC-enabled"])
+@pytest.mark.parametrize("M,N,K", [(48, 416, 96), (512, 32, 96), (48, 416, 160)])
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+def test_int8_auto_tile_k_matches_native_operand_boxing(M, N, K, dbc, backend_type, tmp_path):
     """INT8 extracts and peeled K tails must obey the 32-element box.
 
     Use fully valid N boxes here: padding-only output partitions are a separate
@@ -1496,8 +1479,8 @@ def test_int8_auto_tile_k_matches_native_operand_boxing(M, N, K, dbc, backend_ty
     right_k = re.findall(r"!pto.tile_buf<loc=right,[^>]*rows=(\d+)", mlir)
     assert left_k and right_k, mlir
     assert all(int(k) % 32 == 0 for k in left_k + right_k), mlir
-    if not native or find_ptoas_binary() is None:
-        return
+    if find_ptoas_binary() is None:
+        return  # The IR assertions above do not require PTOAS.
     source = tmp_path / "int8_k_boxing.pto"
     output = tmp_path / "int8_k_boxing.cpp"
     source.write_text(mlir)
@@ -1506,36 +1489,21 @@ def test_int8_auto_tile_k_matches_native_operand_boxing(M, N, K, dbc, backend_ty
     assert output.is_file()
 
 
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
-    "planner,dbc,dtype,out_dtype,M,N,K,native",
+    "planner,dbc",
     [
-        _native_representative(
-            planner,
-            dbc,
-            dtype,
-            out_dtype,
-            *shape,
-            # Every planner/geometry pair reaches PTOAS. Rotate dtype to
-            # exercise all dtype combinations without repeating the IR matrix.
-            native=dtype_idx == (planner_idx + shape_idx) % 3,
-            case_id=f"{planner.name}-{'dbC' if dbc else 'single-C'}-{dtype}-{shape}",
-        )
-        for planner_idx, (planner, dbc) in enumerate(
-            (
-                (passes.MemoryPlanner.PYPTO, False),
-                (passes.MemoryPlanner.PYPTO, True),
-                (passes.MemoryPlanner.DSA_RP, False),
-                (passes.MemoryPlanner.PTOAS, False),
-            )
-        )
-        for dtype_idx, (dtype, out_dtype) in enumerate(
-            ((pl.BF16, pl.FP32), (pl.FP16, pl.FP32), (pl.INT8, pl.INT32))
-        )
-        for shape_idx, shape in enumerate(((48, 400, 128), (48, 17, 128), (17, 400, 512), (7, 7, 128)))
+        (passes.MemoryPlanner.PYPTO, False),
+        (passes.MemoryPlanner.PYPTO, True),
+        (passes.MemoryPlanner.DSA_RP, False),
+        (passes.MemoryPlanner.PTOAS, False),
     ],
+    ids=["pypto", "pypto-dbc", "dsa-rp", "ptoas"],
 )
+@pytest.mark.parametrize("dtype,out_dtype", [(pl.BF16, pl.FP32), (pl.FP16, pl.FP32), (pl.INT8, pl.INT32)])
+@pytest.mark.parametrize("M,N,K", [(48, 400, 128), (48, 17, 128), (17, 400, 512), (7, 7, 128)])
 def test_auto_tile_padded_output_has_no_empty_native_partitions(
-    M, N, K, dtype, out_dtype, planner, dbc, native, tmp_path
+    M, N, K, dtype, out_dtype, planner, dbc, tmp_path
 ):
     """Whole padding boxes must not become zero-valid output tiles in either grid route."""
     physical_m, physical_n = 64, 416
@@ -1565,8 +1533,8 @@ def test_auto_tile_padded_output_has_no_empty_native_partitions(
     )
     assert "pto.tmatmul" in mlir
     assert not re.search(r"v_(?:row|col)=0(?:[,>])", mlir), mlir
-    if not native or find_ptoas_binary() is None:
-        return
+    if find_ptoas_binary() is None:
+        return  # The IR assertions above do not require PTOAS.
     source = tmp_path / "padded_output.pto"
     output = tmp_path / "padded_output.cpp"
     source.write_text(mlir)

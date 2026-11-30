@@ -1067,6 +1067,23 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     assert all(attrs.get("test_store_marker") == 2232 for attrs in collector.attrs)
 
 
+@pytest.mark.parametrize(
+    "kernel",
+    [issue_2232_repro, canonical_split_k_mn],
+    ids=["issue-2232-wide-n", "general-mn-grid"],
+)
+def test_issue_2232_full_default_pipeline_allocates(kernel):
+    """Verify the peeled JIT kernels at every stage of the unit-test pipeline.
+
+    The corresponding system tests assemble and execute these kernels, while
+    the UT's roundtrip instrument verifies the intermediate compiler IR.
+    """
+    _backend.reset_for_testing()
+    _backend.set_backend_type(BackendType.Ascend910)
+    result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_jit_program(kernel))
+    assert result is not None
+
+
 def test_predicated_full_default_pipeline_allocates():
     """Without loop-level M/N tiling the predicated spelling does not merely
     lose an optimization -- its full ``[16, 1152]`` INT32 accumulator overflows
@@ -1331,31 +1348,20 @@ class _CanonicalMadOperands(ir.IRVisitor):
 
 # The stored legacy dbC switch no longer drives AutoTile's automatic pipeline
 # recognizer. Its on/off contract is tested separately in test_auto_tile_matmul_l0.
-# Every shape is checked through the full pipeline under both in-tree planners.
-# The native tests sample both planners across the shape matrix, retaining the
-# cross-product for the complex M/K tail and INT8 boxed-N boundary. The peeled
-# #2232 / M-N boundary kernels also have on-device coverage under both planners
-# in tests/st/runtime/ops/test_auto_tile_matmul.py.
+# Every shape is checked through the full pipeline and native assembler under
+# both in-tree planners, since their physical addresses differ. The peeled
+# on-device counterparts do not replace these predicated IR programs.
 _CANONICAL_SELECTED_K_CASES = (
-    # (id, (M, N, source K, repetitions, int8), native planners)
-    ("k-only", (128, 256, 128, 8, False), (passes.MemoryPlanner.PYPTO,)),
+    pytest.param(128, 256, 128, 8, False, id="k-only"),
     # The old recursive call discarded selected K=16.
-    ("recursive-k", (64, 384, 96, 3, False), (passes.MemoryPlanner.DSA_RP,)),
-    ("boxed-n-full-k", (80, 288, 80, 3, False), (passes.MemoryPlanner.PYPTO,)),
-    ("k-tail", (128, 256, 80, 3, False), (passes.MemoryPlanner.DSA_RP,)),
-    (
-        "m-and-k-tail",
-        (272, 384, 176, 3, False),
-        (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP),
-    ),
+    pytest.param(64, 384, 96, 3, False, id="recursive-k"),
+    pytest.param(80, 288, 80, 3, False, id="boxed-n-full-k"),
+    pytest.param(128, 256, 80, 3, False, id="k-tail"),
+    pytest.param(272, 384, 176, 3, False, id="m-and-k-tail"),
     # #2232: INT32 accumulator has 32 physical rows.
-    ("int8-wide-n", (16, 1152, 128, 8, True), (passes.MemoryPlanner.PYPTO,)),
+    pytest.param(16, 1152, 128, 8, True, id="int8-wide-n"),
     # INT8 boundary: physical N=32, valid N=16.
-    (
-        "int8-boxed-n",
-        (272, 144, 384, 2, True),
-        (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP),
-    ),
+    pytest.param(272, 144, 384, 2, True, id="int8-boxed-n"),
 )
 
 
@@ -1381,10 +1387,7 @@ def canonical_selected_k_codegen():
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
-@pytest.mark.parametrize(
-    "M,N,K,R,int8",
-    [pytest.param(*shape, id=name) for name, shape, _ in _CANONICAL_SELECTED_K_CASES],
-)
+@pytest.mark.parametrize("M,N,K,R,int8", _CANONICAL_SELECTED_K_CASES)
 def test_canonical_selected_k_survives_boundaries_and_codegen(
     M, N, K, R, int8, planner, canonical_selected_k_codegen
 ):
@@ -1419,14 +1422,8 @@ def _assemble_canonical_mlir(mlir, tmp_path, *, level):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize(
-    "M,N,K,R,int8,planner",
-    [
-        pytest.param(*shape, planner, id=f"{name}-{planner.name.lower()}")
-        for name, shape, native_planners in _CANONICAL_SELECTED_K_CASES
-        for planner in native_planners
-    ],
-)
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("M,N,K,R,int8", _CANONICAL_SELECTED_K_CASES)
 def test_native_canonical_selected_k_boundaries(
     M, N, K, R, int8, planner, canonical_selected_k_codegen, tmp_path
 ):

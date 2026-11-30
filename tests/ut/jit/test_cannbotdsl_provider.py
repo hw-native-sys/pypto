@@ -1465,13 +1465,14 @@ def test_conflict_checker_rejects_unknown_cache_line_policy(compiler, isolation,
         build_conflict_checker(*pair)
 
 
-def _run_ordered_submitter(artifact, tmp_path, body, *, prefix="", direct=False):
+def _run_ordered_submitter(artifact, tmp_path, body, *, prefix="", direct=False, scenarios=()):
     invoke = f"{artifact.symbol}(bindings" + (")" if direct else ", submit)")
+    main_parameters = "int argc, char** argv" if scenarios else ""
     main = f"""
 {prefix}
 #include <cstring>
 [[noreturn]] void assert_impl(const char* condition, const char*, int) {{ throw condition; }}
-int main() {{
+int main({main_parameters}) {{
     simpler::tmr::Tensor x[3]{{}}, out[3]{{}};
     CoreTaskArgs args[3];
     std::array<CoreTaskArgs*, 3> bindings{{&args[0], &args[1], &args[2]}};
@@ -1500,8 +1501,14 @@ int main() {{
 """
     result, binary = _compile_call(artifact, tmp_path, main, orchestration=True)
     assert result.returncode == 0, result.stderr
-    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, f"ordered submitter exited {result.returncode}: {result.stderr}"
+    # Reuse the executable, not its runtime state: each scenario starts in a
+    # fresh process with new bindings and dispatch counters.
+    for scenario in scenarios or (None,):
+        args = [str(binary)] if scenario is None else [str(binary), scenario]
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, (
+            f"ordered submitter scenario {scenario!r} exited {result.returncode}: {result.stderr}"
+        )
 
 
 @pytest.mark.parametrize("scenario", ["nonadjacent", "chain", "all", "read_only", "empty", "offset"])
@@ -2164,7 +2171,8 @@ def test_submitter_calls_tmr_with_checked_single_block_bindings(compiler, tmp_pa
     )
     expected_aiv1 = expected_aiv if core_type == "mixed" else "-1"
     # The launch requests differ only in runtime arguments, not the generated
-    # native submitter. Exercise all four with one host compiler invocation.
+    # native submitter. Compile once, then use a fresh process per request so
+    # each rejection and the valid dispatch are tested from the initial state.
     body = f"""
     static unsigned dispatches = 0;
     RuntimeOps ops{{}};
@@ -2182,29 +2190,24 @@ def test_submitter_calls_tmr_with_checked_single_block_bindings(compiler, tmp_pa
     }};
     RuntimeContext runtime{{&ops, ScopeMode::AUTO}};
     test_runtime = &runtime;
-    auto reject = [&]() {{
-        try {{ {artifact.symbol}(bindings); }} catch (const char*) {{ return dispatches == 0; }}
-        return false;
-    }};
-    auto* original = bindings[2];
-    const auto original_launch = original->launch_spec;
-    original->launch_spec.set_block_num(2);
-    if (!reject()) return 1;
-    original->launch_spec = original_launch;
-    original->launch_spec.set_require_sync_start(true);
-    if (!reject()) return 2;
-    original->launch_spec = original_launch;
-    bindings[2] = nullptr;
-    if (!reject()) return 3;
-    bindings[2] = original;
+    if (argc != 2) return 5;
+    if (std::strcmp(argv[1], "none") != 0) {{
+        if (std::strcmp(argv[1], "blocks") == 0) bindings[2]->launch_spec.set_block_num(2);
+        else if (std::strcmp(argv[1], "sync") == 0) bindings[2]->launch_spec.set_require_sync_start(true);
+        else if (std::strcmp(argv[1], "null") == 0) bindings[2] = nullptr;
+        else return 6;
+        try {{ {artifact.symbol}(bindings); return 1; }} catch (const char*) {{}}
+        return dispatches == 0 ? 0 : 2;
+    }}
     auto ids = {artifact.symbol}(bindings);
-    return dispatches == 3 && ids[2] == TaskId::make(0, 102) ? 0 : 4;
+    return dispatches == 3 && ids[2] == TaskId::make(0, 102) ? 0 : 3;
 """
     _run_ordered_submitter(
         artifact,
         tmp_path,
         body,
         direct=True,
+        scenarios=("none", "blocks", "sync", "null"),
         prefix="""
 #include "orchestration_api.h"
 RuntimeContext* test_runtime = nullptr;

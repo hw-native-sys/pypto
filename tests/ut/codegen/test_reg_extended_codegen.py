@@ -454,21 +454,11 @@ def test_signed_vf_adapter_compiles_with_ptoas(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize(
-    "bins,dynamic,reverse_captures,native",
-    [
-        pytest.param(
-            bins, dynamic, reverse_captures, native, marks=pytest.mark.ptoas_compile if native else ()
-        )
-        for bins in (128, 256)
-        for dynamic in (False, True)
-        for reverse_captures in (False, True)
-        # Compile one representative for every bin size/mask combination,
-        # with both capture orders. Keep all source-level assertions below.
-        for native in (reverse_captures == (dynamic != (bins == 256)),)
-    ],
-)
-def test_histogram_group_mask_and_reinterpret_codegen(bins, dynamic, reverse_captures, native, tmp_path):
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("bins", [128, 256])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("reverse_captures", [False, True])
+def test_histogram_group_mask_and_reinterpret_codegen(bins, dynamic, reverse_captures, tmp_path):
     extra = (
         "dm = pl.reg.create_group_mask(n, num_groups=4, group_size=16)\n"
         "        zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)\n"
@@ -513,11 +503,9 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     assert "num_groups = 16, group_size = 16" in helper.source
     assert "!pto.vmi.vreg<64xui32>" in helper.source
     assert helper.source.count("pto.vmi.vinterpret_cast") == 2
-    if not native:
-        return
     compiler = find_ptoas_binary()
     if compiler is None:
-        return  # The IR and helper ABI assertions above still ran.
+        return  # The IR assertions above do not require PTOAS.
     source = tmp_path / "histogram.pto"
     llvm = tmp_path / "histogram.ll"
     source.write_text(helper.source)

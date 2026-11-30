@@ -25,10 +25,240 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.diagnostics import InvalidOperationError
 
+# ============================================================================
+# Operation to PTO API Mapping
+# ============================================================================
+
+# Mapping from kernel operation name to expected PTO API call
+BINARY_TILE_TILE_OPS = {
+    "add": "pto.tadd",
+    "sub": "pto.tsub",
+    "mul": "pto.tmul",
+    "div": "pto.tdiv",
+    "maximum": "pto.tmax",
+    "minimum": "pto.tmin",
+}
+
+UNARY_TILE_OPS = {
+    "neg": "pto.tneg",
+    "exp": "pto.texp",
+    "sqrt": "pto.tsqrt",
+    "rsqrt": "pto.trsqrt",
+    "recip": "pto.trecip",
+    "log": "pto.tlog",
+    "abs": "pto.tabs",
+    "relu": "pto.trelu",
+}
+
+TILE_SCALAR_OPS = {
+    "adds": "pto.tadds",
+    "subs": "pto.tsubs",
+    "muls": "pto.tmuls",
+    "divs": "pto.tdivs",
+}
+
+COMPARISON_OPS = {
+    "cmp": "pto.tcmp",
+}
+
+MATMUL_OPS = {
+    "matmul": "pto.tmatmul",
+    "matmul_acc": "pto.tmatmul.acc",
+}
+
+
+# ============================================================================
+# Helper Functions for Validation
+# ============================================================================
+
+
+def get_operation_category(kernel_name: str) -> str:
+    """Determine operation category from kernel name.
+
+    Args:
+        kernel_name: Kernel function name (e.g., "kernel_add", "kernel_neg").
+
+    Returns:
+        Operation category: "binary_tile_tile", "unary_tile", "tile_scalar", "comparison", or "matmul".
+
+    Raises:
+        ValueError: If operation is not recognized.
+    """
+    # Remove "kernel_" prefix to get operation name
+    if not kernel_name.startswith("kernel_"):
+        raise ValueError(f"Invalid kernel name format: {kernel_name}")
+
+    op_name = kernel_name[7:]  # Strip "kernel_" prefix
+
+    if op_name in BINARY_TILE_TILE_OPS:
+        return "binary_tile_tile"
+    elif op_name in UNARY_TILE_OPS:
+        return "unary_tile"
+    elif op_name in TILE_SCALAR_OPS:
+        return "tile_scalar"
+    elif op_name in COMPARISON_OPS:
+        return "comparison"
+    elif op_name in MATMUL_OPS:
+        return "matmul"
+    else:
+        raise ValueError(f"Unknown operation: {op_name}")
+
+
+def get_expected_pto_api(kernel_name: str) -> str:
+    """Get expected PTO API call for a kernel.
+
+    Args:
+        kernel_name: Kernel function name (e.g., "kernel_add", "kernel_neg").
+
+    Returns:
+        Expected PTO API name (e.g., "pto.tadd", "pto.tneg").
+
+    Raises:
+        ValueError: If operation is not recognized.
+    """
+    op_name = kernel_name[7:]  # Strip "kernel_" prefix
+
+    # Check all operation mappings
+    all_ops = {**BINARY_TILE_TILE_OPS, **UNARY_TILE_OPS, **TILE_SCALAR_OPS, **COMPARISON_OPS, **MATMUL_OPS}
+
+    if op_name not in all_ops:
+        raise ValueError(f"Unknown operation: {op_name}")
+
+    return all_ops[op_name]
+
+
+def validate_kernel_codegen(kernel_name: str, mlir_code: str) -> None:
+    """Validate that kernel generates correct PTO API calls.
+
+    Args:
+        kernel_name: Kernel function name (e.g., "kernel_add").
+        mlir_code: Generated MLIR code string.
+
+    Raises:
+        AssertionError: If validation fails.
+    """
+    category = get_operation_category(kernel_name)
+    expected_api = get_expected_pto_api(kernel_name)
+
+    # Validate expected PTO API is present
+    assert f"{expected_api} " in mlir_code, f"Kernel {kernel_name} should generate {expected_api} call"
+
+    # Validate memory operations are present
+    assert "pto.tload" in mlir_code, f"Kernel {kernel_name} should contain pto.tload operation"
+    assert "pto.tstore" in mlir_code, f"Kernel {kernel_name} should contain pto.tstore operation"
+    assert "pto.partition_view" in mlir_code, (
+        f"Kernel {kernel_name} should contain pto.partition_view operation"
+    )
+
+    if kernel_name == "kernel_matmul_acc":
+        assert "pto.tmatmul " in mlir_code, mlir_code
+
+    # Category-specific validations
+    if category == "binary_tile_tile":
+        # Binary ops should load two tiles
+        tload_count = mlir_code.count("pto.tload")
+        assert tload_count >= 2, (
+            f"Binary tile-tile op {kernel_name} should have at least 2 tload operations, got {tload_count}"
+        )
+
+    elif category == "unary_tile":
+        # Unary ops should load one tile
+        tload_count = mlir_code.count("pto.tload")
+        assert tload_count >= 1, (
+            f"Unary tile op {kernel_name} should have at least 1 tload operation, got {tload_count}"
+        )
+
+    elif category == "tile_scalar":
+        # Tile-scalar ops should load one tile (scalar is a parameter)
+        tload_count = mlir_code.count("pto.tload")
+        assert tload_count >= 1, (
+            f"Tile-scalar op {kernel_name} should have at least 1 tload operation, got {tload_count}"
+        )
+
+    elif category in ("comparison", "matmul"):
+        # Comparison ops should load two tiles
+        tload_count = mlir_code.count("pto.tload")
+        assert tload_count >= 2, (
+            f"{category} op {kernel_name} should have at least 2 tload operations, got {tload_count}"
+        )
+
 
 @pl.program
 class BlockOperationsTest:
-    """Representative cases not covered by the general Buffer recipe tests."""
+    """Test program containing kernels for all supported tile-level operations."""
+
+    # Tile-Tile Binary Operations
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_add(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise addition: output = lhs + rhs."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.add(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_sub(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise subtraction: output = lhs - rhs."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.sub(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_mul(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise multiplication: output = lhs * rhs."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.mul(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_div(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise division: output = lhs / rhs."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.div(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    # Tile-Scalar Binary Operations
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_adds(
+        self,
+        tensor: pl.Tensor[[16, 16], pl.FP32],
+        scalar: pl.Scalar[pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise scalar addition: output = tensor + scalar."""
+        tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.adds(tensor_tile, scalar)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
 
     @pl.function(type=pl.FunctionType.InCore)
     def kernel_subs(
@@ -44,6 +274,19 @@ class BlockOperationsTest:
         return updated_output
 
     @pl.function(type=pl.FunctionType.InCore)
+    def kernel_muls(
+        self,
+        tensor: pl.Tensor[[16, 16], pl.FP32],
+        scalar: pl.Scalar[pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise scalar multiplication: output = tensor * scalar."""
+        tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.muls(tensor_tile, scalar)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
     def kernel_divs(
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
@@ -53,6 +296,134 @@ class BlockOperationsTest:
         """Element-wise scalar division: output = tensor / scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
         result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.divs(tensor_tile, scalar)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    # Unary Operations
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_neg(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise negation: output = -input."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.neg(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_exp(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise exponential: output = exp(input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.exp(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_sqrt(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise square root: output = sqrt(input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.sqrt(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_rsqrt(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise reciprocal square root: output = 1/sqrt(input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.rsqrt(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_recip(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise reciprocal: output = 1/input."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.recip(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_log(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise natural logarithm: output = log(input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.log(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_abs(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise absolute value: output = abs(input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.abs(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_relu(
+        self,
+        input_tensor: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise ReLU: output = max(0, input)."""
+        input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.relu(input_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    # Comparison Operations
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_maximum(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise maximum: output = max(lhs, rhs)."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.maximum(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_minimum(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Element-wise minimum: output = min(lhs, rhs)."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.minimum(lhs_tile, rhs_tile)
         updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
         return updated_output
 
@@ -72,6 +443,24 @@ class BlockOperationsTest:
         tmp_tile: pl.Tile[[1, 32], pl.UINT8] = pl.tile.create([1, 32], dtype=pl.UINT8)
         selected_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.sel(result_tile, one_tile, zero_tile, tmp_tile)
         updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(selected_tile, [0, 0], output)
+        return updated_output
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel_matmul(
+        self,
+        lhs: pl.Tensor[[16, 16], pl.FP32],
+        rhs: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        """Matmul: output = matmul(lhs, rhs)."""
+        lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(
+            lhs, [0, 0], [16, 16], target_memory=pl.MemorySpace.Mat
+        )
+        rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(
+            rhs, [0, 0], [16, 16], target_memory=pl.MemorySpace.Mat
+        )
+        result_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.matmul(lhs_tile, rhs_tile)
+        updated_output: pl.Tensor[[16, 16], pl.FP32] = pl.store(result_tile, [0, 0], output)
         return updated_output
 
     @pl.function(type=pl.FunctionType.InCore)
@@ -102,34 +491,70 @@ class BlockOperationsTest:
         return updated_output
 
 
+def build_tile_ops_test_program(dtype: DataType = DataType.FP32):
+    """Build the tile operations test program.
+
+    Args:
+        dtype: Data type for tensors (currently only FP32 is supported).
+
+    Returns:
+        BlockOperationsTest program containing all tile-level operation kernels.
+
+    Raises:
+        ValueError: If dtype is not FP32.
+    """
+    if dtype != DataType.FP32:
+        raise ValueError(f"Only FP32 is currently supported, got {dtype}")
+    return BlockOperationsTest
+
+
 class TestBlockOpsCodegen910:
-    """Check the remaining distinct tile-level lowering cases on Ascend910."""
+    """Tests for 910 PTO backend tile-level operations code generation."""
 
     def test_tile_ops_codegen(self):
-        # The vector and scalar instruction families are already checked in
-        # test_buffer_elementwise_codegen.py and exercised independently on
-        # device by test_buffer_default_rollout.py. Retain the two runtime
-        # scalar operands, comparison selection and a tiny FP32 matmul chain.
+        """Test code generation for all tile-level operations."""
+        # Set backend type for testing
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
-        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(BlockOperationsTest)
-        expected = {
-            "kernel_subs": ("pto.tsubs", 1),
-            "kernel_divs": ("pto.tdivs", 1),
-            "kernel_cmp": ("pto.tcmp", 2),
-            "kernel_matmul_acc": ("pto.tmatmul.acc", 2),
-        }
-        assert {func.name for func in optimized.functions.values()} == set(expected)
+
+        dtype = DataType.FP32
+
+        # Build IR program
+        program = build_tile_ops_test_program(dtype)
+
+        # Validate program structure
+        assert program is not None, "Program should not be None"
+        assert hasattr(program, "functions"), "Program should have functions attribute"
+        assert len(program.functions) > 0, "Program should have at least one function"
+
+        # Collect function names for validation
+        function_names = [func.name for func in program.functions.values()]
+
+        # Validate that all functions start with "kernel_" prefix
+        for func_name in function_names:
+            assert func_name.startswith("kernel_"), f"Function {func_name} should start with 'kernel_' prefix"
+
+        pm = PassManager.get_strategy(OptimizationStrategy.Default)
+        optimized_program = pm.run_passes(program)
+
+        # Generate PTO MLIR code for each function individually
         codegen_instance = codegen.PTOCodegen()
-        for func in optimized.functions.values():
-            program = ir.Program([func], func.name, optimized.span)
-            mlir = codegen_instance.generate(program)
-            operation, load_count = expected[func.name]
-            assert f"{operation} " in mlir, mlir
-            assert mlir.count("pto.tload") >= load_count, mlir
-            assert "pto.partition_view" in mlir and "pto.tstore" in mlir, mlir
-            if func.name == "kernel_matmul_acc":
-                assert "pto.tmatmul " in mlir, mlir
+
+        for func in optimized_program.functions.values():
+            func_name = func.name
+
+            # Create a single-function program for code generation
+            single_func_program = ir.Program([func], func_name, optimized_program.span)
+
+            # Generate MLIR code for this function
+            mlir_code = codegen_instance.generate(single_func_program)
+
+            # Validate that MLIR code was generated
+            assert mlir_code is not None, f"MLIR code should be generated for {func_name}"
+            assert len(mlir_code) > 0, f"MLIR code for {func_name} should not be empty"
+
+            # Validate kernel codegen using abstract validation
+            validate_kernel_codegen(func_name, mlir_code)
 
 
 class TestCarryFamilyCodegen:
@@ -3212,24 +3637,16 @@ class Program:
                 else pytest.mark.ptoas_compile,
                 id=f"{backend_type.name}-{dtype}-{case}",
             )
-            for backend_type, (dtype, case, geometry) in product(
+            for backend_type, dtype, (case, geometry) in product(
                 (BackendType.Ascend910, BackendType.Ascend950),
-                [
-                    # test_assemble.py::test_vec_assemble_columns covers all
-                    # three aligned windows at every float dtype on both
-                    # architectures; retain representative native TINSERTs.
-                    (pl.FP32, "columns", (16, 512, 0, 128, 16, 128)),
-                    (pl.FP16, "zero_offset", (16, 512, 0, 0, 16, 128)),
-                    (pl.BF16, "narrow_valid", (32, 512, 16, 128, 8, 96)),
-                    *[
-                        (dtype, "whole_tile", (16, 128, 0, 0, 16, 128))
-                        for dtype in (pl.FP32, pl.FP16, pl.BF16)
-                    ],
-                    *[
-                        (dtype, "unaligned_offset", (16, 512, 0, 1, 16, 128))
-                        for dtype in (pl.FP32, pl.FP16, pl.BF16)
-                    ],
-                ],
+                (pl.FP32, pl.FP16, pl.BF16),
+                (
+                    ("columns", (16, 512, 0, 128, 16, 128)),
+                    ("zero_offset", (16, 512, 0, 0, 16, 128)),
+                    ("narrow_valid", (32, 512, 16, 128, 8, 96)),
+                    ("whole_tile", (16, 128, 0, 0, 16, 128)),
+                    ("unaligned_offset", (16, 512, 0, 1, 16, 128)),
+                ),
             )
         ],
     )
@@ -3270,14 +3687,10 @@ class Program:
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert "TINSERT(" in cpp
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("dtype", [pl.INT8, pl.UINT8, pl.INT16, pl.INT32])
-    @pytest.mark.parametrize(
-        "native", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)], ids=["ir", "native"]
-    )
-    def test_integer_whole_tile_assemble_retains_tmov(self, tmp_path, dtype, native):
+    def test_integer_whole_tile_assemble_retains_tmov(self, tmp_path, dtype):
         """Integer TMOVs must not inherit the narrower TINSERT type contract."""
-        if native and find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
 
         @pl.program
         class Prog:
@@ -3295,8 +3708,8 @@ class Program:
 
         mlir = self._generate_mlir(Prog)
         assert "pto.tinsert" not in mlir
-        if not native:
-            return
+        if find_ptoas_binary() is None:
+            return  # The MLIR check above is independent of PTOAS.
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert "TMOV(" in cpp
 
@@ -5450,55 +5863,104 @@ class TestTileMoveAccAddressInvariant:
         )
 
     def test_pipeline_matmul_acc_no_acc_to_acc_tmov(self):
-        """A pipelined accumulator must survive the split into AIC/AIV kernels.
+        """Dual-accumulator pl.pipeline(stage=2) matmul_acc must not produce
+        pto.tmov acc→acc (#1352).
 
-        The full dual-accumulator gate/up reuse regression (#1352) runs on
-        device in TestMatmulOperations.test_pipeline_matmul_acc_gate_up.
-        Keep a smaller pipeline here to check the emitted split kernels and
-        absence of Acc-to-Acc moves directly, without recompiling gate/up.
+        Reproduces the Qwen3-32B gate_up_silu shape that triggered the bug: two
+        independent accumulators (gate, up) built with prolog-then-pipeline
+        matmul_acc under a CORE_GROUP scope with explicit UP_DOWN regions.
+
+        Why this shape triggers it:
+        - Mat-resident inputs + K_CHUNK=128/N=256 make AutoTileMatmulL0 insert an
+          inner K-loop (K_L0=64) with a fresh ``_l0_c`` accumulator IterArg.
+        - pl.pipeline(stage=2) replicates the loop body, nesting that IterArg.
+        - Explicit UP_DOWN shard boundaries create the AIC/AIV split, so MemoryReuse runs on the AIC
+          function where gate is consumed before up, so up *reuses* gate's freed
+          Acc buffer.
+
+        The bug (before the Path 2 fix): MemoryReuse's greedy pass retyped up's
+        producer/init AssignStmt vars onto gate's buffer but left up's
+        loop-carried iter_arg/return_var on its own buffer, splitting the chain.
+        YieldFixupMutator (bottom-up) then bridged the two Acc buffers with
+        ``tile.move`` ops that lowered to acc→acc ``pto.tmov`` — which ptoas
+        rejects on Ascend 910.
+
+        The fix (AlignLoopCarriesToInitMutator) re-aligns loop-carried MemRefs to
+        their reused init top-down, so the whole up chain lands on the single
+        reused Acc buffer and no acc→acc move is ever inserted.  This test
+        asserts the generated MLIR (across all split InCore functions) carries no
+        acc→acc ``pto.tmov``; it fails without the fix.
         """
-        BATCH, K_CHUNK, N, NUM_CHUNKS = 16, 128, 256, 3
+        BATCH, K_CHUNK, N, NUM_CHUNKS = 16, 128, 256, 4
 
         @pl.program
-        class PipelinedMatmulProg:
+        class PipelineGateUpProg:
             @pl.function(type=pl.FunctionType.Orchestration)
             def orchestrator(
                 self,
                 x: pl.Tensor[[BATCH, K_CHUNK * NUM_CHUNKS], pl.BF16],
-                w: pl.Tensor[[K_CHUNK * NUM_CHUNKS, N], pl.BF16],
+                wg: pl.Tensor[[K_CHUNK * NUM_CHUNKS, N], pl.BF16],
+                wu: pl.Tensor[[K_CHUNK * NUM_CHUNKS, N], pl.BF16],
                 out: pl.Out[pl.Tensor[[BATCH, N], pl.BF16]],
             ) -> pl.Tensor[[BATCH, N], pl.BF16]:
                 out_tile = pl.create_tensor([BATCH, N], dtype=pl.BF16)
-                with pl.at(level=pl.Level.CORE_GROUP):
-                    # K_CHUNK and N force inner L0 K tiling, while the
-                    # outer pipeline adds loop-carried accumulator values.
-                    acc = pl.matmul(
-                        pl.slice(x, [BATCH, K_CHUNK], [0, 0]),
-                        pl.slice(w, [K_CHUNK, N], [0, 0]),
-                        out_dtype=pl.FP32,
-                    )
-                    for kb in pl.pipeline(1, NUM_CHUNKS, stage=2):
+                with pl.at(
+                    level=pl.Level.CORE_GROUP,
+                    name_hint="gate_up_pipeline_acc",
+                ):
+                    x0 = pl.slice(x, [BATCH, K_CHUNK], [0, 0])
+                    x1 = pl.slice(x, [BATCH, K_CHUNK], [0, K_CHUNK])
+                    wg0 = pl.slice(wg, [K_CHUNK, N], [0, 0])
+                    wg1 = pl.slice(wg, [K_CHUNK, N], [K_CHUNK, 0])
+                    wu0 = pl.slice(wu, [K_CHUNK, N], [0, 0])
+                    wu1 = pl.slice(wu, [K_CHUNK, N], [K_CHUNK, 0])
+                    gate_acc = pl.matmul(x0, wg0, out_dtype=pl.FP32)
+                    gate_acc = pl.matmul_acc(gate_acc, x1, wg1)
+                    for kb in pl.pipeline(2, NUM_CHUNKS, stage=2):
                         k0 = kb * K_CHUNK
-                        acc = pl.matmul_acc(
-                            acc,
+                        gate_acc = pl.matmul_acc(
+                            gate_acc,
                             pl.slice(x, [BATCH, K_CHUNK], [0, k0]),
-                            pl.slice(w, [K_CHUNK, N], [k0, 0]),
+                            pl.slice(wg, [K_CHUNK, N], [k0, 0]),
+                        )
+                    # Consume gate (to Vec) before the up pipeline so up reuses
+                    # gate's freed Acc buffer — the condition that exposed #1352.
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                        gate_half = pl.aiv_shard(gate_acc)
+                        gate_fp32 = pl.add(gate_half, 0.0)
+                    up_acc = pl.matmul(x0, wu0, out_dtype=pl.FP32)
+                    up_acc = pl.matmul_acc(up_acc, x1, wu1)
+                    for kb in pl.pipeline(2, NUM_CHUNKS, stage=2):
+                        k0 = kb * K_CHUNK
+                        up_acc = pl.matmul_acc(
+                            up_acc,
+                            pl.slice(x, [BATCH, K_CHUNK], [0, k0]),
+                            pl.slice(wu, [K_CHUNK, N], [k0, 0]),
                         )
                     for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                        half = pl.aiv_shard(acc)
-                        vec = pl.add(half, 0.0)
-                        out_tile = pl.assemble(out_tile, pl.cast(vec, pl.BF16), [lane * (BATCH // 2), 0])
-                return pl.assemble(out, out_tile, [0, 0])
+                        up_half = pl.aiv_shard(up_acc)
+                        combined = pl.mul(gate_fp32, up_half)
+                        out_tile = pl.assemble(out_tile, pl.cast(combined, pl.BF16), [lane * (BATCH // 2), 0])
+                out = pl.assemble(out, out_tile, [0, 0])
+                return out
 
+        # Guard: assert explicit UP_DOWN regions produced split InCore kernels.
+        # The acc→acc regression only exists on the AIC side after the AIC/AIV
+        # split, so without this guard a split-lowering regression would make
+        # the test pass vacuously and stop covering #1352.
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910)
-        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(PipelinedMatmulProg)
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(PipelineGateUpProg)
         incore = [f for f in optimized.functions.values() if ir.is_incore_type(f.func_type)]
-        assert len(incore) >= 2, "expected explicit UP_DOWN regions to produce split InCore kernels"
+        assert len(incore) >= 2, (
+            f"Expected explicit UP_DOWN regions to produce split InCore variants for #1352, "
+            f"got {len(incore)} InCore function(s)"
+        )
+
         mlir = self._generate_mlir(optimized)
         assert "pto.tmatmul.acc " in mlir, mlir
         assert not self._has_acc_to_acc_tmov(mlir), (
-            f"Generated MLIR contains invalid pto.tmov acc→acc:\n{mlir}"
+            f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1352):\n{mlir}"
         )
 
 
@@ -7523,10 +7985,11 @@ class TestA5MixedFp8MatmulCodegen:
         ("bias", "pto.tmatmul.bias", "TMATMUL_BIAS("),
     ]
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
-    @pytest.mark.parametrize("form,pto_op", [(form, pto_op) for form, pto_op, _ in _FORMS])
+    @pytest.mark.parametrize("form,pto_op,isa_macro", _FORMS)
     def test_mixed_fp8_operand_dtypes_reach_the_instruction(
-        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
     ):
         mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
@@ -7535,26 +7998,11 @@ class TestA5MixedFp8MatmulCodegen:
         assert f"loc=left, dtype={lhs_text}" in line
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
-
-    @pytest.mark.ptoas_compile
-    @pytest.mark.parametrize(
-        "pair,form_info",
-        [
-            # Keep every form for the pairs absent from the A5 matmul ST.
-            *product((_A5_PAIRS[0], _A5_PAIRS[4]), _FORMS),
-            # The three mixed/E5M2 pairs have a full device ST matrix; retain
-            # one native mnemonic check per pair and instruction form here.
-            *zip(_A5_PAIRS[1:4], _FORMS),
-        ],
-    )
-    def test_mixed_fp8_matmul_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
-        lhs_dtype, rhs_dtype, _, _ = pair
-        form, _, isa_macro = form_info
-        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
-        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-        assert isa_macro in cpp
+        # Reuse exactly the same artifact for the native mnemonic check. The
+        # ordinary job always checks IR; the required-PTOAS job executes both.
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert isa_macro in cpp
 
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_mixed_fp8_matmul_is_rejected_on_a2a3(self, form):
@@ -7686,54 +8134,28 @@ class TestA5GemvCodegen:
         ("bias", "pto.tgemv.bias", "TGEMV_BIAS("),
     ]
 
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
-    @pytest.mark.parametrize("form,pto_op", [(form, pto_op) for form, pto_op, _ in _FORMS])
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
     def test_fp8_operand_dtypes_reach_the_instruction(
-        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
     ):
         mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
-        # Each operand keeps its own dtype: the lhs row vector in left, the rhs
-        # matrix in right, and dst is the f32 Acc tile GEMV always produces.
+        # Each operand keeps its own dtype; dst is the f32 Acc tile.
         assert f"loc=left, dtype={lhs_text}" in line
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert isa_macro in cpp
 
     @pytest.mark.ptoas_compile
-    @pytest.mark.parametrize(
-        "pair,form_info",
-        [
-            # A5 ST exercises the complete four-pair FP8 matrix, but torch
-            # cannot construct HF8. Retain all HF8 forms and representatives
-            # of the FP8 pairs for native mnemonic validation.
-            *product((_FP8_PAIRS[4],), _FORMS),
-            *zip(_FP8_PAIRS[:3], _FORMS),
-            (_FP8_PAIRS[3], _FORMS[0]),
-        ],
-    )
-    def test_fp8_gemv_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
-        lhs_dtype, rhs_dtype, _, _ = pair
-        form, _, isa_macro = form_info
-        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
-        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-        assert isa_macro in cpp
-
-    @pytest.mark.ptoas_compile
-    @pytest.mark.parametrize(
-        "pair,form_info",
-        [
-            # test_gemv_a5.py::test_pre_existing_dtypes_still_run executes all
-            # wide dtype/form combinations. Check one representative per dtype
-            # here, covering each native instruction and the integer Acc path.
-            (_WIDE_PAIRS[0], _FORMS[0]),
-            (_WIDE_PAIRS[1], _FORMS[2]),
-            (_WIDE_PAIRS[2], _FORMS[1]),
-            (_WIDE_PAIRS[3], _FORMS[1]),
-        ],
-    )
-    def test_wide_gemv_compiles_with_native_ptoas(self, tmp_path, pair, form_info):
+    @pytest.mark.parametrize(("dtype", "out_dtype", "dtype_text"), _WIDE_PAIRS)
+    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
+    def test_wide_gemv_compiles_with_native_ptoas(
+        self, tmp_path, dtype, out_dtype, dtype_text, form, pto_op, isa_macro
+    ):
         """The dtypes A5 always had, which the Acc bridge unblocked along with the new ones.
 
         Before `EmitStaticValidGemvAccView`, every one of these was rejected by
@@ -7741,14 +8163,12 @@ class TestA5GemvCodegen:
         rhs[K,N], and dst[M,N]" -- the same message the FP8 pairs got, because the
         trigger is the 16-row dst Acc box and not the operand dtype.
         """
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
-        dtype, out_dtype, dtype_text = pair
-        form, pto_op, isa_macro = form_info
         mlir = self._generate_mlir(self._gemv_program(dtype, dtype, form, out_dtype))
         line = next(line for line in mlir.splitlines() if pto_op in line)
         assert f"loc=left, dtype={dtype_text}" in line
         assert f"loc=right, dtype={dtype_text}" in line
+        if find_ptoas_binary() is None:
+            return  # The dtype assertions above do not require PTOAS.
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert isa_macro in cpp
 

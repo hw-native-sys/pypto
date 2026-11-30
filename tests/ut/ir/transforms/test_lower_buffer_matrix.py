@@ -212,19 +212,10 @@ def test_ptoas_chained_matmul_retains_native_compilation(
         raise
 
 
+@pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
-    "ascend_backend,operand,accumulator,native_ptoas",
-    [
-        pytest.param(backend, operand, accumulator, native, marks=pytest.mark.ptoas_compile if native else ())
-        for backend in _BACKENDS
-        for operand, accumulator in (("FP16", "FP32"), ("BF16", "FP32"), ("FP32", "FP32"), ("INT8", "INT32"))
-        for native in (False, True)
-        # A2 FP16/BF16/INT8 _cube_twice is already assembled and executed in
-        # test_buffer_ir.py for every planner; FP32 and explicit A5 are not.
-        if not native or backend == BackendType.Ascend950 or operand == "FP32"
-    ],
-    indirect=("ascend_backend", "native_ptoas"),
+    "operand,accumulator", [("FP16", "FP32"), ("BF16", "FP32"), ("FP32", "FP32"), ("INT8", "INT32")]
 )
 def test_cube_pipeline_lowers_to_explicit_matrix_storage_and_writes(
     tmp_path: Path,
@@ -271,26 +262,8 @@ class ConditionalAccumulation:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
-    "init_cond,initializing,accumulating,branches,native_ptoas",
-    [
-        pytest.param(
-            condition,
-            initializing,
-            accumulating,
-            branches,
-            native,
-            marks=pytest.mark.ptoas_compile if native else (),
-        )
-        for condition, initializing, accumulating, branches in (
-            ("True", 1, 0, 0),
-            ("False", 0, 1, 0),
-            ("(k0 == 0)", 1, 1, 1),
-        )
-        for native in (False, True)
-        # Runtime predicate is the exact _cube_k_loop ST under all planners.
-        if not native or branches == 0
-    ],
-    indirect=("native_ptoas",),
+    "init_cond,initializing,accumulating,branches",
+    [("True", 1, 0, 0), ("False", 0, 1, 0), ("(k0 == 0)", 1, 1, 1)],
 )
 def test_init_cond_selects_explicit_initializing_and_accumulating_writes(
     tmp_path: Path,
@@ -357,24 +330,8 @@ class WiderAccumulator:
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
-    "init_cond,initializing,accumulating,native_ptoas",
-    [
-        pytest.param(
-            condition, initializing, accumulating, native, marks=pytest.mark.ptoas_compile if native else ()
-        )
-        for condition, initializing, accumulating in (
-            ("", 1, 1),
-            (", init_cond=True", 2, 0),
-            (", init_cond=False", 1, 1),
-            (", init_cond=(flag == 0)", 2, 1),
-        )
-        for native in (False, True)
-        # Preserve the default and explicit false forms in IR; they have the
-        # same accumulating native instruction. Both static and dynamic writes
-        # at valid N=24 still need assembly (the wider-Acc ST uses N=16).
-        if not native or condition
-    ],
-    indirect=("native_ptoas",),
+    "init_cond,initializing,accumulating",
+    [("", 1, 1), (", init_cond=True", 2, 0), (", init_cond=False", 1, 1), (", init_cond=(flag == 0)", 2, 1)],
 )
 def test_wider_accumulator_is_written_through_a_product_shaped_view(
     tmp_path: Path,
@@ -423,15 +380,7 @@ class AutoTiledMatmul:
         return out
 
 
-@pytest.mark.parametrize(
-    "ascend_backend,native_ptoas",
-    [
-        (BackendType.Ascend910, False),
-        (BackendType.Ascend950, False),
-        pytest.param(BackendType.Ascend950, True, marks=pytest.mark.ptoas_compile),
-    ],
-    indirect=True,
-)
+@pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_auto_tiled_matmul_extracts_l0_windows_from_mat(
     tmp_path: Path,
@@ -463,7 +412,9 @@ class TransposedOperand:
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_transposed_operand_relabels_its_mat_window_without_a_copy(planner: passes.MemoryPlanner) -> None:
+def test_transposed_operand_relabels_its_mat_window_without_a_copy(
+    tmp_path: Path, planner: passes.MemoryPlanner, native_ptoas: bool
+) -> None:
     lowered = _lower(TransposedOperand, planner)
     addressed = planner != passes.MemoryPlanner.PTOAS
     mats = [(d, call) for d, call in _allocations(lowered) if d.memory_space == ir.MemorySpace.Mat]
@@ -480,6 +431,8 @@ def test_transposed_operand_relabels_its_mat_window_without_a_copy(planner: pass
         assert len(mats) == 2 and names["buffer.reshape"] == 1
     text = _matrix_mlir(lowered)
     assert text.count("pto.treshape") == (0 if addressed else 1)
+    if native_ptoas:
+        _assemble_matrix(tmp_path, text, BackendType.Ascend910, addressed)
 
 
 def test_fixpipe_quantized_store_is_rejected_until_its_transfer_recipe_exists():
