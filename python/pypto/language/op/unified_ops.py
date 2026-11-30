@@ -113,7 +113,7 @@ from pypto.ir.utils import (
 )
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, CompactMode, PadValue, TensorLayout
+from pypto.pypto_core.ir import AccPhase, AtomicType, CompactMode, PadValue, TensorLayout
 
 from ..typing import BoolLike, IntLike, Scalar, Tensor, Tile
 from . import tensor_ops as _tensor
@@ -1180,17 +1180,34 @@ def quant_mx(
 @overload
 def matmul_mx(lhs: Tensor, lhs_scale: Tensor, rhs: Tensor, rhs_scale: Tensor) -> Tensor: ...
 @overload
-def matmul_mx(lhs: Tile, lhs_scale: Tile, rhs: Tile, rhs_scale: Tile) -> Tile: ...
+def matmul_mx(
+    lhs: Tile,
+    lhs_scale: Tile,
+    rhs: Tile,
+    rhs_scale: Tile,
+    *,
+    acc_phase: AccPhase = ...,
+) -> Tile: ...
 
 
-def matmul_mx(lhs: object, lhs_scale: object, rhs: object, rhs_scale: object) -> Tensor | Tile:
-    """MXFP8/MXFP4 matrix multiplication, dispatched for tensors and tiles."""
+def matmul_mx(
+    lhs: object,
+    lhs_scale: object,
+    rhs: object,
+    rhs_scale: object,
+    *,
+    acc_phase: AccPhase = AccPhase.Unspecified,
+) -> Tensor | Tile:
+    """MXFP8/MXFP4 matrix multiplication with an optional tile accumulator phase."""
+
     if (
         isinstance(lhs, Tensor)
         and isinstance(lhs_scale, Tensor)
         and isinstance(rhs, Tensor)
         and isinstance(rhs_scale, Tensor)
     ):
+        if acc_phase != AccPhase.Unspecified:
+            raise ValueError("matmul_mx acc_phase requires Tile operands")
         return _tensor.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
     if (
         isinstance(lhs, Tile)
@@ -1198,7 +1215,7 @@ def matmul_mx(lhs: object, lhs_scale: object, rhs: object, rhs_scale: object) ->
         and isinstance(rhs, Tile)
         and isinstance(rhs_scale, Tile)
     ):
-        return _tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
+        return _tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, acc_phase=acc_phase)
     _raise_type_dispatch_error("matmul_mx", lhs, lhs_scale, rhs, rhs_scale)
 
 
@@ -2130,11 +2147,10 @@ def gather_row(
     *,
     valid_shape: Sequence[IntLike] | None = None,
 ) -> Tensor | Tile:
-    """Gather one GM row into a sub-region of an on-chip accumulator (DPS).
+    """Load a GM window into a sub-region of an on-chip accumulator in place.
 
-    Dispatched on ``dst`` — the destination accumulator. ``src`` is a ``Tensor``
-    on both paths: this op always reads from global memory, so it is the
-    destination, not the source, that names the level.
+    Dispatches on the type of ``dst``. For a tile destination, see
+    ``pypto.language.op.tile_ops.gather_row`` for ``MX_A_ND`` requirements.
     """
     args = (src, dst_offset, src_offset, shapes, transpose)
     if isinstance(dst, Tensor):

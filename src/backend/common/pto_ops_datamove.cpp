@@ -526,8 +526,21 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   INTERNAL_CHECK_SPAN(!transpose || (vr_const && vc_const), op->span_)
       << "Internal error: tile.gather_row transpose=True requires a static valid_shape";
 
-  std::string dst = codegen.GetCurrentResultTarget();
-  std::string dst_type = codegen.GetCurrentResultTileBufTypeString();
+  // An EvalStmt has no result target. Its write still goes to the buffer
+  // bound to the first operand, whose emitted type may differ from the IR type.
+  const auto dst_var = ir::AsVarLike(op->args_[0]);
+  INTERNAL_CHECK_SPAN(dst_var, op->span_) << "tile.gather_row dst must be a Var or IterArg";
+  const auto input_dst = codegen.LookupVarName(dst_var);
+  const auto input_dst_type = codegen.GetSSATileBufType(input_dst);
+  INTERNAL_CHECK_SPAN(!input_dst.empty() && !input_dst_type.empty(), op->span_)
+      << "Internal error: tile.gather_row dst '" << dst_var->name_hint_ << "' has no bound tile_buf";
+  // Only an assignment owns a result target. An earlier side-effecting
+  // EvalStmt can leave a buffer name in the emitter's result state.
+  const auto result_dst = codegen.GetCurrentResultVar() ? codegen.GetCurrentResultTarget() : std::string{};
+  const auto& dst = result_dst.empty() ? input_dst : result_dst;
+  const auto dst_type = codegen.GetSSATileBufType(dst);
+  INTERNAL_CHECK_SPAN(!dst_type.empty(), op->span_)
+      << "Internal error: tile.gather_row result target '" << dst << "' has no bound tile_buf";
   const auto pto_dst_offset = codegen::GetPtoTileCoordinates(*dst_tile_type, dst_off->elements_);
   std::string row_off = codegen.GetExprAsCode(pto_dst_offset[0]);
   std::string col_off = codegen.GetExprAsCode(pto_dst_offset[1]);
@@ -536,6 +549,14 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // per-row shape/valid.
   const auto dst_space = dst_tile_type->memory_space_.value_or(ir::MemorySpace::Mat);
   auto view_info = codegen::ExtractTileTypeInfo(*dst_tile_type, codegen.GetTypeString(dst_tile_type->dtype_));
+  const auto& source_view = src_tensor_type->tensor_view_;
+  const bool mx_scale = source_view.has_value() && source_view->layout == ir::TensorLayout::MX_A_ND;
+  if (mx_scale) {
+    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
+        << "MX_A_ND gather requires A5";
+    CHECK_SPAN(!codegen.IsTileViewName(input_dst) && !codegen.IsTileViewName(dst), op->span_)
+        << "MX_A_ND gather destination must be a packed local Mat allocation";
+  }
 
   // In a boxed (NZ/fractal) layout — i.e. an L1/Mat matmul operand — the inner
   // box has a fixed granularity, and pto.subview requires the *physical* size to
@@ -586,12 +607,10 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
      << ir::As<ir::ConstInt>(pto_shape[0])->value_ << ", " << ir::As<ir::ConstInt>(pto_shape[1])->value_
-     << "] valid [" << dst_valid_codes[0] << ", " << dst_valid_codes[1] << "]";
-  if (!dst_type.empty() && !view_type.empty()) {
-    sv << " : " << dst_type << " -> " << view_type;
-  }
+     << "] valid [" << dst_valid_codes[0] << ", " << dst_valid_codes[1] << "] : " << dst_type << " -> "
+     << view_type;
   codegen.Emit(sv.str());
-  if (!view_type.empty()) codegen.RegisterTileBufType(dst_view, view_type);
+  codegen.RegisterTileBufType(dst_view, view_type);
 
   // GM source window -> partition_view, then tload into the subview. The
   // partition carries the *transfer extent*, not the static window — same as
@@ -654,9 +673,9 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   }
 
   std::ostringstream tload_line;
-  tload_line << "pto.tload ins(" << src_pview << " : " << partition_type << ") outs(" << dst_view;
-  if (!view_type.empty()) tload_line << " : " << view_type;
-  tload_line << ")";
+  tload_line << "pto.tload ins(" << src_pview << " : " << partition_type << ") outs(" << dst_view << " : "
+             << view_type << ")";
+  if (mx_scale) tload_line << " {layout = #pto.layout<mx_a_nd>}";
   codegen.Emit(tload_line.str());
   return "";
 }
@@ -872,6 +891,14 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op, codegen::Codeg
   return "";
 }
 
+static std::string EmitScaleAddressBinding(codegen::PTOCodegen& codegen, const ir::ExprPtr& payload) {
+  const auto src = codegen.GetExprAsCode(payload);
+  const auto src_type = codegen.GetExprTypeAnnotation(payload);
+  codegen.Emit("pto.tget_scale_addr ins(" + src + " : " + src_type + ") outs(" +
+               codegen.GetCurrentResultTarget() + " : " + codegen.GetCurrentResultTileBufTypeString() + ")");
+  return "";
+}
+
 // Helper for compiler-generated tile.tget_scale_addr (DPS, A5):
 //   pto.tget_scale_addr ins(%src : src_ty) outs(%dst_scale : dst_ty)
 //
@@ -882,32 +909,10 @@ static std::string MakeTGetScaleAddrCodegenPTO(const CallPtr& op, codegen::Codeg
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << op->op_->name_ << " requires 2 arguments (dst_scale, src), but got " << op->args_.size();
 
-  std::string src = codegen.GetExprAsCode(op->args_[1]);
-  std::string src_ty = codegen.GetExprTypeAnnotation(op->args_[1]);
-  std::string dst = codegen.GetCurrentResultTarget();
-  std::string dst_ty = codegen.GetCurrentResultTileBufTypeString();
-
-  std::string input_ssa = codegen.GetExprAsCode(op->args_[0]);
-  INTERNAL_CHECK_SPAN(!dst.empty() && dst == input_ssa, op->span_)
-      << "Internal error: " << op->op_->name_
-      << " result SSA must alias the dst_scale input SSA (the in-place "
-         "aliasing from set_output_reuses_input(0) + InitMemRef did not take effect); got dst="
-      << dst << ", input=" << input_ssa
-      << ". This usually means IsInPlaceInput0DpsOp is out of sync with the op registry's "
-         "set_output_reuses_input flag.";
-
-  std::ostringstream oss;
-  oss << "pto.tget_scale_addr ins(" << src;
-  if (!src_ty.empty()) {
-    oss << " : " << src_ty;
-  }
-  oss << ") outs(" << dst;
-  if (!dst_ty.empty()) {
-    oss << " : " << dst_ty;
-  }
-  oss << ")";
-  codegen.Emit(oss.str());
-  return "";
+  const auto dst = codegen.GetCurrentResultTarget();
+  INTERNAL_CHECK_SPAN(!dst.empty() && dst == codegen.GetExprAsCode(op->args_[0]), op->span_)
+      << "tile.tget_scale_addr result must alias its dst_scale input";
+  return EmitScaleAddressBinding(codegen, op->args_[1]);
 }
 
 // Helper for tile.scatter (TSCATTER index form, DPS):
@@ -1372,6 +1377,9 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
   reg("tile.gather_compare", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeGatherCompareCodegenPTO(op, codegen);
   });
+  reg("tile.bind_scale_addr", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return EmitScaleAddressBinding(AsPto(codegen), op->args_[0]);
+  });
   reg("tile.tget_scale_addr", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTGetScaleAddrCodegenPTO(op, codegen);
   });
@@ -1682,11 +1690,20 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     auto acc_code = codegen.GetExprAsCode(acc);
     auto dst_type = codegen.GetExprTypeAnnotation(dst);
     auto acc_type = codegen.GetExprTypeAnnotation(acc);
-    const std::string mode = "accToVecMode = #pto.acc_to_vec_mode<dual_mode_split_m>";
-    if (op->GetKwarg<int>("st_phase", 0) == static_cast<int>(ir::STPhase::kFinal)) {
-      // Final consumes the unit flag through the full-window TMOV instruction.
+    const bool single_lane = op->GetKwarg<int>("split", 0) == 0;
+    const bool final = op->GetKwarg<int>("st_phase", 0) == static_cast<int>(ir::STPhase::kFinal);
+    const char* acc_to_vec_mode = "dual_mode_split_m";
+    if (single_lane) {
+      const int lane = op->GetKwarg<int>("aiv_subblockid");
+      INTERNAL_CHECK_SPAN(lane == 0 || lane == 1, op->span_) << "Invalid direct FixPipe destination lane";
+      acc_to_vec_mode = lane == 0 ? "single_mode_vec0" : "single_mode_vec1";
+    }
+    const std::string mode = std::string("accToVecMode = #pto.acc_to_vec_mode<") + acc_to_vec_mode + ">";
+    if (single_lane || final) {
+      // The destination dtype selects conversion and Final selects the unit flag on TMOV.
+      const char* phase_attr = final ? ", stPhase = #pto<st_phase final>" : "";
       codegen.Emit("pto.tmov ins(" + acc_code + " : " + acc_type + ") outs(" + dst_code + " : " + dst_type +
-                   ") {" + mode + ", stPhase = #pto<st_phase final>}");
+                   ") {" + mode + phase_attr + "}");
     } else {
       // This manually addressed primitive has an explicit in-bounds offset
       // contract. Cast to index without the partition_view helper's runtime
@@ -1732,26 +1749,55 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     return MakeGatherRowCodegenPTO(op, codegen);
   });
 
-  reg("tile.extract", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 4, op->span_)
-        << "tile.extract requires 4 arguments (src, index_row, index_col, shape), but got "
-        << op->args_.size();
+        << op->op_->name_ << " requires 4 arguments, but got " << op->args_.size();
 
-    std::string src = codegen.GetExprAsCode(op->args_[0]);
-    std::string src_type = codegen.GetExprTypeAnnotation(op->args_[0]);
-    const auto offsets = GetSizeCodes({op->args_[1], op->args_[2]}, codegen);
-    // args_[3] is the shape tuple: type-deduction only, no PTO operand.
+    const bool explicit_destination = ir::IsOp(op, "tile.extract_into");
+    const size_t source_index = explicit_destination ? 1 : 0;
+    std::string src = codegen.GetExprAsCode(op->args_[source_index]);
+    std::string src_type = codegen.GetExprTypeAnnotation(op->args_[source_index]);
+    const auto offsets = GetSizeCodes({op->args_[source_index + 1], op->args_[source_index + 2]}, codegen);
 
     std::string result_target = codegen.GetCurrentResultTarget();
     std::string result_type = codegen.GetCurrentResultTileBufTypeStringFromTileType();
 
     auto existing_type = codegen.GetSSATileBufType(result_target);
-    if (!result_type.empty() && existing_type != result_type) {
+    if (explicit_destination) {
+      const auto dst_tile = ir::As<ir::TileType>(op->args_[0]->GetType());
+      INTERNAL_CHECK_SPAN(dst_tile, op->span_) << "tile.extract_into destination must be a TileType";
+      if (dst_tile->memory_space_ == ir::MemorySpace::Left ||
+          dst_tile->memory_space_ == ir::MemorySpace::Right) {
+        // A subview's actual PTO descriptor can differ from the planned
+        // result type (notably dynamic validity). Use the existing handle,
+        // never an independently allocated descriptor for the SSA result.
+        result_target = codegen.GetExprAsCode(op->args_[0]);
+        result_type = codegen.GetExprTypeAnnotation(op->args_[0]);
+        codegen.SetCurrentResultBuf(result_target);
+        // Native TEXTRACT has no destination pitch argument. A boxed Left window
+        // must span its parent's row extent and a Right window its column extent;
+        // otherwise the compact write would clobber neighboring slot data.
+        for (const auto* window = codegen.FindSubviewAncestor(result_target); window;
+             window = codegen.FindSubviewAncestor(window->source_ssa)) {
+          const bool dense = dst_tile->memory_space_ == ir::MemorySpace::Left
+                                 ? window->view_rows == window->source_rows
+                                 : window->view_cols == window->source_cols;
+          CHECK_SPAN(dense, op->span_)
+              << "tile.extract_into destination must be a dense L0 slot: Left must span all parent "
+                 "rows, Right must span all parent columns";
+        }
+      } else {
+        // Preserve the compiler-bound MX scale handle and its exact type.
+        INTERNAL_CHECK_SPAN(
+            result_target == codegen.GetExprAsCode(op->args_[0]) && existing_type == result_type, op->span_)
+            << "tile.extract_into must write the bound scale destination handle";
+      }
+    } else if (!result_type.empty() && existing_type != result_type) {
       result_target = codegen.AllocNewTileBuf(result_type, "extract_buf");
       codegen.SetCurrentResultBuf(result_target);
     }
-    if (!result_type.empty()) {
+    if (!result_type.empty() && !explicit_destination) {
       codegen.RegisterTileBufType(result_target, result_type, codegen.GetCurrentResultTileType());
     }
 
@@ -1767,7 +1813,9 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     oss << ")";
     codegen.Emit(oss.str());
     return std::string("");
-  });
+  };
+  reg("tile.extract", emit_extract);
+  reg("tile.extract_into", emit_extract);
 
   reg("tile.reshape", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);

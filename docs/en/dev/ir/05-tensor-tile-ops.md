@@ -137,6 +137,7 @@ re-export them through the existing public modules.
 | **Quantization** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 quantization returning `{quant, FP8E8M0 scale}`. `dtype` is FP8E4M3FN (FP16/BF16/FP32 source) or FP4E2M1X2 (FP16/BF16 source only). Axis1 maps `[M,K]` to FP4 `[M,K/2]`; axis0 maps `[N,K]` to `[K,N/2]`. Scales remain `[M,K/32]` / `[K/32,N]`. Requires a full valid region, `K % 64 == 0`, axis1 `M % 16 == 0`, axis0 `N % 32 == 0`; FP4 axis0 requires `N % 64 == 0` for the ISA carrier stride. `quant_scale_alg="ocp"` is the default; NV FP16/BF16 supports axis0 only. Packed FP4 uses the PYPTO or DSA_RP memory planner. [Pass 13](../passes/15-lower_composite_ops.md) emits TQUANT plus exponent X-to-ZZ TMOV. FP4 tile results need supported Mat→Left/Right placement before `matmul_mx`; `tensor.matmul_mx` also accepts native packed FP4 with logical M/K/N aligned to 32/64/64 (see [FP4](../fp4.md)). `pl.tile.quant_mx_raw` exposes native TQUANT and UINT8 exponents without these blocked-scale alignments: axis1 allows arbitrary positive M and K%32 (native FP4 K%64); static partial valid regions are supported (axis1 requires tight physical columns). |
 | **Transform** | `tile.slice` | Extract a sub-tile with static shape, optional dynamic valid_shape, and optional `drop_dims` (numpy-style rank reduction over static unit axes; result clamped to a 2D minimum) |
 | - | `tile.extract` | Extract a sub-tile from `src` at `(index_row, index_col)` — ISA TEXTRACT Variant 1 (Mat→Left/Right, Acc→Mat). The result's layout comes from `target_memory`'s implicit view, except `Left`/`Right`, which take the TEXTRACT-side L0 formats (these differ from `tile.move`'s TMOV-side ones) |
+| - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` lowers to this IR op. A5 standard TEXTRACT into an existing dense, full-valid Left/Right destination; returns the same storage. Unlike allocating `tile.extract`, the destination can be a dynamic L0 slot view. Does not support pitched half copies. |
 | - | `tile.reshape` | Reshape tile to new dimensions (element count must match). Carries the source's `valid_shape` through without widening it — see [Reshape and the valid region](#reshape-and-the-valid-region) |
 | - | `tile.reinterpret_view` | Zero-copy view with a different dtype and the same exact bytes; optional shape uses layout-aware inference (packed flat tiles only) |
 | - | `tile.transpose` | Swap two axes of a tile |
@@ -424,3 +425,34 @@ snapshot from this actual table. A listed name denotes the restricted recipe
 above, not every form of that logical operator. Tests exercise public lowering,
 binary round trips, BufferIR verification, explicit destination identities, and
 native compilation; they do not substitute for numerical device acceptance.
+
+## Loading MX scales into an existing tile
+
+On A5, `tile.gather_row(dst, src, dst_offset, src_offset, shapes)` loads a
+dense `MX_A_ND` FP8E8M0 source into a window of an existing A/ZZ Mat tile.
+Offsets use `[row, group]` and `transpose` must be `False`. `shapes` and
+`valid_shape` describe the transfer. The result aliases the entire
+destination and each write preserves its other windows. A distributed
+source uses the current rank's local tensor.
+
+The source and destination must be fully valid and packed. Each transfer
+must cover all groups and complete 16×2 scale boxes. Both group offsets
+are zero. The destination row offset is static and aligned to 16. The
+caller ensures a dynamic source row offset is in bounds.
+
+For a B scale assembled from two disjoint 128-row cache pages, load both
+pages as A/ZZ and then use `tile.transpose_view` to obtain the B/NN view
+of the same bytes:
+
+```python
+src = pl.tensor.view(k_scale, [cache_rows, 4], layout=pl.MX_A_ND)
+scale_zz: pl.Tile[
+    [256, 4], pl.FP8E8M0, pl.Mem.Mat,
+    pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32),
+] = pl.tile.create([256, 4], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
+scale_zz = pl.tile.gather_row(scale_zz, src, [0, 0], [page0 * 128, 0], [128, 4])
+scale_zz = pl.tile.gather_row(scale_zz, src, [128, 0], [page1 * 128, 0], [128, 4])
+right_scale = pl.tile.move(pl.tile.transpose_view(scale_zz), target_memory=pl.Mem.RightScale)
+```
+
+Each `gather_row` lowers to one `MX_A_ND` TLOAD into the destination window.

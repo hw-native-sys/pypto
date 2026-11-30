@@ -429,6 +429,9 @@ Tile `matmul_mx` supports all four FP8E4M3FN/FP8E5M2 pairs. Tensor `matmul_mx` s
 | `tile.matmul_mx` / `pl.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`. Use distinct FP8E8M0 scales of logical shape `[M, ceil(K/32)]` / `[ceil(K/32), N]` and FP32 Acc `[M,N]`. Logical physical M/K/N must align to 16/64/32 (FP4: 16/64/64), with additional boxed tile alignment. Valid K must preserve the physical scale-group count. PyPTO checks constant extents. PTOAS verifies symbolic geometry. |
 | `tensor.matmul_mx` | Static oriented 2D data, loaded to Mat before Left/Right staging. M/K/N align to 16/64/32 (FP4: 32/64/64). For FP4, the contiguous axis counts packed bytes: ND shapes `[M,K/2]` / `[K,N/2]`, DN `[M/2,K]` / `[K/2,N]`. Scales and FP32 output retain their logical shapes. The canonical M/K/N of 128/64/64 uses `[128,2]` / `[2,64]` scales in ZZ/NN for both FP8 and FP4. |
 | `tile.matmul_mx_acc` / `pl.matmul_mx_acc`, `tile.matmul_mx_bias` / `pl.matmul_mx_bias` | Acc prepends an accumulator and updates it in place via `set_output_reuses_input(0)`. Its physical and valid M/N must match the result. Bias appends an FP32 `[1,N]` operand. |
+| `tile.gemv_mx`, `tile.gemv_mx_acc`, `tile.gemv_mx_bias` | A5 MX GEMV. The left operand has one physical and valid row. FP8E4M3FN / FP8E5M2 pairs and packed FP4 pairs are supported. The Mat-to-Left row vector moves in 512-byte blocks. Packed FP4 packs along K and requires full valid K/N. The distinct FP8E8M0 scales have shapes `[1, ceil(valid_K/32)]` and `[ceil(valid_K/32), physical_N]`. Load a row-major GM left scale with `MX_A_ND`. The FP32 result uses a 16-row Acc buffer with one valid row. Acc shares input storage and Bias takes FP32 `[1,N]`. |
+| `tile.bind_scale_addr` | Creates an empty scale handle at the address derived from an MX payload. |
+| `tile.extract_into` | Writes a Mat window into a bound MX scale or dense, full-valid L0 data destination and returns its SSA alias. |
 | `tile.tget_scale_addr` | Internal DPS binding that updates `dst_scale` in place (`LeftScale↔Left`, `RightScale↔Right`). `InsertMxScaleAddr` inserts it after `InferTileMemorySpace`. |
 
 - MX-layout sources reject `tensor.slice`, `tensor.reshape`, `tensor.transpose`, `tensor.reinterpret_view`, ordinary `tensor.view`, `pld.tile.remote_load`, and tensor/tile `gather_row`. The subview path cannot represent a base offset. GM staging supports product-preserving FP8E8M0 shaped aliases between ND backing and `MX_A_ZZ` / `MX_B_NN`.
@@ -489,8 +492,8 @@ mints a correctly typed accumulator, at the cost of a phi between the branches.
 
 ### Accumulator phases (A2/A3 and A5)
 
-`tile.matmul`, `tile.matmul_acc`, `tile.gemv`, `tile.gemv_acc`, and
-`tile.gemv_bias` accept `acc_phase` as `pl.AccPhase.Unspecified` (the default),
+The `tile.matmul`, `tile.matmul_acc`, GEMV, and MX GEMM/GEMV tile operations
+accept `acc_phase` as `pl.AccPhase.Unspecified` (the default),
 `pl.AccPhase.Partial`, or `pl.AccPhase.Final`. `Unspecified` preserves the
 existing behavior. Use `Partial` while more K chunks remain and `Final` for
 the last chunk. The Matmul DSL entry points make `acc_phase` keyword-only,
@@ -499,7 +502,7 @@ existing fourth positional `init_cond`; the IR wrapper likewise preserves
 its positional `span`. Both initialization and accumulation codegen arms
 carry the selected phase.
 
-With `AccPhase.Final`, `matmul_acc` requires the product's valid M/N rectangle
+With `AccPhase.Final`, `matmul_acc` and `matmul_mx_acc` require the product's valid M/N rectangle
 to provably equal the accumulator's valid rectangle. A smaller update of a
 wider accumulator is rejected: its Final store would check untouched blocks
 whose unit flags the MAD did not set. Use a matching accumulator window, or
@@ -672,23 +675,22 @@ follow — the restriction `set_flag` / `wait_flag` already carry.
 | `system.sync_src` | Set sync flag | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.sync_dst` | Wait sync flag | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.set_flag` / `system.wait_flag` | Explicit intra-core pipeline event | `src_pipe`, `dst_pipe`, static `event_id` or one dynamic INDEX operand; optional `core_type` |
+| `system.get_buf` / `system.rls_buf` | A5 AIC hardware buffer token (mode 0) | One INDEX operand, static or dynamic in [0, 31]; `pipe` M or FIX |
 | `system.task_invalid` | Sentinel `TaskId::invalid()` — "no producer" seed for a TaskId carry | None |
 | `system.task_is_valid` | Test whether a `TASK_ID` value is a valid (non-sentinel) handle | None; sole positional arg is the TaskId Var |
 | `system.available_cluster_count` | This run's MIX cluster (= AIC) count, read from the device. Result `Scalar[INT32]` | None |
 | `system.available_aiv_count` | This run's standalone AIV core count, read from the device. Result `Scalar[INT32]` | None |
 
-The explicit flag calls have `UnknownType` and are retained as `EvalStmt(Call)`.
-`src_pipe` and `dst_pipe` are distinct concrete `PipeType` values (not `ALL`).
-Exactly one event form is present: a literal `event_id` in `[0, 7]`, or one
-`ScalarType(INDEX)` operand whose runtime value must stay in that range.
-`core_type` is optional `"aic"` / `"aiv"` IR metadata for mixed-kernel placement.
-Codegen emits `pto.set_flag` / `pto.wait_flag`, or the `_dyn` variants for an
-INDEX operand. A dynamic operand folded to a constant remains an operand and
-still emits the `_dyn` form; IR printing preserves it with `pl._dump.call`.
-The calls do not represent cross-core synchronization.
-The `PipelineLoopValid` verifier rejects either call inside a `ForKind::Pipeline`
-loop before pipeline scheduling. The scheduling passes also reject this placement
-when optional IR verification is disabled. Explicit flags work in ordinary loops.
+Explicit flag calls return `UnknownType` and are retained as `EvalStmt(Call)`.
+`src_pipe` and `dst_pipe` must be distinct concrete `PipeType` values (not `ALL`).
+Use either a literal `event_id` in `[0, 7]` or one `ScalarType(INDEX)` operand
+with the same runtime range. Optional `core_type` (`"aic"` / `"aiv"`) is IR metadata for mixed-kernel placement. Codegen emits `pto.set_flag` / `pto.wait_flag`, using
+`_dyn` for INDEX operands even when folded to constants; `pl._dump.call` preserves
+that operand form in printed IR. These calls do not synchronize cores.
+Explicit flags work in ordinary loops, but `PipelineLoopValid` and scheduling
+passes reject them in `ForKind::Pipeline` even with optional verification disabled.
+
+A5 buffer token operations return `UnknownType` with fixed CUBE affinity. EmitC maps M to `TMATMUL` and FIX to `TSTORE_ACC`, the only native operation kinds PTOAS 0.78 legalizes for `get_buf` / `rls_buf` and their `_dyn` variants. Like explicit flags, buffer tokens are rejected inside `pl.pipeline`.
 
 `system.syncall` has two modes, selected by its `mode` **IR attribute**; the Python surfaces spell them as `pl.SyncAllMode` members instead (see below). The **hard** form (attr `"hard"`, the default) emits an FFTS barrier that waits for **all** physical cores of the selected `core_type`; the kernel must be launched at full occupancy (one block per physical core) **and with `sync_start=True`** (so all blocks are co-resident — a non-sync_start launch may dispatch blocks in waves and deadlock the barrier), or it deadlocks (AICore error 507018). The **soft** form (attr `"soft"`) polls a shared GM workspace and so works at **partial** occupancy. `gm_workspace` is a shared, zero-initialized GM `INT32` tensor containing at least 16 elements (64 bytes). Pass it as a kernel parameter so all blocks share one buffer; it must occupy an exclusive cache line and be zero-initialized before its first use.
 
@@ -724,7 +726,7 @@ Use `pl.system.sync_set(event_id, pipe=..., ffts_mode=...)` and `pl.system.sync_
 | Operation | Args | Description | Kwargs |
 | --------- | ---- | ----------- | ------ |
 | `tile.tpush_to_aiv` | 1 (tile) | Push tile from Cube to Vector | `split`, optional `id` |
-| `tile.tpush_to_aiv_direct` (internal) | 3 (Acc, dst, offset) | Direct push into peer UB, no FIFO | `split=1`, `st_phase` |
+| `tile.tpush_to_aiv_direct` (internal) | 3 (Acc, dst, offset) | Direct write into peer UB. Split 1 sends FP32 row halves with optional fragment offsets. For split 0, see [explicit AIV lane](../../api/system.md#explicit-aiv-lane). | `split`, `st_phase`, optional `aiv_subblockid` |
 | `tile.tpush_to_aic` | 1 (tile) | Push tile from Vector to Cube | `split`, optional `id` |
 | `tile.tpop_from_aic` | 0 | Pop tile from Cube pipe (→ TileType) | `split`, optional `id` |
 | `tile.tpop_from_aiv` | 0 | Pop tile from Vector pipe (→ TileType) | `split`, optional `id` |

@@ -131,22 +131,14 @@ std::string FormatFloatConstant(double value, DataType dtype) {
   return os.str();
 }
 
-// Validate the borrowed-Tile ABI using IR value flow, before allocation and phi
-// handles erase view identity. Each dependency edge is visited once by a
-// monotone worklist; ordered lookups keep the analysis O(N log N), including
-// loop backedges. Fresh producers such as tile.extract end view provenance.
-class SimtTileProvenanceChecker : public ir::IRVisitor {
+// Check Tile view provenance before allocation and phi handles erase it.
+// Each worklist visits an alias edge at most once (O(N log N) with ordered
+// lookups), including loop backedges.
+class TileProvenanceChecker : public ir::IRVisitor {
  public:
   void Check(const StmtPtr& body) {
     VisitStmt(body);
-    std::vector<const ir::Var*> worklist(views_.begin(), views_.end());
-    for (size_t i = 0; i < worklist.size(); ++i) {
-      const auto users = users_.find(worklist[i]);
-      if (users == users_.end()) continue;
-      for (const auto* user : users->second) {
-        if (views_.insert(user).second) worklist.push_back(user);
-      }
-    }
+    if (!launches_.empty()) Propagate(views_);
     for (const auto& launch : launches_) {
       for (const auto& arg : launch->args_) {
         if (!As<TileType>(arg->GetType())) continue;
@@ -156,6 +148,12 @@ class SimtTileProvenanceChecker : public ir::IRVisitor {
                "materialize the window with tile.extract before launching";
       }
     }
+    if (!single_lane_writebacks_.empty()) Propagate(non_packed_slices_);
+    for (const auto& fixpipe_call : single_lane_writebacks_) {
+      const auto mailbox = ir::AsVarLike(fixpipe_call->args_[1]);
+      CHECK_SPAN(mailbox && !non_packed_slices_.count(mailbox.get()), fixpipe_call->span_)
+          << "Single-lane tpush_to_aiv requires a contiguous destination with its full physical row pitch";
+    }
   }
 
  protected:
@@ -164,27 +162,45 @@ class SimtTileProvenanceChecker : public ir::IRVisitor {
   void VisitExpr(const ExprPtr&) override {}
 
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (!As<TileType>(op->var_->GetType())) return;
-    if (ir::AsVarLike(op->value_)) {
-      AddEdge(op->value_, op->var_);
-    } else if (auto call = As<ir::Call>(op->value_)) {
+    const auto call = As<ir::Call>(op->value_);
+    // Binding the result of a side-effecting writeback gives it UnknownType.
+    RecordSingleLaneWriteback(call);
+    const auto tile_type = As<TileType>(op->var_->GetType());
+    if (!tile_type) return;
+    if (call) {
       // YieldFixup may insert tile.move into the canonical branch storage;
-      // it is not proof of an independent dense allocation. Require explicit
-      // tile.extract for materialization of an otherwise unsupported view.
-      // assemble updates input 0 without changing its physical layout. The
-      // inserted source's view provenance does not describe the destination.
+      // it is not proof of an independent dense allocation. The other ops
+      // update input 0 and keep that destination's physical pitch.
       if (ir::IsOp(call, "tile.move") || ir::IsOp(call, "tile.set_validshape") ||
           ir::IsOp(call, "tile.assemble")) {
         AddEdge(call->args_[0], op->var_);
-      } else if (ir::op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+        return;
+      }
+      if (ir::op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
         views_.insert(op->var_.get());
-      } else if (const auto* entry = ir::LookupOpEntry(call->op_)) {
-        if (const auto input = entry->GetOutputReusesInputArg()) {
-          AddEdge(call->args_[*input], op->var_);
+      }
+      if (ir::IsOp(call, "tile.slice")) {
+        const auto src_type = As<TileType>(call->args_[0]->GetType());
+        const auto src_cols =
+            src_type && src_type->shape_.size() == 2 ? As<ir::ConstInt>(src_type->shape_[1]) : nullptr;
+        const auto slice_shape = As<ir::MakeTuple>(call->args_[1]);
+        const bool is_matrix_slice = slice_shape && slice_shape->elements_.size() == 2;
+        const auto slice_rows = is_matrix_slice ? As<ir::ConstInt>(slice_shape->elements_[0]) : nullptr;
+        const auto slice_cols = is_matrix_slice ? As<ir::ConstInt>(slice_shape->elements_[1]) : nullptr;
+        // Use the physical window before drop_dims can turn a column into a
+        // logical row. Only one physical row can be cropped without a gap.
+        const bool contiguous =
+            (slice_rows && slice_rows->value_ == 1) ||
+            (src_cols && slice_cols && src_cols->value_ > 0 && src_cols->value_ == slice_cols->value_);
+        if (!contiguous) {
+          non_packed_slices_.insert(op->var_.get());
         }
       }
     }
+    if (auto source = ir::op_predicates::GetBufferAliasSource(op->value_)) AddEdge(source, op->var_);
   }
+
+  void VisitStmt_(const EvalStmtPtr& op) override { RecordSingleLaneWriteback(As<ir::Call>(op->expr_)); }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     yield_targets_.push_back(op->return_vars_);
@@ -199,7 +215,7 @@ class SimtTileProvenanceChecker : public ir::IRVisitor {
     if (yield_targets_.empty()) return;
     const auto& targets = yield_targets_.back();
     INTERNAL_CHECK_SPAN(op->value_.size() == targets.size(), op->span_)
-        << "Internal error: SIMT provenance yield arity mismatch";
+        << "Internal error: Tile provenance yield arity mismatch";
     for (size_t i = 0; i < targets.size(); ++i) AddEdge(op->value_[i], targets[i]);
   }
 
@@ -211,6 +227,23 @@ class SimtTileProvenanceChecker : public ir::IRVisitor {
   }
 
  private:
+  void RecordSingleLaneWriteback(const CallPtr& call) {
+    if (call && ir::IsOp(call, "tile.tpush_to_aiv_direct") && call->GetKwarg<int>("split", 0) == 0) {
+      single_lane_writebacks_.push_back(call);
+    }
+  }
+
+  void Propagate(std::set<const ir::Var*>& values) const {
+    std::vector<const ir::Var*> worklist(values.begin(), values.end());
+    for (size_t i = 0; i < worklist.size(); ++i) {
+      const auto users = users_.find(worklist[i]);
+      if (users == users_.end()) continue;
+      for (const auto* user : users->second) {
+        if (values.insert(user).second) worklist.push_back(user);
+      }
+    }
+  }
+
   void AddEdge(const ExprPtr& source, const VarPtr& target) {
     if (!As<TileType>(target->GetType())) return;
     const auto var = ir::AsVarLike(source);
@@ -231,8 +264,10 @@ class SimtTileProvenanceChecker : public ir::IRVisitor {
 
   std::map<const ir::Var*, std::vector<const ir::Var*>> users_;
   std::set<const ir::Var*> views_;
+  std::set<const ir::Var*> non_packed_slices_;
   std::vector<std::vector<VarPtr>> yield_targets_;
   std::vector<ir::SimtLaunchStmtPtr> launches_;
+  std::vector<CallPtr> single_lane_writebacks_;
 };
 
 // Implemented by the generated kernel wrapper rather than by PTO MLIR. Keep
@@ -1392,7 +1427,9 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
 }
 
 void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
-  if (!simt_functions_.empty()) SimtTileProvenanceChecker().Check(func->body_);
+  if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
+    TileProvenanceChecker().Check(func->body_);
+  }
   parameter_backed_tile_bases_.clear();
   if (UsesBufferIR(func)) {
     GenerateBufferFunction(func);
@@ -1481,7 +1518,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   const bool uses_l2_cache_offset =
       collector.UsesL2BypassLoad() && backend_->GetHandler()->GetPtoTargetArch() == "a2a3";
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
-  const auto tensor_views = PrepareTensorParameterViews(*func, /*buffer_ir=*/false, ffts_workspace_vars);
+  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
   }
@@ -1568,55 +1605,22 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   stream_ << "  func.func @" << func->name_ << "(";
 
-  // Separate params into tensors and scalars for tensors-first dispatch order.
-  // PTOParam dispatches args as [tensors..., scalars...] regardless of function
-  // signature order, so the MLIR function signature must match that layout.
-  // DistributedTensorType inherits TensorType and uses the same `!pto.ptr<T>`
-  // signature slot — fold it into the tensor partition via ir::AsTensorTypeLike.
-  std::vector<size_t> tensor_param_indices;
-  std::vector<size_t> scalar_param_indices;
-  for (size_t i = 0; i < func->params_.size(); i++) {
-    if (ir::AsTensorTypeLike(func->params_[i]->GetType())) {
-      tensor_param_indices.push_back(i);
-    } else {
-      scalar_param_indices.push_back(i);
-    }
-  }
-
-  // Assign %argN names: tensors get indices 0..N_tensors-1, scalars get N_tensors..
-  size_t scalar_start_idx = tensor_param_indices.size();
-  std::set<const ir::Var*> param_keys;
-  for (size_t j = 0; j < tensor_param_indices.size(); j++) {
-    const auto& param = func->params_[tensor_param_indices[j]];
-    BindVarToMlir(param, "%arg" + std::to_string(j));
-    param_keys.insert(GetVarKey(param));
-  }
-  for (size_t j = 0; j < scalar_param_indices.size(); j++) {
-    const auto& param = func->params_[scalar_param_indices[j]];
-    BindVarToMlir(param, "%arg" + std::to_string(scalar_start_idx + j));
-    param_keys.insert(GetVarKey(param));
-  }
-
-  // Emit signature: tensors first, then scalars
   bool first_param = true;
-  for (size_t j = 0; j < tensor_param_indices.size(); j++) {
+  for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
+    const auto& param = parameters.abi_order[i];
+    const auto name = "%arg" + std::to_string(i);
+    BindVarToMlir(param, name);
     if (!first_param) stream_ << ", ";
     first_param = false;
-    const auto& param = func->params_[tensor_param_indices[j]];
-    auto tensor_type = ir::AsTensorTypeLike(param->GetType());
-    if (ffts_workspace_vars.count(param.get()) > 0) {
-      auto extent = As<ir::ConstInt>(tensor_type->shape_[0]);
-      INTERNAL_CHECK_SPAN(extent && tensor_type->dtype_ == DataType::INT64, param->span_)
-          << "FFTS workspace must be a statically sized INT64 tensor";
-    }
-    stream_ << "%arg" << j << ": !pto.ptr<" << GetTypeString(tensor_type->dtype_) << ">";
-  }
-  for (size_t j = 0; j < scalar_param_indices.size(); j++) {
-    if (!first_param) stream_ << ", ";
-    first_param = false;
-    const auto& param = func->params_[scalar_param_indices[j]];
-    stream_ << "%arg" << (scalar_start_idx + j) << ": ";
-    if (auto scalar_type = As<ScalarType>(param->GetType())) {
+    stream_ << name << ": ";
+    if (auto tensor_type = ir::AsTensorTypeLike(param->GetType())) {
+      if (ffts_workspace_vars.count(param.get()) > 0) {
+        auto extent = As<ir::ConstInt>(tensor_type->shape_[0]);
+        INTERNAL_CHECK_SPAN(extent && tensor_type->dtype_ == DataType::INT64, param->span_)
+            << "FFTS workspace must be a statically sized INT64 tensor";
+      }
+      stream_ << "!pto.ptr<" << GetTypeString(tensor_type->dtype_) << ">";
+    } else if (auto scalar_type = As<ScalarType>(param->GetType())) {
       stream_ << GetTypeString(scalar_type->dtype_);
     } else if (ir::IsA<ir::CommCtxType>(param->GetType())) {
       stream_ << "!pto.ptr<i64>";
@@ -1827,7 +1831,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // shape/stride expression (e.g. the 2 in M * 2) are declared before use.
   stream_.str("");
   stream_.clear();
-  EmitMakeTensorViews(tensor_views);
+  EmitMakeTensorViews(parameters.views);
   SpanScope prologue_loc(this, &func->span_);
   EmitExtraAllocTiles();
   std::string prologue_content = stream_.str();
@@ -2903,6 +2907,17 @@ const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::GetSubviewMaterializat
     const std::string& subview_ssa) const {
   auto it = fs_.subview_materializations.find(subview_ssa);
   return it != fs_.subview_materializations.end() ? &it->second : nullptr;
+}
+
+const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::FindSubviewAncestor(
+    const std::string& ssa_name) const {
+  if (const auto* view = GetSubviewMaterialization(ssa_name)) return view;
+  // RegisterTileViewName tracks the original SSA through zero-copy reshape
+  // chains, including fixed-address reshapes whose own alloc_tile is emitted.
+  // Keep the regular materialization lookup exact; consumers that need the
+  // ancestor's pitch must opt in to following this alias.
+  const auto origin = fs_.tile_view_names.find(ssa_name);
+  return origin == fs_.tile_view_names.end() ? nullptr : GetSubviewMaterialization(origin->second);
 }
 
 void PTOCodegen::RecordGMSlotBufferSSA(const std::string& ssa, const DataType& dtype) {

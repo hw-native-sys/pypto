@@ -29,6 +29,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -87,6 +88,7 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
         validated("system.set_quant_scalar"), validated("system.set_quant_vector"),
         validated("system.aic_initialize_pipe"), validated("system.aiv_initialize_pipe"),
         validated("system.set_intra_block"), validated("system.wait_intra_block"),
+        validated("system.get_buf"), validated("system.rls_buf"),
         // Async transfers write the destination through
         // argument 0 (ReadWrite) and return that same buffer.
         // They are not RegOps, so the WritesAnyArg() fast path
@@ -106,6 +108,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) value = assign->value_;
   if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) value = eval->expr_;
   if (value && As<Submit>(value)) return true;
+  // Destination-passing MX loads update the underlying tile even if the alias is unused.
+  if (op_predicates::IsMxScaleGather(As<Call>(value))) return true;
   const auto name = GetStmtOpName(stmt);
   const auto& registry = OpRegistry::GetInstance();
   if (registry.IsRegistered(name)) {

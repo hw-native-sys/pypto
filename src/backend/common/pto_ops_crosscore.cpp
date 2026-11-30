@@ -85,7 +85,7 @@ static bool EmitTpushTransportValidShape(const char* target, const CallPtr& op, 
                                          int split) {
   // split == 0 normally means no cross-core split. Two physical FIFO cases
   // still require a box-normalized transport: partial Acc->Vec payloads and
-  // the 910B no-split dual-AIV dispatch path. The latter
+  // the 910 no-split dual-AIV dispatch path. The latter
   // (function attr `dual_aiv_dispatch`) runs the producer on TWO AIV subblocks
   // that share one FIFO slot while the single cube consumer pops the FULL
   // slot. If the producer narrowed its valid_shape (e.g. set_validshape on a
@@ -157,7 +157,7 @@ static bool EmitTpushTransportValidShape(const char* target, const CallPtr& op, 
     transport_row = valid_shape[0];
   }
 
-  // For the 910B no-split dual-AIV path there is NO genuine cross-core row
+  // For the 910 no-split dual-AIV path there is NO genuine cross-core row
   // split: subblock 0 runs the full computation while subblock 1 is a
   // pipe-balancing replay whose tile carries valid_shape (0, 0). So here we
   // widen the COLUMNS only -- carrying the producer's fillpad'd cols >=
@@ -170,7 +170,7 @@ static bool EmitTpushTransportValidShape(const char* target, const CallPtr& op, 
     transport_row = valid_shape[0];
     // A statically-zero-row producer IS the subblock-1 pipe-balancing replay:
     // it moves no data regardless of the column box, so a col-widening
-    // transport is pure overhead AND (on 910B) perturbs the shared-slot
+    // transport is pure overhead AND (on 910) perturbs the shared-slot
     // dual-AIV merge -- emitting it regressed the cross_core_v2c_nosplit
     // golden. Only the real subblock-0 push (non-zero rows, possibly narrowed
     // by set_validshape) needs the full-column transport.
@@ -743,6 +743,33 @@ void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string
   });
   reg("system.wait_flag", [emit_flag](const ir::CallPtr& op, codegen::CodegenBase& base) {
     return emit_flag(op, base, "wait_flag");
+  });
+
+  auto emit_buffer_lock = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
+    auto& codegen = AsPto(base);
+    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" && codegen.IsAICFunction(), op->span_)
+        << op->op_->name_ << " requires an A5 AIC function";
+    codegen.RecordExplicitPipeFlag();
+    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Buffer lock requires one buffer ID";
+    const auto pipe = static_cast<ir::PipeType>(op->GetKwarg<int>("pipe"));
+    // Although <PIPE_M>/<PIPE_FIX> parse, PTOAS 0.78 EmitC does not lower
+    // those attributes for buffer locks. These native operation kinds emit the
+    // matching hardware pipe, unlike flag synchronization instructions.
+    const std::string operation = pipe == ir::PipeType::M ? "\"TMATMUL\"" : "\"TSTORE_ACC\"";
+    if (auto id = As<ir::ConstInt>(op->args_[0])) {
+      codegen.Emit(std::string("pto.") + instruction + " " + operation + ", " + std::to_string(id->value_) +
+                   ", 0");
+    } else {
+      const auto dynamic_id = EmitIndexOperand(codegen, op->args_[0], "buffer lock ID");
+      codegen.Emit(std::string("pto.") + instruction + "_dyn " + operation + ", " + dynamic_id + ", 0");
+    }
+    return std::string("");
+  };
+  reg("system.get_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
+    return emit_buffer_lock(op, base, "get_buf");
+  });
+  reg("system.rls_buf", [emit_buffer_lock](const ir::CallPtr& op, codegen::CodegenBase& base) {
+    return emit_buffer_lock(op, base, "rls_buf");
   });
 
   reg("tile.tpush_to_aiv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {

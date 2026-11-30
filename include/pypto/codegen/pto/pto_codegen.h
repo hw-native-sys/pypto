@@ -636,6 +636,10 @@ class PTOCodegen : public CodegenBase {
   void RegisterSubviewMaterialization(const std::string& subview_ssa, const SubviewMaterializationInfo& info);
   SubviewMaterializationInfo* GetSubviewMaterialization(const std::string& subview_ssa);
   const SubviewMaterializationInfo* GetSubviewMaterialization(const std::string& subview_ssa) const;
+  /// Return a subview's descriptor even when the named SSA is a metadata-only
+  /// reshape of it. Use only for ancestor checks, not for materializing the
+  /// current shape: the descriptor records the ancestor's original geometry.
+  const SubviewMaterializationInfo* FindSubviewAncestor(const std::string& ssa_name) const;
 
   /**
    * @brief Record the SSA name of the __gm_pipe_buffer function parameter
@@ -883,7 +887,7 @@ class PTOCodegen : public CodegenBase {
 
   /**
    * @brief Check if the current function carries the `dual_aiv_dispatch`
-   * attribute (910B no-split dual-AIV dispatch). In that mode the single cube
+   * attribute (910 no-split dual-AIV dispatch). In that mode the single cube
    * consumer reads the FULL slot while two AIV subblocks share it, so the
    * cross-core tpush transport widens only the COLUMN axis to the producer's
    * box (carrying its fillpad'd columns) while PRESERVING the row
@@ -1018,7 +1022,6 @@ class PTOCodegen : public CodegenBase {
   static bool UsesBufferIR(const ir::FunctionPtr& func);
   void GenerateBufferFunction(const ir::FunctionPtr& func);
   bool TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
-  std::string EmitBufferIntegerOperand(const ir::ExprPtr& expr, DataType target);
   std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs, const ir::ExprPtr& destination,
                                   const std::string& attributes = "");
   std::string BufferInsOutsClause(const std::vector<ir::ExprPtr>& inputs,
