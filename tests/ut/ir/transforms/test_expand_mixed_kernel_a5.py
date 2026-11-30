@@ -56,8 +56,25 @@ def _expand_raw(program):
 
 
 @pytest.mark.parametrize("column", [32, 16])
-def test_cube_store_seeds_vector_output_loop(column):
+@pytest.mark.parametrize("nested", [False, True])
+def test_cube_store_seeds_vector_output_loop(column, nested):
     """A loop carries the output handle across the split, not the Cube computation (#3511)."""
+
+    @pl.inline
+    def write_half(data, half, y):
+        chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+        y = pl.store(chunk, [half * 16, column], y)
+        return y
+
+    @pl.inline
+    def write_quarters(data, half, y):
+        for quarter in pl.range(2):
+            row = half * 16 + quarter * 8
+            chunk = pl.tile.slice(data, [8, 32], [row, 0])
+            y = pl.store(chunk, [row, column], y)
+        return y
+
+    write = write_quarters if nested else write_half
 
     @pl.program
     class Before:
@@ -73,13 +90,14 @@ def test_cube_store_seeds_vector_output_loop(column):
             lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
             rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
             acc = pl.matmul(lhs, rhs)
+            # The 64-column accumulator stores only columns [0, 32). Even with a
+            # dynamic row, column 32 separates the writes and column 16 overlaps.
             prefix = pl.set_validshape(acc, 32, 32)
             y = pl.store(prefix, [0, 0], y)
             tail = pl.tile.slice(acc, [32, 32], [0, 32])
             data = pl.move(tail, target_memory=pl.Mem.Vec)
             for half in pl.range(2):
-                chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
-                y = pl.store(chunk, [half * 16, column], y)
+                y = write(data, half, y)
             return y
 
     if column < 32:
@@ -101,6 +119,11 @@ def test_cube_store_seeds_vector_output_loop(column):
     (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
     (carry,) = loop.iter_args
     assert carry.initValue.same_as(aiv.params[2])
+    if nested:
+        (loop,) = (stmt for stmt in _flatten_top_level_stmts(loop.body) if isinstance(stmt, ir.ForStmt))
+        (inner_carry,) = loop.iter_args
+        assert inner_carry.initValue.same_as(carry)
+        carry = inner_carry
     (store,) = (stmt for stmt in _flatten_top_level_stmts(loop.body) if _get_stmt_op_name(stmt) == store_op)
     assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
     assert store.value.args[2].same_as(carry)

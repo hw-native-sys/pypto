@@ -1420,8 +1420,12 @@ void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* o
   auto producer = As<AssignStmt>(first.stmt);
   if (first.affinity != CoreAffinity::CUBE || !producer) return;
   const bool seeds_vector_store = std::any_of(stores.begin(), stores.end(), [&](const GmAccess& write) {
-    const auto carry = As<IterArg>(write.call->args_[2]);
-    return write.affinity == CoreAffinity::VECTOR && carry && carry->initValue_ == producer->var_;
+    if (write.affinity != CoreAffinity::VECTOR) return false;
+    // An inner loop can receive the shared output through outer loop carries.
+    for (auto carry = As<IterArg>(write.call->args_[2]); carry; carry = As<IterArg>(carry->initValue_)) {
+      if (carry->initValue_ == producer->var_) return true;
+    }
+    return false;
   });
   if (!seeds_vector_store) return;
 
