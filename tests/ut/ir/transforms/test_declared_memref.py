@@ -123,10 +123,12 @@ def _tile_moves(stmts: list[ir.Stmt]) -> list[ir.AssignStmt]:
     ]
 
 
-def _branch_slice_program(windows: list[tuple[int, int, int]]) -> ir.Program:
-    """Yield slices described by (width, then offset, else offset) from two slots."""
+def _branch_slice_program(windows: list[tuple[int, int, int]], swap: bool) -> ir.Program:
+    """Yield (width, then offset, else offset) slices from one or both slots."""
     cols = max(max(then_col, else_col) + width for width, then_col, else_col in windows)
-    names = ", ".join(f"r{i}" for i in range(len(windows)))
+    groups = 2 if swap else 1
+    count = groups * len(windows)
+    names = ", ".join(f"r{i}" for i in range(count))
     lines = [
         "import pypto.language as pl",
         'buf = pl.MemRef("buf", slots=2)',
@@ -134,26 +136,28 @@ def _branch_slice_program(windows: list[tuple[int, int, int]]) -> ir.Program:
         "class BranchSlices:",
         "    @pl.function(type=pl.FunctionType.InCore)",
         f"    def main(self, x: pl.Tensor[[2, {cols}], pl.FP32], flag: pl.Scalar[pl.INT32],",
-        f"             out: pl.Out[pl.Tensor[[{len(windows)}, {cols}], pl.FP32]])"
-        f" -> pl.Tensor[[{len(windows)}, {cols}], pl.FP32]:",
+        f"             out: pl.Out[pl.Tensor[[{count}, {cols}], pl.FP32]])"
+        f" -> pl.Tensor[[{count}, {cols}], pl.FP32]:",
     ]
-    for slot, (arm, condition) in enumerate((("a", "if flag > 0:"), ("b", "else:"))):
-        lines.extend(
-            (
-                f"        {condition}",
-                f"            {arm}: pl.Tile[[1, {cols}], pl.FP32, buf[{slot}], pl.Mem.Vec]"
-                f" = pl.load(x, [{slot}, 0], [1, {cols}])",
+    for arm, condition in enumerate(("if flag > 0:", "else:")):
+        lines.append(f"        {condition}")
+        views = []
+        for group in range(groups):
+            slot = (arm + group) % 2
+            root = f"tile_{arm}_{group}"
+            lines.append(
+                f"            {root}: pl.Tile[[1, {cols}], pl.FP32, buf[{slot}], pl.Mem.Vec]"
+                f" = pl.load(x, [{group}, 0], [1, {cols}])"
             )
-        )
-        # The second slice uses a plain alias of the other slices' parent.
-        lines.append(f"            {arm}_parent = {arm}")
-        for i, (width, then_col, else_col) in enumerate(windows):
-            offset = (then_col, else_col)[slot]
-            parent = f"{arm}_parent" if i == 1 else arm
-            lines.append(f"            {arm}{i} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
-        views = ", ".join(f"{arm}{i}" for i in range(len(windows)))
-        lines.append(f"            {names} = pl.yield_({views})")
-    lines.extend(f"        out = pl.store(r{i}, [{i}, 0], out)" for i in range(len(windows)))
+            lines.append(f"            {root}_alias = {root}")
+            for i, (width, then_col, else_col) in enumerate(windows):
+                offset = (then_col, else_col)[arm]
+                parent = f"{root}_alias" if i == 1 else root
+                view = f"{root}_{i}"
+                lines.append(f"            {view} = pl.tile.slice({parent}, [1, {width}], [0, {offset}])")
+                views.append(view)
+        lines.append(f"            {names} = pl.yield_({', '.join(views)})")
+    lines.extend(f"        out = pl.store(r{i}, [{i}, 0], out)" for i in range(count))
     lines.append("        return out")
     return pl.parse_program("\n".join(lines))
 
@@ -1042,17 +1046,17 @@ class TestSlots:
         ]
 
     @pytest.mark.parametrize(
-        ("windows", "moved_indices"),
+        ("windows", "moved_indices", "swap"),
         [
-            pytest.param([(256, i * 8, i * 8) for i in range(32)], range(32), id="dense"),
+            pytest.param([(256, i * 8, i * 8) for i in range(16)], range(16), True, id="dense-swap"),
             # A longer, earlier range must not hide the two siblings that can share a transfer.
-            pytest.param([(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), id="same-origin-siblings"),
+            pytest.param([(96, 8, 8), (16, 24, 24), (32, 24, 24)], (0, 2), False, id="same-origin-siblings"),
             # The last slice misses its immediate predecessor but conflicts with the first one.
-            pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, id="hidden-conflict"),
+            pytest.param([(128, 0, 0), (8, 8, 8), (16, 48, 64)], None, False, id="hidden-conflict"),
         ],
     )
-    def test_shifted_branch_slice_overlaps(self, windows, moved_indices, ascend_backend):
-        program = _branch_slice_program(windows)
+    def test_shifted_branch_slice_overlaps(self, windows, moved_indices, swap, ascend_backend):
+        program = _branch_slice_program(windows, swap)
         with passes.PassContext([], enable_buffer_ir=False):
             if moved_indices is None:
                 with pytest.raises(ValueError, match="require overlapping destination slots"):
@@ -1064,13 +1068,47 @@ class TestSlots:
             memref = var.type.memref
             return _const_offset(memref), memref.size_
 
+        def load_addresses(body):
+            return [
+                window(s.var)[0]
+                for s in body
+                if isinstance(s, ir.AssignStmt)
+                and isinstance(s.value, ir.Call)
+                and s.value.op.name == ir.get_op("tile.load").name
+            ]
+
+        dst = load_addresses(ir.flatten_to_stmts(branch.then_body))
+        src = load_addresses(stmts)
+        targets = [(base + col * 4, width * 4) for base in dst for width, col, _ in windows]
         moves = _tile_moves(stmts)
-        targets = [(col * 4, width * 4) for width, col, _ in windows]
-        assert sorted(window(move.var) for move in moves) == sorted(targets[i] for i in moved_indices)
+        writes = [window(move.var) for move in moves]
+        expected = [(base + windows[i][1] * 4, windows[i][0] * 4) for base in dst for i in moved_indices]
+        # A dense swap saves one backing tile before writing either group of shifted slices.
+        destination_writes = writes
+        if swap:
+            snapshot, *destination_writes = writes
+            assert snapshot[1] == max(col + width for width, _, col in windows) * 4
+        assert sorted(destination_writes) == sorted(expected)
         yielded = stmts[-1]
         assert isinstance(yielded, ir.YieldStmt)
         assert [window(var) for var in yielded.value] == targets
         assert [window(var) for var in branch.return_vars] == targets
+
+        # Give every FP32 word a distinct value and replay the actual reads and writes.
+        last_write = max((start + size) // 4 for start, size in writes)
+        last_read = max(src) // 4 + max(col + width for width, _, col in windows)
+        memory = list(range(max(last_write, last_read)))
+        for move in moves:
+            assert isinstance(move.value, ir.Call)
+            read, size = window(move.value.args[0])
+            write, length = window(move.var)
+            assert length == size
+            memory[write // 4 : (write + size) // 4] = memory[read // 4 : (read + size) // 4]
+        for group, base in enumerate(src):
+            for i, (width, _, col) in enumerate(windows):
+                start = targets[group * len(windows) + i][0] // 4
+                original = base // 4 + col
+                assert memory[start : start + width] == list(range(original, original + width))
 
     def test_slot_size_is_the_largest_tile_on_any_slot(self):
         """Slots are uniform, so one slot must hold the biggest bound tile.

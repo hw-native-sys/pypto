@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -336,7 +337,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       return PatchIterArgsAndReturnVars(for_stmt, yield_stmt);
     }
 
-    auto new_body = InsertOrderedYieldCopies(for_stmt->body_, yield_stmt, &copies, carry_index);
+    std::vector<StmtPtr> moves;
+    const auto order = OrderCarryCopies(&copies, carry_index, &moves);
+    auto new_body = InsertYieldCopies(for_stmt->body_, yield_stmt, copies, order, std::move(moves));
 
     // Build intermediate ForStmt with new body, then patch iter_args/return_vars
     auto intermediate_for = MutableCopy(for_stmt);
@@ -475,10 +478,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // results assigned overlapping destinations cannot be preserved by reordering.
       // Visit enclosing windows first, independent of tuple order. A full transfer can
       // supply subviews; a subview transfer alone cannot supply its full tile.
-      std::stable_sort(else_copies.begin(), else_copies.end(),
-                       [](const CarryCopy& lhs, const CarryCopy& rhs) {
-                         return lhs.src_memref->size_ > rhs.src_memref->size_;
-                       });
+      std::sort(else_copies.begin(), else_copies.end(), [](const CarryCopy& lhs, const CarryCopy& rhs) {
+        if (lhs.src_memref->size_ != rhs.src_memref->size_) {
+          return lhs.src_memref->size_ > rhs.src_memref->size_;
+        }
+        return lhs.index < rhs.index;
+      });
       const auto overlaps = targets_index.BranchOverlapWitnesses(else_copies, targets.size());
       std::set<size_t> repeated;
       std::map<size_t, BranchTransfer> transfers;
@@ -520,16 +525,16 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         }
         if (auto it = transfers.find(copy.index); it != transfers.end() && it->second.source != copy.source) {
           // A narrow view may be yielded first. Transfer the full backing tile before rebuilding its views.
-          copy.source = it->second.source;
-          std::tie(copy.moved_var, copy.move_stmt) =
-              CreateTileMove(copy.source, copy.dst_memref, copy.dst_memory);
+          SetCopySource(&copy, it->second.source);
         }
       }
       else_copies.erase(std::remove_if(else_copies.begin(), else_copies.end(),
                                        [&](const CarryCopy& copy) { return repeated.count(copy.index); }),
                         else_copies.end());
+      std::vector<StmtPtr> moves;
+      const auto order = OrderBranchCopies(&else_copies, targets_index, &moves);
       new_else_body =
-          InsertOrderedYieldCopies(*new_else_body, else_yield, &else_copies, targets_index, transfers);
+          InsertYieldCopies(*new_else_body, else_yield, else_copies, order, std::move(moves), transfers);
     }
 
     auto new_if = MutableCopy(if_stmt);
@@ -732,17 +737,17 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   // Rebuild each original descriptor from the relocated data, retaining view operands
   // such as runtime valid extents. Cache shared prefixes and identical yield positions.
-  VarPtr RebuildBranchView(const VarPtr& value, const BranchTransfer& transfer,
+  VarPtr RebuildBranchView(const VarPtr& value, const std::map<const Var*, CallPtr>& sibling_slices,
                            std::map<const Var*, VarPtr>* rebuilt, std::vector<StmtPtr>* statements) const {
     if (auto it = rebuilt->find(value.get()); it != rebuilt->end()) {
       return it->second;
     }
     const auto& original = branch_views_.at(value.get());
-    const auto sibling = transfer.sibling_slices.find(value.get());
-    const auto& call = sibling == transfer.sibling_slices.end() ? original.call : sibling->second;
-    const auto offset = sibling == transfer.sibling_slices.end() ? original.offset : MakeZeroByteOffset();
+    const auto sibling = sibling_slices.find(value.get());
+    const auto& call = sibling == sibling_slices.end() ? original.call : sibling->second;
+    const auto offset = sibling == sibling_slices.end() ? original.offset : MakeZeroByteOffset();
     auto args = call->args_;
-    const auto parent = RebuildBranchView(BranchValue(args.front()), transfer, rebuilt, statements);
+    const auto parent = RebuildBranchView(BranchValue(args.front()), sibling_slices, rebuilt, statements);
     args.front() = parent;
     const auto size = GetDefinedMemRef(GetTileTypeWithMemRef(value->GetType()))->size_;
     const auto window = MakeAliasingMemRef(GetDefinedMemRef(GetTileTypeWithMemRef(parent->GetType())), offset,
@@ -901,6 +906,29 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       }
     }
 
+    // Label connected byte ranges by an input index. A symbolic offset can touch
+    // any byte of its allocation. Merely adjacent constant windows stay independent.
+    [[nodiscard]] std::vector<size_t> OverlapRegions(size_t count) const {
+      std::vector<size_t> region(count);
+      for (const auto& [base, loose] : unpositioned_) {
+        for (size_t i : loose) region[i] = loose.front();
+      }
+      for (const auto& [base, entries] : positioned_) {
+        if (auto loose = unpositioned_.find(base); loose != unpositioned_.end()) {
+          for (const auto& entry : entries) region[entry.index] = loose->second.front();
+          continue;
+        }
+        size_t first = entries.front().index;
+        int64_t end = entries.front().end;
+        for (const auto& entry : entries) {
+          if (entry.begin >= end) first = entry.index;
+          region[entry.index] = first;
+          end = std::max(end, entry.end);
+        }
+      }
+      return region;
+    }
+
     /// Bounded existence query for general overlapping source windows.
     [[nodiscard]] bool AnyOverlap(const MemRefPtr& query) const {
       const auto* base = query->base_.get();
@@ -935,8 +963,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       }
       const int64_t begin = offset->value_;
       const int64_t end = RangeEnd(begin, query->size_, query->span_);
-      // Branch results can repeat a destination. Start at the first prefix
-      // extending past begin so every overlapping writer is visited.
+      // Skip every prefix ending before the queried window.
       const auto& maxima = prefix_end_.at(base);
       auto first = std::upper_bound(maxima.begin(), maxima.end(), begin);
       auto it = entries.begin() + (first - maxima.begin());
@@ -1041,26 +1068,93 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     std::map<const Var*, std::vector<size_t>> unpositioned_;
   };
 
-  // An if result tuple and a loop carry tuple both transfer simultaneously.
-  // Snapshot cycle victims before any write, then emit copies in dependency order.
-  StmtPtr InsertOrderedYieldCopies(const StmtPtr& body, const YieldStmtPtr& yield,
-                                   std::vector<CarryCopy>* copies, const CarryRangeIndex& destinations,
-                                   const std::map<size_t, BranchTransfer>& transfers = {}) {
-    std::vector<StmtPtr> moves;
-    const auto order = OrderCarryCopies(copies, destinations, &moves);
+  // Visit source regions in sink-first order so an acyclic transfer chain needs
+  // no scratch. Every copy is one edge even if its window meets k other copies.
+  std::vector<size_t> OrderBranchCopies(std::vector<CarryCopy>* copies, const CarryRangeIndex& targets,
+                                        std::vector<StmtPtr>* moves) {
+    const size_t count = copies->size();
+    std::vector<size_t> order(count);
+    std::iota(order.begin(), order.end(), size_t{0});
+    if (std::none_of(copies->begin(), copies->end(),
+                     [&](const CarryCopy& copy) { return targets.AnyOverlap(copy.src_memref); })) {
+      return order;
+    }
+    order.clear();
+    std::vector<MemRefPtr> windows;
+    windows.reserve(2 * count);  // Each copy contributes its source, then its destination.
+    for (const auto& copy : *copies) {
+      windows.push_back(copy.src_memref);
+      windows.push_back(copy.dst_memref);
+    }
+    const auto region = CarryRangeIndex(windows).OverlapRegions(windows.size());
+    std::vector<std::vector<size_t>> edges(windows.size()), readers(windows.size());
+    for (size_t i = 0; i < count; ++i) {
+      edges[region[2 * i]].push_back(region[2 * i + 1]);
+      readers[region[2 * i]].push_back(i);
+    }
+    std::vector<size_t> nodes(windows.size());
+    std::iota(nodes.begin(), nodes.end(), size_t{0});
+    const auto components = StronglyConnectedComponents(edges, std::vector<char>(nodes.size(), 1), nodes);
+    std::vector<size_t> victims;
+    std::vector<std::vector<MemRefPtr>> writes(windows.size());
+    for (const auto& component : components) {
+      for (size_t source : component) {
+        // Writes from earlier regions and intra-region copies may clobber a
+        // reader. Check actual byte windows before saving any of its data.
+        for (size_t i : readers[source]) writes[region[2 * i + 1]].push_back(windows[2 * i + 1]);
+        const CarryRangeIndex clobbers(writes[source]);
+        for (size_t i : readers[source]) {
+          if (clobbers.AnyOverlap(windows[2 * i])) victims.push_back(i);
+          order.push_back(i);
+        }
+      }
+    }
+    SnapshotBranchSources(copies, victims, moves);
+    return order;
+  }
+
+  // Multiple shifted slices can share one backing-tile snapshot. For sparse
+  // views of a large parent, saving individual slices can use less scratch.
+  void SnapshotBranchSources(std::vector<CarryCopy>* copies, const std::vector<size_t>& victims,
+                             std::vector<StmtPtr>* moves) {
+    std::map<const Var*, uint64_t> remaining;
+    for (size_t i : victims) {
+      const auto& copy = (*copies)[i];
+      const auto root = BranchViewRoot(copy.source);
+      const auto root_memref = GetDefinedMemRef(GetTileTypeWithMemRef(root->GetType()));
+      auto& bytes = remaining.try_emplace(root.get(), root_memref->size_).first->second;
+      bytes -= std::min(bytes, copy.src_memref->size_);
+    }
+    std::map<const Var*, VarPtr> snapshots;
+    for (size_t i : victims) {
+      auto& copy = (*copies)[i];
+      const auto root = BranchViewRoot(copy.source);
+      if (remaining.at(root.get()) == 0) {
+        if (!snapshots.count(root.get())) snapshots.emplace(root.get(), SnapshotTile(root, moves));
+        SetCopySource(&copy, RebuildBranchView(copy.source, {}, &snapshots, moves));
+      } else {
+        SpillCarrySource(&copy, moves);
+      }
+    }
+  }
+
+  StmtPtr InsertYieldCopies(const StmtPtr& body, const YieldStmtPtr& yield,
+                            const std::vector<CarryCopy>& copies, const std::vector<size_t>& order,
+                            std::vector<StmtPtr> moves,
+                            const std::map<size_t, BranchTransfer>& transfers = {}) {
     auto new_yield = MutableCopy(yield);
     for (size_t idx : order) {
-      const auto& copy = (*copies)[idx];
+      const auto& copy = copies[idx];
       new_yield->value_[copy.index] = copy.moved_var;
       moves.push_back(copy.move_stmt);
     }
-    for (const auto& copy : *copies) {
+    for (const auto& copy : copies) {
       const auto it = transfers.find(copy.index);
       if (it == transfers.end()) continue;
       std::map<const Var*, VarPtr> rebuilt{{it->second.source.get(), copy.moved_var}};
       for (size_t position : it->second.positions) {
-        new_yield->value_[position] =
-            RebuildBranchView(BranchValue(yield->value_[position]), it->second, &rebuilt, &moves);
+        new_yield->value_[position] = RebuildBranchView(BranchValue(yield->value_[position]),
+                                                        it->second.sibling_slices, &rebuilt, &moves);
       }
     }
     return InsertMovesAndReplaceYield(body, new_yield, moves);
@@ -1324,20 +1418,17 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return victims;
   }
 
-  /// Redirect one carry copy through a fresh scratch buffer, so the copy no
-  /// longer reads a buffer its siblings overwrite. Emits the scratch allocation
-  /// into `pending_allocs_` for the caller to hoist.
-  void SpillCarrySource(CarryCopy* copy, std::vector<StmtPtr>* spills) {
-    auto src_tile = GetTileTypeWithMemRef(copy->source->GetType());
-    INTERNAL_CHECK_SPAN(src_tile, copy->source->span_)
+  VarPtr SnapshotTile(const VarPtr& source, std::vector<StmtPtr>* spills) {
+    auto src_tile = GetTileTypeWithMemRef(source->GetType());
+    INTERNAL_CHECK_SPAN(src_tile, source->span_)
         << "Internal error: a loop-carry copy source must be a TileType with a MemRef";
     auto src_memref = GetDefinedMemRef(src_tile);
     auto src_memory = src_tile->GetMemorySpace();
     if (canonical_branch_storage_) {
-      CHECK_SPAN(src_memory && IsTileMoveEverSupported(*src_memory, *src_memory), copy->source->span_)
+      CHECK_SPAN(src_memory && IsTileMoveEverSupported(*src_memory, *src_memory), source->span_)
           << "Buffer IR cannot snapshot a transfer source without a supported same-space tile.move";
     }
-    INTERNAL_CHECK_SPAN(src_memory.has_value(), copy->source->span_)
+    INTERNAL_CHECK_SPAN(src_memory.has_value(), source->span_)
         << "Internal error: a loop-carry copy source must carry a memory space to spill";
 
     // `mem_<space>_carry_spill_N` cannot collide with InitMemRef's
@@ -1351,19 +1442,25 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     const std::string base_name =
         canonical_branch_storage_ ? names_.Fresh("mem_" + space_str + "_carry_spill_")
                                   : "mem_" + space_str + "_carry_spill_" + std::to_string(spill_counter_++);
-    auto scratch_base = std::make_shared<Var>(base_name, GetPtrType(), copy->source->span_);
-    auto scratch_memref = std::make_shared<MemRef>(scratch_base, static_cast<int64_t>(0), src_memref->size_,
-                                                   copy->source->span_);
+    auto scratch_base = std::make_shared<Var>(base_name, GetPtrType(), source->span_);
+    auto scratch_memref =
+        std::make_shared<MemRef>(scratch_base, static_cast<int64_t>(0), src_memref->size_, source->span_);
     pending_allocs_.push_back(CreateAllocStatement(scratch_memref, *src_memory));
 
-    auto [spilled_var, spill_stmt] = CreateTileMove(copy->source, scratch_memref, src_memory);
+    auto [spilled_var, spill_stmt] = CreateTileMove(source, scratch_memref, src_memory);
     spills->push_back(std::move(spill_stmt));
 
-    auto [moved_var, move_stmt] = CreateTileMove(spilled_var, copy->dst_memref, copy->dst_memory);
-    copy->source = spilled_var;
-    copy->moved_var = std::move(moved_var);
-    copy->move_stmt = std::move(move_stmt);
-    copy->src_memref = scratch_memref;
+    return spilled_var;
+  }
+
+  void SetCopySource(CarryCopy* copy, const VarPtr& source) {
+    copy->source = source;
+    copy->src_memref = GetDefinedMemRef(GetTileTypeWithMemRef(source->GetType()));
+    std::tie(copy->moved_var, copy->move_stmt) = CreateTileMove(source, copy->dst_memref, copy->dst_memory);
+  }
+
+  void SpillCarrySource(CarryCopy* copy, std::vector<StmtPtr>* spills) {
+    SetCopySource(copy, SnapshotTile(copy->source, spills));
   }
 
   // Create a tile.move operation that copies source into target_memref's buffer.
