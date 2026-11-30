@@ -117,7 +117,8 @@ class NativeVecToMatTransferValidator : public IRVisitor {
           PassContext::Current()->GetBackendHandler()->GetPtoTargetArch() == "a5") {
         const auto view = tile_view_semantics::GetEffectiveTileView(*source);
         bf16_insert = view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                      view.fractal == 512 && view.compact == CompactMode::null;
+                      view.fractal == 512 &&
+                      (view.compact == CompactMode::null || view.compact == CompactMode::row_plus_one);
       }
       CHECK_SPAN(!target || !source || (!source->dtype_.IsPackedFp4() && !bf16_insert) ||
                      source->GetMemorySpace() != MemorySpace::Vec ||

@@ -105,9 +105,21 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   // what every downstream decision (view config + space) reads.
   const bool cross_space_acc_to_mat = source_tile_type->memory_space_ == ir::MemorySpace::Acc &&
                                       result_tile_type->memory_space_ == ir::MemorySpace::Mat;
-  if (!cross_space_acc_to_mat) {
+  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
+  const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(*target_tile_type);
+  const bool padded_bf16_mat_insert =
+      codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
+      source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16 &&
+      target_tile_type->dtype_ == DataType::BF16 && source_view.compact == ir::CompactMode::row_plus_one &&
+      target_view.compact == ir::CompactMode::null && target_view.blayout == source_view.blayout &&
+      target_view.slayout == source_view.slayout && target_view.fractal == source_view.fractal &&
+      target_view.pad == ir::PadValue::null && source_view.pad == ir::PadValue::null;
+  // TINSERT copies NZ panels with independent source/destination pitches.
+  // Unlike a subview, the padded Vec source need not share Mat's compact mode.
+  if (!cross_space_acc_to_mat && !padded_bf16_mat_insert) {
     CheckSubviewTileCompat(*target_tile_type, *source_tile_type, "tile.assemble");
-  } else {
+  } else if (cross_space_acc_to_mat) {
     // Element-type, address-space, and full-config equality with the base are
     // guaranteed by construction (the view is built from the result tile below, and
     // the IR already requires source.dtype == result.dtype — see
@@ -150,13 +162,12 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
 
-  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
   const bool a5_bf16_mat_insert =
       codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
       source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
       result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16 &&
       source_view.blayout == ir::TileLayout::col_major && source_view.slayout == ir::TileLayout::row_major &&
-      source_view.fractal == 512 && source_view.compact == ir::CompactMode::null;
+      source_view.fractal == 512 && (source_view.compact == ir::CompactMode::null || padded_bf16_mat_insert);
   if (a5_bf16_mat_insert) {
     CHECK_SPAN(codegen.IsAIVFunction(), op->span_)
         << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires an explicit FunctionType.AIV function";
