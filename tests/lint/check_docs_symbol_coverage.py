@@ -120,6 +120,7 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
     excluded = NAMESPACE_NOT_SYMBOLS.get(prefix, set())
     return [n for n in names if n not in excluded]
 
+
 # The async transfer family is intentionally deferred while its runtime support
 # is still being completed. Documenting these as user-facing now risks being
 # rewritten under us. Move each one out of DEFERRED (and into the chapter and
