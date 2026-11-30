@@ -297,6 +297,7 @@ def build_paged_attention_spmd_program(
 
         # ── VECTOR kernel: online softmax update (in-place accumulators) ─
         # For each batch item b (stride-partitioned across HW blocks):
+        #   Skip KV blocks beyond the request's context length.
         #   If is_first (first KV block): directly copy mij, lij, oi_new
         #   Else: apply online softmax update:
         #     mi_new = max(mi, mij)
@@ -312,8 +313,11 @@ def build_paged_attention_spmd_program(
             mi_batch: pl.InOut[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
             li_batch: pl.InOut[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
             oi_batch: pl.InOut[pl.Tensor[[batch_q_tile, head_dim], pl.FP32]],
+            context_lens: pl.Tensor[[batch], pl.INT32],
             is_first: pl.Scalar[pl.INDEX],
             batch_count: pl.Scalar[pl.INDEX],
+            block_idx_kv: pl.Scalar[pl.INDEX],
+            block_size_param: pl.Scalar[pl.INDEX],
         ) -> tuple[
             pl.Tensor[[batch_q_tile, 1], pl.FP32],
             pl.Tensor[[batch_q_tile, 1], pl.FP32],
@@ -322,8 +326,11 @@ def build_paged_attention_spmd_program(
             """Online softmax accumulator update (VECTOR)."""
             spmd_idx = pl.tile.get_block_idx()
             spmd_block_num = pl.tile.get_block_num()
+            block_start = block_idx_kv * block_size_param
             if is_first != 0:
                 for b in pl.range(spmd_idx, batch_count, spmd_block_num):
+                    if pl.tensor.read(context_lens, [b]) <= block_start:
+                        continue
                     mij_tile = pl.load(
                         mij_batch,
                         [b * q_tile, 0],
@@ -347,6 +354,9 @@ def build_paged_attention_spmd_program(
                     oi_batch = pl.store(oi_new_tile, [b * q_tile, 0], oi_batch, [q_tile, head_dim])
             else:
                 for b in pl.range(spmd_idx, batch_count, spmd_block_num):
+                    # PV skips this row slice, leaving oi_new_batch unwritten.
+                    if pl.tensor.read(context_lens, [b]) <= block_start:
+                        continue
                     mij_tile = pl.load(
                         mij_batch,
                         [b * q_tile, 0],
@@ -411,7 +421,7 @@ def build_paged_attention_spmd_program(
 
         # ── VECTOR kernel: final normalization ─────────────────────────
         # For each batch item b (stride-partitioned across HW blocks):
-        #   Compute out = oi / li and scatter to the output tensor at
+        #   Normalize initialized accumulators or write zero for empty requests at
         #   row (b * num_heads + q_offset)
         @pl.function(type=pl.FunctionType.InCore)
         def SpmdNormalize(
@@ -419,7 +429,9 @@ def build_paged_attention_spmd_program(
             oi_batch: pl.Tensor[[batch_q_tile, head_dim], pl.FP32],
             li_batch: pl.Tensor[[batch_q_tile, 1], pl.FP32],
             out_tensor: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
+            context_lens: pl.Tensor[[batch], pl.INT32],
             batch_count: pl.Scalar[pl.INDEX],
+            kv_blocks: pl.Scalar[pl.INDEX],
             q_offset: pl.Scalar[pl.INDEX],
             num_heads_param: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[out_rows, head_dim], pl.FP32]:
@@ -427,6 +439,11 @@ def build_paged_attention_spmd_program(
             spmd_idx = pl.tile.get_block_idx()
             spmd_block_num = pl.tile.get_block_num()
             for b in pl.range(spmd_idx, batch_count, spmd_block_num):
+                dst_row = b * num_heads_param + q_offset
+                if kv_blocks == 0 or pl.tensor.read(context_lens, [b]) <= 0:
+                    zero_tile = pl.tile.full([q_tile, head_dim], dtype=pl.FP32, value=0.0)
+                    out_tensor = pl.store(zero_tile, [dst_row, 0], out_tensor, [q_tile, head_dim])
+                    continue
                 oi_tile = pl.load(
                     oi_batch,
                     [b * q_tile, 0],
@@ -440,7 +457,6 @@ def build_paged_attention_spmd_program(
                     target_memory=pl.MemorySpace.Vec,
                 )
                 dst_tile = pl.row_expand_div(oi_tile, li_tile)
-                dst_row = b * num_heads_param + q_offset
                 out_tensor = pl.store(dst_tile, [dst_row, 0], out_tensor, [q_tile, head_dim])
             return out_tensor
 
@@ -564,8 +580,11 @@ def build_paged_attention_spmd_program(
                                 mi_a,
                                 li_a,
                                 oi_a,
+                                context_lens,
                                 is_first,
                                 batch_cfg,
+                                bn,
+                                block_size_cfg,
                             )
 
                 # Final normalization: out = oi / li, scattered to output tensor.
@@ -574,7 +593,9 @@ def build_paged_attention_spmd_program(
                         oi_a,
                         li_a,
                         out,
+                        context_lens,
                         batch_cfg,
+                        max_bn_cfg,
                         q_offset,
                         num_heads_cfg,
                     )
