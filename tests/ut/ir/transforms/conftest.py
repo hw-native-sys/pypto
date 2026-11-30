@@ -34,7 +34,7 @@ def ascend950_backend():
     params=[False, pytest.param(True, marks=pytest.mark.ptoas_compile)],
     ids=["ir", "native"],
 )
-def native_ptoas(request: pytest.FixtureRequest) -> bool:
+def native_ptoas(request) -> bool:
     """Collect IR checks separately from optional native assembly checks.
 
     Only the native variant needs an assembler and only that variant is
