@@ -48,12 +48,34 @@ USER_DOCS = REPO_ROOT / "docs" / "en" / "user"
 CATALOG = USER_DOCS / "ops" / "01-catalog.md"
 
 # Each entry is (display prefix, the __all__-bearing files that make up the
-# namespace). `pld`'s public surface is spread across its package __init__ and
-# the three per-category op modules (pld.tensor / pld.tile / pld.system are
-# aliases for these at import time — see op/__init__.py).
+# namespace).
+#
+# `pld` here is the package __init__ alone, NOT the union of the package and the
+# three category modules. Merging them labelled every category export with the
+# package prefix, so `pld.tensor.put_async` was reported — and deferred — as
+# `pld.put_async`, a short alias that does not exist in distributed.__all__.
+# A deferral for a name nothing exports is invisible rot: if a real short alias
+# were added later without docs, the phantom entry would suppress it and the
+# gate would still exit 0. The category modules lose nothing by leaving this
+# pass, because QUALIFIED_NAMESPACES below checks each of them by its own
+# prefix and against the qualified spelling, which is strictly stronger than
+# the bare-name lookup here.
+# `pld` is absent here on purpose: QUALIFIED_NAMESPACES checks it against the
+# `pld.`-qualified spelling, and anything that satisfies the qualified lookup
+# satisfies a bare-name one, so a second bare pass over the same module could
+# only ever be weaker and would report the same count twice.
 NAMESPACES: list[tuple[str, list[Path]]] = [
     ("pl", [LANGUAGE_INIT]),
-    ("pld", [DISTRIBUTED_INIT, TENSOR_OPS, TILE_OPS, SYSTEM_OPS]),
+]
+
+# (display prefix, the single module whose __all__ defines it). Used both for
+# the qualified pass and to validate that every DEFERRED key names a real
+# export.
+QUALIFIED_NAMESPACES: list[tuple[str, Path]] = [
+    ("pld", DISTRIBUTED_INIT),
+    ("pld.tensor", TENSOR_OPS),
+    ("pld.tile", TILE_OPS),
+    ("pld.system", SYSTEM_OPS),
 ]
 
 # Names that are namespaces or plumbing rather than user-facing operators.
@@ -77,26 +99,24 @@ NOT_SYMBOLS = {
 #
 # put_async/get_async: V1 ops, lowered, but their V2 successors are in flight.
 #
-# The session/event surface below landed with the V2 IR and DSL ops but is not
-# yet usable end to end: PUT has no backend lowering, GET's is in review, and
-# in-kernel wait_event is rejected by URMA codegen. Documenting an op a user
-# cannot compile would be worse than deferring it. These leave DEFERRED with the
-# V2 backend batch, as each direction gains a lowering.
+# The session/event surface below landed with the V2 IR and DSL ops. The two
+# tile directions are no longer in the same state, so they no longer leave
+# DEFERRED together: Scatter GET's A5 lowering merged in #3572, Gather PUT's is
+# open for review in #3597, and in-kernel wait_event is still rejected by URMA
+# codegen in both directions. Documenting an op a user cannot compile would be
+# worse than deferring it, so an entry leaves DEFERRED when its own direction is
+# lowered on main -- not when the batch as a whole is done. pld.tile.get_async
+# already meets that bar and is held here only until it has a chapter section
+# and a catalog row.
 _ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
 _ASYNC_V2 = "pld V2 session/event surface -- deferred until the V2 backend batch lands its lowering"
 DEFERRED: dict[str, str] = {
-    "pld.put_async": _ASYNC_V1,
-    "pld.get_async": _ASYNC_V1,
     "pld.tensor.put_async": _ASYNC_V1,
     "pld.tensor.get_async": _ASYNC_V1,
     # V2 session/event surface (merged in #3540).
-    "pld.make_session": _ASYNC_V2,
     "pld.system.make_session": _ASYNC_V2,
-    "pld.wait_event": _ASYNC_V2,
     "pld.system.wait_event": _ASYNC_V2,
-    "pld.defer_wait_event": _ASYNC_V2,
     "pld.system.defer_wait_event": _ASYNC_V2,
-    "pld.get_async_event": _ASYNC_V2,
     "pld.tensor.get_async_event": _ASYNC_V2,
     "pld.tile.put_async": _ASYNC_V2,
     "pld.tile.get_async": _ASYNC_V2,
@@ -356,12 +376,7 @@ def main() -> int:
     # pld.__all__ would count as covered while `pld.foo` is never written. The
     # short form is the spelling users type, so it has to appear on its own.
     qualified_documented = documented_qualified_pld(USER_DOCS)
-    for prefix, module in (
-        ("pld", DISTRIBUTED_INIT),
-        ("pld.tensor", TENSOR_OPS),
-        ("pld.tile", TILE_OPS),
-        ("pld.system", SYSTEM_OPS),
-    ):
+    for prefix, module in QUALIFIED_NAMESPACES:
         exported = [n for n in read_all_names(module) if n not in NOT_SYMBOLS]
         missing = [n for n in exported if f"{prefix}.{n}" not in qualified_documented]
         undocumented = sorted(n for n in missing if not is_deferred(f"{prefix}.{n}"))
@@ -389,6 +404,21 @@ def main() -> int:
         for name in stale:
             print(f"  {name}")
 
+    # A DEFERRED key that no namespace exports is rot of the opposite kind: no
+    # pass consults it today, so it reads as deliberate while doing nothing. If
+    # the name is later added for real and left undocumented, the entry is
+    # waiting to suppress that failure and the gate still exits 0. Anchor every
+    # pld key to a module that actually exports it.
+    exported_qualified: set[str] = set()
+    for prefix, module in QUALIFIED_NAMESPACES:
+        exported_qualified.update(f"{prefix}.{name}" for name in read_all_names(module))
+    phantom = sorted(n for n in DEFERRED if n.startswith("pld.") and n not in exported_qualified)
+    if phantom:
+        print("\nerror: these DEFERRED entries name no exported symbol — remove them:")
+        for name in phantom:
+            print(f"  {name}")
+        print("A deferral for a name nothing exports cannot expire, and will hide a real gap.")
+
     # Catalog completeness: every pld.tensor.* operator must have its own row.
     tensor_exported = [n for n in read_all_names(TENSOR_OPS) if n not in NOT_SYMBOLS]
     required_catalog_names = [
@@ -398,7 +428,7 @@ def main() -> int:
 
     if report_only:
         return 0
-    return 1 if (any_undocumented or stale or missing_catalog or catalog_errors) else 0
+    return 1 if (any_undocumented or stale or phantom or missing_catalog or catalog_errors) else 0
 
 
 if __name__ == "__main__":

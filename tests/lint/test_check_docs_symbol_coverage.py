@@ -107,12 +107,33 @@ def test_deferred_symbols_are_namespace_qualified() -> None:
     negative case; it is now deferred in its own right, so the check uses
     ``pld.tensor.put``, which shares a prefix with a deferred entry but is a
     different, documented operator.
+
+    ``pld.put_async`` is deliberately *not* deferred: ``distributed.__all__``
+    exports no such short alias, and a deferral for a name nothing exports would
+    sit ready to suppress a real gap if the alias were added later.
     """
-    assert coverage.is_deferred("pld.put_async")
     assert coverage.is_deferred("pld.tensor.put_async")
+    assert coverage.is_deferred("pld.tile.get_async")
+    assert not coverage.is_deferred("pld.put_async")
     assert not coverage.is_deferred("pl.put_async")
     assert not coverage.is_deferred("pld.tensor.put")
     assert not coverage.is_deferred("put_async")
+
+
+def test_deferred_entries_name_real_exports() -> None:
+    """Every deferred ``pld`` key must be exported by the module its prefix names.
+
+    This is the invariant the gate enforces at runtime. Asserting it here as well
+    means a phantom entry fails the unit suite immediately, rather than only when
+    someone reads the gate's output.
+    """
+    exported = {
+        f"{prefix}.{name}"
+        for prefix, module in coverage.QUALIFIED_NAMESPACES
+        for name in coverage.read_all_names(module)
+    }
+    phantom = sorted(n for n in coverage.DEFERRED if n.startswith("pld.") and n not in exported)
+    assert not phantom, f"DEFERRED entries naming no export: {phantom}"
 
 
 if __name__ == "__main__":
