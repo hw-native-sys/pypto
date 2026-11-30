@@ -55,6 +55,57 @@ def _expand_raw(program):
     return passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(program)))
 
 
+@pytest.mark.parametrize("column", [32, 16])
+def test_cube_store_seeds_vector_output_loop(column):
+    """A loop carries the output handle across the split, not the Cube computation (#3511)."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[32, 64], pl.BF16],
+            w: pl.Tensor[[64, 64], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            lhs_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            rhs_mat = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            prefix = pl.set_validshape(acc, 32, 32)
+            y = pl.store(prefix, [0, 0], y)
+            tail = pl.tile.slice(acc, [32, 32], [0, 32])
+            data = pl.move(tail, target_memory=pl.Mem.Vec)
+            for half in pl.range(2):
+                chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+                y = pl.store(chunk, [half * 16, column], y)
+            return y
+
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(Before)
+        return
+
+    after = _expand_raw(Before)
+    aic, aiv = after.get_function("main_aic"), after.get_function("main_aiv")
+    assert aic is not None and aiv is not None
+    matmul = ir.get_op("tile.matmul").name
+    store_op = ir.get_op("tile.store").name
+    cube = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(aic.body)]
+    assert cube.count(matmul) == cube.count(store_op) == cube.count(ir.get_op("tile.tpush_to_aiv").name) == 1
+    stmts = _flatten_top_level_stmts(aiv.body)
+    vector = [_get_stmt_op_name(stmt) for stmt in stmts]
+    assert vector.count(ir.get_op("tile.tpop_from_aic").name) == 1
+    assert matmul not in vector and store_op not in vector
+    (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
+    (carry,) = loop.iter_args
+    assert carry.initValue.same_as(aiv.params[2])
+    (store,) = (stmt for stmt in _flatten_top_level_stmts(loop.body) if _get_stmt_op_name(stmt) == store_op)
+    assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
+    assert store.value.args[2].same_as(carry)
+
+
 def test_explicit_nz_gather_keeps_the_producer_tile():
     """Fused NZ producers cross into ordinary Mat slots without a second TMOV."""
 
