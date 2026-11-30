@@ -148,6 +148,32 @@ def is_deferred(qualified_name: str) -> bool:
     return qualified_name in DEFERRED
 
 
+def deferred_rot(
+    deferred: dict[str, str], documented_qualified: set[str], exported_qualified: set[str]
+) -> tuple[list[str], list[str]]:
+    """Split ``DEFERRED`` into its stale and phantom entries.
+
+    A key is *stale* once its qualified spelling is documented, and *phantom*
+    when no namespace exports it. Both checks run over every key, whichever
+    namespace it names: an entry is consulted by the pass for its own
+    namespace, so an expired or nonexistent key there still exempts a symbol
+    the gate should report. Restricting a check to one namespace (for example,
+    testing only ``pld.``-qualified spellings) leaves keys of every other
+    namespace free to rot invisibly.
+
+    Args:
+        deferred: The ``DEFERRED`` table.
+        documented_qualified: Qualified names that appear in the docs.
+        exported_qualified: Qualified names an exported ``__all__`` provides.
+
+    Returns:
+        A pair ``(stale, phantom)``, each sorted.
+    """
+    stale = sorted(n for n in deferred if n in documented_qualified)
+    phantom = sorted(n for n in deferred if n not in exported_qualified)
+    return stale, phantom
+
+
 def read_all_names(init_path: Path) -> list[str]:
     """Extract ``__all__`` from a module without importing it.
 
@@ -341,9 +367,18 @@ def main() -> int:
 
     documented = documented_identifiers(USER_DOCS)
 
+    # Qualified names the gate can actually see, accumulated as each namespace
+    # is checked. DEFERRED keys are qualified, and the two rot checks below run
+    # over this whole universe: the pld-only extractor never yields a `pl.*`
+    # key, so a `pl` deferral would otherwise be invisible to both of them.
+    exported_qualified: set[str] = set()
+    documented_qualified: set[str] = set()
+
     any_undocumented = False
     for label, paths in NAMESPACES:
         exported = [n for n in collect_all_names(paths) if n not in NOT_SYMBOLS]
+        exported_qualified.update(f"{label}.{n}" for n in exported)
+        documented_qualified.update(f"{label}.{n}" for n in exported if n in documented)
         missing = [n for n in exported if n not in documented]
         undocumented = sorted(n for n in missing if not is_deferred(f"{label}.{n}"))
         deferred_hits = sorted(n for n in missing if is_deferred(f"{label}.{n}"))
@@ -376,8 +411,10 @@ def main() -> int:
     # pld.__all__ would count as covered while `pld.foo` is never written. The
     # short form is the spelling users type, so it has to appear on its own.
     qualified_documented = documented_qualified_pld(USER_DOCS)
+    documented_qualified.update(qualified_documented)
     for prefix, module in QUALIFIED_NAMESPACES:
         exported = [n for n in read_all_names(module) if n not in NOT_SYMBOLS]
+        exported_qualified.update(f"{prefix}.{n}" for n in exported)
         missing = [n for n in exported if f"{prefix}.{n}" not in qualified_documented]
         undocumented = sorted(n for n in missing if not is_deferred(f"{prefix}.{n}"))
 
@@ -397,22 +434,18 @@ def main() -> int:
                 print(f"  {prefix}.{name}")
             print("\nDocument each one, or add it to DEFERRED with the batch that will cover it.")
 
-    # A DEFERRED entry that is now documented is stale: it weakens the gate.
-    stale = sorted(n for n in DEFERRED if n in qualified_documented)
+    # A DEFERRED entry that is now documented is stale: it weakens the gate. A
+    # key that no namespace exports is rot of the opposite kind: no pass
+    # consults it today, so it reads as deliberate while doing nothing. If the
+    # name is later added for real and left undocumented, the entry is waiting
+    # to suppress that failure and the gate still exits 0. Both checks cover
+    # every key, whichever namespace it names -- see deferred_rot.
+    stale, phantom = deferred_rot(DEFERRED, documented_qualified, exported_qualified)
     if stale:
         print("\nerror: these symbols are documented but still listed in DEFERRED — remove them:")
         for name in stale:
             print(f"  {name}")
 
-    # A DEFERRED key that no namespace exports is rot of the opposite kind: no
-    # pass consults it today, so it reads as deliberate while doing nothing. If
-    # the name is later added for real and left undocumented, the entry is
-    # waiting to suppress that failure and the gate still exits 0. Anchor every
-    # pld key to a module that actually exports it.
-    exported_qualified: set[str] = set()
-    for prefix, module in QUALIFIED_NAMESPACES:
-        exported_qualified.update(f"{prefix}.{name}" for name in read_all_names(module))
-    phantom = sorted(n for n in DEFERRED if n.startswith("pld.") and n not in exported_qualified)
     if phantom:
         print("\nerror: these DEFERRED entries name no exported symbol — remove them:")
         for name in phantom:

@@ -121,7 +121,7 @@ def test_deferred_symbols_are_namespace_qualified() -> None:
 
 
 def test_deferred_entries_name_real_exports() -> None:
-    """Every deferred ``pld`` key must be exported by the module its prefix names.
+    """Every ``DEFERRED`` key must be exported by the namespace its prefix names.
 
     This is the invariant the gate enforces at runtime. Asserting it here as well
     means a phantom entry fails the unit suite immediately, rather than only when
@@ -132,8 +132,37 @@ def test_deferred_entries_name_real_exports() -> None:
         for prefix, module in coverage.QUALIFIED_NAMESPACES
         for name in coverage.read_all_names(module)
     }
-    phantom = sorted(n for n in coverage.DEFERRED if n.startswith("pld.") and n not in exported)
+    exported.update(
+        f"{label}.{name}"
+        for label, paths in coverage.NAMESPACES
+        for name in coverage.collect_all_names(paths)
+        if name not in coverage.NOT_SYMBOLS
+    )
+    _, phantom = coverage.deferred_rot(coverage.DEFERRED, set(), exported)
     assert not phantom, f"DEFERRED entries naming no export: {phantom}"
+
+
+def test_deferred_rot_checks_pl_entries_too() -> None:
+    """A ``pl.*`` deferral must be stale- and phantom-checked like a ``pld.*`` one.
+
+    The stale check used to compare against the pld-qualified extractor alone,
+    which can never yield ``pl.<name>``, and the phantom check skipped every key
+    not starting with ``pld.``. A ``pl`` entry could therefore stay after its
+    symbol was documented, or name a symbol nothing exports, while the gate
+    still exited 0.
+    """
+    deferred = {
+        "pl.documented_somewhere": "batch X",
+        "pl.never_exported": "batch X",
+        "pld.tensor.put_async": "batch Y",
+    }
+    stale, phantom = coverage.deferred_rot(
+        deferred,
+        documented_qualified={"pl.documented_somewhere", "pld.tensor.put_async"},
+        exported_qualified={"pl.documented_somewhere", "pld.tensor.put_async"},
+    )
+    assert stale == ["pl.documented_somewhere", "pld.tensor.put_async"]
+    assert phantom == ["pl.never_exported"]
 
 
 if __name__ == "__main__":
