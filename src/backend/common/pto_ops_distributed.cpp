@@ -478,19 +478,12 @@ static std::string MakeRemoteStoreCodegenPTO(const CallPtr& op, codegen::Codegen
   }
   codegen.Emit(tstore_line.str());
 
-  // Complete the direct tile store before cache maintenance or buffer reuse.
-  // The later GM fence publishes the data before a scalar notification.
-  codegen.Emit("pto.barrier <PIPE_ALL>");
-
-  // Data-before-signal (ptoas memory-consistency): clean+invalidate the
-  // peer-addressed lines this store dirtied. The peer offset
-  // (`local_ptr + delems(peer)`) is only known here and is not yet expressible in
-  // the IR, so this cacheinvalid is emitted by codegen as a WORKAROUND (a local
-  // `system.cacheinvalid` would address the wrong, local lines). The paired GM
-  // release **fence** is inserted by the InsertCommFence pass as an explicit
-  // `system.fence` op right after this write — do not embed it here. (TODO: give
-  // the peer-region cacheinvalid a first-class IR representation.)
-  codegen.Emit("pto.cmo.cacheinvalid " + partition_view + " single_cache_line : " + partition_type);
+  // Direct UB-to-GM tile stores bypass the producer scalar data cache, and
+  // InsertCommFence emits the paired GM release fence (`pto.fence.barrier_all
+  // #pto.fence_scope<gm>`) immediately after this op (lowering on A3 to
+  // `pipe_barrier(PIPE_ALL); dsb(DSB_DDR);` before `pto.comm.tnotify`), while
+  // PTOAS sync insertion orders subsequent UB reuse. Do not emit an extra
+  // `pto.barrier <PIPE_ALL>` or producer-side `pto.cmo.cacheinvalid` here.
   return "";
 }
 

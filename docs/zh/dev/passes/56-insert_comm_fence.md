@@ -137,7 +137,8 @@ codegen 最终降级的 IR。
 | 写入 window-bound `DistributedTensorType` 的 `tile.store`（peer 可 `remote_load`） | pass（本地区域,dst arg 2） | pass |
 | 写入 window-bound `DistributedTensorType` 的 `tensor.write`（标量写,`ConvertTensorToTileOps` 有意不转换它） | pass（本地区域,dst arg 0） | pass |
 | 目标为 window-bound `DistributedTensorType` 的 `pld.tile.get` / `pld.tensor.get` | pass（本地区域,dst arg 0） | pass |
-| `pld.tile.remote_store` / `pld.tile.put` / `pld.tensor.put`（peer 偏移写） | **codegen**（peer 区域,IR 规避） | **pass** |
+| `pld.tile.remote_store`（UB 到 GM 的直接 peer `TSTORE`） | 无（绕过标量 D-cache） | **pass** |
+| `pld.tile.put` / `pld.tensor.put`（peer 偏移 DMA 写） | **codegen**（peer 区域,IR 规避） | **pass** |
 | `Submit`,或对未注册用户函数的调用（没有单一可寻址区域） | pass（全 GM,无参） | pass |
 
 `remote_load`（结果是 tile、不写 GM），以及目标是普通 `Tensor` 而非 window-bound
@@ -174,8 +175,10 @@ cacheinvalid，都会被识别且**不重复插入**，故本 pass 幂等。
 
 ## 与 Codegen 的关系
 
-`remote_store` 与 `put` 的 codegen 各自在 store 之后发一条 peer 区域
-`pto.cmo.cacheinvalid <peer_view>`（peer 偏移只有在这里才知道、且**目前无法在 IR 上表示** ——
+`remote_store` 直接降级为绕过发布端标量数据缓存的 UB→GM `pto.tstore`，因此其 codegen
+既不发额外的 `pto.barrier <PIPE_ALL>`，也不发发布侧 `pto.cmo.cacheinvalid`，由本 pass
+插入的 GM release fence 直接保证 `pto.comm.tnotify` 之前的数据可见性。`put` 的 codegen
+仍在传输之后发一条 peer 区域 `pto.cmo.cacheinvalid <peer_view>`（peer 偏移只有在这里才知道、且**目前无法在 IR 上表示** ——
 一种**规避手段**;配对的 GM fence 由本 pass 以 `system.fence` op 提供,所以这里**不**发 fence）。
 `put` 额外在 TPUT 与其 cacheinvalid **之间**保留一条尾部 `pto.barrier <PIPE_ALL>`：TPUT 是 DMA，
 GM fence 只排序内存、并不 drain 发起 DMA 的 MTE 管线，缺这条 barrier 时后面的 notify 可能在

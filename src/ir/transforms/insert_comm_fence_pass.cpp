@@ -37,13 +37,13 @@
  *     into a local destination): a whole-tensor region `system.cacheinvalid` of
  *     the written region followed **immediately** by a GM `system.fence`.
  *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
- *     `system.fence`. The data lands at a peer-offset GM address that a
- *     local-target cacheinvalid cannot address; the peer offset is not yet
- *     expressible in the IR, so the peer-region cacheinvalid is emitted by the
- *     op's codegen as a WORKAROUND (see pto_ops_distributed.cpp). The GM release
- *     fence, however, is always an explicit `system.fence` op inserted here — the
- *     codegen must not embed it. (TODO: a first-class IR representation of the
- *     peer-region cacheinvalid would let the pass own the whole marker.)
+ *     `system.fence`. `remote_store` is a direct UB-to-GM `pto.tstore` that
+ *     bypasses the producer scalar data cache, so the GM release fence alone
+ *     orders visibility before `notify`. `put` still emits a peer-region
+ *     `pto.cmo.cacheinvalid` in codegen as a WORKAROUND (see
+ *     pto_ops_distributed.cpp) because the peer offset is not yet expressible in
+ *     the IR. In both cases, the GM release fence is always an explicit
+ *     `system.fence` op inserted here — codegen must not embed it.
  *   - after each **wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
  *     communication acquire. PTOAS may omit a marked CMO if scalar GM cache
  *     maintenance is unnecessary. Batched:
@@ -56,7 +56,8 @@
  *
  * Example shapes (`cacheinvalid(peer)` shown in brackets is codegen-only, not IR):
  *
- *   remote_store; notify         -> remote_store; [cacheinvalid(peer)]; fence; notify
+ *   remote_store; notify         -> remote_store; fence; notify
+ *   put; notify                  -> put; [cacheinvalid(peer)]; fence; notify
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
  *   wait; read                   -> wait; cacheinvalid(); read
  *
@@ -159,12 +160,12 @@ ExprPtr PublishingWriteTarget(const CallPtr& call) {
 }
 
 // True if `call` is a remote publishing write (`remote_store` / `put`). Its data
-// lands at a peer-offset GM address; the peer offset is only known during codegen
-// (`EmitCommRemoteView`) and is not yet expressible in the IR, so its codegen
-// emits the peer-region `pto.cmo.cacheinvalid` itself — a WORKAROUND pending a
-// first-class IR representation of the peer address. The GM release **fence**,
-// however, IS inserted here as an explicit `system.fence`, uniformly with the
-// local writes (codegen must not embed the fence).
+// lands at a peer-offset GM address (`local_ptr + delems(peer)`). For
+// `remote_store` (direct UB-to-GM `pto.tstore`), no producer-side scalar cache
+// invalidation is needed; `put` codegen still emits its peer-region
+// `pto.cmo.cacheinvalid` directly. In both cases, the GM release **fence** IS
+// inserted here as an explicit `system.fence`, uniformly with local writes
+// (codegen must not embed the fence).
 bool IsRemoteWrite(const CallPtr& call) {
   if (!call || !call->op_) return false;
   return IsOp(call, "pld.tile.remote_store") || IsOp(call, "pld.tile.put") || IsOp(call, "pld.tensor.put");

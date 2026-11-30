@@ -1204,7 +1204,7 @@ def test_notify_emits_comm_tnotify_with_attr():
 
 
 def test_remote_store_cacheinvalid_fence_before_releasing_notify():
-    """Publish the 96 KiB source tile directly and drain it before signalling."""
+    """Publish the 96 KiB source tile via direct TSTORE + GM fence before signalling."""
 
     @pl.program
     class P:
@@ -1228,14 +1228,15 @@ def test_remote_store_cacheinvalid_fence_before_releasing_notify():
     (store_idx,) = stores
     assert "pto.comm.tput" not in mlir
     assert "!pto.partition_tensor_view<6x4096xf32>" in lines[store_idx]
-    drain_idx = next(i for i, line in enumerate(lines) if "pto.barrier <PIPE_ALL>" in line)
-    cinv_idx = next(i for i, line in enumerate(lines) if "pto.cmo.cacheinvalid" in line)
     fence_idx = next(i for i, line in enumerate(lines) if "pto.fence.barrier_all" in line)
     tnotify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
-    assert store_idx < drain_idx < cinv_idx < fence_idx < tnotify_idx
+    assert store_idx < fence_idx < tnotify_idx
     assert "#pto.fence_scope<gm>" in lines[fence_idx], lines[fence_idx]
-    # The peer-addressed CMO is a release operation; only the wait's CMO is marked.
-    assert "single_cache_line" in lines[cinv_idx], lines[cinv_idx]
+    # Direct UB-to-GM TSTORE relies on the GM release fence directly without an
+    # extra PIPE_ALL barrier or producer-side single_cache_line CMO.
+    between = "\n".join(lines[store_idx + 1 : fence_idx])
+    assert "pto.barrier <PIPE_ALL>" not in between, between
+    assert "single_cache_line" not in mlir, mlir
     wait_idx = next(i for i, line in enumerate(lines) if "pto.comm.twait(" in line)
     acquire_idx = next(i for i, line in enumerate(lines) if "{pto.comm_acquire}" in line)
     assert tnotify_idx < wait_idx < acquire_idx

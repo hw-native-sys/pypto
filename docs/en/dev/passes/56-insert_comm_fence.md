@@ -166,7 +166,8 @@ this pass sees is exactly what codegen lowers.
 | `tile.store` into a window-bound `DistributedTensorType` (a peer can `remote_load` it) | pass (local region, dst arg 2) | pass |
 | `tensor.write` into a window-bound `DistributedTensorType` (scalar write, kept unconverted by `ConvertTensorToTileOps`) | pass (local region, dst arg 0) | pass |
 | `pld.tile.get` / `pld.tensor.get` into a window-bound `DistributedTensorType` destination | pass (local region, dst arg 0) | pass |
-| `pld.tile.remote_store` / `pld.tile.put` / `pld.tensor.put` (peer-offset write) | **codegen** (peer region — IR workaround) | **pass** |
+| `pld.tile.remote_store` (direct UB-to-GM peer `TSTORE`) | none (bypasses scalar D-cache) | **pass** |
+| `pld.tile.put` / `pld.tensor.put` (peer-offset DMA write) | **codegen** (peer region — IR workaround) | **pass** |
 | `Submit`, or a call to an unregistered user function (no single addressable region) | pass (whole-GM, no args) | pass |
 
 A `remote_load` (result is a tile, no GM write) and a `tile.store` / `tensor.write`
@@ -213,11 +214,14 @@ recognized and **not duplicated**, so the pass is idempotent.
 
 ## Codegen interaction
 
-`remote_store` and `put` codegen each emit their peer-region
-`pto.cmo.cacheinvalid <peer_view>` right after the store (the peer offset is only
-known there and is not yet expressible in the IR — a **workaround**; the pass
-supplies the paired GM fence as a `system.fence` op, so it does *not* emit the
-fence here). `put` additionally keeps a tail `pto.barrier <PIPE_ALL>` **between**
+`remote_store` lowers directly to a UB-to-GM `pto.tstore` bypassing the producer
+scalar data cache, so its codegen emits neither an extra `pto.barrier <PIPE_ALL>`
+nor a producer-side `pto.cmo.cacheinvalid`; the GM release fence inserted by this
+pass orders visibility before `pto.comm.tnotify`. `put` codegen still emits its
+peer-region `pto.cmo.cacheinvalid <peer_view>` right after the transfer (the peer
+offset is only known there and is not yet expressible in the IR — a
+**workaround**; the pass supplies the paired GM fence as a `system.fence` op, so
+it does *not* emit the fence here). `put` additionally keeps a tail `pto.barrier <PIPE_ALL>` **between**
 the TPUT and its cacheinvalid: TPUT is a DMA, and the GM fence orders memory but
 does not drain the MTE pipe that issued the DMA, so without this barrier the
 following notify can fire before the (possibly atomic) TPUT has landed at the peer

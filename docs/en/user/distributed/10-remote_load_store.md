@@ -131,10 +131,10 @@ global-memory region: `put` streams through a staging tile and has the
 fits on-core. `remote_store` moves what you already have on-core, in one write.
 
 For a computed UB tile such as a `6 × 4096` FP32 slab, `pld.tile.remote_store`
-emits a direct `TSTORE` to the peer window. PyPTO drains the store before
-peer-addressed cache maintenance and emits a GM release fence. Follow the store
-with `pld.system.notify` and wait on the corresponding signal before reading on
-the peer.
+emits a direct `TSTORE` to the peer window, followed by a GM release fence
+(`InsertCommFence`) to order visibility without an extra `PIPE_ALL` barrier or
+producer-side `cacheinvalid`. Follow the store with `pld.system.notify` and
+wait on the corresponding signal before reading on the peer.
 
 ## Edge cases
 
