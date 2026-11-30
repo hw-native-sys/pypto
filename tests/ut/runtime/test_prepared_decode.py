@@ -9,14 +9,15 @@
 
 """CPU tests for the prepared rank capture and ordinary submission boundary."""
 
-from types import SimpleNamespace
+import sys
+import weakref
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 from pypto.runtime import DistributedWorker, static_rank_orchestration
 from pypto.runtime.distributed_runner import _submit_chip
 from pypto.runtime.prepared_decode import load
-from simpler import task_interface
 
 
 class _Snapshot:
@@ -48,6 +49,7 @@ class _Worker:
 
 
 def test_replay_with_native_simpler_argument_snapshot():
+    task_interface = pytest.importorskip("simpler.task_interface")
     args_type = task_interface.TaskArgs
     if not hasattr(args_type, "snapshot_for_replay"):
         pytest.skip("the installed Simpler does not provide replay snapshots")
@@ -92,15 +94,21 @@ def test_loader_requires_producer_opt_in_tensor_inputs_and_snapshot_capability(m
     infos = [SimpleNamespace(shape=(2,))]
     assert load(entry, infos) is None
     assert static_rank_orchestration(entry) is entry
-    monkeypatch.setattr(task_interface, "TaskArgs", _Snapshot)
+    _stub_task_args(monkeypatch, _Snapshot)
     assert load(entry, infos) is not None
     assert load(entry, [SimpleNamespace(shape=None)]) is None
-    monkeypatch.setattr(task_interface, "TaskArgs", object)
+    _stub_task_args(monkeypatch, object)
     assert load(entry, infos) is None
 
 
+def _stub_task_args(monkeypatch, args_type):
+    module = ModuleType("simpler.task_interface")
+    module.__dict__["TaskArgs"] = args_type
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
 def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
-    monkeypatch.setattr(task_interface, "TaskArgs", _Snapshot)
+    _stub_task_args(monkeypatch, _Snapshot)
     builds = []
 
     @static_rank_orchestration
@@ -135,10 +143,12 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
     return worker, state, builds
 
 
-def _submit(worker, state, arg, *, dfx=""):
+def _submit(worker, state, arg, *, dfx="", **frame_bindings):
     keepalive = []
     assert (
-        worker._submit_persistent(state, {"x": arg}, SimpleNamespace(output_prefix=dfx), keepalive, [])
+        worker._submit_persistent(
+            state, {"x": arg, **frame_bindings}, SimpleNamespace(output_prefix=dfx), keepalive, []
+        )
         == "submitted"
     )
     return keepalive
@@ -155,6 +165,23 @@ def test_warm_call_replays_rank_order_and_renews_domain_use(monkeypatch):
     assert [name for name, _ in worker._w.domain_uses] == ["p:signals"] * 2
     assert keepalive[0] is arg
     assert keepalive[1] is worker._w.live_domains["p:signals"]
+
+
+def test_generated_domain_order_tokens_replay_and_keep_original_elements(monkeypatch):
+    worker, state, builds = _dispatch_fixture(monkeypatch)
+    arg = torch.zeros(2).share_memory_()
+    ordering = [torch.zeros(1, dtype=torch.int32).share_memory_() for _ in range(2)]
+    original = weakref.ref(ordering[0])
+
+    _submit(worker, state, arg, __comm_d0_ord=ordering)
+    _submit(worker, state, arg, __comm_d0_ord=tuple(ordering))
+    assert len(builds) == 1
+
+    ordering[0] = torch.zeros(1, dtype=torch.int32).share_memory_()
+    assert original() is not None
+    _submit(worker, state, arg, __comm_d0_ord=ordering)
+    assert len(builds) == 2
+    assert [name for name, _ in worker._w.domain_uses] == ["p:signals"] * 3
 
 
 def test_reallocated_domain_and_changed_bindings_rebuild_the_graph(monkeypatch):

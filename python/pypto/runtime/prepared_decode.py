@@ -12,7 +12,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import torch
 
@@ -48,6 +48,15 @@ def _tensor_key(value: Any) -> tuple[Any, ...]:
             value.dtype,
         )
     raise TypeError("Unsupported static rank binding")
+
+
+def _capture_binding(value: Any) -> tuple[tuple[Any, ...], Any]:
+    if type(value) is list or type(value) is tuple:
+        # Generated CommDomain frames bind one ordering tensor per rank. Save
+        # a tuple of the original elements so later list edits cannot drop them.
+        tensors = tuple(cast(Sequence[Any], value))
+        return tuple(map(_tensor_key, tensors)), tensors
+    return _tensor_key(value), value
 
 
 @dataclass
@@ -110,11 +119,12 @@ class PreparedDecode:
         entry: Callable[[Callable[..., Any]], None],
     ) -> None:
         try:
-            key = tuple((name, _tensor_key(value)) for name, value in tensors.items())
+            bindings = {name: _capture_binding(value) for name, value in tensors.items()}
         except TypeError:
             entry(provider)
             return
 
+        key = tuple((name, binding[0]) for name, binding in bindings.items())
         cached = self._entries.get(key)
         if cached is not None:
             if self._replay(cached, orch, config, provider, live_domains, domain_prefix):
@@ -142,8 +152,9 @@ class PreparedDecode:
         if capture.eligible and len(capture.ranks) == world_size:
             if len(self._entries) == _CACHE_SIZE:
                 self._entries.popitem(last=False)
+            roots = tuple(root for _, root in bindings.values())
             self._entries[key] = _PreparedRun(
-                tuple(capture.ranks), tuple(capture.domains.values()), (*tensors.values(), *keepalive[start:])
+                tuple(capture.ranks), tuple(capture.domains.values()), (*roots, *keepalive[start:])
             )
 
     @staticmethod
