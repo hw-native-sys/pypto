@@ -510,6 +510,8 @@ It retries once after 10 seconds only for an explicitly retryable failure with a
 
 The Actions log records when the driver waits for and acquires `ci.lock`, and when each
 host launcher call starts and exits. The exit line includes the status and elapsed time.
+The driver also labels resource reconciliation, PR session preparation, checkpoint reads and
+checkpoint writes. A host command failure shows the stage and exit code even if no call directory exists.
 To include the actual `agy` process times, the host can atomically write `timing.json` alongside
 that call's `summary.json`. Write `agy_started_at` as soon as process start is observed, then
 add `agy_finished_at` on exit. Both fields are UTC timestamps such as `2026-11-30T08:00:00.123456Z`.

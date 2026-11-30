@@ -157,7 +157,7 @@ def test_preparation_and_container_use_fresh_checkout(review_steps):
     assert "src=$PWD,dst=/workspace,readonly" in container["run"]
 
 
-def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_history, monkeypatch):
+def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_history, monkeypatch, capsys):
     """Use real Git/launcher arguments and native envelopes; substitute only GitHub and the index volume."""
     origin, base, head, merge_base, _ = review_history
     root = Path(__file__).resolve().parents[3]
@@ -225,6 +225,8 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     def checkpoint(name, session=None):
         assert name == "pypto-gemini-sessions-42-12-index"
         if session is not None:
+            if turn == "write_error":
+                raise subprocess.CalledProcessError(1, ["docker", "private command"], stderr="private error")
             saved[name] = session
         return saved.get(name, "")
 
@@ -242,14 +244,22 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     monkeypatch.setattr(driver, "reconcile", lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "checkpoint", checkpoint)
     monkeypatch.setattr(driver, "manage_session", authorize)
-    for turn in ("new", "resume", "wrong_id", "failed_result"):
+    for turn in ("new", "resume", "write_error", "wrong_id", "failed_result"):
         subprocess.run(["bash", "-c", prepare], check=True, capture_output=True)
         workdir = Path((tmp_path / "outputs").read_text().splitlines()[-1].removeprefix("path="))
         inputs = workdir / "input"
         assert (inputs / "pr.diff").read_text().strip() == git(origin, "diff", "--binary", merge_base, head)
         assert git(inputs / "workspace", "rev-parse", "HEAD") == head
         assert (inputs / "workspace/python/pypto/ir/compile.py").is_file()
-        if turn == "wrong_id":
+        if turn == "write_error":
+            capsys.readouterr()
+            with pytest.raises(subprocess.CalledProcessError) as failure:
+                driver.review(workdir, "gemini-4-neon-high", "high")
+            log = capsys.readouterr().err
+            assert failure.value.returncode == 1
+            assert "host launcher exited status=0" in log and "checkpoint write failed status=1" in log
+            assert "private command" not in log and "private error" not in log
+        elif turn == "wrong_id":
             record.write_text(
                 json.dumps(dict(native, conversation_id="aaaaaaaa-1234-1234-1234-123456789abc"))
             )

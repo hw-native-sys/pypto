@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -132,6 +134,25 @@ def report_diagnostics(attempt: int, launcher_exit: int) -> bool:
 def log_phase(message: str) -> None:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"{now} Gemini {message}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def host_phase(name: str) -> Iterator[None]:
+    """Identify review setup and checkpoint failures without logging host commands."""
+    start = time.monotonic()
+    log_phase(f"{name} started")
+    outcome = "did not finish"
+    try:
+        yield
+        outcome = "finished"
+    except subprocess.CalledProcessError as error:
+        outcome = f"failed status={error.returncode}"
+        raise
+    except subprocess.TimeoutExpired:
+        outcome = "timed out"
+        raise
+    finally:
+        log_phase(f"{name} {outcome} elapsed={time.monotonic() - start:.1f}s")
 
 
 def report_agy_timing(attempt: int, reported: dict[str, datetime]) -> None:
@@ -348,11 +369,14 @@ def review(workdir: Path, model: str, effort: str) -> bool:
     """Resume only this PR and record its ID after a complete schema-valid CLI turn."""
     repo, number, repo_id = (os.environ[k] for k in ("GH_REPO", "PR_NUMBER", "REPOSITORY_ID"))
     base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
-    reconcile(repo, repo_id, provider="gemini")
-    if manage_session(repo, number, repo_id, "review", head, provider="gemini") == "skipped":
-        return False
+    with host_phase("resource reconciliation"):
+        reconcile(repo, repo_id, provider="gemini")
+    with host_phase("PR session preparation"):
+        if manage_session(repo, number, repo_id, "review", head, provider="gemini") == "skipped":
+            return False
     volume = f"pypto-gemini-sessions-{repo_id}-{number}"
-    previous = checkpoint(volume + "-index")
+    with host_phase("checkpoint read"):
+        previous = checkpoint(volume + "-index")
     inputs = workdir / "input"
     prepare_context(
         inputs,
@@ -377,7 +401,8 @@ def review(workdir: Path, model: str, effort: str) -> bool:
         arguments += ["--conversation", previous]
     session_id, text = run_review_turn(workdir, arguments, previous)
     (workdir / "response.txt").write_text(text, encoding="utf-8")
-    checkpoint(volume + "-index", session_id)
+    with host_phase("checkpoint write"):
+        checkpoint(volume + "-index", session_id)
     return True
 
 
@@ -427,6 +452,8 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as error:
         print(f"Gemini host command failed with status {error.returncode}", file=sys.stderr)
         sys.exit(error.returncode if error.returncode > 0 else 1)
+    except subprocess.TimeoutExpired:
+        sys.exit("Gemini host command timed out")
     except ReviewResultError as error:
         sys.exit(str(error))
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
