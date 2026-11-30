@@ -8,10 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Exercise review checkout preparation with real Git histories and missing blobs."""
 
+import fcntl
 import importlib
 import json
 import os
+import select
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -281,6 +284,80 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
         assert not workdir.exists()
 
 
+def test_gemini_reports_lock_and_process_phases_while_the_launcher_is_running(tmp_path):
+    scripts = Path(__file__).resolve().parents[3] / ".github/scripts"
+    state = tmp_path / ".local/state/pypto-gemini-review"
+    (state / "diagnostics/42/111/2/call-1").mkdir(parents=True)
+    launcher = tmp_path / ".local/share/pypto-gemini-review/run"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(
+        """#!/bin/sh
+set -eu
+timing="$HOME/.local/state/pypto-gemini-review/diagnostics/42/111/2/call-1/timing.json"
+echo '{"agy_started_at":"2026-11-30T08:00:01Z","agy_finished_at":"private detail"}' > "$timing.tmp"
+mv "$timing.tmp" "$timing"
+echo "private detail" >&2
+read -r release < "$HOME/release"
+cat > "$timing.tmp" <<'TIMING'
+{"agy_started_at":"2026-11-30T08:00:01Z","agy_finished_at":"2026-11-30T08:00:05.123456Z"}
+TIMING
+mv "$timing.tmp" "$timing"
+exit 3
+"""
+    )
+    launcher.chmod(0o755)
+    gate = tmp_path / "release"
+    os.mkfifo(gate)
+    entry = """
+import subprocess, sys
+import run_gemini_review as driver
+driver.review = lambda *args: driver.launch(["review-session"], attempt=1)
+try:
+    driver.main()
+except subprocess.CalledProcessError as error:
+    sys.exit(error.returncode)
+"""
+    env = os.environ | {
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(scripts),
+        "GITHUB_REPOSITORY_ID": "42",
+        "GITHUB_RUN_ID": "111",
+        "GITHUB_RUN_ATTEMPT": "2",
+    }
+    with (
+        (state / "ci.lock").open("w") as lock,
+        os.fdopen(os.open(gate, os.O_RDWR), "w", buffering=1) as release,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen(
+            [sys.executable, "-c", entry, "review", "--model", "test", "--effort", "high", str(tmp_path)],
+            env=env,
+            bufsize=0,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as process:
+
+            def next_phase(expected):
+                assert select.select([process.stdout], [], [], 10)[0], expected
+                assert expected in process.stdout.readline().decode()
+
+            try:
+                next_phase("review waiting for ci.lock")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                next_phase("review acquired ci.lock")
+                next_phase("call 1 starting host launcher")
+                next_phase("call 1 agy_started_at=2026-11-30T08:00:01Z")
+                assert process.poll() is None
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                release.write("go\n")
+            output = process.communicate(timeout=10)[0].decode()
+    assert process.returncode == 3
+    assert "agy_finished_at=2026-11-30T08:00:05.123456Z" in output
+    assert "call 1 host launcher exited status=3 elapsed=" in output
+    assert "private detail" not in output and "agy_started_at" not in output
+
+
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "expected_calls"),
     [
@@ -311,9 +388,10 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
     session = "12345678-1234-1234-1234-123456789abc"
     valid = {"verdict": "pass", "summary": "Reviewed.", "findings": []}
 
-    def launch(args):
+    def launch(args, *, attempt):
         output = Path(args[-1])
         calls.append(output.name)
+        assert attempt == len(calls)
         if len(calls) == 2 and scenario != "persistent":
             (output / "result.json").write_text(
                 json.dumps({"status": "SUCCESS", "conversation_id": session, "structured_output": valid})

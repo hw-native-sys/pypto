@@ -508,6 +508,21 @@ and logs the exit status, timeout flag and recognized error codes with their ret
 It retries once after 10 seconds only for an explicitly retryable failure with at least
 24 minutes left after that delay. A print timeout ends the review for this run.
 
+The Actions log records when the driver waits for and acquires `ci.lock`, and when each
+host launcher call starts and exits. The exit line includes the status and elapsed time.
+To include the actual `agy` process times, the host can atomically write `timing.json` alongside
+that call's `summary.json`. Write `agy_started_at` as soon as process start is observed, then
+add `agy_finished_at` on exit. Both fields are UTC timestamps such as `2026-11-30T08:00:00.123456Z`.
+The driver reports each timestamp once, including a start observed while the launcher is still
+running. A cancellation can leave only the last observed stage in the Actions log.
+
+For a private failure snapshot, the host can journal the current turn's step indices, types,
+states and timestamps as they occur. After a failure or cancellation, use the journal and
+observed exit information to record the last completed step, any active tools and the time
+since the last event in `failure.json`. Keep the journal outside the temporary results directory
+so the snapshot can be reconstructed after cleanup. Mark gaps as unknown and omit prompt text,
+tool arguments, output and credentials.
+
 For acceptance, use separate test volumes and fresh containers. Resume the first conversation
 and recall a random value from its previous turn. Start a second PR and check isolation. Verify a
 finding against a source file and the discussion, and test maintenance with no PR data.

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -32,6 +33,7 @@ PRINT_TIMEOUT = "20m"
 # Allow the host's 21-minute deadline and three minutes for verification and cleanup.
 MIN_RETRY_SECONDS = 24 * 60
 RETRY_DELAY_SECONDS = 10
+AGY_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
 NATIVE_STATUSES = {"SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"}
 GRPC_STATUSES = frozenset(
     "OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS PERMISSION_DENIED "
@@ -60,19 +62,31 @@ def public_error_codes(codes: dict) -> list[str]:
     )
 
 
+def read_call_record(attempt: int, name: str) -> dict:
+    """Read a bounded record from this host-owned call directory."""
+    directory = Path.home() / ".local/state/pypto-gemini-review/diagnostics"
+    for key in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        value = os.environ[key]
+        if not re.fullmatch(r"[0-9]+", value):
+            raise ValueError
+        directory /= value
+    path = directory / f"call-{attempt}" / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError
+    with path.open("rb") as stream:
+        data = stream.read(64 * 1024 + 1)
+    if len(data) > 64 * 1024:
+        raise ValueError
+    record = json.loads(data, object_pairs_hook=unique_object)
+    if not isinstance(record, dict):
+        raise ValueError
+    return record
+
+
 def report_diagnostics(attempt: int, launcher_exit: int) -> bool:
     """Log only public status codes. Retry only an explicitly retryable host-reported failure."""
-    directory = Path.home() / ".local/state/pypto-gemini-review/diagnostics"
     try:
-        for key in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
-            value = os.environ[key]
-            if not re.fullmatch(r"[0-9]+", value):
-                raise ValueError
-            directory /= value
-        path = directory / f"call-{attempt}" / "summary.json"
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
-            raise ValueError
-        summary = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+        summary = read_call_record(attempt, "summary.json")
         status, timeout, errors = summary["status"], summary["print_timeout"], summary["agy_errors"]
         host_exit = summary["exit_code"]
         if (
@@ -115,7 +129,36 @@ def report_diagnostics(attempt: int, launcher_exit: int) -> bool:
         return False
 
 
-def launch(arguments: list[str], *, cwd: str | None = None) -> None:
+def log_phase(message: str) -> None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"{now} Gemini {message}", file=sys.stderr, flush=True)
+
+
+def report_agy_timing(attempt: int, reported: dict[str, datetime]) -> None:
+    """Report only timestamps actually observed by the trusted host, once per call."""
+    if "agy_finished_at" in reported:
+        return
+    try:
+        timing = read_call_record(attempt, "timing.json")
+        for key in ("agy_started_at", "agy_finished_at"):
+            value = timing.get(key)
+            if not isinstance(value, str) or not AGY_TIMESTAMP.fullmatch(value):
+                return
+            fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in value else "%Y-%m-%dT%H:%M:%SZ"
+            stamp = datetime.strptime(value, fmt)
+            if key in reported:
+                if stamp != reported[key]:
+                    return
+                continue
+            if key == "agy_finished_at" and stamp < reported["agy_started_at"]:
+                return
+            reported[key] = stamp
+            log_phase(f"call {attempt} {key}={stamp.isoformat()}Z")
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        return  # Timing is optional and never determines the review result.
+
+
+def launch(arguments: list[str], *, cwd: str | None = None, attempt: int | None = None) -> None:
     """Keep Actions credentials and runner command files out of the host adapter."""
     allowed = (
         "HOME",
@@ -133,15 +176,45 @@ def launch(arguments: list[str], *, cwd: str | None = None) -> None:
         # Resource ownership labels only, never the Actions command files or credentials.
         for key in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
             env[key] = os.environ[key]
-    subprocess.run(
-        [str(Path.home() / ".local/share/pypto-gemini-review/run"), *arguments],
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    command = [str(Path.home() / ".local/share/pypto-gemini-review/run"), *arguments]
+    started = time.monotonic()
+    if attempt is not None:
+        log_phase(f"call {attempt} starting host launcher")
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as error:
+        if attempt is not None:
+            log_phase(f"call {attempt} could not start host launcher errno={error.errno}")
+        raise
+    with process:
+        try:
+            if attempt is None:
+                process.wait()
+            else:
+                reported = {}
+                while process.poll() is None:
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        report_agy_timing(attempt, reported)
+                elapsed = time.monotonic() - started
+                report_agy_timing(attempt, reported)
+                log_phase(
+                    f"call {attempt} host launcher exited status={process.returncode} "
+                    f"elapsed={elapsed:.1f}s agy_events={len(reported)}/2"
+                )
+        except BaseException:
+            process.kill()
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
 
 
 def checkpoint(index: str, session_id: str | None = None) -> str:
@@ -252,7 +325,7 @@ def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple
         results = workdir / f"attempt-{attempt}"
         results.mkdir(mode=0o700)
         try:
-            launch([*arguments, str(workdir / "input"), str(results)])
+            launch([*arguments, str(workdir / "input"), str(results)], attempt=attempt)
             return extract_result(results / "result.json", previous)
         except (subprocess.CalledProcessError, ReviewResultError) as error:
             code = error.returncode if isinstance(error, subprocess.CalledProcessError) else 0
@@ -325,7 +398,10 @@ def main() -> None:
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor = os.open(state / "ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "r+") as lock:
+        waiting = time.monotonic()
+        log_phase(f"{args.command} waiting for ci.lock")
         fcntl.flock(lock, fcntl.LOCK_EX)
+        log_phase(f"{args.command} acquired ci.lock after {time.monotonic() - waiting:.1f}s")
         if args.command == "cleanup":
             reconcile(os.environ["GH_REPO"], os.environ["REPOSITORY_ID"], provider="gemini")
             print(
