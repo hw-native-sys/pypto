@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/scalar_output_hoist.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -44,6 +45,34 @@ namespace ir {
 namespace pass {
 
 namespace {
+
+/// Dispatch wrappers have no scalar execution body. Lift caller-computable
+/// assignments before outlining, visiting nested wrappers inside-out so a
+/// conversion under Cluster -> Spmd reaches the enclosing orchestration.
+class DispatchScalarHoister : public IRMutator {
+ protected:
+  StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override { return Hoist(op); }
+  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& op) override { return Hoist(op); }
+
+ private:
+  template <typename ScopeT>
+  StmtPtr Hoist(const std::shared_ptr<const ScopeT>& op) {
+    auto body = VisitStmt(op->body_);
+    // This pass requires SSA, so external uses are exactly uses minus defs.
+    var_collectors::VarDefUseCollector refs;
+    refs.VisitStmt(body);
+    std::vector<const Var*> live_in;
+    for (const Var* var : refs.var_uses_ordered) {
+      if (!refs.var_defs.count(var)) live_in.push_back(var);
+    }
+    auto plan = outline_utils::PlanScalarOutputHoist(body, live_in, {}, true);
+    if (plan.hoisted.empty() && body == op->body_) return op;
+    auto scope = MutableCopy(op);
+    scope->body_ = plan.new_body;
+    plan.hoisted.push_back(scope);
+    return SeqStmts::Flatten(std::move(plan.hoisted), op->span_);
+  }
+};
 
 /// SPMD launch spec lifted out of a Group function's nested ``pl.spmd`` scope,
 /// together with the Group it came from (needed to translate the spec back into
@@ -357,18 +386,21 @@ Pass OutlineClusterScopes() {
         continue;
       }
 
+      DispatchScalarHoister hoister;
+      auto dispatch_body = hoister.VisitStmt(func->body_);
+
       // First pass: outline Cluster scopes
       outline_utils::VarCollector type_collector;
       for (const auto& var : func->params_) {
         type_collector.CollectParameter(var);
       }
-      type_collector.VisitStmt(func->body_);
+      type_collector.VisitStmt(dispatch_body);
 
       outline_utils::ScopeOutliner cluster_outliner(
           func->name_, type_collector.var_types, type_collector.var_objects, type_collector.known_names,
           type_collector.runtime_bindings, ScopeKind::Cluster, FunctionType::Group, "_cluster_", program,
           reserved_func_names);
-      auto body_after_cluster = cluster_outliner.VisitStmt(func->body_);
+      auto body_after_cluster = cluster_outliner.VisitStmt(dispatch_body);
 
       // Unwrap a ``pl.spmd`` nested inside each freshly outlined Group and move
       // its launch spec onto the dispatch the outliner just synthesised in THIS

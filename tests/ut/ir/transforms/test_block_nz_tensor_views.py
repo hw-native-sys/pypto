@@ -988,7 +988,8 @@ def test_nz_rejects_narrowing_caller_among_valid_sources():
         def main(self, weight: pl.Tensor[[256, 512], pl.BF16, pl.NZ], task: pl.Scalar[pl.INT32]):
             self.kernel(weight, pl.const(64, pl.INT8))
             clamped = pl.max(pl.const(0, pl.INT32), pl.min(task, pl.const(3, pl.INT32)))
-            self.kernel(weight, clamped * pl.const(64, pl.INT32))
+            # Preserve the narrowing under test explicitly at the call boundary.
+            self.kernel(weight, pl.cast(clamped * pl.const(64, pl.INT32), pl.INT8))
 
     with passes.PassContext([]), pytest.raises(ValueError, match="multiple of"):
         passes.block_nz_tensor_views()(Grid)

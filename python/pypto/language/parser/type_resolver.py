@@ -14,6 +14,11 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
+from pypto.language.scalar_conversion import (
+    ArgumentDisposition,
+    classify_scalar_conversion,
+    integer_constant_fits_dtype,
+)
 from pypto.language.typing.dynamic import DynVar
 from pypto.language.typing.scalar import Scalar
 from pypto.pypto_core import DataType, ir
@@ -21,6 +26,9 @@ from pypto.pypto_core import DataType, ir
 from .diagnostics import ParserError, ParserTypeError
 from .expr_evaluator import ExprEvaluator
 from .span_tracker import get_span_or_unknown
+
+if TYPE_CHECKING:
+    from pypto.ir import IRBuilder
 
 
 def _is_dump_call(node: object, name: str | None = None) -> TypeGuard[ast.Call]:
@@ -1924,6 +1932,96 @@ class TypeResolver:
                     hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
                 )
 
+    def convert_annotation_scalars(
+        self,
+        value: ir.Expr,
+        annotation: ir.Type,
+        name: str,
+        builder: "IRBuilder",
+        *,
+        direction: ir.ParamDirection = ir.ParamDirection.In,
+    ) -> ir.Expr:
+        """Convert annotated scalars, including scalars nested inside tuples.
+
+        Integer-compatible annotations can request real dtype conversions.
+        Plan them from types first, so metadata-only annotations preserve the
+        original expression. Retain type objects with the memo keys to prevent
+        Python object IDs from being recycled during tuple-DAG traversal.
+        """
+        plans: dict[tuple[int, int], tuple[ir.Type, ir.Type, bool]] = {}
+
+        def needs_conversion(actual: ir.Type, target: ir.Type) -> bool:
+            key = (id(actual), id(target))
+            if key in plans:
+                return plans[key][2]
+            if isinstance(actual, ir.ScalarType) and isinstance(target, ir.ScalarType):
+                needed = actual.dtype != target.dtype
+            elif isinstance(actual, ir.TupleType) and isinstance(target, ir.TupleType):
+                needed = any(needs_conversion(a, t) for a, t in zip(actual.types, target.types))
+            else:
+                needed = False
+            plans[key] = (actual, target, needed)
+            return needed
+
+        def convert(expr: ir.Expr, target: ir.Type, hint: str) -> ir.Expr:
+            if isinstance(target, ir.ScalarType):
+                self.validate_annotation_consistency(target, expr.type, hint, expr.span)
+                if isinstance(expr.type, ir.UnknownType):
+                    if isinstance(expr, ir.Call) and isinstance(expr.op, ir.GlobalVar):
+                        raise ParserTypeError(
+                            f"Cannot determine the return type of '{expr.op.name}' for '{hint}'",
+                            span=expr.span,
+                            hint="Declare the callee's return type before using it as a scalar.",
+                        )
+                    return expr
+                decision = classify_scalar_conversion(target, expr.type)
+                if decision.disposition is ArgumentDisposition.ACCEPT:
+                    return expr
+                # Output parameters write the caller's binding. Substituting a
+                # converted temporary would silently redirect that writeback.
+                if direction != ir.ParamDirection.In:
+                    raise ParserTypeError(
+                        f"Output scalar '{hint}' requires dtype {target.dtype}, "
+                        f"but the argument has type {ir.python_print_type(expr.type)}",
+                        span=expr.span,
+                        hint="Use an output variable with the declared dtype.",
+                    )
+                assert decision.target is not None
+                if isinstance(expr, ir.ConstInt):
+                    # Keep representable constants in canonical literal form.
+                    # A narrowing that changes the value must remain a Cast,
+                    # so constant folding applies the target-width semantics.
+                    if integer_constant_fits_dtype(expr.value, expr.dtype) and integer_constant_fits_dtype(
+                        expr.value, decision.target
+                    ):
+                        return ir.ConstInt(expr.value, decision.target, expr.span)
+                if isinstance(expr, ir.Call):
+                    # Preserve the dtype actually emitted by the producer (#2779)
+                    # and keep calls at statement level before casting their result.
+                    expr = builder.let(f"{hint}_index", expr, span=expr.span)
+                return ir.cast(expr, decision.target, expr.span)
+            if not needs_conversion(expr.type, target):
+                return expr
+            assert isinstance(target, ir.TupleType)
+            if isinstance(expr, ir.MakeTuple):
+                elements = list(expr.elements)
+            else:
+                # A tuple-producing Call/Submit must run once, with its original
+                # result type. Cast the extracted values rather than relabeling
+                # the producer's ABI or nesting repeated calls in MakeTuple.
+                if not isinstance(expr, ir.Var):
+                    expr = builder.let(f"{hint}_source", expr, span=expr.span)
+                elements = [ir.TupleGetItemExpr(expr, i, expr.span) for i in range(len(target.types))]
+            return ir.MakeTuple(
+                [
+                    convert(element, t, f"{hint}_{i}")
+                    for i, (element, t) in enumerate(zip(elements, target.types))
+                ],
+                expr.span,
+            )
+
+        return convert(value, annotation, name)
+
     def _check_dtype_consistency(
         self,
         annotation_type: ir.Type,
@@ -1937,7 +2035,14 @@ class TypeResolver:
         """
         ann_dtype: DataType | None = getattr(annotation_type, "dtype", None)
         inf_dtype: DataType | None = getattr(inferred_type, "dtype", None)
-        if ann_dtype is not None and inf_dtype is not None and not _dtypes_compatible(ann_dtype, inf_dtype):
+        if isinstance(annotation_type, ir.ScalarType) and isinstance(inferred_type, ir.ScalarType):
+            compatible = (
+                classify_scalar_conversion(annotation_type, inferred_type).disposition
+                is not ArgumentDisposition.REJECT
+            )
+        else:
+            compatible = ann_dtype is None or inf_dtype is None or _dtypes_compatible(ann_dtype, inf_dtype)
+        if not compatible:
             raise ParserTypeError(
                 f"Type annotation for '{var_name}' has dtype {ann_dtype} "
                 f"but expression has dtype {inf_dtype}",

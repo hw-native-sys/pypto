@@ -87,7 +87,8 @@ std::vector<StmtPtr> TopLevelStmts(const StmtPtr& body) {
 }  // namespace
 
 ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<const Var*>& live_in,
-                                      const std::unordered_set<const Var*>& used_after) {
+                                      const std::unordered_set<const Var*>& used_after,
+                                      bool hoist_local_scalars) {
   ScalarHoistPlan plan;
   plan.new_body = body;
   if (!body) return plan;
@@ -102,7 +103,7 @@ ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<con
       scalar_outputs.push_back(var);
     }
   }
-  if (scalar_outputs.empty()) return plan;
+  if (scalar_outputs.empty() && !hoist_local_scalars) return plan;
 
   // Forward scan: a top-level scalar AssignStmt whose value the caller can
   // evaluate becomes a candidate and extends the available set for the
@@ -120,6 +121,10 @@ ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<con
     candidate_index[assign->var_.get()] = i;
     candidate_refs[i] = std::move(refs);
     avail.insert(assign->var_.get());
+    // Group/Spmd wrappers are dispatch metadata: codegen forwards their
+    // parameters but does not execute these scalar assignments. Compute them
+    // in the caller using the same availability proof as scalar live-outs.
+    if (hoist_local_scalars) scalar_outputs.push_back(assign->var_.get());
   }
 
   // Transitive closure: hoist a candidate only when a scalar output actually

@@ -311,6 +311,7 @@ class ASTParser:
         func_attrs: dict[str, Any] | None = None,
         inline_body: str | None = None,
         requires_runtime_binding: bool = False,
+        signature_only: bool = False,
     ) -> ir.Function:
         """Parse function definition and build IR.
 
@@ -326,6 +327,7 @@ class ASTParser:
             requires_runtime_binding: True for an abstract SubWorker (``...``
                 body) whose implementation is supplied at runtime. The function
                 carries an empty ``InlineStmt`` body and this flag set.
+            signature_only: Declare parameters and returns without parsing the body.
 
         Returns:
             IR Function object
@@ -340,6 +342,7 @@ class ASTParser:
         # auto_scope rides in func_attrs; absent ⇒ default True.
         self.function.func_auto_scope = bool((func_attrs or {}).get(AUTO_SCOPE_ATTR, True))
         self.function.func_type = func_type
+        self.function.declared_return_types = []
         self.function.param_dim_symbols = set()
         self.function.shape_dim_aliases = {}
         self.function.shadowed_capture_bindings.clear()
@@ -419,49 +422,49 @@ class ASTParser:
             # Parse return type
             if func_def.returns:
                 return_type = self.type_resolver.resolve_type(func_def.returns)
-                if isinstance(return_type, list):
-                    # tuple[T1, T2, ...] -> multiple return types
-                    for rt in return_type:
-                        f.return_type(rt)
+                self.function.declared_return_types = (
+                    return_type if isinstance(return_type, list) else [return_type]
+                )
+                for declared in self.function.declared_return_types:
+                    f.return_type(declared)
+
+            if not signature_only:
+                # ``pl.func_attr({...})`` prologue. Merged here — after the params
+                # are bound above, which is what lets an attr reference one — and
+                # stripped from the body so no later stage sees the directives.
+                # Consumed before the body-shape dispatch below so that a
+                # signature-only external kernel carrying other attrs still counts
+                # as having an empty body.
+                body_stmts = self._consume_func_attr_prologue(func_def.body, func_name)
+
+                # Parse function body. HOST SubWorkers carry pure-Python source
+                # via ``inline_body`` and are not parsed as DSL.
+                external_source = (func_attrs or {}).get(EXTERNAL_SOURCE_ATTR)
+                if external_source is not None:
+                    # Header-only external C++ kernel: no DSL body to parse. The
+                    # signature (params + directions + return types) is the contract
+                    # the orchestration submits against; the backend compiles the
+                    # referenced ``.cpp`` as the InCore kernel by func_id.
+                    if func_type not in (ir.FunctionType.AIC, ir.FunctionType.AIV):
+                        raise ParserTypeError(
+                            f"external_source is only valid on FunctionType.AIC or "
+                            f"FunctionType.AIV, got {func_type!r} for function '{func_name}'",
+                            span=func_span,
+                            hint="Declare the external kernel as pl.FunctionType.AIC or pl.FunctionType.AIV.",
+                        )
+                    if not is_empty_body(body_stmts):
+                        raise ParserSyntaxError(
+                            f"External kernel '{func_name}' must have an empty '...' body "
+                            "(signature only) — its implementation is the C++ source "
+                            "given by external_source.",
+                            span=func_span,
+                            hint="Replace the function body with a bare '...'.",
+                        )
+                elif inline_body is not None:
+                    self.builder.inline_stmt(inline_body, ir.InlineLanguage.Python, func_span)
                 else:
-                    f.return_type(return_type)
-
-            # ``pl.func_attr({...})`` prologue. Merged here — after the params
-            # are bound above, which is what lets an attr reference one — and
-            # stripped from the body so no later stage sees the directives.
-            # Consumed before the body-shape dispatch below so that a
-            # signature-only external kernel carrying other attrs still counts
-            # as having an empty body.
-            body_stmts = self._consume_func_attr_prologue(func_def.body, func_name)
-
-            # Parse function body. HOST SubWorkers carry pure-Python source
-            # via ``inline_body`` and are not parsed as DSL.
-            external_source = (func_attrs or {}).get(EXTERNAL_SOURCE_ATTR)
-            if external_source is not None:
-                # Header-only external C++ kernel: no DSL body to parse. The
-                # signature (params + directions + return types) is the contract
-                # the orchestration submits against; the backend compiles the
-                # referenced ``.cpp`` as the InCore kernel by func_id.
-                if func_type not in (ir.FunctionType.AIC, ir.FunctionType.AIV):
-                    raise ParserTypeError(
-                        f"external_source is only valid on FunctionType.AIC or "
-                        f"FunctionType.AIV, got {func_type!r} for function '{func_name}'",
-                        span=func_span,
-                        hint="Declare the external kernel as pl.FunctionType.AIC or pl.FunctionType.AIV.",
-                    )
-                if not is_empty_body(body_stmts):
-                    raise ParserSyntaxError(
-                        f"External kernel '{func_name}' must have an empty '...' body "
-                        "(signature only) — its implementation is the C++ source "
-                        "given by external_source.",
-                        span=func_span,
-                        hint="Replace the function body with a bare '...'.",
-                    )
-            elif inline_body is not None:
-                self.builder.inline_stmt(inline_body, ir.InlineLanguage.Python, func_span)
-            else:
-                self._parse_body_siblings(body_stmts)
-                self.comments.discard_tail_block_comments(func_def.body, upper_line=None)
+                    self._parse_body_siblings(body_stmts)
+                    self.comments.discard_tail_block_comments(func_def.body, upper_line=None)
 
         # Exit function scope
         self.scope_manager.exit_scope()
@@ -959,14 +962,12 @@ class ASTParser:
                     override_type = ir.TensorType(
                         resolved.shape, resolved.dtype, value_expr.type.memref, value_expr.type.tensor_view
                     )
-            elif (
-                isinstance(resolved, ir.ScalarType)
-                and isinstance(value_expr.type, ir.ScalarType)
-                and value_expr.type.dtype == DataType.INDEX
-            ):
+            elif isinstance(resolved, ir.ScalarType) and isinstance(value_expr.type, ir.ScalarType):
                 override_type = resolved
         if isinstance(override_type, (ir.ScalarType, ir.TupleType)):
-            value_expr = self._convert_annotation_scalars(value_expr, override_type, var_name)
+            value_expr = self.type_resolver.convert_annotation_scalars(
+                value_expr, override_type, var_name, self.builder
+            )
         # If annotation syntax determines the result type more precisely than the
         # raw call inference, rebuild the Call with that type so structural
         # equality sees the same IR after print→parse.
@@ -1635,9 +1636,13 @@ class ASTParser:
                 return  # void inline, no return value
             if isinstance(stmt.value, ast.Tuple):
                 exprs = [self.parse_expression(elt) for elt in stmt.value.elts]
+                exprs = self._coerce_declared_return_values(exprs, self.span_tracker.get_span(stmt))
                 self.inline.inline_return_expr = ir.MakeTuple(exprs, self.span_tracker.get_span(stmt))
             else:
-                self.inline.inline_return_expr = self.parse_expression(stmt.value)
+                value = self.parse_expression(stmt.value)
+                self.inline.inline_return_expr = self._coerce_declared_return_values(
+                    [value], self.span_tracker.get_span(stmt)
+                )[0]
             return
 
         span = self.span_tracker.get_span(stmt)
@@ -1651,11 +1656,30 @@ class ASTParser:
             return_exprs: list[ir.Expr] = []
             for elt in stmt.value.elts:
                 return_exprs.append(self.parse_expression(elt))
+            return_exprs = self._coerce_declared_return_values(return_exprs, span)
             self.builder.return_stmt(return_exprs, span)
         else:
             # Single return value
             return_expr = self.parse_expression(stmt.value)
-            self.builder.return_stmt([return_expr], span)
+            self.builder.return_stmt(self._coerce_declared_return_values([return_expr], span), span)
+
+    def _coerce_declared_return_values(self, values: list[ir.Expr], span: ir.Span) -> list[ir.Expr]:
+        """Convert scalar return leaves while preserving tuple return structure."""
+        declared = self.function.declared_return_types
+        if not declared:
+            return values
+        target = declared[0] if len(declared) == 1 else ir.TupleType(declared)
+        # Task handles use Submit's result tuple convention, which is resolved
+        # by the task/return lowering passes rather than numeric conversion.
+        if isinstance(target, ir.ScalarType) and target.dtype == DataType.TASK_ID:
+            return values
+        value = values[0] if len(values) == 1 else ir.MakeTuple(values, span)
+        converted = self.type_resolver.convert_annotation_scalars(value, target, "return", self.builder)
+        if len(values) == 1:
+            return [converted]
+        if isinstance(converted, ir.MakeTuple):
+            return list(converted.elements)
+        return values
 
     def _parse_simt_launch(self, call: ast.Call, target: ast.expr | None) -> None:
         """Read the canonical launch spelling emitted by the IR printer."""
@@ -2200,62 +2224,6 @@ class ASTParser:
     def _spmd_body_reads_block_idx(body: list[ast.stmt]) -> bool:
         """Keep the existing internal inspection entry point during migration."""
         return ScopeParser.spmd_body_reads_block_idx(body)
-
-    def _convert_annotation_scalars(self, value: ir.Expr, annotation: ir.Type, name: str) -> ir.Expr:
-        """Convert annotated scalars, including scalars nested inside tuples.
-
-        Integer-compatible annotations can request real dtype conversions.
-        Plan them from types first, so metadata-only annotations preserve the
-        original expression. Retain type objects with the memo keys to prevent
-        Python object IDs from being recycled during tuple-DAG traversal.
-        """
-        plans: dict[tuple[int, int], tuple[ir.Type, ir.Type, bool]] = {}
-
-        def needs_conversion(actual: ir.Type, target: ir.Type) -> bool:
-            key = (id(actual), id(target))
-            if key in plans:
-                return plans[key][2]
-            if isinstance(actual, ir.ScalarType) and isinstance(target, ir.ScalarType):
-                needed = actual.dtype != target.dtype
-            elif isinstance(actual, ir.TupleType) and isinstance(target, ir.TupleType):
-                needed = any(needs_conversion(a, t) for a, t in zip(actual.types, target.types))
-            else:
-                needed = False
-            plans[key] = (actual, target, needed)
-            return needed
-
-        def convert(expr: ir.Expr, target: ir.Type, hint: str) -> ir.Expr:
-            if not needs_conversion(expr.type, target):
-                return expr
-            if isinstance(target, ir.ScalarType):
-                if isinstance(expr, ir.ConstInt):
-                    # Bare literals start as INDEX placeholders. Stamp the value
-                    # too, or SSA substitution can give loop carries the wrong dtype.
-                    return ir.ConstInt(expr.value, target.dtype, expr.span)
-                if isinstance(expr, ir.Call):
-                    # Preserve the dtype actually emitted by the producer (#2779)
-                    # and keep calls at statement level before casting their result.
-                    expr = self.builder.let(f"{hint}_index", expr, span=expr.span)
-                return ir.cast(expr, target.dtype, expr.span)
-            assert isinstance(target, ir.TupleType)
-            if isinstance(expr, ir.MakeTuple):
-                elements = list(expr.elements)
-            else:
-                # A tuple-producing Call/Submit must run once, with its original
-                # result type. Cast the extracted values rather than relabeling
-                # the producer's ABI or nesting repeated calls in MakeTuple.
-                if not isinstance(expr, ir.Var):
-                    expr = self.builder.let(f"{hint}_source", expr, span=expr.span)
-                elements = [ir.TupleGetItemExpr(expr, i, expr.span) for i in range(len(target.types))]
-            return ir.MakeTuple(
-                [
-                    convert(element, t, f"{hint}_{i}")
-                    for i, (element, t) in enumerate(zip(elements, target.types))
-                ],
-                expr.span,
-            )
-
-        return convert(value, annotation, name)
 
 
 __all__ = ["ASTParser"]

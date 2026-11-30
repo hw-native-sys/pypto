@@ -70,9 +70,12 @@ struct ScalarHoistPlan {
  *                   caller-side computation may reference.
  * @param used_after Variables referenced after the scope — the output candidate
  *                   set the outliner is about to turn into return values.
+ * @param hoist_local_scalars Also hoist caller-computable scalar definitions
+ *                           used inside a dispatch-only Group/Spmd wrapper.
  */
 ScalarHoistPlan PlanScalarOutputHoist(const StmtPtr& body, const std::vector<const Var*>& live_in,
-                                      const std::unordered_set<const Var*>& used_after);
+                                      const std::unordered_set<const Var*>& used_after,
+                                      bool hoist_local_scalars = false);
 
 }  // namespace outline_utils
 }  // namespace ir

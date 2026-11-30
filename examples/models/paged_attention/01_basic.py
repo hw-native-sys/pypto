@@ -355,13 +355,13 @@ def build_paged_attention_program(
 
                         # Conditional flags
                         if bn == 0:
-                            is_first = pl.yield_(1)
+                            is_first = pl.yield_(True)
                         else:
-                            is_first = pl.yield_(0)
+                            is_first = pl.yield_(False)
                         if bn == bn_this_batch - 1:
-                            is_last = pl.yield_(1)
+                            is_last = pl.yield_(True)
                         else:
-                            is_last = pl.yield_(0)
+                            is_last = pl.yield_(False)
 
                         # Output view: same row offset as query view
                         out_view_buf = pl.slice(out, [q_tile, head_dim_cfg], [cur_offset, 0])
@@ -458,13 +458,13 @@ def build_paged_attention_unaligned_program(
                         oi_tmp = kernel_pv_matmul(pij_f16, vj, oi_tmp_buf)
 
                         if bn == 0:
-                            is_first = pl.yield_(1)
+                            is_first = pl.yield_(True)
                         else:
-                            is_first = pl.yield_(0)
+                            is_first = pl.yield_(False)
                         if bn == bn_this_batch - 1:
-                            is_last = pl.yield_(1)
+                            is_last = pl.yield_(True)
                         else:
-                            is_last = pl.yield_(0)
+                            is_last = pl.yield_(False)
 
                         out_view_buf = pl.slice(out, [q_tile, head_dim_cfg], [cur_offset, 0])
                         mi_update, li_update, oi, _out_view = kernel_online_update(
