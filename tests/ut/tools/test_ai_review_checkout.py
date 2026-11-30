@@ -161,6 +161,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     monkeypatch.syspath_prepend(str(root / ".github/scripts"))
     driver = importlib.import_module("run_gemini_review")
     job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    assert job["timeout-minutes"] == job["steps"][0]["env"]["JOB_TIMEOUT_MINUTES"] == 50
     steps = {step.get("id"): step for step in job["steps"]}
     prepare = steps["workspace"]["run"]
     remove = job["steps"][-1]["run"]
@@ -270,13 +271,136 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
             "--session-volume",
             "pypto-gemini-sessions-42-12",
         ]
-        assert args[7:-2] == ([] if turn == "new" else ["--conversation", session_id])
+        assert args[7:9] == ["--print-timeout", "20m"]
+        assert args[9:-2] == ([] if turn == "new" else ["--conversation", session_id])
         assert saved == {"pypto-gemini-sessions-42-12-index": session_id}
         assert (inputs / "discussion.json").read_bytes() == snapshot.read_bytes()
         assert (inputs / "schema.json").read_bytes() == (root / ".github/ai-review-schema.json").read_bytes()
         assert "review-discussion.json" in (inputs / "prompt.txt").read_text()
         subprocess.run(["bash", "-c", remove], check=True, env=os.environ | {"REVIEW_DIR": str(workdir)})
         assert not workdir.exists()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected_calls"),
+    [
+        ("transient", 3, 2),
+        ("transient", 0, 2),
+        ("timeout", 3, 1),
+        ("nonretryable", 3, 1),
+        ("low_budget", 3, 1),
+        ("no_summary", 3, 1),
+        ("invalid_output", 0, 1),
+        ("persistent", 3, 2),
+    ],
+)
+def test_gemini_retries_only_a_budgeted_transient_failure(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected_calls
+):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key, value in (("GITHUB_REPOSITORY_ID", "42"), ("GITHUB_RUN_ID", "111"), ("GITHUB_RUN_ATTEMPT", "2")):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GEMINI_JOB_DEADLINE", "2400" if scenario == "low_budget" else "4000")
+    monkeypatch.setattr(driver.time, "time", lambda: 1000)
+    sleeps = []
+    monkeypatch.setattr(driver.time, "sleep", sleeps.append)
+    calls = []
+    session = "12345678-1234-1234-1234-123456789abc"
+    valid = {"verdict": "pass", "summary": "Reviewed.", "findings": []}
+
+    def launch(args):
+        output = Path(args[-1])
+        calls.append(output.name)
+        if len(calls) == 2 and scenario != "persistent":
+            (output / "result.json").write_text(
+                json.dumps({"status": "SUCCESS", "conversation_id": session, "structured_output": valid})
+            )
+            return
+        if scenario != "no_summary":
+            directory = (
+                tmp_path / ".local/state/pypto-gemini-review/diagnostics/42/111/2" / f"call-{len(calls)}"
+            )
+            directory.mkdir(parents=True)
+            (directory / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "exit_code": exit_code,
+                        "status": "ERROR",
+                        "print_timeout": scenario == "timeout",
+                        "agy_errors": [
+                            {
+                                "codes": {"status": "UNAVAILABLE", "detail": "private diagnostic"},
+                                "retryable": scenario != "nonretryable",
+                                "message": "private diagnostic",
+                            }
+                        ],
+                    }
+                )
+            )
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, args)
+        result = {"status": "ERROR"}
+        if scenario == "invalid_output":
+            result = {
+                "status": "SUCCESS",
+                "conversation_id": session,
+                "structured_output": {"private diagnostic": 1},
+            }
+        (output / "result.json").write_text(json.dumps(result))
+
+    monkeypatch.setattr(driver, "launch", launch)
+    if scenario == "transient":
+        saved, text = driver.run_review_turn(tmp_path, ["review-session"], "")
+        assert saved == session and json.loads(text) == valid
+    else:
+        with pytest.raises((subprocess.CalledProcessError, driver.ReviewResultError)) as failure:
+            driver.run_review_turn(tmp_path, ["review-session"], "")
+        if exit_code:
+            assert failure.value.returncode == exit_code
+    assert len(calls) == expected_calls
+    assert sleeps == [10] * (expected_calls - 1)
+    log = capsys.readouterr().err
+    assert "private diagnostic" not in log
+    assert ("diagnostics unavailable" if scenario == "no_summary" else "UNAVAILABLE") in log
+
+
+@pytest.mark.parametrize(
+    ("message", "delays"),
+    [
+        ("error: RPC failed; curl 92 HTTP/2 stream was not closed cleanly", ["5", "15"]),
+        ("fatal: remote error: upload-pack: not our ref", []),
+    ],
+)
+def test_gemini_source_fetch_retries_transport_errors_only(tmp_path, message, delays):
+    root = Path(__file__).resolve().parents[3]
+    job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    step = next(step for step in job["steps"] if step.get("id") == "workspace")
+    shim = """
+git() {
+  if [[ " $* " == *" fetch "* ]]; then
+    echo "$FETCH_ERROR" >&2
+    return 128
+  fi
+  command git "$@"
+}
+sleep() { echo "$1" >> "$RUNNER_TEMP/delays"; }
+"""
+    env = os.environ | {
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "FETCH_ERROR": message,
+        "GITHUB_SERVER_URL": "file:///unused",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "BASE_SHA": "a",
+        "HEAD_SHA": "b",
+    }
+    rc = subprocess.run(["bash", "-c", shim + step["run"]], env=env, capture_output=True, check=False)
+    assert rc.returncode == 128
+    waits = tmp_path / "delays"
+    assert (waits.read_text().splitlines() if waits.exists() else []) == delays
 
 
 def test_gemini_auth_maintenance_runs_without_pr_data(tmp_path):

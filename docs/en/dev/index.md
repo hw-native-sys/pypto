@@ -477,7 +477,7 @@ The trusted Gemini driver calls the installed launcher at `~/.local/share/pypto-
 Deploy these commands on the review runner before enabling the workflow:
 
 ```text
-run review-session --model MODEL --effort high --session-volume VOLUME [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
@@ -497,9 +497,16 @@ Pass the trusted `INPUT_DIR/prompt.txt` to `agy -p` with the selected model, eff
 `--output-format json` and `--json-schema /review-schema.json`. Use a trusted workspace configuration
 and opt out of repository-provided instructions, skills and commands. For a saved conversation pass
 the exact UUID. Save native stdout to `RESULTS_DIR/result.json` and keep stderr private. Propagate
-the CLI exit status. The driver validates `SUCCESS`, the conversation ID and `structured_output`;
-only the validated review is uploaded as `response.txt`. CLI failures can retry up to three times.
+the CLI exit status. The driver validates `SUCCESS`, the conversation ID and `structured_output`
+before uploading the review as `response.txt`.
 The original `run review` remains available for standalone diff reviews. The native response format is described in the [Antigravity CLI headless reference](https://antigravity.google/docs/cli/headless/).
+
+CI passes `--print-timeout 20m`. The host allows 21 minutes for that call and the job allows
+50 minutes including checkout and the wait for the shared lock. On failure, the driver reads
+`~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
+and logs the exit status, timeout flag and recognized error codes with their retry flags.
+It retries once after 10 seconds only for an explicitly retryable failure with at least
+24 minutes left after that delay. A print timeout ends the review for this run.
 
 For acceptance, use separate test volumes and fresh containers. Resume the first conversation
 and recall a random value from its previous turn. Start a second PR and check isolation. Verify a

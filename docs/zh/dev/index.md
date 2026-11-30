@@ -372,7 +372,7 @@ Runner 故障可能阻止 `always()` 步骤执行，下一次在同一宿主机�
 Gemini 使用 runner 上已安装的 `~/.local/share/pypto-gemini-review/run`。启用前部署以下两个命令：
 
 ```text
-run review-session --model MODEL --effort high --session-volume VOLUME [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
@@ -388,8 +388,13 @@ runner 校验授权提交的完整 Git 对象，检出时禁用钩子，将仓�
 把受信任的 `INPUT_DIR/prompt.txt` 传给 `agy -p`，原样传入模型、推理强度、
 `--output-format json` 和 `--json-schema /review-schema.json`。从可信配置启动，禁用 PR 自带的指令、技能和命令。
 续聊时传入指定 UUID。原生 stdout 存入 `RESULTS_DIR/result.json`，stderr 单独私有保存，退出码原样返回。
-驱动校验 `SUCCESS`、会话 ID 和 `structured_output`，只上传提取的 `response.txt`。CLI 失败最多尝试三次。
+驱动校验 `SUCCESS`、会话 ID 和 `structured_output`，再上传审查结果 `response.txt`。
 原有的 `run review` 可继续用于独立 diff 审查。原生响应格式见 [Antigravity CLI 无交互模式文档](https://antigravity.google/docs/cli/headless/)。
+
+CI 显式传入 `--print-timeout 20m`，宿主机为这次调用预留 21 分钟。整个任务限时 50 分钟，包含检出和等待共享锁的时间。
+调用失败时，驱动从 `~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
+读取诊断，在任务日志中显示退出状态、是否触发超时，以及能识别的错误码和对应的重试标记。
+只有诊断明确标记为可重试，且等待 10 秒后仍有至少 24 分钟时，才重试一次。`agy` 触发输出超时会结束本次审查。
 
 部署验收使用独立测试卷和全新容器。同一 PR 恢复首轮会话并复述上轮随机值，换一个 PR 验证隔离；
 另验证模型能结合源文件和讨论给出带行号的问题，以及登录维护在无 PR 数据时可独立执行。

@@ -28,6 +28,91 @@ from publish_ai_review import GEMINI_MARKER, MAX_BYTES, parse_review, unique_obj
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 POLICY = Path(__file__).resolve().parents[1]
+PRINT_TIMEOUT = "20m"
+# Allow the host's 21-minute deadline and three minutes for verification and cleanup.
+MIN_RETRY_SECONDS = 24 * 60
+RETRY_DELAY_SECONDS = 10
+NATIVE_STATUSES = {"SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"}
+GRPC_STATUSES = frozenset(
+    "OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS PERMISSION_DENIED "
+    "RESOURCE_EXHAUSTED FAILED_PRECONDITION ABORTED OUT_OF_RANGE UNIMPLEMENTED INTERNAL UNAVAILABLE "
+    "DATA_LOSS UNAUTHENTICATED".split()
+)
+
+
+class ReviewResultError(ValueError):
+    """A fixed, public error message that contains no model output."""
+
+
+class UnsuccessfulTurn(ReviewResultError):
+    """The native envelope did not report a successful turn."""
+
+
+def public_error_codes(codes: dict) -> list[str]:
+    # The host can supply multiple codes. Arbitrary keys, messages and request IDs stay private.
+    values = (str(value) for value in codes.values() if type(value) in (str, int))
+    return sorted(
+        {
+            value
+            for value in values
+            if value in GRPC_STATUSES or re.fullmatch(r"[0-9]|1[0-6]|[1-5][0-9]{2}", value)
+        }
+    )
+
+
+def report_diagnostics(attempt: int, launcher_exit: int) -> bool:
+    """Log only public status codes. Retry only an explicitly retryable host-reported failure."""
+    directory = Path.home() / ".local/state/pypto-gemini-review/diagnostics"
+    try:
+        for key in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+            value = os.environ[key]
+            if not re.fullmatch(r"[0-9]+", value):
+                raise ValueError
+            directory /= value
+        path = directory / f"call-{attempt}" / "summary.json"
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024:
+            raise ValueError
+        summary = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+        status, timeout, errors = summary["status"], summary["print_timeout"], summary["agy_errors"]
+        host_exit = summary["exit_code"]
+        if (
+            type(host_exit) is not int
+            or not -255 <= host_exit <= 255
+            or type(timeout) is not bool
+            or not isinstance(errors, list)
+        ):
+            raise ValueError
+        retryable = (
+            bool(errors)
+            and not timeout
+            and host_exit == launcher_exit
+            and 0 <= launcher_exit < 128
+            and (status == "ERROR" or (status is None and launcher_exit != 0))
+        )
+        status = status if status in NATIVE_STATUSES else "unknown"
+        print(
+            f"Gemini call {attempt}: launcher_exit={launcher_exit} host_exit={host_exit} "
+            f"status={status} print_timeout={timeout}",
+            file=sys.stderr,
+        )
+        for error in errors:
+            codes = error["codes"]
+            retry = error.get("retryable")
+            if not isinstance(codes, dict):
+                raise ValueError
+            safe_codes = public_error_codes(codes)
+            print(
+                f"Gemini AGY_ERROR codes={','.join(safe_codes) or 'unknown'} "
+                f"retryable={retry if type(retry) is bool else 'unknown'}",
+                file=sys.stderr,
+            )
+            retryable = retryable and bool(safe_codes) and retry is True
+        return retryable
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        print(
+            f"Gemini call {attempt}: launcher_exit={launcher_exit}, diagnostics unavailable", file=sys.stderr
+        )
+        return False
 
 
 def launch(arguments: list[str], *, cwd: str | None = None) -> None:
@@ -129,22 +214,61 @@ def prepare_context(inputs: Path, discussion: Path, repo: str, number: str, base
 def extract_result(path: Path, previous: str) -> tuple[str, str]:
     """Accept only the successful native result for the requested conversation."""
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 1024 * 1024:
-        raise ValueError("Invalid Gemini result file")
-    result = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-    if not isinstance(result, dict) or result.get("status") != "SUCCESS":
-        raise ValueError("Gemini did not complete its review")
+        raise ReviewResultError("Invalid Gemini result file")
+    try:
+        result = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError):
+        raise ReviewResultError("Could not read a valid Gemini result JSON object") from None
+    if not isinstance(result, dict):
+        raise ReviewResultError("Invalid Gemini result envelope")
+    if result.get("status") == "ERROR":
+        raise UnsuccessfulTurn("Gemini did not complete its review")
+    if result.get("status") != "SUCCESS":
+        raise ReviewResultError("Gemini did not return a completed review status")
     session_id = result.get("conversation_id")
     if (
         not isinstance(session_id, str)
         or not UUID.fullmatch(session_id)
         or (previous and session_id != previous)
     ):
-        raise ValueError("Gemini did not return the requested conversation")
-    text = json.dumps(result.get("structured_output"), ensure_ascii=False)
-    if len(text.encode()) > MAX_BYTES:
-        raise ValueError("Gemini review exceeds the publication limit")
-    parse_review(text)
+        raise ReviewResultError("Gemini did not return the requested conversation")
+    try:
+        text = json.dumps(result.get("structured_output"), ensure_ascii=False)
+        size = len(text.encode())
+    except (ValueError, RecursionError):
+        raise ReviewResultError("Invalid Gemini structured output encoding") from None
+    if size > MAX_BYTES:
+        raise ReviewResultError("Gemini review exceeds the publication limit")
+    try:
+        parse_review(text)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ReviewResultError("Gemini structured output failed review validation") from None
     return session_id, text
+
+
+def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple[str, str]:
+    attempt = 1
+    while True:
+        results = workdir / f"attempt-{attempt}"
+        results.mkdir(mode=0o700)
+        try:
+            launch([*arguments, str(workdir / "input"), str(results)])
+            return extract_result(results / "result.json", previous)
+        except (subprocess.CalledProcessError, ReviewResultError) as error:
+            code = error.returncode if isinstance(error, subprocess.CalledProcessError) else 0
+            retryable = report_diagnostics(attempt, code)
+            service_failure = isinstance(error, (subprocess.CalledProcessError, UnsuccessfulTurn))
+            if attempt == 2 or not retryable or not service_failure:
+                raise
+            deadline = int(os.environ.get("GEMINI_JOB_DEADLINE", "0"))
+            if deadline - time.time() < MIN_RETRY_SECONDS + RETRY_DELAY_SECONDS:
+                print("Insufficient Gemini job time for a second call", file=sys.stderr)
+                raise
+            print("Retrying a transient Gemini failure in 10 seconds", file=sys.stderr)
+            time.sleep(RETRY_DELAY_SECONDS)
+            if deadline - time.time() < MIN_RETRY_SECONDS:
+                raise
+            attempt += 1
 
 
 def review(workdir: Path, model: str, effort: str) -> bool:
@@ -165,22 +289,20 @@ def review(workdir: Path, model: str, effort: str) -> bool:
         base,
         head,
     )
-    arguments = ["review-session", "--model", model, "--effort", effort, "--session-volume", volume]
+    arguments = [
+        "review-session",
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--session-volume",
+        volume,
+        "--print-timeout",
+        PRINT_TIMEOUT,
+    ]
     if previous:
         arguments += ["--conversation", previous]
-    for attempt in range(1, 4):
-        results = workdir / f"attempt-{attempt}"
-        results.mkdir(mode=0o700)
-        try:
-            launch([*arguments, str(inputs), str(results)])
-        except subprocess.CalledProcessError as error:
-            print(f"Gemini launcher attempt {attempt} exited with status {error.returncode}", file=sys.stderr)
-            if attempt == 3:
-                raise
-            time.sleep(10)
-        else:
-            break
-    session_id, text = extract_result(results / "result.json", previous)
+    session_id, text = run_review_turn(workdir, arguments, previous)
     (workdir / "response.txt").write_text(text, encoding="utf-8")
     checkpoint(volume + "-index", session_id)
     return True
@@ -229,5 +351,7 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as error:
         print(f"Gemini host command failed with status {error.returncode}", file=sys.stderr)
         sys.exit(error.returncode if error.returncode > 0 else 1)
+    except ReviewResultError as error:
+        sys.exit(str(error))
     except (OSError, KeyError, TypeError, ValueError, RecursionError):
         sys.exit("Gemini session, review result, or credential maintenance could not be verified")
