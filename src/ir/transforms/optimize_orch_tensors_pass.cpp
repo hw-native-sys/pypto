@@ -1715,6 +1715,7 @@ class SliceInputStridesOptimizer {
       bool implicit;
       bool runtime_packed;
       std::vector<std::pair<std::optional<size_t>, bool>> shared_dimensions;
+      std::vector<size_t> explicit_stride_sources;
     };
     struct Consensus {
       const StaticSite* first;
@@ -1732,6 +1733,11 @@ class SliceInputStridesOptimizer {
       size_t constraint;
     };
 
+    static bool AcceptsPackedND(const std::optional<TensorView>& view, const std::vector<ExprPtr>& packed) {
+      return !view || (view->layout == TensorLayout::ND &&
+                       (view->stride.empty() || AreExprVectorsEqual(view->stride, packed)));
+    }
+
     // An opaque kernel receives a runtime descriptor. Its row pitch can vary
     // when every reaching allocation/view has the packed strides of its own
     // runtime shape. An explicit strided formal still requires specialization.
@@ -1745,11 +1751,7 @@ class SliceInputStridesOptimizer {
       if (!formal || formal->shape_.size() != value.strides.size()) return false;
       const auto expected =
           tensor_view_semantics::BuildLogicalStridesFromLayout(formal->shape_, TensorLayout::ND);
-      const auto& view = formal->tensor_view_;
-      if (view && (view->layout != TensorLayout::ND ||
-                   (!view->stride.empty() && !AreExprVectorsEqual(view->stride, expected)))) {
-        return false;
-      }
+      if (!AcceptsPackedND(formal->tensor_view_, expected)) return false;
       bool dynamic = false;
       for (size_t i = 0; i < value.strides.size(); ++i) {
         if (As<ConstInt>(expected[i])) {
@@ -1795,7 +1797,8 @@ class SliceInputStridesOptimizer {
         }
         if (require_consensus) {
           CHECK_SPAN(constraint.consistent, *constraint.span)
-              << "AIV tensor argument requires consistent physical strides across loop carries and branches, "
+              << "Kernel tensor argument requires consistent physical strides across loop carries and "
+                 "branches, "
                  "and graph calls; tensor.reshape requires packed ND storage, as does shaped ND tensor.view; "
                  "pass the full parent tensor and use parent-relative indices instead";
         }
@@ -2001,6 +2004,24 @@ class SliceInputStridesOptimizer {
       return info;
     }
 
+    struct ReturnParams {
+      std::vector<std::optional<size_t>> by_result;
+      std::vector<bool> is_returned;
+    };
+
+    const ReturnParams& GetReturnParams(const FunctionPtr& callee) {
+      auto [entry, inserted] = return_params_.try_emplace(callee.get());
+      if (inserted) {
+        auto& mapping = entry->second;
+        mapping.by_result = return_lineage::ReturnedParamIndices(callee, program_);
+        mapping.is_returned.resize(callee->params_.size());
+        for (const auto& index : mapping.by_result) {
+          if (index) mapping.is_returned[*index] = true;
+        }
+      }
+      return entry->second;
+    }
+
     std::vector<Storage> ResolveCallResults(const ExprPtr& expr) {
       auto call = transform_utils::AsCallOrSubmitView(expr);
       if (!call || !As<GlobalVar>(call->op_)) return {};
@@ -2012,9 +2033,7 @@ class SliceInputStridesOptimizer {
       }
       auto returned = returned_storage_.find(callee->name_);
       const auto return_values = returned == returned_storage_.end() ? ValueGroups{} : returned->second;
-      auto [mapping, inserted] = return_params_.try_emplace(callee.get());
-      if (inserted) mapping->second = return_lineage::ReturnedParamIndices(callee, program_);
-      const auto param_indices = mapping->second;
+      const auto& param_indices = GetReturnParams(callee).by_result;
       // CallerSuppliedArg's prefix contract, computed once for all results.
       // Submit may leave runtime-allocated Out slots before the CommCtx suffix.
       const auto ctx = transform_utils::TrailingCommCtxParamCount(callee);
@@ -2320,17 +2339,35 @@ class SliceInputStridesOptimizer {
       };
       auto shape = formal->shape_;
       for (auto& extent : shape) extent = instantiate(extent);
+      std::vector<size_t> explicit_stride_sources;
       if (view && !view->stride.empty()) {
+        var_collectors::VarDefUseCollector symbols;
         auto declared = view->stride;
-        for (auto& stride : declared) stride = instantiate(stride);
-        CHECK_SPAN(AreExprVectorsEqual(declared, info.strides), *info.span)
+        for (auto& stride : declared) {
+          symbols.VisitExpr(stride);
+          stride = instantiate(stride);
+        }
+        auto equal = [](const ExprPtr& a, const ExprPtr& b) {
+          return AreExprsEqual(a, b) || ProveValidExtentEqual(a, b) == ProofResult::kTrue;
+        };
+        CHECK_SPAN(
+            std::equal(declared.begin(), declared.end(), info.strides.begin(), info.strides.end(), equal),
+            *info.span)
             << callee.name_ << ": tensor argument disagrees with the parameter's explicit physical strides";
+        if (dimensions) {
+          for (const auto* var : symbols.var_uses_ordered) {
+            const auto source = dimensions->sources.find(var);
+            if (source == dimensions->sources.end()) continue;
+            const auto& constraint = source->second.second;
+            if (constraint) explicit_stride_sources.push_back(*constraint);
+          }
+        }
       }
       const auto expected = tensor_view_semantics::BuildLogicalStridesFromLayout(shape, info.layout);
       const auto formal_packed =
           tensor_view_semantics::BuildLogicalStridesFromLayout(formal->shape_, info.layout);
       bool implicit = expected.size() == info.strides.size() && info.consistent;
-      bool runtime_packed = implicit && !view && info.packed_nd;
+      bool runtime_packed = implicit && AcceptsPackedND(view, formal_packed) && info.packed_nd;
       bool dynamic = false;
       var_collectors::VarDefUseCollector pitch_symbols;
       for (size_t axis = 0; implicit && axis < expected.size(); ++axis) {
@@ -2359,9 +2396,10 @@ class SliceInputStridesOptimizer {
                                    auto value = As<ConstInt>(dim);
                                    return value && value->value_ == 1;
                                  });
-      StaticSite site{&callee,  index,    info,
-                      expected, implicit, implicit && (singleton_row || (dynamic && runtime_packed)),
-                      {}};
+      StaticSite site{&callee,  index,
+                      info,     expected,
+                      implicit, implicit && (singleton_row || (dynamic && runtime_packed)),
+                      {},       std::move(explicit_stride_sources)};
       if (implicit && dimensions) {
         for (const auto* symbol : pitch_symbols.var_uses_ordered) {
           auto binding = dimensions->sources.find(symbol);
@@ -2455,10 +2493,20 @@ class SliceInputStridesOptimizer {
             implicit = false;
           }
         }
+        const bool runtime =
+            implicit && site.runtime_packed && (node == missing || constraints_[node].packed_nd);
         if (node != missing) {
-          const bool runtime = implicit && site.runtime_packed && constraints_[node].packed_nd;
           (runtime ? descriptor_roots_ : constraint_roots_).push_back(node);
           implicit &= runtime || !pitch_conflict[node];
+        }
+        // A crop can retain the first physical pitch while narrowing W. The
+        // descriptor supplying an explicit stride may belong to another input.
+        if (!runtime) {
+          for (const auto source : site.explicit_stride_sources) {
+            CHECK_SPAN(!constraints_[source].shape_changes, *info.span)
+                << site.callee->name_
+                << ": tensor argument disagrees with the parameter's explicit physical strides";
+          }
         }
         auto& slot = result[site.callee->name_].try_emplace(site.index, Consensus{&site}).first->second;
         slot.implicit &= implicit && slot.first->storage.layout == info.layout;
@@ -2540,10 +2588,11 @@ class SliceInputStridesOptimizer {
       std::optional<DimensionBindings> dimensions;
       // Submit may allocate omitted Out slots before the CommCtx suffix.
       for (size_t i = 0; i < params.size() - ctx; ++i) {
-        if (callee->func_type_ == FunctionType::InCore &&
-            callee->param_directions_[i] == ParamDirection::Out) {
-          continue;  // Output storage is inferred by Pattern 2.
-        }
+        const bool is_out = callee->param_directions_[i] == ParamDirection::Out;
+        const bool incore = callee->func_type_ == FunctionType::InCore;
+        // Only a returned Out can be redirected to an assemble destination by
+        // Pattern 2. All other tensor parameters use their actual argument.
+        if (incore && is_out && GetReturnParams(callee).is_returned[i]) continue;
         auto tensor = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
         if (!tensor) continue;
         // Blocked layouts have their own legalization; their logical strides
@@ -2554,9 +2603,8 @@ class SliceInputStridesOptimizer {
         if (!value) continue;
         auto info = *value;
         info.span = &span;
-        // AIV Out includes runtime-allocated Submit slots and follows its
-        // existing output descriptor contract. This pass specializes inputs.
-        if (!external && callee->param_directions_[i] != ParamDirection::Out) {
+        // Generated AIV Out slots retain their existing descriptor contract.
+        if (!external && (incore || !is_out)) {
           auto formal = AsTensorTypeLike(params[i]->GetType());
           if (formal && (!formal->tensor_view_ || formal->tensor_view_->layout == TensorLayout::ND ||
                          formal->tensor_view_->layout == TensorLayout::DN)) {
@@ -2599,7 +2647,7 @@ class SliceInputStridesOptimizer {
     std::unordered_map<size_t, OutputSite> output_sites_;
     std::unordered_map<const Expr*, std::optional<DimensionBindings>> output_dimensions_;
     std::unordered_map<std::string, std::unordered_map<size_t, Storage>> aiv_bindings_;
-    std::unordered_map<const Function*, std::vector<std::optional<size_t>>> return_params_;
+    std::unordered_map<const Function*, ReturnParams> return_params_;
     std::vector<std::unique_ptr<LazyTuple>> lazy_tuples_;
     std::vector<StrideConstraint> constraints_;
     std::vector<ExternalRoot> external_roots_;
@@ -2663,7 +2711,7 @@ class SliceInputStridesOptimizer {
         }
         const auto& new_type = new_then->value_[i]->GetType();
         CHECK_SPAN(StorageTypesMatch(new_type, new_else->value_[i]->GetType()), op->span_)
-            << "AIV branch yields disagree after physical stride refinement";
+            << "Kernel branch yields disagree after physical stride refinement";
         result->return_vars_[i] = RefineResult(op->return_vars_[i], result->return_vars_[i], new_type);
       }
       return result;
@@ -2686,7 +2734,7 @@ class SliceInputStridesOptimizer {
                     AreExprVectorsEqual(view->stride, tensor_view_semantics::BuildLogicalStridesFromLayout(
                                                           tensor->shape_, TensorLayout::ND)))),
               call->span_)
-              << "tensor.reshape requires packed ND storage after AIV parameter refinement";
+              << "tensor.reshape requires packed ND storage after kernel parameter refinement";
         }
         auto inferred =
             OpRegistry::GetInstance().Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
@@ -2753,7 +2801,7 @@ class SliceInputStridesOptimizer {
         if (structural_equal(old_type, new_type)) continue;
         if (yield && i < yield->value_.size()) {
           CHECK_SPAN(StorageTypesMatch(new_type, yield->value_[i]->GetType()), yield->span_)
-              << "AIV loop yield disagrees with its initializer after physical stride refinement";
+              << "Kernel loop yield disagrees with its initializer after physical stride refinement";
         }
         if (i < original->return_vars_.size() &&
             structural_equal(original->return_vars_[i]->GetType(), old_type)) {

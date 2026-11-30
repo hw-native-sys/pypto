@@ -56,7 +56,7 @@ for i in pl.range(N, init_values=[init_buf]):
 
 ### Pattern 2: Assemble Parent Strides (AssembleParentStridesOptimizer)
 
-For each InCore output, every Call and Submit contributes its destination strides. A result
+For each returned InCore output, every Call and Submit contributes its destination strides. A result
 assembled into a parent view uses the physical strides of the corresponding parent axes.
 A standalone result contributes its own packed strides. Matching packed destinations keep
 the implicit layout. A common static non-packed stride is attached to the `Out` parameter
@@ -76,11 +76,13 @@ Refined output view types propagate through store results, local aliases, tuple 
 ### Pattern 4: Slice Input Strides (SliceInputStridesOptimizer)
 
 Every Call and Submit contributes the physical layout of each InCore or AIV `In` and `InOut`
-argument. Packed inputs keep implicit strides when each call supplies the dimensions used
+argument. This check also covers InCore `Out` parameters that the kernel writes without
+returning. Packed inputs keep implicit strides when each call supplies the dimensions used
 by the kernel. For example, a packed `[8, W]` argument has row stride `W`. Passing it to a
 parameter whose compiled signature is `[8, 256]` causes a compile-time error unless `W` is provably 256. For
 an unknown width, declare the parameter as `[8, W]` so the wrapper reads the width from
-its descriptor.
+its descriptor. An explicit packed ND stride `[W, 1]` uses that same width when a Graph
+helper forwards the argument.
 When a call requires non-packed storage, every caller must agree on the
 same static strides and layout. A mismatch with another caller or with an explicit formal
 view produces a compile-time error, as does a dynamic non-packed pitch. Use separate

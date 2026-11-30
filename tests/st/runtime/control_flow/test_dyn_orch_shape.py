@@ -54,7 +54,6 @@ from examples.models.paged_attention import (
     kernel_softmax_prepare,
 )
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
-from pypto import ir
 from pypto.runtime.runner import RunConfig
 
 M = pl.dynamic("M")
@@ -63,7 +62,6 @@ N = pl.dynamic("N")
 # Dynamic dims for paged attention orchestration
 QR = pl.dynamic("QR")  # query_rows  = batch * num_heads
 KCR = pl.dynamic("KCR")  # key_cache_rows = batch * max_blocks * block_size
-HD = pl.dynamic("HD")  # head_dim
 BT = pl.dynamic("BT")  # block_table_flat_size = batch * max_blocks
 B = pl.dynamic("B")  # batch
 
@@ -521,13 +519,10 @@ class DynOrchDimOnDynParamAddTestCase(PTOTestCase):
 
 
 class DynOrchPagedAttentionTestCase(PTOTestCase):
-    """Paged attention where the orchestration uses fully dynamic dims (QR, KCR, HD, BT, B).
+    """Paged attention with runtime batch, head counts, and sequence lengths.
 
-    Exercises from_task_arg() for all external tensors in the paged attention
-    pipeline.  All runtime configuration values (batch, num_heads, head_dim,
-    block_size, max_blocks) are derived from tensor shapes via pl.tensor.dim()
-    and scalar arithmetic — no config_t tensor is needed.
-    Expected result: standard online-softmax paged attention output.
+    The imported kernels fix the head width and block size. The orchestration
+    reads tensor dimensions to locate cache blocks and determine its loop bounds.
     """
 
     __test__ = False
@@ -584,67 +579,68 @@ class DynOrchPagedAttentionTestCase(PTOTestCase):
 
     def get_program(self) -> Any:
         q_tile = 16
+        head_dim = self._head_dim
+        block_size = self._block_size
 
         @pl.program
         class DynOrchPagedAttentionProgram:
             @pl.function(type=pl.FunctionType.Orchestration)
             def paged_attention(
                 self,
-                query: pl.Tensor[[QR, HD], pl.BF16],
-                key_cache: pl.Tensor[[KCR, HD], pl.BF16],
-                value_cache: pl.Tensor[[KCR, HD], pl.BF16],
+                query: pl.Tensor[[QR, head_dim], pl.BF16],
+                key_cache: pl.Tensor[[KCR, head_dim], pl.BF16],
+                value_cache: pl.Tensor[[KCR, head_dim], pl.BF16],
                 block_table: pl.Tensor[[BT], pl.INT32],
                 context_lens: pl.Tensor[[B], pl.INT32],
-                out: pl.Out[pl.Tensor[[QR, HD], pl.FP32]],
-            ) -> pl.Tensor[[QR, HD], pl.FP32]:
+                out: pl.Out[pl.Tensor[[QR, head_dim], pl.FP32]],
+            ) -> pl.Tensor[[QR, head_dim], pl.FP32]:
                 """Paged attention orchestration with tensor.dim-derived runtime values."""
                 batch_cfg: pl.Scalar[pl.INT64] = pl.tensor.dim(context_lens, 0)
                 query_rows: pl.Scalar[pl.INT64] = pl.tensor.dim(query, 0)
-                head_dim_cfg: pl.Scalar[pl.INT64] = pl.tensor.dim(query, 1)
                 value_cache_rows: pl.Scalar[pl.INT64] = pl.tensor.dim(value_cache, 0)
                 block_table_size: pl.Scalar[pl.INT64] = pl.tensor.dim(block_table, 0)
                 num_heads_cfg = query_rows // batch_cfg
                 block_num_cfg = block_table_size // batch_cfg
-                block_size_cfg = value_cache_rows // block_table_size
+                cache_block_stride = value_cache_rows // block_table_size
 
                 q_head_num = num_heads_cfg
                 q_loop_cfg = (q_head_num + q_tile - 1) // q_tile
 
                 for b_idx in pl.range(batch_cfg):
                     cur_seq = pl.tensor.read(context_lens, [b_idx])
-                    bn_this_batch = (cur_seq + block_size_cfg - 1) // block_size_cfg
+                    bn_this_batch = (cur_seq + block_size - 1) // block_size
                     for q_idx in pl.range(q_loop_cfg):
                         cur_offset = b_idx * q_head_num + q_idx * q_tile
 
-                        oi_buf: pl.Tensor[[q_tile, head_dim_cfg], pl.FP32] = pl.create_tensor(
-                            [q_tile, head_dim_cfg], dtype=pl.FP32
+                        oi_buf: pl.Tensor[[q_tile, head_dim], pl.FP32] = pl.create_tensor(
+                            [q_tile, head_dim], dtype=pl.FP32
                         )
                         li_buf: pl.Tensor[[q_tile, 1], pl.FP32] = pl.create_tensor([q_tile, 1], dtype=pl.FP32)
                         mi_buf: pl.Tensor[[q_tile, 1], pl.FP32] = pl.create_tensor([q_tile, 1], dtype=pl.FP32)
                         oi, li_update, mi_update = kernel_init_inplace(oi_buf, li_buf, mi_buf)
 
                         for bn in pl.range(bn_this_batch):
-                            qi: pl.Tensor[[q_tile, head_dim_cfg], pl.BF16] = pl.slice(
-                                query, [q_tile, head_dim_cfg], [cur_offset, 0]
+                            qi: pl.Tensor[[q_tile, head_dim], pl.BF16] = pl.slice(
+                                query, [q_tile, head_dim], [cur_offset, 0]
                             )
                             cur_block_idx = pl.tensor.read(block_table, [b_idx * block_num_cfg + bn])
-                            valid_len = pl.min(block_size_cfg, cur_seq - bn * block_size_cfg)
-                            kv_block_row = cur_block_idx * block_size_cfg
-                            kj: pl.Tensor[[block_size_cfg, head_dim_cfg], pl.BF16] = pl.slice(
-                                key_cache, [block_size_cfg, head_dim_cfg], [kv_block_row, 0]
+                            valid_len = pl.min(block_size, cur_seq - bn * block_size)
+                            kv_block_row = cur_block_idx * cache_block_stride
+                            kj: pl.Tensor[[block_size, head_dim], pl.BF16] = pl.slice(
+                                key_cache, [block_size, head_dim], [kv_block_row, 0]
                             )
-                            vj: pl.Tensor[[block_size_cfg, head_dim_cfg], pl.BF16] = pl.slice(
-                                value_cache, [block_size_cfg, head_dim_cfg], [kv_block_row, 0]
+                            vj: pl.Tensor[[block_size, head_dim], pl.BF16] = pl.slice(
+                                value_cache, [block_size, head_dim], [kv_block_row, 0]
                             )
-                            sij_buf: pl.Tensor[[q_tile, block_size_cfg], pl.FP32] = pl.create_tensor(
-                                [q_tile, block_size_cfg], dtype=pl.FP32
+                            sij_buf: pl.Tensor[[q_tile, block_size], pl.FP32] = pl.create_tensor(
+                                [q_tile, block_size], dtype=pl.FP32
                             )
                             sij = kernel_qk_matmul(qi, kj, sij_buf)
                             sij_valid: pl.Tensor[[q_tile, valid_len], pl.FP32] = pl.slice(
                                 sij, [q_tile, valid_len], [0, 0]
                             )
-                            pij_f16_buf: pl.Tensor[[q_tile, block_size_cfg], pl.BF16] = pl.create_tensor(
-                                [q_tile, block_size_cfg], dtype=pl.BF16
+                            pij_f16_buf: pl.Tensor[[q_tile, block_size], pl.BF16] = pl.create_tensor(
+                                [q_tile, block_size], dtype=pl.BF16
                             )
                             mi_sm_buf: pl.Tensor[[q_tile, 1], pl.FP32] = pl.create_tensor(
                                 [q_tile, 1], dtype=pl.FP32
@@ -659,8 +655,8 @@ class DynOrchPagedAttentionTestCase(PTOTestCase):
                                 mi_sm_buf,
                                 li_sm_buf,
                             )
-                            oi_tmp_buf: pl.Tensor[[q_tile, head_dim_cfg], pl.FP32] = pl.create_tensor(
-                                [q_tile, head_dim_cfg], dtype=pl.FP32
+                            oi_tmp_buf: pl.Tensor[[q_tile, head_dim], pl.FP32] = pl.create_tensor(
+                                [q_tile, head_dim], dtype=pl.FP32
                             )
                             oi_tmp = kernel_pv_matmul(pij_f16, vj, oi_tmp_buf)
 
@@ -673,8 +669,8 @@ class DynOrchPagedAttentionTestCase(PTOTestCase):
                             else:
                                 is_last: pl.Scalar[pl.INT64] = pl.yield_(pl.const(0, pl.INT64))
 
-                            out_view_buf: pl.Tensor[[q_tile, head_dim_cfg], pl.FP32] = pl.slice(
-                                out, [q_tile, head_dim_cfg], [cur_offset, 0]
+                            out_view_buf: pl.Tensor[[q_tile, head_dim], pl.FP32] = pl.slice(
+                                out, [q_tile, head_dim], [cur_offset, 0]
                             )
                             mi_update, li_update, oi, out_view = kernel_online_update(
                                 mi, li, oi_tmp, mi_update, li_update, oi, out_view_buf, is_first, is_last
@@ -808,7 +804,7 @@ class TestDynOrchShapeOperations:
     )
     def test_dyn_orch_paged_attention(
         self,
-        tmp_path,
+        test_runner,
         platform,
         batch,
         num_heads,
@@ -817,27 +813,21 @@ class TestDynOrchShapeOperations:
         context_len,
         max_model_len,
     ):
-        """A sample with HD=128 cannot establish that every runtime row has pitch 128."""
-        case = DynOrchPagedAttentionTestCase(
-            batch=batch,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            block_size=block_size,
-            context_len=context_len,
-            max_model_len=max_model_len,
-            platform=platform,
-        )
-        diagnostic = (
-            r"kernel_online_update: tensor parameter 'dst[^']*'.*physical strides \[HD, 1\]"
-            r".*wrapper's strides \[128, 1\]"
-        )
-        with pytest.raises(ValueError, match=diagnostic):
-            ir.compile(
-                case.get_program(),
-                output_dir=str(tmp_path),
-                backend_type=case.config.backend_type,
-                execution_mode=case.config.execution_mode,
+        """Run paged attention with dynamic orchestration and fixed kernel tile widths."""
+        if platform == "a5sim":
+            pytest.skip("CPU sim path bug: TMATMUL does not support bf16 data type")
+        result = test_runner.run(
+            DynOrchPagedAttentionTestCase(
+                batch=batch,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                block_size=block_size,
+                context_len=context_len,
+                max_model_len=max_model_len,
+                platform=platform,
             )
+        )
+        assert result.passed, f"Dyn orch paged attention test failed: {result.error}"
 
 
 if __name__ == "__main__":
