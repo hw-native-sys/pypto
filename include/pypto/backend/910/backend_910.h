@@ -47,6 +47,7 @@ class Backend910 : public Backend {
    * @return "910"
    */
   [[nodiscard]] std::string GetTypeName() const override { return "910"; }
+  [[nodiscard]] std::string GetArchFamily() const override { return "ascend"; }
 
   /**
    * @brief Get the BackendHandler singleton for this backend.

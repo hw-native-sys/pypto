@@ -436,6 +436,8 @@ set(PYPTO_SOURCES
     src/backend/950/backend_950.cpp
     src/backend/950/backend_950_handler.cpp
     src/backend/950/backend_950_ops.cpp
+    src/backend/ascend/ascend_kernel_abi.cpp
+    src/backend/ascend/ascend_target_spec.cpp
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
     src/backend/common/backend_handler.cpp
@@ -469,8 +471,7 @@ set(PYPTO_SOURCES
 # Include Python bindings
 add_subdirectory(python/bindings)
 
-# The IR-free DSA-RP solver has a small native test that does not require the
-# Python extension or a device runtime. Skip it when building a wheel.
+# Native unit tests run without the Python extension or a device runtime.
 include(CTest)
 if(BUILD_TESTING AND NOT SKBUILD_MODE)
     add_subdirectory(tests/ut/cpp)

@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -972,42 +973,6 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
     return memref_tile_types_;
   }
 
-  /// Returns true when the visited body invokes prefetch.make_context. Drives
-  /// PTOCodegen's decision to append the hidden runtime-owned SDMA workspace
-  /// pointer to the emitted func.func signature.
-  [[nodiscard]] bool UsesSdmaWorkspace() const { return uses_sdma_workspace_; }
-
-  /// Returns true when the visited body registers deferred task completion.
-  /// Drives the hidden raw dispatch-args pointer shared with the kernel wrapper.
-  [[nodiscard]] bool UsesDeferredCompletion() const { return uses_deferred_completion_; }
-
-  /// Returns true when the visited body invokes an async URMA transfer. Drives
-  /// the hidden raw dispatch-args parameter shared with deferred completion and
-  /// the wrapper-defined URMA transfer adapter.
-  [[nodiscard]] bool UsesUrmaTransfer() const { return uses_urma_transfer_; }
-
-  /// Returns true when the visited body invokes tile.get_block_idx or
-  /// tile.get_block_num. Drives PTOCodegen's decision to append two synthetic
-  /// i32 params to the emitted func.func signature; the kernel wrapper
-  /// resolves those values from intrinsic.h::get_block_idx(args) /
-  /// get_block_num(args) at dispatch time.
-  [[nodiscard]] bool UsesSpmdBlockOps() const { return uses_spmd_block_ops_; }
-
-  /// Returns true when the visited body invokes tile.get_subblock_idx. Drives
-  /// PTOCodegen's decision to append a synthetic i32 param to the func.func
-  /// signature; the kernel wrapper resolves it from
-  /// intrinsic.h::get_sub_block_id(args) at dispatch time, rather than reading
-  /// the ccec get_subblockid() register.
-  [[nodiscard]] bool UsesSubblockOp() const { return uses_subblock_op_; }
-
-  /// Returns true when the visited body contains a tile.load that declared
-  /// CachePolicy.BYPASS. Drives PTOCodegen's decision to append the synthetic
-  /// i64 device L2 no-cache alias offset param to the emitted func.func
-  /// signature; the kernel wrapper resolves it from
-  /// intrinsic.h::get_l2_cache_offset(args) at dispatch time, and each
-  /// bypassing pto.tload passes it as its `offset`.
-  [[nodiscard]] bool UsesL2BypassLoad() const { return uses_l2_bypass_load_; }
-
   [[nodiscard]] const std::set<const ir::Var*>& GetFFTSWorkspaceVars() const { return ffts_workspace_vars_; }
 
   void VisitExpr_(const VarPtr& op) override {
@@ -1024,28 +989,6 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
 
   void VisitExpr_(const ir::CallPtr& op) override {
     if (op->op_) {
-      if (!uses_sdma_workspace_ && ir::IsOp(op, "prefetch.make_context")) {
-        uses_sdma_workspace_ = true;
-      }
-      if (!uses_deferred_completion_ && ir::IsOp(op, "pld.system.defer_wait")) {
-        uses_deferred_completion_ = true;
-      }
-      if (!uses_urma_transfer_ &&
-          (ir::IsOp(op, "pld.tensor.put_async") || ir::IsOp(op, "pld.tensor.get_async") ||
-           ir::IsOp(op, "pld.system.make_session") || ir::IsOp(op, "pld.tile.get_async"))) {
-        uses_urma_transfer_ = true;
-      }
-      if (!uses_spmd_block_ops_ &&
-          (ir::IsOp(op, "tile.get_block_idx") || ir::IsOp(op, "tile.get_block_num"))) {
-        uses_spmd_block_ops_ = true;
-      }
-      if (!uses_subblock_op_ && ir::IsOp(op, "tile.get_subblock_idx")) {
-        uses_subblock_op_ = true;
-      }
-      if (!uses_l2_bypass_load_ && ir::IsOp(op, "tile.load") &&
-          static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kBypass) {
-        uses_l2_bypass_load_ = true;
-      }
       if (ir::IsOp(op, "system.set_ffts") && op->args_.size() == 1) {
         if (auto workspace = As<ir::Var>(op->args_[0])) {
           ffts_workspace_vars_.insert(workspace.get());
@@ -1060,12 +1003,6 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
   std::set<const ir::Var*> seen_bases_;
   std::map<const ir::Var*, std::shared_ptr<const TileType>> memref_tile_types_;
   std::set<uint64_t> iter_arg_ids_;
-  bool uses_sdma_workspace_ = false;
-  bool uses_deferred_completion_ = false;
-  bool uses_urma_transfer_ = false;
-  bool uses_spmd_block_ops_ = false;
-  bool uses_subblock_op_ = false;
-  bool uses_l2_bypass_load_ = false;
   std::set<const ir::Var*> ffts_workspace_vars_;
 
   void AddMemRefIfUnique(const MemRefPtr& memref, const std::shared_ptr<const TileType>& tile_type) {
@@ -1791,42 +1728,28 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   BuildVarToMemRefMapping(func);
 
-  // One body walk: collects MemRefs and detects hidden runtime parameters.
-  // The SDMA workspace and SPMD identity params are injected at codegen time
-  // (not at IR level) when the function body invokes the corresponding ops.
+  // Hidden parameters must match the arguments forwarded by the Python wrapper.
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   MemRefCollectorVisitor collector;
   if (func->body_) {
     collector.VisitStmt(func->body_);
   }
-  const bool uses_sdma_workspace = collector.UsesSdmaWorkspace();
-  const bool uses_deferred_completion = collector.UsesDeferredCompletion();
-  const bool uses_urma_transfer = collector.UsesUrmaTransfer();
-  const bool uses_raw_dispatch_args = uses_deferred_completion || uses_urma_transfer;
-  const bool uses_spmd_params = collector.UsesSpmdBlockOps();
-  const bool uses_subblock_param = collector.UsesSubblockOp();
-  // A2/A3 reaches the uncached mapping of a page by adding a driver-owned
-  // offset to the address, so a bypassing load needs that value threaded in.
-  // No other architecture maps GM twice -- a5 expresses the policy on the
-  // instruction instead -- and no other runtime exposes an accessor to read a
-  // distance, so the parameter would be unfillable there.
-  const bool uses_l2_cache_offset =
-      collector.UsesL2BypassLoad() && backend_->GetHandler()->GetPtoTargetArch() == "a2a3";
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
-  if (uses_sdma_workspace) {
+  if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
   }
-  if (uses_raw_dispatch_args) {
+  if (abi.uses_raw_dispatch_args) {
     fs_.used_ssa_names.insert("__pypto_deferred_raw_args");
   }
-  if (uses_l2_cache_offset) {
+  if (abi.uses_l2_cache_offset) {
     fs_.used_ssa_names.insert("__pypto_l2_cache_offset");
   }
-  if (uses_spmd_params) {
+  if (abi.uses_spmd_block_ops) {
     fs_.used_ssa_names.insert("__pypto_spmd_block_idx");
     fs_.used_ssa_names.insert("__pypto_spmd_block_num");
   }
-  if (uses_subblock_param) {
+  if (abi.uses_subblock_param) {
     fs_.used_ssa_names.insert("__pypto_spmd_subblock_idx");
   }
 
@@ -1953,7 +1876,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // AsyncCtx, which is reachable only from kernel_entry's raw dispatch args.
   // Keep this hidden ABI before other runtime-owned arguments; the Python
   // wrapper mirrors the order exactly.
-  if (uses_raw_dispatch_args) {
+  if (abi.uses_raw_dispatch_args) {
     if (!first_param) stream_ << ", ";
     first_param = false;
     fs_.deferred_completion_raw_args_ssa = "%__pypto_deferred_raw_args";
@@ -1962,7 +1885,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   // Append the hidden SDMA workspace pointer after user-derived arguments and
   // before SPMD identity params. The Python wrapper mirrors this exact order.
-  if (uses_sdma_workspace) {
+  if (abi.uses_sdma_workspace) {
     if (!first_param) stream_ << ", ";
     first_param = false;
     fs_.sdma_workspace_arg_ssa = "%arg" + std::to_string(next_arg_idx++);
@@ -1973,7 +1896,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // before the SPMD identity params. Both are runtime-owned values the kernel
   // wrapper reads out of the dispatch payload, so they stay adjacent; the
   // Python wrapper mirrors this exact order.
-  if (uses_l2_cache_offset) {
+  if (abi.uses_l2_cache_offset) {
     if (!first_param) stream_ << ", ";
     fs_.l2_cache_offset_arg = "%__pypto_l2_cache_offset";
     stream_ << fs_.l2_cache_offset_arg << ": i64";
@@ -1985,12 +1908,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // kernel wrapper mirrors this exact order when forwarding the call args.
   // Named SSAs make the synthetic origin obvious in the emitted MLIR and let
   // lowerings refer to them via PTOCodegen::GetSpmd{Block,Subblock}*ArgSSA().
-  if (uses_spmd_params) {
+  if (abi.uses_spmd_block_ops) {
     fs_.spmd_block_idx_arg = "%__pypto_spmd_block_idx";
     fs_.spmd_block_num_arg = "%__pypto_spmd_block_num";
     stream_ << ", " << fs_.spmd_block_idx_arg << ": i32, " << fs_.spmd_block_num_arg << ": i32";
   }
-  if (uses_subblock_param) {
+  if (abi.uses_subblock_param) {
     fs_.spmd_subblock_idx_arg = "%__pypto_spmd_subblock_idx";
     stream_ << ", " << fs_.spmd_subblock_idx_arg << ": i32";
   }
