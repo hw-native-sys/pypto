@@ -200,8 +200,8 @@ class DynOrchReshapeAddTestCase(PTOTestCase):
                 self,
                 a_flat: pl.Tensor[[M], pl.FP32],
                 b_flat: pl.Tensor[[M], pl.FP32],
-                c: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-            ) -> pl.Tensor[[M, N], pl.FP32]:
+                c: pl.Out[pl.Tensor[[rows, cols], pl.FP32]],
+            ) -> pl.Tensor[[rows, cols], pl.FP32]:
                 a2d: pl.Tensor[[rows, cols], pl.FP32] = pl.reshape(a_flat, [rows, cols])
                 b2d: pl.Tensor[[rows, cols], pl.FP32] = pl.reshape(b_flat, [rows, cols])
                 c_out = self.add_kernel(a2d, b2d, c)
@@ -275,8 +275,8 @@ class DynOrchTransposeAddTestCase(PTOTestCase):
                 self,
                 a: pl.Tensor[[M, N], pl.FP32],
                 b: pl.Tensor[[M, N], pl.FP32],
-                c: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-            ) -> pl.Tensor[[M, N], pl.FP32]:
+                c: pl.Out[pl.Tensor[[N, M], pl.FP32]],
+            ) -> pl.Tensor[[N, M], pl.FP32]:
                 a_t: pl.Tensor[[cols, rows], pl.FP32] = pl.transpose(a, axis1=0, axis2=1)
                 b_t: pl.Tensor[[cols, rows], pl.FP32] = pl.transpose(b, axis1=0, axis2=1)
                 c_out = self.add_kernel(a_t, b_t, c)

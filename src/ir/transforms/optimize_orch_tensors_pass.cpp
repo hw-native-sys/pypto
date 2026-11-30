@@ -1468,9 +1468,14 @@ class SliceInputStridesOptimizer {
           << "Tensor stride propagation requires an acyclic orchestration call graph";
       // Parameters exist before any branch, even without caller-derived storage.
       // Seed them so non-SSA parameter writes remain visible at branch joins.
-      for (const auto& param : func->params_) BindStorage(param.get(), StorageAtDefinition(param->GetType()));
-      if (auto bindings = caller_bindings_.find(func->name_); bindings != caller_bindings_.end()) {
-        for (const auto& [index, value] : bindings->second) BindStorage(func->params_[index].get(), value);
+      const auto& bindings = caller_bindings_[func->name_];
+      for (bool bind_scalars : {true, false}) {
+        for (size_t i = 0; i < func->params_.size(); ++i) {
+          const auto* param = func->params_[i].get();
+          if (IsA<ScalarType>(param->GetType()) != bind_scalars) continue;
+          const auto bound = bindings.find(i);
+          BindStorage(param, bound == bindings.end() ? StorageAtDefinition(param->GetType()) : bound->second);
+        }
       }
       auto previous = current_function_;
       current_function_ = func->name_;

@@ -6512,6 +6512,22 @@ class Program:
         else:
             ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
 
+    @pytest.mark.parametrize("scalar_first", [True, False], ids=["scalar_first", "tensor_first"])
+    def test_scalar_parameter_order_preserves_tensor_pitch(self, scalar_first):
+        span = ir.Span.unknown()
+        w = ir.Var("w", ir.ScalarType(DataType.INDEX), span)
+        y = ir.Var("y", ir.TensorType([8, w], DataType.FP32), span)
+        kernel = ir.Function("kernel", [w, y], [], ir.ReturnStmt([], span), span, type=ir.FunctionType.InCore)
+        n = ir.Var("n", w.type, span)
+        x = ir.Var("x", ir.TensorType([8, n], DataType.FP32), span)
+        params = [n, x] if scalar_first else [x, n]
+        body = ir.EvalStmt(ir.Call(ir.GlobalVar("kernel"), [n, x], ir.UnknownType(), span), span)
+        main = ir.Function("main", params, [], body, span, type=ir.FunctionType.Orchestration)
+        program = ir.Program([kernel, main], "program", span)
+        # The text parser cannot resolve a shape parameter declared later in the signature.
+        with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
     def test_reused_allocation_type_snapshots_each_definition(self):
         span = ir.Span.unknown()
         n = ir.Var("n", ir.ScalarType(DataType.INDEX), span)
