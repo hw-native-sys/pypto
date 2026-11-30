@@ -130,13 +130,12 @@ def test_deferred_entries_name_real_exports() -> None:
     exported = {
         f"{prefix}.{name}"
         for prefix, module in coverage.QUALIFIED_NAMESPACES
-        for name in coverage.read_all_names(module)
+        for name in coverage.namespace_exports(prefix, coverage.read_all_names(module))
     }
     exported.update(
         f"{label}.{name}"
         for label, paths in coverage.NAMESPACES
-        for name in coverage.collect_all_names(paths)
-        if name not in coverage.NOT_SYMBOLS
+        for name in coverage.namespace_exports(label, coverage.collect_all_names(paths))
     )
     _, phantom = coverage.deferred_rot(coverage.DEFERRED, set(), exported)
     assert not phantom, f"DEFERRED entries naming no export: {phantom}"
@@ -163,6 +162,21 @@ def test_deferred_rot_checks_pl_entries_too() -> None:
     )
     assert stale == ["pl.documented_somewhere", "pld.tensor.put_async"]
     assert phantom == ["pl.never_exported"]
+
+
+def test_exclusions_are_scoped_to_their_namespace() -> None:
+    """A ``pl`` plumbing name must not exempt a same-named ``pld`` category operator.
+
+    ``prefetch`` is a ``pl`` namespace entry, but would be a real operator if a
+    ``pld.tensor`` category exported it; ``tensor`` is a namespace in ``pl`` and
+    in the ``pld`` package, yet nothing inside ``pld.tensor`` is a namespace. A
+    global bare-name filter would drop both from qualified coverage and from the
+    catalog requirement, silently exempting them.
+    """
+    names = ["prefetch", "tensor", "put"]
+    assert coverage.namespace_exports("pl", names) == ["put"]
+    assert coverage.namespace_exports("pld", names) == ["prefetch", "put"]
+    assert coverage.namespace_exports("pld.tensor", names) == names
 
 
 if __name__ == "__main__":

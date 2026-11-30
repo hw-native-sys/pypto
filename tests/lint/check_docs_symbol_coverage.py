@@ -81,6 +81,13 @@ QUALIFIED_NAMESPACES: list[tuple[str, Path]] = [
 # Names that are namespaces or plumbing rather than user-facing operators.
 # Documenting `pl.tile` as a symbol is meaningless — the chapter documents the
 # namespace, and the operators inside it are checked individually.
+#
+# The exclusion is scoped to the namespace it describes. `tensor`, `tile` and
+# `system` are namespaces in `pl` and in the `pld` package, but that must not
+# exempt an operator with the same bare name exported by a `pld` category
+# (e.g. `pld.tensor.prefetch`, should one be added), which is checked by its
+# own qualified prefix. A single global bare-name set would silently skip it —
+# exactly the phantom-exemption class this gate exists to prevent.
 NOT_SYMBOLS = {
     "adir",
     "array",
@@ -91,6 +98,27 @@ NOT_SYMBOLS = {
     "tensor",
     "tile",
 }
+# The `pld` package re-exports its three category modules as attributes; they
+# are namespaces, not symbols. The category modules exclude nothing: every name
+# in their `__all__` is an operator.
+NAMESPACE_NOT_SYMBOLS: dict[str, set[str]] = {
+    "pl": NOT_SYMBOLS,
+    "pld": {"system", "tensor", "tile"},
+}
+
+
+def namespace_exports(prefix: str, names: list[str]) -> list[str]:
+    """Drop the plumbing names that belong to @p prefix's own namespace.
+
+    Args:
+        prefix: The namespace label, e.g. ``pl``, ``pld`` or ``pld.tensor``.
+        names: The names exported by that namespace.
+
+    Returns:
+        ``names`` without the namespace's own namespace/plumbing entries.
+    """
+    excluded = NAMESPACE_NOT_SYMBOLS.get(prefix, set())
+    return [n for n in names if n not in excluded]
 
 # The async transfer family is intentionally deferred while its runtime support
 # is still being completed. Documenting these as user-facing now risks being
@@ -376,7 +404,7 @@ def main() -> int:
 
     any_undocumented = False
     for label, paths in NAMESPACES:
-        exported = [n for n in collect_all_names(paths) if n not in NOT_SYMBOLS]
+        exported = namespace_exports(label, collect_all_names(paths))
         exported_qualified.update(f"{label}.{n}" for n in exported)
         documented_qualified.update(f"{label}.{n}" for n in exported if n in documented)
         missing = [n for n in exported if n not in documented]
@@ -413,7 +441,7 @@ def main() -> int:
     qualified_documented = documented_qualified_pld(USER_DOCS)
     documented_qualified.update(qualified_documented)
     for prefix, module in QUALIFIED_NAMESPACES:
-        exported = [n for n in read_all_names(module) if n not in NOT_SYMBOLS]
+        exported = namespace_exports(prefix, read_all_names(module))
         exported_qualified.update(f"{prefix}.{n}" for n in exported)
         missing = [n for n in exported if f"{prefix}.{n}" not in qualified_documented]
         undocumented = sorted(n for n in missing if not is_deferred(f"{prefix}.{n}"))
@@ -453,7 +481,7 @@ def main() -> int:
         print("A deferral for a name nothing exports cannot expire, and will hide a real gap.")
 
     # Catalog completeness: every pld.tensor.* operator must have its own row.
-    tensor_exported = [n for n in read_all_names(TENSOR_OPS) if n not in NOT_SYMBOLS]
+    tensor_exported = namespace_exports("pld.tensor", read_all_names(TENSOR_OPS))
     required_catalog_names = [
         n for n in tensor_exported if n not in CATALOG_EXEMPT and not is_deferred(f"pld.tensor.{n}")
     ]
