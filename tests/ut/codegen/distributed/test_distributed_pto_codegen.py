@@ -2692,9 +2692,9 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     assert "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
     assert "PyptoGatherDescriptors" in adapter
     assert "UrmaTput(&desc.destination, 1, &desc.source, 1)" in adapter
-    # The payload is local for a PUT, so preceding stores must be drained before
-    # the engine reads src. Publishing the descriptor alone is not enough.
-    assert "pipe_barrier(PIPE_ALL);" in adapter
+    # No pipe_barrier(PIPE_ALL) before the descriptor publish; see
+    # pypto_urma_gather_put's own comment and test_put_barrier_stress.
+    assert "pipe_barrier(PIPE_ALL);" not in adapter
 
 
 def test_urma_gather_put_reuses_session_and_destination():

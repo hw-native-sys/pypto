@@ -43,6 +43,7 @@ in codegen-only mode is not evidence of runtime correctness.
 
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -1289,6 +1290,53 @@ class TestL3UrmaAsync:
             assert torch.allclose(outputs_get[r, r], expected[r, r]), (
                 f"GET local row mismatch on rank {r}: "
                 f"max diff = {(outputs_get[r, r] - expected[r, r]).abs().max().item()}"
+            )
+
+    @pytest.mark.parametrize("tile_size", [4096, 32768], ids=["stock", "8x"])
+    def test_put_barrier_stress(self, test_config, device_ids, monkeypatch, tile_size):
+        """Regression for pypto_urma_gather_put's removed pipe_barrier(PIPE_ALL):
+        many rounds of freshly stored, round-dependent PUT data immediately
+        submitted on one compiled kernel, at the stock tile size and 8x it (a
+        larger tile widens the MTE3 drain window a staleness bug would need
+        to survive in). Round count matches `REPEATS`; override
+        `PYPTO_PUT_STRESS_ROUNDS` for a deeper run.
+
+        Exercises `gather_put_local` (`_build_local_async(is_put=True,
+        gather=True)`, the same kernel `test_plain_local_async_endpoint[
+        gather_put_registered_dst]` uses) so this actually compiles
+        `pld.tile.put_async` -> `pypto_urma_gather_put`, the function whose
+        barrier was removed -- not the V1 tensor-level `pld.tensor.put_async`
+        path `test_exchange_repeated` already covers, which was this test's
+        first, incorrect target.
+        """
+        if len(device_ids) < 2:
+            pytest.skip("URMA async PUT stress needs 2 devices")
+
+        # _build_local_async's kernels read the module-level SIZE at call
+        # time, so patching it before building/compiling parametrizes the
+        # kernel's tile shape without touching every other test's default.
+        monkeypatch.setattr(sys.modules[__name__], "SIZE", tile_size)
+
+        inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
+        scratch = torch.full_like(inputs, -17)
+        outputs = torch.zeros_like(inputs)
+        compiled = _build_local_async(is_put=True, gather=True).compile(
+            inputs,
+            scratch,
+            outputs,
+            config=RunConfig(
+                platform=test_config.platform,
+                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
+            ),
+        )
+        stress_rounds = int(os.environ.get("PYPTO_PUT_STRESS_ROUNDS", str(REPEATS)))
+        for round_index in range(stress_rounds):
+            inputs.add_(10000)
+            scratch.fill_(-17)
+            outputs.zero_()
+            compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
+            assert torch.equal(outputs, inputs.flip(0)), (
+                f"PUT stress round {round_index}/{stress_rounds} mismatch"
             )
 
     def test_exchange_repeated(self, test_config, device_ids):

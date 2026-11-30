@@ -31,7 +31,7 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tile.put_async(dst, peer, src, session)` 是其镜像，复用同一个发射器、同一条描述符缓存行以及相同的事件配对规则。窗口绑定端是 `dst` 而非 `src`，因此 session 从目标窗口所属通信域获取 URMA workspace，偏移量也取自 `dst`。PUT 的本地端是载荷，所以 helper 在提交前会排空先前的本地写入。`src` 的完整区间须落在本地 MR 内，`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。
+`pld.tile.put_async(dst, peer, src, session)` 是其镜像，复用同一个发射器、同一条描述符缓存行以及相同的事件配对规则。窗口绑定端是 `dst` 而非 `src`，因此 session 从目标窗口所属通信域获取 URMA workspace，偏移量也取自 `dst`。`src` 的完整区间须落在本地 MR 内，`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。
 
 ## 支持的 tensor 异步传输
 

@@ -36,7 +36,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. The window-bound endpoint is `dst` rather than `src`, so the session reads its URMA workspace from the destination window's communication domain and the offset is taken from `dst`. The local endpoint is the payload for a PUT, so the helper drains preceding local stores before submission. The entire `src` range must lie in the local MR and the entire `dst` range in the MR registered for `peer`.
+`pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. The window-bound endpoint is `dst` rather than `src`, so the session reads its URMA workspace from the destination window's communication domain and the offset is taken from `dst`. The entire `src` range must lie in the local MR and the entire `dst` range in the MR registered for `peer`.
 
 ## Supported tensor async transfers
 

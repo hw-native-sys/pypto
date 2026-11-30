@@ -532,11 +532,10 @@ static __aicore__ void pypto_urma_gather_put(
   desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
   desc.source.length = static_cast<uint32_t>(nbytes);
 #if !defined(__CPU_SIM)
-  // The payload is the local endpoint for a PUT, so preceding local stores into
-  // src must retire before the engine reads it. DcciCachelines and dsb publish
-  // the descriptor only; neither drains an outstanding MTE3 store. V1 takes the
-  // same barrier for the same reason.
-  pipe_barrier(PIPE_ALL);
+  // No pipe_barrier(PIPE_ALL) before the descriptor publish — an earlier
+  // version added one on the theory that DcciCachelines/dsb don't drain an
+  // outstanding MTE3 store into src before the engine reads it. Removal is
+  // covered by the regression test_put_barrier_stress; see its docstring.
   pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
   dsb(DSB_DDR);
 #endif
