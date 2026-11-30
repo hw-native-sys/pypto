@@ -60,6 +60,16 @@ inline bool submit_ccu_mission(AsyncCtx& ctx, const CommContext* comm, uint32_t 
 
 #include "generated_kernel.inc"
 
+void SetWindowBases(CommContext& comm, uint64_t base) {
+  for (uint32_t peer = 0; peer < comm.rankNum; ++peer) {
+    comm.windowsIn[peer] = peer == comm.rankId ? base : base + 4096 * (peer + 1);
+  }
+}
+
+void CheckScheduleArgKinds() {
+  for (std::size_t i = 4; i <= 7; ++i) assert(captured[i].kind == Arg::Kind::Scalar);
+}
+
 void CheckLargeRow(uint64_t bytes) {
   // AIV only packs metadata, so a small backing allocation is sufficient to
   // test large logical shapes without reserving multi-GiB windows on the CPU.
@@ -71,11 +81,12 @@ void CheckLargeRow(uint64_t bytes) {
   CommContext comm{};
   comm.rankId = TEST_RANKS - 1;
   comm.rankNum = TEST_RANKS;
-  for (auto& address : comm.windowsIn) address = base;
+  SetWindowBases(comm, base);
   int64_t args[]{reinterpret_cast<int64_t>(&input), reinterpret_cast<int64_t>(&target), 0, 0,
                  reinterpret_cast<int64_t>(&comm)};
   original_args = args;
   kernel_entry(args);
+  CheckScheduleArgKinds();
   assert(captured[1].value == bytes && captured[2].value == bytes * (TEST_RANKS - 1));
   assert(captured[3].value == bytes / pypto_ccu::kSegmentBytes);
   assert(captured[5].value <= 8191);
@@ -111,11 +122,12 @@ int main() {
       CommContext comm{};
       comm.rankId = rank;
       comm.rankNum = TEST_RANKS;
-      for (auto& address : comm.windowsIn) address = base;
+      SetWindowBases(comm, base);
       int64_t args[]{reinterpret_cast<int64_t>(&input), reinterpret_cast<int64_t>(&target), 0, 0,
                      reinterpret_cast<int64_t>(&comm)};
       original_args = args;
       kernel_entry(args);
+      CheckScheduleArgKinds();
       for (uint64_t i = 0; i < TEST_RANKS * count; ++i) assert(dst[i] == 0xdead);
       assert(captured[0].kind == Arg::Kind::Window && captured[0].rank == rank);
       assert(captured[0].value == 70 && captured[0].size == 2 * count);

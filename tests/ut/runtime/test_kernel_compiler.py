@@ -1456,6 +1456,7 @@ def test_ccu_host_module_uses_sdk_identity_and_preserves_elf(compiler_module, mo
     command = commands[0]
     assert command[0:3] == ["sdk-ccu-compiler", "-fPIC", "-DSDK_CCU_FLAG"]
     assert f"-I{tmp_path / 'sdk include'}" in command
+    assert f"-I{Path(command[-1]).parent}" in command
     assert command[command.index(source) + 1 : -2] == [*inputs["link_flags"], *inputs["library_paths"]]
     assert not Path(command[-1]).parent.exists()
 
@@ -1469,7 +1470,7 @@ def test_ccu_rejects_unsupported_platform_before_discovery(compiler_module, tmp_
     compiler.sdk.ccu_compile_cache_token.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["compiler", "timeout", "empty"])
+@pytest.mark.parametrize("failure", ["compiler", "timeout", "missing", "empty"])
 def test_ccu_failed_build_cleans_private_directory(compiler_module, monkeypatch, tmp_path, failure):
     compiler = compiler_module.KernelCompiler("a5")
     compiler.sdk.ccu_compile_cache_token = Mock(
@@ -1488,6 +1489,8 @@ def test_ccu_failed_build_cleans_private_directory(compiler_module, monkeypatch,
         outputs.append(Path(command[-1]))
         if failure == "timeout":
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if failure == "empty":
+            outputs[-1].write_bytes(b"")
         return SimpleNamespace(returncode=1 if failure == "compiler" else 0, stderr="CCU compile error")
 
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
@@ -1499,7 +1502,10 @@ def test_ccu_failed_build_cleans_private_directory(compiler_module, monkeypatch,
 
 def test_ccu_sanitizer_selection_is_shared_with_sdk(compiler_module, monkeypatch):
     monkeypatch.setattr(compiler_module.KernelCompiler, "_sanitizers", "address")
+    selected_host = Mock()
+    monkeypatch.setattr(compiler_module, "GxxToolchain", lambda **kwargs: selected_host)
     compiler = compiler_module.KernelCompiler("a5")
+    assert compiler.sdk.host_gxx is selected_host
     assert compiler.sdk._sanitizers == "address"
     assert compiler.sdk.ccu.host_toolchain is compiler.sdk.host_gxx
 

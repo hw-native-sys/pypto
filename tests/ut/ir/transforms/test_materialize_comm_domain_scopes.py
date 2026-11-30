@@ -248,6 +248,47 @@ def test_uncalled_collective_does_not_provision_domains(
             self.chip(x, device=0)
             self.chip(y, device=1)
 
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(self, data: pld.DistributedTensor[[16], pl.FP32]):
+            return data
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            with pl._dump.comm_domain(
+                name="comm_d0", devices=[0], slots=[pl._dump.window_buffer("a_window", base="a", size=64)]
+            ):
+                with pl._dump.comm_domain(
+                    name="comm_d1", devices=[1], slots=[pl._dump.window_buffer("b_window", base="b", size=64)]
+                ):
+                    a = pl._dump.alloc_window_buffer(64, name="a")
+                    b = pl._dump.alloc_window_buffer(64, name="b")
+                    x = pl._dump.call(
+                        "pld.tensor.window",
+                        [a, [16]],
+                        pld.DistributedTensor[[16], pl.FP32, pl._dump.window_ref("a_window")],
+                        kwargs={"dtype": pl.FP32},
+                    )
+                    y = pl._dump.call(
+                        "pld.tensor.window",
+                        [b, [16]],
+                        pld.DistributedTensor[[16], pl.FP32, pl._dump.window_ref("b_window")],
+                        kwargs={"dtype": pl.FP32},
+                    )
+                    pl._dump.call(
+                        self.chip,
+                        [x],
+                        pld.DistributedTensor[[16], pl.FP32],
+                        attrs={"device": pl.const(0, pl.INDEX)},
+                    )
+                    pl._dump.call(
+                        self.chip,
+                        [y],
+                        pld.DistributedTensor[[16], pl.FP32],
+                        attrs={"device": pl.const(1, pl.INDEX)},
+                    )
+
     functions = [f for f in Before.functions.values() if f.name not in {"unused", "unused_ccu"}]
     if pre_materialized:
         initial = passes.materialize_comm_domain_scopes()(
@@ -262,16 +303,17 @@ def test_uncalled_collective_does_not_provision_domains(
     # Match the pipeline: CHIP collectives become builtin calls before domain analysis.
     program = passes.lower_l2_tensor_collectives()(program)
     after = passes.materialize_comm_domain_scopes()(program)
-    scopes = _get_comm_domain_scopes(_get_func(after, "host_orch"))
-    assert len(scopes) == 2
-    assert all(list(scope.engines) == [] for scope in scopes)
+    # Uncalled functions and their builtins are unchanged by domain materialization.
+    uncalled = [f for f in program.functions.values() if f.name not in {"chip", "host_orch"}]
+    expected = ir.Program([*Expected.functions.values(), *uncalled], program.name, program.span)
+    ir.assert_structural_equal(after, expected)
     ir.assert_structural_equal(after, passes.materialize_comm_domain_scopes()(after))
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     @pl.program
-    class Mixed:
+    class Before:
         @pl.function(type=pl.FunctionType.Orchestration)
         def gather(
             self,
@@ -299,14 +341,124 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             remote = pld.window(d, [1, 16], dtype=pl.BF16)
             self.transfer(remote, local, device=2)
 
-    lowered = passes.lower_l2_tensor_collectives()(passes.convert_to_ssa()(Mixed))
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.CCU)
+        def __ccu_allgather_bf16_p2_2_16(
+            self,
+            data: pld.DistributedTensor[[1, 16], pl.BF16],
+            dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
+        ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
+            pl.func_attr(
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
+                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2",
+                }
+            )
+            return dst
+
+        @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+        def __builtin_allgather_ccu__bf16_p2_2_16(
+            self,
+            data: pld.DistributedTensor[[1, 16], pl.BF16],
+            dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
+            sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            order: pl.InOut[pl.Tensor[[1], pl.UINT8]],
+        ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
+            pl.func_attr(
+                {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
+            )
+            self.__ccu_allgather_bf16_p2_2_16(data, dst)
+            return dst
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def gather(
+            self,
+            src: pld.DistributedTensor[[1, 16], pl.BF16],
+            dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
+            sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
+            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16(
+                src, dst, sig, order, attrs={"core_num": pl.const(1, pl.INDEX)}
+            )
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
+            _transferred = pld.tensor.put_async(dst, 0, src)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(self, local: pl.Tensor[[1, 16], pl.BF16]):
+            with pl._dump.comm_domain(
+                name="comm_d0",
+                devices=[0, 1],
+                engines=["ccu"],
+                slots=[
+                    pl._dump.window_buffer("a__ssa_v0_window", base="a", size=32),
+                    pl._dump.window_buffer("b__ssa_v0_window", base="b", size=64),
+                    pl._dump.window_buffer("c__ssa_v0_window", base="c", size=8),
+                ],
+            ):
+                with pl._dump.comm_domain(
+                    name="comm_d1",
+                    devices=[2],
+                    engines=["urma"],
+                    slots=[pl._dump.window_buffer("d__ssa_v0_window", base="d", size=32)],
+                ):
+                    a = pl._dump.alloc_window_buffer(32, name="a")
+                    reg0 = pl._dump.call(
+                        "pld.system.register_ccu",
+                        [a],
+                        pl._dump.CcuRegistration,
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        attrs={"device": pl.const(0, pl.INDEX)},
+                    )
+                    reg1 = pl._dump.call(
+                        "pld.system.register_ccu",
+                        [a],
+                        pl._dump.CcuRegistration,
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        attrs={"device": pl.const(1, pl.INDEX)},
+                    )
+                    b = pl._dump.alloc_window_buffer(64, name="b")
+                    c = pl._dump.alloc_window_buffer(8, name="c")
+                    d = pl._dump.alloc_window_buffer(32, name="d")
+                    for r in pl.range(2):
+                        src = pl._dump.call(
+                            "pld.tensor.window",
+                            [a, [1, 16]],
+                            pld.DistributedTensor[[1, 16], pl.BF16, pl._dump.window_ref("a__ssa_v0_window")],
+                            kwargs={"dtype": pl.BF16},
+                        )
+                        dst = pl._dump.call(
+                            "pld.tensor.window",
+                            [b, [2, 16]],
+                            pld.DistributedTensor[[2, 16], pl.BF16, pl._dump.window_ref("b__ssa_v0_window")],
+                            kwargs={"dtype": pl.BF16},
+                        )
+                        sig = pl._dump.call(
+                            "pld.tensor.window",
+                            [c, [2, 1]],
+                            pld.DistributedTensor[[2, 1], pl.INT32, pl._dump.window_ref("c__ssa_v0_window")],
+                            kwargs={"dtype": pl.INT32},
+                        )
+                        if r == 0:
+                            binding = pl.yield_(reg0)
+                        else:
+                            binding = pl.yield_(reg1)
+                        self.gather(src, dst, sig, device=r, attrs={"ccu_bindings": [binding]})
+                    remote = pl._dump.call(
+                        "pld.tensor.window",
+                        [d, [1, 16]],
+                        pld.DistributedTensor[[1, 16], pl.BF16, pl._dump.window_ref("d__ssa_v0_window")],
+                        kwargs={"dtype": pl.BF16},
+                    )
+                    self.transfer(remote, local, device=2)
+
+    lowered = passes.lower_l2_tensor_collectives()(passes.convert_to_ssa()(Before))
     materialize = passes.materialize_comm_domain_scopes()
     after = materialize(lowered)
-    scopes = _get_comm_domain_scopes(_get_func(after, "host"))
-    assert {tuple(scope.devices): list(scope.engines) for scope in scopes} == {
-        (0, 1): ["ccu"],
-        (2,): ["urma"],
-    }
+    ir.assert_structural_equal(after, Expected)
     ir.assert_structural_equal(after, materialize(after))
 
 

@@ -83,6 +83,13 @@ std::string ErrorTypeToString(ErrorType type) {
 
 namespace {
 
+bool ContainsCcuRegistration(const TypePtr& type) {
+  if (auto tuple = As<TupleType>(type)) {
+    return std::any_of(tuple->types_.begin(), tuple->types_.end(), ContainsCcuRegistration);
+  }
+  return IsA<CcuRegistrationType>(type);
+}
+
 /// What an ND argument of a ``worker=`` dispatch hands an NZ parameter, from
 /// best to worst so the worst of several possible values wins.
 enum class NzDispatchArg {
@@ -105,6 +112,7 @@ class TypeChecker : public IRVisitor {
   void VisitExpr(const ExprPtr& expr) override;
   void VisitExpr_(const CallPtr& op) override;
   void VisitExpr_(const SubmitPtr& op) override;
+  void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitStmt_(const ForStmtPtr& op) override;
   void VisitStmt_(const WhileStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
@@ -130,6 +138,8 @@ class TypeChecker : public IRVisitor {
    */
   void CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
                            bool is_device_dispatch);
+
+  void CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span);
 
   /// Check packed numerical formats independently of layouts and return types.
   void CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
@@ -190,7 +200,7 @@ void TypeChecker::VisitFunction(const FunctionPtr& func) {
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     if (!param) continue;
-    if (IsA<CcuRegistrationType>(param->GetType())) {
+    if (ContainsCcuRegistration(param->GetType())) {
       RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
                   "CCU registration handles cannot be function parameters", param->span_);
     }
@@ -200,12 +210,29 @@ void TypeChecker::VisitFunction(const FunctionPtr& func) {
         param->span_);
   }
   for (size_t i = 0; i < func->return_types_.size(); ++i) {
+    if (ContainsCcuRegistration(func->return_types_[i])) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration handles cannot be function returns", func->span_);
+    }
     ValidateTypeValidShape(func->return_types_[i],
                            "Function '" + func->name_ + "' return type[" + std::to_string(i) + "]",
                            func->span_);
   }
   if (func->body_) {
     VisitStmt(func->body_);
+  }
+}
+
+void TypeChecker::VisitStmt_(const ReturnStmtPtr& op) {
+  IRVisitor::VisitStmt_(op);
+  for (size_t i = 0; i < op->value_.size(); ++i) {
+    // A function may omit its return annotation. Declared handle types were
+    // already diagnosed in VisitFunction.
+    if (ContainsCcuRegistration(op->value_[i]->GetType()) &&
+        (!func_ || i >= func_->return_types_.size() || !ContainsCcuRegistration(func_->return_types_[i]))) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration handles cannot be function returns", op->span_);
+    }
   }
 }
 
@@ -644,6 +671,15 @@ void TypeChecker::CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::v
   }
 }
 
+void TypeChecker::CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span) {
+  for (const auto& arg : args) {
+    if (arg && ContainsCcuRegistration(arg->GetType())) {
+      RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
+                  "CCU registration is only valid in HOST dispatch bindings", span);
+    }
+  }
+}
+
 void TypeChecker::VisitExpr_(const CallPtr& op) {
   if (op) {
     if (IsOp(op, "pld.system.register_ccu")) {
@@ -658,13 +694,7 @@ void TypeChecker::VisitExpr_(const CallPtr& op) {
                     op->span_);
       }
     }
-    for (const auto& arg : op->args_) {
-      if (IsA<CcuRegistrationType>(arg->GetType())) {
-        RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH,
-                    "CCU registration is only valid in HOST dispatch bindings", op->span_);
-      }
-    }
-
+    CheckCcuArguments(op->args_, op->span_);
     CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
     CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, false);
   }
@@ -673,6 +703,7 @@ void TypeChecker::VisitExpr_(const CallPtr& op) {
 
 void TypeChecker::VisitExpr_(const SubmitPtr& op) {
   if (op) {
+    CheckCcuArguments(op->args_, op->span_);
     CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
     CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, true);
   }

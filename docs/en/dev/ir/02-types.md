@@ -909,5 +909,6 @@ The IR construction API supports:
 `CcuRegistrationType` is an opaque HOST-only resource type returned by the
 internal `pld.system.register_ccu` operation. It belongs to the live domain
 selected by an allocation token and to the required registration `device`.
-Only aliases, SSA phi selection and same-device HOST dispatch `ccu_bindings` may consume it; it cannot be a device argument or escape its domain. The printer
+Only aliases, SSA phi selection and same-device HOST dispatch `ccu_bindings` may consume it.
+The type checker rejects handles in function parameters, return values and positional call or submit arguments, including handles nested in tuples. The printer
 uses `pl._dump.CcuRegistration` for lossless compiler IR round trips.

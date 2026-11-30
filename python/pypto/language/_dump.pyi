@@ -22,6 +22,7 @@ from pypto.pypto_core import ir
 from .typing import Ptr
 
 WindowBuffer: ir.WindowBufferType
+CcuRegistration: ir.CcuRegistrationType
 Unknown: ir.UnknownType
 UReg: ir.RegType
 

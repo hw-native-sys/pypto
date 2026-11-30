@@ -404,8 +404,11 @@ def test_old_raw_cache_rebuilds_through_entry_validation(
     compiler.compile_incore.assert_called_once()
 
 
+@pytest.mark.parametrize("platform", ["a5", "a2a3sim"])
 @pytest.mark.parametrize("packaged", [False, True])
-def test_ccu_domain_abi_rejects_runtime_before_compilation(device_runner, monkeypatch, tmp_path, packaged):
+def test_ccu_domain_abi_rejects_runtime_before_compilation(
+    device_runner, monkeypatch, tmp_path, packaged, platform
+):
     _write_minimal_artifact(tmp_path)
     config = tmp_path / "kernel_config.py"
     config.write_text(config.read_text() + "CCU_DOMAIN_ABI_VERSION = 2\n", encoding="utf-8")
@@ -417,7 +420,7 @@ def test_ccu_domain_abi_rejects_runtime_before_compilation(device_runner, monkey
     compiler = Mock()
     monkeypatch.setattr(device_runner, "KernelCompiler", compiler)
     with pytest.raises(NotImplementedError, match="codegen-only"):
-        device_runner._compile_and_assemble(tmp_path, "a2a3sim")
+        device_runner._compile_and_assemble(tmp_path, platform)
     compiler.assert_not_called()
 
 
