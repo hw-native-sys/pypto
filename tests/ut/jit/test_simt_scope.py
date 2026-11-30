@@ -1094,13 +1094,13 @@ assert len(objects) == 1 and objects[0].stat().st_size > 0
 
 
 @pytest.mark.parametrize("flush", [False, True])
-@pytest.mark.parametrize("corruption", ["none", "subnormal", "signed_zero", "nan"])
-def test_remainder_acceptance_ignores_host_fp_mode(flush, corruption):
+def test_remainder_acceptance_ignores_host_fp_mode(flush):
     """A correct device result must pass even when the host flushes denormals.
 
     Use double-precision libm with flushing disabled as an independent reference
     for the fixed bit-pattern oracle. Wrong results must still fail it.
-    Keep FP control-register changes in a child process to isolate other tests.
+    Keep each FP mode in a child process to isolate other tests. Reuse the
+    imports for the correct output and all three independent corruptions.
     """
     source = Path(__file__).resolve().parents[2] / "st/runtime/vpto/test_simt_interface_gaps_onboard.py"
     script = """
@@ -1112,7 +1112,6 @@ import torch
 
 fixture = runpy.run_path(sys.argv[1])
 flush = sys.argv[2] == "True"
-corruption = sys.argv[3]
 if not torch.set_flush_denormal(flush):
     sys.exit(77)
 
@@ -1135,14 +1134,19 @@ def device_result(lhs, rhs, output):
     elif corruption == "nan":
         bits[12] = 0x7F800000
 
-if corruption == "none":
-    fixture["check_remainders"](device_result)
-else:
-    with pytest.raises(AssertionError):
+for corruption in ("none", "subnormal", "signed_zero", "nan"):
+    # The oracle constructs fresh tensors on every invocation. Restore the FP
+    # mode before each scenario so no state from the preceding case is reused.
+    if not torch.set_flush_denormal(flush):
+        sys.exit(77)
+    if corruption == "none":
         fixture["check_remainders"](device_result)
+    else:
+        with pytest.raises(AssertionError):
+            fixture["check_remainders"](device_result)
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(source), str(flush), corruption],
+        [sys.executable, "-c", script, str(source), str(flush)],
         env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"},
         capture_output=True,
         text=True,

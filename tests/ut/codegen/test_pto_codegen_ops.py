@@ -4717,27 +4717,6 @@ class TestLevel3StaticViewCodegen:
         assert "%tcvt_tmp_view" in tcvt_line and "%tcvt_dst_view" in tcvt_line, tcvt_line
         assert "v_row=?" not in tcvt_line and "v_col=?" not in tcvt_line, tcvt_line
 
-    def test_tcolsum_binary_emits_static_view_for_tmp(self):
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def main(
-                self,
-                input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
-                tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
-                tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
-                    [16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-                )
-                result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
-                return pl.store(result, [0, 0], output)
-
-        mlir = self._generate_mlir(Prog)
-        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
-        assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
-        assert "isBinary = true" in tcolsum_line, tcolsum_line
-
 
 class TestColReductionCodegen:
     """Tests for column-wise reduction operations codegen (Issue #881)."""
@@ -4791,7 +4770,7 @@ class TestColReductionCodegen:
         assert ("isBinary = true" in mlir) == is_binary
 
     def test_col_sum_codegen_binary(self):
-        """tile.col_sum with tmp_tile emits isBinary = true."""
+        """tile.col_sum with tmp_tile emits isBinary and static scratch/result views."""
 
         @pl.program
         class Prog:
@@ -4811,6 +4790,9 @@ class TestColReductionCodegen:
         mlir = self._generate_mlir(Prog)
         assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
         assert "isBinary = true" in mlir, f"Expected isBinary = true in codegen output:\n{mlir}"
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
+        assert "isBinary = true" in tcolsum_line, tcolsum_line
 
     def test_col_max_codegen(self):
         """tile.col_max emits pto.tcolmax."""

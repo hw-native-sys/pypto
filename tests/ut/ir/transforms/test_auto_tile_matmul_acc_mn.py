@@ -540,7 +540,10 @@ def test_canonical_split_k_tiles_both_m_and_n_with_boundaries():
     """Both spellings emit the same M/N grid, including the box-padded N tail."""
     outputs = []
     for kernel, predicated in ((canonical_split_k_mn, False), (canonical_split_k_mn_predicated, True)):
-        after = _retile(_lower_to_auto_tile_input(_jit_program(kernel)))
+        before = _lower_to_auto_tile_input(_jit_program(kernel))
+        if not predicated:
+            _assert_split_k_preserves_store_attrs_on_every_output_tile(before)
+        after = _retile(before)
         outputs.append(after)
         printed = ir.python_print(after)
         assert "pl.Tile[[272, 144], pl.INT32, pl.Mem.Acc]" not in printed
@@ -1054,10 +1057,10 @@ def test_symbolic_padded_output_localizes_valid_shape_across_mn_grid():
     assert "valid_n - pl.cast(256, pl.UINT64)" not in printed
 
 
-def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
+def _assert_split_k_preserves_store_attrs_on_every_output_tile(before):
     """The one source store becomes one store per output tile without losing
     compiler metadata carried in ``Call.attrs``."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_mn))
+    original = ir.serialize(before)
     stamped = _StampStoreAttrs().visit_program(before)
     after = passes.auto_tile_matmul_l0()(stamped)
 
@@ -1065,6 +1068,8 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     collector.visit_program(after)
     assert len(collector.attrs) >= 4
     assert all(attrs.get("test_store_marker") == 2232 for attrs in collector.attrs)
+    # The unstamped prefix is reused by the original tiling assertions.
+    assert ir.serialize(before) == original
 
 
 @pytest.mark.parametrize(
