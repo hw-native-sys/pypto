@@ -383,6 +383,32 @@ def test_cube_read_of_inout_before_vector_output_loop():
         _expand_raw(Before)
 
 
+@pytest.mark.parametrize("column", [32, 16])
+def test_cube_store_in_tuple_loop_initializer(column):
+    """An unproven output handle must not pull a missing Cube store back into AIV."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            vec = pl.move(product, target_memory=pl.Mem.Vec)
+            for half, (dest,) in pl.range(2, init_values=((written, y)[0],)):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                stored = pl.store(chunk, [half * 16, column], dest)
+                result = pl.yield_(stored)
+            return result
+
+    with pytest.raises(ValueError, match="Cube store.*AIV loop initializer"):
+        _expand_raw(Before)
+
+
 def test_explicit_nz_gather_keeps_the_producer_tile():
     """Fused NZ producers cross into ordinary Mat slots without a second TMOV."""
 

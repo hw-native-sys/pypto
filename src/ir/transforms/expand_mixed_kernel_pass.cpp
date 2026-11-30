@@ -2741,7 +2741,8 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
   std::unordered_set<const Var*> aiv_store_seeds;
-  if (!PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer()) {
+  const bool gm_pipe = PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer();
+  if (!gm_pipe) {
     stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
                                  func->params_, aiv_store_seeds);
     tpop_defs = CollectTpopDefs(stmts);
@@ -2758,7 +2759,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // CollectCVBoundaryMoves misses, and schedule a tpush/tpop fence for each.
   std::map<const Stmt*, GmSyncPush> gm_sync_pushes;
   std::map<const Stmt*, std::vector<GmSyncPop>> gm_sync_pops;
-  if (PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer()) {
+  if (gm_pipe) {
     CollectGmCrossLaneSyncs(stmts, stmt_map, gm_sync_pushes, gm_sync_pops);
   }
 
@@ -2825,9 +2826,18 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // store result: the AIV clone below binds that result to the output parameter.
   auto aiv_defined = remap_keys(aiv_tpop_remap);
   aiv_defined.insert(aiv_store_seeds.begin(), aiv_store_seeds.end());
-  auto aiv_final =
-      FinalizeTpopTfrees(FinalizeSplitCoreBody(aiv_stmts, original_def_map, aiv_defined, func->params_),
-                         CoreSide::AIV, aiv_tpop_remap, program);
+  // An initializer can also be an arbitrary tensor expression. If its handle
+  // was not proven above, restoring the Cube store would repeat its GM effect.
+  auto validate_aiv_restore = [&](const StmtPtr& def) {
+    if (gm_pipe || stmt_map.at(def.get()) != CoreAffinity::CUBE) return;
+    const auto assign = As<AssignStmt>(def);
+    CHECK_SPAN(!assign || !IsOp(As<Call>(assign->value_), "tile.store"), def->span_)
+        << "Cannot restore a Cube store for an AIV loop initializer; "
+        << "use a directly carried output handle or explicit AIC/AIV kernels";
+  };
+  auto aiv_final = FinalizeTpopTfrees(
+      FinalizeSplitCoreBody(aiv_stmts, original_def_map, aiv_defined, func->params_, validate_aiv_restore),
+      CoreSide::AIV, aiv_tpop_remap, program);
 
   const auto options = cross_core_pipe::CollectMixedPipePtoasOptions(func->body_);
   auto core_attrs = func->attrs_;

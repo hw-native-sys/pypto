@@ -736,7 +736,9 @@ When the store and the loop write disjoint regions of the same two-dimensional
 output view, the AIV loop starts from the output parameter. The Cube computation
 and its store execute once on AIC. An overlapping or unprovable write in this
 pattern requires explicit ordering. A Cube read of that output also requires
-explicit ordering because it can overlap a vector write.
+explicit ordering because it can overlap a vector write. If an initializer expression
+would require replaying a Cube store on AIV, expansion emits a diagnostic. Carry the
+output handle directly to make its defining store visible to the analysis.
 
 ## Implementation
 
