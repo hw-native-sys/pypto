@@ -12,12 +12,19 @@
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 
 #include <any>
+#include <cstddef>
 #include <string>
+#include <utility>
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/orchestration/orchestration_codegen.h"
+#include "pypto/core/error.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/transforms/base/visitor.h"
 
 namespace pypto::backend {
@@ -56,7 +63,7 @@ class KernelAbiVisitor : public ir::IRVisitor {
   }
 
  private:
-  bool IsSplitEndpoint(const ir::CallPtr& call) const {
+  [[nodiscard]] bool IsSplitEndpoint(const ir::CallPtr& call) const {
     for (const auto& [key, value] : call->kwargs_) {
       if (key != "split") continue;
       // A bool is stored separately from an integer by the IR bindings.
@@ -74,9 +81,9 @@ class KernelAbiVisitor : public ir::IRVisitor {
 
 }  // namespace
 
-InvalidRuntimeSplitAttribute::InvalidRuntimeSplitAttribute(const std::string& function_name,
-                                                           const ir::CallPtr& call)
-    : RuntimeError(function_name + ": cross-core split attribute must be an integer"), call_(call) {}
+InvalidRuntimeSplitAttribute::InvalidRuntimeSplitAttribute(const std::string& function_name, ir::CallPtr call)
+    : RuntimeError(function_name + ": cross-core split attribute must be an integer"),
+      call_(std::move(call)) {}
 
 AscendKernelAbi AnalyzeAscendKernelAbi(const ir::FunctionPtr& func, const Backend& backend) {
   CHECK(func != nullptr) << "Cannot analyze the Ascend kernel ABI of a null function";

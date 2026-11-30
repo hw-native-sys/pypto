@@ -37,7 +37,7 @@ lane 下发且读取运行时 lane 的内核，包装器移除 PTOAS 生成的�
 ## 原有 handler 接口
 
 | 方法 | 用途 | `Backend910` | `Backend950` |
-| ---- | ---- | --------- | --------- |
+| ---- | ---- | ------------ | ------------ |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | 该后端持有的不可变[同步资源信息](01-sync_resources.md) | A2/A3 资源池 | A5 资源池 |
 | `GetLaunchSpecCoreCountMethod()` | `launch_spec` 上设置逻辑 block 数量的运行时 API 名 | `"set_block_num"` | `"set_block_num"` |

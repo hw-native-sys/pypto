@@ -34,7 +34,12 @@ struct AscendKernelAbi {
   bool uses_l2_bypass_load = false;
   bool uses_l2_cache_offset = false;
   bool requires_dual_aiv_dispatch = false;
-  std::optional<int> fixed_subblock_id;
+  std::optional<int> fixed_subblock_id;  ///< Fixed lane id (1 for legacy `__aiv1` split kernels); empty
+                                         ///< for non-split, non-vector, or dynamically dispatched kernels.
+  /// Syntactic split `tile.tpush_to_aic` / `tile.tpop_from_aic` endpoint counts
+  /// collected only when the runtime-subblock bridge gate applies (910 dynamic
+  /// dual-AIV kernels). Zero does not prove the body has no split FIFO ops:
+  /// Ascend 950 and fixed-lane kernels also report zero.
   int runtime_split_fifo_push_count = 0;
   int runtime_split_fifo_pop_count = 0;
   bool needs_runtime_split_fifo_bridge = false;
@@ -44,7 +49,7 @@ struct AscendKernelAbi {
 /// Carries the offending call so Python can preserve its split value's repr in diagnostics.
 class InvalidRuntimeSplitAttribute : public RuntimeError {
  public:
-  InvalidRuntimeSplitAttribute(const std::string& function_name, const ir::CallPtr& call);
+  InvalidRuntimeSplitAttribute(const std::string& function_name, ir::CallPtr call);
 
   [[nodiscard]] const ir::CallPtr& GetCall() const { return call_; }
 

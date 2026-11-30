@@ -46,7 +46,7 @@ read the runtime lane.
 ## Legacy handler interface
 
 | Method | Purpose | `Backend910` | `Backend950` |
-| ------ | ------- | --------- | --------- |
+| ------ | ------- | ------------ | ------------ |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | Immutable [synchronization resource facts](01-sync_resources.md) owned by this backend | A2/A3 pools | A5 pools |
 | `GetLaunchSpecCoreCountMethod()` | runtime API name for the logical block count on `launch_spec` | `"set_block_num"` | `"set_block_num"` |

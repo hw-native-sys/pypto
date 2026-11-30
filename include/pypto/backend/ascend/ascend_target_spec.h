@@ -25,9 +25,21 @@ struct AscendToolchainSpec {
 };
 
 struct AscendKernelAbiSpec {
+  /// Consumed by `AnalyzeAscendKernelAbi` / `PTOCodegen` / `pto_backend.py`:
+  /// Ascend 910 reaches uncached GM through a runtime-supplied address alias
+  /// offset; Ascend 950 encodes cache bypass on the load instruction instead.
   bool uses_l2_bypass_alias_offset = false;
+  /// Consumed by `AnalyzeAscendKernelAbi` and `pto_backend.py` wrapper
+  /// generation: Ascend 910 split AIV FIFO endpoints must receive the runtime
+  /// lane id explicitly because hardware `get_subblockid()` can stay zero.
   bool requires_runtime_subblock_bridge = false;
+  /// Consumed by passes (`ExpandMixedKernel`, `SplitVectorKernel`) via
+  /// `BackendHandler`: Ascend 910 AIC cross-core handshakes require both AIV
+  /// lanes to be dispatched even for no-split mixed kernels to avoid deadlock.
   bool requires_no_split_dual_aiv_dispatch = false;
+  /// Consumed by `AnalyzeAscendKernelAbi` and `pto_backend.py` wrapper
+  /// post-processing: Ascend 950 no-split AIV kernels with explicit runtime
+  /// lane parameters strip the extra PTOAS `get_subblockid() == 0` guard.
   bool strips_no_split_single_lane_prologue_guard = false;
 };
 
