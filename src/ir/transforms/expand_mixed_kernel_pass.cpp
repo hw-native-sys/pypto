@@ -1416,7 +1416,7 @@ struct GmAccess {
 // Its destination handle is sufficient if the writes cannot touch the same elements.
 void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* origin,
                                const std::unordered_set<const Var*>& vector_store_initializers,
-                               bool is_unescaped_parameter, std::unordered_map<const Var*, VarPtr>& seeds) {
+                               bool is_unescaped_parameter, std::unordered_set<const Var*>& seeds) {
   // An unrelated write can precede the producer on either core. Match the SSA
   // result actually carried by a vector loop before checking all other writes.
   auto seed = std::find_if(stores.begin(), stores.end(), [&](const GmAccess& write) {
@@ -1443,7 +1443,7 @@ void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* o
   CHECK_SPAN(safe, seed->stmt->span_)
       << "Cannot prove disjoint writes for the AIV output loop seeded by a Cube store to '"
       << origin->name_hint_ << "'; use explicit AIC/AIV kernels for ordered writes";
-  seeds.emplace(producer->var_.get(), dest);
+  seeds.insert(producer->var_.get());
 }
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
@@ -1459,11 +1459,19 @@ void CollectDisjointOutputSeed(const std::vector<GmAccess>& stores, const Var* o
 std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                                           const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
                                           bool has_split_consumers, const std::vector<VarPtr>& params,
-                                          std::unordered_map<const Var*, VarPtr>& aiv_store_seeds) {
+                                          std::unordered_set<const Var*>& aiv_store_seeds) {
   std::unordered_map<const Var*, const Var*> roots;
-  // Unlike an allocation root, the initializer preserves the defining store's
-  // SSA identity. Resolve it once on loop entry and share it across nested stores.
-  std::unordered_map<const Var*, const Var*> carry_initializers;
+  // Plain tensor copies and loop carries preserve the initializer's SSA source.
+  // A store defines a new source even though its allocation root is unchanged.
+  struct TensorSource {
+    const Var* value;
+    bool through_carry;
+  };
+  std::unordered_map<const Var*, TensorSource> tensor_sources;
+  auto source_of = [&](const Var* var) {
+    auto it = tensor_sources.find(var);
+    return it == tensor_sources.end() ? TensorSource{var, false} : it->second;
+  };
   std::unordered_set<const Var*> vector_store_initializers;
   struct Phase {
     std::vector<GmAccess> stores;
@@ -1500,8 +1508,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
       if (auto init = AsVarLike(arg->initValue_); init && AsTensorTypeLike(init->GetType())) {
-        const auto outer = carry_initializers.find(init.get());
-        carry_initializers.emplace(arg.get(), outer == carry_initializers.end() ? init.get() : outer->second);
+        tensor_sources.emplace(arg.get(), TensorSource{source_of(init.get()).value, true});
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
@@ -1548,6 +1555,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       }
       if (assign && !call) {
         if (auto source = AsVarLike(assign->value_); source && AsTensorTypeLike(source->GetType())) {
+          tensor_sources.emplace(assign->var_.get(), source_of(source.get()));
           roots[assign->var_.get()] = root(source.get());
         } else if (!AsVarLike(assign->value_)) {
           // A tuple can hide an output alias from the per-tensor access table.
@@ -1563,8 +1571,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
           auto& phase = phases[origin];
           const auto affinity = stmt_map.at(stmt.get());
           if (store && affinity == CoreAffinity::VECTOR) {
-            auto carry = carry_initializers.find(tensor.get());
-            if (carry != carry_initializers.end()) vector_store_initializers.insert(carry->second);
+            const auto source = source_of(tensor.get());
+            if (source.through_carry) vector_store_initializers.insert(source.value);
           }
           // An ignored store result does not remove its memory effect. Record
           // Eval accesses before marking them unsupported, so an all-bare
@@ -2719,7 +2727,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   std::unordered_map<const Var*, ExprPtr> simt_gm_aliases;
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
-  std::unordered_map<const Var*, VarPtr> aiv_store_seeds;
+  std::unordered_set<const Var*> aiv_store_seeds;
   if (!PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer()) {
     stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
                                  func->params_, aiv_store_seeds);
@@ -2800,13 +2808,13 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   std::unordered_map<const Var*, VarPtr> aiv_tpop_remap;
   auto aiv_stmts = BuildCoreBody(CoreSide::AIV, stmts, stmt_map, boundary_moves, aiv_tpop_remap,
                                  superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
-  // Substitute only in the consumer body: the AIC still owns the original store.
-  if (!aiv_store_seeds.empty()) {
-    aiv_stmts = FlattenBody(transform_utils::Substitute(MakeBody(aiv_stmts, func->span_), aiv_store_seeds));
-  }
-  auto aiv_final = FinalizeTpopTfrees(
-      FinalizeSplitCoreBody(aiv_stmts, original_def_map, remap_keys(aiv_tpop_remap), func->params_),
-      CoreSide::AIV, aiv_tpop_remap, program);
+  // Repair may restore a plain alias used by a loop. Stop at the proven Cube
+  // store result: the AIV clone below binds that result to the output parameter.
+  auto aiv_defined = remap_keys(aiv_tpop_remap);
+  aiv_defined.insert(aiv_store_seeds.begin(), aiv_store_seeds.end());
+  auto aiv_final =
+      FinalizeTpopTfrees(FinalizeSplitCoreBody(aiv_stmts, original_def_map, aiv_defined, func->params_),
+                         CoreSide::AIV, aiv_tpop_remap, program);
 
   const auto options = cross_core_pipe::CollectMixedPipePtoasOptions(func->body_);
   auto core_attrs = func->attrs_;

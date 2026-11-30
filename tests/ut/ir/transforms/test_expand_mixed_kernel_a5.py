@@ -158,10 +158,14 @@ def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
     [
         ("vec", 32, "y", "written", True),
         ("vec", 0, "y", "written", False),
+        # Two tensor copies preserve the handle returned by the Cube store.
+        ("vec", 32, "y", "alias", True),
+        ("vec", 0, "y", "alias", False),
         ("vec", 32, "prior", "written", False),
         ("cube", 32, "y", "written", False),
         # Same allocation, different SSA seed. The loop already uses the parameter.
         ("cube", 32, "y", "y", True),
+        ("cube", 32, "y", "original_copy", True),
     ],
 )
 def test_output_loop_seed_after_an_earlier_store(
@@ -181,6 +185,9 @@ class Before:
         vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
         prior = pl.store({earlier_tile}, [0, {earlier_column}], y)
         written = pl.store(cube, [0, 0], {cube_dest})
+        original_copy = y
+        copied = written
+        alias = copied
         for half in pl.range(2):
             chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
             {loop_seed} = pl.store(chunk, [half * 16, 64], {loop_seed})
@@ -203,7 +210,13 @@ class Before:
     assert cube_ops.count(store) == (2 if earlier_tile == "cube" else 1)
     assert vector_ops.count(store) == (1 if earlier_tile == "vec" else 0)
     (loop,) = (stmt for stmt in stmts if isinstance(stmt, ir.ForStmt))
-    assert loop.iter_args[0].initValue.same_as(aiv.params[1])
+    seed = loop.iter_args[0].initValue
+    # The split may retain plain SSA copies between the parameter and the loop.
+    for stmt in reversed(stmts):
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.same_as(seed):
+            assert isinstance(stmt.value, ir.Var)
+            seed = stmt.value
+    assert seed.same_as(aiv.params[1])
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():
