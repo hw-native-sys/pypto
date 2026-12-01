@@ -59,7 +59,8 @@ def _lower_first_function(program_cls) -> ir.Program:
 
 def _generate(program_cls, *, emit_source_loc: bool = True) -> str:
     """Run the Default pipeline and PTO codegen over the first function."""
-    return codegen.PTOCodegen().generate(_lower_first_function(program_cls), emit_source_loc=emit_source_loc)
+    lowered = _lower_first_function(program_cls)
+    return codegen.PTOCodegen().generate(lowered, emit_source_loc=emit_source_loc)
 
 
 def _is_structural(line: str) -> bool:
