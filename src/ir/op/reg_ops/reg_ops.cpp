@@ -512,19 +512,12 @@ REGISTER_OP("reg.load")
     .add_argument("tile", "Source Vec Tile")
     .add_argument("offset", "Element offset")
     .set_attr<int>("lanes")
-    .set_attr<std::string>("dist")
     .set_input_memory(0, MemorySpace::Vec)
     .set_arg_effect(0, ArgEffect::Read)
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 2) << "reg.load expects tile, offset";
       auto lanes = Lanes(k);
       auto t = Memory(a, lanes, true, /*linear_destination=*/false, /*native_decode=*/true);
-      const auto dist = GetStringKwarg(k, "dist", "");
-      // UNPK4_B8 names the CCE distribution used by packed FP4 decoding.
-      // The VMI value still counts byte carriers; PTOAS selects the physical
-      // distribution from the conversion's layout rather than a vload attr.
-      CHECK(dist.empty() || (dist == "UNPK4_B8" && t->dtype_.IsPackedFp4()))
-          << "reg.load dist=UNPK4_B8 requires packed FP4 storage";
       return std::make_shared<RegType>(lanes, t->dtype_, RegKind::VecReg);
     });
 REGISTER_OP("reg.store")

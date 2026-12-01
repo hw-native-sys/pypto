@@ -131,7 +131,7 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes, dist=None)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
+| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
@@ -165,8 +165,9 @@ store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
 ### Native encoded loads and padded NZ stores
 
 For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
-nibbles. `dist="UNPK4_B8"` is accepted only for a packed FP4 Tile. When followed
-by BF16 conversion, PTOAS selects the physical `UNPK4` load and `P0` conversion.
+nibbles. PTOAS selects the physical load distribution from the logical dtype,
+layout and uses. An aligned packed FP4 load followed by BF16 conversion can
+lower to a physical `UNPK4` load and `P0` conversion.
 FP8 loads use ordinary element counts; FP8-to-FP32 also selects the native widening
 conversion. For raw UINT8 FP4 payload, first create a same-shape packed FP4 Tile
 alias with `tile.reinterpret_view`.
