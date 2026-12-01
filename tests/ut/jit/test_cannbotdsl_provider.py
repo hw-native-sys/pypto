@@ -2015,12 +2015,18 @@ def test_aiv_bridge_owns_checked_source_and_requires_strict_compilation(compiler
 
 
 @pytest.mark.parametrize("core_type", ["aiv", "mixed"])
-def test_compile_enforces_policy_and_cleans_source_on_failure(compiler, tmp_path, monkeypatch, core_type):
-    from pypto.backend.cannbotdsl_runtime import compile_task  # noqa: PLC0415
+@pytest.mark.parametrize("host_graph", [False, True])
+def test_compile_enforces_policy_and_cleans_source_on_failure(
+    compiler, tmp_path, monkeypatch, core_type, host_graph
+):
+    from pypto.backend.cannbotdsl_runtime import compile_task, lower  # noqa: PLC0415
 
     _aiv_runtime_manifest(compiler, core_type)
     prepared = _prepare_call(compiler)
-    task = TMRBridge().lower(prepared, _aiv_target(prepared))
+    target = (
+        replace(_aiv_target(prepared), runtime="host_build_graph") if host_graph else _aiv_target(prepared)
+    )
+    task = lower(prepared, target)
     header = tmp_path / "asc/include/c_api/asc_simd.h"
     header.parent.mkdir(parents=True)
     header.touch()
@@ -2033,7 +2039,7 @@ def test_compile_enforces_policy_and_cleans_source_on_failure(compiler, tmp_path
         assert Path(source).is_file()
         assert kwargs["text_only"] is True
         cores.append(kwargs["core_type"])
-        assert kwargs["runtime_name"] == "tensormap_and_ringbuffer"
+        assert kwargs["runtime_name"] == ("host_build_graph" if host_graph else "tensormap_and_ringbuffer")
         assert str(header.parents[1]) in kwargs["extra_include_dirs"]
         if kwargs["core_type"] == "aic":
             return b"validated aic image"
