@@ -162,6 +162,8 @@ enum class IRProperty : uint64_t {
   SimtOutputsMaterialized,    ///< Writable SIMT Tiles use initialized, dedicated output storage
   SimtSpecialized,            ///< Reachable helpers carry resources matching their launch dimensions
   AsyncHandleProvenance,      ///< Distributed events and sessions trace to matching SSA definitions
+  ClosedTypeSymbols,          ///< Function signatures only reference symbols supplied by their parameters
+  RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -297,7 +299,8 @@ enum class VerificationLevel {
  * ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D,
  * HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized,
  * GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid,
- * AccStorePhaseValid, AsyncHandleProvenance} — lightweight checks that catch the most common IR errors.
+ * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance} — lightweight checks that catch the
+ * most common IR errors.
  */
 const IRPropertySet& GetVerifiedProperties();
 
@@ -318,8 +321,8 @@ const IRPropertySet& GetStructuralProperties();
  *
  * Returns {SSAForm, TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, NoNestedCalls,
  * BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, TileTypeCoherence,
- * ArrayNotEscaped, AsyncHandleProvenance} — the properties checked by run_verifier() when no explicit set is
- * given.
+ * ArrayNotEscaped, AsyncHandleProvenance, RuntimeScopeLifetimeValid} — the properties checked by
+ * run_verifier() when no explicit set is given.
  */
 const IRPropertySet& GetDefaultVerifyProperties();
 

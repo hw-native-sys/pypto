@@ -1536,6 +1536,7 @@ class ScopeParser:
         # reads each one off the scope and threads it onto the synthesised Submit;
         # ``predicate`` in particular carries live SSA Vars (the operand tensor and
         # its indices), which ConvertToSSA versions via SubstScopeAttrs.
+        previous_capture = self._previous_dispatch_capture(optional_vars.id)
         tid_var = self.services.builder.var(optional_vars.id, ir.ScalarType(DataType.TASK_ID), span=span)
         self.bind_dispatch_capture(optional_vars.id, tid_var, span)
         scope_attrs = self.build_spmd_scope_attrs(
@@ -1566,6 +1567,7 @@ class ScopeParser:
             cross_core_slots,
             scope_attrs,
         )
+        tid_var = self._finalize_dispatch_capture(optional_vars.id, tid_var, previous_capture, span)
         self.dispatch.record_scope_producer(stmt.body, tid_var)
 
     def parse_spmd_for_loop(self, stmt: ast.For, iter_call: ast.Call) -> None:
@@ -2145,9 +2147,7 @@ class ScopeParser:
             )
 
         capture_name = optional_vars.id if isinstance(optional_vars, ast.Name) else None
-        previous_capture = (
-            self.services.scope_manager.lookup_var(capture_name) if capture_name is not None else None
-        )
+        previous_capture = self._previous_dispatch_capture(capture_name) if capture_name is not None else None
         calendar_hash = (
             self.dispatch.parse_calendar_hash_kwarg("pl.graph()", [keywords["calendar_hash"]])
             if "calendar_hash" in keywords
@@ -2167,17 +2167,7 @@ class ScopeParser:
         tid_var = self.emit_scope_task_id_placeholder(scope_attrs, span)
         exported = self.parse_scope_body(stmt, ir.ScopeKind.Graph, span, name_hint=name, attrs=scope_attrs)
         if tid_var is not None and capture_name is not None:
-            if (
-                isinstance(previous_capture, ir.Var)
-                and isinstance(previous_capture.type, ir.ScalarType)
-                and previous_capture.type.dtype == DataType.TASK_ID
-                and not self.services.scope_manager.strict_ssa
-            ):
-                # Keep the placeholder separate from incoming dependencies. Only
-                # the completed Graph assigns the existing binding, so SSA can
-                # carry it through loops like an ordinary assignment.
-                self.services.scope_manager.define_var(capture_name, previous_capture, span=span)
-                tid_var = self.callbacks.assign(capture_name, tid_var, span)
+            tid_var = self._finalize_dispatch_capture(capture_name, tid_var, previous_capture, span)
             # Bind only after parsing the recording. A same-name assignment
             # inside the body must not write through the completion placeholder.
             self.bind_dispatch_capture(capture_name, tid_var, span)
@@ -2250,6 +2240,8 @@ class ScopeParser:
         # on the placeholder — they belong on the surviving scope. We pop the
         # pending-comment stack here and re-push it so the scope, emitted
         # next, absorbs them.
+        capture_name = optional_vars.id if isinstance(optional_vars, ast.Name) else None
+        previous_capture = self._previous_dispatch_capture(capture_name) if capture_name is not None else None
         tid_var = self.emit_scope_task_id_placeholder(scope_attrs, span)
         if tid_var is not None and isinstance(optional_vars, ast.Name):
             self.bind_dispatch_capture(optional_vars.id, tid_var, span)
@@ -2288,7 +2280,8 @@ class ScopeParser:
         # Same helper (and same best-effort limits) as the ``pl.spmd`` scope
         # form; ``_parse_scope_body`` leaks body-bound names into the enclosing
         # scope, so the lookups below resolve.
-        if tid_var is not None:
+        if tid_var is not None and capture_name is not None:
+            tid_var = self._finalize_dispatch_capture(capture_name, tid_var, previous_capture, span)
             self.dispatch.record_scope_producer(stmt.body, tid_var)
 
     def parse_at_predicate(
@@ -2498,6 +2491,34 @@ class ScopeParser:
             attrs.append(("calendar_hash", calendar_hash))
 
         return attrs if attrs else None
+
+    def _previous_dispatch_capture(self, name: str) -> Any:
+        # Graph completion IDs belong to the recording. Crossing its lexical
+        # boundary would turn a shadowing capture into a write to the caller.
+        manager = self.services.scope_manager
+        for kind, bindings in zip(reversed(manager.scope_types), reversed(manager.scopes), strict=True):
+            if name in bindings:
+                return bindings[name]
+            if kind == "graph":
+                break
+        return None
+
+    def _finalize_dispatch_capture(
+        self, name: str, tid: "ir.Var", previous_capture: Any, span: "ir.Span"
+    ) -> "ir.Var":
+        # The outliner needs a fresh placeholder, distinct from an incoming
+        # dependency. Only the completed dispatch reassigns the source binding,
+        # so ConvertToSSA can merge it at a branch or carry it around a loop.
+        manager = self.services.scope_manager
+        if (
+            isinstance(previous_capture, ir.Var)
+            and isinstance(previous_capture.type, ir.ScalarType)
+            and previous_capture.type.dtype == DataType.TASK_ID
+            and not manager.strict_ssa
+        ):
+            manager.define_var(name, previous_capture, span=span)
+            return self.callbacks.assign(name, tid, span)
+        return tid
 
     def bind_dispatch_capture(self, name: str, tid: "ir.Var", span: "ir.Span") -> None:
         manager = self.services.scope_manager

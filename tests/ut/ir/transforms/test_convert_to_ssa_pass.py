@@ -2230,6 +2230,75 @@ class TestScopeTransparentToSSA:
             backend.reset_for_testing()
 
 
+@pytest.mark.parametrize("scope", ["pl.spmd(1)", "pl.at(level=pl.Level.CORE_GROUP)"])
+@pytest.mark.parametrize("branches", ["call_scope", "scope_call", "scope_scope", "explicit_binding"])
+def test_dispatch_capture_merges_branch_dependency(scope, branches):
+    call = "ready = self.stage(x, scratch)"
+    store = "pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], scratch)"
+    dispatch = f"with {scope} as ready:\n                {store}"
+    then = call if branches in ("call_scope", "explicit_binding") else dispatch
+    otherwise = call if branches == "scope_call" else dispatch
+    if branches == "explicit_binding":
+        otherwise = otherwise.replace("as ready", "as done") + "\n            ready = done"
+    before = pl.parse_program(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Inline)
+    def stage(self, x: pl.Tensor[[64], pl.FP32], scratch: pl.Tensor[[64], pl.FP32]) -> pl.Scalar[pl.TASK_ID]:
+        with pl.spmd(1) as done:
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], scratch)
+        return done
+
+    @pl.function
+    def main(self, x: pl.Tensor[[64], pl.FP32], scratch: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INDEX]):
+        if flag > 0:
+            {then}
+        else:
+            {otherwise}
+        with pl.spmd(1, deps=[ready]):
+            pl.store(pl.load(scratch, [0], [64]), [pl.tile.get_block_idx()], x)
+""")
+    after = passes.convert_to_ssa()(passes.inline_functions()(before))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SSAForm)
+    assert passes.PropertyVerifierRegistry.verify(props, after) == []
+    main = after.get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    branch, consumer = main.body.stmts
+    assert isinstance(branch, ir.IfStmt) and isinstance(consumer, ir.SpmdScopeStmt)
+    (merged,) = branch.return_vars
+    (edge,) = consumer.attrs["manual_dep_edges"]
+    assert edge.same_as(merged)
+
+
+def test_spmd_capture_loop_uses_incoming_and_yields_completed_task():
+    before = pl.parse_program("""@pl.program
+class Program:
+    @pl.function
+    def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        with pl.spmd(1) as ready:
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+        for i in pl.range(n):
+            with pl.spmd(1, deps=[ready]) as ready:
+                pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+        with pl.spmd(1, deps=[ready]):
+            pl.store(pl.load(x, [0], [64]), [pl.tile.get_block_idx()], x)
+""")
+    main = passes.convert_to_ssa()(before).get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    seed, loop, consumer = main.body.stmts[-3:]
+    assert isinstance(seed, ir.SpmdScopeStmt) and isinstance(consumer, ir.SpmdScopeStmt)
+    assert isinstance(loop, ir.ForStmt) and isinstance(loop.body, ir.SeqStmts)
+    (incoming,) = loop.iter_args
+    assert incoming.initValue.same_as(seed.attrs["task_id_var"])
+    _, producer, writeback, backedge = loop.body.stmts
+    assert isinstance(producer, ir.SpmdScopeStmt) and isinstance(writeback, ir.AssignStmt)
+    assert isinstance(backedge, ir.YieldStmt)
+    assert producer.attrs["manual_dep_edges"][0].same_as(incoming)
+    assert writeback.value.same_as(producer.attrs["task_id_var"])
+    assert backedge.value[0].same_as(writeback.var)
+    assert consumer.attrs["manual_dep_edges"][0].same_as(loop.return_vars[0])
+
+
 class TestScopeOutlineBoundary:
     """For non-``RuntimeScopeStmt`` scopes, ``ConvertScope`` blocks
     inner-loop escaping-var promotion for variables first-defined inside

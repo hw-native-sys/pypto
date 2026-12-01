@@ -45,9 +45,59 @@ def _swap_if_branches(program: ir.Program) -> ir.Program:
     return SwapBranches().visit_program(program)
 
 
-# ============================================================================
-# Pass metadata
-# ============================================================================
+@pytest.mark.parametrize("axis, expected", [(0, 8), (-1, 32), (2, None), (-3, None), (None, None)])
+def test_tensor_dim_constant_axis(axis, expected):
+    span = ir.Span("dim.py", 1, 1, 1, 10)
+    x = ir.Var("x", ir.TensorType([8, 32], DataType.FP32), span)
+    index = ir.ScalarType(DataType.INDEX)
+    dynamic = ir.Var("axis", index, span)
+    operand = dynamic if axis is None else ir.ConstInt(axis, DataType.INDEX, span)
+    # Explicitly typed IR also exercises axes that op construction rejects.
+    call = ir.Call(ir.get_op("tensor.dim"), [x, operand], index, span)
+    func = ir.Function("main", [x, dynamic], [index], ir.ReturnStmt([call], span), span)
+    with passes.PassContext([], passes.VerificationLevel.BASIC):
+        after = passes.simplify()(ir.Program([func], "Dim", span)).get_function("main")
+    assert after is not None and isinstance(after.body, ir.ReturnStmt)
+    (result,) = after.body.value
+    if expected is None:
+        assert isinstance(result, ir.Call) and result.same_as(call)
+    else:
+        assert isinstance(result, ir.ConstInt) and result.value == expected
+        assert isinstance(result.type, ir.ScalarType) and result.type.dtype == DataType.INDEX
+        assert result.span.filename == span.filename
+
+
+def test_tensor_dim_dynamic_extent_is_preserved():
+    rows = pl.dynamic("rows")
+
+    @pl.program
+    class Before:
+        @pl.function
+        def main(self, x: pl.Tensor[[rows, 16], pl.FP32]) -> pl.Scalar[pl.INDEX]:
+            return pl.tensor.dim(x, 0)
+
+    ir.assert_structural_equal(passes.simplify()(Before), Before)
+
+
+def test_reshaped_spmd_capture_has_static_extent():
+    @pl.program
+    class Before:
+        @pl.function
+        def main(self, x: pl.Tensor[[8, 32], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
+            flat = pl.reshape(x, [pl.tensor.dim(x, 0) * 2, 16])
+            for i in pl.spmd(2):
+                pl.store(pl.load(flat, [i * 8, 0], [8, 16]), [i * 8, 0], out)
+
+    simplified = passes.simplify()(passes.convert_to_ssa()(Before))
+    after = passes.outline_cluster_scopes()(passes.outline_incore_scopes()(simplified))
+    (kernel,) = [func for func in after.functions.values() if func.func_type == ir.FunctionType.InCore]
+    (flat,) = [param for param in kernel.params if param.name_hint.startswith("flat")]
+    assert isinstance(flat.type, ir.TensorType)
+    assert len(flat.type.shape) == 2
+    assert all(isinstance(dim, ir.ConstInt) and dim.value == 16 for dim in flat.type.shape)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.ClosedTypeSymbols)
+    assert passes.PropertyVerifierRegistry.verify(props, after) == []
 
 
 class TestPassMetadata:
