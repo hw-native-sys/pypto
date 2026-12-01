@@ -242,7 +242,7 @@ When the two cores use the same GM parameter, the pass also supports these cases
 
 | GM access | A5 lowering |
 | --------- | ----------- |
-| Disjoint stores to a canonical 2-D output, with a single store site on at least one side | Preserve the stores and rebind the store-result handle to the shared parameter on the peer. A constant offset and valid extent on one axis can establish separation. |
+| Disjoint stores to a canonical 2-D output | Preserve the stores when each peer store is disjoint from a single site on the other core, or when one axis separates the two cores' full write ranges. Rebind a store-result handle only if the peer uses it and its view matches the shared parameter. |
 | Possibly overlapping stores, including runtime offsets | Signal on FIX after Cube writeback and wait on MTE3 before the vector store. Order an earlier vector store before a Cube overwrite as well. |
 | Cube write followed by a vector GM read that cannot use a direct tile transfer | Keep the original store and load, including their conversion and valid-shape semantics. Signal on FIX and wait on MTE2. A contiguous producer phase at top level needs only one publication. |
 | Interleaved reads or writes to one slot across loop iterations | Before each Cube write, AIV grants credit on the accessing MTE pipe and AIC waits on FIX. From the second generation onward, credit acknowledges completion of the previous GM access. |

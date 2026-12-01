@@ -1565,6 +1565,16 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         }
       } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
         for (const auto& arg : launch->args_) record_tensor_uses(arg, escaped);
+        for (size_t i = 0; i < launch->results_.size(); ++i) {
+          const auto& result = launch->results_[i];
+          if (!AsTensorTypeLike(result->GetType())) continue;
+          const auto& operand = launch->args_[launch->result_param_indices_[i]];
+          if (auto source = AsVarLike(operand)) {
+            roots[result.get()] = root(source.get());
+          } else {
+            record_possible_aliases(result, operand);
+          }
+        }
       }
       if (auto loop = As<ForStmt>(stmt)) {
         // Carrying a tensor escapes this static phase. Still track stable
@@ -1650,8 +1660,6 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
           << "'";
       for (const auto& write : phase.stores) {
         if (auto assign = As<AssignStmt>(write.stmt)) {
-          CHECK_SPAN(structural_equal(assign->var_->GetType(), origin->GetType()), write.stmt->span_)
-              << "Cannot bind GM store result to a different view of '" << origin->name_hint_ << "'";
           auto& peer = write.affinity == CoreAffinity::CUBE ? handles.aiv : handles.aic;
           peer.emplace(assign->var_.get(), origin);
         }
@@ -2545,18 +2553,15 @@ std::unordered_map<const Var*, const Var*> BuildGmOriginMap(
 }
 
 /// Repoint cross-half dangling GM-tensor references in `body_stmt` onto the
-/// shared base parameter. For every Var referenced in the body but (a) not
-/// defined there, (b) not already in `side_clone_map` (so params and
-/// boundary-tpop remaps take precedence), and (c) whose origin per `origin_map`
-/// is an Out/InOut or SIMT-written parameter, seed `side_clone_map[ref] = <that side's fresh
-/// param>`. The subsequent DeepClone then rewrites the use onto the shared
-/// parameter. Symmetric for AIC and AIV. Deterministic: dangling refs are
-/// processed in GetSortedVarRefs order.
+/// shared base parameter. For A5 store results, check a live peer use's view
+/// before binding it to the fresh parameter. For other dangling references,
+/// fill missing clone-map entries from an Out/InOut or SIMT-written origin.
+/// Both lanes process references in GetSortedVarRefs order before DeepClone.
 void RemapDanglingGmRefsToParam(const StmtPtr& body_stmt,
                                 std::unordered_map<const Var*, ExprPtr>& side_clone_map,
                                 const std::unordered_map<const Var*, const Var*>& origin_map,
                                 const std::unordered_set<const Var*>& simt_written_params,
-                                const FunctionPtr& func) {
+                                const GmHandles& handles, const FunctionPtr& func) {
   // VarDefUseCollector gathers both defs and uses in a single pass, so one
   // instance yields var_defs and GetAllVarRefs() — no second traversal.
   var_collectors::VarDefUseCollector collector;
@@ -2578,9 +2583,17 @@ void RemapDanglingGmRefsToParam(const StmtPtr& body_stmt,
 
   auto all_refs = var_collectors::GetSortedVarRefs(collector.GetAllVarRefs());
   for (const Var* ref_ptr : all_refs) {
-    if (!ref_ptr || collector.var_defs.count(ref_ptr) || side_clone_map.count(ref_ptr)) {
+    if (!ref_ptr || collector.var_defs.count(ref_ptr)) continue;
+    // A store can grow the tensor's valid shape. Check compatibility only
+    // when this lane actually needs the missing handle in its finalized body.
+    if (auto it = handles.find(ref_ptr); it != handles.end()) {
+      const Var* param = it->second;
+      CHECK_SPAN(structural_equal(ref_ptr->GetType(), param->GetType()), ref_ptr->span_)
+          << "Cannot bind GM store result to a different view of '" << param->name_hint_ << "'";
+      side_clone_map[ref_ptr] = side_clone_map.at(param);
       continue;
     }
+    if (side_clone_map.count(ref_ptr)) continue;
     auto origin_it = origin_map.find(ref_ptr);
     if (origin_it == origin_map.end()) continue;
     const Var* origin_param = origin_it->second;
@@ -2990,8 +3003,8 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // defined in the body, which this skips) and BEFORE the clone so DeepClone
   // applies the repoint.
   auto aic_body_stmt = apply_tpop_remap(MakeBody(aic_final, func->span_), aic_tpop_remap);
-  RemapDanglingGmRefsToParam(aic_body_stmt, aic_map, gm_origin_map, simt_written_params, func);
-  for (const auto& [handle, param] : gm_handles.aic) aic_map[handle] = aic_map.at(param);
+  RemapDanglingGmRefsToParam(aic_body_stmt, aic_map, gm_origin_map, simt_written_params, gm_handles.aic,
+                             func);
   auto [aic_cloned_body, aic_clone_map_unused] = DeepClone(aic_body_stmt, aic_map);
   (void)aic_clone_map_unused;
   auto aic_func = std::make_shared<Function>(aic_name, aic_params, func->param_directions_,
@@ -3045,10 +3058,10 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
     // tile.store-result block above, params) and refs defined in the body (every
     // boundary tpop result, bound by apply_tpop_remap) are skipped, so this is
     // purely additive over prior AIV behavior.
-    RemapDanglingGmRefsToParam(aiv_body_stmt, aiv_map, gm_origin_map, simt_written_params, func);
+    RemapDanglingGmRefsToParam(aiv_body_stmt, aiv_map, gm_origin_map, simt_written_params, gm_handles.aiv,
+                               func);
   }
 
-  for (const auto& [handle, param] : gm_handles.aiv) aiv_map[handle] = aiv_map.at(param);
   auto [aiv_cloned_body, aiv_clone_map_unused] = DeepClone(aiv_body_stmt, aiv_map);
   (void)aiv_clone_map_unused;
   auto aiv_attrs = std::move(core_attrs);

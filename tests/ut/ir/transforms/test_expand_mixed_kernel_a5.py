@@ -516,6 +516,91 @@ def test_two_gm_outputs_reusing_one_ready_flag_consume_each_signal():
         ]
 
 
+def test_gm_dependency_through_simt_launch_result():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def touch(self, dst: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+            pl.simt.store(dst, (0, 0), pl.const(3.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            slot: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            pl.store(acc, [0, 0], slot)
+            updated = pl.simt.launch(self.touch, slot, block_dims=(32, 1, 1), result_param_indices=(0,))
+            value = pl.load(updated, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            result = pl.store(value, [0, 0], out)
+            return result
+
+    with pytest.raises(ValueError, match="Cannot establish a shared GM parameter"):
+        _expand_raw(Before)
+
+
+@pytest.mark.parametrize("peer_needs_handle", [False, True])
+def test_gm_store_refines_valid_shape_on_producing_lane(peer_needs_handle):
+    destination = "written" if peer_needs_handle else "y"
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16],
+             y: pl.Out[pl.Tensor[[16, 32], pl.FP32, pl.TensorView(valid_shape=[16, 16])]]
+             ) -> pl.Tensor[[16, 32], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        vec = pl.move(acc, target_memory=pl.Mem.Vec)
+        written = pl.store(acc, [0, 16], y)
+        result = pl.store(vec, [0, 0], {destination})
+        return result
+""")
+    if peer_needs_handle:
+        with pytest.raises(ValueError, match="Cannot bind GM store result to a different view"):
+            _expand_raw(before)
+    else:
+        text = ir.python_print(_expand_raw(before))
+        assert text.count("pl.tile.store(") == 2
+        assert "_intra_block(" not in text
+
+
+@pytest.mark.parametrize("last_column", [48, 0])
+def test_multiple_store_sites_after_a_fifo(last_column):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP16], y: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            vec = pl.move(acc, target_memory=pl.Mem.Vec)
+            pl.store(acc, [0, 0], y)
+            pl.store(acc, [0, 16], y)
+            pl.store(vec, [0, 32], y)
+            result = pl.store(vec, [0, last_column], y)
+            return result
+
+    if last_column == 0:
+        with pytest.raises(ValueError, match="existing cross-core protocol"):
+            _expand_raw(Before)
+        return
+    text = ir.python_print(_expand_raw(Before))
+    assert text.count("pl.tile.store(") == 4
+    assert "pl.tile.tpop_from_aic(" in text
+    assert "_intra_block(" not in text
+
+
 def test_gm_read_when_the_full_vec_snapshot_exceeds_capacity():
     @pl.program
     class Before:
@@ -6606,6 +6691,10 @@ def _assert_gm_publication(after, store_count, aiv_lanes=1):
     assert cube.count("pl.tile.store(") == store_count
     assert cube.rindex("pl.tile.store(") < cube.index("pl.system.set_intra_block(")
     assert cube.count("pl.system.set_intra_block(") == aiv_lanes
+    for lane in range(aiv_lanes):
+        assert f"set_intra_block(pipe=pl.PipeType.FIX, event_id={8 + 16 * lane}," in cube
+    assert vec.count("pl.system.wait_intra_block(") == 1
+    assert "wait_intra_block(pipe=pl.PipeType.MTE2, event_id=8," in vec
     assert vec.index("pl.system.wait_intra_block(") < vec.index("pl.tile.load(")
     assert "pl.tile.tpop_from_aic(" not in vec
 

@@ -19,7 +19,6 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "pypto/core/logging.h"
@@ -44,32 +43,53 @@ using core_affinity::CoreAffinity;
 
 // A constant separating axis suffices even if the other offset depends on the
 // loop index. Use the transferred (valid) extent, not the backing Acc tile.
+struct StoreRange {
+  uint64_t begin;
+  uint64_t end;
+  [[nodiscard]] bool Disjoint(const StoreRange& other) const {
+    return end <= other.begin || other.end <= begin;
+  }
+};
+
+std::optional<StoreRange> GetStoreRange(const CallPtr& store, size_t axis) {
+  if (store->args_.size() != 3) return std::nullopt;
+  const auto offsets = As<MakeTuple>(store->args_[1]);
+  const auto tile = As<TileType>(store->args_[0]->GetType());
+  if (!offsets || offsets->elements_.size() != 2 || !tile || tile->shape_.size() != 2) return std::nullopt;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto& extent = view.valid_shape.empty() ? tile->shape_ : view.valid_shape;
+  if (extent.size() != 2) return std::nullopt;
+  const auto start = As<ConstInt>(offsets->elements_[axis]);
+  const auto size = As<ConstInt>(extent[axis]);
+  if (!start || !size || start->value_ < 0 || size->value_ < 0) return std::nullopt;
+  // The sum of two nonnegative signed 64-bit values fits in uint64_t.
+  const auto begin = static_cast<uint64_t>(start->value_);
+  return StoreRange{begin, begin + static_cast<uint64_t>(size->value_)};
+}
+
 bool DisjointStoreRegions(const CallPtr& first, const CallPtr& second) {
-  auto bounds = [](const CallPtr& store, size_t axis) -> std::optional<std::pair<int64_t, int64_t>> {
-    if (store->args_.size() != 3) return std::nullopt;
-    const auto offsets = As<MakeTuple>(store->args_[1]);
-    const auto tile = As<TileType>(store->args_[0]->GetType());
-    if (!offsets || offsets->elements_.size() != 2 || !tile || tile->shape_.size() != 2) {
-      return std::nullopt;
-    }
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    const auto& extent = view.valid_shape.empty() ? tile->shape_ : view.valid_shape;
-    if (extent.size() != 2) return std::nullopt;
-    const auto start = As<ConstInt>(offsets->elements_[axis]);
-    const auto size = As<ConstInt>(extent[axis]);
-    if (!start || !size || start->value_ < 0 || size->value_ < 0) return std::nullopt;
-    return std::make_pair(start->value_, size->value_);
-  };
   for (size_t axis = 0; axis < 2; ++axis) {
-    const auto lhs = bounds(first, axis);
-    const auto rhs = bounds(second, axis);
-    if (!lhs || !rhs) continue;
-    // Both starts are nonnegative, so their difference cannot overflow.
-    const auto [lhs_start, lhs_size] = *lhs;
-    const auto [rhs_start, rhs_size] = *rhs;
-    if (lhs_size <= rhs_start - lhs_start || rhs_size <= lhs_start - rhs_start) return true;
+    const auto lhs = GetStoreRange(first, axis);
+    const auto rhs = GetStoreRange(second, axis);
+    if (lhs && rhs && lhs->Disjoint(*rhs)) return true;
   }
   return false;
+}
+
+std::optional<StoreRange> LaneStoreRange(const GmAccessPhase& phase, CoreAffinity lane, size_t axis) {
+  std::optional<StoreRange> result;
+  for (const auto& write : phase.stores) {
+    if (write.affinity != lane) continue;
+    const auto bounds = GetStoreRange(write.call, axis);
+    if (!bounds) return std::nullopt;
+    if (result) {
+      result->begin = std::min(result->begin, bounds->begin);
+      result->end = std::max(result->end, bounds->end);
+    } else {
+      result = bounds;
+    }
+  }
+  return result;
 }
 
 // PTOAS allocates the single automatic C2V pipe at local flags 0/1. Mixed
@@ -137,9 +157,18 @@ bool HasDisjointOutputStores(const GmAccessPhase& phase, const Var* origin) {
     }
   }
   const auto* single = cubes == 1 ? cube : vectors == 1 ? vec : nullptr;
-  return single && std::all_of(phase.stores.begin(), phase.stores.end(), [&](const auto& write) {
-           return write.affinity == single->affinity || DisjointStoreRegions(single->call, write.call);
-         });
+  if (single) {
+    return std::all_of(phase.stores.begin(), phase.stores.end(), [&](const auto& write) {
+      return write.affinity == single->affinity || DisjointStoreRegions(single->call, write.call);
+    });
+  }
+  // A common separating axis proves every cross-core pair disjoint in linear time.
+  for (size_t axis = 0; axis < 2; ++axis) {
+    const auto cube_range = LaneStoreRange(phase, CoreAffinity::CUBE, axis);
+    const auto vec_range = LaneStoreRange(phase, CoreAffinity::VECTOR, axis);
+    if (cube_range && vec_range && cube_range->Disjoint(*vec_range)) return true;
+  }
+  return false;
 }
 
 void AmbiguousGmAliases::Connect(const Var* lhs, const Var* rhs) {
