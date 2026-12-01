@@ -355,6 +355,14 @@ std::vector<std::pair<std::string, std::any>> NormalizeRegKwargs(
     return std::any_of(normalized.begin(), normalized.end(),
                        [&key](const auto& item) { return item.first == key; });
   };
+  // Public broadcast/reduce_scatter treat an omitted core_num as the
+  // single-core default. Materialize it at construction so raw IR callers
+  // match the DSL, lowering sees the value, and the printed IR round-trips.
+  // Generated builtins still require an explicit core_num.
+  if ((op_name == "pld.tensor.broadcast" || op_name == "pld.tensor.reduce_scatter") &&
+      !has_kwarg("core_num")) {
+    normalized.emplace_back("core_num", 1);
+  }
   if (op_name.rfind("reg.", 0) != 0) return normalized;
   const auto op = OpRegistry::GetInstance().GetOp(op_name);
   // Every public register pmode currently defaults to zero. Drive this from

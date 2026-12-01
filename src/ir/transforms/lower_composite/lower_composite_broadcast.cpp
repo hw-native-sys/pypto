@@ -58,7 +58,7 @@ ExprPtr LowerTensorBroadcastRule(const CallPtr& call, const std::vector<ExprPtr>
   // core_num > 1 is a HOST-builtin-only multicore knob (RFC #2521 plan 85/B6b,
   // mirroring allreduce's K2/#2160 restriction) — this composite path is
   // single-block by construction and has no block_idx to partition across.
-  auto core_num = GetRequiredKwarg<int>(call->kwargs_, "core_num", "pld.tensor.broadcast");
+  auto core_num = GetKwargOr<int>(call->kwargs_, "core_num", 1);
   CHECK_SPAN(core_num == 1, span)
       << "pld.tensor.broadcast core_num > 1 is supported only in a HOST orchestrator; "
          "InCore composite calls must use core_num=1";

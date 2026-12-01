@@ -1029,8 +1029,8 @@ def broadcast(
             (keyword-only). Must be a positive compile-time Python integer and
             may not exceed the configured backend's AIV core count. Defaults
             to 1 (the HOST multi-core path, mirroring allreduce). InCore
-            calls must keep this value at 1 and use an enclosing
-            :func:`pl.spmd` for multi-core execution.
+            calls must keep this value at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` view of ``target``.
@@ -1127,8 +1127,8 @@ def reduce_scatter(
             (keyword-only). Must be a positive compile-time Python integer and
             may not exceed the configured backend's AIV core count. Defaults
             to 1 (the HOST multi-core path, mirroring allreduce). InCore
-            calls must keep this value at 1 and use an enclosing
-            :func:`pl.spmd` for multi-core execution.
+            calls must keep this value at 1; an InCore collective inside a
+            multi-block :func:`pl.spmd` launch is rejected at compile time.
 
     Returns:
         The rebound :class:`pld.DistributedTensor` — rank r's row

@@ -144,8 +144,9 @@ rank-1 signal is valid only when `core_num == 1`, and a rank-2 signal needs a
 constant `signal_stride >= core_num` (a wider stride is accepted). They are
 submitted with `require_sync_start` and the same AIV capacity bound as mesh
 allreduce: an over-subscribed launch is rejected before it can be admitted and
-hang. InCore calls must keep `core_num == 1`; use an enclosing `pl.spmd` for
-InCore multi-core execution.
+hang. InCore calls must keep `core_num == 1`; an InCore collective inside a
+multi-block `pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
+Use the HOST `core_num` path or the managed CHIP/L2 rail for multi-core.
 
 Ring allreduce (`mode="ring"`) uses a rank-2 signal shaped
 `[2 * (NR - 1) + 1, NR]`, whose `shape[0]` must equal `2 * (NR - 1) + 1` when both

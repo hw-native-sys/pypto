@@ -202,6 +202,7 @@ class TestL3HostTensorBroadcastMulticore:
             pytest.param(2, 2, 1, 2, 0, id="p2-c2-idle-lane"),
             pytest.param(2, 4, 4127, 6, 1, id="p2-c4-wide-stride"),
             pytest.param(4, 2, 1041, 2, 2, id="p4-c2-multichunk"),
+            pytest.param(4, 2, 260, 2, 0, id="p4-c2-tail-260"),
         ],
     )
     def test_multicore_output_and_signal_lanes(
@@ -254,6 +255,7 @@ class TestL3HostTensorReduceScatterMulticore:
             pytest.param(2, 2, 1, 2, id="p2-c2-idle-lane"),
             pytest.param(2, 4, 4127, 6, id="p2-c4-wide-stride"),
             pytest.param(4, 2, 1041, 2, id="p4-c2-multichunk"),
+            pytest.param(4, 2, 260, 2, id="p4-c2-tail-260"),
         ],
     )
     def test_multicore_output_and_signal_lanes(

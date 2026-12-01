@@ -376,7 +376,9 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_broadcast, "builtin.tensor.broadcast") {
         {{"root_cpp", std::to_string(root)},
          {"dtype_cpp", Fp32TypeCpp(dtype)},
          {"launch_core_count_method",
-          pypto::backend::GetBackend()->GetHandler()->GetLaunchSpecCoreCountMethod()}});
+          pypto::backend::GetBackend()
+              ->RequireExtension<pypto::backend::AscendTargetSpec>()
+              .toolchain.launch_spec_core_count_method}});
   }
   EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
   return "";
@@ -407,7 +409,9 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_reduce_scatter, "builtin.tensor.reduce_sc
         {{"op_cpp", ReduceScatterOpCpp(reduce_op)},
          {"dtype_cpp", Fp32TypeCpp(dtype)},
          {"launch_core_count_method",
-          pypto::backend::GetBackend()->GetHandler()->GetLaunchSpecCoreCountMethod()}});
+          pypto::backend::GetBackend()
+              ->RequireExtension<pypto::backend::AscendTargetSpec>()
+              .toolchain.launch_spec_core_count_method}});
   }
   EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
   return "";

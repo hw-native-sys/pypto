@@ -83,9 +83,6 @@ namespace {
 // SIZE is unconstrained.
 static constexpr int64_t kTileCount = 256;
 static constexpr int kMaxSupportedRanks = 16;
-static constexpr int kTransferAlignmentBytes = 32;
-static_assert(kTransferAlignmentBytes % sizeof({{dtype_cpp}}) == 0,
-              "transfer alignment must be a whole number of elements");
 
 // UB addresses of the two tiles. 64KB apart, so they never overlap at any
 // supported tile width.
@@ -203,30 +200,23 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const int64_t remaining = row_elems - off;
     const int64_t chunk = remaining < kTileCount ? remaining : kTileCount;
     const int chunk_i = static_cast<int>(chunk);
-    const int transfer_chunk =
-        ((chunk_i * static_cast<int>(sizeof({{dtype_cpp}})) + kTransferAlignmentBytes - 1) /
-         kTransferAlignmentBytes) *
-        (kTransferAlignmentBytes / static_cast<int>(sizeof({{dtype_cpp}})));
-
-    RowSlice my_load_slice(my_row + off, RowShape(1, 1, 1, 1, transfer_chunk),
-                           RowStride(row_elems, row_elems, row_elems, row_elems, 1));
-    RowSlice my_store_slice(my_row + off, RowShape(1, 1, 1, 1, chunk),
-                            RowStride(row_elems, row_elems, row_elems, row_elems, 1));
+    RowSlice my_slice(my_row + off, RowShape(1, 1, 1, 1, chunk),
+                      RowStride(row_elems, row_elems, row_elems, row_elems, 1));
     DataTile acc(1, kTileCount);
     TASSIGN(acc, kAccTileAddr);
-    acc.SetValidShape(1, transfer_chunk);
+    acc.SetValidShape(1, chunk_i);
 
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    TLOAD(acc, my_load_slice);
+    TLOAD(acc, my_slice);
     set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
 
     for (int64_t peer = 0; peer < nranks; ++peer) {
       if (peer == my_rank) continue;
       DataTile recv(1, kTileCount);
       TASSIGN(recv, kRecvTileAddr);
-      recv.SetValidShape(1, transfer_chunk);
+      recv.SetValidShape(1, chunk_i);
       RowSlice peer_slice(CommRemotePtr(comm_ctx, my_row + off, peer),
-                          RowShape(1, 1, 1, 1, transfer_chunk),
+                          RowShape(1, 1, 1, 1, chunk),
                           RowStride(row_elems, row_elems, row_elems, row_elems, 1));
       wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
       TLOAD(recv, peer_slice);
@@ -240,8 +230,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    acc.SetValidShape(1, chunk_i);
-    TSTORE(my_store_slice, acc);
+    TSTORE(my_slice, acc);
     // Order this store ahead of the next tile's load of the same row.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     dcci((__gm__ void *)(my_row + off), cache_line_t::SINGLE_CACHE_LINE);

@@ -330,7 +330,7 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"root", root_value},
       {"dtype", target_type->dtype_},
   };
-  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num"));
+  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
   return MakeBuiltinCallWithAttrs("builtin.tensor.broadcast", call, call->args_, kwargs, device,
                                   std::move(attrs), {ArgDirection::InOut, ArgDirection::InOut});
 }
@@ -348,7 +348,7 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"op", op_value},
       {"dtype", target_type->dtype_},
   };
-  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num"));
+  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
   return MakeBuiltinCallWithAttrs("builtin.tensor.reduce_scatter", call, call->args_, kwargs, device,
                                   std::move(attrs), {ArgDirection::InOut, ArgDirection::InOut});
 }

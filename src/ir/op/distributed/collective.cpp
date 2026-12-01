@@ -306,7 +306,7 @@ TypePtr DeduceTensorBroadcastType(const std::vector<ExprPtr>& args,
   auto root_value = GetRequiredKwarg<int>(kwargs, "root", "pld.tensor.broadcast");
   CHECK(root_value >= 0) << "pld.tensor.broadcast root rank must be non-negative, got " << root_value;
 
-  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.broadcast");
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
   CHECK(core_num > 0) << "pld.tensor.broadcast core_num must be positive, got " << core_num;
 
   // Result type: same as target (in-place rebind — every rank's slot now
@@ -985,7 +985,7 @@ TypePtr DeduceTensorReduceScatterType(const std::vector<ExprPtr>& args,
   CHECK(op_value >= static_cast<int>(ReduceOp::kSum) && op_value <= static_cast<int>(ReduceOp::kProd))
       << "pld.tensor.reduce_scatter op must be ReduceOp.Sum, Max, Min, or Prod (got int " << op_value << ")";
 
-  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.reduce_scatter");
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
   CHECK(core_num > 0) << "pld.tensor.reduce_scatter core_num must be positive, got " << core_num;
 
   // Result type: same as target (in-place rebind — rank r's row now holds

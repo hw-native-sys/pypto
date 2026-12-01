@@ -1640,12 +1640,10 @@ def test_backend_materializes_broadcast_next_level_files(tmp_path):
         signature='"signature": [_D.INOUT, _D.INOUT]',
         kernel_snippet=(
             "kRoot = 0",
-            "kTransferAlignmentBytes = 32",
-            "transfer_chunk",
-            "stage_tile.SetValidShape(1, transfer_chunk)",
             "stage_tile.SetValidShape(1, chunk)",
-            "recv_tile.SetValidShape(1, transfer_chunk)",
             "recv_tile.SetValidShape(1, chunk)",
+            "TSTORE(target_g, stage_tile)",
+            "TSTORE(target_g, recv_tile)",
         ),
     )
 

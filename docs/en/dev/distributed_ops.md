@@ -847,7 +847,9 @@ reduce-scatter builtin (the HOST multi-core launch, mirroring allreduce). It
 must be a positive compile-time int no larger than the configured
 backend's AIV core count; the builtin is submitted with `require_sync_start`, so
 an over-subscribed launch is rejected instead of hanging. InCore calls must keep
-`core_num == 1`; use an enclosing `pl.spmd` for InCore multi-core execution.
+`core_num == 1`; an InCore collective inside a multi-block `pl.spmd` launch is
+rejected by `LowerCompositeOps` at compile time. Use the HOST `core_num` path or
+the managed CHIP/L2 rail for multi-core.
 
 The row is walked in UB-sized chunks of at most 16 KiB. A static, 32-byte-aligned
 `SIZE` that fits one chunk keeps the single-tile path (ready barrier, peer loop,

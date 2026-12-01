@@ -128,8 +128,9 @@ block-indexed 多核 launch。它们的 `core_num` 同样被转发：rank-1 sign
 `core_num == 1` 时有效；rank-2 signal 要求第二维是常量且
 `signal_stride >= core_num`（允许更宽的 stride）。它们与 mesh allreduce 一样以
 `require_sync_start` 提交，并受相同的 AIV 容量限制：超额的 launch 会在准入前被
-拒绝，而不是挂死。InCore 调用必须保持 `core_num == 1`；InCore 多核请使用外层
-`pl.spmd`。
+拒绝，而不是挂死。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd`
+launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。多核请使用
+HOST `core_num` 路径或 managed CHIP/L2 rail。
 
 Ring allreduce（`mode="ring"`）
 的 signal 为 rank-2，形状为 `[2 * (NR - 1) + 1, NR]`，其
