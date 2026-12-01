@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -2180,7 +2181,13 @@ void OpConversionRegistry::RegisterGatherOps() {
         // The native compare gather writes a mask, an index table and converted
         // thresholds. Reserve the complete workspace before memory planning.
         auto scratch_shape = src_tile->shape_;
-        if (const auto* handler = GetActiveBackendHandler(); handler && handler->RequiresLevel3TmpScratch()) {
+        const auto* context = PassContext::Current();
+        const auto* backend =
+            context
+                ? context->TryGetBackend()
+                : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+        const auto* spec = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+        if (spec && spec->toolchain.requires_level3_tmp_scratch) {
           const auto rows = As<ConstInt>(src_tile->shape_[0]);
           const auto cols = As<ConstInt>(src_tile->shape_[1]);
           const auto plan = rows && cols ? backend::PlanGatherCompareScratch(rows->value_, cols->value_,

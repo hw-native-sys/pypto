@@ -14,18 +14,33 @@
 #include <string>
 
 #include "pypto/backend/950/backend_950_handler.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_mx_spec.h"
+#include "pypto/backend/ascend/ascend_reg_spec.h"
+#include "pypto/backend/ascend/ascend_simt_spec.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/ir/program.h"
+#include "pypto/sync/resource_catalog.h"
 
 namespace pypto {
 namespace backend {
 
 Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950TargetSpec());
+  RegisterExtension(&GetAscend950L0Spec());
+  RegisterExtension(&GetAscend950CrossCoreSpec());
+  RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
+  RegisterExtension(&GetAscend950SimtSpec());
+  RegisterExtension(&GetAscend950RegSpec());
+  RegisterExtension(&GetAscend950UrmaSpec());
+  RegisterExtension(&GetAscend950MxSpec());
   // Operators are registered via REGISTER_BACKEND_OP macro
   // in backend_950_ops.cpp during static initialization
 }

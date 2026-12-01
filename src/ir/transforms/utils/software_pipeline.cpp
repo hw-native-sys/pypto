@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
@@ -230,9 +231,12 @@ class SoftwarePipelineMutator : public IRMutator {
     plan.start = *start;
     plan.step = *step;
     plan.dynamic_trips = !stop.has_value();
-    if (plan.dynamic_trips &&
-        !PassContext::Current()->GetBackendHandler()->SupportsRuntimeBoundLocalSoftwarePipeline()) {
-      return Decline(reason, "backend has not enabled runtime-bound local software pipelines");
+    if (plan.dynamic_trips) {
+      const auto* backend = PassContext::Current()->GetBackend();
+      const auto* swp = backend->GetExtension<backend::AscendLocalSoftwarePipelineSpec>();
+      if (!(swp && swp->supports_runtime_bound)) {
+        return Decline(reason, "backend has not enabled runtime-bound local software pipelines");
+      }
     }
     const auto max_stop = std::max(plan.start, scalar_bounds_.const_int_bound(op->stop_).max_value);
     const auto max_extent = max_stop - plan.start;

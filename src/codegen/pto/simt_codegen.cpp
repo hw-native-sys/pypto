@@ -16,7 +16,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_simt_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -347,7 +348,7 @@ void PTOCodegen::VisitStmt_(const ir::SimtScopeStmtPtr& scope) {
 }
 
 void PTOCodegen::VisitStmt_(const ir::SimtLaunchStmtPtr& launch) {
-  CHECK_SPAN(GetBackendHandler()->GetPtoTargetArch() == "a5", launch->span_)
+  CHECK_SPAN(backend_->GetExtension<backend::AscendSimtSpec>() != nullptr, launch->span_)
       << "SIMT lowering requires the A5 backend";
   const auto found = simt_functions_.find(launch->callee_->name_);
   INTERNAL_CHECK_SPAN(found != simt_functions_.end(), launch->span_)

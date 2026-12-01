@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_urma_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/logging.h"
@@ -30,7 +32,7 @@ constexpr char kSessionPtr[] = R"(!emitc.ptr<!emitc.opaque<"simpler::urma::UrmaS
 }  // namespace
 
 void PTOCodegen::EmitUrmaMakeSession(const ir::CallPtr& op) {
-  CHECK_SPAN(GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
+  CHECK_SPAN(backend_->GetExtension<backend::AscendUrmaSpec>() != nullptr, op->span_)
       << "pld.system.make_session requires the A5 backend";
   const auto storage = NewTemp();
   Emit(storage + R"( = "emitc.variable"() {value = #emitc.opaque<"">} : () -> )" + kSession);
@@ -94,9 +96,10 @@ void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) {
   const auto buffer = ir::AsTensorTypeLike((*scratch)->GetType());
   const auto extent =
       buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
-  CHECK_SPAN(extent && buffer->dtype_ == DataType::UINT8 &&
-                 extent->value_ >= GetBackendHandler()->GetUrmaScatterScratchBytes(),
-             op->span_)
+  const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
+  CHECK_SPAN(
+      urma && extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
+      op->span_)
       << "URMA Scatter descriptor scratch must cover every physical sender";
   Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + GetCommCtxSSAFor(src.get()) +
        ", " + GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) +

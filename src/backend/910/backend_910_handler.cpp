@@ -14,13 +14,15 @@
 #include <initializer_list>
 
 #include "pypto/backend/910/backend_910.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
-#include "pypto/core/logging.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
 #include "pypto/sync/resource_catalog.h"
-#include "src/backend/common/sync_resources.h"
+#include "src/backend/ascend/legacy_l0_cost_model.h"
 
 namespace pypto {
 namespace backend {
@@ -32,39 +34,17 @@ const Ascend910Handler& Ascend910Handler::Instance() {
   return instance;
 }
 
-/// Own the A2/A3 resource model independently of the process-global target.
 const sync::ResourceCatalog& Ascend910Handler::GetSyncResourceCatalog() const {
-  // PTOAS UnifiedSyncModel::ResourceModel uses K=0 for A3. Preserve that
-  // unavailable buffer-credit pool for PyPTO's combined a2a3 target.
-  static const auto catalog = MakeAscendSyncResourceCatalog(GetPtoTargetArch(), 0);
-  return catalog;
+  return GetAscend910SyncResourceCatalog();
 }
 
 ir::TileView Ascend910Handler::BuildCrossCoreTransferView(ir::MemorySpace dest_ms,
                                                           const ir::TileView& original_view) const {
-  // Ascend910 (a2a3): cross-core transfer goes through GM. All GM -> Mat
-  // transfers must be in NZ layout (hardware constraint), so Left / Right /
-  // Mat destinations all use NZ at the transfer boundary. The final
-  // Left/Right layout is later resolved by a Mat -> Left/Right move (MTE1).
-  //
-  // Vec destinations preserve the original Vec view: the GM-backed C2V pop
-  // materialises through an ND GlobalTensor on the consumer side and PTO-ISA
-  // only supports Vec loads for matching ND/DN/NZ layouts. Emitting an NZ Vec
-  // bridge tile would make the generated kernel invalid.
-  ir::TileView result = original_view;
-  switch (dest_ms) {
-    case ir::MemorySpace::Left:
-    case ir::MemorySpace::Right:
-    case ir::MemorySpace::Mat:
-      result.blayout = ir::TileLayout::col_major;
-      result.slayout = ir::TileLayout::row_major;
-      return result;
-    case ir::MemorySpace::Vec:
-      return original_view;
-    default:
-      INTERNAL_UNREACHABLE << "cross-core move destination must be Vec, Mat, Left, or Right, got "
-                           << static_cast<int>(dest_ms);
-  }
+  return BuildAscendCrossCoreTransferView(GetAscend910CrossCoreSpec(), dest_ms, original_view);
+}
+
+L0CostModel Ascend910Handler::GetL0CostModel() const {
+  return ToLegacyCostModel(GetAscend910L0Spec().cost_model);
 }
 
 // ISA Supported Conversions (pto-isa tcvt docs, a2a3 column). a2a3 uniquely

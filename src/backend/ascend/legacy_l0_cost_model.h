@@ -9,28 +9,27 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-/**
- * @file sync_resources.h
- * @brief Shared Ascend synchronization model construction for backend handlers.
- *
- * This private helper shares the event and signal rules of the supported Ascend
- * backends. Each concrete handler supplies its target and buffer-credit capacity
- * and owns the resulting catalog. Other architectures define their own models.
- */
+#ifndef SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_
+#define SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_
 
-#ifndef SRC_BACKEND_COMMON_SYNC_RESOURCES_H_
-#define SRC_BACKEND_COMMON_SYNC_RESOURCES_H_
-
-#include <cstdint>
-#include <string>
-
-#include "pypto/sync/resource_catalog.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/common/backend_handler.h"
 
 namespace pypto::backend {
 
-/// Construct validated Ascend resource facts; this helper retains no allocation state.
-sync::ResourceCatalog MakeAscendSyncResourceCatalog(std::string target, uint32_t buffer_credit_count);
+[[nodiscard]] inline L0CostModel ToLegacyCostModel(const AscendL0CostModel& model) {
+  return {model.bw_l0a,
+          model.bw_l0b,
+          model.bw_drain,
+          model.drain_fixed_cycles,
+          model.drain_row_cycles,
+          model.drain_penalty_cycles,
+          model.drain_c0_bytes,
+          model.mad_head_cycles,
+          model.mad_k_fractal_bytes,
+          model.mad_fp32_passes};
+}
 
 }  // namespace pypto::backend
 
-#endif  // SRC_BACKEND_COMMON_SYNC_RESOURCES_H_
+#endif  // SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_

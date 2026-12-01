@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -248,7 +249,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // A Mat/Vec-resident matmul reaches the chooser and therefore requires an
   // active backend. Preserve the historical fail-loud behavior here; the
   // explicit-L0 diagnostic above is optional when capacity is unavailable.
-  const auto* handler = ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
+  const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
+  const auto* handler = backend->GetHandler();
   INTERNAL_CHECK(handler) << "Internal error: BackendHandler is null";
   if (is_bias && bias_tile->GetMemorySpace() == MemorySpace::Mat &&
       !handler->SupportsMatToBiasMove(bias_tile->dtype_, out_tile->dtype_)) {
@@ -276,7 +278,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.l0a_bytes = static_cast<uint32_t>(l0a_bytes);
   cfg.l0b_bytes = static_cast<uint32_t>(l0b_bytes);
   cfg.l0c_bytes = static_cast<uint32_t>(l0c_bytes);
-  const auto cost_model = handler->GetL0CostModel();
+  const auto& l0 = backend->RequireExtension<backend::AscendL0Spec>();
+  const auto& cost_model = l0.cost_model;
   cfg.bw_a = cost_model.bw_l0a;
   cfg.bw_b = cost_model.bw_l0b;
   cfg.bw_drain = cost_model.bw_drain;
@@ -290,10 +293,10 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.bytes_a = bytes_a;
   cfg.bytes_b = bytes_b;
   cfg.bytes_c = bytes_c;
-  cfg.align_m = handler->GetL0FractalAlignment();
-  cfg.align_n = handler->GetL0FractalAlignment();
-  cfg.align_k = handler->GetL0FractalAlignment();
-  cfg.l0c_align_m = handler->GetL0cMAlignment(out_tile->dtype_);
+  cfg.align_m = l0.fractal_alignment;
+  cfg.align_n = l0.fractal_alignment;
+  cfg.align_k = l0.fractal_alignment;
+  cfg.l0c_align_m = l0.GetL0cMAlignment(out_tile->dtype_);
   // Extracts/moves materialize the implicit Left/Right layouts, even when
   // the input lives in Mat or Vec. Their packed K axes are dtype-dependent:
   // INT8 requires 32 elements, not the backend's generic 16-element grid.
@@ -328,7 +331,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     INTERNAL_CHECK_SPAN(bias_bytes > 0, assign->span_)
         << "Internal error: backend reports a zero-byte bias table";
     const uint64_t max_bias_n = bias_bytes / bytes_c;
-    if (max_bias_n < static_cast<uint64_t>(handler->GetMinL0TileDim())) {
+    if (max_bias_n < static_cast<uint64_t>(l0.min_l0_tile_dim)) {
       hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-011",
                          "tile.matmul_bias: the backend bias table cannot hold one minimum-width "
                          "accumulator-typed bias tile; left untouched",
@@ -357,9 +360,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     cfg.box_align_m = static_cast<int>(output_box_alignment->rows);
     cfg.box_align_n = static_cast<int>(output_box_alignment->cols);
   }
-  cfg.min_m = handler->GetMinL0TileDim();
-  cfg.min_n = handler->GetMinL0TileDim();
-  cfg.min_k = std::max(handler->GetMinL0TileDim(), cfg.align_k);
+  cfg.min_m = l0.min_l0_tile_dim;
+  cfg.min_n = l0.min_l0_tile_dim;
+  cfg.min_k = std::max(l0.min_l0_tile_dim, cfg.align_k);
   if (is_bias) {
     cfg.min_m = std::max(cfg.min_m, cfg.align_m);
     cfg.min_n = std::max(cfg.min_n, cfg.align_n);

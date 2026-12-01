@@ -20,8 +20,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -461,7 +463,9 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
         << "Direct Buffer IR codegen currently supports only scalar and ordinary GM tensor parameters; "
            "the device buffer-parameter ABI is not yet implemented";
   }
-  BufferEmissionPreflight preflight(func, GetBackendHandler()->GetPtoTargetArch() == "a2a3");
+  const auto* buffer_ir = backend_->GetExtension<backend::AscendBufferIrSpec>();
+  BufferEmissionPreflight preflight(func,
+                                    buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, {});
@@ -694,7 +698,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
     Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
          BufferInsOutsClause(inputs, call->args_[2]) +
-         FormatMatmulTf32Attr(call, GetBackendHandler()->GetPtoTargetArch()));
+         FormatMatmulTf32Attr(
+             call, backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch));
   } else if (ir::IsOp(call, "buffer.extract")) {
     const std::string row = EmitArithOperand(call->args_[1], "index");
     const std::string col = EmitArithOperand(call->args_[2], "index");

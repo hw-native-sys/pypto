@@ -21,9 +21,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -737,12 +737,12 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
   }
   BufferKernelSupport support(function);
   const auto* context = PassContext::Current();
-  support.supported =
-      !device_helper && (!context || context->GetEnableBufferIR()) && backend::BackendConfig::IsConfigured();
-  if (support.supported) {
-    const auto arch = backend::BackendConfig::GetBackend()->GetHandler()->GetPtoTargetArch();
-    support.supported = arch == "a2a3";
-  }
+  const auto* backend =
+      context ? context->TryGetBackend()
+              : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  const auto* buffer_ir = backend ? backend->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
+  support.supported = !device_helper && (!context || context->GetEnableBufferIR()) && buffer_ir != nullptr &&
+                      buffer_ir->supports_selection;
   for (const auto& param : function->params_) {
     // Device Tile parameters still require a separate helper ABI.
     if (!As<TensorType>(param->GetType()) && !As<ScalarType>(param->GetType())) support.supported = false;

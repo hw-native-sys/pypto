@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
@@ -33,6 +34,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/hardware_loop_analysis.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -78,8 +80,11 @@ class RegionChecker : public IRVisitor {
       if (final_ && function_->func_type_ != FunctionType::AIV && function_->func_type_ != FunctionType::VF) {
         Error("RegScope final placement requires AIV after ExpandMixedKernel", op->span_);
       }
-      if (backend::BackendConfig::IsConfigured() &&
-          backend::BackendConfig::GetBackendType() != backend::BackendType::Ascend950) {
+      const auto* context = PassContext::Current();
+      const auto* backend =
+          context ? context->TryGetBackend()
+                  : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+      if (backend && backend->GetExtension<backend::AscendRegSpec>() == nullptr) {
         Error("RegScope requires an A5 (Ascend950) target", op->span_);
       }
     }

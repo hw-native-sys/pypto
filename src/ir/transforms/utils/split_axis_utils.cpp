@@ -27,7 +27,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -627,7 +628,10 @@ CallPtr RebuildCallWithSplit(const CallPtr& call, int split_code) {
   }
   // Standalone split lowering has already assigned the matching AIV's box bands.
   if (split_code == kSplitUpDown && IsOp(call, "tile.tpush_to_aiv") && !call->HasKwarg("lane_stride") &&
-      PassContext::Current()->GetBackendHandler()->SplitsCubeToVectorTransportInHardware()) {
+      PassContext::Current()
+          ->GetBackend()
+          ->RequireExtension<backend::AscendCrossCoreSpec>()
+          .splits_cube_to_vector_transport_in_hardware) {
     if (auto stride = cross_core_pipe::GetA5C2VRowTailBoxStride(call->args_[0]->GetType())) {
       new_kwargs.emplace_back("lane_stride", *stride);
     }

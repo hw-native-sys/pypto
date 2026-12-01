@@ -20,7 +20,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
@@ -310,18 +311,13 @@ class TileInnermostDimVerifier : public PropertyVerifier {
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
 
-    // Backend thresholds come from the active PassContext per the
-    // `pass-context-config` rule. With no context (e.g. a verifier run in
-    // isolation), there is no backend to consult — silently skip rather
-    // than emit advice that may be wrong for the real target.
-    // GetBackendHandler() is documented as non-null (throws ValueError if
-    // the backend type has not been configured), so no null-check is needed.
-    const auto* ctx = PassContext::Current();
-    if (ctx == nullptr) return;
-    const auto* handler = ctx->GetBackendHandler();
+    const auto* context = PassContext::Current();
+    const auto* backend = context ? context->TryGetBackend() : nullptr;
+    const auto* spec = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+    if (spec == nullptr) return;
 
-    TileInnermostDimVisitor visitor(diagnostics, handler->GetRecommendedInnermostDimBytes(),
-                                    handler->GetL2CacheLineBytes(), handler->GetPtoTargetArch());
+    TileInnermostDimVisitor visitor(diagnostics, spec->memory.recommended_innermost_dim_bytes,
+                                    spec->memory.l2_cache_line_bytes, spec->toolchain.pto_target_arch);
 
     for (const auto& [global_var, func] : program->functions_) {
       (void)global_var;

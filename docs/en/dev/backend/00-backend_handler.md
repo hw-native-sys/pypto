@@ -27,6 +27,48 @@ registered op rule. The `check-backend-boundaries` hook enforces the freeze,
 the common backend include boundary, and the exact per-file count of
 remaining direct target checks.
 
+## Choosing where a backend contract belongs
+
+1. Put rules for an individual operator in `BackendOpInfo`, alongside its registration.
+2. Give an optional feature or a domain subsystem its own read-only extension.
+   Register optional features only on the targets that implement them.
+3. Gate an entire lowering pass in `PopulateLoweringPasses`.
+4. Reserve `AscendTargetSpec` for core target identity. Its three parts are
+   `toolchain`, `kernel_abi`, and `memory`. Keep domain-specific workarounds with
+   their subsystem so the target spec never needs a general `quirks` field.
+
+## Ascend extensions
+
+Both targets register the following contracts in `backend/ascend/`.
+
+- `AscendTargetSpec::toolchain` describes PTOAS invocation, the simulator and
+  launch API, explicit level-3 temporary scratch, and the precision selector.
+  `kernel_abi` owns the wrapper and lane-dispatch contract, including the runtime
+  subblock bridge and no-split dual-AIV dispatch. `memory` supplies GM access
+  granularity, L2 cache line size, and the innermost-dimension hint threshold.
+- `AscendL0Spec` supplies cube tiling constraints, accumulator alignment,
+  Mat scratch precision, and the calibrated `AscendL0CostModel`. The tile
+  chooser and physical allocator use the same L0C alignment rule.
+- `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
+  Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
+  and consumer-ring planners take this spec explicitly.
+- `sync::ResourceCatalog` supplies event, signal, and buffer-credit pools.
+  `sync::FindResourceCatalog(target)` looks up the catalog by its target name
+  across `GetBuiltInBackends()`, independently of the configured backend.
+
+For optional features, test `GetExtension<T>()` before reading the contract.
+A null result means the target does not support that feature.
+
+- **910** registers `AscendBufferIrSpec` for Buffer IR selection, conversion,
+  and indexed operations, and `AscendLocalSoftwarePipelineSpec` for runtime-bound loops.
+- **950** registers `AscendSimtSpec` for block dimensions, thread limits, and
+  register tiers, `AscendRegSpec` for RegScope, VF, and legal register types,
+  `AscendUrmaSpec` for descriptor scratch, and `AscendMxSpec` for scale addressing.
+
+The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.
+`PassContext::GetHardwareLoopProfile()` returns its profile when registered.
+Both built-in targets currently use the default unsupported profile.
+
 ## Ascend kernel ABI
 
 `AscendTargetSpec` holds the PTOAS target and flags, simulator platform,
@@ -170,9 +212,8 @@ cost-model parameters remain separate from capacity.
 3. Override `Backend<Arch>::GetHandler()` to return your handler singleton.
 4. Append the new backend to `BackendType` and to the factory switch in
    `src/backend/common/backend.cpp` (`GetBackendInstance` and
-   `BackendTypeToString`). Also add it to the backend list used by
-   `FindResourceCatalog` in `src/backend/common/sync_resources.cpp`, so target-string
-   queries reach the new handler's synchronization catalog.
+   `BackendTypeToString`). Include it in `GetBuiltInBackends()` in the same file and
+   register its `sync::ResourceCatalog` to enable target-name lookup.
 
 Validate with
 `tests/ut/backend/test_backend_handler.py` plus the regression tests in

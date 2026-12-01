@@ -23,9 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -57,7 +57,7 @@ namespace {
 std::string TargetArch() {
   const auto* context = PassContext::Current();
   const auto* target = context ? context->GetBackend() : backend::GetBackend();
-  return target->GetHandler()->GetPtoTargetArch();
+  return target->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch;
 }
 
 std::vector<int> BlockDims(const SimtLaunchStmtPtr& launch) {

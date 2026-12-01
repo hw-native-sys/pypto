@@ -16,6 +16,9 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
@@ -49,30 +52,54 @@ class Ascend910Handler : public BackendHandler {
   [[nodiscard]] std::vector<std::string> GetExtraPtoasFlags() const override {
     return GetAscend910TargetSpec().toolchain.extra_ptoas_flags;
   }
-  [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override { return false; }
+  [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override {
+    return GetAscend910TargetSpec().toolchain.honors_high_precision_algorithm;
+  }
 
-  [[nodiscard]] bool RequiresGMPipeBuffer() const override { return true; }
-  [[nodiscard]] bool SupportsRuntimeBoundLocalSoftwarePipeline() const override { return true; }
-  [[nodiscard]] bool SupportsLocalPipeDepth() const override { return true; }
-  [[nodiscard]] bool RequiresSplitLoadTpopWorkaround() const override { return true; }
+  [[nodiscard]] bool RequiresGMPipeBuffer() const override {
+    return GetAscend910CrossCoreSpec().requires_gm_pipe_buffer;
+  }
+  [[nodiscard]] bool SupportsRuntimeBoundLocalSoftwarePipeline() const override {
+    return GetAscend910LocalSoftwarePipelineSpec().supports_runtime_bound;
+  }
+  [[nodiscard]] bool SupportsC2VFixpipeEpilogue() const override {
+    return GetAscend910CrossCoreSpec().supports_c2v_fixpipe_epilogue;
+  }
+  [[nodiscard]] int GetC2VConsumerRingSlotCount(int slot_num, int local_slot_num) const override {
+    return GetAscendC2VConsumerRingSlotCount(GetAscend910CrossCoreSpec(), slot_num, local_slot_num);
+  }
+  [[nodiscard]] bool SupportsLocalPipeDepth() const override {
+    return GetAscend910CrossCoreSpec().supports_local_pipe_depth;
+  }
+  [[nodiscard]] bool RequiresSplitLoadTpopWorkaround() const override {
+    return GetAscend910CrossCoreSpec().requires_split_load_tpop_workaround;
+  }
 
   // A2/A3 has no int32 ordering compare; pto-isa substitutes an equality
   // mask instead of failing (pto-isa issue #321).
   [[nodiscard]] bool SupportsOrderingCompareDataType(const DataType& src_dtype) const override {
     return src_dtype != DataType::INT32;
   }
-  [[nodiscard]] bool RequiresLevel3TmpScratch() const override { return true; }
+  [[nodiscard]] bool RequiresLevel3TmpScratch() const override {
+    return GetAscend910TargetSpec().toolchain.requires_level3_tmp_scratch;
+  }
 
-  [[nodiscard]] bool RequiresVtoCFractalAdapt() const override { return false; }
+  [[nodiscard]] bool RequiresVtoCFractalAdapt() const override {
+    return GetAscend910CrossCoreSpec().requires_vto_c_fractal_adapt;
+  }
   [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override {
     return GetAscend910TargetSpec().kernel_abi.requires_runtime_subblock_bridge;
   }
   [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override {
     return GetAscend910TargetSpec().kernel_abi.requires_no_split_dual_aiv_dispatch;
   }
-  [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override { return false; }
+  [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override {
+    return GetAscend910CrossCoreSpec().splits_cube_to_vector_transport_in_hardware;
+  }
   // A2/A3 offset Acc->Mat tinsert requires f32->bf16/f16 (cannot keep f32).
-  [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override { return true; }
+  [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override {
+    return GetAscend910L0Spec().requires_low_precision_mat_scratch;
+  }
   // A2/A3 has no packed fp4 load/store ABI; reject the whole FP4 family.
   [[nodiscard]] bool SupportsIncoreDataType(const DataType& dtype) const override {
     return dtype.GetBit() != 4 && !dtype.IsPackedFp4();
@@ -120,9 +147,15 @@ class Ascend910Handler : public BackendHandler {
   /// (ISA Supported Conversions, pto-isa tcvt docs).
   [[nodiscard]] const TcvtAdjacency& GetTcvtAdjacency() const override;
 
-  [[nodiscard]] uint32_t GetGmAccessGranularityBytes() const override { return 512; }
-  [[nodiscard]] uint32_t GetL2CacheLineBytes() const override { return 512; }
-  [[nodiscard]] uint32_t GetRecommendedInnermostDimBytes() const override { return 512; }
+  [[nodiscard]] uint32_t GetGmAccessGranularityBytes() const override {
+    return GetAscend910TargetSpec().memory.gm_access_granularity_bytes;
+  }
+  [[nodiscard]] uint32_t GetL2CacheLineBytes() const override {
+    return GetAscend910TargetSpec().memory.l2_cache_line_bytes;
+  }
+  [[nodiscard]] uint32_t GetRecommendedInnermostDimBytes() const override {
+    return GetAscend910TargetSpec().memory.recommended_innermost_dim_bytes;
+  }
 
   [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype,
                                            const DataType& bias_dtype) const override {
@@ -130,9 +163,13 @@ class Ascend910Handler : public BackendHandler {
            (bias_dtype == DataType::FP32 &&
             (source_dtype == DataType::FP32 || source_dtype == DataType::FP16));
   }
+
+  [[nodiscard]] int GetL0FractalAlignment() const override { return GetAscend910L0Spec().fractal_alignment; }
   [[nodiscard]] int GetL0cMAlignment(const DataType& accumulator_dtype) const override {
-    return accumulator_dtype == DataType::INT32 ? 32 : GetL0FractalAlignment();
+    return GetAscend910L0Spec().GetL0cMAlignment(accumulator_dtype);
   }
+  [[nodiscard]] int GetMinL0TileDim() const override { return GetAscend910L0Spec().min_l0_tile_dim; }
+  [[nodiscard]] L0CostModel GetL0CostModel() const override;
 
  private:
   Ascend910Handler();

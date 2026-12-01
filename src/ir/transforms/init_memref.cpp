@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -406,9 +407,9 @@ struct PtoScratchSpec {
 /// for them. `tile.col_sum` / `tile.row_expand_add` likewise keep caller tmp.
 class MaterializePtoScratchMutator : public IRMutator {
  public:
-  explicit MaterializePtoScratchMutator(const backend::Backend* target,
-                                        const StmtPtr& addressless_body = nullptr)
-      : backend_(target), materialize_a2a3_scratch_(target->GetHandler()->RequiresLevel3TmpScratch()) {
+  MaterializePtoScratchMutator(const backend::Backend* target, bool requires_level3_tmp_scratch,
+                               const StmtPtr& addressless_body = nullptr)
+      : backend_(target), requires_level3_tmp_scratch_(requires_level3_tmp_scratch) {
     if (addressless_body) private_scratch_.emplace(addressless_body);
   }
 
@@ -460,7 +461,7 @@ class MaterializePtoScratchMutator : public IRMutator {
       return PtoScratchSpec{MakeStaticShape(workspace->shape_, span), DataType::UINT8, "gather", 2};
     }
     if (IsOp(call, "tile.ci") && call->args_.size() == 2) {
-      if (!materialize_a2a3_scratch_) return std::nullopt;
+      if (!requires_level3_tmp_scratch_) return std::nullopt;
       auto result_type = As<TileType>(call->GetType());
       INTERNAL_CHECK_SPAN(result_type, span) << "tile.ci result must be TileType before InitMemRef";
       // PTOAS v0.60 level3 TCI tmp width: 192 FP32 cols for 32-bit dst, 448 for 16-bit dst.
@@ -502,7 +503,7 @@ class MaterializePtoScratchMutator : public IRMutator {
 
   const backend::Backend* backend_;
   std::optional<PrivateScratchAnalysis> private_scratch_;
-  bool materialize_a2a3_scratch_ = false;
+  bool requires_level3_tmp_scratch_ = false;
   std::size_t scratch_counter_ = 0;
 };
 
@@ -1327,16 +1328,18 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     target = ctx ? ctx->GetBackend() : backend::GetBackend();
   }
   const auto* handler = target ? target->GetHandler() : nullptr;
+  const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
+  const bool requires_level3_tmp_scratch = spec && spec->toolchain.requires_level3_tmp_scratch;
 
   // PTOAS level2 owns implicit-tmp materialization as part of PlanMemory. PyPTO
   // and DSA-RP instead emit fixed addresses and invoke level3. CI/TCVT scratch
   // requirements come from the backend, while TSORT32 scratch is level-driven.
   const auto planner = GetFunctionMemoryPlanner(func);
-  if (handler != nullptr && (planner == MemoryPlanner::PyPTO || planner == MemoryPlanner::DsaRP)) {
-    MaterializePtoScratchMutator materializer(target);
+  if (target != nullptr && (planner == MemoryPlanner::PyPTO || planner == MemoryPlanner::DsaRP)) {
+    MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch);
     normalized_func = materializer.VisitFunction(normalized_func);
-  } else if (handler != nullptr && planner == MemoryPlanner::PtoAS && handler->RequiresLevel3TmpScratch()) {
-    MaterializePtoScratchMutator materializer(target, normalized_func->body_);
+  } else if (planner == MemoryPlanner::PtoAS && requires_level3_tmp_scratch) {
+    MaterializePtoScratchMutator materializer(target, requires_level3_tmp_scratch, normalized_func->body_);
     normalized_func = materializer.VisitFunction(normalized_func);
   }
 

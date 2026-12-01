@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <unordered_map>
 
+#include "pypto/backend/ascend/ascend_simt_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
@@ -73,11 +74,10 @@ SimtAccessSummary AnalyzeSimtAccess(const FunctionPtr& function) {
 SimtResources InferSimtResources(const SimtLaunchStmtPtr& launch) {
   CHECK(launch) << "Expected a SimtLaunchStmt";
   auto* context = PassContext::Current();
-  const auto* handler =
-      context ? context->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-  CHECK(handler) << "SIMT resource inference requires a configured target";
-  const auto limits = handler->GetSimtLimits();
-  CHECK(limits) << "SIMT launch is unsupported by this target";
+  const auto* backend = context ? context->GetBackend() : backend::BackendConfig::GetBackend();
+  CHECK(backend) << "SIMT resource inference requires a configured target";
+  const auto* limits = backend->GetExtension<backend::AscendSimtSpec>();
+  CHECK(limits != nullptr) << "SIMT launch is unsupported by this target";
   int64_t threads = 1;
   for (size_t i = 0; i < launch->block_dims_.size(); ++i) {
     const auto value = As<ConstInt>(launch->block_dims_[i]);

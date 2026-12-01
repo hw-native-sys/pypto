@@ -25,6 +25,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/program.h"
@@ -394,8 +395,9 @@ const backend::BackendHandler* PassContext::GetBackendHandler() const {
 }
 
 HardwareLoopProfile PassContext::GetHardwareLoopProfile() const {
-  if (!backend::BackendConfig::IsConfigured()) return {};
-  return GetBackendHandler()->GetHardwareLoopProfile();
+  const auto* backend = TryGetBackend();
+  const auto* cap = backend ? backend->GetExtension<backend::HardwareLoopCapability>() : nullptr;
+  return cap ? cap->profile : HardwareLoopProfile{};
 }
 
 }  // namespace ir

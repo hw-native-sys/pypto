@@ -14,18 +14,29 @@
 #include <string>
 
 #include "pypto/backend/910/backend_910_handler.h"
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
+#include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/ir/program.h"
+#include "pypto/sync/resource_catalog.h"
 
 namespace pypto {
 namespace backend {
 
 Backend910::Backend910() : Backend(Create910SoC()) {
   RegisterExtension(&GetAscend910TargetSpec());
+  RegisterExtension(&GetAscend910L0Spec());
+  RegisterExtension(&GetAscend910CrossCoreSpec());
+  RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());
+  RegisterExtension(&GetAscend910BufferIrSpec());
+  RegisterExtension(&GetAscend910LocalSoftwarePipelineSpec());
   // Operators are registered via REGISTER_BACKEND_OP macro
   // in backend_910_ops.cpp during static initialization
 }

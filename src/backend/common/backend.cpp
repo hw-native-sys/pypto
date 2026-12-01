@@ -50,6 +50,11 @@
 namespace pypto {
 namespace backend {
 
+const std::vector<const Backend*>& GetBuiltInBackends() {
+  static const std::vector<const Backend*> backends{&Backend910::Instance(), &Backend950::Instance()};
+  return backends;
+}
+
 const Backend* GetBackendInstance(BackendType type) {
   switch (type) {
     case BackendType::Ascend910:

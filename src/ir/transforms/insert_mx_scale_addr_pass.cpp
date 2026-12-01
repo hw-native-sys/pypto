@@ -29,9 +29,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_mx_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -258,11 +259,11 @@ class MxScaleAddrInserter : public IRMutator {
 
     if (backend::BackendConfig::IsConfigured()) {
       const auto* pass_context = PassContext::Current();
-      const auto* handler = pass_context ? pass_context->GetBackendHandler()
-                                         : backend::BackendConfig::GetBackend()->GetHandler();
-      CHECK_SPAN(handler->GetPtoTargetArch() == "a5", call->span_)
+      const auto* backend = pass_context ? pass_context->GetBackend() : backend::BackendConfig::GetBackend();
+      const auto* target = backend->GetExtension<backend::AscendTargetSpec>();
+      CHECK_SPAN(backend->GetExtension<backend::AscendMxSpec>() != nullptr, call->span_)
           << call->op_->name_ << " is only supported on the Ascend950 ('a5') backend, but got '"
-          << handler->GetPtoTargetArch() << "'";
+          << (target ? target->toolchain.pto_target_arch : backend->GetTypeName()) << "'";
     }
 
     std::vector<ExprPtr> new_args = call->args_;
