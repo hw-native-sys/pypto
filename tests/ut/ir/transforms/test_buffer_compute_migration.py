@@ -23,6 +23,10 @@ from pypto.pypto_core import codegen
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
+_NATIVE_PLANNER_GROUPS = (
+    pytest.param((passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP), id="addressed"),
+    pytest.param((passes.MemoryPlanner.PTOAS,), id="ptoas"),
+)
 _ROWS = (("min", "add"), ("prod", "mul"), ("sum", "max"), ("max", "min"))
 
 # STs exercise the related compute paths on device. Retain the isolated
@@ -65,13 +69,25 @@ def _require_native():
         pytest.skip("PTOAS is not available")
 
 
-def _assemble(tmp_path, text, planner, enabled=True, arch="a2"):
-    source = tmp_path / f"{'buffer' if enabled else 'tile'}.pto"
-    source.write_text(text)
-    output = source.with_suffix(".cpp")
-    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
-    _run_ptoas(str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}"])
-    assert output.is_file()
+def _assemble_distinct(tmp_path, artifacts, *, arch="a2"):
+    """Assemble each distinct source and flag set, not each planner name.
+
+    The two addressed planners can emit identical slots for these kernels.
+    Lower under *both* planners; if their bytes differ, exercise both assembler
+    paths. PTOAS-managed allocation has a distinct compilation level.
+    """
+    outputs = {}
+    for index, (planner, enabled, text) in enumerate(artifacts):
+        level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+        flags = (f"--pto-arch={arch}", f"--pto-level={level}")
+        key = (text, flags)
+        if key not in outputs:
+            source = tmp_path / f"{index}-{'buffer' if enabled else 'tile'}.pto"
+            source.write_text(text)
+            output = source.with_suffix(".cpp")
+            _run_ptoas(str(source), str(output), list(flags))
+            outputs[key] = output
+        assert outputs[key].is_file()
 
 
 def _row_program(reduction, broadcast, valid=(16, 64), dtype="FP32", extra_scratch=False):
@@ -134,20 +150,23 @@ def test_default_row_compute_matches_tile_and_buffer(
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 @pytest.mark.parametrize("reduction,broadcast", _ROWS)
-def test_native_row_compute(tmp_path, planner, valid, reduction, broadcast, compute_mlir_cache):
+def test_native_row_compute(tmp_path, planners, valid, reduction, broadcast, compute_mlir_cache):
     _require_native()
-    for enabled in (False, True):
-        key = ("row", planner, valid, reduction, broadcast, enabled)
-        text = _cached_emit(
-            compute_mlir_cache,
-            key,
-            planner,
-            lambda: _roundtrip(_lower(_row_program(reduction, broadcast, valid), planner, enabled)),
-        )
-        _assemble(tmp_path, text, planner, enabled)
+    artifacts = []
+    for planner in planners:
+        for enabled in (False, True):
+            key = ("row", planner, valid, reduction, broadcast, enabled)
+            text = _cached_emit(
+                compute_mlir_cache,
+                key,
+                planner,
+                lambda: _roundtrip(_lower(_row_program(reduction, broadcast, valid), planner, enabled)),
+            )
+            artifacts.append((planner, enabled, text))
+    _assemble_distinct(tmp_path, artifacts)
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -237,24 +256,27 @@ def test_default_column_compute_matches_tile_and_buffer(
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 @pytest.mark.parametrize("reduction,broadcast", _COLUMNS)
 @pytest.mark.parametrize("preserve", [False, True])
-def test_native_column_compute(tmp_path, planner, valid, reduction, broadcast, preserve, compute_mlir_cache):
+def test_native_column_compute(tmp_path, planners, valid, reduction, broadcast, preserve, compute_mlir_cache):
     """Native placement differs when the isolated source is live or dead."""
     _require_native()
-    for enabled in (False, True):
-        key = ("column", planner, valid, reduction, broadcast, preserve, enabled)
-        text = _cached_emit(
-            compute_mlir_cache,
-            key,
-            planner,
-            lambda: _roundtrip(
-                _lower(_column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled)
-            ),
-        )
-        _assemble(tmp_path, text, planner, enabled)
+    artifacts = []
+    for planner in planners:
+        for enabled in (False, True):
+            key = ("column", planner, valid, reduction, broadcast, preserve, enabled)
+            text = _cached_emit(
+                compute_mlir_cache,
+                key,
+                planner,
+                lambda: _roundtrip(
+                    _lower(_column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled)
+                ),
+            )
+            artifacts.append((planner, enabled, text))
+    _assemble_distinct(tmp_path, artifacts)
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -315,19 +337,22 @@ def test_default_transpose_reuses_planned_scratch_and_preserves_input(planner, s
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
 @pytest.mark.parametrize("shape", [(16, 32), (32, 64), (24, 40)])
-def test_native_transpose_compute(tmp_path, planner, shape, compute_mlir_cache):
+def test_native_transpose_compute(tmp_path, planners, shape, compute_mlir_cache):
     _require_native()
-    for enabled in (False, True):
-        key = ("transpose", planner, shape, enabled)
-        text = _cached_emit(
-            compute_mlir_cache,
-            key,
-            planner,
-            lambda: _roundtrip(_lower(_transpose_program(shape), planner, enabled)),
-        )
-        _assemble(tmp_path, text, planner, enabled)
+    artifacts = []
+    for planner in planners:
+        for enabled in (False, True):
+            key = ("transpose", planner, shape, enabled)
+            text = _cached_emit(
+                compute_mlir_cache,
+                key,
+                planner,
+                lambda: _roundtrip(_lower(_transpose_program(shape), planner, enabled)),
+            )
+            artifacts.append((planner, enabled, text))
+    _assemble_distinct(tmp_path, artifacts)
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -385,18 +410,21 @@ def test_explicit_a5_compute_keeps_default_boundary(
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("kind,operation", _A5_COMPUTE)
-@pytest.mark.parametrize("planner", _PLANNERS)
-def test_native_explicit_a5_compute(tmp_path, ascend_backend, kind, operation, planner, compute_mlir_cache):
+@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
+def test_native_explicit_a5_compute(tmp_path, ascend_backend, kind, operation, planners, compute_mlir_cache):
     _require_native()
     assert ascend_backend == BackendType.Ascend950
-    key = ("a5", kind, operation, planner)
-    text = _cached_emit(
-        compute_mlir_cache,
-        key,
-        planner,
-        lambda: _explicit_buffer(_a5_compute_program(kind, operation), planner),
-    )
-    _assemble(tmp_path, text, planner, arch="a5")
+    artifacts = []
+    for planner in planners:
+        key = ("a5", kind, operation, planner)
+        text = _cached_emit(
+            compute_mlir_cache,
+            key,
+            planner,
+            lambda: _explicit_buffer(_a5_compute_program(kind, operation), planner),
+        )
+        artifacts.append((planner, True, text))
+    _assemble_distinct(tmp_path, artifacts, arch="a5")
 
 
 def _column_reduction_program(reduction, valid):
@@ -441,20 +469,23 @@ def test_column_reduction_dead_source_uses_disjoint_destination(
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
 @pytest.mark.parametrize("reduction", ["sum", "max", "min", "prod"])
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
-def test_native_column_reduction_dead_source(tmp_path, reduction, valid, planner, compute_mlir_cache):
+def test_native_column_reduction_dead_source(tmp_path, reduction, valid, planners, compute_mlir_cache):
     """Cover the reduction-only allocation path not exercised by the live-source ST."""
     _require_native()
-    key = ("dead-source", reduction, valid, planner)
-    text = _cached_emit(
-        compute_mlir_cache,
-        key,
-        planner,
-        lambda: _lower(_column_reduction_program(reduction, valid), planner, True),
-    )
-    _assemble(tmp_path, text, planner)
+    artifacts = []
+    for planner in planners:
+        key = ("dead-source", reduction, valid, planner)
+        text = _cached_emit(
+            compute_mlir_cache,
+            key,
+            planner,
+            lambda: _lower(_column_reduction_program(reduction, valid), planner, True),
+        )
+        artifacts.append((planner, True, text))
+    _assemble_distinct(tmp_path, artifacts)
 
 
 if __name__ == "__main__":

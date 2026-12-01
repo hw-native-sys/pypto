@@ -69,7 +69,12 @@ def _specialize(entry, *args):
 
 def _generate_external_config(entry, args, tmp_path: Path):
     """Specialize an all-external JIT graph and return its manifest and IR."""
-    program = pl.parse(_specialize(entry, *args))
+    return _generate_external_config_from_source(_specialize(entry, *args), tmp_path)
+
+
+def _generate_external_config_from_source(source, tmp_path: Path):
+    """Lower and generate an already specialized external graph."""
+    program = pl.parse(source)
     assert isinstance(program, ir.Program)
     after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
     files = generate(after, str(tmp_path / "codegen"), skip_ptoas=True)
@@ -469,20 +474,14 @@ def test_extern_tuple_value_is_rejected_without_changing_its_contract(tmp_path, 
         _specialize(entry, torch.empty(16, dtype=torch.int8), torch.empty(1))
 
 
-@pytest.mark.parametrize("tuple_name", ["tuple", "typing.Tuple", "pl.Tuple"])
-@pytest.mark.parametrize("alias", [False, True])
-@pytest.mark.parametrize("postponed", [False, True])
-@pytest.mark.parametrize(
-    "core_type, output", [("aiv", True), ("aiv", False), ("aic", False), ("mixed", False)]
-)
-def test_extern_empty_tuple_contract(tmp_path, tuple_name, alias, postponed, core_type, output):
+def _empty_tuple_entry(tmp_path, tuple_name, alias, postponed, core_type, output):
     _write_kernel(tmp_path)
     annotation = "Empty" if alias else f"{tuple_name}[()]"
     if postponed:
         annotation = repr(annotation)
     parameter = "pl.Out[pl.Tensor]" if output else "pl.Tensor"
     sources = "aic_source='ext.cpp', aiv_source='ext.cpp'" if core_type == "mixed" else "source='ext.cpp'"
-    module_path = tmp_path / "empty_tuple_stub.py"
+    module_path = tmp_path / f"empty_tuple_{tuple_name}_{alias}_{postponed}.py"
     module_path.write_text(
         "import typing\n"
         "import pypto.language as pl\n"
@@ -493,54 +492,79 @@ def test_extern_empty_tuple_contract(tmp_path, tuple_name, alias, postponed, cor
         f"def entry(x: {parameter}):\n"
         "    kernel(x)\n"
     )
-    spec = importlib.util.spec_from_file_location("_extern_empty_tuple_stub", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    return _load_jit_module(module_path).entry
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("postponed", [False, True])
+@pytest.mark.parametrize(
+    "tuple_name, core_type, output",
+    [
+        ("pl.Tuple", core, output)
+        for core, output in [("aiv", True), ("aiv", False), ("aic", False), ("mixed", False)]
+    ]
+    + [(name, "aiv", True) for name in ("tuple", "typing.Tuple")],
+)
+def test_extern_empty_tuple_contract_rejects(tmp_path, tuple_name, alias, postponed, core_type, output):
+    entry = _empty_tuple_entry(tmp_path, tuple_name, alias, postponed, core_type, output)
+    message = "single tuple-valued result" if tuple_name == "pl.Tuple" else "0 results for 1 Out/InOut"
+    with pytest.raises(ValueError, match=message):
+        _specialize(entry, torch.empty(16))
+
+
+@pytest.mark.parametrize("core_type", ["aiv", "aic", "mixed"])
+def test_extern_empty_tuple_contract(tmp_path, core_type):
+    """Each accepted spelling specializes identically before code generation."""
     args = (torch.empty(16),)
-    if tuple_name == "pl.Tuple" or output:
-        message = "single tuple-valued result" if tuple_name == "pl.Tuple" else "0 results for 1 Out/InOut"
-        with pytest.raises(ValueError, match=message):
-            _specialize(module.entry, *args)
-    else:
-        config, program = _generate_external_config(module.entry, args, tmp_path)
-        names = ["kernel", "kernel_aic", "kernel_aiv"] if core_type == "mixed" else ["kernel"]
-        for name in names:
-            function = program.get_function(name)
-            assert function is not None
-            assert len(function.return_types) == 0
-        assert "ext.cpp" in config
+    sources = []
+    for tuple_name in ("tuple", "typing.Tuple"):
+        for alias in (False, True):
+            for postponed in (False, True):
+                entry = _empty_tuple_entry(tmp_path, tuple_name, alias, postponed, core_type, False)
+                sources.append(_specialize(entry, *args))
+    assert all(source == sources[0] for source in sources[1:])
+    config, program = _generate_external_config_from_source(sources[0], tmp_path)
+    names = ["kernel", "kernel_aic", "kernel_aiv"] if core_type == "mixed" else ["kernel"]
+    for name in names:
+        function = program.get_function(name)
+        assert function is not None
+        assert len(function.return_types) == 0
+    assert "ext.cpp" in config
 
 
 @pytest.mark.parametrize("core_type", ["aic", "aiv", "mixed"])
-@pytest.mark.parametrize("bare_return", [False, True])
-def test_legacy_multi_output_extern_used_for_side_effects(tmp_path, core_type, bare_return):
+def test_legacy_multi_output_extern_used_for_side_effects(tmp_path, core_type):
     cpp = _write_kernel(tmp_path)
     decorator = (
         pl.jit.extern(core_type="mixed", aic_source=cpp, aiv_source=cpp)
         if core_type == "mixed"
         else pl.jit.extern(core_type=core_type, source=cpp)
     )
-    if bare_return:
 
-        @decorator
-        def fill(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]) -> pl.Tensor: ...
-    else:
+    def make_entry(bare_return):
+        if bare_return:
 
-        @decorator
-        def fill(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]): ...
+            @decorator
+            def fill(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+        else:
 
-    @pl.jit
-    def entry(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
-        fill(y, z)
-        return y, z
+            @decorator
+            def fill(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]): ...
+
+        @pl.jit
+        def entry(y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
+            fill(y, z)
+            return y, z
+
+        return entry
 
     # Legacy kernels such as qkv_quant write several buffers and callers do
     # not capture their inferred return. Full-contract checks must not turn
     # the historical first-Out inference into an explicit partial contract.
-    config, program = _generate_external_config(
-        entry, (torch.empty(16, dtype=torch.int8), torch.empty(1)), tmp_path
-    )
+    args = (torch.empty(16, dtype=torch.int8), torch.empty(1))
+    source = _specialize(make_entry(False), *args)
+    assert _specialize(make_entry(True), *args) == source
+    config, program = _generate_external_config_from_source(source, tmp_path)
     assert "fill" in config
     assert program.get_function("entry") is not None
 
@@ -895,7 +919,6 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("complete_annotation", [False, True])
 @pytest.mark.parametrize(
     ("shape", "dtype", "layout"),
     [
@@ -906,36 +929,43 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
     ],
     ids=["nd", "nz", "mx-a", "mx-b"],
 )
-def test_extern_single_readonly_return_keeps_input_identity(
-    tmp_path, ascend_backend, shape, dtype, layout, complete_annotation
-):
+def test_extern_single_readonly_return_keeps_input_identity(tmp_path, ascend_backend, shape, dtype, layout):
     """An explicit return names its parameter even when the kernel has no Out slots."""
     cpp = _write_kernel(tmp_path)
-    if complete_annotation:
+
+    def make_entry(complete_annotation):
+        if complete_annotation:
+
+            @pl.jit.extern(core_type="aiv", source=cpp)
+            def forward(value: pl.Tensor) -> pl.Tensor[shape, dtype, layout]:
+                return value
+        else:
+
+            @pl.jit.extern(core_type="aiv", source=cpp)
+            def forward(value: pl.Tensor) -> pl.Tensor:
+                return value
 
         @pl.jit.extern(core_type="aiv", source=cpp)
-        def forward(value: pl.Tensor) -> pl.Tensor[shape, dtype, layout]:
-            return value
-    else:
+        def consumer(value: pl.Tensor, output: pl.Out[pl.Tensor]) -> pl.Tensor:
+            return output
 
-        @pl.jit.extern(core_type="aiv", source=cpp)
-        def forward(value: pl.Tensor) -> pl.Tensor:
-            return value
+        @pl.jit(auto_scope=False)
+        def entry(value: pl.Tensor[shape, dtype, layout], output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
+            alias = forward(value)
+            output = consumer(alias, output)
+            return output
 
-    @pl.jit.extern(core_type="aiv", source=cpp)
-    def consumer(value: pl.Tensor, output: pl.Out[pl.Tensor]) -> pl.Tensor:
-        return output
-
-    @pl.jit(auto_scope=False)
-    def entry(value: pl.Tensor[shape, dtype, layout], output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
-        alias = forward(value)
-        output = consumer(alias, output)
-        return output
+        return entry
 
     generated = tmp_path / "generated"
     # Layout passes replace parameter Vars; the extern's return reference must
     # follow those replacements all the way through orchestration emission.
-    entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    compiled = make_entry(True).compile(
+        config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated))
+    )
+    # Generic and complete return annotations normalize to the same pre-pass
+    # program; the full compilation is identical once that has been proved.
+    ir.assert_structural_equal(compiled.program, make_entry(False).specialize())
     code = (generated / "orchestration" / "entry.cpp").read_text()
     assert "params_t1.add_input(ext_value);" in code
 

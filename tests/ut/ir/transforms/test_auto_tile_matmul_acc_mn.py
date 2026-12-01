@@ -18,7 +18,7 @@ two retiled programs differ only in that reduction statement.
 """
 
 import re
-from functools import cache
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -1372,21 +1372,38 @@ _CANONICAL_SELECTED_K_CASES = (
 
 @pytest.fixture(scope="module")
 def canonical_selected_k_codegen():
-    """Reuse immutable emitted MLIR when both UT and native tests run together.
+    """Exercise each roundtrip once, and assemble the same full-pipeline MLIR.
 
-    Compile lazily in the requesting test's ordinary pass-verification context;
-    no IR nodes or backend state survive in the cache. Running only the marked
-    native tests still exercises the complete pipeline for their own cases.
+    The pure counterpart verifies the printer/parser and structural hash after
+    every pass for the same input and planner. The native-only case still runs
+    the full lowering pipeline with basic verification, but does not repeat
+    that observer. Cache only immutable MLIR and whether it was roundtripped:
+    a native-first run can never satisfy the subsequent pure verification.
     """
 
-    @cache
-    def emit(M, N, K, R, int8, planner):
+    emitted = {}
+
+    def emit(M, N, K, R, int8, planner, *, verify_roundtrip=True):
+        key = (M, N, K, R, int8, planner)
+        previous = emitted.get(key)
+        if previous is not None and (previous[1] or not verify_roundtrip):
+            return previous[0]
+
         _backend.reset_for_testing()
         _backend.set_backend_type(BackendType.Ascend910)
         before = _canonical_selected_k_input(M, N, K, R, int8=int8)
-        with passes.PassContext([ir.make_roundtrip_instrument()], memory_planner=planner):
+        instruments: list[passes.PassInstrument] = (
+            [ir.make_roundtrip_instrument()] if verify_roundtrip else []
+        )
+        with passes.PassContext(instruments, memory_planner=planner):
             allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
-        return codegen.PTOCodegen().generate(allocated, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        mlir = codegen.PTOCodegen().generate(allocated, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        if previous is not None:
+            # When native runs first and pure follows, independently verify the
+            # roundtrip and also prove it did not change the assembler input.
+            assert mlir == previous[0]
+        emitted[key] = (mlir, verify_roundtrip)
+        return mlir
 
     return emit
 
@@ -1418,7 +1435,7 @@ def test_canonical_selected_k_survives_boundaries_and_codegen(
     assert native_ks == expected_ks
 
 
-def _assemble_canonical_mlir(mlir, tmp_path, *, level):
+def _assemble_canonical_mlir(mlir: str, tmp_path: Path, *, level: str) -> None:
     source = tmp_path / "canonical_selected_k.pto"
     output = tmp_path / "canonical_selected_k.cpp"
     source.write_text(mlir)
@@ -1435,7 +1452,7 @@ def test_native_canonical_selected_k_boundaries(
     """The selected K schedule also assembles with in-tree-planner addresses."""
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
-    mlir = canonical_selected_k_codegen(M, N, K, R, int8, planner)
+    mlir = canonical_selected_k_codegen(M, N, K, R, int8, planner, verify_roundtrip=False)
     _assemble_canonical_mlir(mlir, tmp_path, level="level3")
 
 
@@ -1557,7 +1574,9 @@ def test_native_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(
     """Retain PTOAS's working schedule instead of its known 76-KiB Left overflow."""
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
-    mlir = canonical_selected_k_codegen(272, 384, 176, 3, False, passes.MemoryPlanner.PTOAS)
+    mlir = canonical_selected_k_codegen(
+        272, 384, 176, 3, False, passes.MemoryPlanner.PTOAS, verify_roundtrip=False
+    )
     _assemble_canonical_mlir(mlir, tmp_path, level="level2")
 
 

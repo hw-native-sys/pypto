@@ -11,20 +11,14 @@
 
 import re
 import subprocess
+from itertools import product
 from pathlib import Path
 
 import pytest
 from pypto.backend._ptoas_locate import find_ptoas_binary
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("count", [None, 0, 37, 64])
-@pytest.mark.parametrize("hazard", ["raw", "war", "waw", "control"])
-@pytest.mark.parametrize("separate", [False, True])
-def test_indexed_barrier(
-    enabled: bool, count: int | None, hazard: str, separate: bool, tmp_path: Path
-) -> None:
+def _source(count: int | None, hazard: str, separate: bool) -> tuple[str, str, str, str]:
     source = Path(__file__).with_name("indexed_sync.pto").read_text()
     scatter = next(line for line in source.splitlines() if "pto.vmi.vscatter" in line)
     gather = next(line for line in source.splitlines() if "pto.vmi.vgather" in line)
@@ -61,13 +55,37 @@ def test_indexed_barrier(
         source = source.replace(
             "    %c0_i32 =", f"    %count = arith.constant {count} : i32\n    %c0_i32 ="
         ).replace("cast %arg1 :", "cast %count :")
+    return source, first, second, barrier
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("hazard", ["raw", "war", "waw", "control"])
+def test_indexed_barrier(enabled: bool, hazard: str, tmp_path: Path) -> None:
+    # Compiler options are module-wide. Group the eight independent count and
+    # address cases for each option/hazard pair, with a distinct function name.
+    prefix = None
+    functions = []
+    cases = []
+    for count, separate in product((None, 0, 37, 64), (False, True)):
+        source, first, second, barrier = _source(count, hazard, separate)
+        header, body = source.split("  func.func @scatter_gather(", 1)
+        body, suffix = body.rsplit("\n}", 1)
+        assert not suffix.strip()
+        if prefix is None:
+            prefix = header
+        assert prefix == header
+        name = f"scatter_gather_count{count}_separate{separate}"
+        functions.append(f"  func.func @{name}({body}\n")
+        cases.append((name, separate, first, second, barrier))
+    assert prefix is not None
     compiler = find_ptoas_binary()
     if compiler is None:
         pytest.skip("PTOAS is unavailable")
     directory = tmp_path
-    name = f"{hazard}-separate{separate}-count{count}-enabled{enabled}"
+    name = f"{hazard}-enabled{enabled}"
     input_path, output_path = directory / f"{name}.pto", directory / f"{name}.ll"
-    input_path.write_text(source)
+    input_path.write_text(prefix + "".join(functions) + "}\n")
     result = subprocess.run(
         [
             compiler,
@@ -87,6 +105,17 @@ def test_indexed_barrier(
     )
     assert result.returncode == 0, result.stderr
     llvm = output_path.read_text()
+    for name, separate, first, second, barrier in cases:
+        # Scope every assertion to its original function; a barrier in one
+        # case cannot satisfy the assertion of another.
+        definition = re.search(rf"(?ms)^define void @{name}\(.*?^\}}$", llvm)
+        assert definition, f"Missing @{name}:\n{llvm}"
+        _assert_barriers(definition.group(), hazard, separate, enabled, first, second, barrier)
+
+
+def _assert_barriers(
+    llvm: str, hazard: str, separate: bool, enabled: bool, first: str, second: str, barrier: str
+) -> None:
     calls = [line for line in llvm.splitlines() if re.search(r"\bcall\b", line)]
     if hazard == "control" and separate:
         # Independent contiguous loads can be scheduled before the first store.

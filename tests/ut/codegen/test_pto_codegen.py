@@ -4445,26 +4445,31 @@ def test_pto_codegen_tensor_dim_in_parameter_shape(extent_kind, axis):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("dtype", [DataType.UINT8, DataType.UINT32, DataType.UINT64])
-def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path, dtype):
+def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path):
     """Unsigned constant extents must become INDEX without an invalid cast."""
     span = ir.Span.unknown()
-    # The Expr overload requires every dimension to be an Expr, including the
-    # fixed trailing dimension; mixing a Python int selects neither overload.
-    tensor_type = ir.TensorType(
-        [ir.ConstInt(8, dtype, span), ir.ConstInt(16, DataType.INDEX, span)], DataType.FP32
-    )
-    ib = IRBuilder()
-    with ib.function("unsigned_dim", type=ir.FunctionType.InCore) as f:
-        source = f.param("source", tensor_type)
-        ib.let("extent", tensor_ops.dim(source, 0))
-        ib.return_stmt()
-    mlir = _generate_mlir(ir.Program([f.get_result()], "UnsignedDim", span))
-    assert "arith.constant 8 : index" in mlir
-    assert not re.search(r"arith.index_cast[^\n]*: ui\d+ to index", mlir)
+    sources = []
+    for dtype in (DataType.UINT8, DataType.UINT32, DataType.UINT64):
+        # The Expr overload requires every dimension to be an Expr, including the
+        # fixed trailing dimension; mixing a Python int selects neither overload.
+        tensor_type = ir.TensorType(
+            [ir.ConstInt(8, dtype, span), ir.ConstInt(16, DataType.INDEX, span)], DataType.FP32
+        )
+        ib = IRBuilder()
+        with ib.function("unsigned_dim", type=ir.FunctionType.InCore) as f:
+            source = f.param("source", tensor_type)
+            ib.let("extent", tensor_ops.dim(source, 0))
+            ib.return_stmt()
+        mlir = _generate_mlir(ir.Program([f.get_result()], "UnsignedDim", span))
+        assert "arith.constant 8 : index" in mlir
+        assert not re.search(r"arith.index_cast[^\n]*: ui\d+ to index", mlir)
+        sources.append(mlir)
+    # All source widths must canonicalize identically. Compile that exact PTO
+    # only once rather than invoke PTOAS for each redundant unsigned spelling.
+    assert sources[0] == sources[1] == sources[2]
     if find_ptoas_binary() is None:
         return  # The IR assertions above do not require PTOAS.
-    cpp = pto_backend._compile_pto_module(mlir, "unsigned_dim", str(tmp_path))
+    cpp = pto_backend._compile_pto_module(sources[0], "unsigned_dim", str(tmp_path))
     assert "unsigned_dim" in cpp
 
 

@@ -2056,7 +2056,6 @@ class TestRemainderFamilyCodegen:
         with pytest.raises(ValueError, match="tmp not to overlap source operand 1"):
             self._generate_mlir(Program, BackendType.Ascend910)
 
-    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
         "op_name,dtype,width,high_precision,required_cols",
         [
@@ -2071,7 +2070,7 @@ class TestRemainderFamilyCodegen:
             ("rem", pl.FP32, 576, True, 6880),  # Nine vectors share an eight-vector compensation batch.
         ],
     )
-    @pytest.mark.parametrize("shortfall", [0, 1])
+    @pytest.mark.parametrize("shortfall", [pytest.param(0, marks=pytest.mark.ptoas_compile), 1])
     def test_a2a3_remainder_scratch_workspace(
         self, tmp_path, capfd, op_name, dtype, width, high_precision, required_cols, shortfall
     ):
