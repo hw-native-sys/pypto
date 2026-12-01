@@ -528,7 +528,6 @@ def test_native_encoded_register_decode(dtype, byte_alias, tmp_path):
     packed = dtype.startswith("FP4")
     result = "BF16" if packed else "FP32"
     lanes = 128 if packed else 64
-    dist = ', dist="UNPK4_B8"' if packed else ""
     # Sparse caches carry raw bytes; FP8 can also be loaded directly from GM.
     params = "" if byte_alias else f"input: pl.Tensor[[1, 64], pl.{dtype}]"
     if byte_alias:
@@ -545,7 +544,7 @@ def kernel({params}):
     {load}
     dst = pl.tile.create([{lanes}], pl.{result}, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
-        x = pl.reg.load(src, lanes=64{dist})
+        x = pl.reg.load(src, lanes=64)
         y = pl.reg.convert(x, dtype=pl.{result})
         out = pl.reg.store(dst, value=y)
     consumer = pl.tile.add(out, out)

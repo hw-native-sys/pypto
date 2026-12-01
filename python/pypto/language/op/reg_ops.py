@@ -59,19 +59,13 @@ def mem_bar(kind: str) -> ir.Call:
     return _call("mem_bar", [], kind=kind)
 
 
-def load(
-    tile: Tile | ir.Expr, offset: int | Scalar | ir.Expr = 0, *, lanes: int, dist: str | None = None
-) -> Reg:
+def load(tile: Tile | ir.Expr, offset: int | Scalar | ir.Expr = 0, *, lanes: int) -> Reg:
     """Read consecutive initialized elements from a Vec Tile.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
-    `dist="UNPK4_B8"` requests the packed FP4 decode path; VMI layout lowering
-    selects the physical load distribution when the result is converted.
+    VMI layout lowering selects the physical load distribution.
     """
-    kwargs: dict[str, Any] = {"lanes": _lanes(lanes)}
-    if dist is not None:
-        kwargs["dist"] = dist
-    return Reg(_call("load", [_expr(tile), _expr(offset)], **kwargs))
+    return Reg(_call("load", [_expr(tile), _expr(offset)], lanes=_lanes(lanes)))
 
 
 def store(

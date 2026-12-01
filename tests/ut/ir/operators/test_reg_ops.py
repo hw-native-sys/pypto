@@ -82,23 +82,22 @@ def test_bf16_round_trip_conversion(src, dst, attrs):
 @pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
 def test_packed_fp4_load_decode(dtype):
     src = ir.Var("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
-    loaded = call("load", [src, integer(32)], lanes=32, dist="UNPK4_B8")
+    loaded = call("load", [src, integer(32)], lanes=32)
     assert reg_type(loaded).lanes == 32  # Packed byte carriers, not nibbles.
     assert reg_type(loaded).dtype == dtype
     decoded = call("convert", [loaded], dtype=DataType.BF16)
     assert reg_type(decoded).lanes == 64
     assert reg_type(decoded).dtype == DataType.BF16
     with pytest.raises(ValueError, match="capacity"):
-        call("load", [src, integer(33)], lanes=32, dist="UNPK4_B8")
+        call("load", [src, integer(33)], lanes=32)
     with pytest.raises(ValueError, match="rounding"):
         call("convert", [loaded], dtype=DataType.BF16, rounding="R")
 
 
-def test_load_rejects_invalid_dist():
-    with pytest.raises(ValueError, match="UNPK4_B8"):
-        call("load", [tile(), integer(0)], lanes=64, dist="UNPK4_B8")
-    with pytest.raises(ValueError, match="UNPK4_B8"):
-        call("load", [tile(), integer(0)], lanes=64, dist="invalid")
+def test_load_rejects_removed_dist():
+    src = ir.Var("src", ir.TileType([64], DataType.FP4E2M1X2, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="dist"):
+        call("load", [src, integer(0)], lanes=64, dist="UNPK4_B8")
 
 
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
