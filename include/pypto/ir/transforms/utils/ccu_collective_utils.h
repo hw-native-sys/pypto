@@ -35,8 +35,8 @@ inline constexpr const char* kCcuAllGatherTemplate = ":pypto.runtime.builtins.cc
 template <typename CallLike>
 inline bool IsCcuAllGather(const std::shared_ptr<const CallLike>& call) {
   return IsOp(call, "pld.tensor.allgather") &&
-         call->template GetKwarg<int>("engine", static_cast<int>(CollectiveEngine::kDefault)) ==
-             static_cast<int>(CollectiveEngine::kCCU);
+         call->template GetKwarg<int>("engine", static_cast<int>(CommEngine::kDefault)) ==
+             static_cast<int>(CommEngine::kCCU);
 }
 
 inline bool IsCcuAllGatherBuiltin(const FunctionPtr& func) {

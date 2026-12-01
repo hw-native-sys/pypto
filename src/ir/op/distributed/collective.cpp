@@ -343,10 +343,10 @@ void CheckDimAgreesIfStatic(const ExprPtr& lhs, const ExprPtr& rhs, const std::s
 
 TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  const auto engine = static_cast<CollectiveEngine>(
-      GetKwargOr<int>(kwargs, "engine", static_cast<int>(CollectiveEngine::kDefault)));
-  CHECK(engine == CollectiveEngine::kDefault || engine == CollectiveEngine::kCCU)
-      << "pld.tensor.allgather engine must be CollectiveEngine.Default or CollectiveEngine.CCU, got "
+  const auto engine =
+      static_cast<CommEngine>(GetKwargOr<int>(kwargs, "engine", static_cast<int>(CommEngine::kDefault)));
+  CHECK(engine == CommEngine::kDefault || engine == CommEngine::kCCU)
+      << "pld.tensor.allgather engine must be CommEngine.Default or CommEngine.CCU, got "
       << static_cast<int>(engine);
   CHECK(args.size() == 3) << "pld.tensor.allgather requires exactly 3 args (input, target, signal), but got "
                           << args.size();

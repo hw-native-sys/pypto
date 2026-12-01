@@ -1117,9 +1117,6 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         // form on print to keep the output type-correct for static checkers
         // and round-trippable through the parser (pl.AtomicType is exposed).
         stream_ << prefix_ << ".AtomicType." << AtomicTypeToString(static_cast<AtomicType>(int_val));
-      } else if (key == "engine" && IsOp(op, "pld.tensor.allgather")) {
-        stream_ << "pld.CollectiveEngine."
-                << CollectiveEngineToString(static_cast<CollectiveEngine>(int_val));
       } else if (key == "engine") {
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
       } else if (key == "acc_phase") {

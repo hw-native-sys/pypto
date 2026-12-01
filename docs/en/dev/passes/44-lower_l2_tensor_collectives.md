@@ -274,7 +274,7 @@ calls are unsupported. See the [user contract](../../user/distributed/20-all_to_
 
 ## CCU allgather
 
-`engine=pld.CollectiveEngine.CCU` lowers Ascend950 CHIP BF16 allgather to an AIV wrapper and a
+`engine=pld.CommEngine.CCU` lowers Ascend950 CHIP BF16 allgather to an AIV wrapper and a
 `FunctionType.CCU` native builtin declaration. Supported operands are window
 input `[1, N]`, target `[NR, N]`, and INT32 signal `[NR, 1]`, with full contiguous
 ND views, static positive shapes, and 2–64 ranks. Calls must form a straight-line

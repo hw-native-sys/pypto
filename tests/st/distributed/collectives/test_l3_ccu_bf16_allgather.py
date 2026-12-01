@@ -47,8 +47,8 @@ def _program(size):
         signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
     ) -> pl.Tensor[[2, size], pl.BF16]:
         data = stage_in(inp, data)
-        target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
-        target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
         return stage_out(target, out)
 
     @pl.jit.host

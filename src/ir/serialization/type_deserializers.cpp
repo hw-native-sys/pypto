@@ -509,8 +509,9 @@ static IRNodePtr DeserializeConstBool(const msgpack::object& fields_obj, msgpack
   return std::make_shared<ConstBool>(value, span);
 }
 
-// Early CCU .pir files stored allgather's engine as a string. Normalize only
-// that operator at load time so passes and the DSL use the integer enum ABI.
+// Earlier .pir files encoded allgather's local engine selector as either a
+// string or an integer (0 = default, 1 = CCU). Only allgather needs migration:
+// 1 on an async transfer has always meant URMA.
 static void UpgradeAllGatherEngine(const OpPtr& op, std::vector<std::pair<std::string, std::any>>& kwargs,
                                    const Span& span) {
   if (kwargs.empty() || std::dynamic_pointer_cast<const GlobalVar>(op) || !IsOp(op, "pld.tensor.allgather")) {
@@ -518,13 +519,15 @@ static void UpgradeAllGatherEngine(const OpPtr& op, std::vector<std::pair<std::s
   }
   for (auto it = kwargs.begin(); it != kwargs.end(); ++it) {
     if (it->first != "engine") continue;
-    const auto* old = std::any_cast<std::string>(&it->second);
-    if (!old) return;
-    if (*old == "default") {
-      kwargs.erase(it);
-    } else {
-      CHECK_SPAN(*old == "ccu", span) << "Unknown legacy allgather engine: " << *old;
-      it->second = static_cast<int>(CollectiveEngine::kCCU);
+    if (const auto* old = std::any_cast<std::string>(&it->second)) {
+      if (*old == "default") {
+        kwargs.erase(it);
+      } else {
+        CHECK_SPAN(*old == "ccu", span) << "Unknown legacy allgather engine: " << *old;
+        it->second = static_cast<int>(CommEngine::kCCU);
+      }
+    } else if (const auto* tag = std::any_cast<int>(&it->second); tag && *tag == 1) {
+      it->second = static_cast<int>(CommEngine::kCCU);
     }
     return;
   }

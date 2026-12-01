@@ -2403,21 +2403,17 @@ class AtomicType(enum.IntEnum):
     Add = 1
     """Atomically add the source data into the destination."""
 
-class CollectiveEngine(enum.IntEnum):
-    """Implementation selected by the integer ``engine`` kwarg of ``pld.tensor.allgather``."""
+class CommEngine(enum.IntEnum):
+    """Communication engine selected by distributed ops."""
 
     Default = 0
-    CCU = 1
-
-class CommEngine(enum.IntEnum):
-    """Async communication engine for ``pld.tensor.put_async`` / ``get_async``.
-
-    Stored as ``int`` in the op's ``engine`` kwarg. V1 accepts ``URMA`` only;
-    the value matches PTOAS's ``DmaEngine::URMA``.
-    """
+    """Use the default allgather lowering."""
 
     URMA = 1
     """A5 URMA remote transfer."""
+
+    CCU = 2
+    """A5 CCU allgather."""
 
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.

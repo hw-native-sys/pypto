@@ -48,7 +48,7 @@ from pypto.language.typing import AsyncEvent, IntLike, Ptr
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AtomicType, Call, CollectiveEngine, CommEngine, Expr, ReduceOp
+from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -1027,7 +1027,7 @@ def allgather(
     target: DistributedTensor,
     signal: DistributedTensor,
     *,
-    engine: CollectiveEngine = CollectiveEngine.Default,
+    engine: CommEngine = CommEngine.Default,
 ) -> DistributedTensor:
     """All-gather: gather data from all ranks (push-based).
 
@@ -1047,12 +1047,12 @@ def allgather(
     ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
     rank count may be dynamic.
 
-    ``engine=pld.CollectiveEngine.CCU`` selects the Ascend950 CHIP BF16 path for 2..64 ranks.
+    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 path for 2..64 ranks.
     All operands must be full contiguous windows in one domain; input is
     ``[1, SIZE]``, target ``[NR, SIZE]``, and signal INT32 ``[NR, 1]``.
 
     Args:
-        engine: ``CollectiveEngine.Default`` or ``CollectiveEngine.CCU`` (CHIP orchestration only).
+        engine: ``CommEngine.Default`` or ``CommEngine.CCU`` (CHIP orchestration only).
         local_data: This rank's single chunk — ``[1, SIZE]`` :class:`pl.Tensor`
             (InCore) or ``[1, SIZE]`` :class:`pld.DistributedTensor` staging
             window (HOST).  Must differ from ``target``.

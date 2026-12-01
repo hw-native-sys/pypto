@@ -3569,17 +3569,17 @@ def test_v2_dsl_make_session_rejects_non_enum_engine():
         dsl_dist_system.make_session(ctx, engine=cast(Any, "URMA"))
 
 
-@pytest.mark.parametrize("engine", [pld.CollectiveEngine.Default, pld.CollectiveEngine.CCU])
+@pytest.mark.parametrize("engine", [pld.CommEngine.Default, pld.CommEngine.CCU])
 def test_allgather_engine_builder_and_effects(engine):
     span = ir.Span.unknown()
     data = ir.Var("data", ir.DistributedTensorType([1, 256], DataType.BF16), span)
     target = ir.Var("target", ir.DistributedTensorType([2, 256], DataType.BF16), span)
     signal = ir.Var("signal", ir.DistributedTensorType([2, 1], DataType.INT32), span)
     call = dist_tensor_ops.allgather(data, target, signal, engine=engine)
-    if engine == pld.CollectiveEngine.CCU:
+    if engine == pld.CommEngine.CCU:
         assert type(call.kwargs["engine"]) is int
-        assert call.kwargs["engine"] == int(engine)
-        assert "engine=pld.CollectiveEngine.CCU" in ir.python_print(call, format=False)
+        assert call.kwargs["engine"] == int(engine) == 2
+        assert "engine=pld.CommEngine.CCU" in ir.python_print(call, format=False)
     else:
         assert "engine" not in call.kwargs
     assert call.type is target.type
@@ -3589,18 +3589,21 @@ def test_allgather_engine_builder_and_effects(engine):
     ir.assert_structural_equal(call, ir.deserialize(ir.serialize(call)), enable_auto_mapping=True)
 
 
-@pytest.mark.parametrize("engine", ["ccu", "default", 1, pld.CommEngine.URMA])
+@pytest.mark.parametrize("engine", ["ccu", "default", 1])
 def test_allgather_engine_rejects_invalid_values(engine):
     span = ir.Span.unknown()
     data = ir.Var("data", ir.DistributedTensorType([1, 256], DataType.BF16), span)
     target = ir.Var("target", ir.DistributedTensorType([2, 256], DataType.BF16), span)
     signal = ir.Var("signal", ir.DistributedTensorType([2, 1], DataType.INT32), span)
-    with pytest.raises(TypeError, match="engine must be a CollectiveEngine"):
+    with pytest.raises(TypeError, match="engine must be a CommEngine"):
         dist_tensor_ops.allgather(data, target, signal, engine=engine)
 
 
-@pytest.mark.parametrize("legacy", ["default", "ccu"])
-def test_allgather_loads_legacy_engine(legacy):
+@pytest.mark.parametrize(
+    "legacy, expected_kwargs",
+    [("default", {}), ("ccu", {"engine": 2}), (0, {"engine": 0}), (1, {"engine": 2})],
+)
+def test_allgather_loads_legacy_engine(legacy, expected_kwargs):
     span = ir.Span.unknown()
     data = _make_distributed_tensor_var("data", [1, 256], DataType.BF16, span)
     target = _make_distributed_tensor_var("target", [2, 256], DataType.BF16, span)
@@ -3608,9 +3611,22 @@ def test_allgather_loads_legacy_engine(legacy):
     old_call = ir.Call(
         ir.get_op("pld.tensor.allgather"), [data, target, signal], {"engine": legacy}, target.type, span
     )
-    engine = pld.CollectiveEngine.CCU if legacy == "ccu" else pld.CollectiveEngine.Default
-    expected = dist_tensor_ops.allgather(data, target, signal, engine=engine)
+    expected = ir.Call(
+        ir.get_op("pld.tensor.allgather"), [data, target, signal], expected_kwargs, target.type, span
+    )
     ir.assert_structural_equal(ir.deserialize(ir.serialize(old_call)), expected, enable_auto_mapping=True)
+
+
+def test_shared_comm_engine_is_checked_by_each_operation():
+    span = ir.Span.unknown()
+    data = _make_distributed_tensor_var("data", [1, 256], DataType.BF16, span)
+    target = _make_distributed_tensor_var("target", [2, 256], DataType.BF16, span)
+    signal = _make_distributed_tensor_var("signal", [2, 1], DataType.INT32, span)
+    with pytest.raises(ValueError, match="CommEngine.CCU"):
+        dist_tensor_ops.allgather(data, target, signal, engine=pld.CommEngine.URMA)
+    local = _make_tensor_var("local", [1, 256], DataType.BF16, span)
+    with pytest.raises(ValueError, match="CommEngine.URMA"):
+        dist_tensor_ops.put_async(data, 0, local, engine=pld.CommEngine.CCU)
 
 
 def test_allgather_rejects_unknown_ir_engine():
@@ -3620,7 +3636,7 @@ def test_allgather_rejects_unknown_ir_engine():
         _make_distributed_tensor_var("target", [2, 256], DataType.BF16, span),
         _make_distributed_tensor_var("signal", [2, 1], DataType.INT32, span),
     ]
-    with pytest.raises(ValueError, match="CollectiveEngine"):
+    with pytest.raises(ValueError, match="CommEngine"):
         ir.create_op_call("pld.tensor.allgather", args, {"engine": 99}, span)
 
 

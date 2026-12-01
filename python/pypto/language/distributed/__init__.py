@@ -29,16 +29,16 @@ plus 2-segment unified-dispatch short form, just like ``pl``):
 * :mod:`pypto.language.distributed.typing` — DSL type wrappers
   (:class:`DistributedTensor`, :class:`CommCtx`).
 * :class:`NotifyOp` / :class:`WaitCmp` / :class:`AtomicType` /
-  :class:`ReduceOp` / :class:`CommEngine` / :class:`CollectiveEngine`
+  :class:`ReduceOp` / :class:`CommEngine`
   — typed enum payloads of ``pld.system.notify`` / ``pld.system.wait`` /
   ``pld.tensor.put`` / ``pld.tensor.allreduce`` / ``pld.tensor.put_async``
   / ``get_async`` / ``pld.tensor.allgather``, re-exported here so users can write
   ``pld.NotifyOp.AtomicAdd`` / ``pld.WaitCmp.Ge`` /
   ``pld.AtomicType.Add`` / ``pld.ReduceOp.Sum`` /
-  ``pld.CommEngine.URMA`` / ``pld.CollectiveEngine.CCU`` without reaching into ``pypto.pypto_core.ir``.
+  ``pld.CommEngine.URMA`` / ``pld.CommEngine.CCU`` without reaching into ``pypto.pypto_core.ir``.
 """
 
-from pypto.pypto_core.ir import AtomicType, CollectiveEngine, CommEngine, NotifyOp, ReduceOp, WaitCmp
+from pypto.pypto_core.ir import AtomicType, CommEngine, NotifyOp, ReduceOp, WaitCmp
 
 from .op import (
     alloc_window_buffer,
@@ -58,7 +58,6 @@ from .typing import CommCtx, DistributedTensor
 
 __all__ = [
     "AtomicType",
-    "CollectiveEngine",
     "CommCtx",
     "CommEngine",
     "DistributedTensor",

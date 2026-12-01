@@ -34,9 +34,8 @@ namespace ir {
 // - kNone : plain remote store — overwrite the peer's destination slice.
 // - kAdd  : atomically add the source data into the peer's destination slice.
 //
-// CommEngine selects the asynchronous engine of pld.tensor.put_async /
-// get_async. V1 accepts URMA only; the underlying value matches PTOAS's
-// DmaEngine::URMA so codegen can pass it through without translation.
+// CommEngine selects the implementation of communication operations. Async
+// transfers use URMA; allgather supports its default lowering and CCU.
 //
 // ReduceOp selects the reduction operator of pld.tensor.allreduce (and
 // future collective reductions):
@@ -65,29 +64,12 @@ enum class AtomicType : int {
   kAdd = 1,
 };
 
-// Async communication engine carried by pld.tensor.put_async / get_async.
-// The underlying value is stored in the op's integer `engine` kwarg and must
-// stay in sync with PTOAS's DmaEngine enum. Add new variants only at the end.
+// Shared PyPTO IR tags. Each operation validates its supported engines.
 enum class CommEngine : int {
-  kURMA = 1,
-};
-
-// Allgather implementation selector. These IR values are independent of PTOAS DmaEngine.
-enum class CollectiveEngine : int {
   kDefault = 0,
-  kCCU = 1,
+  kURMA = 1,
+  kCCU = 2,
 };
-
-inline std::string CollectiveEngineToString(CollectiveEngine engine) {
-  switch (engine) {
-    case CollectiveEngine::kDefault:
-      return "Default";
-    case CollectiveEngine::kCCU:
-      return "CCU";
-    default:
-      throw pypto::TypeError("Unknown CollectiveEngine: " + std::to_string(static_cast<int>(engine)));
-  }
-}
 
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
 enum class MgatherCoalesceMode : int {
@@ -138,8 +120,12 @@ inline std::string AtomicTypeToString(AtomicType atomic) {
 // `python/bindings/modules/ir.cpp`.
 inline std::string CommEngineToString(CommEngine engine) {
   switch (engine) {
+    case CommEngine::kDefault:
+      return "Default";
     case CommEngine::kURMA:
       return "URMA";
+    case CommEngine::kCCU:
+      return "CCU";
     default:
       throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }

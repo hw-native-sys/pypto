@@ -235,7 +235,7 @@ payload 窗口不同，复用同一个 InOut signal 也能建立此依赖。
 
 ## CCU allgather
 
-`engine=pld.CollectiveEngine.CCU` 将 Ascend950 CHIP BF16 allgather 降低为 AIV wrapper 和
+`engine=pld.CommEngine.CCU` 将 Ascend950 CHIP BF16 allgather 降低为 AIV wrapper 和
 `FunctionType.CCU` native builtin 声明。支持输入窗口 `[1, N]`、目标 `[NR, N]`
 和 INT32 signal `[NR, 1]`，要求完整连续 ND 视图、静态正 shape、2–64 rank，
 以及 CHIP 中的直线调用序列。input 和 target 必须不同。编译器检查已知的视图步长。

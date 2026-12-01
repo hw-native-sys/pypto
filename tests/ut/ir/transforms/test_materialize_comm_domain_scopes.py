@@ -237,7 +237,7 @@ def test_uncalled_collective_does_not_provision_domains(
             target: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
-            return pld.tensor.allgather(inp, target, signal, engine=pld.CollectiveEngine.CCU)
+            return pld.tensor.allgather(inp, target, signal, engine=pld.CommEngine.CCU)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -321,7 +321,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CollectiveEngine.CCU)
+            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):

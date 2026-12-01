@@ -23,7 +23,7 @@ from typing import overload
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, Call, CollectiveEngine, CommEngine, Expr, ReduceOp, Span
+from pypto.pypto_core.ir import AtomicType, Call, CommEngine, Expr, ReduceOp, Span
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 
@@ -539,10 +539,10 @@ def broadcast(
 
 
 def _allgather_engine_kwargs(engine: object) -> dict[str, int]:
-    if not isinstance(engine, CollectiveEngine):
-        raise TypeError(f"pld.tensor.allgather engine must be a CollectiveEngine, got {engine!r}")
+    if not isinstance(engine, CommEngine):
+        raise TypeError(f"pld.tensor.allgather engine must be a CommEngine, got {engine!r}")
     # Keep the original no-kwarg IR for the default lowering.
-    return {"engine": int(engine)} if engine != CollectiveEngine.Default else {}
+    return {"engine": int(engine)} if engine != CommEngine.Default else {}
 
 
 def allgather(
@@ -550,7 +550,7 @@ def allgather(
     target: Expr,
     signal: Expr,
     *,
-    engine: CollectiveEngine = CollectiveEngine.Default,
+    engine: CommEngine = CommEngine.Default,
     span: Span | None = None,
 ) -> Call:
     """Build a ``pld.tensor.allgather(input, target, signal)`` Call.
@@ -569,10 +569,10 @@ def allgather(
     **HOST builtin:** distinct input/target windows; lowered to
     ``builtin.tensor.allgather`` per chip (in-kernel TPUT push + barrier).
 
-    ``engine=pld.CollectiveEngine.CCU`` selects the Ascend950 CHIP BF16 source path for 2..64 ranks.
+    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 source path for 2..64 ranks.
 
     Args:
-        engine: ``CollectiveEngine.Default`` or ``CollectiveEngine.CCU``.
+        engine: ``CommEngine.Default`` or ``CommEngine.CCU``.
         local_data: This rank's single chunk — Tensor [1, SIZE] (InCore) or
             [1, SIZE] DistributedTensor staging window (HOST).
         target: DistributedTensor [NR, SIZE] result window (window-as-result).
