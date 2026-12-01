@@ -24,11 +24,6 @@ The pass enforces the ptoas data-before-signal contract with purely-local rules
   ``pl.system.fence()``.
 * **After every wait**: a whole-GM ``pl.system.cacheinvalid()`` (no args).
 
-The **remote** writes land at a peer-offset address that a local-target
-cacheinvalid cannot address, so the pass inserts only their release fence — the
-peer-region cacheinvalid comes from their own codegen (see the codegen tests).
-That asymmetry is what ``test_remote_store_gets_fence_only`` pins down.
-
 Each test builds a ``Before`` program, runs the pass, and structurally compares
 the result against a hand-written ``Expected``. The pass runs inside
 ``passes.PassContext([])`` so the autouse verification context is bypassed —
@@ -138,9 +133,6 @@ def test_scalar_write_to_plain_tensor_is_not_published():
 
 
 def test_remote_store_gets_fence_only():
-    # A remote_store lands at a peer-offset address the pass can't invalidate, so
-    # the pass inserts only the GM `system.fence` (the peer-region cacheinvalid is
-    # emitted by codegen — the peer offset is not yet IR-expressible).
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)

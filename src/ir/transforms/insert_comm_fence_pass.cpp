@@ -14,15 +14,10 @@
  * @brief Insert the ptoas data-before-signal memory markers around cross-rank
  *        publish (`pld.system.notify`) and consume (`pld.system.wait`) points.
  *
- * The latest PTOAS enforces a two-sided contract in its `pto-memory-consistency`
- * pass and pushes the markers onto the compiler. Verified empirically on ptoas
- * 0.50, the contract reduces to exactly two purely-local rules — the *notify*
- * itself needs nothing:
- *
- *   - Publish side: each publishing GM write requires a `pto.cmo.cacheinvalid`
- *     of the written region (except direct UB-to-GM `remote_store`) **immediately
- *     followed by** a `pto.fence.barrier_all #pto.fence_scope<gm>`. Any later
- *     `pto.comm.tnotify` that releases that data is satisfied by this fence —
+ *   - Publish side: each publishing GM write requires a
+ *     `pto.fence.barrier_all #pto.fence_scope<gm>`. Local and opaque writes
+ *     also receive cache maintenance before the fence. Any later
+ *     `pto.comm.tnotify` that releases that data is satisfied by this fence,
  *     including a notify in a different loop; the fence does *not* need to sit
  *     next to the notify. A pure barrier notify (no data at all) needs nothing.
  *   - Consume side: a cacheable GM load after `pto.comm.twait` / a successful
@@ -39,8 +34,7 @@
  *     into a local destination): a whole-tensor region `system.cacheinvalid` of
  *     the written region followed **immediately** by a GM `system.fence`.
  *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
- *     `system.fence`. Direct `remote_store` bypasses the scalar data cache.
- *     `put` codegen emits the cache invalidation at the peer address.
+ *     `system.fence`. Both transfers bypass the producer scalar data cache.
  *   - after each **wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
  *     communication acquire. PTOAS may omit a marked CMO if scalar GM cache
  *     maintenance is unnecessary. Batched:
@@ -51,10 +45,10 @@
  *     the waits, so after the last is equivalent to after every wait.
  *   - **notify**: nothing.
  *
- * Example shapes (`cacheinvalid(peer)` shown in brackets is codegen-only, not IR):
+ * Example sequences:
  *
  *   remote_store; notify         -> remote_store; fence; notify
- *   put; notify                  -> put; [cacheinvalid(peer)]; fence; notify
+ *   put; notify                  -> put; fence; notify
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
  *   wait; read                   -> wait; cacheinvalid(comm_acquire=True); read
  *
@@ -305,8 +299,6 @@ class InsertCommMarkers : public IRMutator {
           changed = true;
         }
       } else if (IsRemoteWrite(LeafCall(child))) {
-        // Remote write: codegen emits the peer-region cacheinvalid (peer offset is
-        // not IR-expressible yet); the pass inserts only the GM release fence.
         if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
@@ -384,7 +376,7 @@ class InsertCommMarkers : public IRMutator {
       out.push_back(MakeCacheInvalid(target, body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (IsRemoteWrite(LeafCall(body))) {
-      out.push_back(MakeNoArgOp("system.fence", body->span_));  // codegen emits the peer cacheinvalid
+      out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (eff == Effect::kWrite) {
       // Opaque write (Submit / unregistered op): conservative whole-GM ci + fence.
       out.push_back(MakeCacheInvalidAll(body->span_));
