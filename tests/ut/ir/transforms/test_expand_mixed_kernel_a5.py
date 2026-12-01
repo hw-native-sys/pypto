@@ -409,8 +409,11 @@ def test_cube_store_in_tuple_loop_initializer(column):
             return result
 
     after = _expand_raw(Before)
-    cube = ir.python_print(after.get_function("main_aic"))
-    vec = ir.python_print(after.get_function("main_aiv"))
+    aic = after.get_function("main_aic")
+    aiv = after.get_function("main_aiv")
+    assert aic is not None and aiv is not None
+    cube = ir.python_print(aic)
+    vec = ir.python_print(aiv)
     assert cube.count("pl.tile.store(") == vec.count("pl.tile.store(") == 1
     assert "pl.tile.matmul(" not in vec
     assert "pl.tile.tpush_to_aiv(" in cube and "pl.tile.tpop_from_aic(" in vec
@@ -748,7 +751,9 @@ def test_gm_packing_preserves_parameter_load(binding, operand, columns):
     after = _expand_raw(_gm_handle_program(binding, operand, columns))
     if columns == 32:
         _assert_gm_publication(after, 1)
-        assert "pl.tile.load(slot" in ir.python_print(after.get_function("main_aiv"))
+        aiv = after.get_function("main_aiv")
+        assert aiv is not None
+        assert "pl.tile.load(slot" in ir.python_print(aiv)
     else:
         text = ir.python_print(after)
         assert text.count("pl.tile.tpush_to_aiv(") == text.count("pl.tile.tpop_from_aic(") == 1
