@@ -85,21 +85,16 @@ class Origins : public IRVisitor {
 
  private:
   ExprPtr CallResult(const ExprPtr& expr, size_t index, bool projection = false) {
-    OpPtr op;
-    std::vector<ExprPtr> args;
-    if (auto call = As<Call>(expr)) {
-      op = call->op_;
-      args = call->args_;
-    }
-    if (auto call = As<Submit>(expr)) {
-      op = call->op_;
-      args = call->args_;
-    }
+    const auto call = As<Call>(expr);
+    const auto submit = As<Submit>(expr);
+    if (!call && !submit) return nullptr;
+    const auto& op = call ? call->op_ : submit->op_;
+    const auto& args = call ? call->args_ : submit->args_;
     auto callee = As<GlobalVar>(op) ? program_->GetFunction(op->name_) : nullptr;
     if (!callee) return nullptr;
     // A direct call with one tuple-valued return exposes its elements. A
     // Submit wraps the declared return positions in a tuple with a task ID.
-    const bool tuple_elements = projection && As<Call>(expr) && return_lineage::HasSingleTupleReturn(callee);
+    const bool tuple_elements = projection && call && return_lineage::HasSingleTupleReturn(callee);
     auto& cache = tuple_elements ? tuple_returns_ : returns_;
     auto [it, inserted] = cache.try_emplace(callee.get());
     if (inserted) {
