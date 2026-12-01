@@ -265,56 +265,56 @@ TypePtr Binary(const Args& a, const Kwargs& k, const std::string& name) {
 enum class Saturation { Forbidden, Required, NoSatOnly };
 
 struct ConversionRule {
-  DataType source;
-  DataType target;
   std::string_view rounding;
   Saturation saturation;
+  DataType source;
+  DataType target;
 };
 
 // Keep the operand and attribute contract explicit for each pair. Same-width
 // floating conversions can have different saturation rules in each direction.
 constexpr ConversionRule kConversionRules[] = {
-    {DataType::FP16, DataType::FP32, "", Saturation::Forbidden},
-    {DataType::BF16, DataType::FP32, "", Saturation::Forbidden},
-    {DataType::FP4E2M1X2, DataType::BF16, "", Saturation::Forbidden},
-    {DataType::FP4E1M2X2, DataType::BF16, "", Saturation::Forbidden},
-    {DataType::INT32, DataType::FP32, "", Saturation::Forbidden},
-    {DataType::INT8, DataType::FP16, "", Saturation::Forbidden},
-    {DataType::INT8, DataType::INT16, "", Saturation::Forbidden},
-    {DataType::INT8, DataType::INT32, "", Saturation::Forbidden},
-    {DataType::INT16, DataType::INT32, "", Saturation::Forbidden},
-    {DataType::UINT8, DataType::UINT16, "", Saturation::Forbidden},
-    {DataType::UINT8, DataType::UINT32, "", Saturation::Forbidden},
-    {DataType::UINT16, DataType::UINT32, "", Saturation::Forbidden},
-    {DataType::INT32, DataType::INT8, "", Saturation::NoSatOnly},
-    {DataType::INT32, DataType::INT16, "", Saturation::Required},
-    {DataType::INT16, DataType::INT8, "", Saturation::NoSatOnly},
-    {DataType::UINT32, DataType::UINT8, "", Saturation::Required},
-    {DataType::UINT32, DataType::UINT16, "", Saturation::Required},
-    {DataType::UINT16, DataType::UINT8, "", Saturation::Required},
-    {DataType::FP32, DataType::FP16, "RAZ", Saturation::Required},
-    {DataType::FP32, DataType::BF16, "RAZ", Saturation::Required},
-    {DataType::FP16, DataType::BF16, "RAHZ", Saturation::Forbidden},
-    {DataType::BF16, DataType::FP16, "RAHZ", Saturation::Required},
-    {DataType::FP32, DataType::INT32, "RAFCZ", Saturation::Required},
-    {DataType::FP32, DataType::INT16, "RAFCZ", Saturation::Required},
-    {DataType::FP16, DataType::INT32, "RAFCZ", Saturation::Forbidden},
-    {DataType::FP16, DataType::INT16, "RAFCZ", Saturation::Required},
-    {DataType::FP16, DataType::INT8, "RAFCZ", Saturation::Required},
-    {DataType::FP16, DataType::UINT8, "RAFCZ", Saturation::Required},
-    {DataType::BF16, DataType::INT32, "RAFCZ", Saturation::Required},
-    {DataType::FP32, DataType::FP8E4M3FN, "RAZ", Saturation::Required},
-    {DataType::FP32, DataType::FP8E5M2, "RAHZ", Saturation::Required},
-    {DataType::FP16, DataType::FP8E4M3FN, "RAHZ", Saturation::Required},
-    {DataType::FP16, DataType::FP8E5M2, "RAHZ", Saturation::Required},
-    {DataType::BF16, DataType::FP8E4M3FN, "RAHZ", Saturation::Required},
-    {DataType::BF16, DataType::FP8E5M2, "RAHZ", Saturation::Required},
-    {DataType::FP8E4M3FN, DataType::FP32, "", Saturation::Forbidden},
-    {DataType::FP8E4M3FN, DataType::FP16, "", Saturation::Forbidden},
-    {DataType::FP8E4M3FN, DataType::BF16, "", Saturation::Forbidden},
-    {DataType::FP8E5M2, DataType::FP32, "", Saturation::Forbidden},
-    {DataType::FP8E5M2, DataType::FP16, "", Saturation::Forbidden},
-    {DataType::FP8E5M2, DataType::BF16, "", Saturation::Forbidden},
+    {"", Saturation::Forbidden, DataType::FP16, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::BF16, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP4E2M1X2, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::FP4E1M2X2, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::INT32, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::INT16},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::INT32},
+    {"", Saturation::Forbidden, DataType::INT16, DataType::INT32},
+    {"", Saturation::Forbidden, DataType::UINT8, DataType::UINT16},
+    {"", Saturation::Forbidden, DataType::UINT8, DataType::UINT32},
+    {"", Saturation::Forbidden, DataType::UINT16, DataType::UINT32},
+    {"", Saturation::NoSatOnly, DataType::INT32, DataType::INT8},
+    {"", Saturation::Required, DataType::INT32, DataType::INT16},
+    {"", Saturation::NoSatOnly, DataType::INT16, DataType::INT8},
+    {"", Saturation::Required, DataType::UINT32, DataType::UINT8},
+    {"", Saturation::Required, DataType::UINT32, DataType::UINT16},
+    {"", Saturation::Required, DataType::UINT16, DataType::UINT8},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::FP16},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::BF16},
+    {"RAHZ", Saturation::Forbidden, DataType::FP16, DataType::BF16},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP16},
+    {"RAFCZ", Saturation::Required, DataType::FP32, DataType::INT32},
+    {"RAFCZ", Saturation::Required, DataType::FP32, DataType::INT16},
+    {"RAFCZ", Saturation::Forbidden, DataType::FP16, DataType::INT32},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::INT16},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::INT8},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::UINT8},
+    {"RAFCZ", Saturation::Required, DataType::BF16, DataType::INT32},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::FP32, DataType::FP8E5M2},
+    {"RAHZ", Saturation::Required, DataType::FP16, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::FP16, DataType::FP8E5M2},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP8E5M2},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::BF16},
 };
 
 TypePtr Convert(const Args& args, const Kwargs& kwargs) {
@@ -322,7 +322,7 @@ TypePtr Convert(const Args& args, const Kwargs& kwargs) {
   auto value = Register(args[0], RegKind::VecReg, true);
   const auto src = value->GetDType();
   const auto dst = GetRequiredKwarg<DataType>(kwargs, "dtype", "reg.convert");
-  const ConversionRule identity{src, src, "", Saturation::Forbidden};
+  const ConversionRule identity{"", Saturation::Forbidden, src, src};
   const auto* rule = src == dst ? &identity
                                 : std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
                                                [src, dst](const auto& entry) {
