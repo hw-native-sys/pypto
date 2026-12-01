@@ -398,7 +398,7 @@ def kernel(
     output: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],      # InOut
     result: pl.Out[pl.Tensor[[16, 128], pl.FP32]],        # Out
     scale: pl.Scalar[pl.FP32],                             # In (default)
-) -> pl.Tensor[[16, 128], pl.FP32]:
+) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32]]:
     ...
 ```
 
@@ -471,6 +471,39 @@ program:
 ```python
 disabled = passes.DiagnosticCheckSet()
 disabled.insert(passes.DiagnosticCheck.OutParamWriteDropped)
+ir.compile(program, disabled_diagnostics=disabled)
+```
+
+#### Function Signature, Return, and Submit Contract
+
+These rules apply to ordinary and distributed functions, including HOST/CHIP functions and
+declaration-only external kernels. `Inline`, `SIMT`, and `VF` signatures are exempt.
+The checks run at `PrePipeline` and emit warnings. Legacy programs retain their existing compilation behavior.
+
+1. **Parameter order (`ParamDirectionOrder`).** Group ordinary and distributed tensors in
+   `In -> InOut -> Out` order. Scalars may appear anywhere. Other types, including `CommCtx`, do not participate.
+2. **Return signature (`ReturnWritableContract`).** An empty return (`-> None`) is always allowed by this
+   contract. For a non-empty return, list every `InOut` tensor followed by every `Out` tensor, preserving
+   declaration order within each group. A single tuple annotation supplies its top-level slots. Each slot
+   must match the corresponding parameter's tensor kind, dtype, rank, and provably equal extent on every axis.
+   The check compares signature types only.
+3. **Task arguments (`SubmitOmittedOut`).** Pass every callee parameter to `pl.submit` and
+   `pl.spmd_submit`. Allocate a temporary output explicitly when needed. In distributed IR, any omitted
+   outputs precede the materialized trailing `CommCtx` arguments.
+
+```python
+# kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
+out = pl.create_tensor([16, 128], dtype=pl.FP32)
+(state, out), tid = pl.submit(self.kernel, x, state, out)
+# Deprecated: (state, out), tid = pl.submit(self.kernel, x, state)
+```
+
+Putting `out` before `x` triggers the order warning. Declaring only `out` as the return triggers the
+count warning. This example suppresses the submit warning for one compilation.
+
+```python
+disabled = passes.DiagnosticCheckSet()
+disabled.insert(passes.DiagnosticCheck.SubmitOmittedOut)
 ir.compile(program, disabled_diagnostics=disabled)
 ```
 
