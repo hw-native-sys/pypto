@@ -274,34 +274,41 @@ def test_vpto_rejects_images_that_text_loader_cannot_load(device_elf, kwargs, er
         validate_device_image(device_elf(**kwargs))
 
 
-@pytest.mark.parametrize("section_name", [b".extra", b"__CCE_VF_STACK_SIZE"])
-@pytest.mark.parametrize("flags", [2, 3])
-def test_vpto_accepts_additional_allocated_sections(device_elf, section_name, flags):
-    from pypto.runtime._vpto import validate_device_image  # noqa: PLC0415
-
-    image = bytearray(device_elf(extra_flags=flags, extra_size=4))
-    names = b"\0.shstrtab\0.text\0" + section_name + b"\0"
-    section_offset = struct.unpack_from("<Q", image, 40)[0]
-    struct.pack_into("<Q", image, section_offset + 64 + 24, len(image))
-    image.extend(names)
-    struct.pack_into("<Q", image, section_offset + 64 + 32, len(names))
-    validate_device_image(bytes(image))
-
-
-@pytest.mark.parametrize(
-    "name,kind", [(b".data", 1), (b".rodata.constants", 1), (b".bss", 8), (b".custom_storage", 8)]
-)
-def test_vpto_rejects_allocated_data_sections(device_elf, name, kind):
-    from pypto.runtime._vpto import validate_device_image  # noqa: PLC0415
-
-    image = bytearray(device_elf(extra_flags=2, extra_kind=kind, extra_size=4))
+def _device_elf_with_extra_section(device_elf, name, kind, flags, size):
+    image = bytearray(device_elf(extra_flags=flags, extra_kind=kind, extra_size=size))
     names = b"\0.shstrtab\0.text\0" + name + b"\0"
     section_offset = struct.unpack_from("<Q", image, 40)[0]
     struct.pack_into("<Q", image, section_offset + 64 + 24, len(image))
     image.extend(names)
     struct.pack_into("<Q", image, section_offset + 64 + 32, len(names))
-    with pytest.raises(ValueError, match="allocated data section"):
-        validate_device_image(bytes(image))
+    return bytes(image)
+
+
+@pytest.mark.parametrize("size", [4, 8])
+def test_vpto_accepts_bisheng_vf_stack_metadata(device_elf, size):
+    image = _device_elf_with_extra_section(device_elf, b"__CCE_VF_STACK_SIZE", 1, 3, size)
+    validate_device_image(image)
+
+
+@pytest.mark.parametrize(
+    "name,kind,flags,size",
+    [
+        (b".data", 1, 3, 4),
+        (b".rodata.constants", 1, 2, 4),
+        (b".bss", 8, 3, 4),
+        (b".lookup", 1, 2, 4),
+        (b".text.cold", 1, 6, 4),
+        (b".init_array", 14, 3, 8),
+        (b"__CCE_VF_STACK_SIZE.extra", 1, 3, 4),
+        (b"__CCE_VF_STACK_SIZE", 8, 3, 4),
+        (b"__CCE_VF_STACK_SIZE", 1, 6, 4),
+        (b"__CCE_VF_STACK_SIZE", 1, 3, 3),
+    ],
+)
+def test_vpto_rejects_unsupported_allocated_sections(device_elf, name, kind, flags, size):
+    image = _device_elf_with_extra_section(device_elf, name, kind, flags, size)
+    with pytest.raises(ValueError, match="unsupported allocated section"):
+        validate_device_image(image)
 
 
 def _text_only_elf():
@@ -631,7 +638,7 @@ def test_real_cannbotdsl_text_only_compile(compiler_module, tmp_path, dynamic, l
     includes.extend(tmp_path / path for path in artifact.include_dirs)
     kwargs = dict(pto_isa_root=str(tmp_path), extra_include_dirs=[str(p) for p in includes], text_only=True)
     if live_data:
-        with pytest.raises(ValueError, match="allocated data section"):
+        with pytest.raises(ValueError, match="unsupported allocated section"):
             compiler.compile_incore(str(source), **kwargs)
     else:
         binary = compiler.compile_incore(str(source), **kwargs)
@@ -928,7 +935,7 @@ def test_native_entry_check_preserves_block_local_sections(device_elf, kind):
 
     image = device_elf(extra_flags=3, extra_kind=kind, extra_size=16).replace(b".extra\0", b".data\0\0")
     validate_device_entry(image)
-    with pytest.raises(ValueError, match="allocated data section"):
+    with pytest.raises(ValueError, match="unsupported allocated section"):
         validate_device_image(image)
 
 

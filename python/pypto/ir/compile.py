@@ -399,7 +399,7 @@ def compile(  # noqa: PLR0913
             Has no effect when ``skip_ptoas=True``.
         backend_type: Backend type for passes and codegen (default: Ascend910)
         allow_reg_spill: Allow A5 RegScope VF helpers to spill registers to VF stack.
-            Defaults to False; other targets and independent SIMT helpers are unaffected.
+            Defaults to True. The guard applies only to A5 RegScope VF helpers.
         skip_ptoas: Skip the ptoas compilation step and emit raw MLIR (.pto) files
             instead of compiled C++ kernel wrappers.
         emit_source_loc: When True, each generated ``.pto`` operation carries an

@@ -329,7 +329,7 @@ class KernelCompiler:
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
             "reg-spill-policy-v1",
-            "device-image-data-sections-v2",
+            "device-image-allocated-sections-v3",
             _vpto.REG_SPILL_GUARD_FLAG,
             "bisheng-memory-attrs-v1",
             check_ptoas_version(ptoas),
