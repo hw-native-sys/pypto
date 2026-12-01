@@ -24,7 +24,8 @@ import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-from pypto import ir, passes
+from pypto import codegen, ir, passes
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 # ---------------------------------------------------------------------------
 # Shared helpers: program builders and pass invocation
@@ -776,6 +777,57 @@ def test_gm_packing_preserves_parameter_load(binding, operand, columns):
 def test_gm_packed_operand_escapes_at_call(binding):
     with pytest.raises(ValueError, match="shared GM parameter"):
         _expand_raw(_gm_handle_program(binding))
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        """for i, (carry,) in pl.range(count, init_values=(pair[0],)):
+            value = pl.load(carry, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pl.store(value, [0, 0], out)
+            result = pl.yield_(carry)
+        return result""",
+        """for carry, i in pl.while_(init_values=(pair[1], 0)):
+            pl.cond(i < count)
+            value = pl.load(carry, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pl.store(value, [0, 0], out)
+            result, _step = pl.yield_(carry, i + 1)
+        return result""",
+        """value = pl.load(slot, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        pl.store(value, [0, 0], out)
+        return pair[0]""",
+    ],
+    ids=["for_initializer", "while_initializer", "return_projection"],
+)
+def test_same_gm_projection_in_live_control_flow_reaches_pto_codegen(consumer):
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
+             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], choose: pl.Scalar[pl.BOOL],
+             count: pl.Scalar[pl.INDEX]) -> pl.Tensor[[16, 32], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        written = pl.store(pl.matmul(left, right), [0, 0], slot)
+        if choose:
+            pair = pl.yield_((written, slot))
+        else:
+            pair = pl.yield_((slot, written))
+        {consumer}
+""")
+    after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
+    text = ir.python_print(after)
+    assert "set_intra_block(pipe=pl.PipeType.FIX, event_id=8," in text
+    assert "wait_intra_block(pipe=pl.PipeType.MTE2, event_id=8," in text
+    kernels = [
+        func
+        for func in after.functions.values()
+        if func.func_type in (ir.FunctionType.AIC, ir.FunctionType.AIV)
+    ]
+    pto = codegen.PTOCodegen().generate(ir.Program(kernels, after.name, after.span))
+    assert "pto.tload" in pto and "pto.tstore" in pto
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():

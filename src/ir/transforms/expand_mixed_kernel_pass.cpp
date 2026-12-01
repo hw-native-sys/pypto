@@ -1392,12 +1392,17 @@ class GmCallOperands : public var_collectors::VarDefUseCollector {
  public:
   std::unordered_set<const Stmt*> tracked_accesses;
   var_collectors::VarDefUseCollector operands;
+  bool has_tensor_projection = false;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override { VisitValue(op.get(), op->value_); }
   void VisitStmt_(const EvalStmtPtr& op) override { VisitValue(op.get(), op->expr_); }
   void VisitExpr_(const CallPtr& op) override { operands.VisitExpr(op); }
   void VisitExpr_(const SubmitPtr& op) override { operands.VisitExpr(op); }
+  void VisitExpr_(const TupleGetItemExprPtr& op) override {
+    has_tensor_projection |= AsTensorTypeLike(op->GetType()) != nullptr;
+    IRVisitor::VisitExpr_(op);
+  }
   void VisitStmt_(const SimtLaunchStmtPtr& op) override { operands.VisitStmt(op); }
   void VisitStmt_(const RegScopeStmtPtr& op) override { operands.VisitStmt(op); }
   // The loop visitor visits each initializer once. Using a handle does not evaluate it again.
@@ -1415,20 +1420,40 @@ class GmCallOperands : public var_collectors::VarDefUseCollector {
   }
 };
 
-// Use the proven parameter for a live GM access through a tuple projection.
-// This lets dead tuple-valued control-flow results disappear before PTO codegen.
-class BindProjectedGmAccesses : public IRMutator {
+// A projected GM handle can survive in loop initializers, yields and returns.
+// Rewriting the projection lets IRMutator update IterArg definitions and uses together.
+class BindProjectedGmHandles : public IRMutator {
  public:
-  std::unordered_map<const Call*, VarPtr> parameters;
+  explicit BindProjectedGmHandles(const std::function<const Var*(const ExprPtr&)>& binding_root)
+      : binding_root_(binding_root) {}
+  std::unordered_map<const Var*, VarPtr> parameters;
+  std::unordered_map<const Call*, VarPtr> accesses;
 
  protected:
-  ExprPtr VisitExpr_(const CallPtr& call) override {
-    const auto it = parameters.find(call.get());
-    if (it == parameters.end()) return IRMutator::VisitExpr_(call);
-    auto args = call->args_;
-    args[IsOp(call, "tile.store") ? 2 : 0] = it->second;
-    return std::make_shared<Call>(call->op_, args, call->kwargs_, call->attrs_, call->GetType(), call->span_);
+  ExprPtr VisitExpr_(const TupleGetItemExprPtr& item) override {
+    if (AsTensorTypeLike(item->GetType())) {
+      const auto it = parameters.find(binding_root_(item));
+      if (it != parameters.end() && structural_equal(item->GetType(), it->second->GetType())) {
+        return it->second;
+      }
+    }
+    return IRMutator::VisitExpr_(item);
   }
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    auto updated = IRMutator::VisitExpr_(call);
+    const auto it = accesses.find(call.get());
+    if (it == accesses.end()) return updated;
+    const auto rewritten = As<Call>(updated);
+    const size_t index = IsOp(call, "tile.store") ? 2 : 0;
+    if (rewritten->args_[index] == it->second) return updated;
+    auto args = rewritten->args_;
+    args[index] = it->second;
+    return std::make_shared<Call>(rewritten->op_, args, rewritten->kwargs_, rewritten->attrs_,
+                                  rewritten->GetType(), rewritten->span_);
+  }
+
+ private:
+  const std::function<const Var*(const ExprPtr&)>& binding_root_;
 };
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
@@ -1557,6 +1582,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       if (!contains_tensor(arg->GetType())) continue;
       if (const Var* origin = binding_root(arg->initValue_)) {
         roots[arg.get()] = origin;
+        if (via_projection(arg->initValue_)) projected_handles.insert(arg.get());
         carried_origins.insert(origin);
       } else {
         connect_sources(arg, arg->initValue_);
@@ -1703,7 +1729,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
   };
   std::unordered_map<const Var*, VarPtr> parameters;
   for (const auto& param : params) parameters.emplace(param.get(), param);
-  BindProjectedGmAccesses projected_accesses;
+  BindProjectedGmHandles projections(binding_root);
   for (const Var* origin : origin_order) {
     const auto& phase = phases.at(origin);
     if (phase.stores.empty()) continue;
@@ -1722,12 +1748,13 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
                  phase.stores.front().stmt->span_)
           << "Cannot establish a shared GM parameter for cross-core accesses to '" << origin->name_hint_
           << "'";
+      if (calls.has_tensor_projection) projections.parameters.emplace(origin, parameters.at(origin));
       auto bind_projection = [&](const GmAccess& access, size_t index) {
         const auto& operand = access.call->args_[index];
         if (!via_projection(operand)) return;
         CHECK_SPAN(structural_equal(operand->GetType(), origin->GetType()), operand->span_)
             << "Cannot bind a GM tuple projection to a different view of '" << origin->name_hint_ << "'";
-        projected_accesses.parameters.emplace(access.call.get(), parameters.at(origin));
+        projections.accesses.emplace(access.call.get(), parameters.at(origin));
       };
       for (const auto& read : phase.loads) bind_projection(read, 0);
       for (const auto& write : phase.stores) {
@@ -1958,11 +1985,11 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
    private:
     const std::unordered_map<const Stmt*, StmtPtr>& replacements_;
   } rewriter(replacements);
-  if (replacements.empty() && after_outer.empty() && projected_accesses.parameters.empty()) return stmts;
+  if (replacements.empty() && after_outer.empty() && projections.parameters.empty()) return stmts;
   std::vector<StmtPtr> result;
   for (const auto& stmt : stmts) {
     auto rewritten = rewriter.VisitStmt(stmt);
-    if (!projected_accesses.parameters.empty()) rewritten = projected_accesses.VisitStmt(rewritten);
+    if (!projections.parameters.empty()) rewritten = projections.VisitStmt(rewritten);
     auto children = FlattenBody(rewritten);
     result.insert(result.end(), children.begin(), children.end());
     if (auto tail = after_outer.find(stmt.get()); tail != after_outer.end()) {
