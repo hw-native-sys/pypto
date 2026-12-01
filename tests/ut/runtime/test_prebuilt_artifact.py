@@ -291,6 +291,26 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
     fake_runtime.interface.ChipCallable.build.assert_not_called()
 
 
+def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
+    """Before Simpler #3262, HOST_BUILD_GRAPH_EXPERIMENTAL already recorded
+    runtime_name="host_build_graph" — the name a fresh post-#3262 HOST_BUILD_GRAPH
+    artifact now also uses, for a physically different (retired) implementation.
+    A name-based check alone cannot tell these apart; the schema bump to 3 rejects
+    every pre-#3262 (schema 2) A5 HBG manifest regardless of which name it recorded."""
+    _chip(tmp_path)
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
+    manifest = tmp_path / _prebuilt.BINARY_MANIFEST
+    data = json.loads(manifest.read_text())
+    data["schema"] = 2
+    data["runtime_name"] = "host_build_graph"
+    data["runtime_config"]["runtime"] = "host_build_graph"
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="[Rr]ebuild"):
+        _prebuilt.load_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
+    fake_runtime.interface.CoreCallable.build.assert_not_called()
+    fake_runtime.interface.ChipCallable.build.assert_not_called()
+
+
 def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
     _generated(tmp_path, BuildKind.DISTRIBUTED)
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)

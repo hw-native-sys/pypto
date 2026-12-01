@@ -7,15 +7,15 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Single-block A5 AIC/AIV/MIX execution of CANNBotDSL exports on TMR and percounter.
+"""Single-block A5 AIC/AIV/MIX execution of CANNBotDSL exports on TMR and host_build_graph.
 
 Both executors call callbacks serially on each physical core, including queued
 tasks, without using callback-local UB/L1/L0 memory or sync events during the
-call. Percounter keeps executor state in SSBUF, which local-allocation checks
-exclude. This bridge drains before entry and before return, restores the default
-device state, and relies on completion-based dependencies: TMR publishes MIX
-completion after AIC, AIV0 and AIV1 return, while percounter counts each
-participant's post-barrier completion before releasing consumers.
+call. host_build_graph keeps executor state in SSBUF, which local-allocation
+checks exclude. This bridge drains before entry and before return, restores the
+default device state, and relies on completion-based dependencies: TMR publishes
+MIX completion after AIC, AIV0 and AIV1 return, while host_build_graph counts
+each participant's post-barrier completion before releasing consumers.
 """
 
 import hashlib
@@ -128,12 +128,12 @@ def _validate_local_memory(resources: dict[str, Any], cores: tuple[Core, ...]) -
 
 def _validate(prepared: PreparedKernel, target: RuntimeTarget) -> None:
     validate_target(prepared, target)
-    if target.runtime not in ("tmr", "percounter") or (
+    if target.runtime not in ("tmr", "host_build_graph") or (
         target.version,
         target.compile_target.architecture,
         target.compile_target.compiler,
     ) != ("1", "a5", "ccec"):
-        raise ContractError("CANNBotDSL bridge requires TMR or percounter v1 on a5/ccec")
+        raise ContractError("CANNBotDSL bridge requires TMR or host_build_graph v1 on a5/ccec")
     execution = prepared.execution
     if (execution.cores, execution.aiv_lanes) not in (
         ((Core.AIC,), 0),
@@ -198,7 +198,7 @@ def _validate(prepared: PreparedKernel, target: RuntimeTarget) -> None:
 def lower(prepared: PreparedKernel, target: RuntimeTarget) -> ExternalTask:
     """Lower a descriptor export to the selected runtime's synchronous AIC/AIV callback."""
     _validate(prepared, target)
-    host_graph = target.runtime == "percounter"
+    host_graph = target.runtime == "host_build_graph"
     adapter = build_call_adapter(prepared, host_graph=host_graph)
     checker = build_binding_checker(prepared)
     lines = [
@@ -292,8 +292,8 @@ def compile_task(task: ExternalTask, compiler: "KernelCompiler", *, pto_isa_root
                     source.source,
                     core_type=core.value,
                     pto_isa_root=pto_isa_root,
-                    runtime_name="percounter"
-                    if task.target.runtime == "percounter"
+                    runtime_name="host_build_graph"
+                    if task.target.runtime == "host_build_graph"
                     else "tensormap_and_ringbuffer",
                     extra_include_dirs=[
                         *source.include_dirs,

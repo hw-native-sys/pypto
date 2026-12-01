@@ -143,7 +143,7 @@ snapshot exists. This provider is therefore not registered with the capture-only
 registry and does not claim preparation-cache reuse.
 
 The A5 bridge supports direct TMR execution and automatic ordinary JIT discovery
-on TMR or A5 default HBG (`percounter`) for single-block AIC/AIV/MIX kernels.
+on TMR or A5 default HBG (`host_build_graph`) for single-block AIC/AIV/MIX kernels.
 Complete input capture, persistent reuse, and performance acceptance remain
 separate work. Preparation and native binary compilation do not use caches.
 
@@ -185,7 +185,7 @@ from that export; MIX produces one Group containing an AIC and a dual-lane AIV
 member. Ordinary PyPTO producers and consumers can surround the call.
 
 Use `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` or ordinary JIT execution
-with that configuration and either TMR or A5 default HBG (`percounter`). `specialize()` and `lower()`
+with that configuration and either TMR or A5 default HBG (`host_build_graph`). `specialize()` and `lower()`
 are currently unsupported for these bindings; inspect the compiled program instead. This first JIT subset requires positive
 static ND shapes, packed strides, a 64-byte-aligned first element, and an extent
 that occupies whole 64-byte cache lines. Shape/stride/alignment/bounds checks run
@@ -224,8 +224,8 @@ changed inputs and NaN outputs; the MIX consumer uses both native results.
 ### A5 AIC/AIV/MIX runtime path
 
 `pypto.backend.cannbotdsl_runtime.lower(prepared, target)` accepts
-`cannbotdsl.device_callable` v1 for TMR or `percounter` v1 on `a5/ccec`
-(`TMRBridge.lower` delegates the TMR target and rejects `percounter`). It
+`cannbotdsl.device_callable` v1 for TMR or `host_build_graph` v1 on `a5/ccec`
+(`TMRBridge.lower` delegates the TMR target and rejects `host_build_graph`). It
 supports one AIC, one AIV, or one hardware-paired
 AIC + two AIV group (MIX). It requires no implicit workspace and the exporter's exact resource, state,
 loading and completion declarations. Static, disjoint allocations in AIV UB and
@@ -769,10 +769,13 @@ self-contained-image checks remain enabled for helper builds.
 
 Mutable binary-cache contexts use schema 3: older stamps invalidate both raw
 payloads and cached ELF sidecars, even when their hashes match. Published
-`BINARY_READY` manifests use schema 2, including distributed parent and child
-manifests. Older prebuilt manifests are rejected before callable construction;
-rebuild those artifacts from source. Raw bytes alone cannot prove where their
-original ELF entry was located. New, validated cache entries remain reusable.
+`BINARY_READY` manifests also use schema 3, including distributed parent and
+child manifests (bumped from schema 2 when Simpler #3262 made an A5 HBG
+manifest's recorded runtime name ambiguous across the retired/renamed
+implementations; see `docs/en/dev/codegen/02-kernel_wrapper.md`). Older
+prebuilt manifests are rejected before callable construction; rebuild those
+artifacts from source. Raw bytes alone cannot prove where their original ELF
+entry was located. New, validated cache entries remain reusable.
 
 ## Versions and cache identity
 

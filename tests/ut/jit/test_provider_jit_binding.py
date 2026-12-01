@@ -48,7 +48,7 @@ class _Binding:
         ctx = context
         assert platform == "a5"
         if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH:
-            ctx.external_runtime = "percounter"
+            ctx.external_runtime = "host_build_graph"
         else:
             assert runtime == passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         request = request_from_context(ctx, CompileTarget("a5", "ccec", "test"))
@@ -169,7 +169,7 @@ def test_hbg_graph_checks_actual_native_arguments_before_every_submit(
     )
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         compiled = entry.compile(config=config)
-    with pytest.raises(ValueError, match="requires percounter"):
+    with pytest.raises(ValueError, match="requires host_build_graph"):
         pto_backend._validate_external_bridge_runtime(
             compiled.program, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         )
@@ -179,7 +179,7 @@ def test_hbg_graph_checks_actual_native_arguments_before_every_submit(
     assert check < source.index("rt_submit_graph(", check)
     assert source.count("test_native_preflight(bindings);") == 1
     assert "bindings.add_input(args.tensor(" in source
-    assert "percounter" in (Path(compiled.output_dir) / "kernel_config.py").read_text()
+    assert "host_build_graph" in (Path(compiled.output_dir) / "kernel_config.py").read_text()
 
 
 def test_hbg_graph_validates_hoisted_view_at_each_call(tmp_path, native_api, monkeypatch):
@@ -254,7 +254,7 @@ def test_hbg_graph_supports_producer_consumer_chain_with_hoisted_create(
     assert check < source.index("rt_submit_graph(", check)
     assert source.count("test_native_preflight(bindings);") == 1
     pto_backend._validate_external_bridge_runtime(compiled.program, passes.RuntimeKind.HOST_BUILD_GRAPH)
-    with pytest.raises(ValueError, match="requires percounter"):
+    with pytest.raises(ValueError, match="requires host_build_graph"):
         pto_backend._validate_external_bridge_runtime(
             compiled.program, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
         )
@@ -422,13 +422,35 @@ def test_cannbot_binding_rejects_unproven_cache_line_views(tmp_path, shape):
     [
         ("a5sim", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER),
         ("a2a3", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER),
-        ("a5", passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL),
+        ("a2a3", passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL),
     ],
 )
 def test_cannbot_binding_rejects_unsupported_target(tmp_path, platform, runtime):
     binding = CANNBotDSLBinding(CANNBotDSLProvider(), object())
     with pytest.raises(ContractError, match="requires platform a5"):
         binding.prepare(_context((32,)), platform, runtime, str(tmp_path))
+
+
+def test_cannbot_binding_honors_experimental_hbg_alias(tmp_path, monkeypatch):
+    """HOST_BUILD_GRAPH_EXPERIMENTAL now resolves to the same A5 HBG implementation
+    as HOST_BUILD_GRAPH (Simpler #3262 retired the implementation it used to name),
+    so it must be admitted past the platform/runtime guard here too — the same
+    guard that used to reject it. Stubs CANNBotDSLProvider.prepare() with a marker
+    exception so the guard is exercised deterministically, independent of whether
+    the optional ``cannbotdsl`` package happens to be installed in this environment.
+    """
+
+    class _Marker(Exception):
+        pass
+
+    def _raise_marker(self, kernel, request):
+        raise _Marker
+
+    monkeypatch.setattr(CANNBotDSLProvider, "prepare", _raise_marker)
+    binding = CANNBotDSLBinding(CANNBotDSLProvider(), object())
+    context = _context((32,))
+    with pytest.raises(_Marker):
+        binding.prepare(context, "a5", passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, str(tmp_path))
 
 
 def test_automatic_discovery_is_request_owned_and_identity_based(native_api):
