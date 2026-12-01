@@ -12,27 +12,16 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 
-_Entry = TypeVar("_Entry", bound=Callable[..., Any])
+if TYPE_CHECKING:
+    from pypto.ir.param_info import _ParamInfo
+
 _CACHE_SIZE = 4
-
-
-def static_rank_orchestration(entry: _Entry) -> _Entry:
-    """Opt a Host entry into descriptor replay for persistent dispatch.
-
-    The entry must issue one independent PyPTO chip submission per rank, in
-    rank order. Its only other effects may be stable domain requests through
-    the supplied provider and retaining objects in the dispatch keepalive.
-    Task descriptors must depend only on the bound tensor identities and
-    metadata. The entry must ignore the task handles returned by submission.
-    """
-    setattr(entry, "_pypto_static_rank_orchestration", True)
-    return entry
 
 
 def _tensor_key(value: Any) -> tuple[Any, ...]:
@@ -183,10 +172,9 @@ class PreparedDecode:
         return True
 
 
-def load(entry: Callable[..., Any], param_infos: Sequence[Any]) -> PreparedDecode | None:
-    if getattr(entry, "_pypto_static_rank_orchestration", False) is True and all(
-        info.shape is not None for info in param_infos
-    ):
+def load(param_infos: "Sequence[_ParamInfo]") -> PreparedDecode | None:
+    """Create a replay cache if the program and native arguments are eligible."""
+    if all(info.shape is not None for info in param_infos):
         from simpler.task_interface import TaskArgs  # noqa: PLC0415
 
         if callable(getattr(TaskArgs, "snapshot_for_replay", None)):

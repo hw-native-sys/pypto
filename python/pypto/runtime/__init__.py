@@ -71,7 +71,6 @@ from .distributed_runner import (
 )
 from .log_config import configure_log
 from .log_config import current_level as log_level
-from .prepared_decode import static_rank_orchestration
 from .pto_isa import ensure_pto_isa_root, pto_isa_include_dir
 from .runner import (
     CompileOptions,
@@ -115,7 +114,6 @@ __all__ = [
     "ChipWorker",
     "DeviceTensor",
     "StackedDeviceTensor",
-    "static_rank_orchestration",
     "DistributedWorker",
     "CommDomain",
     "DomainBufferSpec",

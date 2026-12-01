@@ -2117,6 +2117,7 @@ class DistributedWorker(Worker):
         config: RunConfig | None = None,
         *,
         persistent: bool = False,
+        static_rank_orchestration: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
@@ -2125,6 +2126,8 @@ class DistributedWorker(Worker):
         startup_timeout_s: float | None = None,
         l2_transport: str | None = None,
     ) -> None:
+        if static_rank_orchestration and not persistent:
+            raise ValueError("static_rank_orchestration=True requires persistent=True")
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
         # Simpler owns allocations as Buffer objects. PyPTO continues exposing
         # raw pointers from its public memory API and resolves them through this
@@ -2256,9 +2259,9 @@ class DistributedWorker(Worker):
                 self._states[prog] = {
                     "window_requirements": window_requirements,
                     "prepared_decode": (
-                        _load_prepared_decode(entry_fn, infos)
-                        if self._persistent
-                        and not self._reset_persistent_windows
+                        _load_prepared_decode(infos)
+                        if static_rank_orchestration
+                        and program_index == 0
                         and not window_requirements
                         and not source_keys
                         and not sub_worker_fns

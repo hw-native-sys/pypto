@@ -4005,6 +4005,36 @@ class TestPersistentDistributedWorker:
             assert len(orch.allocate_calls) == 2
             assert len(orch.reuse_calls) == 4
 
+    def test_prepare_replay_requires_persistent_mode(self):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([_param("a", [4])], [])
+        with pytest.raises(ValueError, match="static_rank_orchestration=True requires persistent=True"):
+            DistributedCompiledProgram.prepare(
+                compiled,
+                static_rank_orchestration=True,
+            )
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_prepare_replay_applies_only_to_the_primary_program(self, patched_setup, enabled):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+        primary = _fake_compiled([_param("a", [4])], [])
+        extra = _fake_compiled([_param("b", [4])], [])
+        with (
+            patch("pypto.runtime.distributed_runner._load_prepared_decode") as load,
+            DistributedCompiledProgram.prepare(
+                primary,
+                extra_compiled=[extra],
+                persistent=True,
+                static_rank_orchestration=enabled,
+            ) as rt,
+        ):
+            assert rt._states[primary]["prepared_decode"] is (load.return_value if enabled else None)
+            assert rt._states[extra]["prepared_decode"] is None
+            assert load.call_count == int(enabled)
+
     def test_initialization_does_not_require_private_retention_hooks(self, patched_setup):
         m = patched_setup
         del m["worker"]._live_domains

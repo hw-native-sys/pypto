@@ -733,6 +733,7 @@ class DistributedCompiledProgram:
         *,
         extra_compiled: Sequence["DistributedCompiledProgram"] = (),
         persistent: bool = False,
+        static_rank_orchestration: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
@@ -785,6 +786,11 @@ class DistributedCompiledProgram:
             enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
                 created later with ``workspace_engines=("sdma",)``. Any prepared
                 program that requires SDMA also enables it automatically.
+            static_rank_orchestration: Enable descriptor replay for the primary
+                program. Its tensor bindings must determine one independent
+                local chip submission per rank in rank order. Requires
+                ``persistent=True``.
+                Ineligible artifacts and runtimes use ordinary Host dispatch.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -823,6 +829,7 @@ class DistributedCompiledProgram:
             [self, *extra_compiled],
             config,
             persistent=persistent,
+            static_rank_orchestration=static_rank_orchestration,
             window_sources=window_sources,
             enable_sdma=enable_sdma,
             callbacks=callbacks,

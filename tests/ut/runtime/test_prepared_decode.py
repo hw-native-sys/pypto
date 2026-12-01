@@ -15,9 +15,16 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from pypto.runtime import DistributedWorker, static_rank_orchestration
+from pypto import DataType
+from pypto.ir import ParamDirection
+from pypto.ir.param_info import ParamInfo
+from pypto.runtime import DistributedWorker
 from pypto.runtime.distributed_runner import _submit_chip
 from pypto.runtime.prepared_decode import load
+
+
+def _param(shape: tuple[int, ...] | None) -> ParamInfo:
+    return ParamInfo("x", ParamDirection.In, shape, DataType.FP32)
 
 
 class _Snapshot:
@@ -61,7 +68,6 @@ def test_replay_with_native_simpler_argument_snapshot():
     config = SimpleNamespace(output_prefix="")
     builds = []
 
-    @static_rank_orchestration
     def entry(_provider):
         builds.append(1)
         args = args_type()
@@ -69,7 +75,7 @@ def test_replay_with_native_simpler_argument_snapshot():
         _submit_chip(orch, "chip", args, config, 0)
         args.clear()
 
-    prepared = load(entry, [SimpleNamespace(shape=(1,))])
+    prepared = load([_param((1,))])
     assert prepared is not None
     for _ in range(2):
         prepared.submit(
@@ -87,18 +93,13 @@ def test_replay_with_native_simpler_argument_snapshot():
     assert values == [42, 42]
 
 
-def test_loader_requires_producer_opt_in_tensor_inputs_and_snapshot_capability(monkeypatch):
-    def entry():
-        pass
-
-    infos = [SimpleNamespace(shape=(2,))]
-    assert load(entry, infos) is None
-    assert static_rank_orchestration(entry) is entry
+def test_loader_requires_tensor_inputs_and_snapshot_capability(monkeypatch):
+    infos = [_param((2,))]
     _stub_task_args(monkeypatch, _Snapshot)
-    assert load(entry, infos) is not None
-    assert load(entry, [SimpleNamespace(shape=None)]) is None
+    assert load(infos) is not None
+    assert load([_param(None)]) is None
     _stub_task_args(monkeypatch, object)
-    assert load(entry, infos) is None
+    assert load(infos) is None
 
 
 def _stub_task_args(monkeypatch, args_type):
@@ -111,7 +112,6 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
     _stub_task_args(monkeypatch, _Snapshot)
     builds = []
 
-    @static_rank_orchestration
     def entry(orch, _args, config, *, tensors, callables, _domain_provider, _keep, **kwargs):
         builds.append(tuple(tensors))
         if requested_domain:
@@ -136,7 +136,7 @@ def _dispatch_fixture(monkeypatch, ranks=(0, 1), requested_domain=True):
         "device_nums": 2,
         "entry_fn": entry,
         "window_sources": {},
-        "prepared_decode": load(entry, [SimpleNamespace(shape=(2,))]),
+        "prepared_decode": load([_param((2,))]),
     }
     # Capture tests exercise the real chip entry and persistent submit wrapper.
     monkeypatch.setattr("pypto.runtime.distributed_runner._reset_dfx_dispatch_state", lambda *_a, **_k: None)
