@@ -108,18 +108,34 @@ def test_quant_requires_source_pitch_for_full_vector_reads(physical_cols, valid_
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
-    ("asymmetric", "dst_dtype", "mode"), [(False, pl.INT8, "INT8_SYM"), (True, pl.UINT8, "INT8_ASYM")]
+    ("asymmetric", "dst_dtype", "mode", "scale_rows", "scale_cols", "origin"),
+    [
+        (False, pl.INT8, "INT8_SYM", 16, 1, 0),
+        (True, pl.UINT8, "INT8_ASYM", 16, 1, 0),
+        (True, pl.UINT8, "INT8_ASYM", 32, 1, 0),  # Aligned subview and independently allocated offset.
+        (False, pl.INT8, "INT8_SYM", 32, 1, 1),  # Unaligned column slice has no legal Vec TEXTRACT.
+        (True, pl.UINT8, "INT8_ASYM", 1, 16, 0),  # Reshape changes the native valid-shape descriptor.
+        (True, pl.UINT8, "INT8_ASYM", 4, 32, 1),  # Transpose a nonidentity slice of the parent.
+    ],
 )
-def test_quant_assembles_a5(asymmetric, dst_dtype, mode, tmp_path):
+def test_quant_assembles_a5(asymmetric, dst_dtype, mode, scale_rows, scale_cols, origin, tmp_path):
     @pl.jit.incore
     def quant_kernel(
         src: pl.Tensor[[16, 64], pl.FP32],
-        scale: pl.Tensor[[16, 1], pl.FP32],
+        scale: pl.Tensor[[scale_rows, scale_cols], pl.FP32],
         offset: pl.Tensor[[16, 1], pl.FP32],
         out: pl.Out[pl.Tensor[[16, 64], dst_dtype]],
     ) -> pl.Tensor[[16, 64], dst_dtype]:
         values = pl.tile.load(src, [0, 0], [16, 64])
-        scales = pl.tile.load(scale, [0, 0], [16, 1])
+        parent = pl.tile.load(scale, [0, 0], [scale_rows, scale_cols])
+        if scale_rows == 32:
+            scales = pl.tile.slice(parent, [16, 1], [origin, 0])
+        elif scale_rows == 1:
+            scales = pl.tile.reshape(parent, [16, 1])
+        elif scale_cols == 32:
+            scales = pl.tile.transpose_view(pl.tile.slice(parent, [1, 16], [origin, 2]))
+        else:
+            scales = parent
         if asymmetric:
             offsets = pl.tile.load(offset, [0, 0], [16, 1])
             quantized = pl.tile.quant(values, scales, offsets)
@@ -130,7 +146,7 @@ def test_quant_assembles_a5(asymmetric, dst_dtype, mode, tmp_path):
     @pl.jit
     def quant_program(
         src: pl.Tensor[[16, 64], pl.FP32],
-        scale: pl.Tensor[[16, 1], pl.FP32],
+        scale: pl.Tensor[[scale_rows, scale_cols], pl.FP32],
         offset: pl.Tensor[[16, 1], pl.FP32],
         out: pl.Out[pl.Tensor[[16, 64], dst_dtype]],
     ) -> pl.Tensor[[16, 64], dst_dtype]:
@@ -140,6 +156,10 @@ def test_quant_assembles_a5(asymmetric, dst_dtype, mode, tmp_path):
     mlir = "\n".join(path.read_text() for path in Path(compiled.output_dir).rglob("*.pto"))
     assert "pto.tquant ins(" in mlir
     assert f"quant_type = #pto<quant_type {mode}>" in mlir
+    if scale_rows != 16:
+        assert "pto.tgetval" in mlir
+        assert "pto.tsetval" in mlir
+        assert "pto.textract" not in mlir
 
 
 if __name__ == "__main__":
