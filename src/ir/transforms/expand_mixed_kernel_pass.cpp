@@ -24,6 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
@@ -120,7 +123,10 @@ class NativeVecToMatTransferValidator : public IRVisitor {
       auto source = As<TileType>(call->args_[insert ? 1 : 0]->GetType());
       bool bf16_insert = false;
       if (source && insert && source->dtype_ == DataType::BF16 &&
-          PassContext::Current()->GetBackendHandler()->GetPtoTargetArch() == "a5") {
+          PassContext::Current()
+              ->GetBackend()
+              ->RequireExtension<backend::AscendCrossCoreSpec>()
+              .rejects_mixed_bf16_nz_vec_to_mat_assemble) {
         const auto view = tile_view_semantics::GetEffectiveTileView(*source);
         bf16_insert = view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
                       view.fractal == 512 &&
@@ -785,7 +791,10 @@ CallPtr CreateTpush(const std::string& op_name, const ExprPtr& tile, const Span&
                     int lane_stride = 0) {
   // The generated TPOP and AIV offsets already use the authored shard's bands.
   if (op_name == "tile.tpush_to_aiv" && split == kSplitUpDown && lane_stride == 0 &&
-      PassContext::Current()->GetBackendHandler()->SplitsCubeToVectorTransportInHardware()) {
+      PassContext::Current()
+          ->GetBackend()
+          ->RequireExtension<backend::AscendCrossCoreSpec>()
+          .splits_cube_to_vector_transport_in_hardware) {
     lane_stride = cross_core_pipe::GetA5C2VRowTailBoxStride(tile->GetType()).value_or(0);
   }
   return OpRegistry::GetInstance().Create(op_name, {tile}, MakeSplitKwargs(split, lane_stride), span);
@@ -972,7 +981,10 @@ MxV2CContracts BuildMxV2CContracts(const std::vector<FunctionPtr>& functions) {
   }
 
   MxV2CContracts contracts;
-  if (!has_mx_push || !PassContext::Current()->GetBackendHandler()->RequiresVtoCFractalAdapt()) {
+  if (!has_mx_push || !PassContext::Current()
+                           ->GetBackend()
+                           ->RequireExtension<backend::AscendCrossCoreSpec>()
+                           .requires_vto_c_fractal_adapt) {
     return contracts;
   }
 
@@ -1255,9 +1267,9 @@ StmtPtr AdaptMxV2CPush(const EvalStmtPtr& stmt, const CallPtr& push, const MxV2C
 /// inserts for the pipes it builds itself.
 ///
 /// The boundary-move path below adapts every V->C push on a backend whose
-/// cross-core boundary carries fractal layout (BackendHandler::
-/// RequiresVtoCFractalAdapt). A hand-written pipe -- pl.reserve_buffer +
-/// pl.{aic,aiv}_initialize_pipe + pl.tpush_to_aic, authored directly in an AIV
+/// cross-core boundary carries fractal layout (AscendCrossCoreSpec::requires_vto_c_fractal_adapt).
+/// A hand-written pipe -- pl.reserve_buffer + pl.{aic,aiv}_initialize_pipe +
+/// pl.tpush_to_aic, authored directly in an AIV
 /// function -- never reaches it, because this pass expands InCore functions and
 /// passes every other function through untouched. On Ascend950 that shipped a
 /// bare ND tile into a FIFO the cube reads as fractal, so every element of the
@@ -1284,8 +1296,9 @@ class AdaptManualVtoCPush : public IRMutator {
 
     // Backend gate lives here, not around the caller's loop: a program with no
     // hand-written push must not require a configured backend to walk this phase.
-    const auto* handler = PassContext::Current()->GetBackendHandler();
-    if (!handler->RequiresVtoCFractalAdapt()) {
+    const auto& cross_core =
+        PassContext::Current()->GetBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
+    if (!cross_core.requires_vto_c_fractal_adapt) {
       CHECK_SPAN(src_type->dtype_ != DataType::FP8E8M0, op->span_)
           << "Hand-written tile.tpush_to_aic does not support FP8E8M0 MX-scale tiles on this backend";
       return IRMutator::VisitStmt_(op);
@@ -1300,7 +1313,7 @@ class AdaptManualVtoCPush : public IRMutator {
     }
     const TileView src_view = tile_view_semantics::GetEffectiveTileView(*src_type);
     const TileView fractal_view =
-        handler->BuildCrossCoreTransferView(GetBoundaryTpopMemory(CoreSide::AIC), src_view);
+        backend::BuildAscendCrossCoreTransferView(cross_core, GetBoundaryTpopMemory(CoreSide::AIC), src_view);
     // Already in the boundary layout: either a second run of this pass, or an
     // author who staged the move by hand. Either way there is nothing to add.
     if (fractal_view.blayout == src_view.blayout && fractal_view.slayout == src_view.slayout) {
@@ -1356,17 +1369,6 @@ bool NeedsPostTpopMove(CoreSide side, const TileType& dest_type) {
 
 std::string BuildBoundaryTpopName(CoreSide side, const std::string& dest_name) {
   return dest_name + ((side == CoreSide::AIC) ? "_mat" : "_vec");
-}
-
-/// Determine the fractal TileView for cross-core data transfer based on the
-/// boundary move destination memory space.
-///
-/// Computes the cross-core transfer view by delegating to the active
-/// BackendHandler. See BackendHandler::BuildCrossCoreTransferView and the
-/// per-backend implementations in src/backend/910/backend_910_handler.cpp
-/// and src/backend/950/backend_950_handler.cpp for the layout rules.
-TileView BuildCrossCoreTransferView(MemorySpace dest_ms, const TileView& original_view) {
-  return PassContext::Current()->GetBackendHandler()->BuildCrossCoreTransferView(dest_ms, original_view);
 }
 
 // ============================================================================
@@ -2246,7 +2248,8 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
                                    std::unordered_set<const Var*>& superseded_tpop_vars,
                                    const std::map<const Stmt*, GmSyncPush>& gm_sync_pushes,
                                    const std::map<const Stmt*, std::vector<GmSyncPop>>& gm_sync_pops) {
-  const auto* handler = PassContext::Current()->GetBackendHandler();
+  const auto& cross_core =
+      PassContext::Current()->GetBackend()->RequireExtension<backend::AscendCrossCoreSpec>();
   // AIC keeps CUBE, skips VECTOR; AIV keeps VECTOR, skips CUBE
   CoreAffinity keep_affinity = (side == CoreSide::AIC) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   CoreAffinity skip_affinity = (side == CoreSide::AIC) ? CoreAffinity::VECTOR : CoreAffinity::CUBE;
@@ -2298,9 +2301,9 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
         const int op_lane_stride =
             (bm.op_driven && bm.direction == CVDirection::CUBE_TO_VECTOR) ? bm.lane_stride : 0;
         const bool has_mx_scale_boundary = IsMxScaleBoundary(bm);
-        CHECK_SPAN(!has_mx_scale_boundary || handler->RequiresVtoCFractalAdapt(), stmt->span_)
+        CHECK_SPAN(!has_mx_scale_boundary || cross_core.requires_vto_c_fractal_adapt, stmt->span_)
             << "Automatic quant_mx-to-matmul_mx scale transport requires an A5 backend";
-        const bool is_mx_scale_boundary = has_mx_scale_boundary && handler->RequiresVtoCFractalAdapt();
+        const bool is_mx_scale_boundary = has_mx_scale_boundary && cross_core.requires_vto_c_fractal_adapt;
         if (is_mx_scale_boundary && op_split != kSplitNone) {
           const auto consumer = As<TileType>(bm.dest_var->GetType());
           if (tile_view_semantics::GetEffectiveTileView(*consumer).blayout == TileLayout::col_major) {
@@ -2319,7 +2322,7 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           // Mat -> Right tile.move, one step past this boundary.
           // On Ascend910: don't need to adapt layout! push/pop will be ub -> gm -> mat, ub -> gm can
           // directly use nd
-          if (side == CoreSide::AIV && handler->RequiresVtoCFractalAdapt() && !is_mx_scale_boundary) {
+          if (side == CoreSide::AIV && cross_core.requires_vto_c_fractal_adapt && !is_mx_scale_boundary) {
             auto src_type = std::dynamic_pointer_cast<const TileType>(bm.source_tile->GetType());
             INTERNAL_CHECK_SPAN(src_type, stmt->span_) << "V->C tpush source must have TileType";
             // For op-driven boundaries the cube-side transfer memory is Mat
@@ -2329,14 +2332,16 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
             // its memory and view as before.
             TileView fractal_view;
             if (bm.op_driven) {
-              fractal_view = BuildCrossCoreTransferView(
+              fractal_view = backend::BuildAscendCrossCoreTransferView(
+                  cross_core,
                   GetBoundaryTpopMemory(CoreSide::AIC),  // cube-side transfer memory (Mat)
                   tile_view_semantics::GetEffectiveTileView(*src_type));
             } else {
               auto push_dest_type = std::dynamic_pointer_cast<const TileType>(bm.dest_var->GetType());
               INTERNAL_CHECK_SPAN(push_dest_type && push_dest_type->memory_space_.has_value(), stmt->span_)
                   << "Boundary move destination must have TileType and MemSpace";
-              fractal_view = BuildCrossCoreTransferView(
+              fractal_view = backend::BuildAscendCrossCoreTransferView(
+                  cross_core,
                   push_dest_type->memory_space_.value(),  // NOLINT(bugprone-unchecked-optional-access)
                   tile_view_semantics::GetEffectiveTileView(*push_dest_type));
             }
@@ -2404,7 +2409,8 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
           }
           // Preserve the logical MX scale view; ordinary boundaries use the transfer view.
           auto fractal_view = is_mx_scale_boundary ? tile_view_semantics::GetEffectiveTileView(*shape_tt)
-                                                   : BuildCrossCoreTransferView(view_ms, boundary_view);
+                                                   : backend::BuildAscendCrossCoreTransferView(
+                                                         cross_core, view_ms, boundary_view);
           std::string tpop_name = needs_post_move ? BuildBoundaryTpopName(side, bm.dest_var->name_hint_)
                                                   : bm.dest_var->name_hint_;
           auto tt = std::dynamic_pointer_cast<const TileType>(tpop_type);
@@ -2853,7 +2859,10 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   }
 
   const bool needs_dual_aiv_dispatch =
-      PassContext::Current()->GetBackendHandler()->RequiresNoSplitDualAivDispatch() &&
+      PassContext::Current()
+          ->GetBackend()
+          ->RequireExtension<backend::AscendTargetSpec>()
+          .kernel_abi.requires_no_split_dual_aiv_dispatch &&
       (!func->GetSplitMode().has_value() || *func->GetSplitMode() == SplitMode::None);
 
   auto stmts = FlattenBody(func->body_);
@@ -2871,7 +2880,10 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
   PeerGmHandles gm_handles;
-  const bool gm_pipe = PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer();
+  const bool gm_pipe = PassContext::Current()
+                           ->GetBackend()
+                           ->RequireExtension<backend::AscendCrossCoreSpec>()
+                           .requires_gm_pipe_buffer;
   if (!gm_pipe) {
     // LowerAutoVectorSplit stamps split_aiv before the two-AIV dispatch is built.
     // A bare region in a custom pipeline has no established dispatch contract.

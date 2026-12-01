@@ -26,9 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/acc_push_epilogue.h"
@@ -623,10 +623,10 @@ bool SameGroupArguments(const std::vector<ExprPtr>& lhs, const std::vector<ExprP
 
 void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) {
   const auto* context = PassContext::Current();
-  const auto* handler =
-      backend::BackendConfig::IsConfigured()
-          ? (context ? context->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler())
-          : nullptr;
+  const auto* backend =
+      context ? context->TryGetBackend()
+              : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  const auto* cc = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
   std::map<std::string, FixpipeFunctionInfo> info;
   using KernelPair = std::pair<std::string, std::string>;
   using TraceId = std::size_t;
@@ -804,7 +804,7 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
         if (init->HasKwarg("local_slot_num")) {
           error(init, "local_slot_num is only supported on A2/A3; omit it on A5 Fixpipe pipes");
         }
-        if (handler && !handler->SupportsC2VFixpipeEpilogue()) {
+        if (backend && !(cc && cc->supports_c2v_fixpipe_epilogue)) {
           error(init, "Cross-core Fixpipe epilogues currently require Ascend950 (A5); A2/A3 is not enabled");
         }
         const auto schema_error = ValidateAccPushEpilogue(e);
@@ -845,7 +845,7 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
           error(init, "Fixpipe consumer requires exactly one peer producer importing its buffer and pipe id");
         }
         const int slots = init->GetKwarg<int>("slot_num", cross_core_pipe::GetPtoasImplicitSlotNum(1));
-        const int local_slots = handler ? handler->GetC2VConsumerRingSlotCount(slots, slots) : slots;
+        const int local_slots = cc ? backend::GetAscendC2VConsumerRingSlotCount(*cc, slots, slots) : slots;
         const int64_t required = static_cast<int64_t>(init->GetKwarg<int>("slot_size", 0)) * local_slots;
         if (required > def->GetKwarg<int>("size", 0)) {
           error(init, "Fixpipe reserve_buffer requires at least " + std::to_string(required) +

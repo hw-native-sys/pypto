@@ -238,10 +238,10 @@ def convert(
     if src == dtype and rounding is None and saturate is None:
         return Reg(expr)
     kwargs: dict[str, Any] = {"dtype": dtype}
-    if rounding is None and src == DataType.FP32:
-        if dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN):
+    if rounding is None and src in (DataType.FP32, DataType.FP16, DataType.BF16):
+        if dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN, DataType.FP8E5M2) and src != dtype:
             rounding = "R"
-        elif dtype == DataType.INT32:
+        elif dtype in (DataType.INT32, DataType.INT16, DataType.INT8, DataType.UINT8):
             rounding = "Z"
     if rounding is not None:
         kwargs["rounding"] = rounding

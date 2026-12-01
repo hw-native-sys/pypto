@@ -19,13 +19,20 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
   // 910 (a2a3) uses a runtime L2-bypass alias offset, requires both AIV lanes
   // for no-split mixed handshakes, and forwards runtime lane ids to split FIFOs.
   static const AscendTargetSpec spec{
-      {"a2a3", {"--pto-arch", "a3"}, "a2a3sim", "set_block_num"},
+      {/*pto_target_arch=*/"a2a3",
+       /*extra_ptoas_flags=*/{"--pto-arch", "a3"},
+       /*default_sim_platform=*/"a2a3sim",
+       /*launch_spec_core_count_method=*/"set_block_num",
+       /*requires_level3_tmp_scratch=*/true,
+       /*honors_high_precision_algorithm=*/false},
       {
           /*uses_l2_bypass_alias_offset=*/true,
           /*requires_runtime_subblock_bridge=*/true,
           /*requires_no_split_dual_aiv_dispatch=*/true,
           /*strips_no_split_single_lane_prologue_guard=*/false,
       },
+      {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
+       /*recommended_innermost_dim_bytes=*/512},
   };
   return spec;
 }
@@ -35,13 +42,20 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
   // cross-core pipes without A2/A3 dual-AIV/subblock workarounds, and strips
   // PTOAS's no-split single-lane prologue guard when runtime lane control runs.
   static const AscendTargetSpec spec{
-      {"a5", {"--pto-arch", "a5"}, "a5sim", "set_block_num"},
+      {/*pto_target_arch=*/"a5",
+       /*extra_ptoas_flags=*/{"--pto-arch", "a5"},
+       /*default_sim_platform=*/"a5sim",
+       /*launch_spec_core_count_method=*/"set_block_num",
+       /*requires_level3_tmp_scratch=*/false,
+       /*honors_high_precision_algorithm=*/true},
       {
           /*uses_l2_bypass_alias_offset=*/false,
           /*requires_runtime_subblock_bridge=*/false,
           /*requires_no_split_dual_aiv_dispatch=*/false,
           /*strips_no_split_single_lane_prologue_guard=*/true,
       },
+      {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
+       /*recommended_innermost_dim_bytes=*/128},
   };
   return spec;
 }

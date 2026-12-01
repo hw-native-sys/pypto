@@ -19,9 +19,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/distributed/distributed_codegen.h"
 #include "pypto/codegen/distributed/distributed_op_registry.h"
@@ -309,8 +309,9 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
       template_vars["reduce_inst"] = reduce_variant.instruction;
     }
     if (multicore) {
-      template_vars["launch_core_count_method"] =
-          pypto::backend::GetBackend()->GetHandler()->GetLaunchSpecCoreCountMethod();
+      template_vars["launch_core_count_method"] = backend::GetBackend()
+                                                      ->RequireExtension<backend::AscendTargetSpec>()
+                                                      .toolchain.launch_spec_core_count_method;
     }
     dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(template_vars));
   }
@@ -433,8 +434,9 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all_v, "builtin.tensor.all_to_all_
     dist_codegen->RecordBuiltinNextLevel(
         op, variant,
         {{"dtype_cpp", dtype.ToCTypeString()},
-         {"launch_core_count_method",
-          pypto::backend::GetBackend()->GetHandler()->GetLaunchSpecCoreCountMethod()}});
+         {"launch_core_count_method", backend::GetBackend()
+                                          ->RequireExtension<backend::AscendTargetSpec>()
+                                          .toolchain.launch_spec_core_count_method}});
   }
   // Rank-count scalar re-added (RFC #2521 K2): entry.cpp.in needs the
   // participating rank count P to compute the admitted block count

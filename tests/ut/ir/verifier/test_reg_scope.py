@@ -48,6 +48,27 @@ def verify(body, func_type=ir.FunctionType.InCore, final=False, params=()):
     return passes.PropertyVerifierRegistry.verify(properties, program)
 
 
+def test_terminal_incore_mask_is_local():
+    mask = register("mask")
+    scope = ir.InCoreScopeStmt(body=region(definition(mask)), span=SPAN, name_hint="kernel")
+    main = ir.Function("main", [], [], scope, SPAN)
+    outlined = passes.outline_incore_scopes()(ir.Program([main], "Mask", SPAN))
+    kernel = outlined.get_function("kernel")
+    assert kernel is not None and kernel.return_types == []
+
+
+def test_incore_cannot_export_a_live_mask():
+    mask = register("mask")
+    scope = ir.InCoreScopeStmt(body=region(definition(mask)), span=SPAN, name_hint="kernel")
+    main = ir.Function("main", [], [mask.type], sequence(scope, ir.ReturnStmt([mask], SPAN)), SPAN)
+    # Exercise the outliner itself, independently of the earlier RegScopeValid check.
+    with (
+        passes.PassContext([], passes.VerificationLevel.NONE),
+        pytest.raises(ValueError, match="Cannot export 'mask'.*outlined scope 'kernel'"),
+    ):
+        passes.outline_incore_scopes()(ir.Program([main], "Mask", SPAN))
+
+
 @pytest.mark.parametrize("kind", [ir.FunctionType.InCore, ir.FunctionType.AIV])
 def test_legal_region_early(kind):
     r = register()

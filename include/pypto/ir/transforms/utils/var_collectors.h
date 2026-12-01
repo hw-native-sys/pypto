@@ -209,6 +209,9 @@ inline void VisitTypeExprFields(IRVisitor& visitor, const TypePtr& type) {
       visit_exprs(tv.stride);
       if (tv.start_offset) visitor.VisitExpr(tv.start_offset);
     }
+  } else if (auto shaped = As<ShapedType>(type)) {
+    visit_memref(shaped->memref_);
+    visit_exprs(shaped->shape_);
   } else if (auto tuple_type = As<TupleType>(type)) {
     for (const auto& elem : tuple_type->types_) {
       VisitTypeExprFields(visitor, elem);

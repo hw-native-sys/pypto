@@ -17,7 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_reg_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -122,7 +123,7 @@ bool PTOCodegen::TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result
 }
 
 void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
-  CHECK_SPAN(backend_->GetHandler()->GetPtoTargetArch() == "a5" &&
+  CHECK_SPAN(backend_->GetExtension<backend::AscendRegSpec>() != nullptr &&
                  fs_.current_function->func_type_ == ir::FunctionType::AIV,
              scope->span_)
       << "VF execution requires an A5 AIV function";

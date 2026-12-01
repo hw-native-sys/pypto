@@ -49,6 +49,10 @@ struct SignatureSymbols {
 /// parameter types. Does not infer bindings from returns, strides or attrs.
 SignatureSymbols ClassifySignatureSymbols(const FunctionPtr& function);
 
+/// Physical extent selected by a constant, in-range tensor.dim axis. Returns
+/// nullptr for other expressions. The extent itself may be symbolic.
+ExprPtr TensorDimExtent(const CallPtr& call);
+
 /// Fold immutable tensor.dim bindings onto the signature extents they read.
 /// Also valid before SSA: parameters and multiply assigned locals are excluded.
 /// Before inline expansion, provide the callee table to count scalar writebacks.

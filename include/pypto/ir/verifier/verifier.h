@@ -519,6 +519,9 @@ PropertyVerifierPtr CreateIterArgCarryClassifiedPropertyVerifier();
  */
 PropertyVerifierPtr CreateRuntimeScopesMaterializedPropertyVerifier();
 
+PropertyVerifierPtr CreateClosedTypeSymbolsPropertyVerifier();
+PropertyVerifierPtr CreateRuntimeScopeLifetimeValidPropertyVerifier();
+
 /**
  * @brief Create a verifier for the GraphBoundaryLegalized property
  *

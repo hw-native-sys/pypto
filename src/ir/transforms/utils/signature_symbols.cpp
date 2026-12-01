@@ -51,6 +51,20 @@ std::unordered_set<const Var*> CollectParamDimSymbols(const std::vector<VarPtr>&
   return symbols;
 }
 
+ExprPtr TensorDimExtent(const CallPtr& call) {
+  if (!call || !IsOp(call, "tensor.dim") || call->args_.size() != 2) return nullptr;
+  auto axis_const = As<ConstInt>(call->args_[1]);
+  if (!axis_const) return nullptr;  // Runtime axis — not foldable.
+  auto tensor_type = AsTensorTypeLike(call->args_[0]->GetType());
+  if (!tensor_type) return nullptr;
+  const auto rank = static_cast<int64_t>(tensor_type->shape_.size());
+  int64_t axis = axis_const->value_;
+  if (axis < 0) axis += rank;
+  // An out-of-range axis is the op's error to raise, not ours to fold.
+  if (axis < 0 || axis >= rank) return nullptr;
+  return tensor_type->shape_[axis];
+}
+
 namespace {
 
 // Iterative and DAG-aware: signature preparation must not expand shared shapes
@@ -87,18 +101,8 @@ void VisitShapeVars(const ExprPtr& root, std::unordered_set<const Expr*>& seen, 
 /// divergence the fold exists to prevent.
 ExprPtr FoldedDimExtent(const AssignStmtPtr& assign, const std::unordered_set<const Var*>& symbols,
                         bool fold_constants) {
-  auto call = As<Call>(assign->value_);
-  if (!call || !IsOp(call, "tensor.dim") || call->args_.size() != 2) return nullptr;
-  auto axis_const = As<ConstInt>(call->args_[1]);
-  if (!axis_const) return nullptr;  // Runtime axis — not foldable.
-  auto tensor_type = AsTensorTypeLike(call->args_[0]->GetType());
-  if (!tensor_type) return nullptr;
-  const auto rank = static_cast<int64_t>(tensor_type->shape_.size());
-  int64_t axis = axis_const->value_;
-  if (axis < 0) axis += rank;
-  // An out-of-range axis is the op's error to raise, not ours to fold.
-  if (axis < 0 || axis >= rank) return nullptr;
-  const auto& extent = tensor_type->shape_[axis];
+  auto extent = TensorDimExtent(As<Call>(assign->value_));
+  if (!extent) return nullptr;
   // Substitution can turn a helper's dynamic placeholder into a static actual
   // extent. This value is equally safe to use in the cloned body's shapes.
   if (fold_constants && As<ConstInt>(extent)) return extent;

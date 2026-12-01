@@ -140,6 +140,7 @@ set(PYPTO_SOURCES
     src/ir/op/tile_ops/matmul.cpp
     src/ir/op/tile_ops/matmul_mx.cpp
     src/ir/op/tile_ops/memory.cpp
+    src/ir/op/tile_ops/quant.cpp
     src/ir/op/tile_ops/quant_mx.cpp
     src/ir/op/tile_ops/reduction.cpp
     src/ir/op/tile_ops/transform.cpp
@@ -381,6 +382,8 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_pipeline_resolved.cpp
     src/ir/verifier/verify_unroll_resolved.cpp
     src/ir/verifier/verify_iter_arg_carry_classified.cpp
+    src/ir/verifier/verify_closed_type_symbols.cpp
+    src/ir/verifier/verify_runtime_scope_lifetimes.cpp
     src/ir/verifier/verify_runtime_scopes_materialized.cpp
     src/ir/verifier/verify_call_directions.cpp
     src/ir/verifier/verify_tile_type_coherence.cpp
@@ -439,8 +442,17 @@ set(PYPTO_SOURCES
     src/backend/950/backend_950.cpp
     src/backend/950/backend_950_handler.cpp
     src/backend/950/backend_950_ops.cpp
+    src/backend/ascend/ascend_buffer_ir_spec.cpp
+    src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
+    src/backend/ascend/ascend_l0_spec.cpp
+    src/backend/ascend/ascend_local_software_pipeline_spec.cpp
+    src/backend/ascend/ascend_mx_spec.cpp
+    src/backend/ascend/ascend_reg_spec.cpp
+    src/backend/ascend/ascend_simt_spec.cpp
+    src/backend/ascend/ascend_sync_resources.cpp
     src/backend/ascend/ascend_target_spec.cpp
+    src/backend/ascend/ascend_urma_spec.cpp
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
     src/backend/common/backend_handler.cpp

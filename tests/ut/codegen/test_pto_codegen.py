@@ -4482,13 +4482,16 @@ def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path, dtype):
     assert "unsigned_dim" in cpp
 
 
-def test_tensor_dim_view_loop_compiles_without_folding(tmp_path):
-    """The reported runtime loop compiles while retaining dim in tensor types."""
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_tensor_dim_view_loop_compiles(tmp_path, dynamic):
+    """The outlined loop takes the reshaped tensor at its static or symbolic extent."""
+
+    rows = pl.dynamic("rows") if dynamic else 8
 
     @pl.program
     class Repro:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.InOut[pl.Tensor[[8, 32], pl.FP32]]):
+        def main(self, x: pl.InOut[pl.Tensor[[rows, 32], pl.FP32]]):
             flat = pl.reshape(x, [pl.tensor.dim(x, 0) * 2, 16])
             for blk in pl.spmd(1, name_hint="dim_view"):
                 for i in pl.range(2):
@@ -4499,21 +4502,16 @@ def test_tensor_dim_view_loop_compiles_without_folding(tmp_path):
     printed = ir.python_print(lowered)
     assert "__FREE_VAR" not in printed
     kernels = [func for func in lowered.functions.values() if ir.is_incore_type(func.func_type)]
-    # Storage annotations select the recorded-call printer spelling. Inspect
-    # the retained shape IR so this test accepts either lossless spelling.
-    retained_dims = [
-        dim.left
-        for func in kernels
-        for param in func.params
-        if isinstance(param.type, ir.TensorType)
-        for dim in param.type.shape
-        if isinstance(dim, ir.Mul) and isinstance(dim.left, ir.Call)
-    ]
-    assert retained_dims
-    for dim in retained_dims:
-        assert dim.op.name == ir.get_op("tensor.dim").name
-        assert isinstance(dim.type, ir.ScalarType)
-        assert dim.type.dtype == DataType.INDEX
+    (flat,) = [param for func in kernels for param in func.params if param.name_hint.startswith("flat")]
+    assert isinstance(flat.type, ir.TensorType)
+    rows_extent, cols = flat.type.shape
+    assert isinstance(cols, ir.ConstInt) and cols.value == 16
+    if dynamic:
+        assert isinstance(rows_extent, ir.Mul)
+        assert isinstance(rows_extent.left, ir.Var) and rows_extent.left.name_hint == "rows"
+        assert isinstance(rows_extent.right, ir.ConstInt) and rows_extent.right.value == 2
+    else:
+        assert isinstance(rows_extent, ir.ConstInt) and rows_extent.value == 16
     mlir = _generate_mlir(ir.Program(kernels, "DimViewKernels", ir.Span.unknown()))
     assert "arith.muli ," not in mlir
     # Compile the generated kernel with PTOAS when the toolchain is installed.

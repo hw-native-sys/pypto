@@ -528,6 +528,10 @@ void CheckAccumulatorSliceContiguous(const ExprPtr& value,
   CheckAccWindowContiguous(call, As<TileType>(acc->GetType()), window->second);
 }
 
+bool UsesRowWiseCoefficients(const CallPtr& call) {
+  return IsOp(call, "tile.quant") || IsOp(call, "tile.dequant");
+}
+
 /// Phase 1 — collect every canonical `tile.slice` definition in the function,
 /// keyed by its result Var.  AssignStmts are visited in program order, so a
 /// chained slice's source is always already recorded.
@@ -548,17 +552,17 @@ class SliceCollector : public IRVisitor {
   // A non-slice metadata view can also have a different native valid-shape
   // template from an allocation even when its logical geometry is identical.
   std::unordered_set<const Var*> coefficient_views;
-  bool has_dequant = false;
+  bool HasCoefficientOperands() const { return !coefficient_roots_.empty(); }
   /// Slice definitions considered for rewriting, in source-before-use order.
   std::vector<VarPtr> slice_order;
-  /// Pure metadata view definitions considered for dequantization cleanup.
+  /// Pure metadata view definitions considered for coefficient cleanup.
   std::vector<VarPtr> removable_view_order;
 
   /// Pure view ancestors of actual scale/offset operands. Only these may
-  /// become dead when dequantization coefficient copies replace the views.
-  std::unordered_set<const Var*> DequantViewChain() const {
+  /// become dead when coefficient copies replace the views.
+  std::unordered_set<const Var*> CoefficientViewChain() const {
     std::unordered_set<const Var*> chain;
-    for (const auto* root : dequant_view_roots_) {
+    for (const auto* root : coefficient_roots_) {
       const Var* current = root;
       auto source = coefficient_view_sources_.find(current);
       while (source != coefficient_view_sources_.end() && chain.insert(current).second) {
@@ -573,11 +577,10 @@ class SliceCollector : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (op && op->var_) {
       auto call = As<Call>(op->value_);
-      has_dequant |= IsOp(call, "tile.dequant");
-      if (IsOp(call, "tile.dequant")) {
+      if (UsesRowWiseCoefficients(call)) {
         for (size_t i = 1; i < call->args_.size(); ++i) {
           if (const auto coefficient = AsVarLike(call->args_[i])) {
-            dequant_view_roots_.insert(coefficient.get());
+            coefficient_roots_.insert(coefficient.get());
           }
         }
       }
@@ -904,7 +907,7 @@ class SliceCollector : public IRVisitor {
   // unnecessary Vec-to-Vec extracts even when the address is provably aligned.
   std::unordered_map<const Var*, ExprPtr> known_consts_;
   std::unordered_map<const Var*, const Var*> coefficient_view_sources_;
-  std::unordered_set<const Var*> dequant_view_roots_;
+  std::unordered_set<const Var*> coefficient_roots_;
 
   /// Loop carries the body uses as an accumulator destination, mapped to the
   /// first such call — the site `ResolveLoopEdges` blames when the loop's back
@@ -1127,25 +1130,25 @@ class SliceStorageAnalysis : public IRVisitor {
   bool written_roots_resolved_ = false;
 };
 
-/// Normalize metadata-backed dequantization coefficients before any generic
+/// Normalize metadata-backed row-wise coefficients before any generic
 /// slice materialization. The native instruction needs a shared descriptor,
 /// while the coefficient values belong to the original view's coordinates.
-class DequantCoefficientMutator : public IRMutator {
+class RowWiseCoefficientMutator : public IRMutator {
  public:
-  explicit DequantCoefficientMutator(const SliceCollector& collector)
+  explicit RowWiseCoefficientMutator(const SliceCollector& collector)
       : windows_(collector.windows),
         coefficient_views_(collector.coefficient_views),
-        coefficient_chain_(collector.DequantViewChain()) {}
+        coefficient_chain_(collector.CoefficientViewChain()) {}
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto base = IRMutator::VisitStmt_(op);
     auto assign = As<AssignStmt>(base);
     auto call = assign ? As<Call>(assign->value_) : nullptr;
-    if (!IsOp(call, "tile.dequant")) return base;
+    if (!UsesRowWiseCoefficients(call)) return base;
     std::vector<StmtPtr> copies;
     std::vector<ExprPtr> args = call->args_;
-    if (!NormalizeDequantCoefficients(As<Call>(op->value_), copies, args)) return base;
+    if (!NormalizeCoefficients(As<Call>(op->value_), copies, args)) return base;
     auto result = MutableCopy(assign);
     result->value_ = OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
     copies.push_back(result);
@@ -1157,24 +1160,24 @@ class DequantCoefficientMutator : public IRMutator {
 
  private:
   /// A coefficient subview can have a parent's row pitch or a different native
-  /// valid-shape template. Copy both coefficients into aligned column tiles so
-  /// TDEQUANT receives one shared native type. Scalar copies read only valid
+  /// valid-shape template. Copy the scale and optional offset into aligned column tiles so
+  /// TQUANT and TDEQUANT receive one native coefficient type. Scalar copies read only valid
   /// values at the original window offsets, including unaligned/narrow windows.
-  bool NormalizeDequantCoefficients(const CallPtr& call, std::vector<StmtPtr>& stmts,
-                                    std::vector<ExprPtr>& args) {
-    if (call->args_.size() != 3) return false;
-    auto scale = AsVarLike(call->args_[1]);
-    auto offset = AsVarLike(call->args_[2]);
-    if (!scale || !offset ||
-        (!windows_.count(scale.get()) && !windows_.count(offset.get()) &&
-         !coefficient_views_.count(scale.get()) && !coefficient_views_.count(offset.get()))) {
-      return false;
+  bool NormalizeCoefficients(const CallPtr& call, std::vector<StmtPtr>& stmts, std::vector<ExprPtr>& args) {
+    // In asymmetric mode both descriptors must match, so normalize the entire
+    // coefficient group when even one operand is a metadata view.
+    bool needs_copy = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      auto operand = AsVarLike(call->args_[i]);
+      if (!operand || !AsVarLike(args[i])) return false;
+      needs_copy |= windows_.count(operand.get()) || coefficient_views_.count(operand.get());
     }
+    if (!needs_copy) return false;
 
     const auto& span = call->span_;
-    const auto coeff = As<TileType>(scale->GetType());
+    const auto coeff = As<TileType>(args[1]->GetType());
     const auto rows = As<ConstInt>(coeff->shape_[0]);
-    INTERNAL_CHECK_SPAN(rows, span) << "dequantization coefficient rows must be static";
+    INTERNAL_CHECK_SPAN(rows, span) << call->op_->name_ << " coefficient rows must be static";
     constexpr int64_t kFp32Block = 8;
     const auto padded_rows = (rows->value_ + kFp32Block - 1) / kFp32Block * kFp32Block;
     const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
@@ -1249,7 +1252,7 @@ class DequantCoefficientMutator : public IRMutator {
     std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", DataType::FP32}};
     if (force_vec) kwargs.emplace_back("target_memory", MemorySpace::Vec);
     auto allocate = registry.Create("tile.create", {shape}, kwargs, span);
-    auto dest = std::make_shared<Var>(operand->name_hint_ + "_dequant_coeff", allocate->GetType(), span);
+    auto dest = std::make_shared<Var>(operand->name_hint_ + "_row_coeff", allocate->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(dest, allocate, span));
 
     auto row = std::make_shared<Var>(operand->name_hint_ + "_coeff_row",
@@ -1959,14 +1962,15 @@ Pass CanonicalizeTileSlice() {
     auto new_body = func->body_;
     collector->VisitStmt(new_body);
 
-    // Dequantization can read the original coefficient storage directly,
+    // Row-wise quantization and dequantization can read the original coefficient storage directly,
     // even when a transpose or other intermediate view is not independently
     // representable by PTOAS. Drop its dead pure views before the generic
     // slice materializer could try to allocate or lower them.
-    if (collector->has_dequant && (!collector->windows.empty() || !collector->coefficient_views.empty())) {
-      auto normalized = DequantCoefficientMutator(*collector).VisitStmt(new_body);
+    if (collector->HasCoefficientOperands() &&
+        (!collector->windows.empty() || !collector->coefficient_views.empty())) {
+      auto normalized = RowWiseCoefficientMutator(*collector).VisitStmt(new_body);
       if (normalized.get() != new_body.get()) {
-        auto coefficient_views = collector->DequantViewChain();
+        auto coefficient_views = collector->CoefficientViewChain();
         new_body = DropDeadViews(normalized, *collector, &coefficient_views);
         collector = std::make_unique<SliceCollector>();
         collector->VisitStmt(new_body);

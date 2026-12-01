@@ -1624,6 +1624,24 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
 
   // Outputs: variables defined in the scope AND used after it
   std::vector<VarPtr> output_vars;
+  std::unordered_set<const Type*> checked_output_types;
+  auto append_output = [&](const VarPtr& output) {
+    // Check both liveness and store-target exports, including packed registers.
+    // An unused register never reaches this boundary in the first place.
+    std::vector<TypePtr> pending{output->GetType()};
+    while (!pending.empty()) {
+      auto type = pending.back();
+      pending.pop_back();
+      if (!checked_output_types.insert(type.get()).second) continue;
+      CHECK_SPAN(!As<RegType>(type), output->span_)
+          << "Cannot export '" << output->name_hint_ << "' from outlined scope '" << outlined_func_name
+          << "': a register value must be consumed inside its register scope";
+      if (auto tuple = As<TupleType>(type)) {
+        pending.insert(pending.end(), tuple->types_.begin(), tuple->types_.end());
+      }
+    }
+    output_vars.push_back(output);
+  };
   std::unordered_set<const Var*> store_output_set;
 
   // Collect type info from scope body for output variables
@@ -1665,7 +1683,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     auto scope_it = scope_var_collector.var_objects.find(var_ptr);
     CHECK(scope_it != scope_var_collector.var_objects.end())
         << "Variable " << var_ptr->name_hint_ << " not found in scope body";
-    output_vars.push_back(scope_it->second);
+    append_output(scope_it->second);
   }
 
   // Also treat store targets as outputs: external tensors modified via
@@ -1694,7 +1712,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
         auto ext_it = var_objects_.find(var_ptr);
         CHECK(ext_it != var_objects_.end())
             << "Variable " << var_ptr->name_hint_ << " not found in var_objects";
-        output_vars.push_back(ext_it->second);
+        append_output(ext_it->second);
         store_output_set.insert(ext_it->second.get());
         store_body_ptrs[ext_it->second.get()] = var_ptr;
       }

@@ -137,6 +137,10 @@ std::string IRPropertyToString(IRProperty prop) {
       return "SimtSpecialized";
     case IRProperty::AsyncHandleProvenance:
       return "AsyncHandleProvenance";
+    case IRProperty::ClosedTypeSymbols:
+      return "ClosedTypeSymbols";
+    case IRProperty::RuntimeScopeLifetimeValid:
+      return "RuntimeScopeLifetimeValid";
     default:
       return "Unknown";
   }
@@ -208,6 +212,7 @@ const IRPropertySet& GetVerifiedProperties() {
                                    IRProperty::AccCompactValid,
                                    IRProperty::AtomicAddDtypeValid,
                                    IRProperty::AccStorePhaseValid,
+                                   IRProperty::ClosedTypeSymbols,
                                    IRProperty::AsyncHandleProvenance};
   return props;
 }
@@ -265,7 +270,8 @@ const IRPropertySet& GetDefaultVerifyProperties() {
                                    IRProperty::NoNestedInCore,
                                    IRProperty::TileTypeCoherence,
                                    IRProperty::ArrayNotEscaped,
-                                   IRProperty::AsyncHandleProvenance};
+                                   IRProperty::AsyncHandleProvenance,
+                                   IRProperty::RuntimeScopeLifetimeValid};
   return props;
 }
 
