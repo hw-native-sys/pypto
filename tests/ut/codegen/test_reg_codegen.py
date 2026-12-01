@@ -584,13 +584,25 @@ def test_vf_storage_generators_and_masks_compile(dtype, active, tmp_path):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("predicate", ["eq", "ne", "lt", "le", "gt", "ge"])
 @pytest.mark.parametrize("scalar", [False, True])
 @pytest.mark.parametrize(
-    "dtype, lanes, value",
-    [(DataType.FP32, 64, 2.0), (DataType.UINT8, 256, 128), (DataType.UINT16, 128, 32768)],
+    "dtype, lanes, value, predicate",
+    [
+        (dtype, lanes, value, predicate)
+        for dtype, lanes, value in [
+            (DataType.FP32, 64, 2.0),
+            (DataType.FP16, 128, 2.0),
+            (DataType.BF16, 128, 2.0),
+            (DataType.INT8, 256, -2),
+            (DataType.INT16, 128, -2),
+            (DataType.UINT8, 256, 128),
+            (DataType.UINT16, 128, 32768),
+        ]
+        for predicate in ("eq", "ne", "lt", "le", "gt", "ge")
+        + (("oeq", "one", "olt", "ole", "ogt", "oge") if dtype.is_float() else ())
+    ],
 )
-def test_vf_comparison_predicates_compile(predicate, scalar, dtype, lanes, value, tmp_path):
+def test_vf_comparison_predicates_compile(scalar, dtype, lanes, value, predicate, tmp_path):
     ib = IRBuilder()
     with ib.function("comparison", span=SPAN, type=ir.FunctionType.AIV) as f:
         dst = ib.let("dst", tile.full([lanes], dtype=dtype, value=0))
@@ -734,6 +746,9 @@ def test_review_masked_store_preserves_inactive_lanes(tmp_path):
     compile_review_pto(source, tmp_path)
 
 
+_CONVERT_FP8_DTYPES = (DataType.FP8E4M3FN, DataType.FP8E5M2)
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype,attrs",
@@ -752,6 +767,33 @@ def test_review_masked_store_preserves_inactive_lanes(tmp_path):
         (DataType.UINT8, DataType.UINT16, {}),
         (DataType.UINT16, DataType.UINT32, {}),
         (DataType.INT32, DataType.INT8, {"saturate": False}),
+        (DataType.INT16, DataType.INT8, {"saturate": False}),
+        (DataType.INT8, DataType.INT32, {}),
+        (DataType.UINT8, DataType.UINT32, {}),
+        (DataType.FP16, DataType.BF16, {"rounding": "H"}),
+        (DataType.FP16, DataType.INT32, {"rounding": "Z"}),
+        *[
+            (src, dst, {"saturate": sat, **({"rounding": rounding} if rounding else {})})
+            for src, dst, rounding in [
+                (DataType.BF16, DataType.FP16, "H"),
+                (DataType.FP32, DataType.INT16, "Z"),
+                (DataType.FP16, DataType.INT16, "Z"),
+                (DataType.FP16, DataType.INT8, "Z"),
+                (DataType.FP16, DataType.UINT8, "Z"),
+                (DataType.BF16, DataType.INT32, "Z"),
+                (DataType.INT32, DataType.INT16, None),
+                (DataType.UINT32, DataType.UINT16, None),
+                (DataType.UINT32, DataType.UINT8, None),
+                (DataType.UINT16, DataType.UINT8, None),
+            ]
+            for sat in (False, True)
+        ],
+        *[
+            (src, dst, {"saturate": False, "rounding": "R"} if dst in _CONVERT_FP8_DTYPES else {})
+            for fp8 in _CONVERT_FP8_DTYPES
+            for fp in (DataType.FP16, DataType.BF16, DataType.FP32)
+            for src, dst in ((fp, fp8), (fp8, fp))
+        ],
         *[
             (DataType.FP32, DataType.FP16, {"saturate": sat, "rounding": rounding})
             for rounding in ("R", "A", "Z")
@@ -767,19 +809,31 @@ def test_review_masked_store_preserves_inactive_lanes(tmp_path):
 def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, tmp_path):
     ib = IRBuilder()
     with ib.function("convert", span=SPAN, type=ir.FunctionType.AIV) as f:
-        dst = ib.let("dst", tile.create([128], dtype=dst_dtype, target_memory=ir.MemorySpace.Vec))
+        storage_dtype = DataType.UINT8 if dst_dtype in _CONVERT_FP8_DTYPES else dst_dtype
+        dst = ib.let("dst", tile.create([128], dtype=storage_dtype, target_memory=ir.MemorySpace.Vec))
         with ib.reg_scope(SPAN):
+            seed_dtype = DataType.FP32 if src_dtype in _CONVERT_FP8_DTYPES else src_dtype
             scalar = (
-                ir.ConstFloat(1.0, src_dtype, SPAN)
-                if src_dtype in (DataType.FP16, DataType.BF16, DataType.FP32)
-                else ir.ConstInt(1, src_dtype, SPAN)
+                ir.ConstFloat(1.0, seed_dtype, SPAN)
+                if seed_dtype.is_float()
+                else ir.ConstInt(1, seed_dtype, SPAN)
             )
-            x = ib.emit_reg("x", "reg.broadcast", [scalar], {"lanes": 64, "dtype": src_dtype}, SPAN)
+            x = ib.emit_reg("x", "reg.broadcast", [scalar], {"lanes": 64, "dtype": seed_dtype}, SPAN)
+            if src_dtype in _CONVERT_FP8_DTYPES:
+                x = ib.emit_reg(
+                    "packed",
+                    "reg.convert",
+                    [x],
+                    {"dtype": src_dtype, "rounding": "R", "saturate": False},
+                    SPAN,
+                )
             y = ib.emit_reg("y", "reg.convert", [x], {"dtype": dst_dtype, **attrs}, SPAN)
+            if dst_dtype in _CONVERT_FP8_DTYPES:
+                y = ib.emit_reg("bytes", "reg.interpret_cast", [y], {"dtype": storage_dtype}, SPAN)
             ib.emit_reg_store("out", dst, y, span=SPAN)
     with passes.PassContext([]):
         source = generate(passes.init_mem_ref()(ir.Program([f.get_result()], "Review", SPAN)))
-    cvt = next(line for line in source.splitlines() if "pto.vmi.vcvt" in line)
+    cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
     compile_review_pto(source, tmp_path)
@@ -1166,6 +1220,21 @@ def test_basic_family_compiles(op, masked, tmp_path):
     assert result.returncode == 0, f"{mlir}\n{result.stderr}"
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "op, masked", [("abs", False), ("abs", True), ("adds", True), ("maximums", True), ("minimums", True)]
+)
+def test_bf16_elementwise_compiles(op, masked, tmp_path):
+    source = codegen.PTOCodegen().generate(
+        kernel(op, DataType.BF16, masked), emit_tile_addr=False, emit_source_loc=False
+    )
+    line = next(line for line in source.splitlines() if f"pto.vmi.{OPCODES[op]} " in line)
+    assert "!pto.vmi.vreg<64xbf16>" in line
+    if op in SCALAR:
+        assert ", bf16," in line
+    compile_review_pto(source, tmp_path)
+
+
 @pytest.mark.parametrize(
     "op", ["adds", "muls", "maximums", "minimums", "compares", "shift_lefts", "shift_rights"]
 )
@@ -1202,7 +1271,7 @@ def test_integer_scalar_compiles(op, dtype, tmp_path):
         ("muls", DataType.INT8),
         ("reduce_sum", DataType.INT8),
         ("reduce_max", DataType.BF16),
-        ("compares", DataType.INT16),
+        ("compares", DataType.INT64),
     ],
 )
 def test_unsupported_dtype_rejected(op, dtype):

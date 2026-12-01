@@ -209,6 +209,24 @@ def test_bf16_rounding_and_reduction_broadcast_roundtrip():
     ir.assert_structural_equal(kernel, restored, enable_auto_mapping=True)
 
 
+def test_extended_conversions_roundtrip():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(src: pl.Tile[[64], pl.FP16, pl.MemorySpace.Vec]):
+        with pl.reg_scope():
+            value = pl.reg.load(src, lanes=64)
+            bf16 = pl.reg.convert(value, dtype=pl.BF16)
+            as_int = pl.reg.convert(value, dtype=pl.INT32)
+            _narrow = pl.reg.convert(as_int, dtype=pl.INT16, saturate=True)
+            fp8 = pl.reg.convert(bf16, dtype=pl.FP8E5M2, saturate=False)
+            decoded = pl.reg.convert(fp8, dtype=pl.FP16)
+            _out = pl.reg.store(src, value=decoded)
+
+    printed = python_print(kernel, format=False)
+    assert "reg.convert(value, dtype=pl.BF16" in printed
+    assert "reg.convert(value, dtype=pl.INT32" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
+
+
 def test_raw_same_dtype_convert_roundtrip():
     """A no-op raw conversion matches the DSL's operand-preserving behavior."""
     span = ir.Span.unknown()

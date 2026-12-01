@@ -122,7 +122,7 @@ The tables use the following exact dtype sets:
 | `S` | INT8, INT16, INT32 |
 | `I16_32` | INT16, UINT16, INT32, UINT32 |
 | `T` | FP16, BF16, FP32, INT8, UINT8, INT16, UINT16, INT32, UINT32 |
-| `C` | FP16, FP32, INT32, UINT8, UINT16, UINT32 |
+| `C` | FP16, BF16, FP32 and all `I` dtypes |
 
 `+` denotes set union. BOOL is used only for masks; INDEX is used for offsets
 and active-lane counts. No table entry implies support for other dtypes.
@@ -348,12 +348,11 @@ inputs and zeroes inactive result lanes.
 ## Unary arithmetic
 
 Each API below has signature `(value, mask=None, *, pmode="zero")` and returns
-a VecReg. `value` is the input vector; `mask` is optional. These APIs do not
-accept BF16 input.
+a VecReg. `value` is the input vector and `mask` is optional.
 
 | API | Active-lane calculation | Dtypes |
 | --- | ----------------------- | ------ |
-| `abs` | Absolute value | `F + S` |
+| `abs` | Absolute value | `F + S` and BF16 |
 | `neg` | `-value` | `F + I` |
 | `relu` | `max(value, 0)` | FP16, FP32, INT32 |
 | `exp` | Natural exponential `exp(value)` | `F` |
@@ -388,16 +387,15 @@ a VecReg. `value` is the vector, `scalar` is applied to every lane, and `mask` i
 
 | API | Active-lane calculation | Vector dtypes | Scalar dtype |
 | --- | ----------------------- | ------------- | ------------ |
-| `adds` | `value + scalar` | `F + I` | Same as vector |
+| `adds` | `value + scalar` | `F + I` and BF16 | Same as vector |
 | `muls` | `value * scalar` | `F + I16_32` | Same as vector |
-| `maximums` | `max(value, scalar)` | `F + I` | Same as vector |
-| `minimums` | `min(value, scalar)` | `F + I` | Same as vector |
+| `maximums` | `max(value, scalar)` | `F + I` and BF16 | Same as vector |
+| `minimums` | `min(value, scalar)` | `F + I` and BF16 | Same as vector |
 | `shift_lefts` | Left shift each lane by `scalar` | `I` | INT16 |
 | `shift_rights` | Signedness-aware right shift each lane by `scalar` | `I` | INT16 |
 
 Scalar-shift amounts are INT16 in PyPTO and emitted as PTOAS signless `i16`.
 Existing INT32 SSA shift amounts are rejected instead of being silently narrowed.
-None of these vector-scalar APIs accepts BF16 input.
 
 ## Comparison, selection and mask logic
 
@@ -405,16 +403,17 @@ None of these vector-scalar APIs accepts BF16 input.
 | ------------- | ----------------------- | ------ | ------ |
 | `compare(lhs, rhs, seed, *, predicate)` | Compare same-type vectors under required `seed`. `predicate` chooses the comparison. | BOOL MaskReg with input lanes | `C` |
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
-| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. True/false vectors must match in dtype and lanes. | VecReg | `F + I` |
+| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. True/false vectors must match in dtype and lanes. | VecReg | `F + I` and BF16 |
 | `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
 
-`predicate` is required and accepts exactly `"eq"` (equal), `"ne"` (not equal),
-`"lt"` (less), `"le"` (less or equal), `"gt"` (greater), or `"ge"` (greater or
-equal). Integer comparisons follow the vector dtype signedness. A comparison's
+`predicate` is required. Integer and floating-point inputs accept `"eq"`, `"ne"`,
+`"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype
+signedness. Floating-point inputs also accept `"oeq"`, `"one"`, `"olt"`,
+`"ole"`, `"ogt"` and `"oge"`, which return false if either operand is NaN. A comparison's
 seed has the same lane count as its input and result. Mask logic has no additional
 predication mask or `pmode`; `select` uses both value operands and its mask is the
 selection condition, not an inactive-lane policy.
@@ -503,14 +502,28 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | UINT8 | UINT16 | Must be omitted | Must be omitted |
 | UINT16 | UINT32 | Must be omitted | Must be omitted |
 | INT32 | INT8 | Must be omitted | Required: False |
+| INT8 / UINT8 | INT32 / UINT32 (same signedness) | Must be omitted | Must be omitted |
+| INT32 | INT16 | Must be omitted | Required (True or False) |
+| INT16 | INT8 | Must be omitted | Required: False |
+| UINT32 | UINT16 / UINT8 | Must be omitted | Required (True or False) |
+| UINT16 | UINT8 | Must be omitted | Required (True or False) |
+| FP16 | BF16 | R/A/H/Z (DSL default R) | Must be omitted |
+| BF16 | FP16 | R/A/H/Z (DSL default R) | Required (True or False) |
+| FP32 | INT16 | R/A/F/C/Z (DSL default Z) | Required (True or False) |
+| FP16 | INT32 | R/A/F/C/Z (DSL default Z) | Must be omitted |
+| FP16 | INT16 / INT8 / UINT8 | R/A/F/C/Z (DSL default Z) | Required (True or False) |
+| BF16 | INT32 | R/A/F/C/Z (DSL default Z) | Required (True or False) |
+| FP32 | FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
+| FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
+| FP8E4M3FN / FP8E5M2 | FP16 / BF16 | Must be omitted | Must be omitted |
 
 R rounds to nearest with ties to even; A rounds away from zero; F rounds
-toward negative infinity; C toward positive infinity; Z toward zero. H is not supported for FP32-to-FP16 narrowing and is rejected before codegen.
+toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
 Same-dtype DSL conversion returns the original register if both optional
 attributes are omitted. Other dtype pairs are rejected.
-FP8E4M3FN conversion preserves logical lanes as compact FP8 values.
+FP8 conversions preserve logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
 an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
 Packed FP4-to-BF16 converts each carrier to a native VMI `bf16x2` element, then

@@ -110,7 +110,7 @@ lane 广播。DSL 数值字面量会归一化为要求的 scalar dtype；整数�
 | `S` | INT8、INT16、INT32 |
 | `I16_32` | INT16、UINT16、INT32、UINT32 |
 | `T` | FP16、BF16、FP32、INT8、UINT8、INT16、UINT16、INT32、UINT32 |
-| `C` | FP16、FP32、INT32、UINT8、UINT16、UINT32 |
+| `C` | FP16、BF16、FP32 及所有 `I` 类型 |
 
 `+` 表示集合并集。BOOL 仅用于掩码；INDEX 用于 offset 和 active lane 数。
 API 表未列出的 dtype 均不代表已支持。
@@ -199,11 +199,11 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 ## 一元算术
 
 以下每个 API 的签名均为 `(value, mask=None, *, pmode="zero")`，返回 VecReg。
-`value` 为输入向量，`mask` 为可选掩码。这些 API 不接受 BF16 输入。
+`value` 为输入向量，`mask` 为可选掩码。
 
 | API | 激活 lane 的计算 | Dtype |
 | --- | ---------------- | ----- |
-| `abs` | 绝对值 | `F + S` |
+| `abs` | 绝对值 | `F + S` 及 BF16 |
 | `neg` | `-value` | `F + I` |
 | `relu` | `max(value, 0)` | FP16、FP32、INT32 |
 | `exp` | 自然指数 `exp(value)` | `F` |
@@ -236,15 +236,15 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 | API | 激活 lane 的计算 | 向量 dtype | Scalar dtype |
 | --- | ---------------- | ---------- | ------------ |
-| `adds` | `value + scalar` | `F + I` | 与向量相同 |
+| `adds` | `value + scalar` | `F + I` 及 BF16 | 与向量相同 |
 | `muls` | `value * scalar` | `F + I16_32` | 与向量相同 |
-| `maximums` | `max(value, scalar)` | `F + I` | 与向量相同 |
-| `minimums` | `min(value, scalar)` | `F + I` | 与向量相同 |
+| `maximums` | `max(value, scalar)` | `F + I` 及 BF16 | 与向量相同 |
+| `minimums` | `min(value, scalar)` | `F + I` 及 BF16 | 与向量相同 |
 | `shift_lefts` | 每个 lane 左移 `scalar` 位 | `I` | INT16 |
 | `shift_rights` | 每个 lane 按 signedness 右移 `scalar` 位 | `I` | INT16 |
 
 scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
-已有 INT32 SSA 移位量会被拒绝，不会被静默收窄。这些向量与标量 API 均不接受 BF16 输入。
+已有 INT32 SSA 移位量会被拒绝，不会被静默收窄。
 
 ## 比较、选择与掩码逻辑
 
@@ -252,16 +252,17 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | -------- | ---------- | ------ | ----- |
 | `compare(lhs, rhs, seed, *, predicate)` | 在必需的 `seed` 控制下比较同类型向量；`predicate` 指定比较关系。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `compares(value, scalar, seed, *, predicate)` | 在必需的 `seed` 控制下，将每个 lane 与同 dtype 的 `scalar` 比较。 | 与输入同 lane 的 BOOL MaskReg | `C` |
-| `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。true/false 向量 dtype 和 lane 数必须相同。 | VecReg | `F + I` |
+| `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。true/false 向量 dtype 和 lane 数必须相同。 | VecReg | `F + I` 及 BF16 |
 | `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量；运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
 | `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
 
-`predicate` 必需，仅接受 `"eq"`（等于）、`"ne"`（不等于）、`"lt"`（小于）、
-`"le"`（小于等于）、`"gt"`（大于）、`"ge"`（大于等于）。整数比较遵循向量 dtype
-的 signedness。seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
+`predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
+整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
+`"ole"`、`"ogt"` 和 `"oge"`。任一操作数为 NaN 时，有序谓词返回 false。
+seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
 predication mask 或 `pmode`；`select` 使用两个值操作数，mask 表示选择条件，
 不是非激活 lane 处理策略。
 
@@ -343,15 +344,29 @@ with pl.reg_scope():
 | UINT8 | UINT16 | 必须省略 | 必须省略 |
 | UINT16 | UINT32 | 必须省略 | 必须省略 |
 | INT32 | INT8 | 必须省略 | 必需：False |
+| INT8 / UINT8 | INT32 / UINT32（同有符号性） | 必须省略 | 必须省略 |
+| INT32 | INT16 | 必须省略 | 必需（True 或 False） |
+| INT16 | INT8 | 必须省略 | 必需：False |
+| UINT32 | UINT16 / UINT8 | 必须省略 | 必需（True 或 False） |
+| UINT16 | UINT8 | 必须省略 | 必需（True 或 False） |
+| FP16 | BF16 | R/A/H/Z（DSL 默认 R） | 必须省略 |
+| BF16 | FP16 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
+| FP32 | INT16 | R/A/F/C/Z（DSL 默认 Z） | 必需（True 或 False） |
+| FP16 | INT32 | R/A/F/C/Z（DSL 默认 Z） | 必须省略 |
+| FP16 | INT16 / INT8 / UINT8 | R/A/F/C/Z（DSL 默认 Z） | 必需（True 或 False） |
+| BF16 | INT32 | R/A/F/C/Z（DSL 默认 Z） | 必需（True 或 False） |
+| FP32 | FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
+| FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
+| FP8E4M3FN / FP8E5M2 | FP16 / BF16 | 必须省略 | 必须省略 |
 
 R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
-Z 为向零舍入。FP32→FP16 收窄不支持 H 模式，会在 codegen 前拒绝。
+Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
 同 dtype 的 DSL 转换在两个可选属性均省略时返回原寄存器。
 其余 dtype 转换对均拒绝。原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
 
-FP8E4M3FN 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
+FP8 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
 FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每个载体转换到
 原生 VMI `bf16x2`，再重解释为连续的两个 BF16 lane，无需查表。
