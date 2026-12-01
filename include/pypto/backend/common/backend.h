@@ -18,6 +18,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <typeindex>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -371,12 +373,25 @@ class Backend {
    */
   [[nodiscard]] virtual std::string GetTypeName() const = 0;
 
+  /// Get the architecture family identifier shared by related backends.
+  [[nodiscard]] virtual std::string GetArchFamily() const = 0;
+
+  /// Return the registered extension of this type, or nullptr if it is absent.
+  template <typename ExtT>
+  [[nodiscard]] const ExtT* GetExtension() const {
+    return static_cast<const ExtT*>(GetExtensionRaw(std::type_index(typeid(ExtT))));
+  }
+
+  /// Return the registered extension of this type, or raise a configuration error.
+  template <typename ExtT>
+  [[nodiscard]] const ExtT& RequireExtension() const {
+    return *static_cast<const ExtT*>(RequireExtensionRaw(std::type_index(typeid(ExtT)), typeid(ExtT).name()));
+  }
+
   /**
    * @brief Get the per-backend behaviour dispatch handler.
    *
-   * Returns the backend-owned BackendHandler singleton that encapsulates every
-   * behavioural difference between backends (codegen target arch, runtime API
-   * names, pass-level workaround toggles, cross-core layout rules...).
+   * Returns the backend-owned BackendHandler singleton for legacy dispatch.
    *
    * Passes should prefer the convenience accessor
    * `ir::PassContext::Current()->GetBackendHandler()`.
@@ -405,8 +420,21 @@ class Backend {
 
   Backend() = default;
 
+  /// Register during construction. The immutable extension must outlive the backend.
+  template <typename ExtT>
+  void RegisterExtension(const ExtT* ext) {
+    RegisterExtensionRaw(std::type_index(typeid(ExtT)), ext, typeid(ExtT).name());
+  }
+
+  void RegisterExtensionRaw(std::type_index key, const void* ext, const char* type_name);
+  [[nodiscard]] const void* GetExtensionRaw(std::type_index key) const;
+  [[nodiscard]] const void* RequireExtensionRaw(std::type_index key, const char* type_name) const;
+
   const SoC* soc_{nullptr};
   std::unordered_map<std::string, BackendOpInfo> backend_op_registry_{};
+
+ private:
+  std::unordered_map<std::type_index, const void*> extensions_{};
 };
 
 }  // namespace backend

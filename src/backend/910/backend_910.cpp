@@ -14,6 +14,7 @@
 #include <string>
 
 #include "pypto/backend/910/backend_910_handler.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/soc.h"
@@ -24,6 +25,7 @@ namespace pypto {
 namespace backend {
 
 Backend910::Backend910() : Backend(Create910SoC()) {
+  RegisterExtension(&GetAscend910TargetSpec());
   // Operators are registered via REGISTER_BACKEND_OP macro
   // in backend_910_ops.cpp during static initialization
 }
