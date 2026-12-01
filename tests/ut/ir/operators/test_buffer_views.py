@@ -120,6 +120,17 @@ def test_reshape_rejects_unresolved_or_incompatible_descriptors(descriptor, mess
         _view("buffer.reshape", [_var(_descriptor((64, 32)))], descriptor)
 
 
+@pytest.mark.parametrize("valid", [[0, 8], [8, 0]])
+@pytest.mark.parametrize("empty_source", [False, True])
+@pytest.mark.parametrize("space", [ir.MemorySpace.Vec, ir.MemorySpace.Mat])
+def test_reshape_rejects_static_zero_mask(valid, empty_source, space):
+    full = ir.BufferType([16, 32], DataType.FP32, space)
+    empty = ir.BufferType([16, 32], DataType.FP32, space, valid_shape=valid)
+    source, result = (empty, full) if empty_source else (full, empty)
+    with pytest.raises(ValueError, match="static valid extents greater than zero"):
+        _view("buffer.reshape", [_var(source)], result)
+
+
 def test_reshape_rejects_unaligned_rows_even_when_total_byte_size_matches():
     source = _var(_descriptor((8, 32)))
     with pytest.raises(ValueError, match="physical rows aligned to 32 bytes"):

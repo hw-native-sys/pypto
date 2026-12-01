@@ -301,6 +301,13 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     codegen.Emit(mov.str());
   }
 
+  // An empty Vec insertion retains the entire target, including the preservation copy above.
+  if (source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      result_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      ir::tile_view_semantics::HasZeroValidExtent(source_view.valid_shape)) {
+    return "";
+  }
+
   // An Acc(L0C, f32) -> Mat(L1, bf16/f16) write at an (row, col) offset is the
   // cube's FIXPIPE writeback (pto-isa `mte_l0c_l1`): the only offset Acc->Mat
   // path on A2/A3, and it intrinsically downcasts the f32 accumulator to the Mat
@@ -381,7 +388,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
 
   ir::ExprPtr valid_row_expr = src_shape[0];
   ir::ExprPtr valid_col_expr = src_shape[1];
-  const auto src_valid = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type).valid_shape;
+  const auto& src_valid = source_view.valid_shape;
   if (src_valid.size() >= 1 && src_valid[0]) valid_row_expr = src_valid[0];
   if (src_valid.size() >= 2 && src_valid[1]) valid_col_expr = src_valid[1];
 
@@ -509,6 +516,9 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     INTERNAL_CHECK_SPAN(valid && valid->elements_.size() >= 2, op->span_)
         << "tile.gather_row valid_shape must be a literal tuple with at least 2 elements";
   }
+
+  // gather_row updates its destination in place. An empty window needs no subview or GM read.
+  if (ir::tile_view_semantics::HasZeroValidExtent(valid->elements_)) return "";
 
   bool transpose = false;
   for (const auto& [k, v] : op->kwargs_) {
