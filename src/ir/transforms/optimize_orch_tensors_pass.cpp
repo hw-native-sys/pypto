@@ -947,7 +947,7 @@ class OutputDestinations {
 
   void Assemble(size_t producer, const std::vector<ExprPtr>& shape, TensorLayout declared,
                 std::vector<ExprPtr> strides, TensorLayout layout, bool consistent,
-                std::optional<size_t> constraint) {
+                std::optional<size_t> constraint, std::optional<size_t> source_constraint) {
     if (!producer) return;
     const auto rank = shape.size();
     if (strides.size() < rank) consistent = false;
@@ -957,14 +957,18 @@ class OutputDestinations {
     const bool packed =
         consistent && layout == declared &&
         ExtentVectorsEqual(strides, tensor_view_semantics::BuildLogicalStridesFromLayout(shape, declared));
-    demands_.push_back({producer, {std::move(strides), layout, packed, consistent}, constraint});
+    demands_.push_back(
+        {producer, {std::move(strides), layout, packed, consistent}, constraint, source_constraint});
   }
 
-  void Propagate(const std::vector<bool>& conflicts) {
+  void Propagate(const std::vector<bool>& conflicts, const std::vector<bool>& shape_changes) {
     std::vector<size_t> pending;
     for (auto& demand : demands_) {
       if (demand.constraint && conflicts[*demand.constraint]) {
         demand.layout.consistent = false;
+        demand.layout.packed = false;
+      }
+      if (demand.source_constraint && shape_changes[*demand.source_constraint]) {
         demand.layout.packed = false;
       }
       const auto producer = values_[demand.value].producer;
@@ -1022,6 +1026,7 @@ class OutputDestinations {
     size_t value;
     OutputLayout layout;
     std::optional<size_t> constraint;
+    std::optional<size_t> source_constraint;
   };
   struct Link {
     size_t dest;
@@ -1732,7 +1737,8 @@ class SliceInputStridesOptimizer {
           auto shape = source.shape.empty() ? NormalizeExtents(type->shape_) : source.shape;
           const auto declared = type->tensor_view_ ? type->tensor_view_->layout : TensorLayout::ND;
           outputs_->Assemble(source.writes, shape, declared, parent.strides, parent.layout,
-                             parent.consistent && shape.size() == type->shape_.size(), parent.constraint);
+                             parent.consistent && shape.size() == type->shape_.size(), parent.constraint,
+                             source.constraint);
         }
       }
       AnalyzeCall(op->op_, op->args_, op->span_, false);
@@ -2277,9 +2283,7 @@ class SliceInputStridesOptimizer {
                     strides = tensor_view_semantics::BuildLogicalStridesFromLayout(value.shape, view.layout);
                   }
                   if ((view.layout == TensorLayout::ND || view.layout == TensorLayout::DN) &&
-                      !strides.empty() && strides.size() == value.shape.size() &&
-                      std::all_of(strides.begin(), strides.end(),
-                                  [](const auto& stride) { return IsA<ConstInt>(stride); })) {
+                      !strides.empty() && strides.size() == value.shape.size()) {
                     value.layout = view.layout;
                     value.strides = std::move(strides);
                     value.packed_nd = !value.sliced && value.layout == TensorLayout::ND &&
@@ -2850,7 +2854,9 @@ class SliceInputStridesOptimizer {
     // destination replaces the temporary's storage. An independent output
     // keeps its actual allocation. Both use the same wrapper/ABI proof as In.
     void RecordOutputSites(const std::vector<bool>& pitch_conflict) {
-      outputs_->Propagate(pitch_conflict);
+      std::vector<bool> shape_changes(constraints_.size());
+      for (size_t i = 0; i < constraints_.size(); ++i) shape_changes[i] = constraints_[i].shape_changes;
+      outputs_->Propagate(pitch_conflict, shape_changes);
       for (const auto& entry : output_sites_) {
         const auto producer = entry.first;
         const auto& site = entry.second;
@@ -2867,11 +2873,13 @@ class SliceInputStridesOptimizer {
                            output_dimensions_[site.dispatch.get()], info.constraint);
         };
         if (const auto& required = outputs_->Required(producer)) {
+          const bool source_shape_changes = info.constraint && constraints_[*info.constraint].shape_changes;
           auto dest = info;
+          dest.parameter = nullptr;  // Writes target the assemble parent, not the helper formal.
           dest.strides = required->strides;
           dest.layout = required->layout;
           dest.consistent = required->consistent;
-          dest.packed_nd = required->packed && required->layout == TensorLayout::ND;
+          dest.packed_nd = required->packed && required->layout == TensorLayout::ND && !source_shape_changes;
           dest.constraint.reset();
           record(dest);
           if (!outputs_->Standalone(producer)) continue;

@@ -7197,6 +7197,114 @@ class Program:
         else:
             ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
 
+    @pytest.mark.parametrize("scalar", [False, True], ids=["descriptor", "scalar"])
+    @pytest.mark.parametrize("reverse", [False, True], ids=["wide_first", "narrow_first"])
+    def test_assembled_dynamic_output_specializes_when_source_shape_varies(self, scalar, reverse):
+        w = "n" if scalar else "W"
+        scalar_param = "n: pl.Scalar[pl.INDEX], " if scalar else ""
+        scalar_arg = "n, " if scalar else ""
+        calls = [
+            f"self.forward({'64, ' if scalar else ''}d64, p0)",
+            f"self.forward({'32, ' if scalar else ''}d32, p1)",
+        ]
+        if reverse:
+            calls.reverse()
+        program = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, {scalar_param}dst: pl.Out[pl.Tensor[[8, {w}], pl.FP32]]) -> pl.Tensor[[8, {w}], pl.FP32]:
+        return dst
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(
+        self,
+        {scalar_param}dst: pl.Out[pl.Tensor[[8, {w}], pl.FP32]],
+        parent: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+    ) -> pl.Tensor[[8, 64], pl.FP32]:
+        out = self.write({scalar_arg}dst)
+        return pl.tensor.assemble(parent, out, [0, 0])
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        p0: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+        p1: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8, 64], pl.FP32], pl.Tensor[[8, 64], pl.FP32]]:
+        d64 = pl.tensor.create([8, 64], dtype=pl.FP32)
+        d32 = pl.tensor.create([8, 32], dtype=pl.FP32)
+        return {calls[0]}, {calls[1]}
+""")
+        after = passes.optimize_orch_tensors()(program)
+        dst_index = 1 if scalar else 0
+        TestUnreturnedOutputStrides.check_pitch(_get_function(after, "write").params[dst_index].type, 64)
+
+    @pytest.mark.parametrize("consume", ["read", "reshape"])
+    def test_assembled_dynamic_dn_output_propagates_layout_to_consumers(self, consume):
+        consumer = (
+            "self.read(written)"
+            if consume == "read"
+            else "flat = pl.tensor.reshape(written, [h * 32])\n        self.read_flat(flat)"
+        )
+        program = pl.parse_program(f"""
+H = pl.dynamic("H")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, dst: pl.Out[pl.Tensor[[H, 32], pl.FP32]]) -> pl.Tensor[[H, 32], pl.FP32]:
+        return dst
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, x: pl.Tensor[[H, 32], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.InCore)
+    def read_flat(self, x: pl.Tensor[[H], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        h: pl.Scalar[pl.INDEX],
+        dn_parent: pl.Out[pl.Tensor[[h, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]],
+    ) -> pl.Tensor[[h, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]:
+        tmp = pl.tensor.create([h, 32], dtype=pl.FP32)
+        written = self.write(tmp)
+        out = pl.tensor.assemble(dn_parent, written, [0, 0])
+        {consumer}
+        return out
+""")
+        if consume == "reshape":
+            with pytest.raises(ValueError, match="packed ND"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            after = passes.optimize_orch_tensors()(program)
+            for fn_name in ("write", "read"):
+                typ = _get_function(after, fn_name).params[0].type
+                assert isinstance(typ, ir.TensorType) and typ.tensor_view is not None
+                assert typ.tensor_view.layout == ir.TensorLayout.DN
+
+    def test_explicit_symbolic_output_view_propagates_to_consumer(self):
+        program = pl.parse_program("""
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(
+        self,
+        dst: pl.Out[pl.Tensor[[8, W], pl.FP32, pl.TensorView(stride=[W, 1], layout=pl.TensorLayout.ND)]],
+    ) -> pl.Tensor[[8, W], pl.FP32]:
+        return dst
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(
+        self,
+        x: pl.Tensor[[8, W], pl.FP32, pl.TensorView(stride=[W, 1], layout=pl.TensorLayout.ND)],
+    ):
+        return
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, w: pl.Scalar[pl.INDEX]):
+        tmp = pl.tensor.create([8, w], dtype=pl.FP32)
+        written = self.write(tmp)
+        self.read(written)
+""")
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
 
 class TestEdgeCases:
     """Edge cases: pass should not modify programs that don't match any pattern."""
