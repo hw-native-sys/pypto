@@ -76,20 +76,30 @@ bool DisjointStoreRegions(const CallPtr& first, const CallPtr& second) {
   return false;
 }
 
-std::optional<StoreRange> LaneStoreRange(const GmAccessPhase& phase, CoreAffinity lane, size_t axis) {
-  std::optional<StoreRange> result;
+bool HasDisjointLaneIntervals(const GmAccessPhase& phase, size_t axis) {
+  struct Interval {
+    StoreRange range;
+    bool cube;
+  };
+  std::vector<Interval> intervals;
+  intervals.reserve(phase.stores.size());
   for (const auto& write : phase.stores) {
-    if (write.affinity != lane) continue;
     const auto bounds = GetStoreRange(write.call, axis);
-    if (!bounds) return std::nullopt;
-    if (result) {
-      result->begin = std::min(result->begin, bounds->begin);
-      result->end = std::max(result->end, bounds->end);
-    } else {
-      result = bounds;
-    }
+    if (!bounds) return false;
+    if (bounds->begin < bounds->end) intervals.push_back({*bounds, write.affinity == CoreAffinity::CUBE});
   }
-  return result;
+  std::sort(intervals.begin(), intervals.end(),
+            [](const Interval& a, const Interval& b) { return a.range.begin < b.range.begin; });
+  // In start order, an interval overlaps a preceding peer interval exactly
+  // when its start precedes the furthest end seen on that peer.
+  uint64_t cube_end = 0;
+  uint64_t vector_end = 0;
+  for (const auto& interval : intervals) {
+    if (interval.range.begin < (interval.cube ? vector_end : cube_end)) return false;
+    auto& lane_end = interval.cube ? cube_end : vector_end;
+    lane_end = std::max(lane_end, interval.range.end);
+  }
+  return true;
 }
 
 // PTOAS allocates the single automatic C2V pipe at local flags 0/1. Mixed
@@ -162,13 +172,7 @@ bool HasDisjointOutputStores(const GmAccessPhase& phase, const Var* origin) {
       return write.affinity == single->affinity || DisjointStoreRegions(single->call, write.call);
     });
   }
-  // A common separating axis proves every cross-core pair disjoint in linear time.
-  for (size_t axis = 0; axis < 2; ++axis) {
-    const auto cube_range = LaneStoreRange(phase, CoreAffinity::CUBE, axis);
-    const auto vec_range = LaneStoreRange(phase, CoreAffinity::VECTOR, axis);
-    if (cube_range && vec_range && cube_range->Disjoint(*vec_range)) return true;
-  }
-  return false;
+  return HasDisjointLaneIntervals(phase, 0) || HasDisjointLaneIntervals(phase, 1);
 }
 
 void AmbiguousGmAliases::Connect(const Var* result, const Var* source) {

@@ -572,8 +572,12 @@ class Before:
         assert "_intra_block(" not in text
 
 
-@pytest.mark.parametrize("last_column", [48, 0])
-def test_multiple_store_sites_after_a_fifo(last_column):
+@pytest.mark.parametrize(
+    ("cube_column", "vector_column", "last_column", "overlap"),
+    [(16, 32, 48, False), (32, 16, 48, False), (16, 32, 0, True), (32, 16, 40, True)],
+    ids=["contiguous", "interleaved", "overlap", "interleaved_partial_overlap"],
+)
+def test_multiple_store_sites_after_a_fifo(cube_column, vector_column, last_column, overlap):
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -586,12 +590,12 @@ def test_multiple_store_sites_after_a_fifo(last_column):
             acc = pl.matmul(left, right)
             vec = pl.move(acc, target_memory=pl.Mem.Vec)
             pl.store(acc, [0, 0], y)
-            pl.store(acc, [0, 16], y)
-            pl.store(vec, [0, 32], y)
+            pl.store(acc, [0, cube_column], y)
+            pl.store(vec, [0, vector_column], y)
             result = pl.store(vec, [0, last_column], y)
             return result
 
-    if last_column == 0:
+    if overlap:
         with pytest.raises(ValueError, match="existing cross-core protocol"):
             _expand_raw(Before)
         return
