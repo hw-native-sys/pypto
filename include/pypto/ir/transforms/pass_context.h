@@ -405,6 +405,9 @@ class PassContext {
   /// GetBackendHandler; this does not introduce per-context target ownership.
   [[nodiscard]] const backend::Backend* GetBackend() const;
 
+  /// Return the configured backend, or nullptr when target selection is optional.
+  [[nodiscard]] const backend::Backend* TryGetBackend() const;
+
   /**
    * @brief Convenience accessor for the currently configured BackendHandler.
    *

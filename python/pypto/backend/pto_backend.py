@@ -28,6 +28,7 @@ import sys
 import textwrap
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -47,7 +48,6 @@ from pypto._external_source import EXTERNAL_INCLUDE_DIRS_ATTR, decode_external_i
 from pypto._function_attrs import (
     BUILTIN_TEMPLATE_DIR_ATTR,
     BUILTIN_TEMPLATE_VARS_ATTR,
-    DUAL_AIV_DISPATCH_ATTR,
     EXTERNAL_BINARY_POLICY_ATTR,
     EXTERNAL_PREFLIGHT_SOURCE_ATTR,
     EXTERNAL_RUNTIME_ATTR,
@@ -901,57 +901,30 @@ def _generate_arg_unpacking(func: _ir_core.Function, *, uses_spmd: bool = False)
     return "\n".join(lines), var_names
 
 
-def _get_fixed_subblock_id(func: _ir_core.Function) -> int | None:
+def _get_fixed_subblock_id(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> int | None:
     """Return the fixed lane id for legacy split-specialized AIV wrappers."""
-    split_mode = getattr(func, "split", None)
-    if split_mode is None or split_mode == _ir_core.SplitMode.NONE:
-        return None
-    if _codegen_core.infer_function_core_type(func) != _ir_core.CoreType.VECTOR:
-        return None
-    return 1 if func.name.endswith("__aiv1") else None
+    return (abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)).fixed_subblock_id
 
 
-# Op-name sets for SPMD identity detection. Detection must stay in lockstep
-# with the functional collector and Buffer preflight in PTOCodegen, which
-# decide which synthetic params to append to the func.func signature — a
-# mismatch would desync the wrapper's forwarded call args from the callee
-# signature.
-# Routing each literal through get_op validates it at import (a typo raises), then
-# we keep the canonical names: ops are matched by name, not identity, because IR
-# reaching codegen may carry Op instances built outside the registry.
-_SPMD_BLOCK_OPS = frozenset(
-    {
-        _ir_core.get_op("tile.get_block_idx").name,
-        _ir_core.get_op("tile.get_block_num").name,
-        _ir_core.get_op("buffer.get_block_idx").name,
-        _ir_core.get_op("buffer.get_block_num").name,
-    }
-)
-_SUBBLOCK_OPS = frozenset(
-    {_ir_core.get_op("tile.get_subblock_idx").name, _ir_core.get_op("buffer.get_subblock_idx").name}
-)
-_AIV_FIFO_ENDPOINT_OPS = frozenset(
-    {
-        _ir_core.get_op("tile.tpop_from_aic").name,
-        _ir_core.get_op("tile.tpush_to_aic").name,
-    }
-)
-_SDMA_WORKSPACE_OPS = frozenset({_ir_core.get_op("prefetch.make_context").name})
-_DEFERRED_COMPLETION_OPS = frozenset({_ir_core.get_op("pld.system.defer_wait").name})
+_REG_SATURATION_OPS = frozenset({_ir_core.get_op("reg.convert").name})
+_TILE_CAST_OP = _ir_core.get_op("tile.cast").name
+_BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
 _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
-_URMA_TRANSFER_OPS = frozenset({_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, _URMA_SCATTER_OP, _URMA_SESSION_OP})
-_TILE_LOAD_OP = _ir_core.get_op("tile.load").name
 
 
-def _function_uses_ops(func: _ir_core.Function, op_names: frozenset[str]) -> bool:
+def _function_uses_ops(
+    func: _ir_core.Function,
+    op_names: frozenset[str],
+    predicate: Callable[[_ir_core.Call], bool] | None = None,
+) -> bool:
     """Return whether the function body invokes any op in ``op_names``.
 
-    Uses a recursive ``IRVisitor`` so calls nested inside expressions, branches,
-    and loops are detected — mirroring the C++ ``MemRefCollectorVisitor`` so
-    both layers see the same call shapes.
+    A recursive ``IRVisitor`` also detects calls inside expressions, branches, and loops.
     """
 
     class _OpFinder(_ir_core.IRVisitor):
@@ -964,8 +937,9 @@ def _function_uses_ops(func: _ir_core.Function, op_names: frozenset[str]) -> boo
                 return
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and ir_op.name in op_names:
-                self.found = True
-                return
+                if predicate is None or predicate(op):
+                    self.found = True
+                    return
             super().visit_call(op)
 
     finder = _OpFinder()
@@ -973,30 +947,61 @@ def _function_uses_ops(func: _ir_core.Function, op_names: frozenset[str]) -> boo
     return finder.found
 
 
-def _uses_dynamic_subblock_id(func: _ir_core.Function) -> bool:
-    """Return whether the function reads subblock id from the runtime lane context.
+def _function_uses_saturating_reg_convert(func: _ir_core.Function) -> bool:
+    return _function_uses_ops(func, _REG_SATURATION_OPS, lambda op: "saturate" in op.kwargs)
 
-    Drives the synthetic ``%__pypto_spmd_subblock_idx`` param forwarded by the
-    kernel wrapper, so it must detect ``tile.get_subblock_idx`` wherever it
-    appears (including nested in larger expressions) to stay consistent with
-    the C++ signature emission.
-    """
-    return _function_uses_ops(func, _SUBBLOCK_OPS)
+
+def _uses_reg_saturation(func: _ir_core.Function, program: _ir_core.Program | None = None) -> bool:
+    """Return whether the entry or a reachable device helper uses a per-instruction saturation flag."""
+    funcs = [func] if program is None else _with_device_helpers([func], program)
+    return any(_function_uses_saturating_reg_convert(f) for f in funcs)
+
+
+def _uses_bf16_to_fp16_tile_cast(func: _ir_core.Function, program: _ir_core.Program | None = None) -> bool:
+    """Find BF16 -> FP16 casts that rely on A5 USE_GLOBAL mode, including after buffer lowering."""
+
+    def is_bf16_to_fp16(op: _ir_core.Call) -> bool:
+        if op.op.name == _TILE_CAST_OP:
+            src_type = op.args[0].type if op.args else None
+            dst_type = op.type
+        else:
+            if len(op.args) < 2:
+                return False
+            src_type, dst_type = op.args[0].type, op.args[1].type
+        return (
+            getattr(src_type, "dtype", None) == _DataType.BF16
+            and getattr(dst_type, "dtype", None) == _DataType.FP16
+        )
+
+    funcs = [func] if program is None else _with_device_helpers([func], program)
+    cast_ops = frozenset({_TILE_CAST_OP, _BUFFER_CAST_OP})
+    return any(_function_uses_ops(f, cast_ops, is_bf16_to_fp16) for f in funcs)
+
+
+def _uses_dynamic_subblock_id(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> bool:
+    """Return whether the function reads subblock id from the runtime payload."""
+    return (abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)).uses_subblock_param
 
 
 def _uses_sdma_workspace(func: _ir_core.Function) -> bool:
     """Return whether the function needs the runtime-owned SDMA workspace."""
-    return _function_uses_ops(func, _SDMA_WORKSPACE_OPS)
+    return _backend_core.analyze_ascend_kernel_abi(func).uses_sdma_workspace
 
 
-def _uses_deferred_completion(func: _ir_core.Function) -> bool:
+def _uses_deferred_completion(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> bool:
     """Return whether the wrapper must expose the scheduler AsyncCtx."""
-    return _function_uses_ops(func, _DEFERRED_COMPLETION_OPS)
+    return (
+        abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)
+    ).uses_deferred_completion
 
 
 def _uses_urma_transfer(func: _ir_core.Function) -> bool:
     """Return whether the wrapper must expose the URMA async transfer adapter."""
-    return _function_uses_ops(func, _URMA_TRANSFER_OPS)
+    return _backend_core.analyze_ascend_kernel_abi(func).uses_urma_transfer
 
 
 def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType]]:
@@ -1075,90 +1080,36 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     return "\n".join(parts)
 
 
-def _uses_l2_cache_offset(func: _ir_core.Function) -> bool:
-    """Return whether the wrapper must forward the device L2 no-cache alias offset.
-
-    True when the function contains a ``tile.load`` that declared
-    ``CachePolicy.BYPASS`` and the target reaches the uncached mapping through
-    an address alias — a2a3 only. Mirrors the C++ condition in
-    ``PTOCodegen``'s signature emission (``MemRefCollectorVisitor::
-    UsesL2BypassLoad`` gated on ``GetPtoTargetArch()``), because the wrapper's
-    forwarded call args must match the callee signature exactly.
-    """
-
-    if _backend_core.get_handler().get_pto_target_arch() != "a2a3":
-        return False
-
-    class _BypassLoadFinder(_ir_core.IRVisitor):
-        def __init__(self) -> None:
-            super().__init__()
-            self.found = False
-
-        def visit_call(self, op: _ir_core.Call) -> None:
-            if self.found:
-                return
-            ir_op = getattr(op, "op", None)
-            if isinstance(ir_op, _ir_core.Op) and ir_op.name == _TILE_LOAD_OP:
-                if int(op.kwargs.get("cache", 0)) == int(_ir_core.CachePolicy.BYPASS):
-                    self.found = True
-                    return
-            super().visit_call(op)
-
-    finder = _BypassLoadFinder()
-    finder.visit_stmt(func.body)
-    return finder.found
+def _uses_l2_cache_offset(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> bool:
+    """Return whether the wrapper must forward the device L2 no-cache alias offset."""
+    return (abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)).uses_l2_cache_offset
 
 
-def _requires_dual_aiv_dispatch(func: _ir_core.Function) -> bool:
+def _requires_dual_aiv_dispatch(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> bool:
     """Return whether the function must be dispatched on both AIV lanes."""
-    split_mode = getattr(func, "split", None)
-    if split_mode is not None and split_mode != _ir_core.SplitMode.NONE:
-        return True
-    return bool(getattr(func, "attrs", {}).get(DUAL_AIV_DISPATCH_ATTR, False))
+    return (
+        abi if abi is not None else _backend_core.analyze_ascend_kernel_abi(func)
+    ).requires_dual_aiv_dispatch
 
 
 def _uses_spmd_block_ops(func: _ir_core.Function) -> bool:
-    """Return whether the function uses SPMD block identity ops (get_block_idx/num).
-
-    These ops compile to ccec built-ins that return physical core indices.
-    In the tensormap_and_ringbuffer runtime the logical block index must be
-    read from the dispatch payload via ``get_block_idx(args)`` / ``get_block_num(args)``
-    (defined in ``intrinsic.h``), so the wrapper needs a macro bridge.
-    """
-    return _function_uses_ops(func, _SPMD_BLOCK_OPS)
+    """Return whether the function receives logical SPMD block identity from the runtime."""
+    return _backend_core.analyze_ascend_kernel_abi(func).uses_spmd_block_ops
 
 
-def _runtime_split_fifo_endpoint_counts(func: _ir_core.Function) -> tuple[int, int]:
+def _runtime_split_fifo_endpoint_counts(
+    func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> tuple[int, int]:
     """Return split AIV ``(TPUSH, TPOP)`` endpoint counts needing runtime lane identity."""
-
-    if not _requires_dual_aiv_dispatch(func):
+    if abi is None:
+        abi = _backend_core.analyze_ascend_kernel_abi(func)
+    if not _requires_dual_aiv_dispatch(func, abi=abi):
         return 0, 0
-    if _get_fixed_subblock_id(func) is not None:
-        return 0, 0
-    if _codegen_core.infer_function_core_type(func) != _ir_core.CoreType.VECTOR:
-        return 0, 0
-    if not _backend_core.get_handler().requires_runtime_subblock_bridge():
-        return 0, 0
-
-    counts = {"tile.tpush_to_aic": 0, "tile.tpop_from_aic": 0}
-
-    class _EndpointFinder(_ir_core.IRVisitor):
-        def visit_call(self, op: _ir_core.Call) -> None:
-            ir_op = getattr(op, "op", None)
-            name = ir_op.name if isinstance(ir_op, _ir_core.Op) else ""
-            if name in _AIV_FIFO_ENDPOINT_OPS:
-                split = op.kwargs.get("split", 0)
-                if isinstance(split, bool) or not isinstance(split, int):
-                    raise RuntimeError(
-                        f"{func.name}: cross-core split attribute must be an integer, got {split!r}"
-                    )
-                if split != 0:
-                    counts[name] += 1
-            super().visit_call(op)
-
-    finder = _EndpointFinder()
-    finder.visit_stmt(func.body)
-    return counts["tile.tpush_to_aic"], counts["tile.tpop_from_aic"]
+    return abi.runtime_split_fifo_push_count, abi.runtime_split_fifo_pop_count
 
 
 def _find_matching_delimiter(
@@ -1208,7 +1159,9 @@ def _find_ptoas_function(
     return params_start, params_end, body_start, body_end
 
 
-def _honor_runtime_aiv_lane_control(func: _ir_core.Function, ptoas_code: str) -> str:
+def _honor_runtime_aiv_lane_control(
+    func: _ir_core.Function, ptoas_code: str, *, abi: _backend_core.AscendKernelAbi | None = None
+) -> str:
     """Retain explicit runtime lane control across PTOAS's no-split lowering.
 
     PTOAS recognizes its native subblock op as explicit control. PyPTO instead
@@ -1217,12 +1170,9 @@ def _honor_runtime_aiv_lane_control(func: _ir_core.Function, ptoas_code: str) ->
     Remove only that generated prologue guard for an explicitly dual-dispatched
     AIV function with a dynamic runtime lane. Its authored IR control remains.
     """
-    if (
-        func.func_type != _ir_core.FunctionType.AIV
-        or not _requires_dual_aiv_dispatch(func)
-        or not _uses_dynamic_subblock_id(func)
-        or _backend_core.get_handler().get_pto_target_arch() != "a5"
-    ):
+    if abi is None:
+        abi = _backend_core.analyze_ascend_kernel_abi(func)
+    if not abi.needs_runtime_aiv_lane_prologue_strip:
         return ptoas_code
     guard_pattern = re.compile(r"if\s*\(\s*get_subblockid\(\)\s*==\s*0\s*\)\s*\{")
     if not guard_pattern.search(ptoas_code):
@@ -1307,6 +1257,8 @@ def _second_call_argument_end(code: str, args_start: int, args_end: int, func_na
 def _forward_runtime_lane_to_split_fifo_calls(
     func: _ir_core.Function,
     ptoas_code: str,
+    *,
+    abi: _backend_core.AscendKernelAbi,
 ) -> tuple[str, bool]:
     """Pass the runtime AIV lane directly to split PTO-ISA TPUSH/TPOP calls.
 
@@ -1317,9 +1269,9 @@ def _forward_runtime_lane_to_split_fifo_calls(
     differently sized transfers at different points in a mixed kernel.
     """
 
-    expected_pushes, expected_pops = _runtime_split_fifo_endpoint_counts(func)
-    if expected_pushes == 0 and expected_pops == 0:
+    if not abi.needs_runtime_split_fifo_bridge:
         return ptoas_code, False
+    expected_pushes, expected_pops = _runtime_split_fifo_endpoint_counts(func, abi=abi)
 
     params_start, params_end, body_start, body_end = _find_ptoas_function(func.name, ptoas_code)
     call_pattern = re.compile(r"\b(TPUSH|TPOP)\s*(<)")
@@ -1365,7 +1317,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
     if not lane_positions:
         return ptoas_code, False
 
-    add_runtime_param = not _uses_dynamic_subblock_id(func)
+    add_runtime_param = not abi.uses_subblock_param
     if add_runtime_param:
         subblock_param = "__pypto_runtime_subblock_idx"
     else:
@@ -1394,6 +1346,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
 def _generate_kernel_header(
     func: _ir_core.Function,
     *,
+    abi: _backend_core.AscendKernelAbi | None = None,
     uses_spmd: bool | None = None,
     uses_subblock: bool | None = None,
     uses_sdma: bool | None = None,
@@ -1402,7 +1355,9 @@ def _generate_kernel_header(
     uses_urma_transfer: bool | None = None,
 ) -> str:
     """Generate the wrapper header, including split lane overrides when needed."""
-    fixed_subblock_id = _get_fixed_subblock_id(func)
+    if abi is None:
+        abi = _backend_core.analyze_ascend_kernel_abi(func)
+    fixed_subblock_id = _get_fixed_subblock_id(func, abi=abi)
     subblock_override = ""
     if fixed_subblock_id is not None:
         subblock_override = textwrap.dedent(
@@ -1421,17 +1376,17 @@ def _generate_kernel_header(
     # trailing wrapper-passed parameters, so there is no macro shadow or
     # block-local storage.
     if uses_spmd is None:
-        uses_spmd = _uses_spmd_block_ops(func)
+        uses_spmd = abi.uses_spmd_block_ops
     if uses_subblock is None:
-        uses_subblock = _uses_dynamic_subblock_id(func)
+        uses_subblock = _uses_dynamic_subblock_id(func, abi=abi)
     if uses_sdma is None:
-        uses_sdma = _uses_sdma_workspace(func)
+        uses_sdma = abi.uses_sdma_workspace
     if uses_l2_cache_offset is None:
-        uses_l2_cache_offset = _uses_l2_cache_offset(func)
+        uses_l2_cache_offset = _uses_l2_cache_offset(func, abi=abi)
     if uses_deferred_completion is None:
-        uses_deferred_completion = _uses_deferred_completion(func)
+        uses_deferred_completion = _uses_deferred_completion(func, abi=abi)
     if uses_urma_transfer is None:
-        uses_urma_transfer = _uses_urma_transfer(func)
+        uses_urma_transfer = abi.uses_urma_transfer
     needs_intrinsic = uses_spmd or uses_subblock or uses_sdma or uses_l2_cache_offset
     spmd_override = '#include "intrinsic.h"\n' if needs_intrinsic else ""
     deferred_completion_include = _DEFERRED_COMPLETION_INCLUDE if uses_deferred_completion else ""
@@ -1446,12 +1401,41 @@ def _generate_kernel_header(
     )
 
 
+_A5_DEVICE_VEC_GUARD = (
+    "#if defined(__DAV_VEC__) && defined(PTO_NPU_ARCH_A5) && !defined(__CPU_SIM) && !defined(__COSTMODEL)"
+)
+
+
+def _wrap_vf_adapters_for_reg_saturation(ptoas_body: str, adapter_symbols: tuple[str, ...]) -> str:
+    """Use per-instruction saturation for the duration of each mixed-kernel VF call."""
+    guard = f"\n{_A5_DEVICE_VEC_GUARD}\n" + textwrap.dedent("""\
+          struct __PyptoRegSatCtrlGuard {
+            __aicore__ __PyptoRegSatCtrlGuard() {
+              pipe_barrier(PIPE_ALL);
+              set_ctrl(sbitset0(get_ctrl(), 60));
+            }
+            __aicore__ ~__PyptoRegSatCtrlGuard() {
+              pipe_barrier(PIPE_ALL);
+              set_ctrl(sbitset1(get_ctrl(), 60));
+            }
+          } __pypto_reg_sat_ctrl_guard;
+        #endif
+        """)
+    for symbol in adapter_symbols:
+        _, _, body_start, _ = _find_ptoas_function(symbol, ptoas_body)
+        insert = body_start + 1
+        ptoas_body = ptoas_body[:insert] + guard + ptoas_body[insert:]
+    return ptoas_body
+
+
 def _generate_kernel_wrapper(
     func: _ir_core.Function,
     ptoas_code: str,
     *,
     group_uses_spmd: bool = False,
     module_urma_adapter: str | None = None,
+    uses_reg_saturation: bool | None = None,
+    reg_saturation_vf_adapters: tuple[str, ...] = (),
 ) -> str:
     """Generate a complete kernel wrapper file for one InCore function.
 
@@ -1460,26 +1444,24 @@ def _generate_kernel_wrapper(
     2. Preprocessed ptoas code (static, no duplicate includes)
     3. ``kernel_entry`` wrapper with arg unpacking and forward call
     """
-    func_uses_spmd = _uses_spmd_block_ops(func)
-    uses_spmd = group_uses_spmd or func_uses_spmd
-    func_uses_subblock = _uses_dynamic_subblock_id(func)
-    func_uses_sdma = _uses_sdma_workspace(func)
-    func_uses_l2_cache_offset = _uses_l2_cache_offset(func)
-    func_uses_deferred_completion = _uses_deferred_completion(func)
-    func_uses_urma_transfer = _uses_urma_transfer(func)
+    abi = _backend_core.analyze_ascend_kernel_abi(func)
+    func_uses_reg_saturation = (
+        _uses_reg_saturation(func) if uses_reg_saturation is None else uses_reg_saturation
+    )
+    uses_spmd = group_uses_spmd or abi.uses_spmd_block_ops
     if module_urma_adapter is None:
-        module_urma_adapter = _generate_urma_transfer_adapter(func) if func_uses_urma_transfer else ""
+        module_urma_adapter = _generate_urma_transfer_adapter(func) if abi.uses_urma_transfer else ""
     ptoas_body = _preprocess_ptoas_output(ptoas_code)
-    ptoas_body = _honor_runtime_aiv_lane_control(func, ptoas_body)
-    ptoas_body, fifo_uses_subblock = _forward_runtime_lane_to_split_fifo_calls(func, ptoas_body)
-    wrapper_uses_subblock = func_uses_subblock or fifo_uses_subblock
+    if reg_saturation_vf_adapters:
+        ptoas_body = _wrap_vf_adapters_for_reg_saturation(ptoas_body, reg_saturation_vf_adapters)
+    ptoas_body = _honor_runtime_aiv_lane_control(func, ptoas_body, abi=abi)
+    ptoas_body, fifo_uses_subblock = _forward_runtime_lane_to_split_fifo_calls(func, ptoas_body, abi=abi)
+    wrapper_uses_subblock = abi.uses_subblock_param or fifo_uses_subblock
     header = _generate_kernel_header(
         func,
+        abi=abi,
         uses_spmd=uses_spmd,
         uses_subblock=wrapper_uses_subblock,
-        uses_sdma=func_uses_sdma,
-        uses_l2_cache_offset=func_uses_l2_cache_offset,
-        uses_deferred_completion=func_uses_deferred_completion,
         uses_urma_transfer=bool(module_urma_adapter),
     )
     unpacking_code, var_names = _generate_arg_unpacking(func, uses_spmd=uses_spmd)
@@ -1525,7 +1507,7 @@ def _generate_kernel_wrapper(
         )
 
     sdma_setup = ""
-    if func_uses_sdma:
+    if abi.uses_sdma_workspace:
         sdma_setup = (
             "    __gm__ int8_t* __pypto_sdma_workspace = "
             "reinterpret_cast<__gm__ int8_t*>("
@@ -1539,7 +1521,7 @@ def _generate_kernel_wrapper(
     # a per-load read would go back through GM for a constant. Zero means the
     # device exposes no alias, which leaves every bypassing load ordinary.
     l2_cache_offset_setup = ""
-    if func_uses_l2_cache_offset:
+    if abi.uses_l2_cache_offset:
         l2_cache_offset_setup = (
             "    // Read the device L2 no-cache alias offset from runtime dispatch payload\n"
             "    uint64_t __pypto_l2_cache_offset = get_l2_cache_offset(args);\n\n"
@@ -1550,17 +1532,41 @@ def _generate_kernel_wrapper(
     # alias offset, and the synthetic i32 identity params in canonical order
     # (block_idx, block_num, subblock_idx). Mirror that exact order here.
     call_args_list = list(var_names)
-    if func_uses_deferred_completion or func_uses_urma_transfer:
+    if abi.uses_raw_dispatch_args:
         call_args_list.append("args")
-    if func_uses_sdma:
+    if abi.uses_sdma_workspace:
         call_args_list.append("__pypto_sdma_workspace")
-    if func_uses_l2_cache_offset:
+    if abi.uses_l2_cache_offset:
         call_args_list.append("__pypto_l2_cache_offset")
-    if func_uses_spmd:
+    if abi.uses_spmd_block_ops:
         call_args_list = call_args_list + ["__pypto_spmd_block_idx", "__pypto_spmd_block_num"]
     if wrapper_uses_subblock:
         call_args_list = call_args_list + ["__pypto_spmd_subblock_idx"]
     call_args = ", ".join(call_args_list)
+
+    saturation_restore = ""
+    if func_uses_reg_saturation and not reg_saturation_vf_adapters:
+        saturation_setup = (
+            "    // Start A5 vector tasks that use register-level VCVT in USE_API\n"
+            "    // saturation mode (CTRL[60] = 0), so per-instruction #sat flags are\n"
+            "    // not overridden by inherited CTRL state.\n"
+            "    set_ctrl(sbitset0(get_ctrl(), 60));\n"
+        )
+        saturation_restore = (
+            f"{_A5_DEVICE_VEC_GUARD}\n"
+            "    // Restore USE_GLOBAL for subsequent external C++ and builtin-template AIV kernels\n"
+            "    // that rely on CTRL[60] = 1 (see hw-native-sys/pto-isa#461).\n"
+            "    pipe_barrier(PIPE_ALL);\n"
+            "    set_ctrl(sbitset1(get_ctrl(), 60));\n"
+            "#endif\n"
+        )
+    else:
+        saturation_setup = (
+            "    // Restore A5 USE_GLOBAL saturation mode (CTRL[60] = 1) so a prior\n"
+            "    // reg.convert kernel cannot break PTO-ISA BF16->FP16 TCVT saturation\n"
+            "    // (see hw-native-sys/pto-isa#461).\n"
+            "    set_ctrl(sbitset1(get_ctrl(), 60));\n"
+        )
 
     wrapper_func = (
         "// --- Kernel entry point ---\n"
@@ -1575,6 +1581,9 @@ def _generate_kernel_wrapper(
         "    // Start cube tasks in FP32 mode, independent of a prior task's HF32 setting.\n"
         "    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));\n"
         "#endif\n\n"
+        f"{_A5_DEVICE_VEC_GUARD}\n"
+        f"{saturation_setup}"
+        "#endif\n\n"
         f"{spmd_args_setup}"
         f"{subblock_arg_setup}"
         f"{unpacking_code}\n"
@@ -1582,10 +1591,11 @@ def _generate_kernel_wrapper(
         f"{l2_cache_offset_setup}"
         f"    // Forward to ptoas-generated function\n"
         f"    {func.name}({call_args});\n"
+        f"{saturation_restore}"
         "}\n"
     )
 
-    deferred_completion_adapter = _DEFERRED_COMPLETION_ADAPTER if func_uses_deferred_completion else ""
+    deferred_completion_adapter = _DEFERRED_COMPLETION_ADAPTER if abi.uses_deferred_completion else ""
     # The current PTO-ISA CPU implementation has no logical-lane overload.
     # Reject it explicitly instead of stripping the operand and changing data
     # selection. Device builds retain the authored call unchanged.
@@ -1646,8 +1656,9 @@ def _generate_config_file(
 
     ``orchestration_signature`` is the orchestration entry's per-tensor
     ``ArgDirection`` names ("IN"/"OUT"/"INOUT"), in ``orch_args`` tensor order
-    followed by SCALAR slots for KERNEL entry validation. PROGRAM signatures
-    exclude scalars. When present, the ``ORCHESTRATION`` dict gains a
+    followed by SCALAR slots (including CommContext pointers) for KERNEL entry
+    validation. PROGRAM signatures exclude scalars. When present, the
+    ``ORCHESTRATION`` dict gains a
     ``"signature"`` field so the runtime builds a non-empty ChipCallable
     signature, indexed by the orch tensor index in
     ``bind_callable_to_runtime_impl``. This lets read-only IN tensors skip the
@@ -2030,6 +2041,9 @@ def _emit_single_function_output(
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
+    *,
+    uses_reg_saturation: bool | None = None,
+    reg_saturation_vf_adapters: tuple[str, ...] = (),
 ) -> None:
     """Emit output files for one InCore function."""
     suffix = "pto" if skip_ptoas else "cpp"
@@ -2054,7 +2068,12 @@ def _emit_single_function_output(
             object_bytes = object_file.read()
         _emit_vpto_object(result_files, _get_kernel_output_path(func, "o"), object_bytes, output_dir)
     else:
-        result_files[kernel_rel] = _generate_kernel_wrapper(func, ptoas_cpp)
+        result_files[kernel_rel] = _generate_kernel_wrapper(
+            func,
+            ptoas_cpp,
+            uses_reg_saturation=uses_reg_saturation,
+            reg_saturation_vf_adapters=reg_saturation_vf_adapters,
+        )
 
 
 def _requests_buffer_id_sync(func: _ir_core.Function) -> bool:
@@ -2084,6 +2103,9 @@ def _emit_group_output(
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
+    *,
+    entry_uses_reg_saturation: frozenset[str] | None = None,
+    entry_reg_saturation_vf_adapters: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
     memory_planner = _group_memory_planner(members, memory_planner)
@@ -2122,7 +2144,14 @@ def _emit_group_output(
     module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
     for func in members:
         result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
-            func, ptoas_cpp, group_uses_spmd=group_uses_spmd, module_urma_adapter=module_urma_adapter
+            func,
+            ptoas_cpp,
+            group_uses_spmd=group_uses_spmd,
+            module_urma_adapter=module_urma_adapter,
+            uses_reg_saturation=None
+            if entry_uses_reg_saturation is None
+            else func.name in entry_uses_reg_saturation,
+            reg_saturation_vf_adapters=(entry_reg_saturation_vf_adapters or {}).get(func.name, ()),
         )
 
 
@@ -2171,6 +2200,8 @@ class _CodegenUnit:
     # Keys are emitted function names, not the group/compilation-unit name.
     # The two AIV lanes share one entry and therefore the same helper objects.
     entry_helpers: dict[str, list[str]] = field(default_factory=lambda: dict[str, list[str]]())
+    entry_uses_reg_saturation: frozenset[str] = frozenset()
+    entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -2236,6 +2267,20 @@ def _emit_unit(
         )
     ptoas_record = StageRecord(name="ptoas", start=time.perf_counter())
     try:
+        entry_adapters: dict[str, tuple[str, ...]] = {}
+        if not skip_ptoas:
+            for entry in unit.entry_uses_reg_saturation & unit.entry_uses_bf16_to_fp16_cast:
+                symbols = unit.entry_helpers.get(entry, [])
+                adapters = tuple(
+                    h.adapter_symbol
+                    for h in unit.helpers
+                    if h.symbol in symbols and h.kind == "vf" and h.adapter_symbol
+                )
+                if not adapters:
+                    raise RuntimeError(
+                        f"{entry}: mixed reg.convert and BF16 -> FP16 cast require a VF adapter"
+                    )
+                entry_adapters[entry] = adapters
         if unit.helpers and not skip_ptoas:
             ptoas_bin = _find_ptoas_binary()
             if ptoas_bin is None:
@@ -2251,6 +2296,8 @@ def _emit_unit(
                 skip_ptoas,
                 memory_planner,
                 dump_ptoas_passes,
+                entry_uses_reg_saturation=unit.entry_uses_reg_saturation,
+                entry_reg_saturation_vf_adapters=entry_adapters,
             )
         else:
             _emit_single_function_output(
@@ -2261,6 +2308,8 @@ def _emit_unit(
                 skip_ptoas,
                 memory_planner,
                 dump_ptoas_passes,
+                uses_reg_saturation=unit.funcs[0].name in unit.entry_uses_reg_saturation,
+                reg_saturation_vf_adapters=entry_adapters.get(unit.funcs[0].name, ()),
             )
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
@@ -2930,6 +2979,12 @@ def _generate_single_chip(
                     stage_record=stage,
                     helpers=helpers,
                     entry_helpers=entry_helpers,
+                    entry_uses_reg_saturation=frozenset(
+                        f.name for f in members if _uses_reg_saturation(f, transformed_program)
+                    ),
+                    entry_uses_bf16_to_fp16_cast=frozenset(
+                        f.name for f in members if _uses_bf16_to_fp16_tile_cast(f, transformed_program)
+                    ),
                 )
             )
         except Exception as e:
@@ -2974,6 +3029,12 @@ def _generate_single_chip(
                     stage_record=stage,
                     helpers=helpers,
                     entry_helpers=entry_helpers,
+                    entry_uses_reg_saturation=frozenset({func.name})
+                    if _uses_reg_saturation(func, transformed_program)
+                    else frozenset(),
+                    entry_uses_bf16_to_fp16_cast=frozenset({func.name})
+                    if _uses_bf16_to_fp16_tile_cast(func, transformed_program)
+                    else frozenset(),
                 )
             )
         except Exception as e:

@@ -206,6 +206,18 @@ has no static slot to attribute a tile to, so the check is skipped there — the
 the author's to get right — while isolation from every other allocation still holds. This pass owns the check because it is where lifetimes are computed
 (`AnalyzeAllocationLifetimes`); the rule matches the packer's own `var_overlap`, so *touching* is
 allowed (one tile's last read may be the statement that produces the next member).
+A tile yielded from `then` can share its slot with a tile defined in the matching `else`
+arm. After the join, a write to that slot still conflicts if the yielded value is needed later.
+Scaling buffers retain their asynchronous TPUSH lifetime.
+When a branch returns two tiles in swapped slots, the compiler uses a temporary to preserve both values.
+If a branch yields a tile and its slice, assigning the slice to another name before the yield
+preserves its offset and valid shape. Both results can share a single transfer. This also works across nested conditionals when both inner arms return the same view of the corresponding tile. If only two slices with the same origin are returned, the wider, fully valid slice can supply the narrower one. Partially overlapping slices can be copied separately when every shared destination byte comes from the same source byte. Inconsistent offsets still raise an error.
+For overlapping branch results with known byte offsets, the pass sorts the destination ranges
+and sweeps them once. Even when every result overlaps every other result, the number of
+destination comparisons grows linearly with the number of results.
+To order the copies, the pass groups overlapping source and destination windows into regions.
+Each copy contributes one edge between regions. If a swap would overwrite several slices of one
+tile, the slices can share a snapshot of that tile when it uses at most as much scratch space.
 Tiles that land on the allocation by inheritance rather than by binding — views, in-place
 results, bare SSA aliases — are excluded: they are the same data as their source, so
 overlapping with it is expected.

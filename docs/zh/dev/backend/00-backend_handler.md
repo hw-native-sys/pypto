@@ -1,58 +1,48 @@
-# BackendHandler：原则化的后端分发
+# 后端扩展与 BackendHandler
 
-> 跟踪 issue：[#948](https://github.com/hw-native-sys/pypto/issues/948)
+> 跟踪 issue [#948](https://github.com/hw-native-sys/pypto/issues/948)
 
-## 背景
+## 后端分层
 
-早期版本的 PyPTO 在 pass 与 codegen 中直接根据 `backend::BackendType` 做分支：
+公共层的 `Backend` 持有已注册的算子规则，并通过 `GetArchFamily()` 标识架构族。
+`Backend910` 和 `Backend950` 均返回 `"ascend"`，序列化类型名分别保留为
+`"910"` 和 `"950"`。各架构可在后端构造期间注册不可变的类型化扩展。
+扩展的生命周期必须长于后端。`GetExtension<T>()` 返回指针或 `nullptr`，
+`RequireExtension<T>()` 返回引用，缺少扩展时抛出 `ValueError` 并列出
+目标、架构族和缺少的类型。
 
-```cpp
-if (backend::GetBackendType() != backend::BackendType::Ascend910) { ... }
-```
+Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共享一份
+不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。
+未配置目标时，`PassContext::TryGetBackend()` 返回 `nullptr`。
 
-这种写法导致每新增一种后端，都要去整个代码库里翻这些散落的 `if`，并且为每一处
-都补一条 case。`BackendHandler` 把所有这类分支集中到一个虚接口里，使新增后端
-变成一次自包含的局部修改。
+`BackendHandler` 是原有的行为分发接口。`Backend910` 和 `Backend950`
+通过 `GetHandler()` 分别暴露 `Ascend910Handler` 和 `Ascend950Handler` 单例。
+已有 pass 调用通过 `PassContext::GetBackendHandler()` 访问该接口。
+现有的 40 个业务虚方法已冻结。新的后端行为应放在架构专用扩展或已注册的算子规则中。
+`check-backend-boundaries` 钩子强制执行接口冻结、公共后端的头文件依赖边界，
+并逐文件检查仍保留的直接目标判断的确切数量。
 
-## 设计
+## Ascend 内核 ABI
 
-`BackendHandler`（`include/pypto/backend/common/backend_handler.h`）是一个抽象
-接口，它把后端之间所有"行为差异"显式命名出来。每个 `Backend` 子类各自持有一个
-`BackendHandler` 子类的单例，并通过新引入的纯虚函数 `Backend::GetHandler()`
-对外暴露。
+`AscendTargetSpec` 保存 PTOAS 目标与参数、仿真平台、启动 API 以及目标专用的
+内核 ABI 配置。对应的 handler 查询方法读取同一份规格。
 
-```text
-                       ┌────────────────────────────┐
-        Pass / Codegen │  PassContext::Current()    │
-                       │     ->GetBackendHandler()  │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                       ┌────────────────────────────┐
-                       │  BackendConfig::GetBackend │
-                       │     ->GetHandler()         │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                ┌──────────────────────────────────────┐
-                │  Backend910 / Backend950 / ...       │
-                │     -> Ascend910Handler::Instance()  │
-                │     -> Ascend950Handler::Instance()  │
-                └──────────────────────────────────────┘
-```
+`AnalyzeAscendKernelAbi(func, backend)` 遍历一次函数体，返回隐藏参数及包装器
+调整信息。PTO 代码生成与 Python 包装器使用同一份分析结果，确保在用户派生参数后
+追加相同的参数。追加顺序为原始下发参数、SDMA 工作区、L2 别名偏移、SPMD block
+和 subblock 标识。在 `Backend910` 上，绕过 L2 的加载使用运行时提供的 L2 别名偏移，
+符合条件的切分 AIV FIFO 调用使用运行时 lane。在 `Backend950` 上，对于在两个 AIV
+lane 下发且读取运行时 lane 的内核，包装器移除 PTOAS 生成的单 lane 入口保护。
 
-`PassContext` 上的便捷访问点满足 `pass-context-config` 规则的要求：pass 通过
-当前 `PassContext` 查询后端行为，而不是直接读全局状态。
+## 原有 handler 接口
 
-## 接口
-
-| 方法 | 用途 | Ascend910 | Ascend950 |
-| ---- | ---- | --------- | --------- |
+| 方法 | 用途 | `Backend910` | `Backend950` |
+| ---- | ---- | ------------ | ------------ |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | 该后端持有的不可变[同步资源信息](01-sync_resources.md) | A2/A3 资源池 | A5 资源池 |
 | `GetLaunchSpecCoreCountMethod()` | `launch_spec` 上设置逻辑 block 数量的运行时 API 名 | `"set_block_num"` | `"set_block_num"` |
 | `GetDefaultSimPlatform()` | 默认仿真平台名 | `"a2a3sim"` | `"a5sim"` |
-| `GetExtraPtoasFlags()` | ptoas 额外参数 | `[]` | `["--pto-arch", "a5"]` |
+| `GetExtraPtoasFlags()` | ptoas 额外参数 | `["--pto-arch", "a3"]` | `["--pto-arch", "a5"]` |
 | `HonorsHighPrecisionAlgorithm()` | PTO-ISA 是否会根据 `high_precision=True` 生成的 `precisionType` 属性选择不同算法；为 false 时两个 PTO 发射路径（Tile 算子回调与 Buffer IR）都会告警该请求被丢弃 | `false` | `true` |
 | `RequiresGMPipeBuffer()` | `ExpandMixedKernel` 是否注入 GM 槽位缓冲 | `true` | `false` |
 | `GetUrmaScatterScratchBytes()` (`get_urma_scatter_scratch_bytes()`) | 每次派发为 URMA Scatter 描述符预留的 GM 临时缓冲区大小（字节） | `0` | `4608` |
@@ -77,41 +67,59 @@ if (backend::GetBackendType() != backend::BackendType::Ascend910) { ... }
 
 ## 注册算子规则
 
-`tile.sel`、`tile.sels` 和 `tile.cast` 通过 `f_plan_scratch` 注册临时空间规则。
-Select 的规则位于 `pto_ops_select.cpp`，cast 的规则与其代码生成一起位于
-`pto_ops_cast.cpp`。目标架构在注册时绑定，查询不读取或修改全局后端。
-`tile.sels` 另通过 `f_validate` 注册原有的类型与 MemRef 重叠检查。
+`tile.sel` 和 `tile.sels` 在 `BackendOpInfo::scratch_plan_func` 中注册临时空间
+规划函数。TSELS 还在 `validate_func` 中注册既有的 dtype 和 MemRef 别名检查。
+`PTOCodegen` 在生成 Tile PTO 前调用验证函数。两个后端共享
+`pto_ops_select.cpp`，各自的目标规则在注册时绑定。原有的四个 select 专用虚方法
+`GetTselScratchSpec`、`GetTselsScratchSpec`、`SupportsTselDataType` 和
+`SupportsTselsDataType` 已移除。
 
-Pass 使用 `PassContext::GetBackend()` 获取后端并查询规则。该接口保留现有的全局
-目标解析方式，不引入上下文独立的目标所有权。未配置后端时，独立 select 降低仍保留
-原来的 A5 临时空间规格和类型处理行为。
+Pass 使用 `PassContext::GetBackend()` 查询算子规则。该接口保留现有的全局目标
+解析方式，无需由各上下文持有目标。未配置目标的独立 select 降低保留原有的 A5
+临时空间规格和 dtype 处理行为。
 
-`Backend::PlanOpScratch` 返回的 `Required` 携带以元素为单位、只读的
-`TileScratchSpec`；`NotRequired` 明确表示无需临时空间；`Unknown` 表示缺少必要
-信息；`Unsupported` 表示该输入不受支持。已注册但没有规则的算子返回 `None`，
-未注册的算子报错。查询本身不生成 IR，也不分配内存。
+```python
+from pypto import DataType, backend
+
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
+plan = target.plan_op_scratch("tile.sels", DataType.FP16, source_cols=128)
+# Required: FP16 [1, 128], one physical source row.
+```
+
+`Required` 携带以元素为单位、只读的 `TileScratchSpec`。`NotRequired` 表示无需
+临时空间。`Unknown` 表示缺少必要输入，`Unsupported` 表示候选方案不受支持。
+已注册但没有规划函数的算子返回 `None`，查询未注册的算子时抛出错误。
+查询无需读取全局目标、创建 IR 或分配内存。
+
+调用方提供的临时空间原样传递，包括 A5 上其他 dtype 的占位空间。迁移保留既有的
+编译器检查和 PTOAS 校验，生命周期与复用继续由内存分配及现有的 IR
+workspace 和 alias 元数据决定。
+
+### Cast 临时空间规则
+
+`tile.cast` 在 `pto_ops_cast.cpp` 中随代码生成一起通过 `f_plan_scratch`
+注册临时空间规划函数。目标在注册时绑定。`InitMemRef` 和代码生成均调用
+`Backend::PlanOpScratch("tile.cast", request)` 查询该规则。
 
 Cast 查询接收 `source_tile` 中不可变的物理与有效形状、`target_dtype` 和实际的
-`saturating` 模式。若另外提供 `source_dtype`，它必须与 tile 一致。缺少参数或
-容量计算依赖的维度为动态值时返回 `Unknown`；维数不合法时返回 `Unsupported`。
+`saturating` 模式。若另外提供 `source_dtype`，它必须与 tile 一致。缺少输入或
+容量计算依赖的形状为动态值时返回 `Unknown`。维数不合法时返回 `Unsupported`。
 调用方在原始算子位置给出诊断。A5、原生转换及饱和转换无需静态形状便可返回
 `NotRequired`。
 
 ```python
-from pypto import DataType, backend, ir
+from pypto import ir
 
-target = backend.get_backend_instance(backend.BackendType.Ascend910)
 source = ir.TileType([4, 128], DataType.FP32, tile_view=ir.TileView(valid_shape=[3, 96]))
 plan = target.plan_op_scratch(
     "tile.cast", source_tile=source, target_dtype=DataType.INT16, saturating=False
 )
-# Required：INT8 [1, 1152]，部分有效形状的容量计算包含物理行跨度。
+# Required: INT8 [1, 1152], including the physical row pitch for partial validity.
 ```
 
-`InitMemRef` 与代码生成均查询同一条 cast 规则。PyPTO、DSA-RP 根据返回的规格生成
-显式 tmp；PTOAS 继续拥有隐式临时空间的分配权。代码生成给依赖临时空间的转换补充
-静态有效范围视图。调用方显式传入的 tmp 保持不变，编译器合成规格不会变成对其
-形状或类型的新限制。临时空间的生命周期与复用仍由内存分配及原有别名元数据决定。
+PyPTO 和 DSA-RP 在 `InitMemRef` 中根据返回的规格生成显式临时空间。PTOAS 继续
+分配隐式临时空间。代码生成会为依赖临时空间的转换提供静态有效范围视图。
+调用方显式传入的临时空间保持原样，并沿用既有检查。
 
 ## 内存容量来源
 
@@ -129,7 +137,7 @@ L0A、L0B、L0C、Bias、L1 分别使用 `MemorySpace::Left`、`Right`、`Acc`�
 ## 新增后端流程
 
 1. 在 `src/backend/<arch>/backend_<arch>.cpp` 中实现 `Backend<Arch>` 子类，
-   并把源文件加入 `CMakeLists.txt`。
+   并把源文件加入 `CMakeLists.txt`。实现 `GetArchFamily()`，并在构造期间注册扩展实例。
 2. 在 `src/backend/<arch>/backend_<arch>_handler.cpp` 中实现
    `Backend<Arch>Handler` 子类。以所属后端引用初始化基类，该后端的生命周期必须长于
    handler。内置 handler 使用后端单例；后端构造期间不能反过来请求 handler，避免单例
@@ -140,58 +148,28 @@ L0A、L0B、L0C、Bias、L1 分别使用 `MemorySpace::Left`、`Right`、`Acc`�
    同时将新后端加入 `src/backend/common/sync_resources.cpp` 中
    `FindResourceCatalog` 使用的后端列表，使目标字符串查询能够访问新 handler 的同步资源目录。
 
-任何 pass / codegen 文件都不需要修改。可以用
+可以用
 `tests/ut/backend/test_backend_handler.py` 配合 `tests/ut/ir/transforms/` 与
 `tests/ut/codegen/` 里的回归测试做验证。
 
 ## Python 访问方式
 
-handler 也通过 Python 绑定暴露：
+显式传入后端可以独立于全局配置分析 Ascend 函数。省略后端参数时使用已配置的目标。
+选择目标前，`try_get_backend()` 返回 `None`。
 
 ```python
-from pypto.pypto_core import backend as _backend_core
+from pypto.pypto_core import backend, passes
 
-# 全局后端类型已配置时：
-handler = _backend_core.get_handler()
+target = backend.get_backend_instance(backend.BackendType.Ascend950)
+target.get_arch_family()  # "ascend"
+target.get_type_name()   # "950"
+target.get_handler().get_pto_target_arch()  # "a5"
 
-# 调用方已知道目标后端时：
-handler = _backend_core.get_backend_instance(BackendType.Ascend950).get_handler()
+ctx = passes.PassContext([])
+configured = ctx.try_get_backend()
 
-handler.get_pto_target_arch()              # "a2a3" 或 "a5"
-handler.requires_runtime_subblock_bridge()  # bool
-handler.supports_local_pipe_depth()        # A2/A3 为 True，A5 为 False
-handler.get_extra_ptoas_flags()            # list[str]
+# func is an ir.Function, for example from a lowered program.
+abi = backend.analyze_ascend_kernel_abi(func, backend=target)
+abi.uses_subblock_param
+abi.needs_runtime_aiv_lane_prologue_strip
 ```
-
-运行时相关的 Python 模块（`pypto.runtime.runner`、`pypto.ir.compiled_program`、
-`pypto.backend.pto_backend`）现在通过这些访问器来获取后端行为，不再直接判断
-`BackendType`，与 C++ 改造保持一致。
-
-## Select 算子规则
-
-`tile.sel` 与 `tile.sels` 在 `BackendOpInfo::scratch_plan_func` 注册 scratch
-规划函数；TSELS 还在 `validate_func` 注册原有 dtype 与 MemRef 别名检查。
-`PTOCodegen` 在输出 Tile PTO 前调用验证函数。两后端共享 `pto_ops_select.cpp`，
-具体规则在注册阶段绑定。原有 `GetTselScratchSpec`、`GetTselsScratchSpec`、
-`SupportsTselDataType`、`SupportsTselsDataType` 四个 handler 虚接口已移除。
-
-Pass 经 `PassContext::GetBackend()` 查询算子规则。该入口保留现有全局目标解析语义，
-不引入 context 独立持有目标的机制。未配置后端的独立 select lowering 仍使用历史
-A5 scratch 几何，并保留原有不按后端限制 dtype 的行为。
-
-```python
-from pypto import DataType, backend
-
-target = backend.get_backend_instance(backend.BackendType.Ascend910)
-plan = target.plan_op_scratch("tile.sels", DataType.FP16, source_cols=128)
-# Required: FP16 [1, 128], one physical source row.
-```
-
-`Required` 携带以元素为单位的只读 `TileScratchSpec`；`NotRequired` 明确表示无需
-scratch；`Unknown` 表示缺少查询所需信息；`Unsupported` 表示候选不支持。
-已注册但没有规划函数的算子返回 `None`，未注册算子报错。查询不读取全局 target、
-不创建 IR，也不分配内存。
-
-合成规格与显式操作数保持区分：调用者提供的 scratch 原样传递，包括 A5 接受的其他
-dtype 占位空间。本次迁移保留既有编译器检查，不增加 scratch 精确几何校验，不改变
-PTOAS 校验。生命周期和复用决策仍由现有内存分配与 IR workspace/alias 元数据处理。

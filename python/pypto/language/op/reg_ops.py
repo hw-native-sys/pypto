@@ -60,7 +60,11 @@ def mem_bar(kind: str) -> ir.Call:
 
 
 def load(tile: Tile | ir.Expr, offset: int | Scalar | ir.Expr = 0, *, lanes: int) -> Reg:
-    """Read lanes consecutive initialized elements from a Vec Tile."""
+    """Read consecutive initialized elements from a Vec Tile.
+
+    Packed FP4 lanes and offsets count byte carriers, each holding two values.
+    VMI layout lowering selects the physical load distribution.
+    """
     return Reg(_call("load", [_expr(tile), _expr(offset)], lanes=_lanes(lanes)))
 
 
@@ -76,6 +80,8 @@ def store(
 
     offset is in elements; block_stride is a positive static i16 integer.
     Gaps and inactive lanes retain their previous destination contents.
+    For a BF16 NZ RowPlusOne Tile, offset is a physical BF16 element offset
+    and block_stride must be the logical row count plus one.
     """
     if value is None:
         raise TypeError("reg.store requires value")
@@ -220,7 +226,11 @@ def maximum(
 def convert(
     value: Reg | ir.Expr, *, dtype: DataType, rounding: str | None = None, saturate: bool | None = None
 ) -> Reg:
-    """Convert an explicitly supported dtype pair, preserving logical lanes."""
+    """Convert an explicitly supported dtype pair.
+
+    Logical lanes are preserved except packed FP4 to BF16, which decodes
+    each byte carrier into two consecutive BF16 lanes.
+    """
     expr = _expr(value)
     if not isinstance(expr.type, ir.RegType) or expr.type.kind != ir.RegKind.VecReg:
         raise TypeError("reg.convert requires VecReg")

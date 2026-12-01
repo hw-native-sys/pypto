@@ -39,6 +39,11 @@ namespace memory_reuse {
 /// multiple disjoint tile windows and pipeline slots.
 bool SamePhysicalWindow(const MemRefPtr& lhs, const MemRefPtr& rhs);
 
+// For size-preserving copies, equal source and destination displacements mean
+// that every overlapping destination byte reads the same physical source byte.
+bool CopiesAgreeOnOverlap(const ExprPtr& first_src, const ExprPtr& first_dst, const ExprPtr& second_src,
+                          const ExprPtr& second_dst);
+
 // Equal unresolved annotations cannot prove that two tiles occupy the same
 // hardware memory space, even when their MemRef windows match.
 bool SameKnownTileMemorySpace(const TileTypePtr& lhs, const TileTypePtr& rhs);
