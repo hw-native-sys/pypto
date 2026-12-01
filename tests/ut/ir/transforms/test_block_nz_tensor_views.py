@@ -1822,6 +1822,18 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
     passes.verify_properties(properties, program, "NZ automatic column tiling")
 
 
+@pytest.mark.parametrize(("layout", "tile_n"), [(pl.ND, 128), (pl.NZ, 256)], ids=["nd", "nz"])
+@pytest.mark.usefixtures("ascend_backend")
+def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
+    # At M=96, N=528, K=16 the per-row issue floor dominates a 128-column
+    # store, whereas throughput dominates a 256-column store. The generic
+    # drain estimate picks 128; the A2/A3 direct NZ estimate picks 256.
+    program = _wide_acc_nz_program(rows=96, cols=528, layout=layout)
+    text = _emit_pto(program)
+    assert f"loc=acc, dtype=f32, rows=96, cols={tile_n}," in text
+    assert "pto.tstore" in text
+
+
 @pytest.mark.parametrize(
     ("cols", "column_offset", "batch"),
     [(528, 0, None), (2048, 0, None), (4096, 0, None), (2048, 8, None), (2048, 8, 2)],

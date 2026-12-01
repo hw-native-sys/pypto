@@ -12,6 +12,8 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_L0_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_L0_SPEC_H_
 
+#include <optional>
+
 #include "pypto/core/dtype.h"
 
 namespace pypto::backend {
@@ -88,6 +90,9 @@ struct AscendL0CostModel {
                             ///< fuller decomposition; the fractal WIDTH kt is C0-derived and
                             ///< arch-invariant, so this pass count is the only fp32 cube knob).
                             ///< bf16 and other <=2-byte inputs are 1 pass (unaffected).
+  /// FP32 Acc -> NZ GM store throughput in L0C bytes/cycle. Targets without a
+  /// route-specific estimate use bw_drain for every supported destination.
+  std::optional<double> bw_drain_nz = std::nullopt;
 };
 
 struct AscendL0Spec {
