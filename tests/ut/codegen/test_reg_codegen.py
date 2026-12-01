@@ -805,6 +805,32 @@ def test_review_signed_broadcast(dtype, tmp_path):
 
 
 @pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_raw_packed_fp4_identity_conversion_aliases_input(dtype, tmp_path):
+    ib = IRBuilder()
+    with ib.function("packed_fp4_identity", span=SPAN, type=ir.FunctionType.AIV) as f:
+        src = f.param("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+        dst = ib.let("dst", tile.create([128], dtype=DataType.BF16, target_memory=ir.MemorySpace.Vec))
+        with ib.reg_scope(SPAN):
+            raw = ib.emit_reg("raw", "reg.load", [src, integer(0)], {"lanes": 64}, SPAN)
+            # The public Call constructor can deserialize a same-dtype convert
+            # even though the DSL and emit_reg canonicalize it to an alias.
+            alias = ib.let(
+                "alias", ir.Call(ir.get_op("reg.convert"), [raw], {"dtype": dtype}, raw.type, SPAN), span=SPAN
+            )
+            decoded = ib.emit_reg("decoded", "reg.convert", [alias], {"dtype": DataType.BF16}, SPAN)
+            ib.emit_reg_store("out", dst, decoded, span=SPAN)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([f.get_result()], "PackedIdentity", SPAN))
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
+    # Only the actual FP4-to-BF16 conversion may emit a vcvt and bitcast.
+    assert source.count("pto.vmi.vcvt ") == 1
+    assert source.count("pto.vmi.vinterpret_cast ") == 1
+    compile_review_pto(source, tmp_path, level="level3")
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("kind", ["for", "if"])
 @pytest.mark.parametrize("mask_carry", [False, True])
 def test_review_register_control_flow_ssa(kind, mask_carry, tmp_path):

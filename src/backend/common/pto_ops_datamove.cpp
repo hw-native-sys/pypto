@@ -105,9 +105,23 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   // what every downstream decision (view config + space) reads.
   const bool cross_space_acc_to_mat = source_tile_type->memory_space_ == ir::MemorySpace::Acc &&
                                       result_tile_type->memory_space_ == ir::MemorySpace::Mat;
-  if (!cross_space_acc_to_mat) {
+  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
+  const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(*target_tile_type);
+  const bool is_a5_bf16_vec_to_mat = codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
+                                     source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+                                     result_tile_type->memory_space_ == ir::MemorySpace::Mat &&
+                                     source_tile_type->dtype_ == DataType::BF16;
+  const bool padded_bf16_mat_insert =
+      is_a5_bf16_vec_to_mat && target_tile_type->dtype_ == DataType::BF16 &&
+      source_view.compact == ir::CompactMode::row_plus_one && target_view.compact == ir::CompactMode::null &&
+      target_view.blayout == source_view.blayout && target_view.slayout == source_view.slayout &&
+      target_view.fractal == source_view.fractal && target_view.pad == ir::PadValue::null &&
+      source_view.pad == ir::PadValue::null;
+  // TINSERT copies NZ panels with independent source/destination pitches.
+  // Unlike a subview, the padded Vec source need not share Mat's compact mode.
+  if (!cross_space_acc_to_mat && !padded_bf16_mat_insert) {
     CheckSubviewTileCompat(*target_tile_type, *source_tile_type, "tile.assemble");
-  } else {
+  } else if (cross_space_acc_to_mat) {
     // Element-type, address-space, and full-config equality with the base are
     // guaranteed by construction (the view is built from the result tile below, and
     // the IR already requires source.dtype == result.dtype — see
@@ -150,13 +164,10 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
 
-  const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
-  const bool a5_bf16_mat_insert =
-      codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
-      source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
-      result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16 &&
-      source_view.blayout == ir::TileLayout::col_major && source_view.slayout == ir::TileLayout::row_major &&
-      source_view.fractal == 512 && source_view.compact == ir::CompactMode::null;
+  const bool a5_bf16_mat_insert = is_a5_bf16_vec_to_mat && source_view.blayout == ir::TileLayout::col_major &&
+                                  source_view.slayout == ir::TileLayout::row_major &&
+                                  source_view.fractal == 512 &&
+                                  (source_view.compact == ir::CompactMode::null || padded_bf16_mat_insert);
   if (a5_bf16_mat_insert) {
     CHECK_SPAN(codegen.IsAIVFunction(), op->span_)
         << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires an explicit FunctionType.AIV function";
@@ -290,6 +301,13 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     codegen.Emit(mov.str());
   }
 
+  // An empty Vec insertion retains the entire target, including the preservation copy above.
+  if (source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      result_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      ir::tile_view_semantics::HasZeroValidExtent(source_view.valid_shape)) {
+    return "";
+  }
+
   // An Acc(L0C, f32) -> Mat(L1, bf16/f16) write at an (row, col) offset is the
   // cube's FIXPIPE writeback (pto-isa `mte_l0c_l1`): the only offset Acc->Mat
   // path on A2/A3, and it intrinsically downcasts the f32 accumulator to the Mat
@@ -370,7 +388,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
 
   ir::ExprPtr valid_row_expr = src_shape[0];
   ir::ExprPtr valid_col_expr = src_shape[1];
-  const auto src_valid = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type).valid_shape;
+  const auto& src_valid = source_view.valid_shape;
   if (src_valid.size() >= 1 && src_valid[0]) valid_row_expr = src_valid[0];
   if (src_valid.size() >= 2 && src_valid[1]) valid_col_expr = src_valid[1];
 
@@ -498,6 +516,9 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
     INTERNAL_CHECK_SPAN(valid && valid->elements_.size() >= 2, op->span_)
         << "tile.gather_row valid_shape must be a literal tuple with at least 2 elements";
   }
+
+  // gather_row updates its destination in place. An empty window needs no subview or GM read.
+  if (ir::tile_view_semantics::HasZeroValidExtent(valid->elements_)) return "";
 
   bool transpose = false;
   for (const auto& [k, v] : op->kwargs_) {
@@ -912,6 +933,7 @@ static std::string MakeTGetScaleAddrCodegenPTO(const CallPtr& op, codegen::Codeg
   const auto dst = codegen.GetCurrentResultTarget();
   INTERNAL_CHECK_SPAN(!dst.empty() && dst == codegen.GetExprAsCode(op->args_[0]), op->span_)
       << "tile.tget_scale_addr result must alias its dst_scale input";
+  if (codegen.HasEarlyMxScaleExtractBinding(op->args_[0], op->args_[1])) return "";
   return EmitScaleAddressBinding(codegen, op->args_[1]);
 }
 
@@ -1801,6 +1823,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
       codegen.RegisterTileBufType(result_target, result_type, codegen.GetCurrentResultTileType());
     }
 
+    codegen.EmitMxScaleExtractBinding(result_target, result_type, op->span_);
     std::ostringstream oss;
     oss << "pto.textract ins(" << src << ", " << offsets[0] << ", " << offsets[1];
     if (!src_type.empty()) {

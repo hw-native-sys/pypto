@@ -79,6 +79,96 @@ def test_bf16_round_trip_conversion(src, dst, attrs):
     assert reg_type(result).lanes == 64
 
 
+@pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
+def test_packed_fp4_load_decode(dtype):
+    src = ir.Var("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
+    loaded = call("load", [src, integer(32)], lanes=32)
+    assert reg_type(loaded).lanes == 32  # Packed byte carriers, not nibbles.
+    assert reg_type(loaded).dtype == dtype
+    decoded = call("convert", [loaded], dtype=DataType.BF16)
+    assert reg_type(decoded).lanes == 64
+    assert reg_type(decoded).dtype == DataType.BF16
+    with pytest.raises(ValueError, match="capacity"):
+        call("load", [src, integer(33)], lanes=32)
+    with pytest.raises(ValueError, match="rounding"):
+        call("convert", [loaded], dtype=DataType.BF16, rounding="R")
+
+
+def test_load_rejects_removed_dist():
+    src = ir.Var("src", ir.TileType([64], DataType.FP4E2M1X2, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="dist"):
+        call("load", [src, integer(0)], lanes=64, dist="UNPK4_B8")
+
+
+@pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
+def test_row_plus_one_store_physical_bounds(rows, cols):
+    view = ir.TileView(
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    dst = ir.Var(
+        "dst", ir.TileType([rows, cols], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    # Final logical row, final eight panels: the extent exceeds the logical
+    # element count, but fits in the padded allocation without touching padding.
+    offset = (rows - 1) * 16 + (cols - 128) * (rows + 1)
+    value = vec(128, dtype=DataType.BF16)
+    stored = call("store", [dst, integer(offset), value], block_stride=rows + 1)
+    stored_type = stored.type
+    assert isinstance(stored_type, ir.TileType)
+    assert stored_type.tile_view is not None
+    assert stored_type.tile_view.compact == ir.CompactMode.row_plus_one
+    with pytest.raises(ValueError, match=r"rows \+ 1"):
+        call("store", [dst, integer(0), value], block_stride=rows)
+    with pytest.raises(ValueError, match="padding"):
+        call("store", [dst, integer(rows * 16), value], block_stride=rows + 1)
+    with pytest.raises(ValueError, match="capacity"):
+        call("store", [dst, integer(offset + (rows + 1) * 16), value], block_stride=rows + 1)
+    with pytest.raises(ValueError, match="RowPlusOne"):
+        call("load", [dst, integer(0)], lanes=64)
+
+
+@pytest.mark.parametrize("start_offset", [None, 0])
+def test_row_plus_one_bf16_panel_geometry(start_offset):
+    view = ir.TileView(
+        start_offset=start_offset,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    # A BF16 panel has 16 columns; an FP8 panel still has 32 columns.
+    assert ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
+    for shape, dtype in (
+        ([16, 15], DataType.BF16),
+        ([15, 16], DataType.BF16),
+        ([16, 16], DataType.FP8E4M3FN),
+    ):
+        with pytest.raises(ValueError, match="RowPlusOne"):
+            ir.TileType(shape, dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
+    with pytest.raises(ValueError, match="RowPlusOne"):
+        ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Mat)
+
+
+@pytest.mark.parametrize("start_offset", [1, 16, -1, "dynamic"])
+def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
+    if start_offset == "dynamic":
+        start_offset = ir.Var("origin", ir.ScalarType(DataType.INDEX), SPAN)
+    view = ir.TileView(
+        start_offset=start_offset,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    # Register stores use physical offsets relative to the full padded tile.
+    # Nonzero origins would shift the row and potentially cross into padding.
+    with pytest.raises(ValueError, match="RowPlusOne.*start_offset"):
+        ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
+
+
 def test_broadcast_one_lane_register_reduction():
     reduced = call("reduce_sum", [vec(), mask()], reassoc=True)
     assert reg_type(reduced).lanes == 1
@@ -90,12 +180,13 @@ def test_broadcast_one_lane_register_reduction():
         call("broadcast", [reduced], lanes=64, dtype=DataType.INT32)
 
 
-def test_fp8_conversion_requires_byte_reinterpretation_for_register_memory():
+def test_fp8_conversion_requires_byte_reinterpretation_for_register_store():
     fp8 = DataType.FP8E4M3FN
     converted = call("convert", [vec()], dtype=fp8, rounding="R", saturate=False)
     fp8_tile = ir.Var("fp8", ir.TileType([64], fp8, memory_space=ir.MemorySpace.Vec), SPAN)
-    with pytest.raises(ValueError, match="dtype"):
-        call("load", [fp8_tile, integer(0)], lanes=64)
+    loaded = call("load", [fp8_tile, integer(0)], lanes=64)
+    assert reg_type(loaded).dtype == fp8
+    assert reg_type(call("convert", [loaded], dtype=DataType.FP32)).lanes == 64
     with pytest.raises(ValueError, match="dtype"):
         call("store", [fp8_tile, integer(0), converted])
     as_bytes = call("interpret_cast", [converted], dtype=DataType.UINT8)
@@ -450,6 +541,9 @@ _DTYPE_CANDIDATES = [
     DataType.UINT64,
     DataType.INT4,
     DataType.FP8E4M3FN,
+    DataType.FP8E5M2,
+    DataType.FP4E2M1X2,
+    DataType.FP4E1M2X2,
     DataType.INDEX,
 ]
 
@@ -501,6 +595,8 @@ def test_memory_generator_dtype_matrix_before_codegen(name, dtype):
         return call(name, [scalar], lanes=64, dtype=dtype)
 
     supported = _ORDINARY_DTYPES | ({DataType.BF16} if name != "index_gen" else set())
+    if name == "load":
+        supported |= {DataType.FP8E4M3FN, DataType.FP8E5M2, DataType.FP4E2M1X2, DataType.FP4E1M2X2}
     if dtype not in supported:
         with pytest.raises(ValueError, match="dtype|type|BF16"):
             construct()

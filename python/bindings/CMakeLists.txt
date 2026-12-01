@@ -38,17 +38,21 @@ set(PYPTO_BINDING_SOURCES ${PYPTO_BINDING_SOURCES} PARENT_SCOPE)
 # Set binding include directory
 set(PYPTO_BINDING_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR} PARENT_SCOPE)
 
-# Create the nanobind module
-nanobind_add_module(${LIBRARY_NAME}
-    ${PYPTO_BINDING_SOURCES}
-    ${PYPTO_SOURCES}
-)
-
-# Set visibility to hidden by default (best practice for Python modules)
-set_target_properties(${LIBRARY_NAME} PROPERTIES
+# Share the native objects with C++ tests. Linking the object library directly
+# retains the translation units that register operators during initialization.
+add_library(pypto_native_objects OBJECT ${PYPTO_SOURCES})
+set_target_properties(pypto_native_objects PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
+nanobind_opt_size(pypto_native_objects)
+if(COMMAND nanobind_disable_stack_protector)
+    nanobind_disable_stack_protector(pypto_native_objects)
+endif()
+
+nanobind_add_module(${LIBRARY_NAME} ${PYPTO_BINDING_SOURCES})
+target_link_libraries(${LIBRARY_NAME} PRIVATE pypto_native_objects)
 
 # Define PYPTO_DEBUG only for Debug builds so nanobind leak warnings are
 # suppressed in RelWithDebInfo (the default) and Release. Uses a generator
@@ -59,15 +63,13 @@ target_compile_definitions(${LIBRARY_NAME} PRIVATE $<$<CONFIG:Debug>:PYPTO_DEBUG
 # runtime/src/common is added so distributed codegen can consume the runtime
 # ABI header `platform_comm/comm_context.h` for compile-time layout asserts
 # (see include/pypto/codegen/distributed/comm_layout.h).
-target_include_directories(${LIBRARY_NAME} PRIVATE
-    ${LIBBACKTRACE_INSTALL_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}
+target_include_directories(${LIBRARY_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(pypto_native_objects PUBLIC
     ${CMAKE_SOURCE_DIR}/runtime/src/common
 )
-target_link_libraries(${LIBRARY_NAME} PRIVATE
-    libbacktrace
-    msgpackc-cxx
-)
+# Public PyPTO headers include backtrace.h and msgpack.hpp. Propagate both
+# include directories to the nanobind module and native test consumers.
+target_link_libraries(pypto_native_objects PUBLIC libbacktrace msgpackc-cxx)
 
 # Handle installation based on build mode
 if(SKBUILD_MODE)

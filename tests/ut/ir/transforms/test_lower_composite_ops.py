@@ -4192,5 +4192,275 @@ def test_allgather_accepts_runtime_transfer_extent(default_pass_manager, ascend_
     assert len(set(loop_bounds)) == 1, loop_bounds
 
 
+# A composite collective inside a multi-block SPMD launch is rejected: each of
+# the N blocks would repeat the whole collective and desync the barrier credits.
+
+_SPMD_S = _ALLREDUCE_SIZE
+_SPMD_NR = _ALLREDUCE_NRANKS
+_SPMD_KERNEL = f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def reduce_step(
+        self,
+        inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],
+    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+        local = pl.load(inp, [0, 0], [1, {_SPMD_S}])
+        data = pl.store(local, [0, 0], data)
+        data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
+        acc = pl.load(data, [0, 0], [1, {_SPMD_S}])
+        return pl.store(acc, [0, 0], out)
+"""
+_SPMD_CALL = "self.reduce_step(inp, out, data, signal)"
+
+
+def _spmd_program(body: str, params: str = "", orch_kwargs: str = "", kernels: str = ""):
+    """An orchestration ``main`` whose ``body`` (8-space indented) dispatches ``reduce_step``."""
+    return pl.parse_program(f"""
+import pypto.language as pl
+import pypto.language.distributed as pld
+
+@pl.program
+class Prog:
+{_SPMD_KERNEL}{kernels}
+    @pl.function(type=pl.FunctionType.Orchestration{orch_kwargs})
+    def main(
+        self,
+        inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],{params}
+    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+{body}
+        return out
+""")
+
+
+def _lower_through_composites(program):
+    """Run the Default pipeline up to and including LowerCompositeOps (after the SPMD outlining)."""
+    manager = PassManager(OptimizationStrategy.Default)
+    stop = manager.pass_names.index("LowerCompositeOps")
+    for pass_obj in manager.passes[: stop + 1]:
+        pipeline = passes.PassPipeline()
+        pipeline.add_pass(pass_obj)
+        program = pipeline.run(program)
+    return program
+
+
+_SPMD_REJECTED = {
+    "scope_dispatch": (f"        with pl.spmd(4):\n            out = {_SPMD_CALL}\n", "", "", "4 blocks"),
+    "spmd_submit": (
+        "        with pl.manual_scope():\n"
+        "            out, _tid = pl.spmd_submit(self.reduce_step, inp, out, data, signal, core_num=4)\n",
+        "",
+        ", auto_scope=False",
+        "4 blocks",
+    ),
+    "cluster_nested_spmd": (
+        f"        with pl.cluster():\n            with pl.spmd(4):\n                out = {_SPMD_CALL}\n",
+        "",
+        "",
+        "4 blocks",
+    ),
+    # The loop body is auto-outlined into an InCore kernel holding the composite itself.
+    "spmd_for_loop_body": (
+        f"""        for _ in pl.spmd(4):
+            local = pl.load(inp, [0, 0], [1, {_SPMD_S}])
+            data = pl.store(local, [0, 0], data)
+            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
+            acc = pl.load(data, [0, 0], [1, {_SPMD_S}])
+            out = pl.store(acc, [0, 0], out)
+""",
+        "",
+        "",
+        "4 blocks",
+    ),
+    # A runtime width cannot be proven to be 1.
+    "runtime_width": (
+        f"        with pl.spmd(n):\n            out = {_SPMD_CALL}\n",
+        "\n        n: pl.Scalar[pl.INDEX],",
+        "",
+        "a runtime number of blocks",
+    ),
+    # The launched kernel holds no collective itself but calls one that does.
+    "nested_incore_call": (
+        "        with pl.spmd(4):\n            out = self.outer(inp, out, data, signal)\n",
+        "",
+        "",
+        "4 blocks",
+        f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def outer(
+        self,
+        inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],
+    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+        out = {_SPMD_CALL}
+        return out
+""",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_SPMD_REJECTED))
+def test_composite_in_multi_block_spmd_launch_is_rejected(case):
+    body, params, orch_kwargs, width, *kernels = _SPMD_REJECTED[case]
+    with pytest.raises(ValueError, match=f"pld.tensor.allreduce runs inside an SPMD launch of {width}"):
+        _lower_through_composites(_spmd_program(body, params, orch_kwargs, *kernels))
+
+
+_SPMD_PLAIN_KERNEL = f"""
+    @pl.function(type=pl.FunctionType.InCore)
+    def plain_step(
+        self,
+        inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+        x = pl.load(inp, [0, 0], [1, {_SPMD_S}])
+        return pl.store(x, [0, 0], out)
+"""
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_composite_in_spmd_wrapper_body_is_rejected(width):
+    """A collective in the wrapper body is dropped by codegen, so it is rejected at any width."""
+    body = (
+        f"        with pl.spmd({width}):\n"
+        "            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)\n"
+        "            out = self.plain_step(inp, out)\n"
+    )
+    with pytest.raises(ValueError, match="runs directly in the SPMD launch wrapper body"):
+        _lower_through_composites(_spmd_program(body, "", "", _SPMD_PLAIN_KERNEL))
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_composite_in_nested_cluster_wrapper_body_is_rejected(width):
+    """The wrapper walk also follows a nested Group (cluster) body."""
+    body = (
+        f"        with pl.spmd({width}):\n"
+        "            with pl.cluster():\n"
+        "                data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)\n"
+        "                out = self.plain_step(inp, out)\n"
+    )
+    with pytest.raises(ValueError, match="runs directly in the SPMD launch wrapper body"):
+        _lower_through_composites(_spmd_program(body, "", "", _SPMD_PLAIN_KERNEL))
+
+
+_SPMD_ACCEPTED = {
+    # One block runs the collective once, exactly as an unlaunched kernel does.
+    "single_block_spmd": f"        with pl.spmd(1):\n            out = {_SPMD_CALL}\n",
+    "plain_dispatch": f"        out = {_SPMD_CALL}\n",
+}
+
+
+@pytest.mark.parametrize("case", list(_SPMD_ACCEPTED))
+def test_composite_outside_a_multi_block_launch_is_lowered(case):
+    lowered = _lower_through_composites(_spmd_program(_SPMD_ACCEPTED[case]))
+    op_names = set(_collect_op_names(lowered))
+    # Require the decomposition primitives, not just absence, so a deleted
+    # collective cannot pass.
+    assert "pld.tensor.allreduce" not in op_names
+    missing = _ALLREDUCE_REQUIRED_OPS - op_names
+    assert not missing, f"lowered IR missing expected ops: {missing}"
+
+
+# The same rejection before OutlineClusterScopes, when the width is still on the
+# raw SpmdScopeStmt rather than the dispatch.
+
+_UNOUTLINED_SCOPE = f"        with pl.spmd({{width}}):\n            out = {_SPMD_CALL}\n"
+
+
+def test_unoutlined_spmd_scope_rejects_a_composite_launched_from_it():
+    program = _spmd_program(_UNOUTLINED_SCOPE.format(width=4))
+    with pytest.raises(ValueError, match="pld.tensor.allreduce runs inside an SPMD launch of 4 blocks"):
+        passes.lower_composite_ops()(program)
+
+
+def test_unoutlined_spmd_scope_rejects_a_runtime_width():
+    program = _spmd_program(
+        "        with pl.spmd(n):\n" + f"            out = {_SPMD_CALL}\n",
+        params="\n        n: pl.Scalar[pl.INDEX],",
+    )
+    with pytest.raises(ValueError, match="runs inside an SPMD launch of a runtime number of blocks"):
+        passes.lower_composite_ops()(program)
+
+
+_UNOUTLINED_OWN_BODY = (
+    "        with pl.spmd({width}):\n"
+    "            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)\n"
+    "            out = self.plain_step(inp, out)\n"
+)
+
+
+def _inline_scope_program(width: int):
+    """`for _ in pl.spmd(N):` with the collective inline — an InCore (kernel) body, not a wrapper."""
+    s = _SPMD_S
+    body = (
+        f"        for _ in pl.spmd({width}):\n"
+        f"            local = pl.load(inp, [0, 0], [1, {s}])\n"
+        "            data = pl.store(local, [0, 0], data)\n"
+        "            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)\n"
+        f"            acc = pl.load(data, [0, 0], [1, {s}])\n"
+        "            out = pl.store(acc, [0, 0], out)\n"
+    )
+    return _spmd_program(body)
+
+
+def test_unoutlined_inline_incore_body_is_accepted_at_one_block():
+    lowered = passes.lower_composite_ops()(_inline_scope_program(1))
+    # Accepted at one block *and* actually lowered in place: that body becomes a
+    # kernel after outlining, so the pass must lower it even pre-outline.
+    assert "pld.tensor.allreduce" not in set(_collect_op_names(lowered))
+    _lower_through_composites(_inline_scope_program(1))
+
+
+def test_unoutlined_inline_incore_body_rejects_a_multi_block_launch():
+    with pytest.raises(ValueError, match="pld.tensor.allreduce runs inside an SPMD launch of 4 blocks"):
+        passes.lower_composite_ops()(_inline_scope_program(4))
+
+
+def test_unoutlined_scope_width_outranks_a_spec_on_the_child_dispatch():
+    """The scope width outranks a stale ``core_num=1`` on the child dispatch."""
+    body = (
+        "        with pl.spmd(4):\n"
+        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 1})\n"
+    )
+    with pytest.raises(ValueError, match="runs inside an SPMD launch of 4 blocks"):
+        passes.lower_composite_ops()(_spmd_program(body))
+
+
+def test_outlined_child_spec_is_not_a_second_launch_site():
+    """Outlining retains the inner call's ``core_num`` inside the wrapper body; it
+    must not be scanned as a second launch, or a safe one-block launch is rejected."""
+    body = (
+        "        with pl.spmd(1):\n"
+        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 4})\n"
+    )
+    lowered = _lower_through_composites(_spmd_program(body))
+    assert "pld.tensor.allreduce" not in set(_collect_op_names(lowered))
+
+
+def test_outlined_child_spec_of_one_does_not_mask_a_multi_block_launch():
+    """The outer dispatch width wins; a retained ``core_num=1`` must not hide it."""
+    body = (
+        "        with pl.spmd(4):\n"
+        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 1})\n"
+    )
+    with pytest.raises(ValueError, match="pld.tensor.allreduce runs inside an SPMD launch of 4 blocks"):
+        _lower_through_composites(_spmd_program(body))
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_unoutlined_spmd_scope_rejects_a_composite_in_its_own_body(width):
+    """A collective in the scope's own body becomes the wrapper body — rejected at any width."""
+    with pytest.raises(ValueError, match="runs directly in the SPMD launch wrapper body"):
+        passes.lower_composite_ops()(
+            _spmd_program(_UNOUTLINED_OWN_BODY.format(width=width), "", "", _SPMD_PLAIN_KERNEL)
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -356,6 +356,10 @@ class PassContext:
         """Return the configured backend; raise ValueError when none is configured."""
         ...
 
+    def try_get_backend(self) -> Backend | None:
+        """Return the configured backend, or None if no target has been selected."""
+        ...
+
     def get_memory_planner(self) -> MemoryPlanner:
         """Get the memory planner selection for this context."""
         ...

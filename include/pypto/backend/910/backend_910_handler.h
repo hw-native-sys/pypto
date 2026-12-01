@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
@@ -35,11 +36,19 @@ class Ascend910Handler : public BackendHandler {
  public:
   static const Ascend910Handler& Instance();
 
-  [[nodiscard]] std::string GetPtoTargetArch() const override { return "a2a3"; }
+  [[nodiscard]] std::string GetPtoTargetArch() const override {
+    return GetAscend910TargetSpec().toolchain.pto_target_arch;
+  }
   [[nodiscard]] const sync::ResourceCatalog& GetSyncResourceCatalog() const override;
-  [[nodiscard]] std::string GetLaunchSpecCoreCountMethod() const override { return "set_block_num"; }
-  [[nodiscard]] std::string GetDefaultSimPlatform() const override { return "a2a3sim"; }
-  [[nodiscard]] std::vector<std::string> GetExtraPtoasFlags() const override { return {"--pto-arch", "a3"}; }
+  [[nodiscard]] std::string GetLaunchSpecCoreCountMethod() const override {
+    return GetAscend910TargetSpec().toolchain.launch_spec_core_count_method;
+  }
+  [[nodiscard]] std::string GetDefaultSimPlatform() const override {
+    return GetAscend910TargetSpec().toolchain.default_sim_platform;
+  }
+  [[nodiscard]] std::vector<std::string> GetExtraPtoasFlags() const override {
+    return GetAscend910TargetSpec().toolchain.extra_ptoas_flags;
+  }
   [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override { return false; }
 
   [[nodiscard]] bool RequiresGMPipeBuffer() const override { return true; }
@@ -55,8 +64,12 @@ class Ascend910Handler : public BackendHandler {
   [[nodiscard]] bool RequiresLevel3TmpScratch() const override { return true; }
 
   [[nodiscard]] bool RequiresVtoCFractalAdapt() const override { return false; }
-  [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override { return true; }
-  [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override { return true; }
+  [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override {
+    return GetAscend910TargetSpec().kernel_abi.requires_runtime_subblock_bridge;
+  }
+  [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override {
+    return GetAscend910TargetSpec().kernel_abi.requires_no_split_dual_aiv_dispatch;
+  }
   [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override { return false; }
   // A2/A3 offset Acc->Mat tinsert requires f32->bf16/f16 (cannot keep f32).
   [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override { return true; }

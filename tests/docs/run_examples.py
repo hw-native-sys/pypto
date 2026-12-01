@@ -51,6 +51,12 @@ _TEACHING_DIRS = ("beginner", "intermediate", "advanced", "utils")
 #: The default rank pair every distributed example is run at.
 _DEFAULT_RANKS = ("-d", "0,1")
 
+#: Files outside the simulator ladder: a TorchNPU SHMEM example and its helpers.
+_DISTRIBUTED_NON_SIMULATOR_SCRIPTS = {
+    "08_gloo_shmem_collectives.py",
+    "gloo_shmem_utils.py",
+}
+
 #: Distributed invocations beyond the default-mode P=2 pass above. Every mode
 #: and rank count the walkthroughs document has to be CI-validated too, or the
 #: teaching material rots.
@@ -114,8 +120,10 @@ def invocations(platform: str) -> list[list[str]]:
     sim = ["-p", platform]
     out: list[list[str]] = []
 
-    # Globbed, not listed: a newly added step is covered the day it lands.
+    # Discover new simulator steps automatically.
     for script in _ladder_scripts("distributed"):
+        if script.name in _DISTRIBUTED_NON_SIMULATOR_SCRIPTS:
+            continue
         out.append([script.relative_to(REPO_ROOT).as_posix(), *sim, *_DEFAULT_RANKS])
     for name, extra in _DISTRIBUTED_EXTRAS:
         script = REPO_ROOT / "examples" / "distributed" / name

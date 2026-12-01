@@ -18,6 +18,7 @@ from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.ir.printer import python_print
 from pypto.language.parser import ParserError
 from pypto.runtime._vpto import ptoas_flags_for_source
@@ -518,6 +519,142 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     assert result.returncode == 0, result.stderr
     assert "llvm.hivm.chistv2" in llvm.read_text()
     assert "llvm.hivm.dhistv2" in llvm.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "dtype, byte_alias",
+    [("FP4E2M1X2", True), ("FP4E1M2X2", True), ("FP8E4M3FN", True), ("FP8E4M3FN", False), ("FP8E5M2", False)],
+)
+def test_native_encoded_register_decode(dtype, byte_alias, tmp_path):
+    packed = dtype.startswith("FP4")
+    result = "BF16" if packed else "FP32"
+    lanes = 128 if packed else 64
+    # Sparse caches carry raw bytes; FP8 can also be loaded directly from GM.
+    params = "" if byte_alias else f"input: pl.Tensor[[1, 64], pl.{dtype}]"
+    if byte_alias:
+        storage = "UINT8" if packed else "INT8"
+        load = (
+            f"raw = pl.tile.full([1, 64], pl.{storage}, 17)\n"
+            f"    src = pl.tile.reinterpret_view(raw, pl.{dtype})"
+        )
+    else:
+        load = "src = pl.tile.load(input, [0, 0], [1, 64], [1, 64], target_memory=pl.Mem.Vec)"
+    function = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel({params}):
+    {load}
+    dst = pl.tile.create([{lanes}], pl.{result}, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes=64)
+        y = pl.reg.convert(x, dtype=pl.{result})
+        out = pl.reg.store(dst, value=y)
+    consumer = pl.tile.add(out, out)
+"""
+    )
+    assert isinstance(function, ir.Function)
+    printed = python_print(function, format=False)
+    ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
+    program = lower(function)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_tile_addr=True, emit_source_loc=False)
+    assert len(bundle.helpers) == 1
+    source = bundle.helpers[0].source
+    assert "pto.vmi.vload" in source and "pto.vmi.vcvt" in source
+    if packed:
+        assert "!pto.vmi.vreg<64x!pto.bf16x2>" in source
+        assert "-> !pto.vmi.vreg<128xbf16>" in source
+    lowered = _compile_native_register_source(source, tmp_path)
+    assert re.search(r'pto.vlds .*dist = "UNPK4"', lowered)
+    assert re.search(r'pto.vcvt .*part = "P0"', lowered)
+    assert "pto.vmi." not in lowered
+
+
+def _compile_native_register_source(source, tmp_path):
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
+    path = tmp_path / "native_register.pto"
+    output = tmp_path / "native_register.vpto"
+    path.write_text(source)
+    result = subprocess.run(
+        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "--emit-vpto", "-o", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("rows, cols, size", [(16, 512, 17408), (32, 128, 8448)])
+def test_bf16_row_plus_one_register_store_and_insert(rows, cols, size, tmp_path):
+    # Fill every row of every NZ panel. Offsets count physical BF16 elements;
+    # the row pitch includes one extra 32-byte block per panel.
+    function = pl.parse(
+        f"""@pl.function(type=pl.FunctionType.AIV)
+def kernel(row_offset: pl.Scalar[pl.INDEX]):
+    src = pl.tile.full([128], pl.FP32, 1)
+    nz: pl.Tile[
+        [{rows}, {cols}], pl.BF16, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                    fractal=512, compact=pl.CompactMode.row_plus_one),
+    ] = pl.tile.create([{rows}, {cols}], pl.BF16, target_memory=pl.Mem.Vec)
+    l1 = pl.tile.create([{rows * 2}, {cols}], pl.BF16, target_memory=pl.Mem.Mat)
+    with pl.reg_scope():
+        a = pl.reg.load(src, lanes=64)
+        b = pl.reg.load(src, 64, lanes=64)
+        b0 = pl.reg.convert(a, dtype=pl.BF16, rounding="R", saturate=False)
+        b1 = pl.reg.convert(b, dtype=pl.BF16, rounding="R", saturate=False)
+        mask = pl.reg.full_mask(lanes=64)
+        for row in pl.hardware_loop({rows}):
+            for chunk in pl.hardware_loop({cols // 128}):
+                offset = row * 16 + chunk * {128 * (rows + 1)}
+                out = pl.reg.store(nz, offset, b0, mask, block_stride={rows + 1})
+                out = pl.reg.store(out, offset + {64 * (rows + 1)}, b1, mask, block_stride={rows + 1})
+    result = pl.tile.assemble(l1, nz, [row_offset, 0])
+"""
+    )
+    assert isinstance(function, ir.Function)
+    printed = python_print(function, format=False)
+    ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
+    program = lower(function)
+    assert re.search(rf"pl.tile.alloc\(pl.Mem.Vec, {size}\)", python_print(program, format=False))
+    source = codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
+    assert re.search(rf"rows={rows}, cols={cols}, .*compact=2>", source)
+    assert source.count("pto.vmi.vstore") == 2
+    assert f"arith.constant {rows + 1} : i16" in source
+    assert "pto.tinsert" in source
+    # The execution ABI separates the VPTO VF from the EmitC tile caller;
+    # PTOAS's VPTO tile-template library does not support Vec->Mat TINSERT.
+    # Run the production pass pipeline as well, including outlining the VF.
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
+            ir.Program([function], "PaddedNZ", SPAN)
+        )
+    bundle = codegen.PTOCodegen().generate_bundle(optimized, emit_tile_addr=True, emit_source_loc=False)
+    assert len(bundle.helpers) == 1
+    lowered = _compile_native_register_source(bundle.helpers[0].source, tmp_path)
+    assert re.search(r'pto.vcvt .*part = "EVEN".*rnd = "R".*sat = "NOSAT"', lowered)
+    assert "pto.vsstb" in lowered
+    assert "pto.tinsert" in bundle.caller_source
+    path = tmp_path / "caller.pto"
+    output = tmp_path / "caller.cpp"
+    path.write_text(bundle.caller_source)
+    compiler = find_ptoas_binary()
+    assert compiler is not None
+    result = subprocess.run(
+        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "-o", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    cpp = output.read_text()
+    assert "TINSERT(" in cpp
+    assert "CompactMode::RowPlusOne" in cpp
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <typeindex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -38,6 +39,7 @@
 // clang-format on
 
 #include "pypto/backend/common/soc.h"
+#include "pypto/core/any_cast.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -68,6 +70,24 @@ std::string BackendTypeToString(BackendType type) {
       return "Ascend950";
   }
   return "Unknown";
+}
+
+void Backend::RegisterExtensionRaw(std::type_index key, const void* ext, const char* type_name) {
+  CHECK(ext != nullptr) << "Cannot register a null backend extension: " << DemangleTypeName(type_name);
+  const bool inserted = extensions_.emplace(key, ext).second;
+  CHECK(inserted) << "Backend extension already registered: " << DemangleTypeName(type_name);
+}
+
+const void* Backend::GetExtensionRaw(std::type_index key) const {
+  const auto it = extensions_.find(key);
+  return it == extensions_.end() ? nullptr : it->second;
+}
+
+const void* Backend::RequireExtensionRaw(std::type_index key, const char* type_name) const {
+  const void* ext = GetExtensionRaw(key);
+  CHECK(ext != nullptr) << "Backend " << GetTypeName() << " (" << GetArchFamily() << ") requires extension "
+                        << DemangleTypeName(type_name);
+  return ext;
 }
 
 // Forward declaration of registry

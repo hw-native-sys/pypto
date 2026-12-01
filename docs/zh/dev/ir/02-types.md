@@ -192,7 +192,7 @@ destination 并返回 `VoidType`，目前要求所有参数的 Vec buffer 描述
 字节窗口是其中的静态特例。
 `buffer.reshape` 保持物理字节数完全相同，支持静态、紧密行主序的二维
 Vec FP16、BF16、FP32、INT16、INT32、UINT8 和 UINT32 描述符，每个物理行的字节数必须为 32 的倍数。
-在 Mat、Left、Right 和 Acc 中，它只在同一空间内重新标注一个完整分形窗口
+源和结果描述符的各个有效维度都必须是静态正数。在 Mat、Left、Right 和 Acc 中，它只在同一空间内重新标注一个完整分形窗口
 （例如 NZ 到 ZN），要求元素类型、字节数相同且 valid extent 为静态值。
 两者均声明 `Alias(0)`、无数据访问和源元数据读效应，不分配存储，
 也不初始化数据。FP32 列向量 reshape 保留物理 `[R,1]` 形状和列优先布局，只允许

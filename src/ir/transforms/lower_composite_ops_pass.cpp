@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,8 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
@@ -27,6 +30,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
 #include "src/ir/transforms/utils/call_like_presence.h"
@@ -57,6 +61,17 @@ class LowerCompositeOpsMutator : public IRMutator {
  public:
   explicit LowerCompositeOpsMutator(bool skip_managed_collectives = false)
       : skip_managed_collectives_(skip_managed_collectives) {}
+
+  // An InCore scope body becomes a launched kernel after outlining, so a
+  // composite there must lower now even when the enclosing function is still an
+  // orchestration (a direct/custom pass order that runs before outlining).
+  StmtPtr VisitStmt_(const InCoreScopeStmtPtr& op) override {
+    const bool prev = skip_managed_collectives_;
+    skip_managed_collectives_ = false;
+    auto out = IRMutator::VisitStmt_(op);
+    skip_managed_collectives_ = prev;
+    return out;
+  }
 
   ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {
     auto tuple = VisitExpr(op->tuple_);
@@ -252,12 +267,128 @@ class LowerCompositeOpsMutator : public IRMutator {
 /// tensor-level put/notify/wait) would be illegal there; both defer to their
 /// own rail: LowerHostTensorCollectives for HOST, LowerL2TensorCollectives for
 /// CHIP. Only an InCore body still expands here.
+[[nodiscard]] bool IsOrchestrationBody(const FunctionPtr& func) {
+  return func && (func->func_type_ == FunctionType::Orchestration ||
+                  (func->role_.has_value() && *func->role_ == Role::Orchestrator));
+}
+
 FunctionPtr TransformLowerCompositeOps(const FunctionPtr& func) {
-  const bool skip_managed_collectives =
-      func && (func->func_type_ == FunctionType::Orchestration ||
-               (func->role_.has_value() && *func->role_ == Role::Orchestrator));
-  LowerCompositeOpsMutator mutator(skip_managed_collectives);
+  LowerCompositeOpsMutator mutator(IsOrchestrationBody(func));
   return mutator.VisitFunction(func);
+}
+
+/// The first InCore composite collective in `func`'s own body, or null.
+CallPtr CompositeInOwnBody(const FunctionPtr& func) {
+  if (!func || !func->body_) return nullptr;
+  CallSubmitCollector collector;
+  collector.VisitStmt(func->body_);
+  for (const auto& call : collector.calls) {
+    if (op_predicates::IsManagedTensorCollective(call->op_)) return call;
+  }
+  return nullptr;
+}
+
+/// The first InCore composite collective that `func` would expand, in its own
+/// body or in a function it calls, or null. Orchestration bodies are skipped:
+/// their collectives are managed and lowered by their own rail. Memoized per
+/// function; a function already in `memo` (finished, or on the current call
+/// path) is not re-entered, so call cycles terminate and each body is walked once.
+CallPtr FindCompositeCollective(const FunctionPtr& func, const ProgramPtr& program,
+                                std::unordered_map<const Function*, CallPtr>* memo) {
+  if (!func || !func->body_ || IsOrchestrationBody(func)) return nullptr;
+  if (!memo->try_emplace(func.get(), nullptr).second) return memo->at(func.get());
+  CallPtr found = CompositeInOwnBody(func);
+  if (!found) {
+    for (const auto& callee : DirectCallees(func, program)) {
+      found = FindCompositeCollective(callee, program, memo);
+      if (found) break;
+    }
+  }
+  memo->at(func.get()) = found;
+  return found;
+}
+
+/// Reject an InCore composite collective in a multi-block SPMD launch: each of
+/// the N blocks would repeat the whole collective and desync the barrier credits.
+/// A literal width of 1 (inside the launched kernel) is accepted; a runtime
+/// width cannot be proven to be 1. A collective in the launch wrapper body is
+/// rejected at any width, because codegen emits only the inner call.
+void RejectCompositesInSpmdLaunch(const ProgramPtr& program) {
+  std::unordered_map<const Function*, CallPtr> memo;
+  auto reject_wrapper_local = [](const CallPtr& collective, const FunctionPtr& caller) {
+    CHECK_SPAN(false, collective->span_)
+        << collective->op_->name_ << " runs directly in the SPMD launch wrapper body (dispatched from '"
+        << caller->name_
+        << "'), not inside the launched kernel. Orchestration codegen submits only the wrapper's inner "
+           "kernel call and does not emit the rest of the body, so this collective would be silently "
+           "dropped. Call it outside the SPMD launch.";
+  };
+  auto reject_in_launch = [&](const CallPtr& collective, const SpmdLaunchSite& site,
+                              const ConstIntPtr& width) {
+    CHECK_SPAN(false, collective->span_)
+        << collective->op_->name_ << " runs inside an SPMD launch of "
+        << (width ? std::to_string(width->value_) + " blocks" : std::string("a runtime number of blocks"))
+        << " (dispatched from '" << site.caller->name_
+        << "'), but InCore collectives are single-block: every block would repeat the whole collective "
+           "and the barrier credits would no longer match. Call it outside the SPMD launch.";
+  };
+  auto reject_in_launched_kernel = [&](const FunctionPtr& kernel, const SpmdLaunchSite& site,
+                                       const ConstIntPtr& width) {
+    auto collective = FindCompositeCollective(kernel, program, &memo);
+    if (collective) reject_in_launch(collective, site, width);
+  };
+
+  // A composite in a wrapper body (Spmd, or a plain Group such as the one
+  // `spmd -> cluster` outlines to) is dropped by codegen at any width, so
+  // descend through every wrapper. `scanned` visits each wrapper once.
+  auto is_dispatch_wrapper = [](const FunctionPtr& func) {
+    return func && (func->func_type_ == FunctionType::Spmd || func->func_type_ == FunctionType::Group);
+  };
+  std::unordered_set<const Function*> scanned;
+  ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
+    // Outlining stamps the real width on the outer dispatch but retains the
+    // original call's core_num inside the wrapper body; a call inside a wrapper
+    // is not an independent launch, so it must not become its own site.
+    if (!site.unoutlined && is_dispatch_wrapper(site.caller)) return;
+    std::vector<FunctionPtr> work;
+    if (is_dispatch_wrapper(site.launch_wrapper)) work.push_back(site.launch_wrapper);
+    for (const auto& kernel : site.kernels) {
+      if (is_dispatch_wrapper(kernel)) work.push_back(kernel);
+    }
+    while (!work.empty()) {
+      FunctionPtr wrapper = work.back();
+      work.pop_back();
+      if (!wrapper || !scanned.insert(wrapper.get()).second) continue;
+      if (auto collective = CompositeInOwnBody(wrapper)) reject_wrapper_local(collective, site.caller);
+      for (const auto& callee : DirectCallees(wrapper, program)) {
+        if (is_dispatch_wrapper(callee)) work.push_back(callee);
+      }
+    }
+    // Not-yet-outlined scope: classify by the carrier outlining would give the
+    // body — InCore scope is a kernel (one block accepted), else a wrapper.
+    if (site.unoutlined && site.dispatch_call &&
+        op_predicates::IsManagedTensorCollective(site.dispatch_call->op_)) {
+      const ConstIntPtr scope_width = As<ConstInt>(site.core_num);
+      const bool single_block = scope_width && scope_width->value_ == 1;
+      if (!site.unoutlined_kernel_body) reject_wrapper_local(site.dispatch_call, site.caller);
+      if (!single_block) reject_in_launch(site.dispatch_call, site, scope_width);
+    }
+    // Inside a launched kernel a width of 1 runs it once and is accepted.
+    auto width = As<ConstInt>(site.core_num);
+    if (width && width->value_ == 1) return;
+    for (const auto& kernel : site.kernels) reject_in_launched_kernel(kernel, site, width);
+  });
+}
+
+ProgramPtr TransformLowerCompositeOpsProgram(const ProgramPtr& program) {
+  RejectCompositesInSpmdLaunch(program);
+  std::vector<FunctionPtr> functions;
+  functions.reserve(program->functions_.size());
+  for (const auto& [gvar, func] : program->functions_) {
+    (void)gvar;
+    functions.push_back(TransformLowerCompositeOps(func));
+  }
+  return std::make_shared<const Program>(functions, program->name_, program->span_);
 }
 
 }  // namespace
@@ -265,7 +396,8 @@ FunctionPtr TransformLowerCompositeOps(const FunctionPtr& func) {
 namespace pass {
 
 Pass LowerCompositeOps() {
-  return CreateFunctionPass(TransformLowerCompositeOps, "LowerCompositeOps", kLowerCompositeOpsProperties);
+  return CreateProgramPass(TransformLowerCompositeOpsProgram, "LowerCompositeOps",
+                           kLowerCompositeOpsProperties);
 }
 
 }  // namespace pass

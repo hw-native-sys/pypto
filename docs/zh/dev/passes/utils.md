@@ -112,6 +112,23 @@ auto expr_memrefs = memref_collectors::CollectShapedTypeMemRefs(expr);
 auto used = memref_collectors::CollectUsedBasePtrs(func->body_);
 ```
 
+## 标量偏移量事实
+
+`scalar_offset_facts.h` 在 `pypto::ir::scalar_offset_facts` 命名空间提供
+`ScalarOffsetFactStore`。每次处理输入程序时构造一次。`Facts()` 返回的回调借用该对象，
+可查询标量的唯一定义、循环的符号起点和步长、块编号与块数，以及各 `Call` 和 `Submit`
+调用点去重后的标量实参。匹配 Submit 实参时会跳过末尾通信上下文之前省略的输出参数。
+只有当目标数据类型能无损表示绑定或实参的整数值时，才会传递相应的事实。
+
+`IsProvableMultipleOf` 检查以 2 的幂为因子的对齐性，`IsProvableNonNegative` 检查
+非负性。两者都会追溯提取函数形参的所有来源，每次证明的所有分支共用 256 个节点的预算。
+重复绑定、未知来源和形参间的循环依赖均无法建立相应的事实。
+
+非负性证明会检查所用的整数字面量是否在其声明类型的取值范围内。对于位宽小于 32 位的
+有符号整数以及 `UINT64`，和与积的上界必须同时落在结果类型和 64 位有符号索引的取值范围内。
+对于 `UINT64` 的 `Max`，必须能证明两个操作数都在 64 位有符号索引的取值范围内。
+对于 `INT32`、`INT64` 和 `INDEX`，证明假设索引运算不会回绕。
+
 ## 其他共享工具
 
 | 头文件 | 工具 |

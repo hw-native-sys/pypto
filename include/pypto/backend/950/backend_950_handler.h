@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
@@ -41,12 +42,20 @@ class Ascend950Handler : public BackendHandler {
     return SimtLimits{{2048, 2048, 2048}, 2048, {{256, 128}, {512, 64}, {1024, 32}, {2048, 16}}};
   }
 
-  [[nodiscard]] std::string GetPtoTargetArch() const override { return "a5"; }
+  [[nodiscard]] std::string GetPtoTargetArch() const override {
+    return GetAscend950TargetSpec().toolchain.pto_target_arch;
+  }
   [[nodiscard]] const sync::ResourceCatalog& GetSyncResourceCatalog() const override;
   [[nodiscard]] bool SupportsRegType(const ir::RegType& type) const override;
-  [[nodiscard]] std::string GetLaunchSpecCoreCountMethod() const override { return "set_block_num"; }
-  [[nodiscard]] std::string GetDefaultSimPlatform() const override { return "a5sim"; }
-  [[nodiscard]] std::vector<std::string> GetExtraPtoasFlags() const override { return {"--pto-arch", "a5"}; }
+  [[nodiscard]] std::string GetLaunchSpecCoreCountMethod() const override {
+    return GetAscend950TargetSpec().toolchain.launch_spec_core_count_method;
+  }
+  [[nodiscard]] std::string GetDefaultSimPlatform() const override {
+    return GetAscend950TargetSpec().toolchain.default_sim_platform;
+  }
+  [[nodiscard]] std::vector<std::string> GetExtraPtoasFlags() const override {
+    return GetAscend950TargetSpec().toolchain.extra_ptoas_flags;
+  }
   // A5 supports both packed FP4 formats; INT4/UINT4/HF4 stay rejected.
   [[nodiscard]] bool SupportsIncoreDataType(const DataType& dtype) const override {
     return dtype.GetBit() != 4;
@@ -69,8 +78,12 @@ class Ascend950Handler : public BackendHandler {
   [[nodiscard]] bool RequiresLevel3TmpScratch() const override { return false; }
 
   [[nodiscard]] bool RequiresVtoCFractalAdapt() const override { return true; }
-  [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override { return false; }
-  [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override { return false; }
+  [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override {
+    return GetAscend950TargetSpec().kernel_abi.requires_runtime_subblock_bridge;
+  }
+  [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override {
+    return GetAscend950TargetSpec().kernel_abi.requires_no_split_dual_aiv_dispatch;
+  }
   [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override { return true; }
   // A5 acc->mat tinsert accepts dst=f32, so the Mat scratch may stay f32.
   [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override { return false; }

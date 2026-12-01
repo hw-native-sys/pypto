@@ -29,6 +29,7 @@
 #include "../module.h"
 #include "pypto/backend/910/backend_910.h"
 #include "pypto/backend/950/backend_950.h"
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -221,6 +222,7 @@ void BindBackend(nb::module_& m) {
   // ========== Backend abstract base class ==========
   nb::class_<Backend>(backend_mod, "Backend", "Abstract backend base class")
       .def("get_type_name", &Backend::GetTypeName, "Get backend type name")
+      .def("get_arch_family", &Backend::GetArchFamily, "Get the architecture family identifier")
       .def("get_registered_op_names", &Backend::GetRegisteredOpNames,
            "Get a sorted snapshot of this backend's registered operator names")
       .def("find_isa_macro_resources", &Backend::FindIsaMacroResources, nb::arg("name"),
@@ -267,6 +269,42 @@ void BindBackend(nb::module_& m) {
   nb::class_<Backend950, Backend>(backend_mod, "Backend950", "950 PTO backend implementation")
       .def_static("instance", &Backend950::Instance, nb::rv_policy::reference,
                   "Get singleton instance of 950 backend");
+
+  nb::class_<backend::AscendKernelAbi>(backend_mod, "AscendKernelAbi",
+                                       "Hidden parameters and wrapper adjustments for an Ascend kernel")
+      .def_ro("uses_sdma_workspace", &backend::AscendKernelAbi::uses_sdma_workspace)
+      .def_ro("uses_deferred_completion", &backend::AscendKernelAbi::uses_deferred_completion)
+      .def_ro("uses_urma_transfer", &backend::AscendKernelAbi::uses_urma_transfer)
+      .def_ro("uses_raw_dispatch_args", &backend::AscendKernelAbi::uses_raw_dispatch_args)
+      .def_ro("uses_spmd_block_ops", &backend::AscendKernelAbi::uses_spmd_block_ops)
+      .def_ro("uses_subblock_param", &backend::AscendKernelAbi::uses_subblock_param)
+      .def_ro("uses_l2_bypass_load", &backend::AscendKernelAbi::uses_l2_bypass_load)
+      .def_ro("uses_l2_cache_offset", &backend::AscendKernelAbi::uses_l2_cache_offset)
+      .def_ro("requires_dual_aiv_dispatch", &backend::AscendKernelAbi::requires_dual_aiv_dispatch)
+      .def_ro("fixed_subblock_id", &backend::AscendKernelAbi::fixed_subblock_id)
+      .def_ro("runtime_split_fifo_push_count", &backend::AscendKernelAbi::runtime_split_fifo_push_count)
+      .def_ro("runtime_split_fifo_pop_count", &backend::AscendKernelAbi::runtime_split_fifo_pop_count)
+      .def_ro("needs_runtime_split_fifo_bridge", &backend::AscendKernelAbi::needs_runtime_split_fifo_bridge)
+      .def_ro("needs_runtime_aiv_lane_prologue_strip",
+              &backend::AscendKernelAbi::needs_runtime_aiv_lane_prologue_strip);
+
+  backend_mod.def(
+      "analyze_ascend_kernel_abi",
+      [](const ir::FunctionPtr& func, const Backend* target) {
+        if (target == nullptr) target = backend::BackendConfig::GetBackend();
+        try {
+          return backend::AnalyzeAscendKernelAbi(func, *target);
+        } catch (const backend::InvalidRuntimeSplitAttribute& error) {
+          // Preserve the Python wrapper's exact diagnostic, including the repr of the bad kwarg.
+          const nb::dict kwargs = nb::cast<nb::dict>(nb::cast(error.GetCall()).attr("kwargs"));
+          const std::string repr = nb::cast<std::string>(nb::repr(kwargs["split"]));
+          const std::string message = std::string(error.what()) + ", got " + repr;
+          PyErr_SetString(PyExc_RuntimeError, message.c_str());
+          throw nb::python_error();
+        }
+      },
+      nb::arg("func"), nb::arg("backend").none() = nb::none(),
+      "Analyze the kernel ABI for the given backend or the currently configured backend");
 
   // ========== Backend configuration functions ==========
   backend_mod.def("set_backend_type", &backend::BackendConfig::SetBackendType, nb::arg("backend_type"),

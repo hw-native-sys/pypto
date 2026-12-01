@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
@@ -214,8 +215,6 @@ class BufferFunctionDetector : public ir::IRVisitor {
 // representation verifier separately owns SSA, dominance, and op contracts.
 class BufferEmissionPreflight : public ir::IRVisitor {
  public:
-  bool uses_spmd_blocks = false;
-  bool uses_spmd_subblock = false;
   explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported)
       : function_(std::move(function)), conversion_supported_(conversion_supported) {
     for (size_t i = 0; i < function_->params_.size(); ++i) {
@@ -372,8 +371,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& call) override {
-    uses_spmd_blocks |= ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");
-    uses_spmd_subblock |= ir::IsOp(call, "buffer.get_subblock_idx");
     if (backend::FindBufferConversionRecipe(call->op_->name_) ||
         backend::FindBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(conversion_supported_, call->span_)
@@ -488,8 +485,8 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
       stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
     }
   }
-  // The wrapper supplies SPMD identities after all user parameters. Detect
-  // these scalar queries during preflight, without legacy storage discovery.
+  // The wrapper supplies SPMD identities after all user parameters.
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   bool has_parameters = !parameters.abi_order.empty();
   const auto append_identity = [&](std::string& binding, const char* name) {
     binding = std::string("%") + name;
@@ -498,11 +495,11 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     stream_ << binding << ": i32";
     has_parameters = true;
   };
-  if (preflight.uses_spmd_blocks) {
+  if (abi.uses_spmd_block_ops) {
     append_identity(fs_.spmd_block_idx_arg, "__pypto_spmd_block_idx");
     append_identity(fs_.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
-  if (preflight.uses_spmd_subblock) {
+  if (abi.uses_subblock_param) {
     append_identity(fs_.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
   }
   // Reserve every ABI name before assigning view names.

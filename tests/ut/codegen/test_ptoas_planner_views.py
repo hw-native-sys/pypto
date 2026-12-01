@@ -905,6 +905,44 @@ class Program:
         )
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("operation", ["gather_row", "assemble"])
+@pytest.mark.parametrize("valid", [(0, 8), (8, 0), (8, 8)], ids=["empty-rows", "empty-cols", "nonempty"])
+def test_partial_tile_update_preserves_destination_for_empty_window(tmp_path, operation, valid):
+    rows, cols = valid
+    if operation == "gather_row":
+        update = f"result = pl.gather_row(target, src, [8, 0], [0, 0], [8, 8], valid_shape=[{rows}, {cols}])"
+    else:
+        update = (
+            f"part = pl.load(src, [0, 0], [8, 8], valid_shape=[{rows}, {cols}])\n"
+            "        result = pl.tile.assemble(target, part, [8, 0])"
+        )
+    program = pl.parse_program(f"""
+@pl.program
+class Update:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, src: pl.Tensor[[16, 8], pl.INT32], original: pl.Tensor[[16, 8], pl.INT32],
+               out: pl.Out[pl.Tensor[[16, 8], pl.INT32]]) -> pl.Tensor[[16, 8], pl.INT32]:
+        target = pl.load(original, [0, 0], [16, 8])
+        {update}
+        return pl.store(result, [0, 0], out)
+""")
+    mlir = _emit_pto(program, passes.MemoryPlanner.PTOAS)
+    assert not re.search(r"v_(?:row|col)=0\b", mlir)
+    if 0 in valid:
+        # The only load populates the original destination; the store must read that same tile.
+        load = _sole_line(mlir, "pto.tload")
+        target = re.search(r"outs\((%\w+) :", load)
+        assert target and f"ins({target[1]} :" in _sole_line(mlir, "pto.tstore")
+        assert all(op not in mlir for op in ("pto.subview", "pto.tmov", "pto.tinsert"))
+    else:
+        assert "v_row=8, v_col=8" in _sole_line(mlir, "pto.subview")
+    if find_ptoas_binary() is not None:
+        pto_backend._compile_pto_module(
+            mlir, "kernel", str(tmp_path), memory_planner=passes.MemoryPlanner.PTOAS
+        )
+
+
 def test_colvec_reshape_folds_away_under_pypto_planner():
     """Default planner: the `[1, N]` view is a second alloc_tile at the source's
     baked address, so no `pto.treshape` is emitted at all."""

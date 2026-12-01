@@ -8,10 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Exercise review checkout preparation with real Git histories and missing blobs."""
 
+import fcntl
 import importlib
 import json
 import os
+import select
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -154,13 +157,14 @@ def test_preparation_and_container_use_fresh_checkout(review_steps):
     assert "src=$PWD,dst=/workspace,readonly" in container["run"]
 
 
-def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_history, monkeypatch):
+def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_history, monkeypatch, capsys):
     """Use real Git/launcher arguments and native envelopes; substitute only GitHub and the index volume."""
     origin, base, head, merge_base, _ = review_history
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / ".github/scripts"))
     driver = importlib.import_module("run_gemini_review")
     job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    assert job["timeout-minutes"] == job["steps"][0]["env"]["JOB_TIMEOUT_MINUTES"] == 50
     steps = {step.get("id"): step for step in job["steps"]}
     prepare = steps["workspace"]["run"]
     remove = job["steps"][-1]["run"]
@@ -176,6 +180,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
         "GITHUB_REPOSITORY_ID": "42",
         "GITHUB_RUN_ID": "111",
         "GITHUB_RUN_ATTEMPT": "2",
+        "GEMINI_JOB_DEADLINE": str(int(driver.time.time()) + job["timeout-minutes"] * 60),
         "PR_NUMBER": "12",
         "RUNNER_TEMP": str(tmp_path),
         "BASE_SHA": base,
@@ -221,6 +226,8 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     def checkpoint(name, session=None):
         assert name == "pypto-gemini-sessions-42-12-index"
         if session is not None:
+            if turn == "write_error":
+                raise subprocess.CalledProcessError(1, ["docker", "private command"], stderr="private error")
             saved[name] = session
         return saved.get(name, "")
 
@@ -238,14 +245,22 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     monkeypatch.setattr(driver, "reconcile", lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "checkpoint", checkpoint)
     monkeypatch.setattr(driver, "manage_session", authorize)
-    for turn in ("new", "resume", "wrong_id", "failed_result"):
+    for turn in ("new", "resume", "write_error", "wrong_id", "failed_result"):
         subprocess.run(["bash", "-c", prepare], check=True, capture_output=True)
         workdir = Path((tmp_path / "outputs").read_text().splitlines()[-1].removeprefix("path="))
         inputs = workdir / "input"
         assert (inputs / "pr.diff").read_text().strip() == git(origin, "diff", "--binary", merge_base, head)
         assert git(inputs / "workspace", "rev-parse", "HEAD") == head
         assert (inputs / "workspace/python/pypto/ir/compile.py").is_file()
-        if turn == "wrong_id":
+        if turn == "write_error":
+            capsys.readouterr()
+            with pytest.raises(subprocess.CalledProcessError) as failure:
+                driver.review(workdir, "gemini-4-neon-high", "high")
+            log = capsys.readouterr().err
+            assert failure.value.returncode == 1
+            assert "host launcher exited status=0" in log and "checkpoint write failed status=1" in log
+            assert "private command" not in log and "private error" not in log
+        elif turn == "wrong_id":
             record.write_text(
                 json.dumps(dict(native, conversation_id="aaaaaaaa-1234-1234-1234-123456789abc"))
             )
@@ -270,13 +285,237 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
             "--session-volume",
             "pypto-gemini-sessions-42-12",
         ]
-        assert args[7:-2] == ([] if turn == "new" else ["--conversation", session_id])
+        assert args[7:9] == ["--print-timeout", "20m"]
+        assert args[9:-2] == ([] if turn == "new" else ["--conversation", session_id])
         assert saved == {"pypto-gemini-sessions-42-12-index": session_id}
         assert (inputs / "discussion.json").read_bytes() == snapshot.read_bytes()
         assert (inputs / "schema.json").read_bytes() == (root / ".github/ai-review-schema.json").read_bytes()
         assert "review-discussion.json" in (inputs / "prompt.txt").read_text()
         subprocess.run(["bash", "-c", remove], check=True, env=os.environ | {"REVIEW_DIR": str(workdir)})
         assert not workdir.exists()
+
+
+def test_gemini_reports_lock_and_process_phases_while_the_launcher_is_running(tmp_path):
+    scripts = Path(__file__).resolve().parents[3] / ".github/scripts"
+    state = tmp_path / ".local/state/pypto-gemini-review"
+    (state / "diagnostics/42/111/2/call-1").mkdir(parents=True)
+    launcher = tmp_path / ".local/share/pypto-gemini-review/run"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(
+        """#!/bin/sh
+set -eu
+timing="$HOME/.local/state/pypto-gemini-review/diagnostics/42/111/2/call-1/timing.json"
+echo '{"agy_started_at":"2026-11-30T08:00:01Z","agy_finished_at":"private detail"}' > "$timing.tmp"
+mv "$timing.tmp" "$timing"
+echo "private detail" >&2
+read -r release < "$HOME/release"
+cat > "$timing.tmp" <<'TIMING'
+{"agy_started_at":"2026-11-30T08:00:01Z","agy_finished_at":"2026-11-30T08:00:05.123456Z"}
+TIMING
+mv "$timing.tmp" "$timing"
+exit 3
+"""
+    )
+    launcher.chmod(0o755)
+    gate = tmp_path / "release"
+    os.mkfifo(gate)
+    entry = """
+import subprocess, sys
+import run_gemini_review as driver
+driver.review = lambda *args: driver.launch(["review-session"], attempt=1)
+try:
+    driver.main()
+except subprocess.CalledProcessError as error:
+    sys.exit(error.returncode)
+"""
+    env = os.environ | {
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(scripts),
+        "GITHUB_REPOSITORY_ID": "42",
+        "GITHUB_RUN_ID": "111",
+        "GITHUB_RUN_ATTEMPT": "2",
+    }
+    with (
+        (state / "ci.lock").open("w") as lock,
+        os.fdopen(os.open(gate, os.O_RDWR), "w", buffering=1) as release,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen(
+            [sys.executable, "-c", entry, "review", "--model", "test", "--effort", "high", str(tmp_path)],
+            env=env,
+            bufsize=0,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as process:
+            stream = process.stdout
+            assert stream is not None
+
+            def next_phase(expected):
+                assert select.select([stream], [], [], 10)[0], expected
+                assert expected in stream.readline().decode()
+
+            try:
+                next_phase("review waiting for ci.lock")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                next_phase("review acquired ci.lock")
+                next_phase("call 1 starting host launcher")
+                next_phase("call 1 agy_started_at=2026-11-30T08:00:01Z")
+                assert process.poll() is None
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                release.write("go\n")
+            output = process.communicate(timeout=10)[0].decode()
+    assert process.returncode == 3
+    assert "agy_finished_at=2026-11-30T08:00:05.123456Z" in output
+    assert "call 1 host launcher exited status=3 elapsed=" in output
+    assert "private detail" not in output and "agy_started_at" not in output
+
+
+def test_gemini_does_not_launch_when_the_first_call_will_not_fit(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setenv("GEMINI_JOB_DEADLINE", str(1000 + 31 * 60 - 1))
+    monkeypatch.setattr(driver.time, "time", lambda: 1000)
+    with pytest.raises(driver.ReviewResultError, match="Insufficient Gemini job time for the first call"):
+        driver.run_review_turn(tmp_path, ["review-session"], "")
+    assert not (tmp_path / "attempt-1").exists()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected_calls"),
+    [
+        ("transient", 3, 2),
+        ("transient", 0, 2),
+        ("timeout", 3, 1),
+        ("nonretryable", 3, 1),
+        ("low_budget", 3, 1),
+        ("late_wakeup", 3, 1),
+        ("no_summary", 3, 1),
+        ("invalid_output", 0, 1),
+        ("persistent", 3, 2),
+    ],
+)
+def test_gemini_retries_only_a_budgeted_transient_failure(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected_calls
+):
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key, value in (("GITHUB_REPOSITORY_ID", "42"), ("GITHUB_RUN_ID", "111"), ("GITHUB_RUN_ATTEMPT", "2")):
+        monkeypatch.setenv(key, value)
+    now = 1000
+    remaining = 31 * 60 if scenario == "low_budget" else 31 * 60 + 10
+    monkeypatch.setenv("GEMINI_JOB_DEADLINE", str(now + remaining))
+    monkeypatch.setattr(driver.time, "time", lambda: now)
+    sleeps = []
+
+    def sleep(delay):
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+        if scenario == "late_wakeup":
+            now += 1
+
+    monkeypatch.setattr(driver.time, "sleep", sleep)
+    calls = []
+    session = "12345678-1234-1234-1234-123456789abc"
+    valid = {"verdict": "pass", "summary": "Reviewed.", "findings": []}
+
+    def launch(args, *, attempt):
+        output = Path(args[-1])
+        calls.append(output.name)
+        assert attempt == len(calls)
+        if len(calls) == 2 and scenario != "persistent":
+            (output / "result.json").write_text(
+                json.dumps({"status": "SUCCESS", "conversation_id": session, "structured_output": valid})
+            )
+            return
+        if scenario != "no_summary":
+            directory = (
+                tmp_path / ".local/state/pypto-gemini-review/diagnostics/42/111/2" / f"call-{len(calls)}"
+            )
+            directory.mkdir(parents=True)
+            (directory / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "exit_code": exit_code,
+                        "status": "ERROR",
+                        "print_timeout": scenario == "timeout",
+                        "agy_errors": [
+                            {
+                                "codes": {"status": "UNAVAILABLE", "detail": "private diagnostic"},
+                                "retryable": scenario != "nonretryable",
+                                "message": "private diagnostic",
+                            }
+                        ],
+                    }
+                )
+            )
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, args)
+        result = {"status": "ERROR"}
+        if scenario == "invalid_output":
+            result = {
+                "status": "SUCCESS",
+                "conversation_id": session,
+                "structured_output": {"private diagnostic": 1},
+            }
+        (output / "result.json").write_text(json.dumps(result))
+
+    monkeypatch.setattr(driver, "launch", launch)
+    if scenario == "transient":
+        saved, text = driver.run_review_turn(tmp_path, ["review-session"], "")
+        assert saved == session and json.loads(text) == valid
+    else:
+        with pytest.raises((subprocess.CalledProcessError, driver.ReviewResultError)) as failure:
+            driver.run_review_turn(tmp_path, ["review-session"], "")
+        if exit_code:
+            assert failure.value.returncode == exit_code
+    assert len(calls) == expected_calls
+    assert sleeps == ([10] if expected_calls == 2 or scenario == "late_wakeup" else [])
+    log = capsys.readouterr().err
+    assert "private diagnostic" not in log
+    if scenario in {"low_budget", "late_wakeup"}:
+        assert "Insufficient Gemini job time for a second call" in log
+    assert ("diagnostics unavailable" if scenario == "no_summary" else "UNAVAILABLE") in log
+
+
+@pytest.mark.parametrize(
+    ("message", "delays"),
+    [
+        ("error: RPC failed; curl 92 HTTP/2 stream was not closed cleanly", ["5", "15"]),
+        ("fatal: remote error: upload-pack: not our ref", []),
+    ],
+)
+def test_gemini_source_fetch_retries_transport_errors_only(tmp_path, message, delays):
+    root = Path(__file__).resolve().parents[3]
+    job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    step = next(step for step in job["steps"] if step.get("id") == "workspace")
+    shim = """
+git() {
+  if [[ " $* " == *" fetch "* ]]; then
+    echo "$FETCH_ERROR" >&2
+    return 128
+  fi
+  command git "$@"
+}
+sleep() { echo "$1" >> "$RUNNER_TEMP/delays"; }
+"""
+    env = os.environ | {
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "FETCH_ERROR": message,
+        "GITHUB_SERVER_URL": "file:///unused",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "BASE_SHA": "a",
+        "HEAD_SHA": "b",
+    }
+    rc = subprocess.run(["bash", "-c", shim + step["run"]], env=env, capture_output=True, check=False)
+    assert rc.returncode == 128
+    waits = tmp_path / "delays"
+    assert (waits.read_text().splitlines() if waits.exists() else []) == delays
 
 
 def test_gemini_auth_maintenance_runs_without_pr_data(tmp_path):

@@ -17,29 +17,34 @@
 | ------ | ----------------- | --- |
 | Verification level | `PassContext([], VerificationLevel.BASIC)` | Global set/get functions |
 | Pass instruments | `PassContext([VerificationInstrument(...)])` | Global registries |
-| Backend behaviour dispatch | `PassContext::GetBackend()` for registered op rules; `GetBackendHandler()` for remaining behaviour | `if (GetBackendType() == ...)` branches in passes |
+| Backend behaviour dispatch | `PassContext::GetBackend()` for registered op rules and typed extensions, `GetBackendHandler()` for legacy behaviour | `if (GetBackendType() == ...)` branches in passes |
 | Future: logging level | `PassContext(..., log_level=...)` | Global log config |
 
 ### Backend dispatch
 
-Select dtype/scratch rules live with the registered backend operators and are
-queried through `PassContext::GetBackend()`. Other per-backend behaviour
-(codegen target arch, runtime API names, hazard
-workarounds, cross-core layout rules, ...) lives on a `BackendHandler` virtual
-interface. Passes never branch on `BackendType` directly; instead they call:
+The common `Backend` owns the registered op rules and exposes an architecture
+family identifier and typed extension lookup. Passes get the configured target
+through `PassContext::GetBackend()`. Use `PassContext::TryGetBackend()` when
+target selection is optional.
+
+The architecture-specific layer owns extension types and registers immutable
+instances during backend construction. For Ascend, `backend/ascend/` defines
+`AscendTargetSpec` and `AnalyzeAscendKernelAbi()`, which shares hidden kernel
+parameter and runtime-lane decisions between PTO codegen and the Python wrapper.
+Keep architecture-specific types and includes out of the common backend header.
+
+The existing 40 business virtual methods on `BackendHandler` are frozen.
+Keep using the legacy accessor at established call sites and put new behavior
+in registered op rules or in an architecture-specific extension.
 
 ```cpp
 const auto* handler = ir::PassContext::Current()->GetBackendHandler();
 if (handler->RequiresGMPipeBuffer()) { ... }
 ```
 
-Adding a new backend requires:
-
-1. Implement a `Backend` subclass in `src/backend/<arch>/`.
-2. Implement a `BackendHandler` subclass returning the per-arch values.
-3. Override `Backend::GetHandler()` to return the new handler singleton.
-
-No existing pass / codegen needs to change.
+The `check-backend-boundaries` hook enforces the handler freeze and common
+backend include boundary. Update its per-file baseline when removing a
+remaining direct target comparison or `BackendType` reference.
 
 ## How to Add New Pass Config
 

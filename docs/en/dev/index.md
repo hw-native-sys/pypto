@@ -477,7 +477,7 @@ The trusted Gemini driver calls the installed launcher at `~/.local/share/pypto-
 Deploy these commands on the review runner before enabling the workflow:
 
 ```text
-run review-session --model MODEL --effort high --session-volume VOLUME [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
@@ -497,9 +497,35 @@ Pass the trusted `INPUT_DIR/prompt.txt` to `agy -p` with the selected model, eff
 `--output-format json` and `--json-schema /review-schema.json`. Use a trusted workspace configuration
 and opt out of repository-provided instructions, skills and commands. For a saved conversation pass
 the exact UUID. Save native stdout to `RESULTS_DIR/result.json` and keep stderr private. Propagate
-the CLI exit status. The driver validates `SUCCESS`, the conversation ID and `structured_output`;
-only the validated review is uploaded as `response.txt`. CLI failures can retry up to three times.
+the CLI exit status. The driver validates `SUCCESS`, the conversation ID and `structured_output`
+before uploading the review as `response.txt`.
 The original `run review` remains available for standalone diff reviews. The native response format is described in the [Antigravity CLI headless reference](https://antigravity.google/docs/cli/headless/).
+
+CI passes `--print-timeout 20m`. The host allows 21 minutes for that call and the job allows
+50 minutes including checkout and the wait for the shared lock. On failure, the driver reads
+`~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
+and logs the exit status, timeout flag and recognized error codes with their retry flags.
+Each call requires at least 31 minutes left in the job, including 21 minutes for the host and
+10 minutes for result verification, upload retries and cleanup. For an explicitly retryable
+failure, the driver checks the budget before and after a 10-second wait and retries at most once.
+A print timeout ends the review for this run.
+
+The Actions log records when the driver waits for and acquires `ci.lock`, and when each
+host launcher call starts and exits. The exit line includes the status and elapsed time.
+The driver also labels resource reconciliation, PR session preparation, checkpoint reads and
+checkpoint writes. A host command failure shows the stage and exit code even if no call directory exists.
+To include the actual `agy` process times, the host can atomically write `timing.json` alongside
+that call's `summary.json`. Write `agy_started_at` as soon as process start is observed, then
+add `agy_finished_at` on exit. Both fields are UTC timestamps such as `2026-11-30T08:00:00.123456Z`.
+The driver reports each timestamp once, including a start observed while the launcher is still
+running. A cancellation can leave only the last observed stage in the Actions log.
+
+For a private failure snapshot, the host can journal the current turn's step indices, types,
+states and timestamps as they occur. After a failure or cancellation, use the journal and
+observed exit information to record the last completed step, any active tools and the time
+since the last event in `failure.json`. Keep the journal outside the temporary results directory
+so the snapshot can be reconstructed after cleanup. Mark gaps as unknown and omit prompt text,
+tool arguments, output and credentials.
 
 For acceptance, use separate test volumes and fresh containers. Resume the first conversation
 and recall a random value from its previous turn. Start a second PR and check isolation. Verify a

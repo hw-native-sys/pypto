@@ -323,7 +323,7 @@ store。
 **空有效区域。** 任意有效维度为零都表示空区域，与物理分配大小无关。空区域或运行时有效尺寸的
 reshape/reinterpret 描述符使用动态有效维度，并在 `pto.treshape` 后通过 `pto.set_validshape`
 初始化；静态正数有效维度保持静态编码。普通 Tile/Buffer 传输跳过静态空窗口，并保护运行时窗口，
-保留输出身份和未写入区域的数据。Final 阶段 store 保持无条件执行，以清除配对生产者的单元标志；
+保留输出身份和未写入区域的数据。当有效行数或列数静态为零时，`tile.gather_row` 和 INT32 Vec 上的 `tile.assemble` 都保留整个目标 tile 的原值。Final 阶段 store 保持无条件执行，以清除配对生产者的单元标志；
 若要跳过 phased 操作，应在源码中同时保护生产者和 store，且仍须满足后端既有限制。
 
 PTOAS 支持本地分配、TPOP 派生及连续 Subview 派生的描述符

@@ -18,6 +18,10 @@ from pypto.ir.printer import python_print
 from pypto.language.parser import ParserError
 
 
+def test_load_signature():
+    assert list(inspect.signature(pl.reg.load).parameters) == ["tile", "offset", "lanes"]
+
+
 def test_dynamic_active_mask_roundtrip():
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(src: pl.Tile[[64], pl.FP32, pl.MemorySpace.Vec], count: pl.Scalar[pl.INDEX]):

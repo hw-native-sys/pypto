@@ -22,6 +22,7 @@ import re
 
 import pypto
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import ir, passes
 
@@ -53,6 +54,359 @@ _TILE_TPUSH_TO_AIC = ir.get_op("tile.tpush_to_aic").name
 def _expand_raw(program):
     """Run convert_to_ssa, infer_tile_memory_space then expand_mixed_kernel."""
     return passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(program)))
+
+
+@pytest.mark.parametrize("column", [32, 16])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("distributed", [False, True])
+def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
+    """A loop carries the output handle across the split, not the Cube computation (#3511)."""
+
+    @pl.inline
+    def write_half(data, half, y):
+        chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+        y = pl.store(chunk, [half * 16, column], y)
+        return y
+
+    @pl.inline
+    def write_quarters(data, half, y):
+        for quarter in pl.range(2):
+            row = half * 16 + quarter * 8
+            chunk = pl.tile.slice(data, [8, 32], [row, 0])
+            y = pl.store(chunk, [row, column], y)
+        return y
+
+    write = write_quarters if nested else write_half
+
+    @pl.inline
+    def compute(x, w, y):
+        lhs_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs_mat = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(rhs_mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        # The 64-column accumulator stores only columns [0, 32). Even with a
+        # dynamic row, column 32 separates the writes and column 16 overlaps.
+        prefix = pl.set_validshape(acc, 32, 32)
+        y = pl.store(prefix, [0, 0], y)
+        tail = pl.tile.slice(acc, [32, 32], [0, 32])
+        data = pl.move(tail, target_memory=pl.Mem.Vec)
+        for half in pl.range(2):
+            y = write(data, half, y)
+        return y
+
+    if distributed:
+
+        @pl.program
+        class Distributed:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[32, 64], pl.BF16],
+                w: pl.Tensor[[64, 64], pl.BF16],
+                y: pl.Out[pld.DistributedTensor[[32, 64], pl.BF16]],
+            ) -> pld.DistributedTensor[[32, 64], pl.BF16]:
+                return compute(x, w, y)
+
+        before = Distributed
+    else:
+
+        @pl.program
+        class Local:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[32, 64], pl.BF16],
+                w: pl.Tensor[[64, 64], pl.BF16],
+                y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            ) -> pl.Tensor[[32, 64], pl.BF16]:
+                return compute(x, w, y)
+
+        before = Local
+
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(before)
+        return
+
+    output = "pld.DistributedTensor[[32, 64], pl.BF16]" if distributed else "pl.Tensor[[32, 64], pl.BF16]"
+    params = f"x: pl.Tensor[[32, 64], pl.BF16], w: pl.Tensor[[64, 64], pl.BF16], y: pl.Out[{output}]"
+    if nested:
+        writes = """
+            for quarter, (inner,) in pl.range(2, init_values=(outer,)):
+                row = half * 16 + quarter * 8
+                chunk = pl.tile.slice(data, [8, 32], [row, 0])
+                stored = pl.store(chunk, [row, 32], inner)
+                block = pl.yield_(stored)
+            updated = block"""
+    else:
+        writes = """
+            chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 32], outer)
+            updated = stored"""
+
+    expected = pl.parse_program(f"""
+import pypto.language.distributed as pld
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        buf = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+        pl.system.aic_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
+        lm = pl.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rm = pl.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        lhs = pl.move(lm, target_memory=pl.Mem.Left)
+        rhs = pl.move(rm, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        prefix = pl.set_validshape(acc, 32, 32)
+        written = pl.store(prefix, [0, 0], y)
+        tail = pl.tile.slice(acc, [32, 32], [0, 32])
+        pl.tpush_to_aiv(tail, split=0)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        buf = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=8192, base=-1)
+        pl.system.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
+        data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec,
+                      pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)] = (
+            pl.tpop_from_aic(split=0)
+        )
+        for half, (outer,) in pl.range(2, init_values=(y,)):{writes}
+            result = pl.yield_(updated)
+        pl.system.tfree_to_aic(data)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, w, y)
+        self.main_aiv(x, w, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
+
+
+@pytest.mark.parametrize(
+    ("earlier_tile", "earlier_column", "cube_dest", "loop_seed", "supported"),
+    [
+        ("vec", 32, "y", "written", True),
+        ("vec", 0, "y", "written", False),
+        # Two tensor copies preserve the handle returned by the Cube store.
+        ("vec", 32, "y", "alias", True),
+        ("vec", 0, "y", "alias", False),
+        ("vec", 32, "prior", "written", False),
+        ("cube", 32, "y", "written", False),
+        # Same allocation, different SSA seed. The loop already uses the parameter.
+        ("cube", 32, "y", "y", True),
+        ("cube", 32, "y", "original_copy", True),
+    ],
+)
+def test_output_loop_seed_after_an_earlier_store(
+    earlier_tile, earlier_column, cube_dest, loop_seed, supported
+):
+    """An earlier write must neither hide the Cube seed nor be replayed on the other core."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[32, 32], pl.BF16],
+             y: pl.Out[pl.Tensor[[32, 96], pl.BF16]]) -> pl.Tensor[[32, 96], pl.BF16]:
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        cube = pl.matmul(lhs, rhs)
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        prior = pl.store({earlier_tile}, [0, {earlier_column}], y)
+        written = pl.store(cube, [0, 0], {cube_dest})
+        original_copy = y
+        copied = written
+        alias = copied
+        for half in pl.range(2):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            {loop_seed} = pl.store(chunk, [half * 16, 64], {loop_seed})
+        return {loop_seed}
+""")
+    if not supported:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(before)
+        return
+
+    output = "pl.Tensor[[32, 96], pl.BF16]"
+    params = f"x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[{output}]"
+    prior_cube = "prior = pl.store(cube, [0, 32], y)" if earlier_tile == "cube" else ""
+    prior_vec = "prior = pl.store(vec, [0, 32], y)" if earlier_tile == "vec" else ""
+    aliases = {"alias": "copied = y\n        alias = copied", "original_copy": "original_copy = y"}
+    seed = loop_seed if loop_seed in aliases else "y"
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        cube = pl.matmul(lhs, rhs)
+        {prior_cube}
+        written = pl.store(cube, [0, 0], y)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        {prior_vec}
+        {aliases.get(loop_seed, "")}
+        for half, (carry,) in pl.range(2, init_values=({seed},)):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 64], carry)
+            result = pl.yield_(stored)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, y)
+        self.main_aiv(x, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
+
+
+@pytest.mark.parametrize("column", [32, 16])
+def test_cube_store_seed_passes_through_loop_result(column):
+    """A dynamic loop can return the same output handle after zero or more iterations."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            for i, (handle,) in pl.range(count, init_values=(written,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                passed = pl.yield_(selected)
+            for half in pl.range(2):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                passed = pl.store(chunk, [half * 16, column], passed)
+            return passed
+
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main_aic(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            for i, (handle,) in pl.range(count, init_values=(written,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                _passed = pl.yield_(selected)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def main_aiv(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+            for i, (handle,) in pl.range(count, init_values=(y,)):
+                if i < 2:
+                    selected = pl.yield_(handle)
+                else:
+                    alias = handle
+                    selected = pl.yield_(alias)
+                passed = pl.yield_(selected)
+            for half, (dest,) in pl.range(2, init_values=(passed,)):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                stored = pl.store(chunk, [half * 16, 32], dest)
+                result = pl.yield_(stored)
+            return result
+
+        @pl.function(type=pl.FunctionType.Group)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            count: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            self.main_aic(x, y, count)
+            self.main_aiv(x, y, count)
+            return y
+
+    ir.assert_structural_equal(_expand_raw(Before), Expected)
+
+
+def test_cube_read_of_inout_before_vector_output_loop():
+    """The Cube read touches the vector write region, so write disjointness alone is insufficient."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, y: pl.InOut[pl.Tensor[[32, 64], pl.BF16]]) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(y, [0, 32], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            y = pl.store(product, [0, 0], y)
+            data = pl.move(product, target_memory=pl.Mem.Vec)
+            for half in pl.range(2):
+                chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
+                y = pl.store(chunk, [half * 16, 32], y)
+            return y
+
+    with pytest.raises(ValueError, match="Cube read.*output loop"):
+        _expand_raw(Before)
+
+
+@pytest.mark.parametrize("column", [32, 16])
+def test_cube_store_in_tuple_loop_initializer(column):
+    """An unproven output handle must not pull a missing Cube store back into AIV."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]
+        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            product = pl.matmul(lhs, rhs)
+            written = pl.store(product, [0, 0], y)
+            vec = pl.move(product, target_memory=pl.Mem.Vec)
+            for half, (dest,) in pl.range(2, init_values=((written, y)[0],)):
+                chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+                stored = pl.store(chunk, [half * 16, column], dest)
+                result = pl.yield_(stored)
+            return result
+
+    with pytest.raises(ValueError, match="Cube store.*AIV loop initializer"):
+        _expand_raw(Before)
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():

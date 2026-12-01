@@ -224,7 +224,7 @@ be positive and no larger than the corresponding window dimension; zero-valid
 windows are not supported. Full-width
 `UINT8[N,32]` byte windows of a storage root are the static special case. `buffer.reshape` preserves the exact physical byte count and accepts
 static dense row-major rank-2 Vec FP16, BF16, FP32, INT16, INT32, UINT8 and UINT32 descriptors, with physical
-rows aligned to 32 bytes. In Mat, Left, Right and Acc it only relabels one
+rows aligned to 32 bytes. Both source and result must have positive static valid extents. In Mat, Left, Right and Acc it only relabels one
 whole fractal window in the same space (for example NZ to ZN) with the same
 element type, byte count and static valid extents. Both operations declare `Alias(0)`, no data access, and
 source-metadata read. They neither allocate storage nor initialize data.

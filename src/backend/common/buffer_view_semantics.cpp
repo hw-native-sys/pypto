@@ -64,7 +64,7 @@ ir::BufferTypePtr StaticViewDescriptor(const ir::TypePtr& type, const std::strin
         bytes.has_value())
       << name << " requires dense rank-2 row-major Vec FP16/BF16/FP32/INT16/INT32/UINT8/UINT32 descriptors";
   for (const auto extent : buffer->valid_shape_) {
-    CHECK(extent >= 0) << name << " requires static valid extents";
+    CHECK(extent > 0) << name << " requires static valid extents greater than zero";
   }
   const auto row_bytes = *bytes / static_cast<uint64_t>(buffer->shape_[0]);
   CHECK(row_bytes % 32 == 0) << name << " requires physical rows aligned to 32 bytes";
@@ -85,7 +85,8 @@ void ValidateMatrixReshape(const ir::BufferTypePtr& source, const ir::BufferType
       << "buffer.reshape requires equal physical byte sizes";
   for (const auto& type : {source, destination}) {
     for (const auto extent : type->valid_shape_) {
-      CHECK(extent >= 0) << "buffer.reshape of a matrix-space buffer requires static valid extents";
+      CHECK(extent > 0)
+          << "buffer.reshape of a matrix-space buffer requires static valid extents greater than zero";
     }
   }
 }
