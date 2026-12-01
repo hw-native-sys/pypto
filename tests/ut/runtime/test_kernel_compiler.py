@@ -1352,15 +1352,16 @@ def test_reg_spill_policy_flags(compiler_module, monkeypatch, tmp_path, platform
     helper = tmp_path / "helper.pto"
     helper.write_text(f"// pypto.reg_spill: {policy}\nmodule {{}}")
     commands = []
+    monkeypatch.setattr(compiler_module._vpto, "device_object_aliases", lambda _: ())
 
-    def run(cmd, output, label):
+    def run(cmd, output, label, **kwargs):
         commands.append(cmd)
         output.write_text("define void @helper() { ret void }")
         return b"object"
 
     monkeypatch.setattr(compiler, "_run", run)
     compiler._compile_vpto_helpers((str(helper),), tmp_path)
-    assert ("--cce-disable-vf-stack-reserved-ubuf" in commands[1]) is guard
+    assert ("--Xbisheng=--cce-disable-vf-stack-reserved-ubuf" in commands[0]) is guard
 
 
 @pytest.mark.parametrize(
@@ -1379,10 +1380,8 @@ def test_reg_spill_preserves_original_compiler_error(compiler_module, monkeypatc
     helper.write_text("// pypto.reg_spill: deny\nmodule {}")
     original_error = RuntimeError(diagnostic)
 
-    def run(cmd, output, label):
-        if cmd[0] == "ptoas":
-            output.write_text("define void @helper() { ret void }")
-            return b"llvm"
+    def run(cmd, output, label, **kwargs):
+        assert cmd[0] == "ptoas"
         raise original_error
 
     monkeypatch.setattr(compiler, "_run", run)

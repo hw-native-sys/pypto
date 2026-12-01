@@ -23,7 +23,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.compile_profiling import StageRecord
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
-from pypto.runtime._vpto import PTOAS_FLAGS
+from pypto.runtime._vpto import LLVM_IR_FLAG, PTOAS_FLAGS
 
 SPAN = ir.Span("register_kernel.py", 10, 1, 10, 60)
 
@@ -1721,6 +1721,8 @@ def empty_squeeze():
     assert source.count("pto.init_align") == source.count("pto.vstar") == 1
     assert "pto.vstur" not in source
     compile_review_pto(source, tmp_path)
+
+
 @pytest.mark.parametrize("allowed", [False, True])
 def test_reg_spill_policy_only_stamps_vf_helpers(tmp_path, monkeypatch, allowed):
     def helper(kind):
@@ -1733,10 +1735,11 @@ def test_reg_spill_policy_only_stamps_vf_helpers(tmp_path, monkeypatch, allowed)
             caller_parameter_types=[],
             parameter_effects=[],
             parameter_indices=[],
+            capture_base_indices=[],
             capture_byte_offsets=[],
         )
 
-    monkeypatch.setattr(pto_backend, "_emit_single_function_output", lambda *args: None)
+    monkeypatch.setattr(pto_backend, "_emit_single_function_output", lambda *args, **kwargs: None)
     unit = pto_backend._CodegenUnit(
         name="mixed",
         pto_code="",
@@ -1786,7 +1789,7 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
     assert "pto.vmi.vadd" in helper.source
     assert "pto.vmi.vstore" in helper.source
 
-    monkeypatch.setattr(pto_backend, "_emit_single_function_output", lambda *args: None)
+    monkeypatch.setattr(pto_backend, "_emit_single_function_output", lambda *args, **kwargs: None)
     unit = pto_backend._CodegenUnit(
         name="register_kernel",
         pto_code=bundle.caller_source,
@@ -1809,11 +1812,10 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
         helper_path = tmp_path / f"{helper.symbol}.pto"
         helper_path.write_text(source)
         llvm_path = helper_path.with_suffix(".ll")
-        # Production exports LLVM through PTOAS; the spill guard is applied
-        # by the subsequent Bisheng invocation, not this lowering stage.
+        # Check that PTOAS can lower the stamped source to LLVM.
         assert compiler is not None
         lowered = subprocess.run(
-            [compiler, str(helper_path), *PTOAS_FLAGS, "-o", str(llvm_path)],
+            [compiler, str(helper_path), *PTOAS_FLAGS, LLVM_IR_FLAG, "-o", str(llvm_path)],
             capture_output=True,
             text=True,
             timeout=120,
