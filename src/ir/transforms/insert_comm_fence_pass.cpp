@@ -14,15 +14,17 @@
  * @brief Insert the ptoas data-before-signal memory markers around cross-rank
  *        publish (`pld.system.notify`) and consume (`pld.system.wait`) points.
  *
- * Emit explicit data-before-signal fences and cache maintenance for the
- * publish and consume sides of the protocol:
+ * The latest PTOAS enforces a two-sided contract in its `pto-memory-consistency`
+ * pass and pushes the markers onto the compiler. Verified empirically on ptoas
+ * 0.50, the contract reduces to exactly two purely-local rules — the *notify*
+ * itself needs nothing:
  *
  *   - Publish side: each publishing GM write requires a `pto.cmo.cacheinvalid`
- *     of the written region **immediately followed by** a
- *     `pto.fence.barrier_all #pto.fence_scope<gm>`. Any later `pto.comm.tnotify`
- *     that releases that data is satisfied by this fence — including a notify in a
- *     different loop; the fence does *not* need to sit next to the notify. A pure
- *     barrier notify (no data at all) needs nothing.
+ *     of the written region (except direct UB-to-GM `remote_store`) **immediately
+ *     followed by** a `pto.fence.barrier_all #pto.fence_scope<gm>`. Any later
+ *     `pto.comm.tnotify` that releases that data is satisfied by this fence —
+ *     including a notify in a different loop; the fence does *not* need to sit
+ *     next to the notify. A pure barrier notify (no data at all) needs nothing.
  *   - Consume side: a cacheable GM load after `pto.comm.twait` / a successful
  *     `pto.comm.ttest` requires a `pto.cmo.cacheinvalid all #pto.address_space<gm>`
  *     first (so the reader sees the peer's fresh write).
@@ -37,13 +39,8 @@
  *     into a local destination): a whole-tensor region `system.cacheinvalid` of
  *     the written region followed **immediately** by a GM `system.fence`.
  *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
- *     `system.fence`. `remote_store` is a direct UB-to-GM `pto.tstore` that
- *     bypasses the producer scalar data cache, so the GM release fence alone
- *     orders visibility before `notify`. `put` still emits a peer-region
- *     `pto.cmo.cacheinvalid` in codegen as a WORKAROUND (see
- *     pto_ops_distributed.cpp) because the peer offset is not yet expressible in
- *     the IR. In both cases, the GM release fence is always an explicit
- *     `system.fence` op inserted here — codegen must not embed it.
+ *     `system.fence`. Direct `remote_store` bypasses the scalar data cache.
+ *     `put` codegen emits the cache invalidation at the peer address.
  *   - after each **wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
  *     communication acquire. PTOAS may omit a marked CMO if scalar GM cache
  *     maintenance is unnecessary. Batched:
@@ -59,7 +56,7 @@
  *   remote_store; notify         -> remote_store; fence; notify
  *   put; notify                  -> put; [cacheinvalid(peer)]; fence; notify
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
- *   wait; read                   -> wait; cacheinvalid(); read
+ *   wait; read                   -> wait; cacheinvalid(comm_acquire=True); read
  *
  * The region cacheinvalid covers the whole target tensor (full shape at zero
  * offsets), reusing the tensor type's dim exprs; narrowing to the precise written
@@ -159,13 +156,7 @@ ExprPtr PublishingWriteTarget(const CallPtr& call) {
   return nullptr;  // remote_store / put -> remote write, see IsRemoteWrite
 }
 
-// True if `call` is a remote publishing write (`remote_store` / `put`). Its data
-// lands at a peer-offset GM address (`local_ptr + delems(peer)`). For
-// `remote_store` (direct UB-to-GM `pto.tstore`), no producer-side scalar cache
-// invalidation is needed; `put` codegen still emits its peer-region
-// `pto.cmo.cacheinvalid` directly. In both cases, the GM release **fence** IS
-// inserted here as an explicit `system.fence`, uniformly with local writes
-// (codegen must not embed the fence).
+// Remote writes use a peer-offset GM address. The pass inserts their release fence.
 bool IsRemoteWrite(const CallPtr& call) {
   if (!call || !call->op_) return false;
   return IsOp(call, "pld.tile.remote_store") || IsOp(call, "pld.tile.put") || IsOp(call, "pld.tensor.put");
@@ -273,10 +264,10 @@ StmtPtr MakeCommAcquire(const Span& span) {
 }
 
 // Structural traversal: emit `cacheinvalid; fence` after every publishing write
-// and `cacheinvalid()` after every wait. No control-flow state is needed — both
-// rules are purely local — so if/for/while bodies are visited normally; the only
-// special handling is wrapping a bare single-statement body (a write/wait that is
-// the sole body of an if/for without an enclosing SeqStmts).
+// and `cacheinvalid(comm_acquire=True)` after every wait. No control-flow state
+// is needed — both rules are purely local — so if/for/while bodies are visited
+// normally; the only special handling is wrapping a bare single-statement body
+// (a write/wait that is the sole body of an if/for without an enclosing SeqStmts).
 class InsertCommMarkers : public IRMutator {
  public:
   explicit InsertCommMarkers(ProgramPtr program) : program_(std::move(program)) {}

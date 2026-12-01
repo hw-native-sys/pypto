@@ -2,11 +2,15 @@
 
 ## Overview
 
-`InsertCommFence` emits the GM fences and cache maintenance for both sides of
-a cross-rank data-before-signal handshake.
+`InsertCommFence` implements the *data-before-signal* memory-consistency contract
+the latest PTOAS defines in its `pto-memory-consistency` pass and pushes onto the
+compiler. "Pushes onto the compiler" is literal: ptoas requires the markers but
+does not check for them, so satisfying the contract is entirely this pass's job
+(see [ptoas does not gate this](#ptoas-does-not-gate-this--the-markers-are-the-compilers-obligation)).
+The contract is **two-sided**:
 
 - **Publish side.** A `pto.comm.tnotify` requires an explicit
-  `pto.fence.barrier_all #pto.fence_scope<gm>` after the matching
+  `pto.fence.barrier_all #pto.fence_scope<gm>` after any matching
   `pto.cmo.cacheinvalid` release marker and before the signal — a cross-rank write
   must be visible to the peer before the notify that signals it.
 - **Consume side.** A cacheable GM load after `pto.comm.twait` (or a successful
@@ -26,11 +30,9 @@ distinguished by arity:
 | Region | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-The pass tags generated wait acquires as `system.cacheinvalid(comm_acquire=True)`.
-PTO codegen emits `{pto.comm_acquire}` on the whole-cache CMO. An assembler that
-supports this attribute may omit the CMO when it proves scalar GM cache
-maintenance is unnecessary. Other assemblers emit the whole-cache operation.
-Explicit cache maintenance and opaque-write release markers are untagged.
+Generated wait acquires use `system.cacheinvalid(comm_acquire=True)`. Codegen
+adds `{pto.comm_acquire}`, which lets PTOAS omit the CMO when it proves scalar
+GM cache maintenance is unnecessary. Explicit and release markers remain untagged.
 
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
@@ -46,7 +48,7 @@ rules** — the *notify* itself needs no marker. A single structural traversal
   whole-tensor **region** `system.cacheinvalid` of the written target,
   **immediately followed by a `system.fence`**;
 - **after each remote publishing write** — `remote_store` / `put`: only a
-  `system.fence` (see the note below on where its cacheinvalid comes from);
+  `system.fence` (see below for `put`'s cacheinvalid);
 - **after each opaque publishing write** — a `Submit`, or a call to an
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
@@ -68,10 +70,9 @@ rules** — the *notify* itself needs no marker. A single structural traversal
 - **notify** — nothing.
 
 A region `system.cacheinvalid(target)` addresses `target`'s **local** base, which
-is correct for a local-window store. The **remote** writes `remote_store` / `put`
-write to a **peer-offset** GM address (`local_ptr + delems(peer)`) that the local
-target view does not address — a local-target cacheinvalid would clean the wrong
-line. The peer offset is only known during codegen (`EmitCommRemoteView`) and is
+is correct for a local-window store. The remote `put` writes to a **peer-offset**
+GM address (`local_ptr + delems(peer)`) outside the local target view.
+The peer offset is only known during codegen (`EmitCommRemoteView`) and is
 **not yet expressible in the IR**, so the peer-region `pto.cmo.cacheinvalid
 <peer_view> single_cache_line` is emitted by the op's codegen as a **workaround**.
 The GM release **fence**, however, is always an explicit `system.fence` op inserted
@@ -167,7 +168,7 @@ this pass sees is exactly what codegen lowers.
 | `tensor.write` into a window-bound `DistributedTensorType` (scalar write, kept unconverted by `ConvertTensorToTileOps`) | pass (local region, dst arg 0) | pass |
 | `pld.tile.get` / `pld.tensor.get` into a window-bound `DistributedTensorType` destination | pass (local region, dst arg 0) | pass |
 | `pld.tile.remote_store` (direct UB-to-GM peer `TSTORE`) | none (bypasses scalar D-cache) | **pass** |
-| `pld.tile.put` / `pld.tensor.put` (peer-offset DMA write) | **codegen** (peer region — IR workaround) | **pass** |
+| `pld.tile.put` / `pld.tensor.put` (peer-offset DMA write) | **codegen** (peer region) | **pass** |
 | `Submit`, or a call to an unregistered user function (no single addressable region) | pass (whole-GM, no args) | pass |
 
 A `remote_load` (result is a tile, no GM write) and a `tile.store` / `tensor.write`
@@ -184,7 +185,7 @@ wait-loop):
 
 - at each **local publishing write**, append `region cacheinvalid; fence`;
 - at each **remote publishing write** (`remote_store` / `put`), append `fence`
-  only (the peer-region cacheinvalid is codegen's — see below);
+  only (`put` gets its peer-region cacheinvalid in codegen);
 - at each **wait**, append `cacheinvalid()` — **batched**: a pure wait-loop shares
   ONE whole-GM `cacheinvalid()` after the loop, and a run of consecutive waits
   shares ONE after the run. No memory access occurs between the waits, so an
@@ -214,15 +215,12 @@ recognized and **not duplicated**, so the pass is idempotent.
 
 ## Codegen interaction
 
-`remote_store` lowers directly to a UB-to-GM `pto.tstore` bypassing the producer
-scalar data cache, so its codegen emits neither an extra `pto.barrier <PIPE_ALL>`
-nor a producer-side `pto.cmo.cacheinvalid`; the GM release fence inserted by this
-pass orders visibility before `pto.comm.tnotify`. `put` codegen still emits its
-peer-region `pto.cmo.cacheinvalid <peer_view>` right after the transfer (the peer
-offset is only known there and is not yet expressible in the IR — a
-**workaround**; the pass supplies the paired GM fence as a `system.fence` op, so
-it does *not* emit the fence here). `put` additionally keeps a tail `pto.barrier <PIPE_ALL>` **between**
-the TPUT and its cacheinvalid: TPUT is a DMA, and the GM fence orders memory but
+`remote_store` emits a direct UB-to-GM `pto.tstore` that bypasses the scalar
+data cache. The pass supplies its GM release fence.
+
+`put` codegen emits the peer-region `pto.cmo.cacheinvalid <peer_view>`.
+It keeps a tail `pto.barrier <PIPE_ALL>` **between** the TPUT and its
+cacheinvalid: TPUT is a DMA, and the GM fence orders memory but
 does not drain the MTE pipe that issued the DMA, so without this barrier the
 following notify can fire before the (possibly atomic) TPUT has landed at the peer
 — `test_l3_put` atomic-add / subregion flake on device without it, and
@@ -230,7 +228,7 @@ device-testing shows an MTE3-scoped barrier is not enough (only `PIPE_ALL` is
 stable). A PTOAS#872 workaround; remove once PTOAS drains the tput itself. The
 TPUT/TGET **pre** barriers and the TGET **tail** barrier are likewise kept.
 
-**Follow-up:** the peer-region cacheinvalid for remote writes is the one marker
+**Follow-up:** the peer-region cacheinvalid for `put` is the one marker
 still emitted in codegen rather than as an IR op, because the peer address
 (`local_ptr + delems(peer)`) has no IR representation yet. A first-class IR form
 would let InsertCommFence own the complete remote-write marker (cacheinvalid +

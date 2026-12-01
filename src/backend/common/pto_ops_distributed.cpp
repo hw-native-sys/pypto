@@ -478,12 +478,8 @@ static std::string MakeRemoteStoreCodegenPTO(const CallPtr& op, codegen::Codegen
   }
   codegen.Emit(tstore_line.str());
 
-  // Direct UB-to-GM tile stores bypass the producer scalar data cache, and
-  // InsertCommFence emits the paired GM release fence (`pto.fence.barrier_all
-  // #pto.fence_scope<gm>`) immediately after this op (lowering on A3 to
-  // `pipe_barrier(PIPE_ALL); dsb(DSB_DDR);` before `pto.comm.tnotify`), while
-  // PTOAS sync insertion orders subsequent UB reuse. Do not emit an extra
-  // `pto.barrier <PIPE_ALL>` or producer-side `pto.cmo.cacheinvalid` here.
+  // Direct UB-to-GM TSTORE bypasses the scalar D-cache.
+  // InsertCommFence inserts the GM release fence.
   return "";
 }
 

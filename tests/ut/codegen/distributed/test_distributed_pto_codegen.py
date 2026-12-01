@@ -1203,20 +1203,20 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert "#pto<notify_op atomic_add>" in mlir_add
 
 
-def test_remote_store_cacheinvalid_fence_before_releasing_notify():
-    """Publish the 96 KiB source tile via direct TSTORE + GM fence before signalling."""
+def test_remote_store_release_and_wait_acquire():
+    """Order the direct peer store before notify and acquire after wait."""
 
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            inp: pl.Tensor[[6, 4096], pl.FP32],
-            dst: pld.DistributedTensor[[6, 4096], pl.FP32],
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            dst: pld.DistributedTensor[[1, 32], pl.FP32],
             signal: pld.DistributedTensor[[16, 16], pl.INT32],
             peer: pl.Scalar[pl.INT32],
         ):
-            local = pl.load(inp, [0, 0], [6, 4096])
+            local = pl.load(inp, [0, 0], [1, 32])
             pld.tile.remote_store(local, target=dst, peer=peer, offsets=[0, 0])
             pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
             pld.system.wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
@@ -1227,13 +1227,11 @@ def test_remote_store_cacheinvalid_fence_before_releasing_notify():
     assert len(stores) == 1
     (store_idx,) = stores
     assert "pto.comm.tput" not in mlir
-    assert "!pto.partition_tensor_view<6x4096xf32>" in lines[store_idx]
+    assert "!pto.partition_tensor_view<1x32xf32>" in lines[store_idx]
     fence_idx = next(i for i, line in enumerate(lines) if "pto.fence.barrier_all" in line)
     tnotify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
     assert store_idx < fence_idx < tnotify_idx
     assert "#pto.fence_scope<gm>" in lines[fence_idx], lines[fence_idx]
-    # Direct UB-to-GM TSTORE relies on the GM release fence directly without an
-    # extra PIPE_ALL barrier or producer-side single_cache_line CMO.
     between = "\n".join(lines[store_idx + 1 : fence_idx])
     assert "pto.barrier <PIPE_ALL>" not in between, between
     assert "single_cache_line" not in mlir, mlir

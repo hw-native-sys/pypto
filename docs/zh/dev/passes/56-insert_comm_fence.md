@@ -2,10 +2,12 @@
 
 ## 概述
 
-`InsertCommFence` 为跨 rank 的先数据后信号协议在发布端和消费端生成 GM fence
-与缓存维护操作。
+`InsertCommFence` 实现最新 PTOAS 在其 `pto-memory-consistency` pass 中定义、并下放给
+编译器的 *data-before-signal* 内存一致性契约。「下放给编译器」是字面意思：ptoas 要求这些
+标记，但**不检查**它们是否存在，因此满足契约完全是本 pass 的职责
+（见 [ptoas 不做守门](#ptoas-不做守门--插标记是编译器的义务)）。该契约是**双向**的：
 
-- **发布侧。** `pto.comm.tnotify` 要求在其匹配的 `pto.cmo.cacheinvalid` 释放标记之后、
+- **发布侧。** `pto.comm.tnotify` 要求在所需的 `pto.cmo.cacheinvalid` 释放标记之后、
   信号之前，显式插入一条 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 跨 rank 的写
   必须在释放它的 notify 之前对 peer 可见。
 - **消费侧。** `pto.comm.twait`（或成功的 `pto.comm.ttest`）之后的可缓存 GM load 之前，
@@ -23,10 +25,9 @@
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-本 pass 用 `system.cacheinvalid(comm_acquire=True)` 标记生成的 wait acquire。
-PTO codegen 在整缓存 CMO 上生成 `{pto.comm_acquire}`。支持该属性的汇编器若能证明
-无需维护标量 GM 缓存，即可省略这条 CMO。其他汇编器照常发出整缓存操作。
-显式缓存维护和不透明发布写的 release 标记不带此属性。
+生成的 wait 获取标记使用 `system.cacheinvalid(comm_acquire=True)`。Codegen 添加
+`{pto.comm_acquire}`，让 PTOAS 在证明无需维护标量 GM 缓存时省略该 CMO。
+显式缓存维护和释放标记不带此属性。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
@@ -39,8 +40,8 @@ PTO codegen 在整缓存 CMO 上生成 `{pto.comm_acquire}`。支持该属性的
 - **每个本地发布写之后** —— 写入 window-bound 目标的 `tile.store` 或 `tensor.write`，
   或写入 window-bound 本地目标的 `get`：一条覆盖整张量的**区域** `system.cacheinvalid`，
   **紧跟一条 `system.fence`**；
-- **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`（其 peer 区域
-  cacheinvalid 由 codegen 发,见下）；
+- **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`（`put` 的
+  peer 区域 cacheinvalid 见下）；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
 - **每个 wait 之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
@@ -56,7 +57,7 @@ PTO codegen 在整缓存 CMO 上生成 `{pto.comm_acquire}`。支持该属性的
 - **notify** —— 什么都不插。
 
 区域 `system.cacheinvalid(target)` 寻址的是 `target` 的**本地** base，这对本地窗口写是对的。
-但**远端写** `remote_store` / `put` 写到的是 **peer 偏移** GM 地址（`local_ptr +
+远端 `put` 写到的是 **peer 偏移** GM 地址（`local_ptr +
 delems(peer)`），本地 target view 寻址不到。peer 偏移只有在 codegen 里才知道
 （`EmitCommRemoteView`）、**目前无法在 IR 上表示**，所以那条 peer 区域
 `pto.cmo.cacheinvalid <peer_view> single_cache_line` 是 codegen 发的**规避手段**;而配对的 GM
@@ -138,7 +139,7 @@ codegen 最终降级的 IR。
 | 写入 window-bound `DistributedTensorType` 的 `tensor.write`（标量写,`ConvertTensorToTileOps` 有意不转换它） | pass（本地区域,dst arg 0） | pass |
 | 目标为 window-bound `DistributedTensorType` 的 `pld.tile.get` / `pld.tensor.get` | pass（本地区域,dst arg 0） | pass |
 | `pld.tile.remote_store`（UB 到 GM 的直接 peer `TSTORE`） | 无（绕过标量 D-cache） | **pass** |
-| `pld.tile.put` / `pld.tensor.put`（peer 偏移 DMA 写） | **codegen**（peer 区域,IR 规避） | **pass** |
+| `pld.tile.put` / `pld.tensor.put`（peer 偏移 DMA 写） | **codegen**（peer 区域） | **pass** |
 | `Submit`,或对未注册用户函数的调用（没有单一可寻址区域） | pass（全 GM,无参） | pass |
 
 `remote_load`（结果是 tile、不写 GM），以及目标是普通 `Tensor` 而非 window-bound
@@ -151,7 +152,7 @@ codegen 最终降级的 IR。
 的循环不算纯 wait 循环）的 body 时抑制逐 wait 的 invalidate：
 
 - 每个**本地发布写**处追加 `region cacheinvalid; fence`；
-- 每个**远端发布写**（`remote_store` / `put`）处只追加 `fence`（peer 区域 cacheinvalid 由 codegen 发,见下）；
+- 每个**远端发布写**（`remote_store` / `put`）处只追加 `fence`（`put` 的 peer 区域 cacheinvalid 由 codegen 发）；
 - 每个 **wait** 处追加 `cacheinvalid()` —— **批量**：纯 wait 循环在循环后共享一条全 GM
   `cacheinvalid()`，连续 wait 序列在序列后共享一条。wait 之间没有内存访问，因此最后一次 wait
   之后 invalidate 等价于每次 wait 之后都 invalidate —— 在 mesh composite 中每个屏障代际的
@@ -175,18 +176,17 @@ cacheinvalid，都会被识别且**不重复插入**，故本 pass 幂等。
 
 ## 与 Codegen 的关系
 
-`remote_store` 直接降级为绕过发布端标量数据缓存的 UB→GM `pto.tstore`，因此其 codegen
-既不发额外的 `pto.barrier <PIPE_ALL>`，也不发发布侧 `pto.cmo.cacheinvalid`，由本 pass
-插入的 GM release fence 直接保证 `pto.comm.tnotify` 之前的数据可见性。`put` 的 codegen
-仍在传输之后发一条 peer 区域 `pto.cmo.cacheinvalid <peer_view>`（peer 偏移只有在这里才知道、且**目前无法在 IR 上表示** ——
-一种**规避手段**;配对的 GM fence 由本 pass 以 `system.fence` op 提供,所以这里**不**发 fence）。
+`remote_store` 生成直接从 UB 写入 GM 的 `pto.tstore`，绕过标量数据缓存。GM 释放 fence
+由本 pass 插入。
+
+`put` 的 codegen 生成 peer 区域的 `pto.cmo.cacheinvalid <peer_view>`。
 `put` 额外在 TPUT 与其 cacheinvalid **之间**保留一条尾部 `pto.barrier <PIPE_ALL>`：TPUT 是 DMA，
 GM fence 只排序内存、并不 drain 发起 DMA 的 MTE 管线，缺这条 barrier 时后面的 notify 可能在
 （原子）TPUT 真正落到 peer 之前就发出 —— `test_l3_put` 的 atomic-add / 子区域用例在真机上会
 flaky；且实测 MTE3 级 barrier 不够(只有 `PIPE_ALL` 稳)。PTOAS#872 的 workaround,待 PTOAS 自行
 drain tput 后移除。TPUT/TGET 的**前置**屏障与 TGET 的**尾部**屏障同样保留不动。
 
-**后续:** 远端写的 peer 区域 cacheinvalid 是唯一还留在 codegen(而非 IR op)的标记,因为 peer
+**后续:** `put` 的 peer 区域 cacheinvalid 是唯一还留在 codegen(而非 IR op)的标记,因为 peer
 地址(`local_ptr + delems(peer)`)暂无 IR 表达。有了一等的 IR 表达后,InsertCommFence 就能像本地写
 那样拥有远端写的完整标记(cacheinvalid + fence)。
 
