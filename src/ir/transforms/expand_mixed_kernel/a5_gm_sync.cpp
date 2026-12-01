@@ -12,20 +12,30 @@
 #include "src/ir/transforms/expand_mixed_kernel/a5_gm_sync.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/core_affinity_kind.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::ir::expand_mixed_kernel {
 namespace {
@@ -106,8 +116,9 @@ bool HasDisjointOutputStores(const GmAccessPhase& phase, const Var* origin) {
     const auto& view = *tensor->tensor_view_;
     if (view.layout != TensorLayout::ND ||
         (!view.stride.empty() &&
-         !tensor_view_semantics::IsCanonicalView(tensor->shape_, view.stride, view.layout, false)))
+         !tensor_view_semantics::IsCanonicalView(tensor->shape_, view.stride, view.layout, false))) {
       return false;
+    }
   }
   // Preserve the single-producer (or single-consumer) proof without a
   // quadratic scan across two sets of arbitrary rectangles.

@@ -18,8 +18,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "pypto/ir/core_affinity_kind.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/utils/core_affinity.h"
 
 namespace pypto::ir::expand_mixed_kernel {
 

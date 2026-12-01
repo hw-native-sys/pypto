@@ -435,8 +435,11 @@ class Before:
         return out
 """)
     after = _expand_raw(before)
-    aic = ir.python_print(after.get_function("main_aic"))
-    aiv = ir.python_print(after.get_function("main_aiv"))
+    aic_func = after.get_function("main_aic")
+    aiv_func = after.get_function("main_aiv")
+    assert aic_func is not None and aiv_func is not None
+    aic = ir.python_print(aic_func)
+    aiv = ir.python_print(aiv_func)
     # Both ends must execute under the same loop and predicate. AIC waits for
     # credit before reusing the slot; AIV grants it after the previous MTE2 read.
     assert aic.index("for ") < aic.index("if ") < aic.index("pl.system.wait_intra_block(")
@@ -506,6 +509,7 @@ def test_two_gm_outputs_reusing_one_ready_flag_consume_each_signal():
     after = _expand_raw(Before)
     for core, endpoints in (("aic", ["wait", "set"]), ("aiv", ["set", "wait"])):
         func = after.get_function(f"main_{core}")
+        assert func is not None
         ops = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(func.body)]
         assert [op for op in ops if op and op.endswith("_intra_block")] == [
             f"system.{endpoint}_intra_block" for endpoint in endpoints * 2

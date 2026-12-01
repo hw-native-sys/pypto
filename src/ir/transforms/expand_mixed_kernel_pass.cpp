@@ -1424,18 +1424,27 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     auto it = roots.find(var);
     return it == roots.end() ? var : it->second;
   };
-  auto record_tensor_uses = [&](const ExprPtr& expr, std::unordered_set<const Var*>& uses_of_origins) {
+  auto tensor_origins = [&](const ExprPtr& expr) {
     var_collectors::VarDefUseCollector uses;
     uses.VisitExpr(expr);
-    for (const Var* var : uses.var_uses) {
-      if (AsTensorTypeLike(var->GetType())) uses_of_origins.insert(root(var));
+    std::vector<const Var*> origins;
+    std::unordered_set<const Var*> seen;
+    for (const Var* var : uses.var_uses_ordered) {
+      if (!AsTensorTypeLike(var->GetType())) continue;
+      const Var* origin = root(var);
+      if (seen.insert(origin).second) origins.push_back(origin);
     }
+    return origins;
+  };
+  auto record_tensor_uses = [&](const ExprPtr& expr, std::unordered_set<const Var*>& uses_of_origins) {
+    const auto origins = tensor_origins(expr);
+    uses_of_origins.insert(origins.begin(), origins.end());
   };
   auto record_possible_aliases = [&](const VarPtr& result, const ExprPtr& expr) {
-    std::unordered_set<const Var*> candidates;
-    record_tensor_uses(expr, candidates);
-    for (const Var* candidate : candidates) ambiguous_aliases.Connect(result.get(), candidate);
-    escaped.insert(candidates.begin(), candidates.end());
+    for (const Var* origin : tensor_origins(expr)) {
+      ambiguous_aliases.Connect(result.get(), origin);
+      escaped.insert(origin);
+    }
   };
   auto yielded_var = [](const YieldStmtPtr& yield, size_t index) -> VarPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
@@ -1515,8 +1524,9 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         } else if (!AsVarLike(assign->value_)) {
           // A tuple can hide an output alias from the per-tensor access table.
           record_tensor_uses(assign->value_, ambiguous_origins);
-          if (AsTensorTypeLike(assign->var_->GetType()))
+          if (AsTensorTypeLike(assign->var_->GetType())) {
             record_possible_aliases(assign->var_, assign->value_);
+          }
         }
       }
       if (call && (IsOp(call, "tile.store") || IsOp(call, "tile.load"))) {
@@ -1536,11 +1546,14 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         } else {
           // A projection or opaque expression may still name the peer's GM.
           // Record that access so splitting cannot silently lose the dependency.
-          std::unordered_set<const Var*> candidates;
-          record_tensor_uses(operand, candidates);
-          for (const Var* candidate : candidates) record_access(candidate);
-          ambiguous_origins.insert(candidates.begin(), candidates.end());
-          if (store && assign) record_possible_aliases(assign->var_, operand);
+          for (const Var* origin : tensor_origins(operand)) {
+            record_access(origin);
+            ambiguous_origins.insert(origin);
+            if (store && assign) {
+              ambiguous_aliases.Connect(assign->var_.get(), origin);
+              escaped.insert(origin);
+            }
+          }
         }
       } else if (call || As<Submit>(value)) {
         // Include nested argument tuples and Submit: an opaque operation can
@@ -1548,7 +1561,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         if (assign && AsTensorTypeLike(assign->var_->GetType())) {
           record_possible_aliases(assign->var_, assign->value_);
         } else {
-          record_tensor_uses(assign ? assign->value_ : eval->expr_, escaped);
+          record_tensor_uses(value, escaped);
         }
       } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
         for (const auto& arg : launch->args_) record_tensor_uses(arg, escaped);
