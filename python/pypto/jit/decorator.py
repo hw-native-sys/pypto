@@ -637,7 +637,10 @@ class JITFunction:
                 cache_key = (id(caller), call_name)
                 if cache_key not in call_args_cache:
                     call_args_cache[cache_key] = _call_binding.extract_call_args_for_dep(
-                        caller._func, call_name, orchestrator=dep._func_type == "orchestration"
+                        caller._func,
+                        call_name,
+                        orchestrator=dep._func_type == "orchestration",
+                        graph=dep._func_type == "graph",
                     )
                 if id(dep) in seen:
                     continue
@@ -1714,7 +1717,11 @@ class JITFunction:
                 from pypto.ir.compile import _compile_artifact  # noqa: PLC0415
 
                 return _compile_artifact(
-                    parsed, contract=contract, skip_ptoas=skip_ptoas, **ir_compile_kwargs
+                    parsed,
+                    contract=contract,
+                    skip_ptoas=skip_ptoas,
+                    _explicit_comm_contexts=contract is ArtifactExecutionMode.KERNEL,
+                    **ir_compile_kwargs,
                 )
             return ir_compile(parsed, skip_ptoas=skip_ptoas, **ir_compile_kwargs)
         except Exception as exc:

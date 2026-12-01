@@ -524,7 +524,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' }}
     runs-on: [self-hosted, Linux, ARM64, cpu-codex]
-    timeout-minutes: 20
+    timeout-minutes: &gemini_job_minutes 50
     concurrency:
       group: gemini-review-${{ needs.prepare.outputs.number }}
       cancel-in-progress: true
@@ -539,6 +539,11 @@ jobs:
       REVIEW_ARTIFACT_PREFIX: gemini-review
       GEMINI_REVIEW_IMAGE: localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e
     steps:
+      - name: Record Gemini job deadline before checkout and lock acquisition
+        env:
+          JOB_TIMEOUT_MINUTES: *gemini_job_minutes
+        run: echo "GEMINI_JOB_DEADLINE=$(( $(date +%s) + JOB_TIMEOUT_MINUTES * 60 ))" >> "$GITHUB_ENV"
+
       - name: Checkout trusted Gemini driver and review policy
         id: trusted
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -568,8 +573,25 @@ jobs:
           mkdir "$workdir/input"
           cd "$workdir/input"
           git init --quiet --template= workspace
-          git -C workspace -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-            fetch --no-tags --no-recurse-submodules "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$BASE_SHA" "$HEAD_SHA"
+          # Retry interrupted transfers only. Authentication, ref and integrity errors remain terminal.
+          for delay in 5 15 0; do
+            if LC_ALL=C git -C workspace -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              fetch --no-tags --no-recurse-submodules "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "$BASE_SHA" "$HEAD_SHA" 2>"$workdir/fetch.log"; then
+              break
+            else
+              fetch_status=$?
+            fi
+            cat "$workdir/fetch.log" >&2
+            if (( delay == 0 )) || ! grep -Eq \
+              -e '^error: RPC failed; (curl (6|7|16|18|28|52|55|56|92) |HTTP (429|50[0234]) )' \
+              -e '^fatal: (early EOF|unable to access .*: The requested URL returned error: (429|50[0234]))$' \
+              "$workdir/fetch.log"; then
+              exit "$fetch_status"
+            fi
+            echo "Retrying the interrupted Gemini source fetch in $delay seconds" >&2
+            sleep "$delay"
+          done
           git -C workspace config core.hooksPath /dev/null
           git -C workspace config core.symlinks false
           git -C workspace checkout --quiet --detach --no-recurse-submodules "$HEAD_SHA"

@@ -70,12 +70,16 @@ bool IsLinearContiguousVecTile(const TileType& tile) {
   return view.blayout == TileLayout::row_major || (view.blayout == TileLayout::col_major && vector_shaped);
 }
 
-RegTypePtr Register(const ExprPtr& e, RegKind kind, bool allow_fp8 = false) {
+bool NativeDecodeDType(DataType dtype) {
+  return dtype.IsPackedFp4() || dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2;
+}
+
+RegTypePtr Register(const ExprPtr& e, RegKind kind, bool allow_encoded_float = false) {
   auto t = As<RegType>(e->GetType());
   CHECK_SPAN(t && t->GetRegKind() == kind, e->span_)
       << "Expected " << (kind == RegKind::VecReg ? "VecReg" : "MaskReg");
   CHECK_SPAN(kind == RegKind::MaskReg || Supported(t->GetDType()) ||
-                 (allow_fp8 && t->GetDType() == DataType::FP8E4M3FN),
+                 (allow_encoded_float && NativeDecodeDType(t->GetDType())),
              e->span_)
       << "Unsupported register dtype " << t->GetDType().ToString();
   return t;
@@ -131,18 +135,38 @@ int64_t StoreExtent(const Args& args, const Kwargs& kwargs) {
   return (last / block) * stride * block + tail;
 }
 
-TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_destination = false) {
+TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_destination = false,
+                   bool native_decode = false, int block_stride = 0) {
   auto t = As<TileType>(args[0]->GetType());
   CHECK_SPAN(t, args[0]->span_) << "reg.load/store requires a Vec Tile";
   CHECK(t->GetMemorySpace() == MemorySpace::Vec) << "reg.load/store requires Vec UB memory";
-  CHECK(Supported(t->dtype_)) << "Unsupported load/store dtype";
+  CHECK(Supported(t->dtype_) || (native_decode && NativeDecodeDType(t->dtype_)))
+      << "Unsupported load/store dtype";
   auto offset_type = As<ScalarType>(args[1]->GetType());
   CHECK(offset_type && offset_type->dtype_ == DataType::INDEX) << "offset must be an INDEX scalar";
   int64_t capacity = Product(t->shape_);
+  const bool row_plus_one = t->tile_view_ && t->tile_view_->compact == CompactMode::row_plus_one;
+  if (row_plus_one) {
+    // A padded NZ tile uses physical element offsets for block stores, not
+    // logical ND indices. Only this explicit pitch is supported; ordinary
+    // contiguous/indexed loads and stores must not reinterpret padded bytes.
+    const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
+    const auto cols = Constant(t->shape_[1], "RowPlusOne columns");
+    CHECK(!read && t->dtype_ == DataType::BF16 && block_stride == rows + 1)
+        << "RowPlusOne BF16 register stores require block_stride equal to rows + 1";
+    CHECK(capacity <= std::numeric_limits<int64_t>::max() - cols) << "RowPlusOne capacity overflows";
+    capacity += cols;
+  }
   auto offset_const = As<ConstInt>(args[1]);
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
       << "Register access exceeds capacity bounds";
+  if (row_plus_one && offset_const) {
+    const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
+    constexpr int64_t kBf16BlockElements = 16;
+    CHECK(offset % kBf16BlockElements == 0 && offset / kBf16BlockElements % (rows + 1) < rows)
+        << "RowPlusOne store offset must address a 32-byte aligned logical row, not padding";
+  }
   if (linear_destination) {
     CHECK_SPAN(IsLinearContiguousVecTile(*t), args[0]->span_)
         << "squeeze_store destination requires a contiguous one- or two-dimensional Vec Tile view";
@@ -152,14 +176,14 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
     // Offsets and block strides address flat storage. A boxed/padded View
     // needs a separate physical-layout contract; block_stride alone does not
     // make its logical indexing contiguous.
-    if (!linear_destination) {
+    if (!linear_destination && !row_plus_one) {
       CHECK(v.blayout == TileLayout::row_major && v.slayout == TileLayout::none_box &&
             v.compact == CompactMode::null)
           << "Register memory requires a contiguous row-major View";
     }
     // Verify the full physical stride, not just the last dimension: flattening
     // a padded row would otherwise read padding as the next logical row.
-    if (!linear_destination && !v.stride.empty()) {
+    if (!linear_destination && !row_plus_one && !v.stride.empty()) {
       CHECK(v.stride.size() == t->shape_.size()) << "View stride rank mismatch";
       int64_t stride = 1;
       for (size_t i = t->shape_.size(); i > 0; --i) {
@@ -192,7 +216,8 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   } else {
     // Stream destinations have already proved their effective (possibly
     // implicit) layout above; ordinary register accesses retain their contract.
-    CHECK(linear_destination || t->shape_.size() == 1)
+    CHECK(linear_destination || t->shape_.size() == 1 ||
+          (native_decode && NativeDecodeDType(t->dtype_) && IsLinearContiguousVecTile(*t)))
         << "2D register memory access requires an explicit contiguous View";
   }
   if (t->memref_ && !(*t->memref_)->is_pinned_ && offset_const) {
@@ -237,7 +262,7 @@ TypePtr Binary(const Args& a, const Kwargs& k, const std::string& name) {
 
 TypePtr Convert(const Args& a, const Kwargs& k) {
   CHECK(a.size() == 1) << "reg.convert expects one VecReg";
-  auto x = Register(a[0], RegKind::VecReg);
+  auto x = Register(a[0], RegKind::VecReg, true);
   auto dst = GetRequiredKwarg<DataType>(k, "dtype", "reg.convert");
   const auto src = x->GetDType();
   // Pooling and normalization round through BF16 without changing logical lanes.
@@ -245,7 +270,10 @@ TypePtr Convert(const Args& a, const Kwargs& k) {
       src == DataType::FP32 && (dst == DataType::FP16 || dst == DataType::BF16 || dst == DataType::FP8E4M3FN);
   bool float_int = src == DataType::FP32 && dst == DataType::INT32;
   bool narrow_int = src == DataType::INT32 && dst == DataType::INT8;
-  bool plain = ((src == DataType::FP16 || src == DataType::BF16) && dst == DataType::FP32) ||
+  const bool packed_decode = src.IsPackedFp4() && dst == DataType::BF16;
+  const bool fp8_decode = (src == DataType::FP8E4M3FN || src == DataType::FP8E5M2) && dst == DataType::FP32;
+  bool plain = packed_decode || fp8_decode ||
+               ((src == DataType::FP16 || src == DataType::BF16) && dst == DataType::FP32) ||
                (src == DataType::INT32 && dst == DataType::FP32) ||
                (src == DataType::INT8 && dst == DataType::FP16) ||
                (src == DataType::INT8 && dst == DataType::INT16) ||
@@ -270,7 +298,11 @@ TypePtr Convert(const Args& a, const Kwargs& k) {
   }
   CHECK(!(narrow_float || float_int || narrow_int) || saturate) << "convert requires explicit saturate";
   CHECK(!(narrow_float || float_int) || rounding) << "convert requires normalized rounding";
-  return std::make_shared<RegType>(x->GetShape(), dst, RegKind::VecReg);
+  // Each packed FP4 carrier contains two logical values. VMI converts it
+  // through its native bf16x2 element type before exposing ordinary BF16 lanes.
+  CHECK(!packed_decode || x->GetShape() <= std::numeric_limits<int64_t>::max() / 2)
+      << "Packed FP4 conversion lane count overflows";
+  return std::make_shared<RegType>(x->GetShape() * (packed_decode ? 2 : 1), dst, RegKind::VecReg);
 }
 bool Integer(DataType dtype) { return dtype.IsInt() && dtype.GetBit() <= 32 && dtype.GetBit() >= 8; }
 bool Float(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
@@ -485,7 +517,7 @@ REGISTER_OP("reg.load")
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 2) << "reg.load expects tile, offset";
       auto lanes = Lanes(k);
-      auto t = Memory(a, lanes, true);
+      auto t = Memory(a, lanes, true, /*linear_destination=*/false, /*native_decode=*/true);
       return std::make_shared<RegType>(lanes, t->dtype_, RegKind::VecReg);
     });
 REGISTER_OP("reg.store")
@@ -504,7 +536,8 @@ REGISTER_OP("reg.store")
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 3 || a.size() == 4) << "reg.store expects tile, offset, value, optional mask";
       auto v = Register(a[2], RegKind::VecReg);
-      auto t = Memory(a, StoreExtent(a, k), false);
+      auto t = Memory(a, StoreExtent(a, k), false, /*linear_destination=*/false, /*native_decode=*/false,
+                      GetKwargOr<int>(k, "block_stride", 0));
       CHECK(t->dtype_ == v->GetDType()) << "Store dtype mismatch";
       if (a.size() == 4) {
         CHECK(Register(a[3], RegKind::MaskReg)->GetShape() == v->GetShape()) << "Mask lane mismatch";
@@ -554,6 +587,7 @@ REGISTER_OP("reg.interpret_cast")
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 1) << "reg.interpret_cast expects one VecReg";
       auto x = Register(a[0], RegKind::VecReg, true);
+      CHECK(!x->GetDType().IsPackedFp4()) << "Use reg.convert for packed FP4 decoding";
       auto dtype = GetRequiredKwarg<DataType>(k, "dtype", "reg.interpret_cast");
       CHECK(Supported(dtype)) << "Unsupported reinterpret destination dtype";
       const auto source_bits = static_cast<int64_t>(x->GetDType().GetBit());

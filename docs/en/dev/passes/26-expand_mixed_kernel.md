@@ -731,6 +731,15 @@ loop variables, carries and pending cross-core remaps remain available in nested
 bodies. It restores only missing producers; compound statements export only their
 result variables. Branch-local bindings never become visible to sibling branches.
 
+On A5, a vector loop can carry the result of a Cube store to a shared output.
+When the store and the loop write disjoint regions of the same two-dimensional
+output view, the AIV loop starts from the output parameter. The Cube computation
+and its store execute once on AIC. An overlapping or unprovable write in this
+pattern requires explicit ordering. A Cube read of that output also requires
+explicit ordering because it can overlap a vector write. If an initializer expression
+would require replaying a Cube store on AIV, expansion emits a diagnostic. Carry the
+output handle directly to make its defining store visible to the analysis.
+
 ## Implementation
 
 **Header**: `include/pypto/ir/transforms/passes.h`

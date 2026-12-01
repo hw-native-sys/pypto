@@ -119,7 +119,7 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes)` | `tile`：Vec UB 内存中的源 Tile。`offset`：起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` |
+| `load(tile, offset=0, *, lanes)` | `tile`：Vec UB 内存中的源 Tile。`offset`：起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
@@ -141,8 +141,33 @@ offset 以**元素**计，不是字节。静态 offset 必须非负，完整的
 访问范围必须位于 Tile 容量内（连续写入为 `[offset, offset + lanes)`），
 masked store 也不放宽该限制。
 静态 load 必须位于已初始化的 `valid_shape` 内，后续 mask 不能保护未初始化读取。
-一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View，拒绝带 padding、boxed
-或 compact 的布局。View 起始 offset 计入地址计算和底层分配边界检查。
+一维 Tile 可直接使用；多维 Tile 需要显式连续行优先 View。除下文 BF16 NZ
+RowPlusOne 写入外，拒绝带 padding、boxed 或 compact 的布局。FP4/FP8
+加载也接受隐式连续二维 View。View 起始 offset 计入地址计算和底层分配边界检查。
+
+### 原生编码加载与带 padding 的 NZ 写入
+
+对于 packed FP4，`offset` 和 `lanes` 均以**字节载体**为单位，每个载体包含两个
+FP4 值。PTOAS 根据逻辑 dtype、布局和使用方式选择物理加载分布模式。
+满足对齐要求的 packed FP4 load 后续转为 BF16 时，可降为物理 `UNPK4` load
+和 `P0` conversion。FP8 加载以普通元素计数，
+FP8 到 FP32 同样选择原生扩宽指令。若 FP4 数据存储于 UINT8 Tile，先通过
+`tile.reinterpret_view` 创建同形状的 packed FP4 Tile 别名。
+
+BF16 Vec NZ Tile 选择 `compact=pl.CompactMode.row_plus_one` 时，要求逻辑
+形状 `[rows, cols]` 静态、全量有效，且两维均为 16 的倍数。View 的
+`start_offset` 必须为零或省略。实际分配
+`(rows + 1) * cols * 2` 字节。可直接写入：
+`reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`。
+offset 是**物理 BF16 元素索引**，不是逻辑 ND 索引。每个 32 字节块落在下一个
+NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指向 padding 行。
+该布局仍不支持普通 load 或连续 store。A5 AIV 的 `tile.assemble` 可通过
+`pto.tinsert` 将有效 NZ 数据搬入标准 Mat NZ Tile，跳过源 padding。
+
+| 逻辑形状 | UB 字节数 | block_stride |
+| -------- | --------: | -----------: |
+| [16, 512] | 17,408 | 17 |
+| [32, 128] | 8,448 | 33 |
 
 当静态检查不能证明违规时，动态 offset 和 valid extent 会传递给后端；调用者负责
 运行时边界和初始化。store 不扩大 `valid_shape`，不分配新存储，也不创建快照。
@@ -298,13 +323,15 @@ with pl.reg_scope():
 ## Dtype 转换
 
 `convert(value, *, dtype, rounding=None, saturate=None)` 返回与输入同 lane、
-具有目标 `dtype` 的 VecReg。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
+具有目标 `dtype` 的 VecReg；packed FP4 解码后的 lane 数翻倍。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
 的舍入策略，`saturate` 显式指定是否饱和。它们不是通用开关，仅下表中的转换对可接受。
 
 | 源类型 | 目标类型 | `rounding` | `saturate` |
 | ------ | -------- | ---------- | ---------- |
 | FP16 | FP32 | 必须省略 | 必须省略 |
 | BF16 | FP32 | 必须省略 | 必须省略 |
+| FP4E2M1X2 / FP4E1M2X2 | BF16 | 必须省略 | 必须省略 |
+| FP8E4M3FN / FP8E5M2 | FP32 | 必须省略 | 必须省略 |
 | FP32 | FP16 | R/A/Z；DSL 默认 R | 必需：True 或 False |
 | FP32 | BF16 | R/A/Z；DSL 默认 R | 必需：True 或 False |
 | FP32 | FP8E4M3FN | R/A/Z；DSL 默认 R | 必需：True 或 False |
@@ -326,7 +353,8 @@ Z 为向零舍入。FP32→FP16 收窄不支持 H 模式，会在 codegen 前拒
 
 FP8E4M3FN 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-该转换不开放 FP8 算术、直接寄存器加载/存储或反向数值转换。
+FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每个载体转换到
+原生 VMI `bf16x2`，再重解释为连续的两个 BF16 lane，无需查表。
 
 ## 扩展 VMI 操作
 

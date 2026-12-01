@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -511,10 +512,10 @@ void BindStatementResults(const StmtPtr& stmt, ScopedDefs& scope) {
 
 std::vector<StmtPtr> FixupIterArgInitValuesScoped(
     const std::vector<StmtPtr>& stmts, const std::unordered_map<const Var*, StmtPtr>& original_def_map,
-    std::unordered_set<const Var*>* scope) {
+    std::unordered_set<const Var*>* scope, const std::function<void(const StmtPtr&)>& validate_restore) {
   ScopedDefs level(scope);
   auto recurse = [&](const std::vector<StmtPtr>& body) {
-    return FixupIterArgInitValuesScoped(body, original_def_map, scope);
+    return FixupIterArgInitValuesScoped(body, original_def_map, scope, validate_restore);
   };
   std::vector<StmtPtr> result;
   for (const auto& stmt : stmts) {
@@ -531,7 +532,10 @@ std::vector<StmtPtr> FixupIterArgInitValuesScoped(
           PullDefinitionChain(ref, original_def_map, *scope, pulled, missing_defs);
         }
       }
-      for (const auto& def : missing_defs) BindStatementResults(def, level);
+      for (const auto& def : missing_defs) {
+        if (validate_restore) validate_restore(def);
+        BindStatementResults(def, level);
+      }
       result.insert(result.end(), missing_defs.begin(), missing_defs.end());
 
       // Initializers see the enclosing scope; only the body sees the header's
@@ -642,10 +646,11 @@ std::vector<StmtPtr> FixupDanglingYieldValuesScoped(const std::vector<StmtPtr>& 
 std::vector<StmtPtr> FixupIterArgInitValues(const std::vector<StmtPtr>& stmts,
                                             const std::unordered_map<const Var*, StmtPtr>& original_def_map,
                                             const std::vector<VarPtr>& params,
-                                            const std::unordered_set<const Var*>& extra_defined) {
+                                            const std::unordered_set<const Var*>& extra_defined,
+                                            const std::function<void(const StmtPtr&)>& validate_restore) {
   std::unordered_set<const Var*> scope = extra_defined;
   for (const auto& param : params) scope.insert(param.get());
-  return FixupIterArgInitValuesScoped(stmts, original_def_map, &scope);
+  return FixupIterArgInitValuesScoped(stmts, original_def_map, &scope, validate_restore);
 }
 
 std::vector<StmtPtr> FixupDanglingYieldValues(const std::vector<StmtPtr>& stmts,
@@ -834,7 +839,8 @@ std::vector<StmtPtr> StripDanglingIfReturnVars(const std::vector<StmtPtr>& stmts
 std::vector<StmtPtr> FinalizeSplitCoreBody(const std::vector<StmtPtr>& stmts,
                                            const std::unordered_map<const Var*, StmtPtr>& original_def_map,
                                            const std::unordered_set<const Var*>& extra_defined,
-                                           const std::vector<VarPtr>& params) {
+                                           const std::vector<VarPtr>& params,
+                                           const std::function<void(const StmtPtr&)>& validate_restore) {
   // FixupDanglingYieldValues runs first so that dangling yield refs inside
   // IfStmts nested in a loop are rewritten to the loop's iter_arg when one is
   // available (issue #534 pattern). StripDanglingIfReturnVars then mops up the
@@ -846,7 +852,7 @@ std::vector<StmtPtr> FinalizeSplitCoreBody(const std::vector<StmtPtr>& stmts,
   // those names are pending a remap, not dangling, and only one of the two
   // knowing that would leave the other free to destroy the reference.
   auto repaired = StripDeadIterArgs(stmts);
-  repaired = FixupIterArgInitValues(repaired, original_def_map, params, extra_defined);
+  repaired = FixupIterArgInitValues(repaired, original_def_map, params, extra_defined, validate_restore);
   repaired = FixupDanglingYieldValues(repaired, params, extra_defined);
   // Parameters are defined at function entry on both split lanes, even though
   // no statement in the body binds them. Include them alongside pending remap

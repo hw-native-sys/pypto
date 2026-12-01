@@ -1,61 +1,57 @@
-# BackendHandler: principled backend dispatch
+# Backend extensions and BackendHandler
 
-> Tracking: [issue #948](https://github.com/hw-native-sys/pypto/issues/948)
+> Tracking issue [#948](https://github.com/hw-native-sys/pypto/issues/948)
 
-## Why
+## Backend layers
 
-Earlier revisions of PyPTO branched on `backend::BackendType` directly inside
-passes and codegen:
+The common `Backend` owns registered operator rules and identifies the
+architecture family through `GetArchFamily()`. `Backend910` and `Backend950`
+both return `"ascend"` and keep their serialized type names `"910"` and
+`"950"`. An architecture can register immutable, typed extensions during
+backend construction. Each extension must outlive its backend.
+`GetExtension<T>()` returns a pointer or `nullptr`, while
+`RequireExtension<T>()` returns a reference or raises `ValueError` naming
+the target, family, and missing type.
 
-```cpp
-if (backend::GetBackendType() != backend::BackendType::Ascend910) { ... }
-```
+The Ascend layer defines `AscendTargetSpec` in `backend/ascend/` and shares
+one immutable spec per target. The op rules and extensions are available
+through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
+`nullptr` when no target is configured.
 
-Every new backend therefore required hunting for these scattered conditionals
-and adding another arm to each. `BackendHandler` replaces every such branch
-with a single virtual call so that adding a new backend is a self-contained
-change.
+`BackendHandler` is the legacy dispatch interface. `Backend910` and
+`Backend950` expose the `Ascend910Handler` and `Ascend950Handler` singletons
+through `GetHandler()`. Existing pass callers use
+`PassContext::GetBackendHandler()`. The 40 business virtual methods are frozen.
+New backend behavior belongs in an architecture-specific extension or a
+registered op rule. The `check-backend-boundaries` hook enforces the freeze,
+the common backend include boundary, and the exact per-file count of
+remaining direct target checks.
 
-## What
+## Ascend kernel ABI
 
-`BackendHandler` (`include/pypto/backend/common/backend_handler.h`) is an
-abstract interface that names every behavioural difference between backends.
-Each `Backend` subclass owns a singleton `BackendHandler` subclass and exposes
-it through the new pure-virtual `Backend::GetHandler()`.
+`AscendTargetSpec` holds the PTOAS target and flags, simulator platform,
+launch API, and target-specific kernel ABI choices. The corresponding handler
+getters read the same specs.
 
-```text
-                       ┌────────────────────────────┐
-        Pass / Codegen │  PassContext::Current()    │
-                       │     ->GetBackendHandler()  │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                       ┌────────────────────────────┐
-                       │  BackendConfig::GetBackend │
-                       │     ->GetHandler()         │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                ┌──────────────────────────────────────┐
-                │  Backend910 / Backend950 / ...       │
-                │     -> Ascend910Handler::Instance()  │
-                │     -> Ascend950Handler::Instance()  │
-                └──────────────────────────────────────┘
-```
+`AnalyzeAscendKernelAbi(func, backend)` walks the function body once and
+reports the hidden parameters and wrapper adjustments. PTO codegen and the
+Python wrapper use the same result to agree on which arguments to append
+after the user-derived arguments. The order is raw dispatch args, the SDMA
+workspace, the L2 alias offset, and SPMD block and subblock identity. On
+`Backend910`, bypassing loads use the runtime L2 alias offset, and eligible
+split AIV FIFO calls use the runtime lane. On `Backend950`, the wrapper strips
+the PTOAS single-lane prologue guard for dual-dispatched AIV kernels that
+read the runtime lane.
 
-The `PassContext` accessor satisfies the `pass-context-config` rule: passes
-look up backend behaviour via the active `PassContext`, not by reaching out
-to global state.
+## Legacy handler interface
 
-## Interface
-
-| Method | Purpose | Ascend910 | Ascend950 |
-| ------ | ------- | --------- | --------- |
+| Method | Purpose | `Backend910` | `Backend950` |
+| ------ | ------- | ------------ | ------------ |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | Immutable [synchronization resource facts](01-sync_resources.md) owned by this backend | A2/A3 pools | A5 pools |
 | `GetLaunchSpecCoreCountMethod()` | runtime API name for the logical block count on `launch_spec` | `"set_block_num"` | `"set_block_num"` |
 | `GetDefaultSimPlatform()` | default simulator platform | `"a2a3sim"` | `"a5sim"` |
-| `GetExtraPtoasFlags()` | extra ptoas flags | `[]` | `["--pto-arch", "a5"]` |
+| `GetExtraPtoasFlags()` | extra ptoas flags | `["--pto-arch", "a3"]` | `["--pto-arch", "a5"]` |
 | `HonorsHighPrecisionAlgorithm()` | PTO-ISA selects a distinct algorithm from the `precisionType` attribute that `high_precision=True` emits; when false, both PTO emitters (Tile op callbacks and Buffer IR) warn that the request is dropped | `false` | `true` |
 | `RequiresGMPipeBuffer()` | inject GM-backed pipe slot in `ExpandMixedKernel` | `true` | `false` |
 | `GetUrmaScatterScratchBytes()` (`get_urma_scatter_scratch_bytes()`) | per-dispatch GM scratch size in bytes for URMA Scatter descriptors | `0` | `4608` |
@@ -164,7 +160,8 @@ cost-model parameters remain separate from capacity.
 ## Adding a new backend
 
 1. Create `Backend<Arch>` in `src/backend/<arch>/backend_<arch>.cpp` (subclass
-   `Backend`). Add the source to `CMakeLists.txt`.
+   `Backend`). Add the source to `CMakeLists.txt`. Implement `GetArchFamily()`
+   and register the extension instances during construction.
 2. Implement `Backend<Arch>Handler` in
    `src/backend/<arch>/backend_<arch>_handler.cpp` (subclass `BackendHandler`).
    Initialize its base with the owning backend reference, which must outlive the
@@ -177,29 +174,29 @@ cost-model parameters remain separate from capacity.
    `FindResourceCatalog` in `src/backend/common/sync_resources.cpp`, so target-string
    queries reach the new handler's synchronization catalog.
 
-No pass or codegen file needs to change. Validate with
+Validate with
 `tests/ut/backend/test_backend_handler.py` plus the regression tests in
 `tests/ut/ir/transforms/` and `tests/ut/codegen/`.
 
 ## Python access
 
-The handler is also exposed through the Python bindings:
+Pass an explicit backend to analyze an Ascend function independently of the
+global configuration. Omitting the backend uses the configured target.
+`try_get_backend()` returns `None` before target selection.
 
 ```python
-from pypto.pypto_core import backend as _backend_core
+from pypto.pypto_core import backend, passes
 
-# When global config has been set:
-handler = _backend_core.get_handler()
+target = backend.get_backend_instance(backend.BackendType.Ascend950)
+target.get_arch_family()  # "ascend"
+target.get_type_name()   # "950"
+target.get_handler().get_pto_target_arch()  # "a5"
 
-# When the caller already knows the desired backend:
-handler = _backend_core.get_backend_instance(BackendType.Ascend950).get_handler()
+ctx = passes.PassContext([])
+configured = ctx.try_get_backend()
 
-handler.get_pto_target_arch()             # "a2a3" or "a5"
-handler.requires_runtime_subblock_bridge()  # bool
-handler.supports_local_pipe_depth()       # True on A2/A3, False on A5
-handler.get_extra_ptoas_flags()           # list[str]
+# func is an ir.Function, for example from a lowered program.
+abi = backend.analyze_ascend_kernel_abi(func, backend=target)
+abi.uses_subblock_param
+abi.needs_runtime_aiv_lane_prologue_strip
 ```
-
-The runtime layer (`pypto.runtime.runner`, `pypto.ir.compiled_program`,
-`pypto.backend.pto_backend`) consumes these accessors instead of branching on
-`BackendType`, mirroring the C++ refactor.

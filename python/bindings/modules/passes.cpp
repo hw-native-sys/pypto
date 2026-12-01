@@ -399,6 +399,8 @@ void BindPass(nb::module_& m) {
           "get_backend", [](const PassContext& ctx) -> const backend::Backend* { return ctx.GetBackend(); },
           nb::rv_policy::reference,
           "Get the configured backend for operator queries; does not bind a new target")
+      .def("try_get_backend", &PassContext::TryGetBackend, nb::rv_policy::reference,
+           "Get the configured backend, or None if no target has been selected")
       .def("get_memory_planner", &PassContext::GetMemoryPlanner,
            "Get the memory planner selection for this context")
       .def("get_enable_pypto_l0c_double_buffer", &PassContext::GetEnablePyptoL0cDoubleBuffer,

@@ -12,6 +12,7 @@
 #include "src/ir/transforms/memory_reuse/storage.h"
 
 #include <any>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -28,6 +29,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
@@ -39,19 +41,47 @@ namespace pypto {
 namespace ir {
 namespace memory_reuse {
 
-/// True when two MemRefs denote the same codegen-visible byte window.
-/// Allocation identity alone is insufficient: one allocation can contain
-/// multiple disjoint tile windows and pipeline slots.
-bool SamePhysicalWindow(const MemRefPtr& lhs, const MemRefPtr& rhs) {
-  if (!lhs || !rhs || !MemRef::SameAllocation(lhs, rhs) || lhs->size_ != rhs->size_ ||
-      lhs->slot_count_ != rhs->slot_count_ || !structural_equal(lhs->byte_offset_, rhs->byte_offset_)) {
-    return false;
-  }
-
+namespace {
+bool SameAllocationSlot(const MemRefPtr& lhs, const MemRefPtr& rhs) {
+  if (!lhs || !rhs || !MemRef::SameAllocation(lhs, rhs) || lhs->slot_count_ != rhs->slot_count_) return false;
   const bool lhs_has_slot = lhs->slot_index_.has_value() && *lhs->slot_index_;
   const bool rhs_has_slot = rhs->slot_index_.has_value() && *rhs->slot_index_;
   if (lhs_has_slot != rhs_has_slot) return false;
   return !lhs_has_slot || structural_equal(*lhs->slot_index_, *rhs->slot_index_);
+}
+
+// Subtracting two nonnegative signed offsets preserves direction without overflow.
+std::optional<int64_t> ByteDistance(const MemRefPtr& first, const MemRefPtr& second) {
+  if (!SameAllocationSlot(first, second) || !first->base_) return std::nullopt;
+  const auto a = As<ConstInt>(first->byte_offset_);
+  const auto b = As<ConstInt>(second->byte_offset_);
+  if (!a || !b || a->value_ < 0 || b->value_ < 0) return std::nullopt;
+  return b->value_ - a->value_;
+}
+}  // namespace
+
+bool SamePhysicalWindow(const MemRefPtr& lhs, const MemRefPtr& rhs) {
+  return SameAllocationSlot(lhs, rhs) && lhs->size_ == rhs->size_ &&
+         structural_equal(lhs->byte_offset_, rhs->byte_offset_);
+}
+
+bool CopiesAgreeOnOverlap(const ExprPtr& first_src, const ExprPtr& first_dst, const ExprPtr& second_src,
+                          const ExprPtr& second_dst) {
+  const auto src_a = GetTileTypeWithMemRef(first_src->GetType());
+  const auto dst_a = GetTileTypeWithMemRef(first_dst->GetType());
+  const auto src_b = GetTileTypeWithMemRef(second_src->GetType());
+  const auto dst_b = GetTileTypeWithMemRef(second_dst->GetType());
+  if (!SameKnownTileMemorySpace(src_a, dst_a) || !SameKnownTileMemorySpace(src_a, src_b) ||
+      !SameKnownTileMemorySpace(src_a, dst_b)) {
+    return false;
+  }
+  const auto a = GetDefinedMemRef(src_a);
+  const auto b = GetDefinedMemRef(src_b);
+  const auto to_a = GetDefinedMemRef(dst_a);
+  const auto to_b = GetDefinedMemRef(dst_b);
+  if (a->size_ != to_a->size_ || b->size_ != to_b->size_) return false;
+  const auto delta = ByteDistance(a, b);
+  return delta && delta == ByteDistance(to_a, to_b);
 }
 
 // Equal unresolved annotations cannot prove that two tiles occupy the same

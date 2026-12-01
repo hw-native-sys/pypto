@@ -131,7 +131,7 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` |
+| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
@@ -158,8 +158,36 @@ whole accessed footprint must fit the Tile capacity, including for masked
 stores (`[offset, offset + lanes)` for contiguous stores). Static loads must lie inside initialized `valid_shape`; a later
 mask cannot protect an uninitialized load. One-dimensional Tiles are directly
 supported. Multidimensional Tiles require an explicit contiguous row-major View;
-padded, boxed or compact layouts are rejected. View start offsets are included in
-address and allocation-bound checks.
+padded, boxed or compact layouts are rejected except the BF16 NZ RowPlusOne
+store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
+2D view. View start offsets are included in address and allocation-bound checks.
+
+### Native encoded loads and padded NZ stores
+
+For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
+nibbles. PTOAS selects the physical load distribution from the logical dtype,
+layout and uses. An aligned packed FP4 load followed by BF16 conversion can
+lower to a physical `UNPK4` load and `P0` conversion.
+FP8 loads use ordinary element counts; FP8-to-FP32 also selects the native widening
+conversion. For raw UINT8 FP4 payload, first create a same-shape packed FP4 Tile
+alias with `tile.reinterpret_view`.
+
+A fully valid static BF16 Vec NZ Tile with `compact=pl.CompactMode.row_plus_one`
+has logical dimensions `[rows, cols]`, where both dimensions are multiples of
+16 and the view must have zero (or omitted) `start_offset`. The buffer
+occupies `(rows + 1) * cols * 2` bytes. Write it directly with
+`reg.store(nz, row * 16 + panel * (rows + 1) * 16, value, mask, block_stride=rows + 1)`.
+The offset is a **physical BF16 element index**, not a logical ND index. Each
+32-byte block lands in the same row of the next NZ panel; static offsets must
+be 32-byte aligned and cannot start in padding. Ordinary loads and contiguous
+stores on this padded view remain unsupported. A5 AIV `tile.assemble` can
+insert the valid NZ payload into a standard Mat NZ tile using `pto.tinsert`;
+the source pitch includes padding while the Mat pitch does not.
+
+| Logical shape | UB bytes | Block stride |
+| ------------- | -------: | -----------: |
+| [16, 512] | 17,408 | 17 |
+| [32, 128] | 8,448 | 33 |
 
 Dynamic offsets and valid extents pass through when static checks cannot prove a
 violation. The caller owns their runtime bounds and initialization. A store does
@@ -454,7 +482,7 @@ with pl.reg_scope():
 ## Dtype conversion
 
 `convert(value, *, dtype, rounding=None, saturate=None)` returns a VecReg with the
-same lanes and destination `dtype`. `value` is the source VecReg. `rounding`
+same lanes and destination `dtype`, except packed FP4 decoding doubles the lane count. `value` is the source VecReg. `rounding`
 selects rounding for supported narrowing conversions; `saturate` explicitly
 chooses saturation. They are not universal flags: only the pairs below accept them.
 
@@ -462,6 +490,8 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | ------ | ----------- | ---------- | ---------- |
 | FP16 | FP32 | Must be omitted | Must be omitted |
 | BF16 | FP32 | Must be omitted | Must be omitted |
+| FP4E2M1X2 / FP4E1M2X2 | BF16 | Must be omitted | Must be omitted |
+| FP8E4M3FN / FP8E5M2 | FP32 | Must be omitted | Must be omitted |
 | FP32 | FP16 | R/A/Z; DSL default R | Required: True or False |
 | FP32 | BF16 | R/A/Z; DSL default R | Required: True or False |
 | FP32 | FP8E4M3FN | R/A/Z; DSL default R | Required: True or False |
@@ -482,8 +512,9 @@ Same-dtype DSL conversion returns the original register if both optional
 attributes are omitted. Other dtype pairs are rejected.
 FP8E4M3FN conversion preserves logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. FP8 arithmetic, direct register loads/stores and reverse numeric
-conversion are not enabled by this conversion pair.
+an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
+Packed FP4-to-BF16 converts each carrier to a native VMI `bf16x2` element, then
+reinterprets it as two consecutive BF16 lanes; no lookup table is used.
 
 Raw IR/Builder calls must supply normalized rounding explicitly
 where required; the defaults above are supplied by the DSL wrapper.
