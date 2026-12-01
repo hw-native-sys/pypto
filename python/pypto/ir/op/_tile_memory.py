@@ -518,7 +518,7 @@ def move(
 
     args = [tile]
     if pre_quant is not None:
-        if not isinstance(pre_quant, Expr) or not isinstance(pre_quant.type, _ir_core.TileType):
+        if not isinstance(getattr(pre_quant, "type", None), _ir_core.TileType):
             raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
         args.append(pre_quant)
     if dtype is not None:

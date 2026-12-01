@@ -407,7 +407,7 @@ def test_tile_load_store(explicit_shape):
         [tensor, offsets, shapes, valid_shape],
         {"target_memory": ir.MemorySpace.Vec},
     )
-    store_args = [tile, off2, output]
+    store_args: list[ir.Expr] = [tile, off2, output]
     if explicit_shape:
         store_args.append(_make_tuple(_int(1), _int(64), _int(64)))
     store_call = _op_call("tile.store", store_args)

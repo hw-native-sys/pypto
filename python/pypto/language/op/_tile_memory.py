@@ -538,7 +538,8 @@ def move(
     Returns:
         Tile wrapping the move operation
     """
-    if pre_quant is not None and not isinstance(pre_quant, Tile):
+    # DSL calls are validated at runtime as well as by the Python type checker.
+    if pre_quant is not None and not isinstance(pre_quant, Tile):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
     call_expr = _ir_ops.move(
         tile.unwrap(),
