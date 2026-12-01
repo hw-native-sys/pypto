@@ -394,8 +394,8 @@ def test_cube_store_in_tuple_loop_initializer(column):
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def main(
-            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]
-        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
+        ) -> pl.Tensor[[32, 64], pl.FP32]:
             mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(mat, target_memory=pl.Mem.Left)
             rhs = pl.move(mat, target_memory=pl.Mem.Right)
