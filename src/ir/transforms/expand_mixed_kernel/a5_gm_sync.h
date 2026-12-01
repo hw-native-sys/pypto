@@ -48,11 +48,12 @@ bool IsUniformScalar(const ExprPtr& expr, const std::unordered_set<const Var*>& 
 // into two apparently independent phases.
 class AmbiguousGmAliases {
  public:
-  void Connect(const Var* lhs, const Var* rhs);
-  void Check(const std::unordered_map<const Var*, GmAccessPhase>& phases) const;
+  void Connect(const Var* result, const Var* source);
+  void Check(const std::unordered_map<const Var*, GmAccessPhase>& phases,
+             const std::vector<const Var*>& origin_order) const;
 
  private:
-  std::unordered_map<const Var*, std::vector<const Var*>> peers_;
+  std::unordered_map<const Var*, std::vector<const Var*>> possible_sources_;
 };
 
 class A5GmSyncPlan {

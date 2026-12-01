@@ -171,36 +171,47 @@ bool HasDisjointOutputStores(const GmAccessPhase& phase, const Var* origin) {
   return false;
 }
 
-void AmbiguousGmAliases::Connect(const Var* lhs, const Var* rhs) {
-  if (!lhs || !rhs || lhs == rhs) return;
-  peers_[lhs].push_back(rhs);
-  peers_[rhs].push_back(lhs);
+void AmbiguousGmAliases::Connect(const Var* result, const Var* source) {
+  if (result && source && result != source) possible_sources_[result].push_back(source);
 }
 
-void AmbiguousGmAliases::Check(const std::unordered_map<const Var*, GmAccessPhase>& phases) const {
-  std::unordered_set<const Var*> visited;
-  for (const auto& [root, peers] : peers_) {
-    if (!visited.insert(root).second) continue;
-    std::vector<const Var*> worklist{root};
+void AmbiguousGmAliases::Check(const std::unordered_map<const Var*, GmAccessPhase>& phases,
+                               const std::vector<const Var*>& origin_order) const {
+  if (possible_sources_.empty()) return;
+  struct Accesses {
     const GmAccess* producer = nullptr;
     bool vector_access = false;
-    while (!worklist.empty()) {
-      const Var* var = worklist.back();
-      worklist.pop_back();
-      if (auto it = phases.find(var); it != phases.end()) {
-        for (const auto& store : it->second.stores) {
-          if (store.affinity == CoreAffinity::CUBE) producer = &store;
-          vector_access |= store.affinity == CoreAffinity::VECTOR;
-        }
-        for (const auto& load : it->second.loads) vector_access |= load.affinity == CoreAffinity::VECTOR;
-      }
-      for (const Var* peer : peers_.at(var)) {
-        if (visited.insert(peer).second) worklist.push_back(peer);
-      }
+  };
+  std::unordered_map<const Var*, Accesses> accesses;
+  std::vector<const Var*> worklist;
+  for (const Var* var : origin_order) {
+    const auto& phase = phases.at(var);
+    auto& state = accesses[var];
+    for (const auto& store : phase.stores) {
+      if (store.affinity == CoreAffinity::CUBE) state.producer = &store;
+      state.vector_access |= store.affinity == CoreAffinity::VECTOR;
     }
-    if (producer && vector_access) {
-      CHECK_SPAN(false, producer->stmt->span_)
-          << "Cannot establish a shared GM parameter across an ambiguous tensor binding";
+    for (const auto& load : phase.loads) state.vector_access |= load.affinity == CoreAffinity::VECTOR;
+    if ((state.producer || state.vector_access) && possible_sources_.count(var)) worklist.push_back(var);
+  }
+  // An access through a tuple projection can reach any candidate source.
+  // Packing independent tensors together alone creates no cross-core access.
+  // Each node acquires at most two access kinds, including across loop backedges.
+  while (!worklist.empty()) {
+    const Var* var = worklist.back();
+    worklist.pop_back();
+    const auto uses = accesses.at(var);
+    for (const Var* source : possible_sources_.at(var)) {
+      auto& state = accesses[source];
+      const auto* producer = state.producer ? state.producer : uses.producer;
+      const bool vector_access = state.vector_access || uses.vector_access;
+      if (producer && vector_access) {
+        CHECK_SPAN(false, producer->stmt->span_)
+            << "Cannot establish a shared GM parameter across an ambiguous tensor binding";
+      }
+      if (producer == state.producer && vector_access == state.vector_access) continue;
+      state = {producer, vector_access};
+      if (possible_sources_.count(source)) worklist.push_back(source);
     }
   }
 }

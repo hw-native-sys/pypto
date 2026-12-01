@@ -1424,13 +1424,25 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     auto it = roots.find(var);
     return it == roots.end() ? var : it->second;
   };
+  // Tuples can carry GM handles through projections. Keep scalar-only index
+  // tuples out of this graph and classify a shared nested tuple type just once.
+  std::unordered_map<const TupleType*, bool> tuple_contains_tensor;
+  std::function<bool(const TypePtr&)> contains_tensor = [&](const TypePtr& type) {
+    auto tuple = As<TupleType>(type);
+    if (!tuple) return AsTensorTypeLike(type) != nullptr;
+    auto it = tuple_contains_tensor.find(tuple.get());
+    if (it != tuple_contains_tensor.end()) return it->second;
+    bool found = std::any_of(tuple->types_.begin(), tuple->types_.end(), contains_tensor);
+    tuple_contains_tensor.emplace(tuple.get(), found);
+    return found;
+  };
   auto tensor_origins = [&](const ExprPtr& expr) {
     var_collectors::VarDefUseCollector uses;
     uses.VisitExpr(expr);
     std::vector<const Var*> origins;
     std::unordered_set<const Var*> seen;
     for (const Var* var : uses.var_uses_ordered) {
-      if (!AsTensorTypeLike(var->GetType())) continue;
+      if (!contains_tensor(var->GetType())) continue;
       const Var* origin = root(var);
       if (seen.insert(origin).second) origins.push_back(origin);
     }
@@ -1446,31 +1458,37 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       escaped.insert(origin);
     }
   };
-  auto yielded_var = [](const YieldStmtPtr& yield, size_t index) -> VarPtr {
+  auto yielded_value = [](const YieldStmtPtr& yield, size_t index) -> ExprPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
-    return AsVarLike(yield->value_[index]);
+    return yield->value_[index];
   };
-  auto join_tensor_paths = [&](const VarPtr& result, const VarPtr& lhs, const VarPtr& rhs) {
-    if (!AsTensorTypeLike(result->GetType())) return;
-    const Var* lhs_root = lhs ? root(lhs.get()) : nullptr;
-    const Var* rhs_root = rhs ? root(rhs.get()) : nullptr;
-    if (!lhs_root || lhs_root != rhs_root) {
-      ambiguous_aliases.Connect(result.get(), lhs_root);
-      ambiguous_aliases.Connect(result.get(), rhs_root);
-      ambiguous_origins.insert(result.get());
-      if (lhs_root) ambiguous_origins.insert(lhs_root);
-      if (rhs_root) ambiguous_origins.insert(rhs_root);
+  auto join_tensor_paths = [&](const VarPtr& result, const ExprPtr& lhs, const ExprPtr& rhs,
+                               const Var* carry = nullptr) {
+    if (!contains_tensor(result->GetType())) return;
+    const auto left = AsVarLike(lhs);
+    const auto right = AsVarLike(rhs);
+    if (left && right && root(left.get()) == root(right.get())) {
+      roots[result.get()] = root(left.get());
       return;
     }
-    roots[result.get()] = lhs_root;
+    ambiguous_origins.insert(result.get());
+    // A read through the iteration argument may observe a later yield as well as its initializer.
+    if (carry) ambiguous_aliases.Connect(root(carry), result.get());
+    for (const auto& value : {lhs, rhs}) {
+      if (!value) continue;
+      for (const Var* origin : tensor_origins(value)) {
+        ambiguous_aliases.Connect(result.get(), origin);
+        ambiguous_origins.insert(origin);
+      }
+    }
   };
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
-      if (auto init = AsVarLike(arg->initValue_); init && AsTensorTypeLike(init->GetType())) {
+      if (auto init = AsVarLike(arg->initValue_); init && contains_tensor(init->GetType())) {
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
-        if (AsTensorTypeLike(arg->GetType())) {
+        if (contains_tensor(arg->GetType())) {
           record_possible_aliases(arg, arg->initValue_);
         } else {
           record_tensor_uses(arg->initValue_, escaped);
@@ -1481,9 +1499,9 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
   auto exit_carries = [&](const auto& loop) {
     const auto yield = transform_utils::GetLastYieldStmt(loop->body_);
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
-      const auto init = AsVarLike(loop->iter_args_[i]->initValue_);
       // Zero iterations return the initializer; otherwise the loop returns its yield.
-      join_tensor_paths(loop->return_vars_[i], init, yielded_var(yield, i));
+      const auto& carry = loop->iter_args_[i];
+      join_tensor_paths(loop->return_vars_[i], carry->initValue_, yielded_value(yield, i), carry.get());
     }
   };
   std::function<void(const std::vector<StmtPtr>&, const Stmt*, bool, bool)> collect;
@@ -1519,12 +1537,12 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         uniform.insert(assign->var_.get());
       }
       if (assign && !call) {
-        if (auto source = AsVarLike(assign->value_); source && AsTensorTypeLike(source->GetType())) {
+        if (auto source = AsVarLike(assign->value_); source && contains_tensor(source->GetType())) {
           roots[assign->var_.get()] = root(source.get());
         } else if (!AsVarLike(assign->value_)) {
           // A tuple can hide an output alias from the per-tensor access table.
           record_tensor_uses(assign->value_, ambiguous_origins);
-          if (AsTensorTypeLike(assign->var_->GetType())) {
+          if (contains_tensor(assign->var_->GetType())) {
             record_possible_aliases(assign->var_, assign->value_);
           }
         }
@@ -1558,7 +1576,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       } else if (call || As<Submit>(value)) {
         // Include nested argument tuples and Submit: an opaque operation can
         // change the tensor through an alias before a later consumer load.
-        if (assign && AsTensorTypeLike(assign->var_->GetType())) {
+        if (assign && contains_tensor(assign->var_->GetType())) {
           record_possible_aliases(assign->var_, assign->value_);
         } else {
           record_tensor_uses(value, escaped);
@@ -1598,7 +1616,8 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         const auto else_yield =
             branch->else_body_ ? transform_utils::GetLastYieldStmt(*branch->else_body_) : nullptr;
         for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-          join_tensor_paths(branch->return_vars_[i], yielded_var(then_yield, i), yielded_var(else_yield, i));
+          join_tensor_paths(branch->return_vars_[i], yielded_value(then_yield, i),
+                            yielded_value(else_yield, i));
         }
       } else if (auto reg = As<RegScopeStmt>(stmt)) {
         var_collectors::VarDefUseCollector uses;
@@ -1610,7 +1629,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     }
   };
   collect(stmts, nullptr, true, false);
-  ambiguous_aliases.Check(phases);
+  ambiguous_aliases.Check(phases, origin_order);
   std::unordered_map<const Stmt*, StmtPtr> replacements;
   auto& registry = OpRegistry::GetInstance();
   auto static_value = [](const ExprPtr& expr) -> int64_t {

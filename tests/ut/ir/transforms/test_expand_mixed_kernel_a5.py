@@ -627,12 +627,42 @@ def test_gm_read_when_the_full_vec_snapshot_exceeds_capacity():
     _assert_gm_publication(_expand_raw(Before), 4)
 
 
-@pytest.mark.parametrize("join", [True, False], ids=["conditional", "inline_projection"])
-def test_gm_fence_rejects_ambiguous_consumer_address(join):
-    branch = (
-        "if choose:\n            source = written\n        else:\n            source = other" if join else ""
-    )
-    operand = "source" if join else "(written, other)[0]"
+@pytest.mark.parametrize(
+    ("binding", "operand"),
+    [
+        ("if choose:\n            source = written\n        else:\n            source = other", "source"),
+        ("", "(written, other)[0]"),
+        ("pair = (written, other)", "pair[0]"),
+        ("_pair = (written, other)", "other"),
+        ("pair = (written, other)\n        alias = pair\n        source = alias[0]", "source"),
+        (
+            "if choose:\n            source = pl.yield_((written, other)[0])"
+            "\n        else:\n            source = pl.yield_(other)",
+            "source",
+        ),
+        (
+            "for i, (carry,) in pl.range(1, init_values=((written, other)[0],)):"
+            "\n            source = pl.yield_(carry)",
+            "source",
+        ),
+        (
+            "for i, (carry,) in pl.range(1, init_values=(other,)):"
+            "\n            source = pl.yield_((written, other)[0])",
+            "source",
+        ),
+    ],
+    ids=[
+        "conditional",
+        "inline_projection",
+        "bound_tuple",
+        "independent_parameter",
+        "tuple_alias",
+        "branch_yield",
+        "loop_init",
+        "loop_yield",
+    ],
+)
+def test_gm_fence_tracks_consumer_address(binding, operand):
     before = pl.parse_program(f"""
 @pl.program
 class Before:
@@ -645,10 +675,14 @@ class Before:
         right = pl.move(mat, target_memory=pl.Mem.Right)
         acc = pl.matmul(left, right)
         written = pl.store(acc, [0, 0], slot)
-        {branch}
+        {binding}
         value = pl.load({operand}, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
-        return pl.store(value, [0, 0], out)
+        result = pl.store(value, [0, 0], out)
+        return result
 """)
+    if operand == "other":
+        assert "_intra_block(" not in ir.python_print(_expand_raw(before))
+        return
     with pytest.raises(ValueError, match="shared GM parameter"):
         _expand_raw(before)
 
