@@ -23,6 +23,7 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
+from pypto.runtime.tensor_spec import ScalarSpec
 
 ITERATIONS = 8
 LANE_WIDTH = 16
@@ -183,6 +184,116 @@ def _payload_case(lane: int):
 @st.cases(_payload_case(0), _payload_case(1))
 def test_intra_block_payload_reuse(case_run):
     """Every output row depends on ready and the ack protecting slot reuse."""
+    case_run.assert_passed()
+
+
+def _ordered_store_case(column: int):
+    @pl.jit.incore
+    def write(
+        x: pl.Tensor, identity: pl.Tensor, patch: pl.Tensor, y: pl.InOut[pl.Tensor], col: pl.Scalar[pl.INDEX]
+    ):
+        left = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        right = pl.load(identity, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        product = pl.matmul(left, right, out_dtype=pl.FP32)
+        y = pl.store(product, [0, 0], y)
+        data = pl.load(patch, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        for half in pl.range(2):
+            rows = pl.tile.slice(data, [8, 16], [half * 8, 0])
+            y = pl.store(rows, [half * 8, col], y)
+        return y
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor, identity: pl.Tensor, patch: pl.Tensor, y: pl.InOut[pl.Tensor], col: pl.Scalar[pl.INDEX]
+    ):
+        return write(x, identity, patch, y, col)
+
+    def golden(tensors):
+        y = tensors["y"].clone()
+        y[:, :16] = tensors["x"].float()
+        y[:, column : column + 16] = tensors["patch"]
+        return {"y": y}
+
+    x = torch.arange(256, dtype=torch.float16).reshape(16, 16)
+    return st.case(
+        entry,
+        x,
+        torch.eye(16, dtype=torch.float16),
+        -x.float() - 1,
+        torch.full((16, 32), -1000.0),
+        column,
+        scalars=[ScalarSpec("col", column)],
+        name=f"gm_store_column_{column}",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(_ordered_store_case(0), _ordered_store_case(16))
+def test_automatic_ordered_gm_stores(case_run):
+    """The AIV store wins only where its runtime column overlaps the Cube store."""
+    case_run.assert_passed()
+
+
+def _automatic_payload_case(count: int, dual: bool = False):
+    @pl.jit(auto_scope=False)
+    def entry(
+        x: pl.Tensor,
+        identity: pl.Tensor,
+        slot: pl.InOut[pl.Tensor],
+        out: pl.InOut[pl.Tensor],
+        n: pl.Scalar[pl.INDEX],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="exchange"):
+            for i in pl.range(n):
+                left = pl.load(x, [i * 16, 0], [16, 16], target_memory=pl.Mem.Mat)
+                right = pl.load(identity, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+                product = pl.matmul(left, right, out_dtype=pl.FP32)
+                slot = pl.store(product, [0, 0], slot)
+                if dual:
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        half = pl.load(slot, [lane * 8, 0], [8, 16], target_memory=pl.Mem.Vec)
+                        out = pl.store(pl.add(half, 1.0), [i * 16 + lane * 8, 0], out)
+                else:
+                    value = pl.load(slot, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                    out = pl.store(pl.add(value, 1.0), [i * 16, 0], out)
+        return slot, out
+
+    def golden(tensors):
+        slot = tensors["slot"].clone()
+        out = tensors["out"].clone()
+        if count:
+            slot[:] = tensors["x"][(count - 1) * 16 : count * 16]
+            out[: count * 16] = tensors["x"][: count * 16].float() + 1
+        return {"slot": slot, "out": out}
+
+    x = torch.arange(ITERATIONS * 256, dtype=torch.float16).reshape(ITERATIONS * 16, 16)
+    return st.case(
+        entry,
+        x,
+        torch.eye(16, dtype=torch.float16),
+        torch.full((16, 16), -1.0),
+        torch.full_like(x, -2.0, dtype=torch.float32),
+        count,
+        scalars=[ScalarSpec("n", count)],
+        name=f"gm_slot_{count}_iterations" + ("_two_aivs" if dual else ""),
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _automatic_payload_case(0),
+    _automatic_payload_case(1),
+    _automatic_payload_case(ITERATIONS),
+    _automatic_payload_case(ITERATIONS, dual=True),
+)
+def test_automatic_gm_slot_reuse(case_run):
+    """Each read observes its own generation, including first and final use of a slot."""
     case_run.assert_passed()
 
 

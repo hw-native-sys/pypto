@@ -58,13 +58,12 @@ Cube 端通过 MTE1 等待和 `PIPE_ALL` 栅栏约束事件复用，防止标量
 
 ## 原生负载验证
 
-复用缓冲区验收用例通过 FIX 将 Cube Acc tile 写入 GM，AIV 通过 MTE2
-等待并读取负载，再通过 MTE3 回执保护下一次 Cube 覆盖。
-两条 AIV lane 均使用精确的迭代标签验证 ready/ack 顺序。
-显式 `CORE_GROUP` 共同调度 Cube producer 和按 lane 选择的 AIV consumer，
-使手写 GM 协议与混合核中的自动 direct C2V promotion 分离。
-该 promotion 与手写 FFTS 事件一样，也拒绝与手写块内同步事件混用的 GM 交换；
-手写协议应使用显式 peer kernel。
+显式 `CORE_GROUP` 用例通过 FIX 将 Cube Acc tile 写入 GM，AIV 在 MTE2
+等待并读取，写出结果后在 MTE3 发送回执。
+混合核用例分别执行零次、一次和八次循环，复用同一个 GM 槽位，每次迭代的期望数据各不相同。
+编译器在 MTE2 上为 GM 读取生成回执。双 AIV 用例中，两侧各读完自己的半块后，Cube 即可覆盖。
+写入顺序用例覆盖运行时偏移重叠和互不重叠两种取值。支持的访问类型与事件编号见
+[ExpandMixedKernel](../passes/26-expand_mixed_kernel.md#storeload-跨核依赖)。
 这些 DMA 路径的证据不能推广为标量 D-cache 到 DMA 的发布语义保证。
 
 ## Debug 后端支持范围

@@ -64,14 +64,14 @@ payload visibility and buffer-reuse ordering.
 
 ## Native payload validation
 
-The reused-buffer acceptance cases publish Cube Acc tiles to GM with FIX,
-wait on AIV MTE2, and acknowledge on AIV MTE3 before the next Cube overwrite.
-They validate ready/ack ordering with exact iteration-tagged payloads for each
-AIV lane. An explicit `CORE_GROUP` co-schedules the Cube producer and the
-per-lane AIV consumer; the manual GM protocol stays separate from automatic
-direct C2V promotion in mixed kernels.
-That promotion rejects GM exchanges combined with authored intra-block events,
-just as it does for authored FFTS events; use explicit peers for manual protocols.
+The explicit `CORE_GROUP` tests publish Cube Acc tiles with FIX, wait on AIV
+MTE2, and acknowledge on MTE3 after the consumer stores its result.
+The mixed-kernel tests use the same GM slot for zero, one, and eight iterations.
+Their generated code acknowledges the GM read on MTE2, so Cube can overwrite
+the slot once both participating AIVs have loaded their halves. Each iteration
+has a distinct expected payload. The store-ordering tests check overlapping and
+disjoint runtime offsets. See [ExpandMixedKernel](../passes/26-expand_mixed_kernel.md#storeload-cross-lane-dependencies)
+for the supported accesses and event IDs.
 This DMA-based coverage does not establish scalar D-cache to DMA
 publication semantics.
 

@@ -51,17 +51,18 @@
 #include "pypto/ir/transforms/utils/dead_code_elimination.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/deferred_wait_contract.h"
+#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
-#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/tpop_tfree_finalizer.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/expand_mixed_kernel/a5_gm_sync.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 
 namespace pypto {
@@ -78,6 +79,9 @@ using core_affinity::CVBoundaryMove;
 using core_affinity::CVDirection;
 using cross_core_pipe::BuildAutomaticPipeSetup;
 using cross_core_pipe::PrependPipeSetup;
+using expand_mixed_kernel::GmAccess;
+using expand_mixed_kernel::GmAccessPhase;
+using expand_mixed_kernel::IsUniformScalar;
 using loop_repair::BuildDefMap;
 using loop_repair::FinalizeSplitCoreBody;
 using loop_repair::MakeBody;
@@ -1374,87 +1378,13 @@ TileView BuildCrossCoreTransferView(MemorySpace dest_ms, const TileView& origina
 // C2V payloads below. The legacy GM-backed handshake collector is used only by
 // backends whose cross-core transport requires GM pipe storage (A2/A3).
 
-// A constant separating axis suffices even if the other offset depends on the
-// loop index. Use the transferred (valid) extent, not the backing Acc tile.
-bool DisjointStoreRegions(const CallPtr& first, const CallPtr& second) {
-  auto bounds = [](const CallPtr& store, size_t axis) -> std::optional<std::pair<int64_t, int64_t>> {
-    const auto offsets = As<MakeTuple>(store->args_[1]);
-    const auto tile = As<TileType>(store->args_[0]->GetType());
-    if (store->args_.size() != 3 || !offsets || offsets->elements_.size() != 2 || !tile ||
-        tile->shape_.size() != 2) {
-      return std::nullopt;
-    }
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    const auto& extent = view.valid_shape.empty() ? tile->shape_ : view.valid_shape;
-    if (extent.size() != 2) return std::nullopt;
-    const auto start = As<ConstInt>(offsets->elements_[axis]);
-    const auto size = As<ConstInt>(extent[axis]);
-    if (!start || !size || start->value_ < 0 || size->value_ < 0) return std::nullopt;
-    return std::make_pair(start->value_, size->value_);
-  };
-  for (size_t axis = 0; axis < 2; ++axis) {
-    const auto lhs = bounds(first, axis);
-    const auto rhs = bounds(second, axis);
-    if (!lhs || !rhs) continue;
-    // Both starts are nonnegative, so their difference cannot overflow.
-    const auto [lhs_start, lhs_size] = *lhs;
-    const auto [rhs_start, rhs_size] = *rhs;
-    if (lhs_size <= rhs_start - lhs_start || rhs_size <= lhs_start - rhs_start) return true;
-  }
-  return false;
-}
-
-struct GmAccess {
-  StmtPtr stmt;
-  CallPtr call;
-  CoreAffinity affinity;
-  size_t order;
-  bool top_level;
+// Store-result SSA values removed from a split lane still name the proven
+// shared parameter. Loop repair and the final clone must use the same binding.
+using GmHandles = std::unordered_map<const Var*, const Var*>;
+struct PeerGmHandles {
+  GmHandles aic;
+  GmHandles aiv;
 };
-
-struct GmAccessPhase {
-  std::vector<GmAccess> stores;
-  std::vector<GmAccess> loads;
-};
-
-// A removed Cube store can seed an AIV loop which only writes the same output.
-// Its destination handle is sufficient if the writes cannot touch the same elements.
-void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
-                               const std::unordered_set<const Var*>& vector_store_initializers,
-                               bool is_unescaped_parameter, std::unordered_set<const Var*>& seeds) {
-  // An unrelated write can precede the producer on either core. Match the SSA
-  // result actually carried by a vector loop before checking all other writes.
-  const auto& stores = phase.stores;
-  auto seed = std::find_if(stores.begin(), stores.end(), [&](const GmAccess& write) {
-    const auto assign = As<AssignStmt>(write.stmt);
-    return write.affinity == CoreAffinity::CUBE && assign &&
-           vector_store_initializers.count(assign->var_.get());
-  });
-  if (seed == stores.end()) return;
-  // Disjoint stores alone do not order a Cube read against a later vector write.
-  CHECK_SPAN(phase.loads.empty(), seed->stmt->span_)
-      << "Cannot order a Cube read of '" << origin->name_hint_
-      << "' against the AIV output loop; use explicit AIC/AIV kernels for ordered accesses";
-
-  const auto producer = As<AssignStmt>(seed->stmt);
-  const auto dest = AsVarLike(seed->call->args_[2]);
-  const auto tensor = AsTensorTypeLike(origin->GetType());
-  bool safe = seed->top_level && dest.get() == origin && is_unescaped_parameter && tensor &&
-              tensor->shape_.size() == 2 && structural_equal(producer->var_->GetType(), dest->GetType());
-  if (safe && tensor->tensor_view_) {
-    const auto& view = *tensor->tensor_view_;
-    safe = view.layout == TensorLayout::ND &&
-           (view.stride.empty() ||
-            tensor_view_semantics::IsCanonicalView(tensor->shape_, view.stride, view.layout, false));
-  }
-  for (auto it = stores.begin(); safe && it != stores.end(); ++it) {
-    if (it != seed) safe = it->affinity == CoreAffinity::VECTOR && DisjointStoreRegions(seed->call, it->call);
-  }
-  CHECK_SPAN(safe, seed->stmt->span_)
-      << "Cannot prove disjoint writes for the AIV output loop seeded by a Cube store to '"
-      << origin->name_hint_ << "'; use explicit AIC/AIV kernels for ordered writes";
-  seeds.insert(producer->var_.get());
-}
 
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
 // a GM acquire, so an unused FIFO token cannot order a later MTE2 load.
@@ -1466,23 +1396,15 @@ void CollectDisjointOutputSeed(const GmAccessPhase& phase, const Var* origin,
 // even when a later vector operation overwrites its input tile in place.
 // This analysis is O(N log N): two IR walks, indexed SSA roots, and one sort
 // per disjoint tensor's partition list. No element-sized coverage bitmap.
-std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
-                                          const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
-                                          bool has_split_consumers, const std::vector<VarPtr>& params,
-                                          std::unordered_set<const Var*>& aiv_store_seeds) {
+std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
+                                        const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
+                                        int aiv_lanes, bool authored_sync, const std::vector<VarPtr>& params,
+                                        PeerGmHandles& handles) {
   std::unordered_map<const Var*, const Var*> roots;
-  // Plain tensor copies and loop carries preserve the initializer's SSA source.
-  // A store defines a new source even though its allocation root is unchanged.
-  struct TensorSource {
-    const Var* value;
-    const Var* carry;  // Nearest active carry, preserved by plain copies.
-  };
-  std::unordered_map<const Var*, TensorSource> tensor_sources;
-  auto source_of = [&](const Var* var) {
-    auto it = tensor_sources.find(var);
-    return it == tensor_sources.end() ? TensorSource{var, nullptr} : it->second;
-  };
-  std::unordered_set<const Var*> vector_store_initializers;
+  std::unordered_set<const Var*> uniform;
+  for (const auto& param : params) {
+    if (As<ScalarType>(param->GetType())) uniform.insert(param.get());
+  }
   std::unordered_map<const Var*, GmAccessPhase> phases;
   std::vector<const Var*> origin_order;
   std::unordered_set<const Var*> escaped;
@@ -1490,8 +1412,11 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
   // A conditional or loop can rebind a tensor to a different allocation. Its
   // subsequent accesses cannot be assigned to either origin uniquely.
   std::unordered_set<const Var*> ambiguous_origins;
-  bool authored_sync = false;
+  expand_mixed_kernel::AmbiguousGmAliases ambiguous_aliases;
   bool authored_pipe = false;
+  bool unknown_protocol = false;
+  std::optional<size_t> first_fifo;
+  expand_mixed_kernel::A5GmSyncPlan gm_sync;
   size_t order = 0;
   auto root = [&](const Var* var) {
     // Definitions are visited before their uses; each alias points directly
@@ -1506,40 +1431,41 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       if (AsTensorTypeLike(var->GetType())) uses_of_origins.insert(root(var));
     }
   };
+  auto record_possible_aliases = [&](const VarPtr& result, const ExprPtr& expr) {
+    std::unordered_set<const Var*> candidates;
+    record_tensor_uses(expr, candidates);
+    for (const Var* candidate : candidates) ambiguous_aliases.Connect(result.get(), candidate);
+    escaped.insert(candidates.begin(), candidates.end());
+  };
   auto yielded_var = [](const YieldStmtPtr& yield, size_t index) -> VarPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
     return AsVarLike(yield->value_[index]);
   };
-  auto join_tensor_paths = [&](const VarPtr& result, const VarPtr& lhs, const VarPtr& rhs,
-                               const Var* loop_carry) {
+  auto join_tensor_paths = [&](const VarPtr& result, const VarPtr& lhs, const VarPtr& rhs) {
     if (!AsTensorTypeLike(result->GetType())) return;
     const Var* lhs_root = lhs ? root(lhs.get()) : nullptr;
     const Var* rhs_root = rhs ? root(rhs.get()) : nullptr;
     if (!lhs_root || lhs_root != rhs_root) {
+      ambiguous_aliases.Connect(result.get(), lhs_root);
+      ambiguous_aliases.Connect(result.get(), rhs_root);
+      ambiguous_origins.insert(result.get());
       if (lhs_root) ambiguous_origins.insert(lhs_root);
       if (rhs_root) ambiguous_origins.insert(rhs_root);
       return;
     }
     roots[result.get()] = lhs_root;
-    // Two writes can share an allocation while defining different values. A
-    // control-flow result preserves a store identity only if both paths agree.
-    const auto left = source_of(lhs.get());
-    const auto right = source_of(rhs.get());
-    // A sibling carry can change on later iterations even if it started at
-    // the same value. Only forward this slot, or the same incoming SSA source.
-    if (left.value == right.value &&
-        (left.carry == right.carry || (loop_carry && right.carry == loop_carry))) {
-      tensor_sources.emplace(result.get(), left);
-    }
   };
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
       if (auto init = AsVarLike(arg->initValue_); init && AsTensorTypeLike(init->GetType())) {
-        tensor_sources.emplace(arg.get(), TensorSource{source_of(init.get()).value, arg.get()});
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
-        record_tensor_uses(arg->initValue_, escaped);
+        if (AsTensorTypeLike(arg->GetType())) {
+          record_possible_aliases(arg, arg->initValue_);
+        } else {
+          record_tensor_uses(arg->initValue_, escaped);
+        }
       }
     }
   };
@@ -1548,65 +1474,82 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       const auto init = AsVarLike(loop->iter_args_[i]->initValue_);
       // Zero iterations return the initializer; otherwise the loop returns its yield.
-      join_tensor_paths(loop->return_vars_[i], init, yielded_var(yield, i), loop->iter_args_[i].get());
+      join_tensor_paths(loop->return_vars_[i], init, yielded_var(yield, i));
     }
   };
-  std::function<void(const std::vector<StmtPtr>&, bool)> collect;
-  collect = [&](const std::vector<StmtPtr>& body, bool top_level) {
+  std::function<void(const std::vector<StmtPtr>&, const Stmt*, bool, bool)> collect;
+  collect = [&](const std::vector<StmtPtr>& body, const Stmt* parent, bool uniform_control, bool in_loop) {
     for (const auto& stmt : body) {
+      const Stmt* outer = parent ? parent : stmt.get();
       const size_t position = order++;
       auto assign = As<AssignStmt>(stmt);
       auto eval = As<EvalStmt>(stmt);
-      auto call = assign ? As<Call>(assign->value_) : eval ? As<Call>(eval->expr_) : nullptr;
-      if (IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
-          IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block")) {
-        authored_sync = true;
-      }
+      const auto value = assign ? assign->value_ : eval ? eval->expr_ : nullptr;
+      auto call = As<Call>(value);
       if (IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe") ||
+          IsOp(call, "tile.tpush_to_aiv_direct") || IsOp(call, "tile.mark_remote_written") ||
           IsOp(call, "tile.tpush_to_aiv") || IsOp(call, "tile.tpop_from_aic") ||
           IsOp(call, "tile.tpush_to_aic") || IsOp(call, "tile.tpop_from_aiv") ||
-          GetSplitReshapeOpName(call) || (call && ClassifyMoveDirection(call) != CVDirection::NONE)) {
-        // Both directions share automatic FIFO setup. Existing boundary moves
-        // also become endpoints later; adding payloads could form a wait cycle
-        // or recycle a slot still live through a yield/in-place alias. Without
-        // a lifetime proof, leave such protocols to explicit transfers.
+          GetSplitReshapeOpName(call)) {
         authored_pipe = true;
+        unknown_protocol = true;
+      } else if (call && ClassifyMoveDirection(call) != CVDirection::NONE) {
+        authored_pipe = true;
+        // Only an ordinary downstream C2V FIFO with no outstanding earlier
+        // transfers can coexist with the GM wait without a lifetime proof.
+        if (!first_fifo) first_fifo = position;
+        unknown_protocol |= parent != nullptr || ClassifyMoveDirection(call) != CVDirection::CUBE_TO_VECTOR;
+      }
+      // Opaque code can use the same flag banks or wait for either peer.
+      unknown_protocol |= (call && As<GlobalVar>(call->op_)) || As<Submit>(value) || As<InlineStmt>(stmt) ||
+                          As<SimtLaunchStmt>(stmt) || IsOp(call, "system.syncall") ||
+                          IsOp(call, "system.tfree_to_aic") || IsOp(call, "system.tfree_to_aiv") ||
+                          As<BreakStmt>(stmt) || As<ContinueStmt>(stmt) ||
+                          (As<ReturnStmt>(stmt) && (parent || stmt != stmts.back()));
+      if (assign && As<ScalarType>(assign->var_->GetType()) && IsUniformScalar(assign->value_, uniform)) {
+        uniform.insert(assign->var_.get());
       }
       if (assign && !call) {
         if (auto source = AsVarLike(assign->value_); source && AsTensorTypeLike(source->GetType())) {
-          tensor_sources.emplace(assign->var_.get(), source_of(source.get()));
           roots[assign->var_.get()] = root(source.get());
         } else if (!AsVarLike(assign->value_)) {
           // A tuple can hide an output alias from the per-tensor access table.
           record_tensor_uses(assign->value_, ambiguous_origins);
+          if (AsTensorTypeLike(assign->var_->GetType()))
+            record_possible_aliases(assign->var_, assign->value_);
         }
       }
       if (call && (IsOp(call, "tile.store") || IsOp(call, "tile.load"))) {
         const bool store = IsOp(call, "tile.store");
-        const auto tensor = AsVarLike(call->args_[store ? 2 : 0]);
-        if (tensor) {
-          const Var* origin = root(tensor.get());
+        const auto& operand = call->args_[store ? 2 : 0];
+        auto record_access = [&](const Var* origin) {
           if (!phases.count(origin)) origin_order.push_back(origin);
           auto& phase = phases[origin];
           const auto affinity = stmt_map.at(stmt.get());
-          if (store && affinity == CoreAffinity::VECTOR) {
-            const auto source = source_of(tensor.get());
-            if (source.carry) vector_store_initializers.insert(source.value);
-          }
-          // An ignored store result does not remove its memory effect. Record
-          // Eval accesses before marking them unsupported, so an all-bare
-          // producer phase cannot disappear at the empty-side check below.
-          (store ? phase.stores : phase.loads).push_back({stmt, call, affinity, position, top_level});
-          if (assign) {
-            if (store) roots[assign->var_.get()] = origin;
-          } else {
-            escaped.insert(origin);
-          }
+          (store ? phase.stores : phase.loads)
+              .push_back({stmt, call, affinity, position, outer, uniform_control, in_loop});
+        };
+        if (auto tensor = AsVarLike(operand)) {
+          const Var* origin = root(tensor.get());
+          record_access(origin);
+          if (store && assign) roots[assign->var_.get()] = origin;
+        } else {
+          // A projection or opaque expression may still name the peer's GM.
+          // Record that access so splitting cannot silently lose the dependency.
+          std::unordered_set<const Var*> candidates;
+          record_tensor_uses(operand, candidates);
+          for (const Var* candidate : candidates) record_access(candidate);
+          ambiguous_origins.insert(candidates.begin(), candidates.end());
+          if (store && assign) record_possible_aliases(assign->var_, operand);
         }
-      } else if (call || (assign && As<Submit>(assign->value_)) || (eval && As<Submit>(eval->expr_))) {
+      } else if (call || As<Submit>(value)) {
         // Include nested argument tuples and Submit: an opaque operation can
         // change the tensor through an alias before a later consumer load.
-        record_tensor_uses(assign ? assign->value_ : eval->expr_, escaped);
+        if (assign && AsTensorTypeLike(assign->var_->GetType())) {
+          record_possible_aliases(assign->var_, assign->value_);
+        } else {
+          record_tensor_uses(assign ? assign->value_ : eval->expr_, escaped);
+        }
       } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
         for (const auto& arg : launch->args_) record_tensor_uses(arg, escaped);
       }
@@ -1614,21 +1557,25 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
         // Carrying a tensor escapes this static phase. Still track stable
         // origins so a post-loop load cannot evade the escape diagnostic.
         enter_carries(loop);
-        collect(FlattenBody(loop->body_), false);
+        const bool common = uniform_control && loop->kind_ != ForKind::Parallel &&
+                            IsUniformScalar(loop->start_, uniform) && IsUniformScalar(loop->stop_, uniform) &&
+                            IsUniformScalar(loop->step_, uniform);
+        if (common) uniform.insert(loop->loop_var_.get());
+        collect(FlattenBody(loop->body_), outer, common, true);
         exit_carries(loop);
       } else if (auto loop = As<WhileStmt>(stmt)) {
         enter_carries(loop);
-        collect(FlattenBody(loop->body_), false);
+        collect(FlattenBody(loop->body_), outer, false, true);
         exit_carries(loop);
       } else if (auto branch = As<IfStmt>(stmt)) {
-        collect(FlattenBody(branch->then_body_), false);
-        if (branch->else_body_) collect(FlattenBody(*branch->else_body_), false);
+        const bool common = uniform_control && IsUniformScalar(branch->condition_, uniform);
+        collect(FlattenBody(branch->then_body_), outer, common, in_loop);
+        if (branch->else_body_) collect(FlattenBody(*branch->else_body_), outer, common, in_loop);
         const auto then_yield = transform_utils::GetLastYieldStmt(branch->then_body_);
         const auto else_yield =
             branch->else_body_ ? transform_utils::GetLastYieldStmt(*branch->else_body_) : nullptr;
         for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
-          join_tensor_paths(branch->return_vars_[i], yielded_var(then_yield, i), yielded_var(else_yield, i),
-                            nullptr);
+          join_tensor_paths(branch->return_vars_[i], yielded_var(then_yield, i), yielded_var(else_yield, i));
         }
       } else if (auto reg = As<RegScopeStmt>(stmt)) {
         var_collectors::VarDefUseCollector uses;
@@ -1639,7 +1586,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       }
     }
   };
-  collect(stmts, true);
+  collect(stmts, nullptr, true, false);
+  ambiguous_aliases.Check(phases);
   std::unordered_map<const Stmt*, StmtPtr> replacements;
   auto& registry = OpRegistry::GetInstance();
   auto static_value = [](const ExprPtr& expr) -> int64_t {
@@ -1675,19 +1623,38 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     const bool vector_reads = std::any_of(phase.loads.begin(), phase.loads.end(), [](const GmAccess& a) {
       return a.affinity == CoreAffinity::VECTOR;
     });
-    if (!vector_reads) {
-      CollectDisjointOutputSeed(
-          phase, origin, vector_store_initializers,
-          parameters.count(origin) && !escaped.count(origin) && !ambiguous_origins.count(origin),
-          aiv_store_seeds);
-      continue;
-    }
+    const bool vector_writes = std::any_of(phase.stores.begin(), phase.stores.end(), [](const GmAccess& a) {
+      return a.affinity == CoreAffinity::VECTOR;
+    });
     const bool cube_writes = std::any_of(phase.stores.begin(), phase.stores.end(),
                                          [](const GmAccess& a) { return a.affinity == CoreAffinity::CUBE; });
-    if (!cube_writes) continue;
+    if (!cube_writes || (!vector_reads && !vector_writes)) continue;
+
+    auto bind_handles = [&]() {
+      CHECK_SPAN(parameters.count(origin) && !escaped.count(origin) && !ambiguous_origins.count(origin),
+                 phase.stores.front().stmt->span_)
+          << "Cannot establish a shared GM parameter for cross-core accesses to '" << origin->name_hint_
+          << "'";
+      for (const auto& write : phase.stores) {
+        if (auto assign = As<AssignStmt>(write.stmt)) {
+          CHECK_SPAN(structural_equal(assign->var_->GetType(), origin->GetType()), write.stmt->span_)
+              << "Cannot bind GM store result to a different view of '" << origin->name_hint_ << "'";
+          auto& peer = write.affinity == CoreAffinity::CUBE ? handles.aiv : handles.aic;
+          peer.emplace(assign->var_.get(), origin);
+        }
+      }
+    };
+    if (!vector_reads) {
+      bind_handles();
+      if (!phase.loads.empty() || !expand_mixed_kernel::HasDisjointOutputStores(phase, origin)) {
+        gm_sync.Add(phase, origin);
+      }
+      continue;
+    }
     const auto tensor = As<TensorType>(origin->GetType());
     bool supported = tensor && tensor->shape_.size() == 2 && !escaped.count(origin) &&
-                     !carried_origins.count(origin) && !authored_pipe && !has_split_consumers;
+                     !ambiguous_origins.count(origin) && !carried_origins.count(origin) && !authored_pipe &&
+                     aiv_lanes == 1;
     const int64_t rows = supported ? static_value(tensor->shape_[0]) : -1;
     const int64_t cols = supported ? static_value(tensor->shape_[1]) : -1;
     supported &= rows > 0 && cols > 0;
@@ -1696,13 +1663,22 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
                    tensor->dtype_ == DataType::BF16;
     }
     if (tensor && tensor->tensor_view_) supported &= tensor->tensor_view_->layout == TensorLayout::ND;
+    if (supported) {
+      // The complete snapshot must fit on one AIV even if every individual
+      // partition fits. Keep the GM loads when the snapshot alone is too large.
+      const auto* handler = PassContext::Current()->GetBackendHandler();
+      const auto bytes = utils::StaticPhysicalAllocationBytes(tensor, MemorySpace::Vec, handler);
+      const auto capacity = handler->GetCapacityBytes(MemorySpace::Vec);
+      supported = bytes && (capacity == 0 || *bytes <= capacity);
+    }
     std::vector<std::pair<int64_t, int64_t>> intervals;
     for (const auto& write : phase.stores) {
       const auto tile = As<TileType>(write.call->args_[0]->GetType());
       const auto offsets = As<MakeTuple>(write.call->args_[1]);
-      bool valid = tensor && write.top_level && write.affinity == CoreAffinity::CUBE &&
-                   write.call->args_.size() == 3 && tile && tile->shape_.size() == 2 && offsets &&
-                   offsets->elements_.size() == 2 && tile->dtype_ == tensor->dtype_;
+      bool valid = tensor && As<AssignStmt>(write.stmt) && write.outer == write.stmt.get() &&
+                   write.affinity == CoreAffinity::CUBE && write.call->args_.size() == 3 && tile &&
+                   tile->shape_.size() == 2 && offsets && offsets->elements_.size() == 2 &&
+                   tile->dtype_ == tensor->dtype_;
       // Atomic/quantized/activated stores change the value written to GM;
       // their raw Acc payload is not an equivalent consumer value.
       valid &= write.call->GetKwarg<int>("atomic", 0) == 0 && write.call->GetKwarg<int>("st_phase", 0) == 0 &&
@@ -1733,10 +1709,17 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     supported &= covered == rows;
     for (const auto& read : phase.loads) {
       const auto type = As<TileType>(read.call->GetType());
-      supported &= tensor && read.affinity == CoreAffinity::VECTOR &&
+      supported &= tensor && As<AssignStmt>(read.stmt) && read.affinity == CoreAffinity::VECTOR &&
                    read.order > phase.stores.back().order && type && type->shape_.size() == 2 &&
                    type->dtype_ == tensor->dtype_ && read.call->args_.size() == 4 &&
                    !read.call->GetKwarg<bool>("clamp", false);
+      if (type) {
+        const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+        const auto& valid = view.valid_shape.empty() ? type->shape_ : view.valid_shape;
+        supported &= valid.size() == 2 && std::all_of(valid.begin(), valid.end(), [&](const ExprPtr& dim) {
+                       return static_value(dim) > 0;
+                     });
+      }
     }
     // Event presence alone never proves that a GM exchange is ordered. In
     // particular, unrelated events must not exempt an unsupported phase from
@@ -1745,10 +1728,12 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     CHECK_SPAN(!authored_sync, phase.stores.front().stmt->span_)
         << "Direct C2V promotion cannot mix an automatic write phase with authored cross-core events; "
            "use explicit tile moves or explicit AIC/AIV kernels";
-    CHECK_SPAN(supported, phase.stores.front().stmt->span_)
-        << "Direct C2V promotion requires a complete static 2D row-partition write phase before vector "
-           "reads; use explicit tile moves or separate producer/consumer tasks for tensor '"
-        << origin->name_hint_ << "'";
+    if (!supported) {
+      bind_handles();
+      gm_sync.Add(phase, origin);
+      continue;
+    }
+    if (!first_fifo || phase.stores.front().order < *first_fifo) first_fifo = phase.stores.front().order;
 
     VarPtr snapshot;
     size_t partition = 0;
@@ -1792,14 +1777,9 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       // A GM load reads only its valid extent, whereas a slice's whole
       // physical window must fit in the snapshot. Use that valid extent as
       // the slice allocation; static dimensions are required by tile.slice.
-      // Dynamic/empty valid regions need an explicit transfer instead of an
-      // overhanging on-chip view whose bounds cannot be represented here.
       bool padded = false;
       for (size_t dim = 0; dim < valid.size(); ++dim) {
         const int64_t count = static_value(valid[dim]);
-        CHECK_SPAN(count > 0, span)
-            << "Direct C2V promotion requires positive static consumer valid extents; "
-               "use explicit tile moves for dynamic or empty valid regions";
         padded |= count != static_value(type->shape_[dim]);
       }
       auto valid_tuple = normalize_index_tuple(std::make_shared<MakeTuple>(valid, span));
@@ -1851,6 +1831,8 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       replacements[read.stmt.get()] = MakeBody(emitted, span);
     }
   }
+  std::unordered_map<const Stmt*, std::vector<StmtPtr>> after_outer;
+  gm_sync.Emit(aiv_lanes, first_fifo, unknown_protocol || authored_sync, replacements, after_outer);
   class Rewriter : public IRMutator {
    public:
     explicit Rewriter(const std::unordered_map<const Stmt*, StmtPtr>& replacements)
@@ -1858,6 +1840,10 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
 
    protected:
     StmtPtr VisitStmt_(const AssignStmtPtr& stmt) override {
+      auto it = replacements_.find(stmt.get());
+      return it == replacements_.end() ? stmt : it->second;
+    }
+    StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override {
       auto it = replacements_.find(stmt.get());
       return it == replacements_.end() ? stmt : it->second;
     }
@@ -1876,8 +1862,16 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
    private:
     const std::unordered_map<const Stmt*, StmtPtr>& replacements_;
   } rewriter(replacements);
-  if (replacements.empty()) return stmts;
-  return FlattenBody(rewriter.VisitStmt(MakeBody(stmts, stmts.front()->span_)));
+  if (replacements.empty() && after_outer.empty()) return stmts;
+  std::vector<StmtPtr> result;
+  for (const auto& stmt : stmts) {
+    auto children = FlattenBody(rewriter.VisitStmt(stmt));
+    result.insert(result.end(), children.begin(), children.end());
+    if (auto tail = after_outer.find(stmt.get()); tail != after_outer.end()) {
+      result.insert(result.end(), tail->second.begin(), tail->second.end());
+    }
+  }
+  return result;
 }
 
 struct GmSyncPush {
@@ -2604,9 +2598,14 @@ class ParameterTypeRemapper : public IRMutator {
 // copied as a whole, so checking only leaf statements while splitting misses
 // nested unpinned events. This fixed traversal remains linear in the body size.
 class NamedEventPlacementValidator : public IRVisitor {
+ public:
+  bool authored_sync = false;
+
  protected:
   void VisitExpr_(const CallPtr& call) override {
-    if (IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block")) {
+    const bool intra = IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
+    authored_sync |= intra || IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait");
+    if (intra) {
       CHECK_SPAN(call->HasKwarg("core_type"), call->span_)
           << call->op_->name_ << " in a mixed kernel requires core_type=KernelType.AIC or "
           << "KernelType.AIV; an unpinned named event cannot be duplicated";
@@ -2680,7 +2679,8 @@ struct ExpandedKernel {
 
 ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, const AivPlacement& placement,
                                    bool had_regions, const ProgramPtr& program) {
-  NamedEventPlacementValidator().VisitStmt(func->body_);
+  NamedEventPlacementValidator events;
+  events.VisitStmt(func->body_);
   // Custom pipelines may call this pass without LowerAutoVectorSplit. Do not
   // let retired mixed AUTO metadata reach the standalone AIV/AIC halving path.
   const auto split_mode = func->GetSplitMode();
@@ -2740,11 +2740,15 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   std::unordered_map<const Var*, ExprPtr> simt_gm_aliases;
   AnalyzeStmtsAffinity(stmts, stmt_map, var_affinity, tpop_defs, placement, &simt_gm_aliases);
 
-  std::unordered_set<const Var*> aiv_store_seeds;
+  PeerGmHandles gm_handles;
   const bool gm_pipe = PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer();
   if (!gm_pipe) {
-    stmts = PromoteDirectC2VData(stmts, stmt_map, had_regions || func->GetAttr<bool>(kAttrSplitAiv, false),
-                                 func->params_, aiv_store_seeds);
+    // LowerAutoVectorSplit stamps split_aiv before the two-AIV dispatch is built.
+    // A bare region in a custom pipeline has no established dispatch contract.
+    const bool dual =
+        func->GetAttr<bool>(kAttrSplitAiv, false) || func->GetAttr<bool>(kAttrDualAivDispatch, false);
+    const int aiv_lanes = dual ? 2 : had_regions ? 0 : 1;
+    stmts = LowerA5GmExchanges(stmts, stmt_map, aiv_lanes, events.authored_sync, func->params_, gm_handles);
     tpop_defs = CollectTpopDefs(stmts);
     stmt_map.clear();
     var_affinity.clear();
@@ -2805,18 +2809,20 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // not truly dangling. Pass the keys to FinalizeSplitCoreBody so its
   // StripDanglingIfReturnVars phase doesn't drop IfStmt return_vars whose
   // yields reference those Vars.
-  auto remap_keys = [](const std::unordered_map<const Var*, VarPtr>& m) {
+  auto remap_keys = [](const std::unordered_map<const Var*, VarPtr>& m, const GmHandles& handles) {
     std::unordered_set<const Var*> keys;
-    keys.reserve(m.size());
+    keys.reserve(m.size() + handles.size());
+    for (const auto& kv : handles) keys.insert(kv.first);
     for (const auto& kv : m) keys.insert(kv.first);
     return keys;
   };
   // `func->params_`: both split bodies still reference the original function's
   // Var pointers at this point (DeepClone has not run yet), so the source
   // signature is what makes a yield of a parameter resolvable on either lane.
-  auto aic_final = FinalizeTpopTfrees(
-      FinalizeSplitCoreBody(aic_stmts_no_return, original_def_map, remap_keys(aic_tpop_remap), func->params_),
-      CoreSide::AIC, aic_tpop_remap, program);
+  auto aic_final =
+      FinalizeTpopTfrees(FinalizeSplitCoreBody(aic_stmts_no_return, original_def_map,
+                                               remap_keys(aic_tpop_remap, gm_handles.aic), func->params_),
+                         CoreSide::AIC, aic_tpop_remap, program);
 
   // Build AIV body (recursive — handles MIXED compound stmts)
   std::unordered_map<const Var*, VarPtr> aiv_tpop_remap;
@@ -2824,8 +2830,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
                                  superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
   // Repair may restore a plain alias used by a loop. Stop at the proven Cube
   // store result: the AIV clone below binds that result to the output parameter.
-  auto aiv_defined = remap_keys(aiv_tpop_remap);
-  aiv_defined.insert(aiv_store_seeds.begin(), aiv_store_seeds.end());
+  auto aiv_defined = remap_keys(aiv_tpop_remap, gm_handles.aiv);
   // An initializer can also be an arbitrary tensor expression. If its handle
   // was not proven above, restoring the Cube store would repeat its GM effect.
   auto validate_aiv_restore = [&](const StmtPtr& def) {
@@ -2973,6 +2978,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
   // applies the repoint.
   auto aic_body_stmt = apply_tpop_remap(MakeBody(aic_final, func->span_), aic_tpop_remap);
   RemapDanglingGmRefsToParam(aic_body_stmt, aic_map, gm_origin_map, simt_written_params, func);
+  for (const auto& [handle, param] : gm_handles.aic) aic_map[handle] = aic_map.at(param);
   auto [aic_cloned_body, aic_clone_map_unused] = DeepClone(aic_body_stmt, aic_map);
   (void)aic_clone_map_unused;
   auto aic_func = std::make_shared<Function>(aic_name, aic_params, func->param_directions_,
@@ -3029,6 +3035,7 @@ ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, c
     RemapDanglingGmRefsToParam(aiv_body_stmt, aiv_map, gm_origin_map, simt_written_params, func);
   }
 
+  for (const auto& [handle, param] : gm_handles.aiv) aiv_map[handle] = aiv_map.at(param);
   auto [aiv_cloned_body, aiv_clone_map_unused] = DeepClone(aiv_body_stmt, aiv_map);
   (void)aiv_clone_map_unused;
   auto aiv_attrs = std::move(core_attrs);
