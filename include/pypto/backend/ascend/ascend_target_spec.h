@@ -69,10 +69,16 @@ struct AscendMemorySpec {
   [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 
+struct AscendLayoutSpec {
+  /// The pinned NZ Mat load can address column blocks beyond the 16-bit DMA gap.
+  bool supports_wide_nz_mat_load = false;
+};
+
 struct AscendTargetSpec {
   AscendToolchainSpec toolchain;
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;
+  AscendLayoutSpec layout;
 };
 
 [[nodiscard]] OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec,

@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
@@ -372,10 +373,9 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
-  static const backend::BackendHandler* GetConfiguredHandler() {
-    if (!backend::BackendConfig::IsConfigured()) return nullptr;
-    const auto* ctx = PassContext::Current();
-    return ctx ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
+  static const backend::Backend* GetConfiguredBackend() {
+    if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();
+    return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
   }
 
   /// Lower an Acc or boxed DMA store to NZ. Reuse the existing fourth operand
@@ -386,10 +386,7 @@ class BlockNzMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(args.size() >= 3 && args.size() <= 5, op->span_)
         << "Internal error: tile.store expects tile, offsets, tensor, optional partition and FIXPIPE "
            "controls";
-    const auto* ctx = PassContext::Current();
-    const auto* target =
-        ctx ? ctx->TryGetBackend()
-            : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+    const auto* target = GetConfiguredBackend();
     auto tile = As<TileType>(op->args_[0]->GetType());
     auto tensor = AsTensorTypeLike(op->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(tile && tensor, op->span_)
@@ -644,8 +641,9 @@ class BlockNzMutator : public IRMutator {
     // otherwise (``src/backend/ascend/pto_ops_memory.cpp``). Measure the same
     // tuple: a narrowed valid_shape loads fewer row fractals and leaves a
     // larger gap than shapes alone would suggest.
-    const auto* handler = GetConfiguredHandler();
-    if (!handler || !handler->SupportsWideNzLoadGap()) {
+    const auto* target_backend = GetConfiguredBackend();
+    const auto* spec = target_backend ? target_backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
+    if (!spec || !spec->layout.supports_wide_nz_mat_load) {
       CheckNzGmGapFitsBurstStride(tensor_type->shape_, args.size() >= 4 ? args[3] : args[2], op->span_);
     }
     return args;
