@@ -961,18 +961,23 @@ class Program:
             with pytest.raises(ValueError, match=r"kernel.*out.*consistent static stride"):
                 passes.optimize_orch_tensors()(program)
 
-    @pytest.mark.parametrize("standalone", [False, True], ids=["same_assemble", "standalone"])
-    def test_graph_invocations_have_independent_destinations(self, standalone):
-        second = "value1" if standalone else "pl.tensor.assemble(p1, value1, [0, 0])"
-        width = 32 if standalone else 64
+    @pytest.mark.parametrize("standalone", ["none", "first", "second"])
+    @pytest.mark.parametrize(
+        "helper,writer",
+        [(h, "InCore") for h in ("Graph", "Group", "Spmd", "Orchestration", "Opaque")]
+        + [("Group", k) for k in ("AIC", "AIV")],
+    )
+    def test_graph_invocations_have_independent_destinations(self, standalone, helper, writer):
+        first = "value0" if standalone == "first" else "pl.tensor.assemble(p0, value0, [0, 0])"
+        second = "value1" if standalone == "second" else "pl.tensor.assemble(p1, value1, [0, 0])"
         program = pl.parse_program(f"""
 @pl.program
 class Program:
-    @pl.function(type=pl.FunctionType.InCore)
+    @pl.function(type=pl.FunctionType.{writer})
     def kernel(self, out: pl.Out[pl.Tensor[[4, 32], pl.FP32]]) -> pl.Tensor[[4, 32], pl.FP32]:
         return out
 
-    @pl.function(type=pl.FunctionType.Graph)
+    @pl.function(type=pl.FunctionType.{helper})
     def layer(self) -> pl.Tensor[[4, 32], pl.FP32]:
         tmp = pl.tensor.create([4, 32], dtype=pl.FP32)
         value = self.kernel(tmp)
@@ -980,14 +985,15 @@ class Program:
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, p0: pl.Out[pl.Tensor[[4, 64], pl.FP32]], p1: pl.Out[pl.Tensor[[4, 64], pl.FP32]]
-    ) -> tuple[pl.Tensor[[4, 64], pl.FP32], pl.Tensor[[4, {width}], pl.FP32]]:
+    ) -> tuple[pl.Tensor[[4, {32 if standalone == "first" else 64}], pl.FP32],
+               pl.Tensor[[4, {32 if standalone == "second" else 64}], pl.FP32]]:
         value0 = self.layer()
-        first = pl.tensor.assemble(p0, value0, [0, 0])
+        first = {first}
         value1 = self.layer()
         second = {second}
         return first, second
 """)
-        if standalone:
+        if standalone != "none":
             with pytest.raises(ValueError, match=r"kernel.*out.*consistent static stride"):
                 passes.optimize_orch_tensors()(program)
         else:
@@ -6513,7 +6519,8 @@ class Program:
             ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
 
     @pytest.mark.parametrize("scalar_first", [True, False], ids=["scalar_first", "tensor_first"])
-    def test_scalar_parameter_order_preserves_tensor_pitch(self, scalar_first):
+    @pytest.mark.parametrize("via_helper", [False, True], ids=["direct", "forward"])
+    def test_scalar_parameter_order_preserves_tensor_pitch(self, scalar_first, via_helper):
         span = ir.Span.unknown()
         w = ir.Var("w", ir.ScalarType(DataType.INDEX), span)
         y = ir.Var("y", ir.TensorType([8, w], DataType.FP32), span)
@@ -6522,8 +6529,15 @@ class Program:
         x = ir.Var("x", ir.TensorType([8, n], DataType.FP32), span)
         params = [n, x] if scalar_first else [x, n]
         body = ir.EvalStmt(ir.Call(ir.GlobalVar("kernel"), [n, x], ir.UnknownType(), span), span)
+        functions = [kernel]
+        if via_helper:
+            functions.append(ir.Function("forward", params, [], body, span, type=ir.FunctionType.Graph))
+            m = ir.Var("m", w.type, span)
+            data = ir.Var("data", ir.TensorType([8, m], DataType.FP32), span)
+            params = [m, data] if scalar_first else [data, m]
+            body = ir.EvalStmt(ir.Call(ir.GlobalVar("forward"), params, ir.UnknownType(), span), span)
         main = ir.Function("main", params, [], body, span, type=ir.FunctionType.Orchestration)
-        program = ir.Program([kernel, main], "program", span)
+        program = ir.Program([*functions, main], "program", span)
         # The text parser cannot resolve a shape parameter declared later in the signature.
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
             ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
@@ -6608,6 +6622,463 @@ class Program:
 """)
         with pytest.raises(ValueError, match="cannot prove"):
             passes.optimize_orch_tensors()(program)
+
+
+class TestHelperStrideContracts:
+    """The same compiled kernel must address every invocation correctly."""
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "single",
+            "single_static",
+            "packed",
+            "reversed",
+            "dynamic",
+            "wrong",
+            "unrelated",
+            "crop",
+            "mixed",
+            "derived",
+            "loop",
+            "fixed",
+            "local",
+        ],
+    )
+    def test_scalar_axis_across_helpers(self, case, nested):
+        calls = {
+            "single": "self.forward(n, x)",
+            "single_static": "self.forward(64, a)",
+            "reversed": "self.forward(128, b)\n        self.forward(64, a)",
+            "dynamic": "self.forward(n, x)\n        self.forward(m, y)",
+            "unrelated": "self.forward(n, y)",
+            "wrong": "self.forward(64, a)\n        self.forward(64, b)",
+            "crop": "self.forward(64, a)\n        self.forward(64, pl.tensor.slice(b, [8, 64], [0, 0]))",
+            "loop": "for i in pl.range(2):\n            self.forward(n, x)",
+            "fixed": "self.forward(64, a)\n        self.forward(64, a)",
+        }.get(case, "self.forward(64, a)\n        self.forward(128, b)")
+        if case == "mixed":
+            calls += "\n        self.kernel(32, pl.tensor.slice(a, [8, 32], [0, 0]))"
+        fixed = case in ("fixed", "local")
+        signature = (
+            "x: pl.Tensor[[8, 64], pl.FP32]"
+            if fixed
+            else "w: pl.Scalar[pl.INDEX], x: pl.Tensor[[R, w], pl.FP32]"
+        )
+        arg = {
+            "derived": "n, pl.tensor.slice(x, [4, n], [0, 1])",
+            "fixed": "x",
+            "local": "pl.tensor.create([8, n], dtype=pl.FP32)",
+        }.get(case, "n, x")
+        helper = "n: pl.Scalar[pl.INDEX], x: pl.Tensor[[8, U], pl.FP32]"
+        inner = (
+            f"""
+    @pl.function(type=pl.FunctionType.Group)
+    def inner(self, {helper}):
+        self.kernel({arg})
+"""
+            if nested
+            else ""
+        )
+        target = "inner(n, x)" if nested else f"kernel({arg})"
+        program = pl.parse_program(f"""
+U = pl.dynamic("U")
+R = pl.dynamic("R")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, {signature}):
+        return
+    {inner}
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, {helper}):
+        self.{target}
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, n: pl.Scalar[pl.INDEX], m: pl.Scalar[pl.INDEX], x: pl.Tensor[[8, n], pl.FP32],
+             y: pl.Tensor[[8, m], pl.FP32], a: pl.Tensor[[8, 64], pl.FP32], b: pl.Tensor[[8, 128], pl.FP32]):
+        {calls}
+""")
+        errors = {
+            "mixed": "kernel: conflicting physical strides or layouts",
+            "wrong": "physical strides|scalar.*extent",
+            "unrelated": "cannot prove|scalar.*extent",
+            "crop": "physical strides",
+            "derived": "physical strides",
+            "local": "cannot prove",
+        }
+        if case in errors:
+            with pytest.raises(ValueError, match=errors[case]):
+                passes.optimize_orch_tensors()(program)
+        else:
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "formal,first,second",
+        [
+            ("2 * W", "32", "64"),
+            ("W + 32", "32", "64"),
+            ("2 * W", "N", "N * 2"),
+            ("2 * W", "N", "N + N"),
+            ("2 * W", "N", "3 * N"),
+        ],
+    )
+    def test_compound_descriptor_source(self, reverse, formal, first, second):
+        params = ["a: pl.Tensor[[4, W], pl.FP32]", f"b: pl.Tensor[[4, {formal}], pl.FP32]"]
+        args = ["x", "y"]
+        more = ["u", "v"]
+        if reverse:
+            params.reverse()
+            args.reverse()
+            more.reverse()
+        last = f"self.kernel({', '.join(more)})" if first == "32" else ""
+        program = pl.parse_program(f"""
+N = pl.dynamic("N")
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, {", ".join(params)}):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[4, {first}], pl.FP32], y: pl.Tensor[[4, {second}], pl.FP32],
+             u: pl.Tensor[[4, 64], pl.FP32], v: pl.Tensor[[4, {96 if "+" in formal else 128}], pl.FP32]):
+        self.kernel({", ".join(args)})
+        {last}
+""")
+        if second == "3 * N":
+            with pytest.raises(ValueError, match="cannot prove"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("case", ["mismatch", "mixed_mismatch", "crop", "mixed_crop"])
+    def test_compound_width_needs_physical_stride(self, case):
+        actual = "pl.tensor.slice(v, [4, 64], [0, 0])" if "crop" in case else "wrong"
+        extra = "self.kernel(other, v)" if case == "mixed_mismatch" else "self.kernel(x, packed)"
+        program = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[4, W], pl.FP32], b: pl.Tensor[[4, 2 * W], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[4, 32], pl.FP32], wrong: pl.Tensor[[4, 96], pl.FP32],
+             other: pl.Tensor[[4, 64], pl.FP32], v: pl.Tensor[[4, 128], pl.FP32],
+             packed: pl.Tensor[[4, 64], pl.FP32]):
+        self.kernel(x, {actual})
+        {extra if case.startswith("mixed") else ""}
+""")
+        if case.startswith("mixed"):
+            with pytest.raises(ValueError, match="kernel: conflicting physical strides"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            after = passes.optimize_orch_tensors()(program)
+            TestUnreturnedOutputStrides.check_pitch(
+                _get_function(after, "kernel").params[1].type, 128 if case == "crop" else 96
+            )
+
+    def test_compound_descriptor_does_not_truncate_later_helper_width(self):
+        program = pl.parse_program("""
+W = pl.dynamic("W")
+U = pl.dynamic("U")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[4, 2 * W], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, x: pl.Tensor[[4, U], pl.FP32]):
+        self.kernel(x)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, even: pl.Tensor[[4, 64], pl.FP32], odd: pl.Tensor[[4, 65], pl.FP32]):
+        self.forward(even)
+        self.forward(odd)
+""")
+        # The wrapper reads W from this descriptor. 2 * (65 // 2) is not its pitch.
+        with pytest.raises(ValueError, match="physical strides"):
+            passes.optimize_orch_tensors()(program)
+
+    @pytest.mark.parametrize("backedge", ["identity", "scalar", "tensor"])
+    def test_helper_checks_loop_carry(self, backedge):
+        n_next = "m" if backedge == "scalar" else "width"
+        # Keep the loop type [8, n] valid; only its physical row pitch changes to m.
+        x_next = "pl.tensor.slice(y, [8, n], [0, 0])" if backedge == "tensor" else "data"
+        program = pl.parse_program(f"""
+U = pl.dynamic("U")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, n: pl.Scalar[pl.INDEX], x: pl.Tensor[[8, n], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, n: pl.Scalar[pl.INDEX], x: pl.Tensor[[8, U], pl.FP32]):
+        self.kernel(n, x)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, n: pl.Scalar[pl.INDEX], m: pl.Scalar[pl.INDEX],
+             x: pl.Tensor[[8, n], pl.FP32], y: pl.Tensor[[8, m], pl.FP32]):
+        for i, (width, data) in pl.range(2, init_values=(n, x)):
+            self.forward(width, data)
+            n_out, x_out = pl.yield_({n_next}, {x_next})
+""")
+        if backedge == "identity":
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+        else:
+            with pytest.raises(ValueError, match="cannot prove|physical strides"):
+                passes.optimize_orch_tensors()(program)
+
+    @pytest.mark.parametrize("later", [False, True])
+    def test_singleton_uses_definition_and_all_callers(self, later):
+        program = pl.parse_program(f"""
+H = pl.dynamic("H")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[H, 32], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, x: pl.Tensor[[H, 32], pl.FP32]):
+        self.kernel(x)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, one: pl.Tensor[[1, 32], pl.FP32], p: pl.Tensor[[8, 64], pl.FP32]):
+        rows = pl.tensor.dim(one, 0)
+        first = pl.tensor.slice(p, [rows, 32], [0, 0])
+        rows = 2
+        self.forward(first)
+        {"self.forward(pl.tensor.slice(p, [rows, 32], [0, 0]))" if later else ""}
+""")
+        after = passes.optimize_orch_tensors()(program)
+        if later:
+            TestUnreturnedOutputStrides.check_pitch(_get_function(after, "kernel").params[0].type, 64)
+        else:
+            ir.assert_structural_equal(after, program)
+
+    @pytest.mark.parametrize(
+        "op,left,right,width",
+        [
+            (ir.Sub, 2, 1, 1),
+            (ir.FloorDiv, 128, 2, 64),
+            (ir.FloorDiv, 129, 2, None),
+            (ir.FloorDiv, 64, 0, None),
+            (ir.FloorDiv, -(2**63), -1, None),
+            (ir.Add, 2**63 - 1, 1, None),
+        ],
+    )
+    def test_fold_only_exact_representable_widths(self, op, left, right, width):
+        span = ir.Span.unknown()
+        dtype = DataType.INDEX
+        n = ir.Var("n", ir.ScalarType(dtype), span)
+        expr = op(ir.ConstInt(left, dtype, span), ir.ConstInt(right, dtype, span), dtype, span)
+        tile = ir.Var("x", ir.TensorType([4, width or 64], DataType.FP32), span)
+        kernel = ir.Function("kernel", [tile], [], ir.ReturnStmt([], span), span, type=ir.FunctionType.InCore)
+        call = ir.Call(
+            ir.GlobalVar("kernel"), [tensor_ops.create([4, n], DataType.FP32)], ir.UnknownType(), span
+        )
+        main = ir.Function(
+            "main",
+            [],
+            [],
+            ir.SeqStmts([ir.AssignStmt(n, expr, span), ir.EvalStmt(call, span)], span),
+            span,
+            type=ir.FunctionType.Orchestration,
+        )
+        program = ir.Program([kernel, main], "FoldWidth", span)
+        if width is None:
+            with pytest.raises(ValueError, match="cannot prove"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("case", ["symbolic", "dim", "redirect", "singleton"])
+    def test_written_result_keeps_actual_descriptor(self, case):
+        singleton = case == "singleton"
+        operand = {"singleton": "pl.tensor.slice(parent, [1, 32], [0, 0])", "symbolic": "arg"}.get(
+            case, "pl.tensor.create([8, 32], dtype=pl.FP32)"
+        )
+        statements = {
+            "symbolic": "self.consume(y, companion)",
+            "singleton": "self.read(y)",
+            "dim": "n = pl.tensor.dim(y, 0)\n        self.fixed(pl.tensor.create([4, n], dtype=pl.FP32))",
+        }
+        body = statements.get(
+            case,
+            "out = pl.tensor.assemble(parent, y, [0, 0])\n        self.read(y)\n        " + statements["dim"],
+        )
+        annotation = ", pl.TensorView(stride=[64, 1])" if singleton else ""
+        written = f"pl.Tensor[[{1 if singleton else 'B'}, 32], pl.FP32]"
+        program = pl.parse_program(f"""
+B = pl.dynamic("B")
+W = pl.dynamic("W")
+M = pl.dynamic("M")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, dst: pl.Out[{written}]) -> {written}:
+        return dst
+    @pl.function(type=pl.FunctionType.InCore)
+    def consume(self, a: pl.Tensor[[M, 32], pl.FP32], b: pl.Tensor[[4, M], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.InCore)
+    def fixed(self, x: pl.Tensor[[4, 8], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, x: pl.Tensor[[{1 if singleton else 8}, 32], pl.FP32{annotation}]):
+        return
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, arg: pl.Tensor[[W, 32], pl.FP32], companion: pl.Tensor[[4, W], pl.FP32],
+             parent: pl.Out[pl.Tensor[[8, 64], pl.FP32]]):
+        dst = {operand}
+        y = self.write(dst)
+        {body}
+""")
+        after = passes.optimize_orch_tensors()(program)
+        if case == "redirect":
+            for name in ("write", "read"):
+                TestUnreturnedOutputStrides.check_pitch(_get_function(after, name).params[0].type, 64)
+        else:
+            ir.assert_structural_equal(after, program)
+
+    @pytest.mark.parametrize("helper", ["Graph", "Group"])
+    @pytest.mark.parametrize("join", ["flat", "tuple", "if", "for", "late", "nested", "submit"])
+    @pytest.mark.parametrize("order", ["only", "unused_first", "unused_last"])
+    def test_independent_nested_writes(self, helper, join, order):
+        span = ir.Span.unknown()
+        tile = ir.TensorType([4, 32], DataType.FP32)
+        pair = ir.TupleType([tile, tile])
+        deep = join in ("nested", "submit")
+        if deep:
+            pair = ir.TupleType([pair, *[tile] * 62, pair])
+        signature = [tile, tile] if join == "flat" else [pair]
+        one = ir.ConstInt(1, DataType.INDEX, span)
+        zero = ir.ConstInt(0, DataType.INDEX, span)
+        writers = []
+        produced = []
+        for name in ("first", "second"):
+            dst = ir.Var("dst", tile, span)
+            writers.append(
+                ir.Function(
+                    name,
+                    [(dst, ir.ParamDirection.Out)],
+                    [tile],
+                    ir.ReturnStmt([dst], span),
+                    span,
+                    type=ir.FunctionType.AIV,
+                )
+            )
+            produced.append(
+                ir.Call(ir.GlobalVar(name), [tensor_ops.create([4, 32], DataType.FP32)], tile, span)
+            )
+        pair_value = ir.MakeTuple(produced, span)
+        dense = ir.Var("dense", tile, span)
+        if deep:
+            # [0, 0] and [63, 0] must not collide. The other 64 leaves have no writer.
+            a, b = (ir.MakeTuple([write, dense], span) for write in produced)
+            pair_value = ir.MakeTuple([a, *[dense] * 62, b], span)
+        keep = ir.Var("keep", ir.ScalarType(DataType.BOOL), span)
+        idle = ir.MakeTuple([dense, dense], span)
+        statements: list[ir.Stmt] = []
+        result = ir.Var("result", pair, span)
+        if join == "if":
+            statements.append(
+                ir.IfStmt(keep, ir.YieldStmt([idle], span), ir.YieldStmt([pair_value], span), [result], span)
+            )
+        elif join in ("for", "late"):
+            carry = ir.IterArg("carry", pair, idle, span)
+            if join == "late":
+                # This invocation escapes before either tensor on the backedge has a writer.
+                retained = ir.Call(ir.GlobalVar("identity"), [carry], pair, span)
+                body = ir.SeqStmts([ir.EvalStmt(retained, span), ir.YieldStmt([pair_value], span)], span)
+            else:
+                body = ir.YieldStmt([pair_value], span)
+            statements.append(
+                ir.ForStmt(ir.Var("i", one.type, span), zero, one, one, [carry], body, [result], span)
+            )
+        else:
+            statements.append(ir.AssignStmt(result, pair_value, span))
+        statements.append(ir.ReturnStmt([result], span))
+        kind = getattr(ir.FunctionType, helper)
+        inner = ir.Function("inner", [dense, keep], signature, ir.SeqStmts(statements, span), span, type=kind)
+        arg = ir.Var("arg", tile, span)
+        cond = ir.Var("cond", keep.type, span)
+        outer = ir.Function(
+            "outer",
+            [arg, cond],
+            [pair],
+            ir.ReturnStmt([ir.Call(ir.GlobalVar("inner"), [arg, cond], pair, span)], span),
+            span,
+            type=kind,
+        )
+        value = ir.Var("value", pair, span)
+        identity = ir.Function("identity", [value], [pair], ir.ReturnStmt([value], span), span, type=kind)
+        x = ir.Var("x", tile, span)
+        flag = ir.Var("flag", keep.type, span)
+        parent = ir.Var("parent", ir.TensorType([4, 64], DataType.FP32), span)
+
+        result_type = ir.TupleType([pair, ir.ScalarType(DataType.TASK_ID)]) if join == "submit" else pair
+
+        def invoke():
+            if join == "submit":
+                return ir.Submit(ir.GlobalVar("outer"), [x, flag], [], result_type, span)
+            return ir.Call(ir.GlobalVar("outer"), [x, flag], result_type, span)
+
+        observed = ir.Var("observed", result_type, span)
+        payload = ir.TupleGetItemExpr(observed, 0, span) if join == "submit" else observed
+        first = ir.TupleGetItemExpr(payload, 0, span)
+        assemble = tensor_ops.assemble(parent, ir.TupleGetItemExpr(first, 0, span) if deep else first, [0, 0])
+        uses: list[ir.Stmt] = [ir.AssignStmt(observed, invoke(), span), ir.EvalStmt(assemble, span)]
+        if order != "only":
+            uses.insert(0 if order == "unused_first" else len(uses), ir.EvalStmt(invoke(), span))
+        main = ir.Function(
+            "main", [x, flag, parent], [], ir.SeqStmts(uses, span), span, type=ir.FunctionType.Orchestration
+        )
+        program = ir.Program([*writers, identity, inner, outer, main], "NestedWrites", span)
+        if order != "only" or join == "late":
+            with pytest.raises(ValueError, match=r"first: conflicting physical strides or layouts"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            after = passes.optimize_orch_tensors()(program)
+            TestUnreturnedOutputStrides.check_pitch(_get_function(after, "first").params[0].type, 64)
+            typ = _get_function(after, "second").params[0].type
+            assert isinstance(typ, ir.TensorType) and typ.tensor_view is None
+
+    @pytest.mark.parametrize("mode", ["scalar", "two_static", "wrong"])
+    def test_assemble_definition_width(self, mode):
+        width = "n + 32" if mode == "wrong" else "n"
+        params = f"n: pl.Scalar[pl.INDEX], p: pl.Out[pl.Tensor[[8, {width}], pl.FP32]]"
+        body = ""
+        suffix = ""
+        if mode == "two_static":
+            params = (
+                "a: pl.Tensor[[8, 64], pl.FP32], p: pl.Out[pl.Tensor[[8, 64], pl.FP32]], "
+                "q: pl.Out[pl.Tensor[[8, 128], pl.FP32]]"
+            )
+            body = "n = pl.tensor.dim(a, 1)\n        "
+            suffix = (
+                "y = self.write(pl.tensor.create([4, 128], dtype=pl.FP32))\n        "
+                "z = pl.tensor.assemble(q, y, [0, 0])"
+            )
+        program = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, dst: pl.Out[pl.Tensor[[4, W], pl.FP32]]) -> pl.Tensor[[4, W], pl.FP32]:
+        return dst
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, {params}):
+        {body}x = self.write(pl.tensor.create([4, n], dtype=pl.FP32))
+        r = pl.tensor.assemble(p, x, [0, 0])
+        {suffix}
+""")
+        if mode == "wrong":
+            with pytest.raises(ValueError, match="physical strides"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
 
 
 class TestEdgeCases:

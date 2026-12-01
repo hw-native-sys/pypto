@@ -96,13 +96,11 @@ The analysis follows nested
 slices, aliases (including host `tensor.write`, `tensor.assemble`, and `tensor.expand_clone` results),
 nested tuple projections, returned parameter writebacks, and explicit
 dropped axes. Both literal and tuple-valued slice shapes are accepted. Distributed
-tensor parameters retain their kind and window-buffer identity. Non-inlined Graph
-parameters receive storage metadata from their first caller; subsequent callers
-constrain the same records. Cached return storage preserves views created inside
-Graph helpers without rescanning their bodies. Views passed through Graph helpers or returned
-from them participate in caller stride checks. Forwarded tuples
-follow the declared return slots, and slice provenance from later callers reaches
-previously analyzed consumers. Parameter
+tensor parameters retain their kind and window-buffer identity. The pass analyzes each
+non-kernel helper body once. A forwarded scalar can supply a packed row pitch only when
+it matches the tensor width at every invocation. Each call accounts for every returned
+tensor leaf with a writer, even when the caller never unpacks the tuple. Later calls can
+therefore rule out a stride that was valid for the first call. Parameter
 references in function attributes (including external return contracts) are remapped
 with the refined parameters. The analysis preserves the
 parent's ND/DN layout and strides rather than recomputing them from the window's
@@ -130,8 +128,9 @@ backedge, still requires static stride specialization.
 A layout-only declaration is still a storage contract: runtime-allocated ND outputs
 cannot satisfy a DN formal, even when it declares no stride.
 Loop-carried and branch-merged tensors must agree on physical strides at every
-yield, including when the kernel call is inside the loop. Returning an `Out` or
-`InOut` argument forwards its caller-side strides to subsequent consumers;
+yield, including when the kernel call is inside the loop. A returned `Out` or `InOut` retains the actual argument's shape and slice
+provenance. Consumers use its original strides unless the generated writer has a concrete
+output layout and strides, for example `[64, 1]` for an assembled `[4, 32]` result;
 `Submit` retains its allocated-output gap, context suffix, and task ID. Runtime-allocated
 outputs contribute packed strides to consensus, retaining known strides even when a
 leading extent is dynamic; mixing them with incompatible pitched outputs is rejected. Conditional arms use independent incoming bindings, including
@@ -366,4 +365,4 @@ The `tensor.create` is eliminated; the iter-arg buffer is reused across iteratio
 | InCore | Loop rewrites (1, 3), physical strides (2, 4), opt-in windows (5) |
 | AIC / AIV | Physical strides (2, 4) and opt-in windows (5). External kernels follow their descriptor contract. |
 | Orchestration / Opaque | Call sites rewritten (Patterns 1, 2, 5) |
-| Group | Unchanged |
+| Graph / Group / Spmd | Helper signatures stay unchanged; calls and returned tensor leaves participate in stride analysis (Patterns 2, 4). |
