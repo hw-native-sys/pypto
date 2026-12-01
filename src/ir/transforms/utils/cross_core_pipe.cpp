@@ -22,7 +22,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
@@ -443,7 +444,10 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   std::optional<AccPushEpilogue> epilogue;
   const auto& layouts = combined.c2v.acc_push_layouts;
   if (explicit_c2v_layout && combined.c2v.has_acc_push &&
-      PassContext::Current()->GetBackendHandler()->SupportsC2VFixpipeEpilogue()) {
+      PassContext::Current()
+          ->GetBackend()
+          ->RequireExtension<backend::AscendCrossCoreSpec>()
+          .supports_c2v_fixpipe_epilogue) {
     CHECK_SPAN(layouts.size() == 1 && !layouts.count("unsupported"), span)
         << "Automatic C2V pipe requires one consistent supported physical consumer layout; "
            "use separate explicit pipe ids for different layouts";
@@ -473,7 +477,11 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   if (local_slot_num_override.has_value()) {
     // Keep allocation and both peer initializers in agreement. Merely shrinking
     // reserve_buffer would leave PTOAS indexing at the full transport depth.
-    CHECK_SPAN(PassContext::Current()->GetBackendHandler()->SupportsLocalPipeDepth(), span)
+    CHECK_SPAN(PassContext::Current()
+                   ->GetBackend()
+                   ->RequireExtension<backend::AscendCrossCoreSpec>()
+                   .supports_local_pipe_depth,
+               span)
         << "pl.cross_core_slot(local_slot_num=...) is only supported on A2/A3; "
            "omit local_slot_num on A5";
     CHECK_SPAN(*local_slot_num_override > 0 && *local_slot_num_override <= effective_slot_num, span)

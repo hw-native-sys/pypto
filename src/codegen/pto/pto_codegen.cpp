@@ -34,6 +34,8 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_mx_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -1050,12 +1052,12 @@ const backend::BackendHandler* PTOCodegen::GetBackendHandler() const { return ba
 
 void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const std::string& pto_op_name,
                                             const ir::Span& span) {
-  const auto* handler = GetBackendHandler();
+  const auto& toolchain = backend_->RequireExtension<backend::AscendTargetSpec>().toolchain;
   // The pinned A2/A3 ISA implements high-precision TREM as well as A5.
-  if (handler->HonorsHighPrecisionAlgorithm() || pto_op_name == "pto.trem") return;
+  if (toolchain.honors_high_precision_algorithm || pto_op_name == "pto.trem") return;
   if (!reported_precision_sites_.insert(op_name + "@" + span.to_string()).second) return;
 
-  const std::string arch = handler->GetPtoTargetArch();
+  const auto& arch = toolchain.pto_target_arch;
   ir::EmitDiagnostics({Diagnostic(DiagnosticSeverity::Warning, "HighPrecisionIgnored", 0,
                                   op_name + "(high_precision=True) is not supported on the '" + arch +
                                       "' backend: PTO-ISA implements the high-precision algorithm only "
@@ -1142,7 +1144,8 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   PrepareGMSlotBufferLayout(program);
 
-  const std::string target_arch = backend_->GetHandler()->GetPtoTargetArch();
+  const std::string target_arch =
+      backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch;
   // Select the compiler from structured IR, before serializing it. EmitC cannot
   // legalize vecscope; PTOAS honors this attribute without a global CLI override.
   class NativeHelperDetector : public ir::IRVisitor {
@@ -2470,7 +2473,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
 
     if (emit_tile_addr_ && candidate.blocker.empty()) {
       const auto space = *tile_type->memory_space_;
-      const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, space, GetBackendHandler());
+      const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, space, *backend_);
       const auto alignment = backend_->GetMemAlignment(space);
       const auto base = FixedMultiBufferBase(memref);
       // Start with the flat Vec representation used by the software-pipeline
@@ -2732,18 +2735,18 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   // subviews do not have trustworthy MemRef byte offsets: bind through their
   // actual emitted descriptors instead of applying the static shortcut.
   const auto paired_data = fs_.mx_scale_extract_data.find(tile_var.get());
-  if (emit_tile_addr_ && backend_->GetHandler()->GetPtoTargetArch() == "a5" &&
-      paired_data != fs_.mx_scale_extract_data.end() && paired_data->second) {
+  if (const auto* mx = backend_->GetExtension<backend::AscendMxSpec>();
+      emit_tile_addr_ && mx && mx->scale_addr_ratio > 0 && paired_data != fs_.mx_scale_extract_data.end() &&
+      paired_data->second) {
     auto data_tile = ir::GetTileTypeWithMemRef(paired_data->second->GetType());
     auto data_memref = data_tile ? ir::GetDefinedMemRef(data_tile) : nullptr;
     auto scale_memref = ir::GetDefinedMemRef(tile_type);
     auto address = data_memref ? As<ir::ConstInt>(data_memref->byte_offset_) : nullptr;
-    constexpr int64_t kA5MxScaleAddressRatio = 16;
-    if (address && address->value_ >= 0 && address->value_ % kA5MxScaleAddressRatio == 0 &&
+    if (address && address->value_ >= 0 && address->value_ % mx->scale_addr_ratio == 0 &&
         data_memref->slot_count_ == 1 && scale_memref->slot_count_ == 1 &&
         !IsParameterBackedTile(data_tile) && !fs_.mx_scale_subview_data.count(paired_data->second.get()) &&
         !FindSubviewAncestor(LookupVarName(paired_data->second))) {
-      fields.addr_ssa = GetOrEmitConstant(address->value_ / kA5MxScaleAddressRatio, DataType::INT64);
+      fields.addr_ssa = GetOrEmitConstant(address->value_ / mx->scale_addr_ratio, DataType::INT64);
       fs_.early_bound_mx_scale_extracts.insert(tile_var.get());
     }
   }

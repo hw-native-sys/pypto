@@ -441,8 +441,17 @@ set(PYPTO_SOURCES
     src/backend/950/backend_950.cpp
     src/backend/950/backend_950_handler.cpp
     src/backend/950/backend_950_ops.cpp
+    src/backend/ascend/ascend_buffer_ir_spec.cpp
+    src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
+    src/backend/ascend/ascend_l0_spec.cpp
+    src/backend/ascend/ascend_local_software_pipeline_spec.cpp
+    src/backend/ascend/ascend_mx_spec.cpp
+    src/backend/ascend/ascend_reg_spec.cpp
+    src/backend/ascend/ascend_simt_spec.cpp
+    src/backend/ascend/ascend_sync_resources.cpp
     src/backend/ascend/ascend_target_spec.cpp
+    src/backend/ascend/ascend_urma_spec.cpp
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
     src/backend/common/backend_handler.cpp

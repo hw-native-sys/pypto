@@ -165,6 +165,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
@@ -2189,9 +2190,10 @@ std::optional<MatmulOutputConsumer> AnalyzeMatmulOutputConsumer(const AssignStmt
   if (plan.result_uses >= 1 && plan.operand_uses == plan.result_uses &&
       backend::BackendConfig::IsConfigured()) {
     const auto* ctx = PassContext::Current();
-    const auto* handler = ctx ? ctx->GetBackendHandler() : backend::GetBackend()->GetHandler();
+    const auto* backend = ctx ? ctx->GetBackend() : backend::GetBackend();
+    const auto* l0 = backend->GetExtension<backend::AscendL0Spec>();
     const bool low_precision = plan.scratch_dtype == DataType::BF16 || plan.scratch_dtype == DataType::FP16;
-    if (handler && (!handler->RequiresLowPrecisionMatScratch() || low_precision)) {
+    if (l0 && (!l0->requires_low_precision_mat_scratch || low_precision)) {
       plan.supports_output_grid = true;
     }
   }
@@ -2232,10 +2234,12 @@ std::optional<std::pair<std::vector<StmtPtr>, VarPtr>> TryFoldMatScratch(const M
   // bf16/f16 there (the dtype comes from a `tile.cast(result, bf16/f16)` fused
   // into the assemble, the cube's native operand precision); without it, defer
   // (left whole) rather than emit an unassemblable f32 Mat scratch. A5's tinsert
-  // accepts dst=f32, so its handler returns false and an f32 scratch is kept.
+  // accepts dst=f32, so its L0 spec allows an f32 scratch.
   const auto* ctx = PassContext::Current();
-  const auto* handler = ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
-  const bool requires_low_precision = handler && handler->RequiresLowPrecisionMatScratch();
+  const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
+  const auto* l0 = backend->GetExtension<backend::AscendL0Spec>();
+  const auto* handler = backend->GetHandler();
+  const bool requires_low_precision = l0 && l0->requires_low_precision_mat_scratch;
   if (requires_low_precision && scratch_dtype != DataType::BF16 && scratch_dtype != DataType::FP16) {
     hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-009",
                        "chained-matmul [" + std::to_string(t.M) + ", " + std::to_string(t.N) +

@@ -22,6 +22,39 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 `check-backend-boundaries` 钩子强制执行接口冻结、公共后端的头文件依赖边界，
 并逐文件检查仍保留的直接目标判断的确切数量。
 
+## 如何放置后端契约
+
+1. 将单个算子的规则与算子一起注册在 `BackendOpInfo` 中。
+2. 为可选特性或特定子系统定义独立的只读扩展。仅在实现该特性的目标上注册可选扩展。
+3. 在 `PopulateLoweringPasses` 中控制整个 lowering pass 是否启用。
+4. `AscendTargetSpec` 仅保存目标的核心属性，分为 `toolchain`、`kernel_abi` 和
+   `memory`。硬件规避措施归所属子系统管理，避免引入通用的 `quirks` 字段。
+
+## Ascend 扩展
+
+两个目标均注册以下契约，其 Ascend 实现在 `backend/ascend/` 下。
+
+- `AscendTargetSpec::toolchain` 描述 PTOAS 调用、仿真器、启动 API、三级算子的显式临时空间和精度选择。
+  `kernel_abi` 管理包装器与 lane 下发的契约，包括运行时 subblock 桥接和无切分时的双 AIV 下发。
+  `memory` 提供 GM 访问粒度、L2 缓存行大小与最内维性能提示阈值。
+- `AscendL0Spec` 提供 Cube 分块约束、累加器对齐、Mat 临时缓冲区精度和经过标定的
+  `AscendL0CostModel`。分块选择与物理空间分配使用同一条 L0C 对齐规则。
+- `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
+  传输视图与消费者环槽位规划函数显式接收该规格。
+- `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`
+  按目标名称查询 `GetBuiltInBackends()` 中的目录，查询独立于当前配置的后端。
+
+读取可选特性前应检查 `GetExtension<T>()`，空指针表示目标不支持该特性。
+
+- **910** 注册 `AscendBufferIrSpec` 以支持 Buffer IR 选择、转换及索引操作，并注册
+  `AscendLocalSoftwarePipelineSpec` 以支持运行时确定迭代次数的本地软件流水线。
+- **950** 注册 `AscendSimtSpec`（线程块维度、线程数上限及寄存器分档）、
+  `AscendRegSpec`（RegScope、VF 和合法寄存器类型）、`AscendUrmaSpec`（描述符临时空间）及
+  `AscendMxSpec`（缩放因子寻址）。
+
+架构无关的 `HardwareLoopCapability` 位于 `backend/common/`。注册后，
+`PassContext::GetHardwareLoopProfile()` 返回该扩展的配置。两个内置目标目前均使用默认的不支持配置。
+
 ## Ascend 内核 ABI
 
 `AscendTargetSpec` 保存 PTOAS 目标与参数、仿真平台、启动 API 以及目标专用的
@@ -145,8 +178,8 @@ L0A、L0B、L0C、Bias、L1 分别使用 `MemorySpace::Left`、`Right`、`Acc`�
 3. 让 `Backend<Arch>::GetHandler()` 返回你的 handler 单例。
 4. 在 `src/backend/common/backend.cpp` 中给 `GetBackendInstance` 和
    `BackendTypeToString` 各加一行，并在 `BackendType` 枚举中添加新值。
-   同时将新后端加入 `src/backend/common/sync_resources.cpp` 中
-   `FindResourceCatalog` 使用的后端列表，使目标字符串查询能够访问新 handler 的同步资源目录。
+   同时将新后端加入同一文件中的 `GetBuiltInBackends()`，并注册其 `sync::ResourceCatalog`，
+   以支持按目标名称查询同步资源目录。
 
 可以用
 `tests/ut/backend/test_backend_handler.py` 配合 `tests/ut/ir/transforms/` 与

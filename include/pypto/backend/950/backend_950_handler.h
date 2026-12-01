@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
@@ -38,9 +40,7 @@ class Ascend950Handler : public BackendHandler {
  public:
   static const Ascend950Handler& Instance();
 
-  [[nodiscard]] std::optional<SimtLimits> GetSimtLimits() const override {
-    return SimtLimits{{2048, 2048, 2048}, 2048, {{256, 128}, {512, 64}, {1024, 32}, {2048, 16}}};
-  }
+  [[nodiscard]] std::optional<SimtLimits> GetSimtLimits() const override;
 
   [[nodiscard]] std::string GetPtoTargetArch() const override {
     return GetAscend950TargetSpec().toolchain.pto_target_arch;
@@ -60,33 +60,52 @@ class Ascend950Handler : public BackendHandler {
   [[nodiscard]] bool SupportsIncoreDataType(const DataType& dtype) const override {
     return dtype.GetBit() != 4;
   }
-  [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override { return true; }
+  [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override {
+    return GetAscend950TargetSpec().toolchain.honors_high_precision_algorithm;
+  }
 
   [[nodiscard]] int64_t GetUrmaScatterScratchBytes() const override;
-  [[nodiscard]] bool RequiresGMPipeBuffer() const override { return false; }
-  [[nodiscard]] bool SupportsC2VFixpipeEpilogue() const override { return true; }
-  // Each A5 transport slot has a corresponding local consumer slot.
-  [[nodiscard]] int GetC2VConsumerRingSlotCount(int slot_num, int /*local_slot_num*/) const override {
-    return slot_num;
+  [[nodiscard]] bool RequiresGMPipeBuffer() const override {
+    return GetAscend950CrossCoreSpec().requires_gm_pipe_buffer;
   }
-  [[nodiscard]] bool RequiresSplitLoadTpopWorkaround() const override { return false; }
+  [[nodiscard]] bool SupportsLocalPipeDepth() const override {
+    return GetAscend950CrossCoreSpec().supports_local_pipe_depth;
+  }
+  [[nodiscard]] bool SupportsC2VFixpipeEpilogue() const override {
+    return GetAscend950CrossCoreSpec().supports_c2v_fixpipe_epilogue;
+  }
+  // Each A5 transport slot has a corresponding local consumer slot.
+  [[nodiscard]] int GetC2VConsumerRingSlotCount(int slot_num, int local_slot_num) const override {
+    return GetAscendC2VConsumerRingSlotCount(GetAscend950CrossCoreSpec(), slot_num, local_slot_num);
+  }
+  [[nodiscard]] bool RequiresSplitLoadTpopWorkaround() const override {
+    return GetAscend950CrossCoreSpec().requires_split_load_tpop_workaround;
+  }
 
   // A5 dispatches all six compare modes generically over the element type.
   [[nodiscard]] bool SupportsOrderingCompareDataType(const DataType& /*src_dtype*/) const override {
     return true;
   }
-  [[nodiscard]] bool RequiresLevel3TmpScratch() const override { return false; }
+  [[nodiscard]] bool RequiresLevel3TmpScratch() const override {
+    return GetAscend950TargetSpec().toolchain.requires_level3_tmp_scratch;
+  }
 
-  [[nodiscard]] bool RequiresVtoCFractalAdapt() const override { return true; }
+  [[nodiscard]] bool RequiresVtoCFractalAdapt() const override {
+    return GetAscend950CrossCoreSpec().requires_vto_c_fractal_adapt;
+  }
   [[nodiscard]] bool RequiresRuntimeSubblockBridge() const override {
     return GetAscend950TargetSpec().kernel_abi.requires_runtime_subblock_bridge;
   }
   [[nodiscard]] bool RequiresNoSplitDualAivDispatch() const override {
     return GetAscend950TargetSpec().kernel_abi.requires_no_split_dual_aiv_dispatch;
   }
-  [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override { return true; }
+  [[nodiscard]] bool SplitsCubeToVectorTransportInHardware() const override {
+    return GetAscend950CrossCoreSpec().splits_cube_to_vector_transport_in_hardware;
+  }
   // A5 acc->mat tinsert accepts dst=f32, so the Mat scratch may stay f32.
-  [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override { return false; }
+  [[nodiscard]] bool RequiresLowPrecisionMatScratch() const override {
+    return GetAscend950L0Spec().requires_low_precision_mat_scratch;
+  }
 
   // A5 store pipe does NOT support bf16 atomic-add; require an fp32
   // accumulator + cast. Note the a5 `SetAtomicAdd<T>` static_assert *does*
@@ -142,9 +161,15 @@ class Ascend950Handler : public BackendHandler {
   /// (ISA Supported Conversions, pto-isa tcvt docs).
   [[nodiscard]] const TcvtAdjacency& GetTcvtAdjacency() const override;
 
-  [[nodiscard]] uint32_t GetGmAccessGranularityBytes() const override { return 128; }
-  [[nodiscard]] uint32_t GetL2CacheLineBytes() const override { return 512; }
-  [[nodiscard]] uint32_t GetRecommendedInnermostDimBytes() const override { return 128; }
+  [[nodiscard]] uint32_t GetGmAccessGranularityBytes() const override {
+    return GetAscend950TargetSpec().memory.gm_access_granularity_bytes;
+  }
+  [[nodiscard]] uint32_t GetL2CacheLineBytes() const override {
+    return GetAscend950TargetSpec().memory.l2_cache_line_bytes;
+  }
+  [[nodiscard]] uint32_t GetRecommendedInnermostDimBytes() const override {
+    return GetAscend950TargetSpec().memory.recommended_innermost_dim_bytes;
+  }
 
   [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype,
                                            const DataType& bias_dtype) const override {
@@ -154,49 +179,12 @@ class Ascend950Handler : public BackendHandler {
              source_dtype == DataType::BF16));
   }
 
-  // a5 roofline cost-model constants -- FULLY a5-sim-CALIBRATED (all 7; raw work-cycle fit;
-  // no a5 device, so a5-sim is the ground truth). Recipe (a5_cost_model_device_task.md): fit
-  // each from an a5-sim forced-tile sweep via WORK-CYCLE extraction by instruction source
-  // (excluding WAIT_FLAG/BAR stalls) on the cube / MTE1 (LOAD_2Dv2) / FIXP lanes -- that
-  // method reproduces the shipped a2a3 *device* model within ~15% on the load/cube lanes
-  // (so fit RAW, no transfer correction), though NOT on the drain lane (see bw_drain caveat
-  // below). The form (per-M-row max(floor,throughput) + oddPart) is arch-general; only the
-  // magnitudes + the fp32 cube pass count vary. Single-tile roofline ranking validated on
-  // a5-sim (Spearman ~0.9); multi-tile wall validation is blocked by broken a5-sim span
-  // tooling (a follow-up).
-  [[nodiscard]] L0CostModel GetL0CostModel() const override {
-    L0CostModel m;
-    // FULL a5-sim calibration (raw work-cycle fit; no a5 device, so a5-sim is ground truth).
-    // Load bandwidths (analytic bytes / LOAD_2Dv2 work-cycles): a5 L0 ports are faster than
-    // a2a3 (bw_l0a 129.7->206, bw_l0b 85.4->224 -- note a5 L0B is not the slower port).
-    m.bw_l0a = 206.3;  // a5-sim MTE1 (LOAD_2Dv2), analytic-bytes fit (a2a3: 129.7)
-    m.bw_l0b = 223.8;  // a5-sim MTE1 (a2a3: 85.4)
-    // Drain (FIX_L0C_TO_DST work-cycles): fits the a5-sim FIXP sweep to <1%. a5 drain is
-    // ~4x costlier than a2a3 (118) -> the FIXP lane dominates a5 GEMM (Exp-C trace: FIXP
-    // 44-52% of the wall, cube util below pto-isa's >50% target -- drain-bound, not an emit
-    // defect).
-    // ⚠ bw_drain=30 carries a known ~4x SIM-vs-DEVICE gap (a2a3-sim drain is likewise ~4x
-    // a2a3-device's 118), so it OVER-predicts absolute a5 walls ~34%. But this does NOT
-    // mis-pick: the a5-sim VALIDATION (full candidate sweep + reconstructed multi-tile walls)
-    // showed the chooser's tile is the sim's #2-#3, within ~1-2% of the measured-lane best on
-    // all tested shapes -- the over-prediction is uniform enough to preserve the ranking.
-    // Making dbC=2 the a5 DEFAULT does NOT fix it and was REFUTED (Exp B): dbC=2's full-K
-    // constraint forces tiny fp32 tiles -> more drains -> a ~40% LOSS for fp32 (bf16 only
-    // ~1.25x). The real absolute-accuracy lever is a5-DEVICE drain data or tail-accurate
-    // drain-hidden pricing, not a schedule flip or a bw_drain hand-edit.
-    m.bw_drain = 30.0;              // a5-sim FIXP throughput (a2a3: 118; see warning above)
-    m.drain_fixed_cycles = 343.4;   // a5-sim per-drain fixed (a2a3: 164)
-    m.drain_row_cycles = 4.59;      // a5-sim narrow-N floor (a2a3: 4.45; ~arch-invariant)
-    m.drain_penalty_cycles = 0.26;  // a5-sim misalignment (a2a3: 2.6) -- a5 is much MILDER
-    m.drain_c0_bytes = 32;          // ISA NZ-fractal C0; a5-invariant
-    m.mad_k_fractal_bytes = 32;     // ISA cube K-fractal; a5-invariant
-    // Cube: a5-sim MEASURED (the primary, highest-confidence calibration).
-    m.mad_head_cycles = 25;  // a5-sim: intercept of fp32 AND bf16 k-sweeps (a2a3: 21)
-    m.mad_fp32_passes = 8;   // a5-sim CONFIRMED: full fp32 MMAD ~4x a2a3/fractal (a2a3=2;
-                             // mmad = 25 + 8*fractals, R^2=1). bf16 stays 1 pass -- the 8x
-                             // is fp32-only, as intended.
-    return m;
+  [[nodiscard]] int GetL0FractalAlignment() const override { return GetAscend950L0Spec().fractal_alignment; }
+  [[nodiscard]] int GetL0cMAlignment(const DataType& accumulator_dtype) const override {
+    return GetAscend950L0Spec().GetL0cMAlignment(accumulator_dtype);
   }
+  [[nodiscard]] int GetMinL0TileDim() const override { return GetAscend950L0Spec().min_l0_tile_dim; }
+  [[nodiscard]] L0CostModel GetL0CostModel() const override;
 
  private:
   Ascend950Handler();

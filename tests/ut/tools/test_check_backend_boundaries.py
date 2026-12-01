@@ -106,7 +106,7 @@ def test_rule_b_checks_nested_common_files_and_exact_factory_exceptions(syntheti
 def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root):
     _write(
         synthetic_root,
-        "src/codegen/pto/pto_codegen.cpp",
+        "src/ir/transforms/memory_reuse/storage.cpp",
         '// case BackendType::Ascend910:\nconst auto* example = R"(handler->GetPtoTargetArch() == "a5")";\n',
     )
     _write(
@@ -127,7 +127,7 @@ def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root)
     stderr = result.stderr
     assert result.returncode == 1
     assert (
-        "pto_codegen.cpp: Rule C: expected 1 target comparisons and 0 BackendType references, found 0 and 0"
+        "storage.cpp: Rule C: expected 1 target comparisons and 0 BackendType references, found 0 and 0"
         in stderr
     )
     assert (
