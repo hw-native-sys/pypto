@@ -832,7 +832,9 @@ jobs:
 
     - name: Test unit tests
       if: needs.changes.outputs.docs_only != 'true'
-      run: pytest tests/ut -n auto --maxprocesses 8 -v
+      # The pinned-PTOAS job runs the complementary marked set across tests/ut.
+      # Do not repeat their setup, source checks, or missing-compiler skips here.
+      run: pytest tests/ut -n auto --maxprocesses 8 -m "not ptoas_compile" -v
 
     - name: Skipped (documentation-only change)
       if: needs.changes.outputs.docs_only == 'true'
@@ -2442,8 +2444,8 @@ jobs:
       - name: Test PTOAS compilation regressions
         # Reuse the pinned compiler above. Missing or incompatible PTOAS must
         # fail this step instead of skipping the native compilation assertions.
-        # The marker, not the directory, defines compiler-only coverage; IR,
-        # JIT and backend tests also contain native compilation regressions.
+        # Run the complement of the ordinary unit-test selector across the
+        # entire UT tree, including IR, JIT and backend compilation regressions.
         run: >-
           python -m pytest tests/ut/
           --require-ptoas -m ptoas_compile -v

@@ -29,6 +29,15 @@ lowering/compiler plumbing 使用的额外内部 op 未纳入，也不列 VPTO�
 python -m pytest tests/ut/ --require-ptoas -m ptoas_compile -v
 ```
 
+普通 `unit-tests` CI 作业执行互补的未标记用例：
+
+```bash
+pytest tests/ut -n auto --maxprocesses 8 -m "not ptoas_compile" -v
+```
+
+两种选择规则均覆盖整个 UT 目录树，并对收集到的测试项互斥。带标记的项由固定版本的
+PTOAS 作业选择，不再在普通 CI 中重复执行；其他可选依赖仍可能导致个别用例跳过。
+
 当 PTOAS 缺失、无法运行或版本低于支持范围时，`--require-ptoas` 会在测试初始化阶段失败，
 避免因编译器缺失而静默跳过原生编译。测试覆盖两个后端的 PTOAS 内存规划路径，以及
 PYPTO/DSA_RP 对照路径。此看护检查 MLIR 和生成 C++ 的编译过程；不能替代设备数值测试，
