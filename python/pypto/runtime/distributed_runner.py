@@ -94,20 +94,28 @@ def validate_host_domain_runtime(orch: Any, *, initialized: bool = False) -> Non
             )
 
 
-def _resolve_persistent_window_reset(persistent: bool, reset_persistent_windows: bool | None) -> bool:
+def _resolve_persistent_window_reset(
+    persistent: bool, reset_persistent_windows: bool | None, *, static_rank_orchestration: bool
+) -> bool:
     """Resolve the retained-window reset policy.
 
     Args:
         persistent: Whether CommDomains are retained across dispatches.
         reset_persistent_windows: Explicit reset override. ``None`` enables
             reset only when persistent execution is enabled.
+        static_rank_orchestration: Whether the primary program opts in to replay.
 
     Returns:
         Whether retained windows should be reset before reuse.
 
     Raises:
-        ValueError: If reset is explicitly enabled without persistent execution.
+        ValueError: If reset is explicitly enabled without persistent execution,
+            or replay is enabled without persistent execution and disabled reset.
     """
+    if static_rank_orchestration and (not persistent or reset_persistent_windows is not False):
+        raise ValueError(
+            "static_rank_orchestration=True requires persistent=True and reset_persistent_windows=False"
+        )
     if reset_persistent_windows is None:
         return persistent
     if reset_persistent_windows and not persistent:
@@ -2086,12 +2094,16 @@ class DistributedWorker(Worker):
         *,
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
+        static_rank_orchestration: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
         startup_timeout_s: float | None = None,
     ) -> None:
+        reset_persistent_windows = _resolve_persistent_window_reset(
+            persistent, reset_persistent_windows, static_rank_orchestration=static_rank_orchestration
+        )
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
         # Simpler owns allocations as Buffer objects. PyPTO continues exposing
         # raw pointers from its public memory API and resolves them through this
@@ -2100,7 +2112,6 @@ class DistributedWorker(Worker):
         self._device_buffers: dict[tuple[int, int], Any] = {}
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         window_sources = normalize_window_sources(window_sources)
-        reset_persistent_windows = _resolve_persistent_window_reset(persistent, reset_persistent_windows)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
         self._inherited_host_tensors = inherited
         # `is_shared()` is kept as a one-way signal: True confirms a torch-managed shared
@@ -2218,9 +2229,9 @@ class DistributedWorker(Worker):
                 self._states[prog] = {
                     "window_requirements": window_requirements,
                     "prepared_decode": (
-                        _load_prepared_decode(entry_fn, infos)
-                        if self._persistent
-                        and not self._reset_persistent_windows
+                        _load_prepared_decode(infos)
+                        if static_rank_orchestration
+                        and program_index == 0
                         and not window_requirements
                         and not source_keys
                         and not sub_worker_fns

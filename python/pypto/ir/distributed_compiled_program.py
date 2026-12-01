@@ -575,6 +575,7 @@ class DistributedCompiledProgram:
         extra_compiled: Sequence["DistributedCompiledProgram"] = (),
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
+        static_rank_orchestration: bool = False,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
@@ -629,6 +630,11 @@ class DistributedCompiledProgram:
                 enables reset in persistent mode. Set to ``False`` only when
                 the caller manually clears or otherwise manages all reused
                 communication-buffer state.
+            static_rank_orchestration: Enable descriptor replay for the primary
+                program. Its tensor bindings must determine one independent
+                local chip submission per rank in rank order. Requires
+                ``persistent=True`` and ``reset_persistent_windows=False``.
+                Ineligible artifacts and runtimes use ordinary Host dispatch.
             callbacks: Bind a callable to a SubWorker by name — e.g. a real
                 sampling closure. Abstract SubWorkers (declared with a ``...``
                 body) are runtime-bound callback points and MUST be supplied
@@ -667,6 +673,7 @@ class DistributedCompiledProgram:
             config,
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
+            static_rank_orchestration=static_rank_orchestration,
             window_sources=window_sources,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,

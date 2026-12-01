@@ -98,20 +98,36 @@ runs can actually overlap.
 
 ## Static rank descriptor replay
 
-A low-level HOST entry can opt in with
-`pypto.runtime.static_rank_orchestration`. Apply it to the entry callable
-that the artifact exports. Use it for a tensor-only entry whose stable
-bindings determine one independent local chip submission per rank, in order.
-It may also request stable program-owned domains through the supplied
-provider and add references to the dispatch keepalive.
+Call `prepare()` on the compiled DSL program or loaded prebuilt artifact.
+This call enables replay for the primary program.
 
-With persistent execution and window reset disabled, the first call builds
-and submits the graph normally. Later calls with the same bindings replay
-the descriptors through ordinary Simpler submission. Replay re-enrolls
-retained domains in the current run and preserves the current call config.
+```python
+with compiled.prepare(
+    persistent=True,
+    reset_persistent_windows=False,
+    static_rank_orchestration=True,
+) as rt:
+    rt(*args)
+    rt(*args)
+```
+
+The flag defaults to `False`. Enabling it requires persistent execution and
+an explicit `reset_persistent_windows=False`. Other combinations raise
+`ValueError` during preparation. Set only the replay flag to `False` for
+a same-runtime comparison. Generated Host files are used as built.
+
+Opt in for a tensor-only entry whose stable bindings determine one independent
+local chip submission per rank, in rank order. The Host entry may request
+stable program-owned domains through the provider and retain objects in the
+dispatch keepalive. It must ignore submission handles and produce descriptors
+independently of tensor contents.
+
+The first call builds and submits the graph normally. Later calls with the
+same bindings replay the descriptors through ordinary Simpler submission.
+Replay re-enrolls retained domains in the current run and preserves the current call config.
 Changed bindings or domain instances need a new capture. Scalar input
 parameters, externally provided windows, SUB_WORKER callbacks, DFX and
-runtimes without argument snapshots use ordinary dispatch.
+runtimes without `TaskArgs.snapshot_for_replay()` use ordinary dispatch.
 
 ## Runtime dependency
 
