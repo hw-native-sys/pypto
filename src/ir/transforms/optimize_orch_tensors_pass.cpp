@@ -954,9 +954,10 @@ class OutputDestinations {
     if (strides.size() > rank) {
       strides.erase(strides.begin(), strides.end() - static_cast<std::ptrdiff_t>(rank));
     }
+    const bool layout_compatible = layout == declared || layout == TensorLayout::DN;
     const bool packed =
-        consistent && layout == declared &&
-        ExtentVectorsEqual(strides, tensor_view_semantics::BuildLogicalStridesFromLayout(shape, declared));
+        consistent && layout_compatible &&
+        ExtentVectorsEqual(strides, tensor_view_semantics::BuildLogicalStridesFromLayout(shape, layout));
     demands_.push_back(
         {producer, {std::move(strides), layout, packed, consistent}, constraint, source_constraint});
   }
@@ -1902,6 +1903,7 @@ class SliceInputStridesOptimizer {
       std::vector<std::pair<std::optional<size_t>, bool>> shared_dimensions;
       std::vector<size_t> explicit_stride_sources;
       std::vector<const AxisProof*> scalar_axes;
+      bool dynamic_dn = false;
     };
     struct Consensus {
       const StaticSite* first;
@@ -2807,7 +2809,10 @@ class SliceInputStridesOptimizer {
           pitch_symbols.VisitExpr(formal_packed[axis]);
           // A shifted crop needs packed storage only for pitches that affect
           // an address. Unused axes use the same singleton proof as mismatches.
-          if (info.layout == TensorLayout::ND && !info.packed_nd) implicit = use_singleton(axis);
+          if ((info.layout == TensorLayout::ND && !info.packed_nd) ||
+              (info.layout == TensorLayout::DN && info.sliced)) {
+            implicit = use_singleton(axis);
+          }
         } else if (axis + 1 < expected.size()) {
           // Across an unresolved join, a fixed outer pitch cannot be derived
           // from packed storage alone.
@@ -2832,7 +2837,8 @@ class SliceInputStridesOptimizer {
                                                                                   : std::nullopt},
           {},
           std::move(explicit_stride_sources),
-          std::move(proofs)};
+          std::move(proofs),
+          info.layout == TensorLayout::DN && dynamic};
       if (implicit && dimensions) {
         for (const auto* symbol : pitch_symbols.var_uses_ordered) {
           if (proven_symbols.count(symbol)) continue;
@@ -2874,12 +2880,14 @@ class SliceInputStridesOptimizer {
         };
         if (const auto& required = outputs_->Required(producer)) {
           const bool source_shape_changes = info.constraint && constraints_[*info.constraint].shape_changes;
+          const bool packed_dest = required->packed && !source_shape_changes;
           auto dest = info;
           dest.parameter = nullptr;  // Writes target the assemble parent, not the helper formal.
           dest.strides = required->strides;
           dest.layout = required->layout;
           dest.consistent = required->consistent;
-          dest.packed_nd = required->packed && required->layout == TensorLayout::ND && !source_shape_changes;
+          dest.packed_nd = packed_dest && required->layout == TensorLayout::ND;
+          dest.sliced |= !packed_dest;
           dest.constraint.reset();
           record(dest);
           if (!outputs_->Standalone(producer)) continue;
@@ -2903,6 +2911,7 @@ class SliceInputStridesOptimizer {
         const bool varying_pitch = node != missing && pitch_conflict[node];
         for (const auto* proof : site.scalar_axes) implicit &= proof->holds;
         if (!site.scalar_axes.empty() && node != missing) implicit &= constraints_[node].packed_nd;
+        if (site.dynamic_dn && node != missing && constraints_[node].sliced) implicit = false;
         for (const auto& [source, same_axes] : site.shared_dimensions) {
           const size_t other = source.value_or(missing);
           const bool same_descriptor =

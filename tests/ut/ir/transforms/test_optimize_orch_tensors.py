@@ -7305,6 +7305,78 @@ class Program:
 """)
         ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
 
+    def test_assembled_dynamic_dn_output_specializes_when_source_shape_varies(self):
+        program = pl.parse_program("""
+H = pl.dynamic("H")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, dst: pl.Out[pl.Tensor[[H, 32], pl.FP32]]) -> pl.Tensor[[H, 32], pl.FP32]:
+        return dst
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(
+        self,
+        dst: pl.Out[pl.Tensor[[H, 32], pl.FP32]],
+        parent: pl.Out[pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]],
+    ) -> pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]:
+        out = self.write(dst)
+        return pl.tensor.assemble(parent, out, [0, 0])
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        p0: pl.Out[pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]],
+        p1: pl.Out[pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]],
+    ) -> tuple[
+        pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)],
+        pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)],
+    ]:
+        d64 = pl.tensor.create([64, 32], dtype=pl.FP32)
+        d32 = pl.tensor.create([32, 32], dtype=pl.FP32)
+        return self.forward(d64, p0), self.forward(d32, p1)
+""")
+        after = passes.optimize_orch_tensors()(program)
+        typ = _get_function(after, "write").params[0].type
+        assert isinstance(typ, ir.TensorType) and typ.tensor_view is not None
+        assert typ.tensor_view.layout == ir.TensorLayout.DN
+        assert len(typ.tensor_view.stride) == 2
+        assert [s.value for s in typ.tensor_view.stride if isinstance(s, ir.ConstInt)] == [1, 64]
+
+    @pytest.mark.parametrize("via_helper", [False, True], ids=["direct", "later_helper_slice"])
+    def test_shifted_dynamic_dn_slice_specializes_stride(self, via_helper):
+        if via_helper:
+            helper = """
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, x: pl.Tensor[[H, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]):
+        self.read(x)
+"""
+            body = """self.forward(parent)
+        self.forward(pl.tensor.slice(parent, [64, 32], [off, 0]))"""
+        else:
+            helper = ""
+            body = "self.read(pl.tensor.slice(parent, [64, 32], [off, 0]))"
+        program = pl.parse_program(f"""
+H = pl.dynamic("H")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, x: pl.Tensor[[H, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)]):
+        return
+    {helper}
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        off: pl.Scalar[pl.INDEX],
+        parent: pl.Tensor[[64, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.DN)],
+    ):
+        {body}
+""")
+        after = passes.optimize_orch_tensors()(program)
+        typ = _get_function(after, "read").params[0].type
+        assert isinstance(typ, ir.TensorType) and typ.tensor_view is not None
+        assert typ.tensor_view.layout == ir.TensorLayout.DN
+        assert len(typ.tensor_view.stride) == 2
+        assert [s.value for s in typ.tensor_view.stride if isinstance(s, ir.ConstInt)] == [1, 64]
+
 
 class TestEdgeCases:
     """Edge cases: pass should not modify programs that don't match any pattern."""
