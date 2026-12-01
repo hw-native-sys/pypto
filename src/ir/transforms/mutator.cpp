@@ -673,21 +673,12 @@ StmtPtr IRMutator::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(new_condition, op->span_) << "IfStmt condition mutated to null";
 
   INTERNAL_CHECK_SPAN(op->then_body_, op->span_) << "IfStmt has null then_body";
-  auto new_then_body = StmtFunctor<StmtPtr>::VisitStmt(op->then_body_);
+  auto new_then_body = VisitControlFlowBody(op->then_body_);
   INTERNAL_CHECK_SPAN(new_then_body, op->span_) << "IfStmt then_body mutated to null";
   bool then_changed = (new_then_body.get() != op->then_body_.get());
 
-  std::optional<StmtPtr> new_else_body;
-  bool else_changed = false;
-  if (op->else_body_.has_value()) {
-    INTERNAL_CHECK_SPAN(*op->else_body_, op->span_) << "IfStmt has null else_body";
-    auto new_stmt = StmtFunctor<StmtPtr>::VisitStmt(*op->else_body_);
-    INTERNAL_CHECK_SPAN(new_stmt, op->span_) << "IfStmt else_body mutated to null";
-    new_else_body = new_stmt;
-    if (new_stmt.get() != op->else_body_->get()) {
-      else_changed = true;
-    }
-  }
+  auto new_else_body = VisitControlFlowBody(op->else_body_);
+  bool else_changed = new_else_body != op->else_body_;
 
   std::vector<VarPtr> new_return_vars;
   bool return_vars_changed = false;
@@ -716,27 +707,15 @@ StmtPtr IRMutator::VisitStmt_(const IfStmtPtr& op) {
   return op;
 }
 
-StmtPtr IRMutator::VisitStmt_(const YieldStmtPtr& op) {
-  std::vector<ExprPtr> new_value;
-  bool changed = false;
-  new_value.reserve(op->value_.size());
-
-  for (size_t i = 0; i < op->value_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->value_[i], op->span_) << "YieldStmt has null value at index " << i;
-    auto new_expr = ExprFunctor<ExprPtr>::VisitExpr(op->value_[i]);
-    INTERNAL_CHECK_SPAN(new_expr, op->span_) << "YieldStmt value at index " << i << " mutated to null";
-    new_value.push_back(new_expr);
-    if (new_expr.get() != op->value_[i].get()) {
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    auto result = MutableCopy(op);
-    result->value_ = std::move(new_value);
-    return result;
-  }
-  return op;
+ControlFlowBodyPtr IRMutator::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  auto mutated = StmtFunctor<StmtPtr>::VisitStmt(body->stmts_);
+  auto stmts = EnsureFlatSeqStmts(mutated, body->stmts_);
+  std::vector<ExprPtr> values;
+  values.reserve(body->yield_values_.size());
+  for (const auto& value : body->yield_values_) values.push_back(VisitExpr(value));
+  if (stmts == body->stmts_ && values == body->yield_values_) return body;
+  return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
+                                           body->yield_span_);
 }
 
 StmtPtr IRMutator::VisitStmt_(const ReturnStmtPtr& op) {
@@ -806,7 +785,7 @@ StmtPtr IRMutator::VisitStmt_(const ForStmtPtr& op) {
   }
 
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "ForStmt has null body";
-  auto new_body = StmtFunctor<StmtPtr>::VisitStmt(op->body_);
+  auto new_body = VisitControlFlowBody(op->body_);
   INTERNAL_CHECK_SPAN(new_body, op->span_) << "ForStmt body mutated to null";
   bool body_changed = (new_body.get() != op->body_.get());
 
@@ -882,7 +861,7 @@ StmtPtr IRMutator::VisitStmt_(const WhileStmtPtr& op) {
   bool condition_changed = (new_condition.get() != op->condition_.get());
 
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "WhileStmt has null body";
-  auto new_body = StmtFunctor<StmtPtr>::VisitStmt(op->body_);
+  auto new_body = VisitControlFlowBody(op->body_);
   INTERNAL_CHECK_SPAN(new_body, op->span_) << "WhileStmt body mutated to null";
   bool body_changed = (new_body.get() != op->body_.get());
 

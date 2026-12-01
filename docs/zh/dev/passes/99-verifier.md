@@ -61,7 +61,7 @@
 
 | 规则名称 | IRProperty | 用途 |
 | -------- | ---------- | ---- |
-| **SSAVerify** | SSAForm | 无多重赋值、无名称遮蔽、无缺失 yield、作用域违规、基数检查 |
+| **SSAVerify** | SSAForm | 检查多重赋值、名称遮蔽和越界引用，包括 yield 操作数 |
 | **SimtValid** | SimtValid | 检查规范 SIMT helper 的签名、借用存储访问、launch 域及 InOut 结果映射。见[标量 SIMT IR](../ir/11-simt.md)。 |
 | **SimtOutputsMaterialized** | SimtOutputsMaterialized | 每个可写 Tile 使用独立的已初始化 SIMT 输出副本。 |
 | **SimtSpecialized** | SimtSpecialized | 每个 launch 的辅助函数资源与块维度及目标匹配。 |
@@ -318,11 +318,8 @@ Buffer IR 选项。
 | ------ | ---- | ---- |
 | 1 | `MULTIPLE_ASSIGNMENT` | 变量在同一作用域中被多次赋值 |
 | 2 | `NAME_SHADOWING` | 变量名遮蔽了外层作用域的变量 |
-| 3 | `MISSING_YIELD` | ForStmt 或 IfStmt 缺少必需的 YieldStmt |
 | 4 | `ITER_ARGS_RETURN_VARS_MISMATCH` | ForStmt/WhileStmt 中 iter_args 数量 != return_vars 数量 |
-| 5 | `YIELD_COUNT_MISMATCH` | YieldStmt 值数量 != iter_args/return_vars 数量 |
 | 6 | `SCOPE_VIOLATION` | 变量在其定义作用域之外被使用 |
-| 7 | `MISPLACED_YIELD` | YieldStmt 出现在作用域中尾部以外的位置 |
 
 ### TypeCheck
 

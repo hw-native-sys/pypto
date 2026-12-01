@@ -20,6 +20,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 
 namespace pypto::ir {
 
@@ -86,58 +87,37 @@ class VarValueCollector : public IRVisitor {
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
-    if (!op) return;
-    yield_targets_.push_back(RecordLoopCarried(op->iter_args_, op->return_vars_));
+    RecordLoop(transform_utils::LoopView(op));
     IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    yield_targets_.push_back(RecordLoopCarried(op->iter_args_, op->return_vars_));
+    RecordLoop(transform_utils::LoopView(op));
     IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
-    if (!op) return;
-    std::vector<const Var*> targets;
-    targets.reserve(op->return_vars_.size());
-    for (const auto& return_var : op->return_vars_) targets.push_back(return_var.get());
-    yield_targets_.push_back(std::move(targets));
     IRVisitor::VisitStmt_(op);
-    yield_targets_.pop_back();
-  }
-
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    if (op && !yield_targets_.empty()) {
-      const auto& targets = yield_targets_.back();
-      for (size_t i = 0; i < op->value_.size() && i < targets.size(); ++i) {
-        if (targets[i]) values[targets[i]].push_back(op->value_[i]);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      if (const auto& result = op->return_vars_[i]) {
+        auto& incoming = values[result.get()];
+        incoming.push_back(op->then_body_->yield_values_[i]);
+        incoming.push_back(op->else_body_->yield_values_[i]);
       }
     }
-    IRVisitor::VisitStmt_(op);
   }
 
  private:
-  /// Per enclosing For / While / If, innermost last: the Vars its yields bind.
-  std::vector<std::vector<const Var*>> yield_targets_;
-
-  /// Record a loop's carried values; return the Vars its body's yields bind.
-  std::vector<const Var*> RecordLoopCarried(const std::vector<IterArgPtr>& iter_args,
-                                            const std::vector<VarPtr>& return_vars) {
-    std::vector<const Var*> targets;
-    targets.reserve(iter_args.size());
-    for (size_t i = 0; i < iter_args.size(); ++i) {
-      const auto& iter_arg = iter_args[i];
-      targets.push_back(iter_arg.get());
-      if (!iter_arg) continue;
-      values[iter_arg.get()].push_back(iter_arg->initValue_);
-      // The result holds the carried value after the last trip (or the initial
-      // value after none), which is exactly what the IterArg can hold.
-      if (i < return_vars.size() && return_vars[i]) values[return_vars[i].get()].push_back(iter_arg);
+  void RecordLoop(const transform_utils::LoopView& loop) {
+    for (size_t i = 0; i < loop.iter_args_.size(); ++i) {
+      const auto& arg = loop.iter_args_[i];
+      if (!arg) continue;
+      auto& incoming = values[arg.get()];
+      incoming.push_back(arg->initValue_);
+      incoming.push_back(loop.body_->yield_values_[i]);
+      // The exit sees the initializer on zero trips and the backedge otherwise.
+      if (const auto& result = loop.return_vars_[i]) values[result.get()].push_back(arg);
     }
-    return targets;
   }
 };
 

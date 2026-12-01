@@ -18,7 +18,7 @@ def _make_kernel_function(name: str) -> tuple[ir.GlobalVar, ir.Function]:
     """Build a trivial kernel function ``def <name>(x: INDEX) -> INDEX: yield_ x``."""
     span = ir.Span.unknown()
     x = ir.Var("x", ir.ScalarType(DataType.INDEX), span)
-    body = ir.YieldStmt([x], span)
+    body = ir.ReturnStmt([x], span)
     func = ir.Function(name, [x], [ir.ScalarType(DataType.INDEX)], body, span)
     return ir.GlobalVar(name), func
 
@@ -41,7 +41,7 @@ def _make_program_with_submit(deps: list[ir.Expr]) -> tuple[ir.Program, ir.Submi
         span,
     )
     lhs = ir.Var("res", ir.TupleType([ir.ScalarType(DataType.INDEX), ir.ScalarType(DataType.TASK_ID)]), span)
-    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.YieldStmt([lhs], span)], span)
+    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.ReturnStmt([lhs], span)], span)
     caller_func = ir.Function(
         "caller",
         [arg],
@@ -75,7 +75,7 @@ def test_submit_prints_deps_kwarg():
         span,
     )
     lhs = ir.Var("res", ir.TupleType([ir.ScalarType(DataType.INDEX), ir.ScalarType(DataType.TASK_ID)]), span)
-    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.YieldStmt([lhs], span)], span)
+    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.ReturnStmt([lhs], span)], span)
     caller_func = ir.Function(
         "caller",
         [arg, t1, t2],
@@ -101,7 +101,7 @@ def test_submit_zero_arg_with_deps():
         span,
     )
     lhs = ir.Var("res", ir.TupleType([ir.ScalarType(DataType.TASK_ID)]), span)
-    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.YieldStmt([lhs], span)], span)
+    body = ir.SeqStmts([ir.AssignStmt(lhs, submit, span), ir.ReturnStmt([lhs], span)], span)
     caller_func = ir.Function("caller", [t], [ir.TupleType([ir.ScalarType(DataType.TASK_ID)])], body, span)
     program = ir.Program([kernel_func, caller_func], "test_submit_zero_arg", span)
     text = program.as_python()

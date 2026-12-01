@@ -170,7 +170,7 @@ codegen 对无法描述的 region 是**硬拒**而非降级，因为退回逐 sl
 | `F` 落在 `[2, 16]` | ptoas `multi_tile_buf` 的 slot 数上下界 |
 | 内存空间为 Vec / Mat / Acc | ptoas 接受的 slot 空间 |
 | 静态 valid shape | 一个 region 为其所有 slot 声明唯一的静态 extent |
-| 未被带入 phi | 被 yield 的 tile，或被用作嵌套循环 `init_values` 的 tile，都会让那个 phi 共享它的 MemRef。两者殊途同归——前者经由 `YieldStmt`，后者经由 `IterArg::initValue_`。判定基于**别名根**：`InitMemRef` 会让裸的 `a = b` tile 拷贝、以及 view / 原地算子的结果共享同一个 MemRef，因此 yield 一个别名与直接 yield 原 tile 一样会把槽位带进 phi |
+| 未被带入 phi | 被 yield 的 tile，或被用作嵌套循环 `init_values` 的 tile，都会让那个 phi 共享它的 MemRef。两者殊途同归——前者经由 `ControlFlowBody::yield_values_`，后者经由 `IterArg::initValue_`。判定基于**别名根**：`InitMemRef` 会让裸的 `a = b` tile 拷贝、以及 view / 原地算子的结果共享同一个 MemRef，因此 yield 一个别名与直接 yield 原 tile 一样会把槽位带进 phi |
 | 未被 view / 原地 op 消费 | 这类结果**就是**其源的缓冲，会落到同一分配上却带着不同的 `tile_buf` 类型 |
 | 常量 `step > 0`、常量 `start >= 0`；`step > 1` 时还要求常量 `stop <= INT64_MAX - (step - 1)` | 见下 |
 | 没有被拒绝的外层 pipeline 循环 | 见下 |

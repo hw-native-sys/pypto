@@ -250,7 +250,7 @@ def test_conditional_private_reassignment_materializes_live_in_shape():
     class Collector(ir.IRVisitor):
         def visit_if_stmt(self, op: ir.IfStmt) -> None:
             conditions.append(op.condition)
-            self.visit_stmt(op.then_body)
+            self.visit_control_flow_body(op.then_body)
 
     Collector().visit_program(lowered)
     assert len(conditions) == 2

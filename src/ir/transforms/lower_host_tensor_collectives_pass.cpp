@@ -585,9 +585,11 @@ StmtPtr EmitPerDeviceBuiltinCalls(const CallPtr& call, const HostCollectiveRule&
     CheckStaticSignalCapacity(call, rule.signal_expr(call), 0);
   }
   auto body = std::make_shared<EvalStmt>(rule.make_builtin(call, loop_var), call->span_);
-  return std::make_shared<ForStmt>(loop_var, zero, stop, one, std::vector<IterArgPtr>{}, body,
-                                   std::vector<VarPtr>{}, span, ForKind::Sequential,
-                                   std::vector<std::pair<std::string, std::any>>{}, leading_comments);
+  return std::make_shared<ForStmt>(
+      loop_var, zero, stop, one, std::vector<IterArgPtr>{},
+      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{body}, std::vector<ExprPtr>{}, span),
+      std::vector<VarPtr>{}, span, ForKind::Sequential, std::vector<std::pair<std::string, std::any>>{},
+      leading_comments);
 }
 
 class LowerHostTensorCollectivesMutator : public IRMutator {

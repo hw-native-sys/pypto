@@ -107,7 +107,7 @@ class BranchSlotIndex : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
     VisitScope(op->then_body_);
-    if (op->else_body_) VisitScope(*op->else_body_);
+    if (op->HasElse()) VisitScope(op->else_body_);
     for (const auto& var : op->return_vars_) VisitExpr(var);
   }
 
@@ -137,11 +137,11 @@ class BranchSlotIndex : public IRVisitor {
     for (const auto& var : loop->return_vars_) VisitExpr(var);
   }
 
-  void VisitScope(const StmtPtr& body) {
+  void VisitScope(const ControlFlowBodyPtr& body) {
     auto outer = scope_;
-    scope_ = body.get();
+    scope_ = body->stmts_.get();
     active_scopes_.insert(scope_);
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     active_scopes_.erase(scope_);
     scope_ = outer;
   }
@@ -237,7 +237,7 @@ class LoopUnrollMutator : public IRMutator {
       std::unordered_map<const Var*, ExprPtr> sub_map;
       sub_map[op->loop_var_.get()] = const_expr;
       auto [cloned_body, def_var_map] = DeepClone(op->body_, sub_map, /*clone_def_vars=*/false);
-      unrolled.push_back(VisitStmt(cloned_body));
+      unrolled.push_back(VisitStmt(cloned_body->stmts_));
       // A tile defined in a plain loop can be read after it. Remember its
       // latest binding, including any further specialization by a nested loop.
       for (const auto& [original, cloned] : def_var_map) {

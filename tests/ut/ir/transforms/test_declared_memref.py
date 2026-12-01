@@ -109,8 +109,8 @@ def _allocated_branch(program: ir.Program) -> tuple[ir.IfStmt, list[ir.Stmt]]:
     func = _run_full_pipeline(program, "AllocateMemoryAddr").get_function("main")
     assert func is not None
     branch = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
-    assert branch.else_body is not None
-    return branch, ir.flatten_to_stmts(branch.else_body)
+    assert branch.has_else()
+    return branch, branch.else_body.stmts.stmts
 
 
 def _tile_moves(stmts: list[ir.Stmt]) -> list[ir.AssignStmt]:
@@ -1032,7 +1032,7 @@ class TestSlots:
                 return pl.store(again, [2, 0], out)
 
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
-            _, stmts = _allocated_branch(Before)
+            branch, stmts = _allocated_branch(Before)
         (move,) = _tile_moves(stmts)
 
         def descriptor(var: ir.Expr) -> tuple[int, int]:
@@ -1048,9 +1048,9 @@ class TestSlots:
         read_cols, src = descriptor(move.value.args[0])
         write_cols, dst = descriptor(move.var)
         assert read_cols == write_cols == 48 and src != dst
-        result = next(s for s in stmts if isinstance(s, ir.YieldStmt))
+        values = branch.else_body.yield_values
         slice_dst = dst + col * 4
-        assert [descriptor(var) for var in result.value] == [
+        assert [descriptor(var) for var in values] == [
             (32, slice_dst),
             (48, dst),
             (32, slice_dst),
@@ -1094,7 +1094,7 @@ class TestSlots:
                 with pytest.raises(ValueError, match="require overlapping destination slots"):
                     _allocated_branch(Before)
                 return
-            _, stmts = _allocated_branch(Before)
+            branch, stmts = _allocated_branch(Before)
 
         def windows(body):
             copies = []
@@ -1107,13 +1107,13 @@ class TestSlots:
             return sorted(copies)
 
         inner = next(stmt for stmt in stmts if isinstance(stmt, ir.IfStmt))
-        assert inner.else_body is not None
+        assert inner.has_else()
         # Each join copies the full tile once and reconstructs the slice 64 bytes into it.
-        assert windows(ir.flatten_to_stmts(inner.else_body)) == [(512, 256, 256)]
+        assert windows(inner.else_body.stmts.stmts) == [(512, 256, 256)]
         assert windows(stmts) == [(256, 0, 256)]
-        result = next(stmt for stmt in stmts if isinstance(stmt, ir.YieldStmt))
+        values = branch.else_body.yield_values
         yielded_windows = []
-        for var in result.value:
+        for var in values:
             tile = var.type
             assert isinstance(tile, ir.TileType) and tile.memref is not None
             yielded_windows.append((_const_offset(tile.memref), tile.memref.size_))
@@ -1123,16 +1123,17 @@ class TestSlots:
     def test_nested_branch_returns_only_sibling_slices(self, planner, ascend_backend):
         program = _branch_slice_program([(16, 16, 16), (32, 16, 16)], swap=False, nested=True)
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
-            _, outer = _allocated_branch(program)
+            branch, outer = _allocated_branch(program)
         inner = next(stmt for stmt in outer if isinstance(stmt, ir.IfStmt))
-        assert inner.else_body is not None
-        for arm in (ir.flatten_to_stmts(inner.else_body), outer):
+        assert inner.has_else()
+        for region in (inner.else_body, branch.else_body):
+            arm = region.stmts.stmts
             (move,) = _tile_moves(arm)
             tile = move.var.type
             assert isinstance(tile, ir.TileType) and tile.memref is not None and tile.memref.size_ == 128
-            result = next(stmt for stmt in arm if isinstance(stmt, ir.YieldStmt))
+            values = region.yield_values
             windows = []
-            for var in result.value:
+            for var in values:
                 view = var.type
                 assert isinstance(view, ir.TileType) and view.memref is not None
                 windows.append((_const_offset(view.memref), view.memref.size_))
@@ -1186,10 +1187,10 @@ class TestSlots:
                 and s.value.op.name == ir.get_op("tile.load").name
             ]
 
-        dst = load_addresses(ir.flatten_to_stmts(branch.then_body))
+        dst = load_addresses(branch.then_body.stmts.stmts)
         # An inner join places its results in its then arm's slots.
         inner = next((stmt for stmt in stmts if isinstance(stmt, ir.IfStmt)), None)
-        src = load_addresses(ir.flatten_to_stmts(inner.then_body) if inner is not None else stmts)
+        src = load_addresses(inner.then_body.stmts.stmts if inner is not None else stmts)
         targets = [(base + col * 4, width * 4) for base in dst for width, col, _ in windows]
         moves = _tile_moves(stmts)
         writes = [window(move.var) for move in moves]
@@ -1200,9 +1201,7 @@ class TestSlots:
             snapshot, *destination_writes = writes
             assert snapshot[1] == max(col + width for width, _, col in windows) * 4
         assert sorted(destination_writes) == sorted(expected)
-        yielded = stmts[-1]
-        assert isinstance(yielded, ir.YieldStmt)
-        assert [window(var) for var in yielded.value] == targets
+        assert [window(var) for var in branch.else_body.yield_values] == targets
         assert [window(var) for var in branch.return_vars] == targets
 
         # Give every FP32 word a distinct value and replay the actual reads and writes.
@@ -2418,7 +2417,7 @@ class TestLoopCarryRoundtrip:
         assert main is not None
         assert isinstance(main.body, ir.SeqStmts)
         loop = next(s for s in main.body.stmts if isinstance(s, ir.ForStmt))
-        assert isinstance(loop.body, ir.SeqStmts)
+        assert isinstance(loop.body.stmts, ir.SeqStmts)
         add_stmt = next(
             s
             for s in loop.body.stmts

@@ -21,11 +21,9 @@ tests below only cover the no-op case (the pass leaves an already-flat body
 unchanged). The pass's actual rewrites are exercised by the raw ``ir.*``
 fixtures ``test_unwraps_single_child_seqstmts`` and
 ``test_flattens_nested_seqstmts``, which construct the redundant shapes
-directly. A final raw-IR test exercises a structurally-invalid mid-body
-``YieldStmt`` that the DSL parser likewise cannot emit.
+directly. A raw-IR test also checks that control-flow bodies cannot occupy statement positions.
 """
 
-import pypto
 import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
@@ -176,7 +174,7 @@ def test_for_body_flattens_nested_seqstmts():
     iter_arg = ir.IterArg("acc", int_ty, a, span)
     rv = ir.Var("result", int_ty, span)
 
-    def make_program(body: ir.Stmt) -> ir.Program:
+    def make_program(body: ir.ControlFlowBody) -> ir.Program:
         for_stmt = ir.ForStmt(
             loop_var,
             ir.ConstInt(0, DataType.INDEX, span),
@@ -196,12 +194,18 @@ def test_for_body_flattens_nested_seqstmts():
         ir.Add(iter_arg, loop_var, DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.YieldStmt([iter_arg], span)
+    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
 
     # Before: loop body's first child is itself a SeqStmts (one nesting level).
-    Before = make_program(ir.SeqStmts([ir.SeqStmts([assign], span), yield_stmt], span))
+    Before = make_program(
+        ir.ControlFlowBody(
+            [ir.SeqStmts([assign], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
+        )
+    )
     # Expected: nested SeqStmts absorbed into a single flat loop body.
-    Expected = make_program(ir.SeqStmts([assign, yield_stmt], span))
+    Expected = make_program(
+        ir.ControlFlowBody([assign], yield_stmt.yield_values, span, yield_stmt.yield_span)
+    )
 
     with passes.PassContext([], passes.VerificationLevel.NONE):
         After = passes.normalize_stmt_structure()(Before)
@@ -225,23 +229,31 @@ def test_if_then_and_else_bodies_normalized():
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
 
     assign = ir.AssignStmt(ir.Var("tmp", int_ty, span), a, span)
-    then_yield = ir.YieldStmt([a], span)
-    else_yield = ir.YieldStmt([ir.ConstInt(0, DataType.INT64, span)], span)
+    then_yield = ir.ControlFlowBody([], [a], span, span)
+    else_yield = ir.ControlFlowBody([], [ir.ConstInt(0, DataType.INT64, span)], span, span)
 
-    def make_program(then_body: ir.Stmt, else_body: ir.Stmt) -> ir.Program:
-        if_stmt = ir.IfStmt(condition, then_body, else_body, [rv], span)
+    def make_program(then_body: ir.ControlFlowBody, else_body: ir.ControlFlowBody) -> ir.Program:
+        if_stmt = ir.IfStmt(
+            condition,
+            then_body,
+            else_body,
+            [rv],
+            span,
+        )
         func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([rv], span)], span)
         func = ir.Function("main", [a], [int_ty], func_body, span)
         return ir.Program([func], "test_program", span)
 
     # Before: then-branch is a nested SeqStmts; else-branch is a single-child SeqStmts.
     Before = make_program(
-        ir.SeqStmts([ir.SeqStmts([assign], span), then_yield], span),
-        ir.SeqStmts([else_yield], span),
+        ir.ControlFlowBody(
+            [ir.SeqStmts([assign], span)], then_yield.yield_values, span, then_yield.yield_span
+        ),
+        ir.ControlFlowBody([], else_yield.yield_values, span, else_yield.yield_span),
     )
-    # Expected: then-branch flattened; else-branch unwrapped to the bare YieldStmt.
+    # Expected: then-branch flattened; else-branch contains only yield operands.
     Expected = make_program(
-        ir.SeqStmts([assign, then_yield], span),
+        ir.ControlFlowBody([assign], then_yield.yield_values, span, then_yield.yield_span),
         else_yield,
     )
 
@@ -271,18 +283,24 @@ def test_while_body_flattens_nested_seqstmts():
         ir.Add(iter_arg, ir.ConstInt(1, DataType.INT64, span), DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.YieldStmt([iter_arg], span)
+    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
 
-    def make_program(body: ir.Stmt) -> ir.Program:
+    def make_program(body: ir.ControlFlowBody) -> ir.Program:
         while_stmt = ir.WhileStmt(condition, [iter_arg], body, [rv], span)
         func_body = ir.SeqStmts([while_stmt, ir.ReturnStmt([rv], span)], span)
         func = ir.Function("main", [a], [int_ty], func_body, span)
         return ir.Program([func], "test_program", span)
 
     # Before: loop body's first child is itself a SeqStmts (one nesting level).
-    Before = make_program(ir.SeqStmts([ir.SeqStmts([assign], span), yield_stmt], span))
+    Before = make_program(
+        ir.ControlFlowBody(
+            [ir.SeqStmts([assign], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
+        )
+    )
     # Expected: nested SeqStmts absorbed into a single flat loop body.
-    Expected = make_program(ir.SeqStmts([assign, yield_stmt], span))
+    Expected = make_program(
+        ir.ControlFlowBody([assign], yield_stmt.yield_values, span, yield_stmt.yield_span)
+    )
 
     with passes.PassContext([], passes.VerificationLevel.NONE):
         After = passes.normalize_stmt_structure()(Before)
@@ -307,7 +325,7 @@ def test_idempotence_on_malformed_loop_body():
     iter_arg = ir.IterArg("acc", int_ty, a, span)
     rv = ir.Var("result", int_ty, span)
 
-    def make_program(body: ir.Stmt) -> ir.Program:
+    def make_program(body: ir.ControlFlowBody) -> ir.Program:
         for_stmt = ir.ForStmt(
             loop_var,
             ir.ConstInt(0, DataType.INDEX, span),
@@ -332,11 +350,17 @@ def test_idempotence_on_malformed_loop_body():
         ir.Add(iter_arg, iter_arg, DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.YieldStmt([iter_arg], span)
+    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
 
     # Before != Expected: loop body has a nested SeqStmts that must be flattened.
-    Before = make_program(ir.SeqStmts([ir.SeqStmts([assign_a, assign_b], span), yield_stmt], span))
-    Expected = make_program(ir.SeqStmts([assign_a, assign_b, yield_stmt], span))
+    Before = make_program(
+        ir.ControlFlowBody(
+            [ir.SeqStmts([assign_a, assign_b], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
+        )
+    )
+    Expected = make_program(
+        ir.ControlFlowBody([assign_a, assign_b], yield_stmt.yield_values, span, yield_stmt.yield_span)
+    )
 
     with passes.PassContext([], passes.VerificationLevel.NONE):
         After = passes.normalize_stmt_structure()(Before)
@@ -349,30 +373,11 @@ def test_idempotence_on_malformed_loop_body():
 
 
 def test_no_redundant_blocks_rejects_mid_body_yield():
-    """NoRedundantBlocks rejects a YieldStmt at a non-trailing position of a
-    SeqStmts. Function body has no iter_args context, so SSAVerify's
-    CheckNoMidBodyYield does not apply — only the structural verifier catches it.
-
-    This input is built via raw ``ir.*`` constructors because the DSL parser
-    cannot emit a non-trailing ``YieldStmt`` in a plain function body.
-    """
+    """The statement sequence rejects a control-flow body in statement position."""
     span = ir.Span.unknown()
-
     a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-    params: list[ir.Var] = [a]
-    return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-    dummy_var = ir.Var("dummy", ir.ScalarType(DataType.INT64), span)
-    assign = ir.AssignStmt(dummy_var, a, span)
-    mid_yield = ir.YieldStmt([a], span)
-    ret = ir.ReturnStmt([a], span)
-    func_body = ir.SeqStmts([assign, mid_yield, ret], span)
-    func = ir.Function("main", params, return_types, func_body, span)
-    program = ir.Program([func], "test_program", span)
-
-    verify_pass = passes.run_verifier()
-    with pytest.raises(pypto.Error, match="YieldStmt before the terminating position"):
-        verify_pass(program)
+    with pytest.raises(TypeError):
+        ir.SeqStmts([ir.ControlFlowBody([], [a], span), ir.ReturnStmt([a], span)], span)  # type: ignore[list-item]
 
 
 if __name__ == "__main__":

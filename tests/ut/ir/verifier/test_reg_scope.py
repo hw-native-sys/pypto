@@ -78,11 +78,22 @@ def test_legal_region_early(kind):
 @pytest.mark.parametrize("wrapper", ["direct", "if", "for"])
 def test_while_inside_register_scope_is_rejected(wrapper):
     backend.set_backend_type(backend.BackendType.Ascend950)
-    body = ir.WhileStmt(ir.ConstBool(False, SPAN), [], sequence(), [], SPAN)
+    body = ir.WhileStmt(ir.ConstBool(False, SPAN), [], ir.ControlFlowBody(sequence(), [], SPAN), [], SPAN)
     if wrapper == "if":
-        body = ir.IfStmt(ir.ConstBool(True, SPAN), body, None, [], SPAN)
+        body = ir.IfStmt(
+            ir.ConstBool(True, SPAN), ir.ControlFlowBody([body], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN
+        )
     elif wrapper == "for":
-        body = ir.ForStmt(scalar("i"), integer(0), integer(1), integer(1), [], body, [], SPAN)
+        body = ir.ForStmt(
+            scalar("i"),
+            integer(0),
+            integer(1),
+            integer(1),
+            [],
+            ir.ControlFlowBody([body], [], SPAN),
+            [],
+            SPAN,
+        )
     diagnostics = verify(region(body))
     assert len(diagnostics) == 1
     assert "WhileStmt is not supported inside RegScope" in diagnostics[0].message
@@ -92,7 +103,13 @@ def test_while_inside_register_scope_is_rejected(wrapper):
 
 
 def test_while_outside_register_scope_is_allowed():
-    body = ir.WhileStmt(ir.ConstBool(False, SPAN), [], region(definition(register())), [], SPAN)
+    body = ir.WhileStmt(
+        ir.ConstBool(False, SPAN),
+        [],
+        ir.ControlFlowBody([region(definition(register()))], [], SPAN),
+        [],
+        SPAN,
+    )
     assert verify(body) == []
 
 
@@ -107,7 +124,7 @@ def test_hardware_loop_policy_requires_lexical_reg_scope(placement, stop):
         integer(stop),
         integer(1),
         [],
-        body,
+        ir.ControlFlowBody([body], [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -137,7 +154,7 @@ def test_hardware_loop_limits_are_checked_by_ir_verifier(depth, stop, computed):
             ir.Add(integer(stop - 1), integer(1), DataType.INDEX, SPAN) if computed else integer(stop),
             integer(1),
             [],
-            body,
+            ir.ControlFlowBody([body], [], SPAN),
             [],
             SPAN,
             hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -164,7 +181,7 @@ def test_hardware_loop_folds_nested_constant_stop(cast_result: bool):
         stop,
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -173,7 +190,16 @@ def test_hardware_loop_folds_nested_constant_stop(cast_result: bool):
 
 
 def test_auto_loop_outside_reg_scope_remains_legal():
-    loop = ir.ForStmt(scalar("i"), integer(0), integer(8), integer(1), [], sequence(), [], SPAN)
+    loop = ir.ForStmt(
+        scalar("i"),
+        integer(0),
+        integer(8),
+        integer(1),
+        [],
+        ir.ControlFlowBody(sequence(), [], SPAN),
+        [],
+        SPAN,
+    )
     assert verify(loop) == []
 
 
@@ -432,8 +458,10 @@ def test_loop_yield_cannot_export_region_value():
     result = register("result")
     init = register("initial")
     arg = ir.IterArg("carry", r.type, init, SPAN)
-    body = region(sequence(definition(r), ir.YieldStmt([r], SPAN)))
-    loop = ir.ForStmt(i, integer(0), integer(4), integer(1), [arg], body, [result], SPAN)
+    body = region(definition(r))
+    loop = ir.ForStmt(
+        i, integer(0), integer(4), integer(1), [arg], ir.ControlFlowBody([body], [r], SPAN), [result], SPAN
+    )
     assert any("escape" in d.message for d in verify(loop))
 
 
@@ -484,7 +512,11 @@ def test_register_only_scope_emits_without_tile_capture():
 def test_local_scalar_if_results_stay_inside_region():
     local, result = scalar("local"), scalar("result")
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), ir.YieldStmt([local], SPAN), ir.YieldStmt([local], SPAN), [result], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([], [local], SPAN, SPAN),
+        ir.ControlFlowBody([], [local], SPAN, SPAN),
+        [result],
+        SPAN,
     )
     body = region(sequence(ir.AssignStmt(local, integer(1), SPAN), branch, ir.EvalStmt(result, SPAN)))
     assert verify(body) == []
@@ -546,7 +578,7 @@ def test_register_control_flow_requires_unpacked_values(control_flow, nested, pa
         statements.append(ir.AssignStmt(initial, value, SPAN))
     result = ir.Var("result", initial.type, SPAN)
     if control_flow == "if":
-        branch = ir.YieldStmt([initial], SPAN)
+        branch = ir.ControlFlowBody([], [initial], SPAN, SPAN)
         flow = ir.IfStmt(ir.ConstBool(True, SPAN), branch, branch, [result], SPAN)
     else:
         carry = ir.IterArg("carry", initial.type, initial, SPAN)
@@ -556,7 +588,7 @@ def test_register_control_flow_requires_unpacked_values(control_flow, nested, pa
             integer(4),
             integer(1),
             [carry],
-            ir.YieldStmt([carry], SPAN),
+            ir.ControlFlowBody([], [carry], SPAN, SPAN),
             [result],
             SPAN,
         )
@@ -580,7 +612,7 @@ def test_hardware_loop_static_unsigned_stop_is_checked_before_emission(dtype, va
         ir.ConstInt(value, dtype, SPAN),
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -598,7 +630,7 @@ def test_unsigned_wrapping_stop_exceeds_hardware_counter_range():
         stop,
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -622,7 +654,7 @@ def test_wrapped_constant_stop_exceeds_hardware_counter_range(kind: str):
         stop,
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -643,7 +675,7 @@ def test_hardware_loop_checks_stop_after_narrowing_cast(narrowed: int):
             integer(65536),
             integer(1),
             [],
-            body,
+            ir.ControlFlowBody([body], [], SPAN),
             [],
             SPAN,
             hardware_loop_policy=policy,
@@ -654,7 +686,7 @@ def test_hardware_loop_checks_stop_after_narrowing_cast(narrowed: int):
         stop,
         integer(1),
         [],
-        body,
+        ir.ControlFlowBody([body], [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=policy,
@@ -678,7 +710,7 @@ def test_hardware_loop_empty_ancestor_suppresses_only_hardware_limits(outer_stop
             integer(65536),
             integer(1),
             [],
-            body,
+            ir.ControlFlowBody([body], [], SPAN),
             [],
             SPAN,
             hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -695,7 +727,7 @@ def test_hardware_loop_empty_ancestor_suppresses_only_hardware_limits(outer_stop
         if computed and policy == ir.HardwareLoopPolicy.Auto
         else integer(1),
         [],
-        body,
+        ir.ControlFlowBody([body], [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=policy,
@@ -712,7 +744,7 @@ def test_signed_stop_source_width_does_not_restrict_admission(value):
         ir.ConstInt(value, DataType.INT8, SPAN),
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -727,7 +759,7 @@ def test_return_inside_hardware_loop_is_rejected_by_ir_verifier():
         integer(2),
         integer(1),
         [],
-        ir.ReturnStmt([], SPAN),
+        ir.ControlFlowBody([ir.ReturnStmt([], SPAN)], [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -744,7 +776,7 @@ def test_hardware_loop_rejects_break_continue_even_when_empty(stmt_type, stop):
         integer(stop),
         integer(1),
         [],
-        stmt_type(SPAN),
+        ir.ControlFlowBody([stmt_type(SPAN)], [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -763,7 +795,7 @@ def test_hardware_loop_requires_index_induction_variable(dtype, stop):
         integer(stop),
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -784,7 +816,7 @@ def test_invalid_auto_ancestor_literals_do_not_hide_hardware_limits(start, step)
         integer(65536),
         integer(1),
         [],
-        sequence(),
+        ir.ControlFlowBody(sequence(), [], SPAN),
         [],
         SPAN,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -795,7 +827,7 @@ def test_invalid_auto_ancestor_literals_do_not_hide_hardware_limits(start, step)
         integer(1 if step < 0 else 0),
         ir.ConstInt(step, DataType.INT8, SPAN),
         [],
-        region(inner),
+        ir.ControlFlowBody([region(inner)], [], SPAN),
         [],
         SPAN,
     )

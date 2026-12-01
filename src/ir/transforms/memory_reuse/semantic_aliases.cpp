@@ -287,13 +287,13 @@ struct VarDef {
 class DefMapVisitor : public IRVisitor {
  public:
   std::map<VarPtr, VarDef> defs;
-  std::map<const Stmt*, size_t> stmt_order;
-  std::map<const Stmt*, size_t> stmt_end_order;
-  std::map<const Stmt*, std::set<VarPtr>> reads;
-  std::map<const Stmt*, std::set<VarPtr>> writes;
-  std::map<const Stmt*, std::set<VarPtr>> condition_reads;
-  std::map<const Stmt*, std::set<VarPtr>> observation_reads;
-  using BindingReads = std::map<VarPtr, std::vector<std::pair<const Stmt*, VarPtr>>>;
+  std::map<const IRNode*, size_t> stmt_order;
+  std::map<const IRNode*, size_t> stmt_end_order;
+  std::map<const IRNode*, std::set<VarPtr>> reads;
+  std::map<const IRNode*, std::set<VarPtr>> writes;
+  std::map<const IRNode*, std::set<VarPtr>> condition_reads;
+  std::map<const IRNode*, std::set<VarPtr>> observation_reads;
+  using BindingReads = std::map<VarPtr, std::vector<std::pair<const IRNode*, VarPtr>>>;
   BindingReads binding_reads;
   std::vector<StmtPtr> loops;  // ForStmt/WhileStmt in lexical preorder
   StmtPtr root;
@@ -404,8 +404,8 @@ class DefMapVisitor : public IRVisitor {
       defs[rv] = d;
     }
     binding_stack_.push_back(op);
-    VisitStmt(op->then_body_);
-    if (op->else_body_.has_value()) VisitStmt(op->else_body_.value());
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
     binding_stack_.pop_back();
   }
 
@@ -422,7 +422,7 @@ class DefMapVisitor : public IRVisitor {
     binding_stack_.push_back(op);
     const bool saved_reachable = payload_reachable_;
     payload_reachable_ = payload_reachable_ && LoopMayExecute(op, false);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     payload_reachable_ = saved_reachable;
     binding_stack_.pop_back();
     loop_stack_.pop_back();
@@ -466,19 +466,26 @@ class DefMapVisitor : public IRVisitor {
     binding_stack_.push_back(loop);
     const bool saved_reachable = payload_reachable_;
     payload_reachable_ = payload_reachable_ && LoopMayExecute(loop, false);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     payload_reachable_ = saved_reachable;
     binding_stack_.pop_back();
     loop_stack_.pop_back();
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    for (size_t i = 0; i < op->value_.size(); ++i) {
-      auto source = AsVarLike(op->value_[i]);
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    // Attribute boundary reads to the end of this region, after all local producers.
+    const auto saved = current_stmt_;
+    current_stmt_ = op;
+    stmt_order[op.get()] = next_order_;
+    stmt_end_order[op.get()] = next_order_++;
+    for (size_t i = 0; i < op->yield_values_.size(); ++i) {
+      auto source = AsVarLike(op->yield_values_[i]);
       // Forwarding a handle only observes its payload when the bound result
       // or next iteration's carry is consumed. Computed yields still read it.
       reading_initializer_ = source != nullptr && !binding_stack_.empty();
-      VisitExpr(op->value_[i]);
+      VisitExpr(op->yield_values_[i]);
       reading_initializer_ = false;
       // Body reachability was established on entry; only a possible backedge
       // needs a separate check when registering the next carry binding.
@@ -503,6 +510,7 @@ class DefMapVisitor : public IRVisitor {
         bind_loop(loop);
       }
     }
+    current_stmt_ = saved;
   }
 
   void VisitStmt_(const InCoreScopeStmtPtr& op) override { VisitStmt(op->body_); }
@@ -560,7 +568,7 @@ class DefMapVisitor : public IRVisitor {
     }
   }
 
-  StmtPtr current_stmt_;
+  IRNodePtr current_stmt_;
   bool payload_reachable_ = true;
   bool reading_condition_ = false;
   bool reading_initializer_ = false;
@@ -835,8 +843,8 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
 
 // Share payload demand with both legacy coalescing and Buffer IR loop-input
 // isolation. Forwarding bindings must not become reads in either storage path.
-std::map<const Stmt*, std::set<VarPtr>> BuildPayloadObservations(
-    const std::map<VarPtr, VarDef>& defs, const std::map<const Stmt*, std::set<VarPtr>>& observation_reads,
+std::map<const IRNode*, std::set<VarPtr>> BuildPayloadObservations(
+    const std::map<VarPtr, VarDef>& defs, const std::map<const IRNode*, std::set<VarPtr>>& observation_reads,
     const DefMapVisitor::BindingReads& binding_reads) {
   auto effective_observations = observation_reads;
   std::set<VarPtr> observed_loop_values;
@@ -901,8 +909,8 @@ std::map<const Stmt*, std::set<VarPtr>> BuildPayloadObservations(
 /// A precedes B in both this ordering and DefMapVisitor's then-first ordering.
 class ReverseBranchOrderVisitor : public IRVisitor {
  public:
-  std::map<const Stmt*, size_t> stmt_order;
-  std::map<const Stmt*, size_t> stmt_end_order;
+  std::map<const IRNode*, size_t> stmt_order;
+  std::map<const IRNode*, size_t> stmt_end_order;
 
   void Run(const StmtPtr& body) { VisitStmt(body); }
 
@@ -918,10 +926,17 @@ class ReverseBranchOrderVisitor : public IRVisitor {
     stmt_end_order.emplace(stmt.get(), next_order_ - 1);
   }
 
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    VisitStmt(body->stmts_);
+    stmt_order.emplace(body.get(), next_order_);
+    stmt_end_order.emplace(body.get(), next_order_++);
+    for (const auto& value : body->yield_values_) VisitExpr(value);
+  }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
-    VisitStmt(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
+    VisitControlFlowBody(op->then_body_);
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
   }
 
@@ -1301,6 +1316,20 @@ class LoopInputIsolation : public IRVisitor {
     current_reverse_ = saved_reverse;
     current_statement_ = saved_statement;
   }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    VisitStmt(body->stmts_);
+    const auto* saved_statement = current_statement_;
+    const auto saved = current_;
+    const auto saved_reverse = current_reverse_;
+    current_statement_ = body.get();
+    current_ = ++order_;
+    current_reverse_ = reverse_order_.at(body.get()) + 1;
+    for (const auto& value : body->yield_values_) VisitExpr(value);
+    current_statement_ = saved_statement;
+    current_ = saved;
+    current_reverse_ = saved_reverse;
+  }
+
   void VisitStmt_(const AssignStmtPtr& statement) override {
     auto source = AsVarLike(statement->value_);
     bool identity = source != nullptr;
@@ -1332,8 +1361,8 @@ class LoopInputIsolation : public IRVisitor {
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
     VisitExpr(branch->condition_);
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    VisitControlFlowBody(branch->then_body_);
+    if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
     for (const auto& result : branch->return_vars_) definitions_[result.get()] = ++order_;
   }
   void VisitStmt_(const SimtLaunchStmtPtr& launch) override {
@@ -1368,8 +1397,8 @@ class LoopInputIsolation : public IRVisitor {
 
  private:
   bool recurrence_only_ = false;
-  const Stmt* current_statement_ = nullptr;
-  std::map<const Stmt*, std::set<VarPtr>> payload_observations_;
+  const IRNode* current_statement_ = nullptr;
+  std::map<const IRNode*, std::set<VarPtr>> payload_observations_;
   std::map<const Var*, VarPtr> identity_roots_;
 
   [[nodiscard]] VarPtr IdentityRoot(const VarPtr& value) const {
@@ -1392,7 +1421,7 @@ class LoopInputIsolation : public IRVisitor {
       current_ = ++order_;
       VisitExpr(loop->condition_);
     }
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     if (repeats) loop_stack_.pop_back();
     loop_ends_[loop.get()] = order_;
     for (const auto& result : loop->return_vars_) definitions_[result.get()] = ++order_;
@@ -1403,14 +1432,11 @@ class LoopInputIsolation : public IRVisitor {
     // A loop that cannot enter returns its initializer without modifying it.
     // Even independently observed inputs need no private copy on that path.
     if (!LoopMayExecute(loop, false)) return;
-    auto body = loop->body_;
-    if (auto sequence = As<SeqStmts>(body); sequence && sequence->stmts_.size() == 1) {
-      body = sequence->stmts_[0];
-    }
-    if (auto yield = As<YieldStmt>(body); yield && yield->value_.size() == loop->iter_args_.size()) {
+    const auto& yield = loop->body_;
+    if (yield->stmts_->stmts_.empty()) {
       bool unchanged = true;
-      for (size_t i = 0; i < yield->value_.size(); ++i) {
-        const auto source = AsVarLike(yield->value_[i]);
+      for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
+        const auto source = AsVarLike(yield->yield_values_[i]);
         const auto& argument = loop->iter_args_[i];
         const auto initial = AsVarLike(argument->initValue_);
         unchanged = unchanged && source &&
@@ -1510,15 +1536,15 @@ class LoopInputIsolation : public IRVisitor {
   size_t order_ = 0;
   size_t current_ = 0;
   size_t current_reverse_ = 0;
-  std::map<const Stmt*, size_t> reverse_order_;
+  std::map<const IRNode*, size_t> reverse_order_;
   std::map<size_t, size_t> read_reverse_;
   std::map<const Var*, ReachableEventIndex> reachable_indexes_;
   std::vector<std::pair<size_t, const Stmt*>> loop_stack_;
-  std::map<const Stmt*, size_t> loop_ends_;
+  std::map<const IRNode*, size_t> loop_ends_;
   std::vector<std::pair<VarPtr, const Stmt*>> recurring_reads_;
   std::map<const Var*, ReachableEventIndex> recurring_indexes_;
   StorageNameSupply names_;
-  std::map<const Stmt*, size_t> positions_;
+  std::map<const IRNode*, size_t> positions_;
   std::map<const Var*, size_t> definitions_;
   std::vector<std::pair<size_t, VarPtr>> reads_;
   std::vector<StmtPtr> loops_;
@@ -1632,10 +1658,10 @@ class TopDownRetargeter {
   };
 
   std::map<VarPtr, VarDef> defs_;
-  std::map<const Stmt*, size_t> stmt_order_;
-  std::map<const Stmt*, size_t> stmt_end_order_;
-  std::map<const Stmt*, size_t> reverse_stmt_order_;
-  std::map<const Stmt*, size_t> reverse_stmt_end_order_;
+  std::map<const IRNode*, size_t> stmt_order_;
+  std::map<const IRNode*, size_t> stmt_end_order_;
+  std::map<const IRNode*, size_t> reverse_stmt_order_;
+  std::map<const IRNode*, size_t> reverse_stmt_end_order_;
   StmtPtr analysis_root_;
   std::map<VarPtr, VarPtr> alias_source_;
   std::map<VarPtr, VarPtr> alias_root_cache_;
@@ -1752,7 +1778,7 @@ class TopDownRetargeter {
     for (const auto& argument : loop->iter_args_) {
       FollowBranchStorageAlias(argument, AsVarLike(argument->initValue_));
     }
-    VisitBranchStorage(loop->body_, allocations);
+    VisitBranchStorage(loop->body_->stmts_, allocations);
     for (size_t i = 0; i < loop->return_vars_.size() && i < loop->iter_args_.size(); ++i) {
       // A zero-trip loop returns its initializer, not its body's yield storage.
       FollowBranchStorageAlias(loop->return_vars_[i], loop->iter_args_[i]);
@@ -1774,21 +1800,21 @@ class TopDownRetargeter {
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitBranchStorage(scope->body_, allocations);
     } else if (auto branch = As<IfStmt>(stmt)) {
-      VisitBranchStorage(branch->then_body_, allocations);
+      VisitBranchStorage(branch->then_body_->stmts_, allocations);
       const auto else_body = branch->else_body_;
-      if (else_body) VisitBranchStorage(*else_body, allocations);
-      auto then_yield = transform_utils::GetLastYieldStmt(branch->then_body_);
-      auto else_yield = else_body ? transform_utils::GetLastYieldStmt(*else_body) : nullptr;
+      if (else_body) VisitBranchStorage(else_body->stmts_, allocations);
+      auto then_yield = branch->then_body_;
+      auto else_yield = else_body ? else_body : nullptr;
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
         auto result = branch->return_vars_[i];
         auto result_tile = CurrentTileType(result);
         if (!result_tile) continue;
-        CHECK_SPAN(else_body.has_value() && then_yield && else_yield && i < then_yield->value_.size() &&
-                       i < else_yield->value_.size(),
+        CHECK_SPAN(branch->HasElse() && then_yield && else_yield && i < then_yield->yield_values_.size() &&
+                       i < else_yield->yield_values_.size(),
                    branch->span_)
             << "Buffer IR storage legalization requires both arms to yield every tile result";
-        auto then_var = AsVarLike(then_yield->value_[i]);
-        auto else_var = AsVarLike(else_yield->value_[i]);
+        auto then_var = AsVarLike(then_yield->yield_values_[i]);
+        auto else_var = AsVarLike(else_yield->yield_values_[i]);
         auto then_tile = then_var ? CurrentTileType(then_var) : nullptr;
         auto else_tile = else_var ? CurrentTileType(else_var) : nullptr;
         CHECK_SPAN(then_tile && else_tile, branch->span_)
@@ -1810,8 +1836,8 @@ class TopDownRetargeter {
         auto target = std::make_shared<MemRef>(base, static_cast<int64_t>(0), size, result->span_);
         allocations->push_back(CreateAllocStatement(target, *memory));
         PlanRewrite(result, target, memory);
-        RetargetBranchProducer(then_var, branch->then_body_, target, memory);
-        RetargetBranchProducer(else_var, *else_body, target, memory);
+        RetargetBranchProducer(then_var, branch->then_body_->stmts_, target, memory);
+        RetargetBranchProducer(else_var, else_body->stmts_, target, memory);
       }
     }
   }
@@ -1830,8 +1856,8 @@ class TopDownRetargeter {
     if (lhs != rhs) parent[rhs] = lhs;
   }
 
-  void BuildAccessIndexes(const std::map<const Stmt*, std::set<VarPtr>>& reads,
-                          const std::map<const Stmt*, std::set<VarPtr>>& writes) {
+  void BuildAccessIndexes(const std::map<const IRNode*, std::set<VarPtr>>& reads,
+                          const std::map<const IRNode*, std::set<VarPtr>>& writes) {
     memref_component_.clear();
     physical_access_index_.clear();
     alias_read_index_.clear();
@@ -1916,7 +1942,7 @@ class TopDownRetargeter {
 
     std::map<size_t, std::vector<std::pair<size_t, size_t>>> physical_events;
     std::map<const Var*, std::vector<VersionedReachableEventIndex::Event>> alias_events;
-    auto record = [&](const Stmt* stmt, const VarPtr& var, bool is_read) {
+    auto record = [&](const IRNode* stmt, const VarPtr& var, bool is_read) {
       auto primary = stmt_order_.find(stmt);
       auto reverse = reverse_stmt_order_.find(stmt);
       if (primary == stmt_order_.end() || reverse == reverse_stmt_order_.end()) return;
@@ -1953,8 +1979,8 @@ class TopDownRetargeter {
   /// active loop stack for the outermost loop entered after each handle's
   /// definition. Each loop is pushed/popped once; event indexing and queries
   /// remain O(N log N), with no per-phi subtree or ancestor scans.
-  void BuildRecurringReadIndexes(const std::map<const Stmt*, std::set<VarPtr>>& condition_reads,
-                                 const std::map<const Stmt*, std::set<VarPtr>>& observation_reads,
+  void BuildRecurringReadIndexes(const std::map<const IRNode*, std::set<VarPtr>>& condition_reads,
+                                 const std::map<const IRNode*, std::set<VarPtr>>& observation_reads,
                                  const DefMapVisitor::BindingReads& binding_reads,
                                  const std::vector<StmtPtr>& loops) {
     recurring_alias_read_index_.clear();
@@ -2161,13 +2187,13 @@ class TopDownRetargeter {
       for (const auto& s : seq->stmts_) VisitLoops(s);
     } else if (auto for_stmt = As<ForStmt>(stmt)) {
       PropagateLoopCarries(for_stmt);
-      VisitLoops(for_stmt->body_);
+      VisitLoops(for_stmt->body_->stmts_);
     } else if (auto while_stmt = As<WhileStmt>(stmt)) {
       PropagateLoopCarries(while_stmt);
-      VisitLoops(while_stmt->body_);
+      VisitLoops(while_stmt->body_->stmts_);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
-      VisitLoops(if_stmt->then_body_);
-      if (if_stmt->else_body_.has_value()) VisitLoops(if_stmt->else_body_.value());
+      VisitLoops(if_stmt->then_body_->stmts_);
+      if (if_stmt->HasElse()) VisitLoops(if_stmt->else_body_->stmts_);
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitLoops(scope->body_);
     }
@@ -2176,10 +2202,10 @@ class TopDownRetargeter {
   template <typename LoopPtr>
   void PropagateLoopCarries(const LoopPtr& loop) {
     if (loop->iter_args_.empty()) return;
-    auto yield = FindYieldStmt(loop->body_);
+    const auto& yield = loop->body_;
     if (!yield) return;
 
-    for (size_t i = 0; i < loop->iter_args_.size() && i < yield->value_.size(); ++i) {
+    for (size_t i = 0; i < loop->iter_args_.size() && i < yield->yield_values_.size(); ++i) {
       auto ia = loop->iter_args_[i];
       // An enclosing loop can retype this iter_arg. Propagate its current storage.
       auto ia_var_key = std::static_pointer_cast<const Var>(ia);
@@ -2190,7 +2216,7 @@ class TopDownRetargeter {
       auto target_memref = GetDefinedMemRef(ia_tile);
       auto target_memory = ia_tile->GetMemorySpace();
 
-      auto yield_var = AsVarLike(yield->value_[i]);
+      auto yield_var = AsVarLike(yield->yield_values_[i]);
       if (!yield_var) continue;
 
       TryRetargetVar(yield_var, target_memref, target_memory);
@@ -2203,15 +2229,15 @@ class TopDownRetargeter {
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& s : seq->stmts_) VisitIfPhisForAccumulator(s);
     } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      VisitIfPhisForAccumulator(for_stmt->body_);
+      VisitIfPhisForAccumulator(for_stmt->body_->stmts_);
     } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      VisitIfPhisForAccumulator(while_stmt->body_);
+      VisitIfPhisForAccumulator(while_stmt->body_->stmts_);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
       // Coalesce nested accumulator phis before their enclosing K-window phi.
       // Otherwise a later child rewrite can overwrite the outer target and
       // reintroduce a divergent L0C allocation.
-      VisitIfPhisForAccumulator(if_stmt->then_body_);
-      if (if_stmt->else_body_.has_value()) VisitIfPhisForAccumulator(if_stmt->else_body_.value());
+      VisitIfPhisForAccumulator(if_stmt->then_body_->stmts_);
+      if (if_stmt->HasElse()) VisitIfPhisForAccumulator(if_stmt->else_body_->stmts_);
       TryCoalesceAccIfPhi(if_stmt);
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitIfPhisForAccumulator(scope->body_);
@@ -2315,9 +2341,9 @@ class TopDownRetargeter {
       return std::nullopt;
     }
 
-    auto body_yield = FindYieldStmt(loop->body_);
-    if (!body_yield || it->second.return_idx >= body_yield->value_.size()) return std::nullopt;
-    auto yielded = AsVarLike(body_yield->value_[it->second.return_idx]);
+    auto body_yield = loop->body_;
+    if (!body_yield || it->second.return_idx >= body_yield->yield_values_.size()) return std::nullopt;
+    auto yielded = AsVarLike(body_yield->yield_values_[it->second.return_idx]);
     auto iter_arg = std::static_pointer_cast<const Var>(loop->iter_args_[it->second.return_idx]);
     if (!yielded || !IsInplaceChainRootedAt(yielded, iter_arg)) return std::nullopt;
     return AccumulatorTarget{GetDefinedMemRef(init_tile), init_tile->GetMemorySpace(), init};
@@ -2328,15 +2354,15 @@ class TopDownRetargeter {
   // accumulator buffer.  Scoped to Acc — the ISA case with no legal reconciling
   // move.  A declined retarget is a hard error (see CoalesceAccumulatorIfPhis).
   void TryCoalesceAccIfPhi(const IfStmtPtr& if_stmt) {
-    if (!if_stmt->else_body_.has_value() || if_stmt->return_vars_.empty()) return;
-    auto then_yield = FindYieldStmt(if_stmt->then_body_);
-    auto else_yield = FindYieldStmt(if_stmt->else_body_.value());
+    if (!if_stmt->HasElse() || if_stmt->return_vars_.empty()) return;
+    auto then_yield = if_stmt->then_body_;
+    auto else_yield = if_stmt->else_body_;
     if (!then_yield || !else_yield) return;
 
     for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
-      if (i >= then_yield->value_.size() || i >= else_yield->value_.size()) continue;
-      auto then_var = AsVarLike(then_yield->value_[i]);
-      auto else_var = AsVarLike(else_yield->value_[i]);
+      if (i >= then_yield->yield_values_.size() || i >= else_yield->yield_values_.size()) continue;
+      auto then_var = AsVarLike(then_yield->yield_values_[i]);
+      auto else_var = AsVarLike(else_yield->yield_values_[i]);
       if (!then_var || !else_var) continue;
 
       auto then_target = FindInplaceAccumulatorProducer(then_var);
@@ -2653,16 +2679,16 @@ class TopDownRetargeter {
     if (!if_stmt) return false;
     size_t idx = def.return_idx;
 
-    auto visit_branch = [&](const StmtPtr& body) -> bool {
-      auto y = FindYieldStmt(body);
-      if (!y || idx >= y->value_.size()) return false;
-      auto yv = AsVarLike(y->value_[idx]);
+    auto visit_branch = [&](const ControlFlowBodyPtr& body) -> bool {
+      auto y = body;
+      if (!y || idx >= y->yield_values_.size()) return false;
+      auto yv = AsVarLike(y->yield_values_[idx]);
       if (!yv) return false;
       return TryRetargetVar(yv, target, target_memory);
     };
 
     bool then_ok = visit_branch(if_stmt->then_body_);
-    bool else_ok = if_stmt->else_body_.has_value() ? visit_branch(if_stmt->else_body_.value()) : true;
+    bool else_ok = if_stmt->HasElse() ? visit_branch(if_stmt->else_body_) : true;
     if (!then_ok || !else_ok) return false;
 
     PlanRewrite(var, target, target_memory);
@@ -2681,9 +2707,9 @@ class TopDownRetargeter {
     if (!for_stmt) return false;
     size_t idx = def.return_idx;
 
-    auto y = FindYieldStmt(for_stmt->body_);
-    if (!y || idx >= y->value_.size()) return false;
-    auto yv = AsVarLike(y->value_[idx]);
+    auto y = for_stmt->body_;
+    if (!y || idx >= y->yield_values_.size()) return false;
+    auto yv = AsVarLike(y->yield_values_[idx]);
     if (!yv) return false;
     if (!TryRetargetVar(yv, target, target_memory)) return false;
 

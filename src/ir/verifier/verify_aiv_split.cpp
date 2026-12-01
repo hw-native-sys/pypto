@@ -175,29 +175,6 @@ CallPtr BoundaryDefOfIn(const ExprPtr& expr, const std::unordered_map<const Var*
   return it->second.call;
 }
 
-/// The values of the loop body's trailing YieldStmt, when it has one of exactly
-/// `arity`. Null otherwise, which leaves check (i)'s yield end unchecked rather
-/// than pairing an iter_arg with the wrong value.
-///
-/// Only the body's own top level is searched: a YieldStmt nested inside an IfStmt
-/// is that conditional's phi, not the loop's back edge, and pairing against it
-/// would report an if-arm as a loop carry.
-const std::vector<ExprPtr>* TrailingYieldValues(const StmtPtr& body, size_t arity) {
-  if (!body) return nullptr;
-  // transform_utils::GetLastYieldStmt is the shared traversal for "the yield on
-  // this body's back edge", and it is the one to reuse rather than re-roll: it
-  // descends only the LAST statement (so a yield with anything after it is not
-  // mistaken for the back edge), and it steps through RuntimeScopeStmt and
-  // SplitAivScopeStmt, which SSA treats as transparent. ConvertToSSA places a
-  // loop's carry yield INSIDE a trailing region, so that second property is not
-  // an edge case here -- it is the shape ordinary DSL input takes.
-  auto yield = transform_utils::GetLastYieldStmt(body);
-  // Arity mismatch is another verifier's finding; pairing values with iter_args
-  // positionally would be wrong here, so leave the yield side unchecked instead.
-  if (!yield || yield->value_.size() != arity) return nullptr;
-  return &yield->value_;
-}
-
 /// The lane a call reads its OPERANDS on — what the crossing checks (f)/(g) need
 /// from a consumer.
 ///
@@ -603,12 +580,12 @@ class SplitAivStructuralVerifier : public IRVisitor {
   // iter_arg's init (the value iteration 0 reads) and the matching yield (the
   // value every later iteration reads).
   void VisitStmt_(const ForStmtPtr& op) override {
-    CheckNoBoundaryCarry(op->iter_args_, op->body_);
+    CheckNoBoundaryCarry(transform_utils::LoopView(op));
     IRVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
-    CheckNoBoundaryCarry(op->iter_args_, op->body_);
+    CheckNoBoundaryCarry(transform_utils::LoopView(op));
     IRVisitor::VisitStmt_(op);
   }
 
@@ -862,20 +839,17 @@ class SplitAivStructuralVerifier : public IRVisitor {
   ///
   /// Both ends are looked up in the same def map the crossing checks use, so the
   /// whole check is O(iter_args) hash lookups per loop, i.e. O(N) over the body.
-  void CheckNoBoundaryCarry(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body) {
+  void CheckNoBoundaryCarry(const transform_utils::LoopView& loop) {
+    const auto& iter_args = loop.iter_args_;
     if (!facts_.has_region || iter_args.empty()) return;
-    // Positional: yields[i] is the value rebound into iter_args[i] on the back
-    // edge. A body with no trailing yield (or a mismatched arity, which the
-    // structural verifiers reject on their own) simply leaves the yield side
-    // unchecked rather than mis-pairing it.
-    const std::vector<ExprPtr>* yields = TrailingYieldValues(body, iter_args.size());
+    const auto& yields = loop.body_->yield_values_;
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (!iter_arg) continue;
       const char* end = "the initial value of";
       CallPtr def = BoundaryDefOf(iter_arg->initValue_);
-      if (!def && yields != nullptr) {
-        def = BoundaryDefOf((*yields)[i]);
+      if (!def) {
+        def = BoundaryDefOf(yields[i]);
         end = "yielded back into";
       }
       if (!def) continue;

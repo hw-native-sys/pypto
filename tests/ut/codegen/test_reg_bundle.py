@@ -1366,7 +1366,7 @@ def test_hardware_loop_bundle_carries_register_values(mask_carry, tmp_path):
                     updated = builder.emit_reg("updated", "reg.mask_not", [carry], span=SPAN)
                 else:
                     updated = builder.emit_reg("updated", "reg.add", [carry, carry], span=SPAN)
-                builder.emit(ir.YieldStmt([updated], SPAN))
+                builder.set_yield([updated], SPAN)
             if mask_carry:
                 selected = builder.emit_reg("selected", "reg.select", [result, value, value], span=SPAN)
                 builder.emit_reg_store("out", dst, selected, span=SPAN)
@@ -1395,7 +1395,7 @@ def test_hardware_loop_bundle_rejects_scalar_carries():
             ) as loop:
                 carry = loop.iter_arg("carry", ir.ConstInt(0, DataType.INDEX, SPAN), span=SPAN)
                 loop.return_var("result", span=SPAN)
-                builder.emit(ir.YieldStmt([carry], SPAN))
+                builder.set_yield([carry], SPAN)
     with pytest.raises(ValueError, match="register or mask loop-carried values only"):
         codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "ScalarCarry", SPAN))
 

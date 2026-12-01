@@ -1281,10 +1281,10 @@ class TestFlattenCallInReturn:
 
 
 class TestFlattenCallInYield:
-    """Tests for flattening Call expressions that appear directly inside YieldStmt.
+    """Tests for flattening Call expressions that appear directly in yield values.
 
     Regression tests for issue #2229: `pl.yield_(some_call(...))` (no intermediate
-    variable) used to leave a YieldStmt-wrapped Call untouched. Passes that rewrite
+    variable) used to leave a yielded Call untouched. Passes that rewrite
     operations walk top-level AssignStmt/EvalStmt, so they silently skipped it — a
     `tensor.add` carried by a loop stayed `tensor.add` through
     ConvertTensorToTileOps while its operands became Tiles, and the tensor-level

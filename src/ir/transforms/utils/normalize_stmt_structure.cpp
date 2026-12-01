@@ -38,31 +38,7 @@ class NormalizeStmtStructureMutator : public IRMutator {
 
   // Override statement visitors
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override;
-  StmtPtr VisitStmt_(const IfStmtPtr& op) override;
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override;
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override;
-
- private:
-  /**
-   * @brief Normalize a body statement
-   *
-   * Normalizes the body content. Single-child SeqStmts are unwrapped to avoid
-   * redundant nesting.
-   *
-   * @param body Input body statement
-   * @return Normalized statement
-   */
-  StmtPtr NormalizeBody(const StmtPtr& body);
 };
-
-StmtPtr NormalizeStmtStructureMutator::NormalizeBody(const StmtPtr& body) {
-  // First, recursively visit the body
-  auto visited_body = VisitStmt(body);
-
-  // If it's already a SeqStmts, it will be normalized by VisitStmt_(SeqStmtsPtr)
-  // (which also unwraps single-child SeqStmts)
-  return visited_body;
-}
 
 StmtPtr NormalizeStmtStructureMutator::VisitStmt_(const SeqStmtsPtr& op) {
   std::vector<StmtPtr> new_stmts;
@@ -94,72 +70,6 @@ StmtPtr NormalizeStmtStructureMutator::VisitStmt_(const SeqStmtsPtr& op) {
     return op;
   }
   return SeqStmts::Flatten(std::move(new_stmts), op->span_);
-}
-
-StmtPtr NormalizeStmtStructureMutator::VisitStmt_(const IfStmtPtr& op) {
-  // Normalize then branch
-  auto new_then = NormalizeBody(op->then_body_);
-
-  // Normalize else branch if present
-  std::optional<StmtPtr> new_else;
-  bool else_changed = false;
-  if (op->else_body_.has_value()) {
-    auto normalized_else = NormalizeBody(op->else_body_.value());
-    new_else = normalized_else;
-    else_changed = (normalized_else.get() != op->else_body_.value().get());
-  }
-
-  // Check if anything changed
-  bool changed = (new_then.get() != op->then_body_.get()) || else_changed;
-
-  if (changed) {
-    // Visit condition (shouldn't change for normalization, but call for consistency)
-    auto new_condition = VisitExpr(op->condition_);
-    auto new_if = MutableCopy(op);
-    new_if->condition_ = std::move(new_condition);
-    new_if->then_body_ = std::move(new_then);
-    new_if->else_body_ = std::move(new_else);
-    return new_if;
-  }
-  return op;
-}
-
-StmtPtr NormalizeStmtStructureMutator::VisitStmt_(const ForStmtPtr& op) {
-  // Normalize body
-  auto new_body = NormalizeBody(op->body_);
-
-  // Check if body changed
-  if (new_body.get() != op->body_.get()) {
-    // Visit range expressions (shouldn't change for normalization, but call for consistency)
-    auto new_start = VisitExpr(op->start_);
-    auto new_stop = VisitExpr(op->stop_);
-    auto new_step = VisitExpr(op->step_);
-
-    auto new_for = MutableCopy(op);
-    new_for->start_ = std::move(new_start);
-    new_for->stop_ = std::move(new_stop);
-    new_for->step_ = std::move(new_step);
-    new_for->body_ = std::move(new_body);
-    return new_for;
-  }
-  return op;
-}
-
-StmtPtr NormalizeStmtStructureMutator::VisitStmt_(const WhileStmtPtr& op) {
-  // Normalize body
-  auto new_body = NormalizeBody(op->body_);
-
-  // Check if body changed
-  if (new_body.get() != op->body_.get()) {
-    // Visit condition (shouldn't change for normalization, but call for consistency)
-    auto new_condition = VisitExpr(op->condition_);
-
-    auto new_while = MutableCopy(op);
-    new_while->condition_ = std::move(new_condition);
-    new_while->body_ = std::move(new_body);
-    return new_while;
-  }
-  return op;
 }
 
 // Public API

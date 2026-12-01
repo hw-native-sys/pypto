@@ -103,7 +103,7 @@ class VarDefUseCollector : public IRVisitor {
     VisitExpr(op->start_);
     VisitExpr(op->stop_);
     VisitExpr(op->step_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -118,7 +118,7 @@ class VarDefUseCollector : public IRVisitor {
       if (ia->initValue_) VisitExpr(ia->initValue_);
     }
     VisitExpr(op->condition_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -127,8 +127,8 @@ class VarDefUseCollector : public IRVisitor {
       var_defs_ordered.push_back(rv.get());
     }
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
-    if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
   }
 };
 

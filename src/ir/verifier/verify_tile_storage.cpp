@@ -85,7 +85,7 @@ class TileStorageVisitor : public IRVisitor {
     VisitExpr(loop->start_);
     VisitExpr(loop->stop_);
     VisitExpr(loop->step_);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     for (const auto& [key, value] : loop->attrs_) {
       (void)key;
       ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
@@ -95,7 +95,7 @@ class TileStorageVisitor : public IRVisitor {
   void VisitStmt_(const WhileStmtPtr& loop) override {
     CheckLoop(loop->iter_args_, loop->return_vars_, loop->body_, loop->span_);
     VisitExpr(loop->condition_);
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -104,20 +104,20 @@ class TileStorageVisitor : public IRVisitor {
       if (auto tile = CheckTile(result)) targets.push_back(tile);
     }
     CheckDestinations(targets, branch->span_, /*allow_identical=*/true);
-    for (const auto& body : {std::optional<StmtPtr>(branch->then_body_), branch->else_body_}) {
-      const auto yield = body ? transform_utils::GetLastYieldStmt(*body) : nullptr;
+    for (const auto& body : {branch->then_body_, branch->else_body_}) {
+      const auto yield = body ? body : nullptr;
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
         auto target = CheckTile(branch->return_vars_[i]);
         if (!target) continue;
-        auto source = yield && i < yield->value_.size() ? CheckTile(yield->value_[i]) : nullptr;
+        auto source = yield && i < yield->yield_values_.size() ? CheckTile(yield->yield_values_[i]) : nullptr;
         if (!SameWindow(source, target)) {
           Error("Every tile branch arm must yield its declared storage", branch->span_);
         }
       }
     }
     VisitExpr(branch->condition_);
-    VisitStmt(branch->then_body_);
-    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    VisitControlFlowBody(branch->then_body_);
+    if (branch->HasElse()) VisitControlFlowBody(branch->else_body_);
   }
 
   void VisitStmt_(const AssignStmtPtr& statement) override {
@@ -191,8 +191,8 @@ class TileStorageVisitor : public IRVisitor {
   }
 
   void CheckLoop(const std::vector<IterArgPtr>& arguments, const std::vector<VarPtr>& results,
-                 const StmtPtr& body, const Span& span) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+                 const ControlFlowBodyPtr& body, const Span& span) {
+    auto yield = body;
     for (const auto& result : results) CheckTile(result);
     std::vector<TileTypePtr> targets;
     for (size_t i = 0; i < arguments.size(); ++i) {
@@ -201,7 +201,7 @@ class TileStorageVisitor : public IRVisitor {
       if (!target) continue;
       targets.push_back(target);
       auto initial = CheckTile(arguments[i]->initValue_);
-      auto yielded = yield && i < yield->value_.size() ? CheckTile(yield->value_[i]) : nullptr;
+      auto yielded = yield && i < yield->yield_values_.size() ? CheckTile(yield->yield_values_[i]) : nullptr;
       auto result = i < results.size() ? CheckTile(results[i]) : nullptr;
       if (!SameWindow(initial, target) || !SameWindow(yielded, target) || !SameWindow(result, target)) {
         Error("Tile loop initializer, iter_arg, yield and result must share canonical storage", span);

@@ -9,8 +9,7 @@
 
 """Unit tests for transform_utils functions.
 
-Tests: flatten_to_stmts, collect_def_vars, find_yield_stmt,
-get_last_yield_stmt, substitute_expr, substitute_stmt.
+Tests: flatten_to_stmts, collect_def_vars, substitute_expr, substitute_stmt.
 """
 
 import pytest
@@ -69,9 +68,9 @@ class TestFlattenToStmts:
         result = ir.flatten_to_stmts(seq)
         assert len(result) == 0
 
-    def test_yield_stmt(self):
-        """YieldStmt is a leaf — returns single-element list."""
-        ys = ir.YieldStmt(_span())
+    def test_eval_stmt(self):
+        """EvalStmt is a leaf — returns single-element list."""
+        ys = ir.EvalStmt(_const(1), _span())
         result = ir.flatten_to_stmts(ys)
         assert len(result) == 1
         assert result[0] is ys
@@ -104,7 +103,7 @@ class TestCollectDefVars:
 
     def test_no_assigns(self):
         """A statement with no AssignStmts returns empty list."""
-        ys = ir.YieldStmt(_span())
+        ys = ir.EvalStmt(_const(1), _span())
         result = ir.collect_def_vars(ys)
         assert len(result) == 0
 
@@ -113,7 +112,9 @@ class TestCollectDefVars:
         v1, s1 = _assign("a", _const(1))
         v2, s2 = _assign("b", _const(2))
         cond = _const(1)
-        if_stmt = ir.IfStmt(cond, s1, s2, [], _span())
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([s1], [], _span()), ir.ControlFlowBody([s2], [], _span()), [], _span()
+        )
         result = ir.collect_def_vars(if_stmt)
         assert len(result) == 2
         assert result[0] is v1
@@ -123,8 +124,10 @@ class TestCollectDefVars:
         """Collects vars from ForStmt body."""
         loop_var = _var("i")
         v_body, body_assign = _assign("x", _const(0))
-        body = ir.SeqStmts([body_assign, ir.YieldStmt(_span())], _span())
-        for_stmt = ir.ForStmt(loop_var, _const(0), _const(10), _const(1), [], body, [], _span())
+        body = ir.SeqStmts([body_assign], _span())
+        for_stmt = ir.ForStmt(
+            loop_var, _const(0), _const(10), _const(1), [], ir.ControlFlowBody(body, [], _span()), [], _span()
+        )
         result = ir.collect_def_vars(for_stmt)
         assert len(result) == 1
         assert result[0] is v_body
@@ -132,9 +135,9 @@ class TestCollectDefVars:
     def test_while_stmt(self):
         """Collects vars from WhileStmt body."""
         v_body, body_assign = _assign("w", _const(5))
-        body = ir.SeqStmts([body_assign, ir.YieldStmt(_span())], _span())
+        body = ir.SeqStmts([body_assign], _span())
         cond = _const(1)
-        while_stmt = ir.WhileStmt(cond, [], body, [], _span())
+        while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody(body, [], _span()), [], _span())
         result = ir.collect_def_vars(while_stmt)
         assert len(result) == 1
         assert result[0] is v_body
@@ -143,7 +146,9 @@ class TestCollectDefVars:
         """Collects vars from IfStmt with no else branch."""
         v1, s1 = _assign("a", _const(1))
         cond = _const(1)
-        if_stmt = ir.IfStmt(cond, s1, None, [], _span())
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([s1], [], _span()), ir.ControlFlowBody(_span()), [], _span()
+        )
         result = ir.collect_def_vars(if_stmt)
         assert len(result) == 1
         assert result[0] is v1
@@ -156,105 +161,6 @@ class TestCollectDefVars:
         result = ir.collect_def_vars(scope)
         assert len(result) == 1
         assert result[0] is v1
-
-
-# ---------------------------------------------------------------------------
-# TestFindYieldStmt
-# ---------------------------------------------------------------------------
-
-
-class TestFindYieldStmt:
-    """Tests for ir.find_yield_stmt."""
-
-    def test_direct_yield(self):
-        """A YieldStmt is found directly."""
-        ys = ir.YieldStmt(_span())
-        assert ir.find_yield_stmt(ys) is ys
-
-    def test_yield_in_seq(self):
-        """Finds YieldStmt inside SeqStmts."""
-        _, s1 = _assign("x", _const(1))
-        ys = ir.YieldStmt(_span())
-        seq = ir.SeqStmts([s1, ys], _span())
-        assert ir.find_yield_stmt(seq) is ys
-
-    def test_no_yield(self):
-        """Returns None when no YieldStmt exists."""
-        _, s1 = _assign("x", _const(1))
-        assert ir.find_yield_stmt(s1) is None
-
-    def test_finds_first(self):
-        """Finds the first YieldStmt when multiple exist."""
-        x = _var("x")
-        y = _var("y")
-        ys1 = ir.YieldStmt([x], _span())
-        ys2 = ir.YieldStmt([y], _span())
-        seq = ir.SeqStmts([ys1, ys2], _span())
-        found = ir.find_yield_stmt(seq)
-        assert found is ys1
-
-
-# ---------------------------------------------------------------------------
-# TestGetLastYieldStmt
-# ---------------------------------------------------------------------------
-
-
-class TestGetLastYieldStmt:
-    """Tests for ir.get_last_yield_stmt."""
-
-    def test_direct_yield(self):
-        """A YieldStmt is returned directly."""
-        ys = ir.YieldStmt(_span())
-        assert ir.get_last_yield_stmt(ys) is ys
-
-    def test_last_in_seq(self):
-        """Finds the last element in SeqStmts."""
-        _, s1 = _assign("x", _const(1))
-        ys = ir.YieldStmt(_span())
-        seq = ir.SeqStmts([s1, ys], _span())
-        assert ir.get_last_yield_stmt(seq) is ys
-
-    def test_non_yield_last(self):
-        """Returns None when last element is not a YieldStmt."""
-        ys = ir.YieldStmt(_span())
-        _, s1 = _assign("x", _const(1))
-        seq = ir.SeqStmts([ys, s1], _span())
-        assert ir.get_last_yield_stmt(seq) is None
-
-    def test_no_yield(self):
-        """Returns None for a non-yield stmt."""
-        _, s1 = _assign("x", _const(1))
-        assert ir.get_last_yield_stmt(s1) is None
-
-    def test_empty_seq(self):
-        """Returns None for empty SeqStmts."""
-        seq = ir.SeqStmts([], _span())
-        assert ir.get_last_yield_stmt(seq) is None
-
-    def test_last_in_op_stmts(self):
-        """Finds trailing YieldStmt in OpStmts."""
-        _, s1 = _assign("x", _const(1))
-        ys = ir.YieldStmt(_span())
-        # OpStmts only takes AssignStmt|EvalStmt, so wrap in SeqStmts
-        # that ends with an OpStmts whose last is wrapped in a nested SeqStmts
-        inner_seq = ir.SeqStmts([s1, ys], _span())
-        outer = ir.SeqStmts([inner_seq], _span())
-        assert ir.get_last_yield_stmt(outer) is ys
-
-    @pytest.mark.parametrize(
-        "wrap",
-        [
-            lambda body: ir.RuntimeScopeStmt(manual=True, body=body, span=_span()),
-            lambda body: ir.SplitAivScopeStmt(ir.SplitMode.UP_DOWN, body=body, span=_span()),
-        ],
-        ids=["runtime-scope", "split-aiv-scope"],
-    )
-    def test_transparent_scope(self, wrap):
-        """SSA-transparent scopes do not hide a trailing control-flow yield."""
-        value = _var("value")
-        ys = ir.YieldStmt([value], _span())
-        scope = wrap(ir.SeqStmts([ys], _span()))
-        assert ir.get_last_yield_stmt(scope) is ys
 
 
 # ---------------------------------------------------------------------------
@@ -519,11 +425,22 @@ class TestSubstituteStmt:
         n_new = _var("n_new")
         loop_var = _var("i")
         r, body_assign = _assign("r", x)
-        body = ir.SeqStmts([body_assign, ir.YieldStmt(_span())], _span())
-        for_stmt = ir.ForStmt(loop_var, _const(0), n, _const(1), [], body, [], _span())
+        body = ir.SeqStmts([body_assign], _span())
+        for_stmt = ir.ForStmt(
+            loop_var, _const(0), n, _const(1), [], ir.ControlFlowBody(body, [], _span()), [], _span()
+        )
         result = ir.substitute_stmt(for_stmt, [(x, x_new), (n, n_new)])
-        expected_body = ir.SeqStmts([ir.AssignStmt(r, x_new, _span()), ir.YieldStmt(_span())], _span())
-        expected = ir.ForStmt(loop_var, _const(0), n_new, _const(1), [], expected_body, [], _span())
+        expected_body = ir.SeqStmts([ir.AssignStmt(r, x_new, _span())], _span())
+        expected = ir.ForStmt(
+            loop_var,
+            _const(0),
+            n_new,
+            _const(1),
+            [],
+            ir.ControlFlowBody(expected_body, [], _span()),
+            [],
+            _span(),
+        )
         ir.assert_structural_equal(result, expected)
 
     def test_if_stmt(self):
@@ -534,10 +451,20 @@ class TestSubstituteStmt:
         c_new = _var("c_new")
         a, then_assign = _assign("a", x)
         b, else_assign = _assign("b", _const(0))
-        if_stmt = ir.IfStmt(c, then_assign, else_assign, [], _span())
+        if_stmt = ir.IfStmt(
+            c,
+            ir.ControlFlowBody([then_assign], [], _span()),
+            ir.ControlFlowBody([else_assign], [], _span()),
+            [],
+            _span(),
+        )
         result = ir.substitute_stmt(if_stmt, [(x, x_new), (c, c_new)])
         expected = ir.IfStmt(
-            c_new, ir.AssignStmt(a, x_new, _span()), ir.AssignStmt(b, _const(0), _span()), [], _span()
+            c_new,
+            ir.ControlFlowBody([ir.AssignStmt(a, x_new, _span())], [], _span()),
+            ir.ControlFlowBody([ir.AssignStmt(b, _const(0), _span())], [], _span()),
+            [],
+            _span(),
         )
         ir.assert_structural_equal(result, expected)
 
@@ -548,11 +475,11 @@ class TestSubstituteStmt:
         c = _var("c")
         c_new = _var("c_new")
         w, body_assign = _assign("w", x)
-        body = ir.SeqStmts([body_assign, ir.YieldStmt(_span())], _span())
-        while_stmt = ir.WhileStmt(c, [], body, [], _span())
+        body = ir.SeqStmts([body_assign], _span())
+        while_stmt = ir.WhileStmt(c, [], ir.ControlFlowBody(body, [], _span()), [], _span())
         result = ir.substitute_stmt(while_stmt, [(x, x_new), (c, c_new)])
-        expected_body = ir.SeqStmts([ir.AssignStmt(w, x_new, _span()), ir.YieldStmt(_span())], _span())
-        expected = ir.WhileStmt(c_new, [], expected_body, [], _span())
+        expected_body = ir.SeqStmts([ir.AssignStmt(w, x_new, _span())], _span())
+        expected = ir.WhileStmt(c_new, [], ir.ControlFlowBody(expected_body, [], _span()), [], _span())
         ir.assert_structural_equal(result, expected)
 
     def test_substitute_iter_arg_in_stmt(self):

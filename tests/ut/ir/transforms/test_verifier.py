@@ -213,11 +213,15 @@ def test_verifier_if_condition_scalar_type_invalid():
     assign_cond = ir.AssignStmt(cond_var, a_var, ir.Span.unknown())
     assign_x = ir.AssignStmt(x_var, b_var, ir.Span.unknown())
     assign_y = ir.AssignStmt(y_var, a_var, ir.Span.unknown())
-    yield_then = ir.YieldStmt([x_var], ir.Span.unknown())
-    yield_else = ir.YieldStmt([y_var], ir.Span.unknown())
+    yield_then = ir.ControlFlowBody([], [x_var], ir.Span.unknown(), ir.Span.unknown())
+    yield_else = ir.ControlFlowBody([], [y_var], ir.Span.unknown(), ir.Span.unknown())
 
-    then_body = ir.SeqStmts([assign_x, yield_then], ir.Span.unknown())
-    else_body = ir.SeqStmts([assign_y, yield_else], ir.Span.unknown())
+    then_body = ir.ControlFlowBody(
+        [assign_x], yield_then.yield_values, ir.Span.unknown(), yield_then.yield_span
+    )
+    else_body = ir.ControlFlowBody(
+        [assign_y], yield_else.yield_values, ir.Span.unknown(), yield_else.yield_span
+    )
 
     # Create IfStmt with TensorType condition
     if_stmt = ir.IfStmt(cond_var, then_body, else_body, [return_var], ir.Span.unknown())
@@ -267,8 +271,10 @@ def test_verifier_for_range_scalar_type_invalid():
     assign_sum = ir.AssignStmt(sum_var, ir.ConstInt(0, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
     assign_new_sum = ir.AssignStmt(new_sum_var, iter_arg, ir.Span.unknown())
-    yield_stmt = ir.YieldStmt([new_sum_var], ir.Span.unknown())
-    loop_body = ir.SeqStmts([assign_new_sum, yield_stmt], ir.Span.unknown())
+    yield_stmt = ir.ControlFlowBody([], [new_sum_var], ir.Span.unknown(), ir.Span.unknown())
+    loop_body = ir.ControlFlowBody(
+        [assign_new_sum], yield_stmt.yield_values, ir.Span.unknown(), yield_stmt.yield_span
+    )
 
     # Create ForStmt with TensorType range
     for_stmt = ir.ForStmt(

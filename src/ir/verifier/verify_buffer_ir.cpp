@@ -307,9 +307,11 @@ class BufferIRVisitor : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    CheckNoBufferValues(op->value_, "Yield values");
-    IRVisitor::VisitStmt_(op);
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    CheckNoBufferValues(op->yield_values_, "Yield values");
+    for (const auto& value : op->yield_values_) VisitExpr(value);
   }
 
   void VisitStmt_(const ReturnStmtPtr& op) override {

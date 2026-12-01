@@ -40,7 +40,9 @@ def _count_descendants(node, cls):
         nonlocal count
         if isinstance(n, cls):
             count += 1
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
         elif hasattr(n, "body") and n.body is not None:
@@ -56,7 +58,9 @@ def _unique_descendant(node, cls):
     def walk(n):
         if isinstance(n, cls):
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
         elif hasattr(n, "body") and n.body is not None:
@@ -74,7 +78,9 @@ def _find_call(node, op_name):
     def walk(n):
         if isinstance(n, ir.Call) and n.op.name == op_name:
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
             return
@@ -96,7 +102,9 @@ def _has_call(node, op_name):
     def walk(n):
         if isinstance(n, ir.Call) and isinstance(n.op, ir.Op) and n.op.name == op_name:
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
             return

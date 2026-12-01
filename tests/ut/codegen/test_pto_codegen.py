@@ -1005,7 +1005,7 @@ def test_pto_codegen_iter_arg_alias_resolves_store_view():
             # Plain alias whose RHS is the IterArg — the post-fold `__rv = __iter`.
             out_alias = ib.let("out_alias", out_iter)
             ib.let("ret", tile.store(t, [0, 0], out_alias))
-            ib.emit(ir.YieldStmt([out_alias], ir.Span.unknown()))
+            ib.set_yield([out_alias], ir.Span.unknown())
         ib.return_stmt(out_final)
     func = f.get_result()
 
@@ -4724,7 +4724,7 @@ def test_nested_sampled_tensor_views_share_storage_and_compose_offsets(tmp_path,
             carry = loop.iter_arg("carry", outer)
             carried = loop.return_var("carried")
             alias = ib.let("alias", carry)
-            ib.emit(ir.YieldStmt([alias], span))
+            ib.set_yield([alias], span)
         ib.let("inner", tensor_ops.view(carried, [1, 3], offsets=[1, 2]))
         ib.return_stmt()
     program = ir.Program([f.get_result()], "SampledWindows", span)
@@ -4783,7 +4783,7 @@ def test_sampled_tensor_view_rejects_loop_carried_origin_change():
             loop.iter_arg("carry", seed)
             loop.return_var("last")
             next_window = ib.let("next", tensor_ops.view(source, [1, 4], offsets=[row, 0]))
-            ib.emit(ir.YieldStmt([next_window], span))
+            ib.set_yield([next_window], span)
         ib.return_stmt()
     program = ir.Program([f.get_result()], "WindowCarry", span)
     with pytest.raises(ValueError, match="loop-carried tensor must keep its GM origin"):

@@ -147,7 +147,7 @@ struct OrderedLoopOffsets {
   ExprPtr max;
 };
 
-VarUseIndex BuildVarUseIndex(const StmtPtr& stmt) {
+VarUseIndex BuildVarUseIndex(const StmtPtr& stmt, const std::vector<ExprPtr>& yields = {}) {
   class Collector : public IRVisitor {
    public:
     [[nodiscard]] VarUseIndex TakeIndex() { return std::move(index_); }
@@ -182,6 +182,7 @@ VarUseIndex BuildVarUseIndex(const StmtPtr& stmt) {
 
   Collector collector;
   collector.VisitStmt(stmt);
+  for (const auto& value : yields) collector.VisitExpr(value);
   return collector.TakeIndex();
 }
 
@@ -822,7 +823,13 @@ ExtractedInputAccessSet ExtractInputAccessSet(const StmtPtr& root, const Var* pa
       // would have contributed are loop-local and get restored after the trip
       // loop anyway, so this cannot change the extracted access set. The
       // lookup is O(1): `ref_index` answered it during its single pass.
-      const bool body_reads_param = ref_index.Count(loop->body_) != 0;
+      for (const auto& value : loop->body_->yield_values_) {
+        if (CountVarRefsInExpr(value, param)) {
+          result.unsupported_ref = true;
+          return;
+        }
+      }
+      const bool body_reads_param = ref_index.Count(loop->body_->stmts_) != 0;
 
       auto trip_count = GetKnownPositiveTripCount(loop);
       if (!trip_count.has_value() || *trip_count < 0 || *trip_count > kMaxEnumeratedLoopTripCount) {
@@ -840,7 +847,7 @@ ExtractedInputAccessSet ExtractInputAccessSet(const StmtPtr& root, const Var* pa
         }
         subst = saved_subst;
         subst[loop->loop_var_.get()] = analyzer.Simplify(transform_utils::Substitute(*loop_value, subst));
-        visit_stmt(loop->body_);
+        visit_stmt(loop->body_->stmts_);
         if (result.unsupported_ref) break;
       }
       subst = std::move(saved_subst);
@@ -1061,7 +1068,7 @@ std::optional<InputRewriteInfo> AnalyzeAggregateInputWindowInLoop(const Function
     return std::nullopt;
   }
 
-  auto loop_body_stmts = FlattenToStmts(loop->body_);
+  auto loop_body_stmts = loop->body_->stmts_->stmts_;
   std::unordered_map<const Var*, ExprPtr> scalar_defs;
   for (const auto& stmt : loop_body_stmts) {
     if (auto assign = As<AssignStmt>(stmt)) {
@@ -1164,7 +1171,7 @@ std::vector<InputRewriteInfo> AnalyzeAggregateInputWindows(
   if (candidate_indices.empty()) return inputs;
 
   auto total_summaries = CollectInputParamUsesInStmt(func->body_, candidate_indices);
-  auto loop_summaries = CollectInputParamUsesInStmt(loop->body_, candidate_indices);
+  auto loop_summaries = CollectInputParamUsesInStmt(loop->body_->stmts_, candidate_indices);
   for (const auto& [param_ptr, param_index] : ordered_candidates) {
     auto total_it = total_summaries.find(param_ptr);
     auto loop_it = loop_summaries.find(param_ptr);
@@ -1274,8 +1281,7 @@ std::optional<CalleeRewriteAnalysis> AnalyzeAggregateWindowLoop(
   auto last_loop_value = GetLoopValueAtTrip(loop, *trip_count - 1);
   if (!first_loop_value.has_value() || !last_loop_value.has_value()) return std::nullopt;
 
-  auto loop_body_stmts = FlattenToStmts(loop->body_);
-  YieldStmtPtr yield_stmt;
+  auto loop_body_stmts = loop->body_->stmts_->stmts_;
   struct AggregateUpdate {
     AssignStmtPtr assign;
     std::vector<ExprPtr> window_shape;
@@ -1301,16 +1307,15 @@ std::optional<CalleeRewriteAnalysis> AnalyzeAggregateWindowLoop(
   };
 
   std::function<bool(const StmtPtr&, std::unordered_map<size_t, const Var*>*,
-                     std::unordered_map<const Var*, ExprPtr>*, YieldStmtPtr*)>
+                     std::unordered_map<const Var*, ExprPtr>*)>
       collect_accesses;
 
   collect_accesses = [&](const StmtPtr& stmt, std::unordered_map<size_t, const Var*>* tails,
-                         std::unordered_map<const Var*, ExprPtr>* local_scalar_defs,
-                         YieldStmtPtr* seen_yield) -> bool {
-    if (!stmt || !tails || !local_scalar_defs || !seen_yield) return false;
+                         std::unordered_map<const Var*, ExprPtr>* local_scalar_defs) -> bool {
+    if (!stmt || !tails || !local_scalar_defs) return false;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) {
-        if (!collect_accesses(child, tails, local_scalar_defs, seen_yield)) return false;
+        if (!collect_accesses(child, tails, local_scalar_defs)) return false;
       }
       return true;
     }
@@ -1429,15 +1434,15 @@ std::optional<CalleeRewriteAnalysis> AnalyzeAggregateWindowLoop(
           carrier_vars.insert(nested_loop->iter_args_[nested_i].get());
         }
 
-        YieldStmtPtr nested_yield;
-        if (!collect_accesses(nested_loop->body_, &trip_tails, &trip_scalar_defs, &nested_yield)) {
+        const auto& nested_yield = nested_loop->body_;
+        if (!collect_accesses(nested_loop->body_->stmts_, &trip_tails, &trip_scalar_defs)) {
           return false;
         }
-        if (!nested_yield || nested_yield->value_.size() != nested_loop->return_vars_.size()) {
+        if (!nested_yield || nested_yield->yield_values_.size() != nested_loop->return_vars_.size()) {
           return false;
         }
         for (const auto& [outer_iter_index, nested_i] : nested_iter_by_outer_iter) {
-          auto yielded = AsVarLike(nested_yield->value_[nested_i]);
+          auto yielded = AsVarLike(nested_yield->yield_values_[nested_i]);
           auto tail_it = trip_tails.find(outer_iter_index);
           if (!yielded || tail_it == trip_tails.end() || yielded.get() != tail_it->second) {
             return false;
@@ -1452,27 +1457,16 @@ std::optional<CalleeRewriteAnalysis> AnalyzeAggregateWindowLoop(
       return true;
     }
 
-    if (auto yield = As<YieldStmt>(stmt)) {
-      if (*seen_yield) return false;
-      *seen_yield = yield;
-      return true;
-    }
-
     return true;
   };
 
-  if (!collect_accesses(loop->body_, &update_tail_by_iter_arg_index, &scalar_defs, &yield_stmt)) {
+  if (!collect_accesses(loop->body_->stmts_, &update_tail_by_iter_arg_index, &scalar_defs)) {
     return std::nullopt;
   }
 
-  if (!yield_stmt) return std::nullopt;
-  // Mirror the nested-loop guard above: indexing the yield by iter-arg index is
-  // only safe once the outer yield is known to carry one value per carry.
-  if (yield_stmt->value_.size() != loop->return_vars_.size()) return std::nullopt;
-
   const auto function_use_index = BuildVarUseIndex(func->body_);
   const auto loop_use_index = BuildVarUseIndex(loop);
-  const auto loop_body_use_index = BuildVarUseIndex(loop->body_);
+  const auto loop_body_use_index = BuildVarUseIndex(loop->body_->stmts_, loop->body_->yield_values_);
   const auto return_use_index = BuildVarUseIndex(ret_stmt);
   // Visit order does not escape: the loop bails out when *any* carrier has an
   // unrecognized user, which is order-independent.
@@ -1497,7 +1491,7 @@ std::optional<CalleeRewriteAnalysis> AnalyzeAggregateWindowLoop(
     if (updates.empty()) continue;
     const auto* tail = update_tail_by_iter_arg_index[match.iter_arg_index];
 
-    auto yielded = AsVarLike(yield_stmt->value_[match.iter_arg_index]);
+    auto yielded = AsVarLike(loop->body_->yield_values_[match.iter_arg_index]);
     if (!yielded || yielded.get() != tail) continue;
 
     if (!As<TensorType>(loop->iter_args_[match.iter_arg_index]->GetType()) ||

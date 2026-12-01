@@ -87,7 +87,7 @@ With trip count `T = (stop - start) / step`:
   # rem_iters == 0 falls through — no tail work.
   ```
 
-  Each branch body is a bare `SeqStmts` of `k` cloned bodies (followed by a `YieldStmt` when the source loop has `iter_args`). The enclosing `IfStmt` carries `return_vars`; at the outermost level these are the original outer loop's `return_vars`, at inner levels they are fresh vars fed upward via successive `YieldStmt`s. SSA stays clean: each branch is self-contained; no conditionally-defined var escapes its IfStmt.
+  Each branch stores the statements of its `k` cloned iterations in a `ControlFlowBody` and yields the final loop-carried values. Inner branches define fresh results that feed their parents. The outermost branch defines the original loop results.
 
 ## Constraints
 

@@ -444,7 +444,7 @@ class TestConditionMustBeBool:
         if_stmt = _find_if_stmt(ok_if.body)
         assert isinstance(if_stmt.condition, pypto.ir.ConstBool)
         assert if_stmt.condition.value is True
-        assert if_stmt.else_body is not None
+        assert if_stmt.has_else()
 
     def test_if_with_comparison_accepted(self):
         """Test that comparison condition (BOOL-typed) is accepted."""
@@ -463,10 +463,10 @@ class TestConditionMustBeBool:
 
         # `i > 0` is BOOL-typed and reaches the IR as a Gt comparison
         for_stmt = _find_for_stmt(ok_cmp)
-        if_stmt = _find_if_stmt(for_stmt.body)
+        if_stmt = _find_if_stmt(for_stmt.body.stmts)
         assert isinstance(if_stmt.condition, pypto.ir.Gt)
         assert if_stmt.condition.left is for_stmt.loop_var
-        assert if_stmt.else_body is not None
+        assert if_stmt.has_else()
 
     def test_pl_cond_with_int_literal_rejected(self):
         """Test that `pl.cond(1)` inside `pl.while_()` is rejected (same check as natural while)."""

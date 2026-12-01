@@ -39,8 +39,8 @@ program_ssa = ssa_pass(program)
 ## 算法
 
 1. **变量重命名**：为每次赋值添加 SSA 后缀（x -> x__ssa_v0, x__ssa_v1, x__ssa_v2）
-2. **If 的 Phi 节点**：为在 if 分支中修改的变量添加 phi 节点（return_vars + YieldStmt），包括在两个分支中独立定义的变量
-3. **循环的 Iter_args**：将循环中修改的变量转换为 iter_args + return_vars 模式，带有 YieldStmt
+2. **If 的 Phi 节点**：为在 if 分支中修改的变量添加 phi 节点（return_vars + ControlFlowBody::yield_values_），包括在两个分支中独立定义的变量
+3. **循环的 Iter_args**：将循环中修改的变量转换为 iter_args + return_vars 模式，带有 ControlFlowBody::yield_values_
 4. **逃逸变量提升**：通过前向使用分析，将首次在循环体内定义但在循环后使用的变量提升为 iter_args + return_vars
 5. **作用域跟踪**：跨嵌套作用域跟踪变量定义
 6. **跨作用域的 escaping 防护**：除 `RuntimeScopeStmt` 外的 `ScopeStmt` 子类（`HierarchyScopeStmt` / `InCoreScopeStmt` / `ClusterScopeStmt` / `SpmdScopeStmt`），`ConvertScope` 在进入 body 前把 `future_needs_` 裁剪到仅包含 scope 之前已经存在的变量。这样可以阻止 scope body 内的嵌套循环把 **scope-local 新变量**根据 scope 之后的引用错误地提升成 `init_values=(foo__FREE_VAR,)`。scope body 内首次定义、然后在 scope 之外引用的变量仍然能正常替换（`OutlineIncoreScopes` 等后续 pass 依赖这一行为）。`RuntimeScopeStmt`（`pl.scope()`）只是 codegen 包装节点，保持完全透传。
@@ -57,8 +57,8 @@ Tensor-to-tile 转换仍负责协调最终 Acc 布局和 compact 模式。
 **关键变换**：
 
 - `x = 1; x = 2` -> `x__ssa_v0 = 1; x__ssa_v1 = 2`
-- 具有分歧赋值的 If -> 在两个分支中添加 return_vars 和 YieldStmt
-- 具有循环携带依赖的 For 循环 -> 添加 iter_args/return_vars/YieldStmt
+- 具有分歧赋值的 If -> 在两个分支中添加 return_vars 和 ControlFlowBody::yield_values_
+- 具有循环携带依赖的 For 循环 -> 添加 iter_args/return_vars/ControlFlowBody::yield_values_
 - 循环逃逸变量 -> 提升为 iter_args，以匹配的 Out 参数作为初始值
 
 ## 示例
@@ -166,7 +166,7 @@ Pass ConvertToSSA();
 
 - 使用手动语句分派和显式作用域管理
 - 维护变量重命名的版本映射
-- 插入 YieldStmt 并管理 return_vars/iter_args
+- 插入 ControlFlowBody::yield_values_ 并管理 return_vars/iter_args
 
 **Python 绑定**：`python/bindings/modules/passes.cpp`
 

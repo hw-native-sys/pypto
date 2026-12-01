@@ -264,12 +264,12 @@ class InOutUseDisciplineChecker : public IRVisitor {
     VisitExpr(op->condition_);
 
     auto snapshot = dead_;
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     auto dead_after_then = dead_;
 
     dead_ = std::move(snapshot);
-    if (op->else_body_.has_value()) {
-      VisitStmt(*op->else_body_);
+    if (op->HasElse()) {
+      VisitControlFlowBody(op->else_body_);
     }
 
     // Merge: a var is dead after the if iff it was dead in either branch.
@@ -299,8 +299,8 @@ class InOutUseDisciplineChecker : public IRVisitor {
     // execute before any read, `VisitStmt_(AssignStmtPtr)` erases the var
     // from `dead_` at that point, so no false positive results.
     auto exclude = CollectIterArgs(op);
-    CollectKillsInto(op->body_, dead_, dead_origin_, exclude);
-    VisitStmt(op->body_);
+    CollectKillsInto(op->body_->stmts_, dead_, dead_origin_, exclude);
+    VisitControlFlowBody(op->body_);
     // After the loop completes, iter_args go out of scope. Their dead state
     // is local to this loop's iterations and must not leak to enclosing
     // scopes (where they would be falsely flagged on the enclosing loop's
@@ -320,8 +320,8 @@ class InOutUseDisciplineChecker : public IRVisitor {
     }
     // `iter_args_` and `return_vars_` are definitions — skip them.
     auto exclude = CollectIterArgs(op);
-    CollectKillsInto(op->body_, dead_, dead_origin_, exclude);
-    VisitStmt(op->body_);
+    CollectKillsInto(op->body_->stmts_, dead_, dead_origin_, exclude);
+    VisitControlFlowBody(op->body_);
     for (const auto& ia : op->iter_args_) {
       if (ia) {
         dead_.erase(ia.get());

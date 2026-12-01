@@ -1293,9 +1293,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
 
           std::vector<StmtPtr> body_stmts;
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1330,9 +1329,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
           auto store_call = op_reg.Create("tile.store", {col_expand_var, loop_offsets, iter_arg}, span);
           auto store_var = std::make_shared<Var>("expand_clone_d1_store", store_call->GetType(), span);
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1852,8 +1850,8 @@ void OpConversionRegistry::RegisterGatherOps() {
           auto row_result = body_builder(lv, ia, body_stmts);
           auto ofs = std::make_shared<MakeTuple>(std::vector<ExprPtr>{lv, zero}, span);
           auto asmbl = emit_to(body_stmts, "tile.assemble", {ia, row_result, ofs}, {}, lname + "_asmbl");
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{asmbl}, span));
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{asmbl}, span);
           outer_stmts.push_back(std::make_shared<ForStmt>(
               lv, zero, loop_stop, one, std::vector<IterArgPtr>{ia}, body, std::vector<VarPtr>{rv}, span));
           return rv;
@@ -2420,9 +2418,8 @@ void OpConversionRegistry::RegisterPagedGatherOps() {
         auto gr_call = op_reg.Create("tile.gather_row", {iter_arg, src, dst_offset, src_offset, row_shapes},
                                      gr_kwargs, span);
         auto gr_var = bind("pg_row", gr_call);
-        body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{gr_var}, span));
-
-        auto loop_body = SeqStmts::Flatten(std::move(body), span);
+        auto loop_body =
+            std::make_shared<ControlFlowBody>(std::move(body), std::vector<ExprPtr>{gr_var}, span);
         auto for_stmt =
             std::make_shared<ForStmt>(loop_var, zero, rows, one, std::vector<IterArgPtr>{iter_arg}, loop_body,
                                       std::vector<VarPtr>{return_var}, span);

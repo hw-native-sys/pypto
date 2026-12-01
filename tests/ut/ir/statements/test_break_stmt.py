@@ -78,7 +78,7 @@ def test_break_stmt_not_equal_to_other_stmt_types():
     break_stmt = ir.BreakStmt(span)
     x = ir.Var("x", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-    yield_stmt = ir.YieldStmt([x], span)
+    yield_stmt = ir.ControlFlowBody([], [x], span, span)
     return_stmt = ir.ReturnStmt([x], span)
 
     assert not ir.structural_equal(break_stmt, assign)
@@ -105,7 +105,7 @@ class TestBreakInForLoop:
         start = ir.ConstInt(0, dtype, span)
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
-        return ir.ForStmt(i, start, stop, step, [], body, [], span)
+        return ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([body], [], span), [], span)
 
     def test_for_loop_with_break_body(self):
         """Test ForStmt whose body is a single BreakStmt."""
@@ -113,7 +113,7 @@ class TestBreakInForLoop:
         break_stmt = ir.BreakStmt(span)
         for_stmt = self._make_for_with_body(break_stmt)
 
-        assert isinstance(for_stmt.body, ir.BreakStmt)
+        assert isinstance(for_stmt.body.stmts[0], ir.BreakStmt)
 
     def test_for_loop_with_break_in_seq(self):
         """Test ForStmt with break inside a SeqStmts body."""
@@ -125,8 +125,8 @@ class TestBreakInForLoop:
         seq = ir.SeqStmts([assign, break_stmt], span)
         for_stmt = self._make_for_with_body(seq)
 
-        assert isinstance(for_stmt.body, ir.SeqStmts)
-        assert len(for_stmt.body.stmts) == 2
+        assert isinstance(for_stmt.body.stmts, ir.SeqStmts)
+        assert len(for_stmt.body.stmts.stmts) == 2
         assert isinstance(for_stmt.body.stmts[0], ir.AssignStmt)
         assert isinstance(for_stmt.body.stmts[1], ir.BreakStmt)
 
@@ -140,11 +140,14 @@ class TestBreakInForLoop:
         i = ir.Var("i", ir.ScalarType(dtype), span)
         cond = ir.Gt(i, ir.ConstInt(5, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
-        if_stmt = ir.IfStmt(cond, break_stmt, None, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([break_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
         for_stmt = self._make_for_with_body(if_stmt)
 
-        assert isinstance(for_stmt.body, ir.IfStmt)
-        assert isinstance(for_stmt.body.then_body, ir.BreakStmt)
+        nested = for_stmt.body.stmts[0]
+        assert isinstance(nested, ir.IfStmt)
+        assert isinstance(nested.then_body.stmts[0], ir.BreakStmt)
 
     def test_for_loop_with_break_python_print(self):
         """Test python_print of a ForStmt containing a conditional break."""
@@ -156,8 +159,10 @@ class TestBreakInForLoop:
         step = ir.ConstInt(1, dtype, span)
         cond = ir.Gt(i, ir.ConstInt(5, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
-        if_stmt = ir.IfStmt(cond, break_stmt, None, [], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([break_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
         code = for_stmt.as_python()
         assert "for" in code
@@ -176,8 +181,8 @@ class TestBreakInForLoop:
             step = ir.ConstInt(1, dtype, span)
             cond = ir.Gt(i, ir.ConstInt(5, dtype, span), dtype, span)
             brk = ir.BreakStmt(span)
-            if_stmt = ir.IfStmt(cond, brk, None, [], span)
-            return ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+            if_stmt = ir.IfStmt(cond, ir.ControlFlowBody([brk], [], span), ir.ControlFlowBody(span), [], span)
+            return ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
         ir.assert_structural_equal(make_for_break(), make_for_break())
 
@@ -190,13 +195,13 @@ class TestBreakInForLoop:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         break_stmt = ir.BreakStmt(span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], break_stmt, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([break_stmt], [], span), [], span)
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.ForStmt)
-        assert isinstance(restored.body, ir.BreakStmt)
+        assert isinstance(restored.body.stmts[0], ir.BreakStmt)
         ir.assert_structural_equal(for_stmt, restored)
 
     def test_for_loop_break_vs_continue_not_equal(self):
@@ -218,9 +223,9 @@ class TestBreakInWhileLoop:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
-        while_stmt = ir.WhileStmt(cond, [], break_stmt, [], span)
+        while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody([break_stmt], [], span), [], span)
 
-        assert isinstance(while_stmt.body, ir.BreakStmt)
+        assert isinstance(while_stmt.body.stmts[0], ir.BreakStmt)
 
     def test_while_loop_with_conditional_break(self):
         """Test WhileStmt with conditional break: while cond: if x > 5: break."""
@@ -230,11 +235,14 @@ class TestBreakInWhileLoop:
         loop_cond = ir.Lt(x, ir.ConstInt(100, dtype, span), dtype, span)
         break_cond = ir.Gt(x, ir.ConstInt(5, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
-        if_stmt = ir.IfStmt(break_cond, break_stmt, None, [], span)
-        while_stmt = ir.WhileStmt(loop_cond, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            break_cond, ir.ControlFlowBody([break_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
+        while_stmt = ir.WhileStmt(loop_cond, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
-        assert isinstance(while_stmt.body, ir.IfStmt)
-        assert isinstance(while_stmt.body.then_body, ir.BreakStmt)
+        nested = while_stmt.body.stmts[0]
+        assert isinstance(nested, ir.IfStmt)
+        assert isinstance(nested.then_body.stmts[0], ir.BreakStmt)
 
     def test_while_loop_with_break_serialization(self):
         """Test serialization roundtrip of a WhileStmt containing a break."""
@@ -243,13 +251,13 @@ class TestBreakInWhileLoop:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
-        while_stmt = ir.WhileStmt(cond, [], break_stmt, [], span)
+        while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody([break_stmt], [], span), [], span)
 
         data = ir.serialize(while_stmt)
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.WhileStmt)
-        assert isinstance(restored.body, ir.BreakStmt)
+        assert isinstance(restored.body.stmts[0], ir.BreakStmt)
         # WhileStmt condition has free vars; use auto-mapping after deserialization
         ir.assert_structural_equal(while_stmt, restored, enable_auto_mapping=True)
 
@@ -260,8 +268,8 @@ class TestBreakInWhileLoop:
         # Share Var instance so pointer-based hash is stable
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
-        w1 = ir.WhileStmt(cond, [], ir.BreakStmt(span), [], span)
-        w2 = ir.WhileStmt(cond, [], ir.BreakStmt(span), [], span)
+        w1 = ir.WhileStmt(cond, [], ir.ControlFlowBody([ir.BreakStmt(span)], [], span), [], span)
+        w2 = ir.WhileStmt(cond, [], ir.ControlFlowBody([ir.BreakStmt(span)], [], span), [], span)
 
         assert ir.structural_hash(w1) == ir.structural_hash(w2)
 
@@ -277,10 +285,16 @@ class TestBreakInNestedStructures:
         cond = ir.Gt(x, ir.ConstInt(5, dtype, span), dtype, span)
         break_stmt = ir.BreakStmt(span)
         continue_stmt = ir.ContinueStmt(span)
-        if_stmt = ir.IfStmt(cond, break_stmt, continue_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([break_stmt], [], span),
+            ir.ControlFlowBody([continue_stmt], [], span),
+            [],
+            span,
+        )
 
-        assert isinstance(if_stmt.then_body, ir.BreakStmt)
-        assert isinstance(if_stmt.else_body, ir.ContinueStmt)
+        assert isinstance(if_stmt.then_body.stmts[0], ir.BreakStmt)
+        assert isinstance(if_stmt.else_body.stmts[0], ir.ContinueStmt)
 
         code = if_stmt.as_python()
         assert "break" in code
@@ -327,7 +341,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            break_stmt,
+            ir.ControlFlowBody([break_stmt], [], span),
             [],
             span,
         )
@@ -337,13 +351,14 @@ class TestBreakInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for,
+            ir.ControlFlowBody([inner_for], [], span),
             [],
             span,
         )
 
-        assert isinstance(outer_for.body, ir.ForStmt)
-        assert isinstance(outer_for.body.body, ir.BreakStmt)
+        nested = outer_for.body.stmts[0]
+        assert isinstance(nested, ir.ForStmt)
+        assert isinstance(nested.body.stmts[0], ir.BreakStmt)
 
         # Structural equality
         inner_for2 = ir.ForStmt(
@@ -352,7 +367,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            ir.BreakStmt(span),
+            ir.ControlFlowBody([ir.BreakStmt(span)], [], span),
             [],
             span,
         )
@@ -362,7 +377,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for2,
+            ir.ControlFlowBody([inner_for2], [], span),
             [],
             span,
         )
@@ -381,7 +396,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            ir.BreakStmt(span),
+            ir.ControlFlowBody([ir.BreakStmt(span)], [], span),
             [],
             span,
         )
@@ -391,7 +406,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for,
+            ir.ControlFlowBody([inner_for], [], span),
             [],
             span,
         )
@@ -400,8 +415,9 @@ class TestBreakInNestedStructures:
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.ForStmt)
-        assert isinstance(restored.body, ir.ForStmt)
-        assert isinstance(restored.body.body, ir.BreakStmt)
+        nested = restored.body.stmts[0]
+        assert isinstance(nested, ir.ForStmt)
+        assert isinstance(nested.body.stmts[0], ir.BreakStmt)
         ir.assert_structural_equal(outer_for, restored)
 
     def test_conditional_break_in_for_python_print(self):
@@ -420,7 +436,9 @@ class TestBreakInNestedStructures:
 
         assign = ir.AssignStmt(x, ir.Add(i, ir.ConstInt(1, dtype, span), dtype, span), span)
         cond = ir.Gt(x, ir.ConstInt(50, dtype, span), dtype, span)
-        if_break = ir.IfStmt(cond, ir.BreakStmt(span), None, [], span)
+        if_break = ir.IfStmt(
+            cond, ir.ControlFlowBody([ir.BreakStmt(span)], [], span), ir.ControlFlowBody(span), [], span
+        )
         body = ir.SeqStmts([assign, if_break], span)
 
         for_stmt = ir.ForStmt(
@@ -429,7 +447,7 @@ class TestBreakInNestedStructures:
             ir.ConstInt(100, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body,
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
         )

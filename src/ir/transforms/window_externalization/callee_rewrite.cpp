@@ -156,23 +156,18 @@ class StaticPieceLoopExternalizer : public IRMutator {
       auto iteration_body = ForceSubstituteExprRefs(cloned.cloned_body, force_sub_map);
       auto localized_body = LocalizeIteration(iteration_body, current_values, static_cast<size_t>(trip));
       if (!localized_body.has_value()) return MarkFailed(op);
-      auto body_stmts = FlattenToStmts(*localized_body);
-      if (body_stmts.empty()) return MarkFailed(op);
-      auto yield = As<YieldStmt>(body_stmts.back());
-      if (!yield || yield->value_.size() != op->iter_args_.size()) return MarkFailed(op);
+      const auto& yield = *localized_body;
+      const auto& statements = yield->stmts_->stmts_;
+      unrolled_stmts.insert(unrolled_stmts.end(), statements.begin(), statements.end());
 
-      for (size_t i = 0; i + 1 < body_stmts.size(); ++i) {
-        unrolled_stmts.push_back(body_stmts[i]);
-      }
-
-      for (size_t i = 0; i < yield->value_.size(); ++i) {
+      for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
         auto output_it = output_by_iter_arg_index_.find(i);
         if (output_it != output_by_iter_arg_index_.end() &&
             DensePieces(outputs_[output_it->second]).size() > 1) {
-          final_piece_values_[outputs_[output_it->second].return_index].push_back(yield->value_[i]);
+          final_piece_values_[outputs_[output_it->second].return_index].push_back(yield->yield_values_[i]);
           continue;
         }
-        current_values[i] = yield->value_[i];
+        current_values[i] = yield->yield_values_[i];
       }
     }
 
@@ -224,8 +219,8 @@ class StaticPieceLoopExternalizer : public IRMutator {
     return fallback;
   }
 
-  static StmtPtr ForceSubstituteExprRefs(const StmtPtr& stmt,
-                                         const std::unordered_map<const Var*, ExprPtr>& replacements) {
+  static ControlFlowBodyPtr ForceSubstituteExprRefs(
+      const ControlFlowBodyPtr& stmt, const std::unordered_map<const Var*, ExprPtr>& replacements) {
     class Replacer : public IRMutator {
      public:
       explicit Replacer(const std::unordered_map<const Var*, ExprPtr>& replacements)
@@ -249,11 +244,12 @@ class StaticPieceLoopExternalizer : public IRMutator {
     };
 
     Replacer replacer(replacements);
-    return replacer.VisitStmt(stmt);
+    return replacer.VisitControlFlowBody(stmt);
   }
 
-  std::optional<StmtPtr> LocalizeIteration(const StmtPtr& body, const std::vector<ExprPtr>& current_values,
-                                           size_t trip) const {
+  std::optional<ControlFlowBodyPtr> LocalizeIteration(const ControlFlowBodyPtr& body,
+                                                      const std::vector<ExprPtr>& current_values,
+                                                      size_t trip) const {
     std::unordered_map<const Var*, OutputRewriteInfo> out_info_by_var;
     std::unordered_map<const Var*, ExprPtr> new_out_vars;
     for (const auto& [iter_arg_index, output_index] : output_by_iter_arg_index_) {

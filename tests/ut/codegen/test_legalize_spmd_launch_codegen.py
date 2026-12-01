@@ -356,7 +356,11 @@ def test_dynamic_spmd_branch_writebacks_preserve_preallocated_buffer(platform, t
     assert not diagnostics, [diagnostic.message for diagnostic in diagnostics]
     code = (compiled.output_dir / "orchestration" / "branch_buffer_identity.cpp").read_text()
     assert code.count(".launch_spec.set_block_num(") == 2
-    assert code.count("} else {") == 2
+    # Both submissions guard the dynamic block count. The first joins the
+    # preallocated context on both paths; the consumer has no outgoing phi.
+    assert code.count("if ((0 < n_dim))") == 2
+    assert code.count("} else {") == 1
+    assert len(re.findall(r"\b(context\w*) = context;", code)) == 2
     assert list(compiled.output_dir.rglob("*.pto"))
 
 

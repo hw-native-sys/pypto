@@ -48,6 +48,7 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
 
   // Override base class methods
   ExprPtr VisitExpr(const ExprPtr& expr) override;
+  virtual ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body);
   StmtPtr VisitStmt(const StmtPtr& stmt) override;
 
  protected:
@@ -102,7 +103,6 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   // Statement types
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override;
   StmtPtr VisitStmt_(const IfStmtPtr& op) override;
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override;
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override;
   StmtPtr VisitStmt_(const ForStmtPtr& op) override;
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override;

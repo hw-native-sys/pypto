@@ -55,7 +55,7 @@ def _collect_for_stmts(stmt: ir.Stmt) -> list[ir.ForStmt]:
     def walk(s: ir.Stmt) -> None:
         if isinstance(s, ir.ForStmt):
             found.append(s)
-            walk(s.body)
+            walk(s.body.stmts)
         if isinstance(s, ir.SeqStmts):
             for child in s.stmts:
                 walk(child)
@@ -196,9 +196,10 @@ def _match_builtin_dispatch(
     dispatch = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == op_name
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == op_name
     ]
     assert len(dispatch) == 1, f"expected exactly one {builtin_name} dispatch loop, found {len(dispatch)}"
     loop = dispatch[0]
@@ -217,7 +218,7 @@ def _match_builtin_dispatch(
         "dispatch loop bound must be pld.system.world_size()"
     )
 
-    body = loop.body
+    (body,) = loop.body.stmts
     assert isinstance(body, ir.EvalStmt)
     call = _as_call(body.expr)
 
@@ -518,9 +519,10 @@ def test_host_allreduce_resolves_non_innermost_comm_domain_scope():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == ir.get_op("builtin.tensor.allreduce").name
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == ir.get_op("builtin.tensor.allreduce").name
     ]
     assert len(builtin_loops) == 1
     assert isinstance(builtin_loops[0].stop, ir.Call)
@@ -842,9 +844,10 @@ def test_host_barrier_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_BARRIER
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_BARRIER
     ]
     assert len(builtin_loops) == 1
 
@@ -911,9 +914,10 @@ def test_host_broadcast_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_BROADCAST
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_BROADCAST
     ]
     assert len(builtin_loops) == 1
 
@@ -982,9 +986,10 @@ def test_host_reduce_scatter_accepts_rank1_signal_through_lowering():
     builtin_loops = [
         loop
         for loop in loops
-        if isinstance(loop.body, ir.EvalStmt)
-        and isinstance(loop.body.expr, ir.Call)
-        and loop.body.expr.op.name == _BUILTIN_REDUCE_SCATTER
+        if len(loop.body.stmts.stmts) == 1
+        and isinstance((call_stmt := loop.body.stmts[0]), ir.EvalStmt)
+        and isinstance(call_stmt.expr, ir.Call)
+        and call_stmt.expr.op.name == _BUILTIN_REDUCE_SCATTER
     ]
     assert len(builtin_loops) == 1
 

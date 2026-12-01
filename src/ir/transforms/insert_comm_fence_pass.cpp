@@ -338,10 +338,10 @@ class InsertCommMarkers : public IRMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto new_then = MarkBody(op->then_body_);
-    std::optional<StmtPtr> new_else = op->else_body_;
-    if (op->else_body_.has_value()) new_else = MarkBody(op->else_body_.value());
+    auto new_else = op->else_body_;
+    if (op->HasElse()) new_else = MarkBody(op->else_body_);
     const bool then_changed = new_then.get() != op->then_body_.get();
-    const bool else_changed = op->else_body_.has_value() && new_else->get() != op->else_body_->get();
+    const bool else_changed = op->HasElse() && new_else.get() != op->else_body_.get();
     if (!then_changed && !else_changed) return op;
     auto result = MutableCopy(op);
     result->then_body_ = std::move(new_then);
@@ -357,6 +357,11 @@ class InsertCommMarkers : public IRMutator {
   // an enclosing SeqStmts, e.g. `if p != me: remote_store(...)`). A SeqStmts body
   // is handled by its own visitor; a bare leaf gets its markers wrapped here.
   // After the first run a wrapped body is a SeqStmts, so the pass stays idempotent.
+  ControlFlowBodyPtr MarkBody(const ControlFlowBodyPtr& body) {
+    auto stmts = EnsureFlatSeqStmts(MarkBody(body->stmts_), body->stmts_);
+    return stmts == body->stmts_ ? body : body->WithStmts(stmts);
+  }
+
   StmtPtr MarkBody(const StmtPtr& body) {
     if (As<SeqStmts>(body)) return VisitStmt(body);
     const Effect eff = GetEffect(body);
@@ -391,7 +396,7 @@ class InsertCommMarkers : public IRMutator {
   }
 
   template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op, const StmtPtr& body) {
+  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
     auto new_body = MarkBody(body);
     if (new_body.get() == body.get()) return op;
     auto result = MutableCopy(op);
@@ -407,10 +412,10 @@ class InsertCommMarkers : public IRMutator {
   // 1 per barrier generation in the mesh composite.
   bool IsPureWaitLoop(const StmtPtr& stmt) {
     if (auto for_ = As<ForStmt>(stmt)) {
-      return ClassifyWaitPurity(for_->body_) == WaitPurity::kPureWithWait;
+      return ClassifyWaitPurity(for_->body_->stmts_) == WaitPurity::kPureWithWait;
     }
     if (auto while_ = As<WhileStmt>(stmt)) {
-      return ClassifyWaitPurity(while_->body_) == WaitPurity::kPureWithWait;
+      return ClassifyWaitPurity(while_->body_->stmts_) == WaitPurity::kPureWithWait;
     }
     return false;
   }
@@ -448,13 +453,13 @@ class InsertCommMarkers : public IRMutator {
     }
     if (auto iff = As<IfStmt>(stmt)) {
       if (ExprMayRead(iff->condition_)) return WaitPurity::kNotPure;
-      const WaitPurity then_p = ClassifyWaitPurity(iff->then_body_);
+      const WaitPurity then_p = ClassifyWaitPurity(iff->then_body_->stmts_);
       if (then_p == WaitPurity::kNotPure) return WaitPurity::kNotPure;
       // `if c: wait` with no else stays pure: on the fall-through path the body
       // performs no memory access, so the loop may wait on some iterations and
       // skip others without ever touching memory in between.
-      if (!iff->else_body_.has_value()) return then_p;
-      const WaitPurity else_p = ClassifyWaitPurity(iff->else_body_.value());
+      if (!iff->HasElse()) return then_p;
+      const WaitPurity else_p = ClassifyWaitPurity(iff->else_body_->stmts_);
       if (else_p == WaitPurity::kNotPure) return WaitPurity::kNotPure;
       // Pure in both branches AND at least one branch contains a wait. An empty
       // else (kPureNoWait) must not disqualify an otherwise-waiting if.
@@ -469,11 +474,11 @@ class InsertCommMarkers : public IRMutator {
       if (ExprMayRead(for_->start_) || ExprMayRead(for_->stop_) || ExprMayRead(for_->step_)) {
         return WaitPurity::kNotPure;
       }
-      return ClassifyWaitPurity(for_->body_);
+      return ClassifyWaitPurity(for_->body_->stmts_);
     }
     if (auto while_ = As<WhileStmt>(stmt)) {
       if (ExprMayRead(while_->condition_)) return WaitPurity::kNotPure;
-      return ClassifyWaitPurity(while_->body_);
+      return ClassifyWaitPurity(while_->body_->stmts_);
     }
     return IsLeafOp(stmt, "pld.system.wait") ? WaitPurity::kPureWithWait : WaitPurity::kNotPure;
   }

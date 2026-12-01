@@ -498,7 +498,7 @@ passes.def("outline_incore_scopes", &pass::OutlineIncoreScopes, "Outline InCore 
 
 - Single assignment ensures clear input/output analysis
 - No variable shadowing simplifies scope analysis
-- YieldStmt in control flow handled correctly
+- ControlFlowBody::yield_values_ in control flow handled correctly
 
 **Run ConvertToSSA first** if IR is not in SSA form.
 

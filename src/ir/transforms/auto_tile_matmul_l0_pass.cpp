@@ -421,10 +421,10 @@ VarPtr BuildBiasOperand(std::vector<StmtPtr>& stmts, const VarPtr& bias_src, int
 /// body; ``BuildKLoopRewrite`` head-peels its first K block instead, which
 /// reaches the same one-buffer chain without a predicate.  No caller therefore
 /// passes a bias operand here.
-StmtPtr BuildMatmulBody(const VarPtr& ko_var, const IterArgPtr& c_iter, const AssignStmtPtr& sa,
-                        const AssignStmtPtr& sb, const std::string& base, const Span& sp,
-                        const std::vector<std::pair<std::string, std::any>>& kwargs,
-                        const CallPtr& original_call) {
+ControlFlowBodyPtr BuildMatmulBody(const VarPtr& ko_var, const IterArgPtr& c_iter, const AssignStmtPtr& sa,
+                                   const AssignStmtPtr& sb, const std::string& base, const Span& sp,
+                                   const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                   const CallPtr& original_call) {
   auto& reg = OpRegistry::GetInstance();
   auto init_cond = MakeEq(ko_var, MakeIndex(0, sp), sp);
   auto c_call = PreserveCallAttrs(
@@ -432,8 +432,8 @@ StmtPtr BuildMatmulBody(const VarPtr& ko_var, const IterArgPtr& c_iter, const As
       reg.Create("tile.matmul_acc", {ExprPtr(c_iter), sa->var_, sb->var_, init_cond}, kwargs, sp));
   auto c_var = std::make_shared<Var>(base + "_l0_c_acc", c_call->GetType(), sp);
   auto c_assign = std::make_shared<AssignStmt>(c_var, c_call, sp);
-  auto body_yield = std::make_shared<YieldStmt>(std::vector<ExprPtr>{c_var}, sp);
-  return SeqStmts::Flatten(std::vector<StmtPtr>{sa, sb, c_assign, body_yield}, sp);
+  return std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{sa, sb, c_assign},
+                                           std::vector<ExprPtr>{c_var}, sp, sp);
 }
 
 /// Body of the K-loop for ``tile.matmul_acc``: every iteration accumulates
@@ -443,10 +443,11 @@ StmtPtr BuildMatmulBody(const VarPtr& ko_var, const IterArgPtr& c_iter, const As
 /// carries a predicate: when the caller wrote the 4-operand
 /// ``tile.matmul_acc(acc, a, b, user_cond)``, @p user_init_cond is that
 /// operand and the emitted call ANDs it with the generated ``ko == 0``.
-StmtPtr BuildMatmulAccBody(const IterArgPtr& c_iter, const AssignStmtPtr& sa, const AssignStmtPtr& sb,
-                           const std::string& base, const Span& sp, const ExprPtr& user_init_cond,
-                           const VarPtr& ko_var, const std::vector<std::pair<std::string, std::any>>& kwargs,
-                           const CallPtr& original_call) {
+ControlFlowBodyPtr BuildMatmulAccBody(const IterArgPtr& c_iter, const AssignStmtPtr& sa,
+                                      const AssignStmtPtr& sb, const std::string& base, const Span& sp,
+                                      const ExprPtr& user_init_cond, const VarPtr& ko_var,
+                                      const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                      const CallPtr& original_call) {
   auto& reg = OpRegistry::GetInstance();
   std::vector<ExprPtr> args{ExprPtr(c_iter), sa->var_, sb->var_};
   if (user_init_cond) {
@@ -462,8 +463,8 @@ StmtPtr BuildMatmulAccBody(const IterArgPtr& c_iter, const AssignStmtPtr& sa, co
   auto c_call = PreserveCallAttrs(original_call, reg.Create("tile.matmul_acc", args, kwargs, sp));
   auto c_var = std::make_shared<Var>(base + "_l0_c_acc", c_call->GetType(), sp);
   auto c_assign = std::make_shared<AssignStmt>(c_var, c_call, sp);
-  auto outer_yield = std::make_shared<YieldStmt>(std::vector<ExprPtr>{c_var}, sp);
-  return SeqStmts::Flatten(std::vector<StmtPtr>{sa, sb, c_assign, outer_yield}, sp);
+  return std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{sa, sb, c_assign},
+                                           std::vector<ExprPtr>{c_var}, sp, sp);
 }
 
 /// Build the replacement statements for one supported Mat-resident matmul-family call.
@@ -636,7 +637,7 @@ RewriteResult BuildKLoopRewrite(const KLoopRewrite& r) {
     // predicated it.  The bias path passes neither: its seed already holds the
     // first block's product, so every block here accumulates.
     const auto main_kwargs = MatmulPhaseKwargs(kwargs, main_phase);
-    StmtPtr body =
+    ControlFlowBodyPtr body =
         (k_lo == 0 && r.kind == MatmulKind::kFresh)
             ? BuildMatmulBody(ko_var, c_iter, sa, sb, base, sp, main_kwargs, original_call)
             : BuildMatmulAccBody(c_iter, sa, sb, base, sp, user_cond, ko_var, main_kwargs, original_call);
@@ -1202,18 +1203,12 @@ struct CanonicalOutputWindow {
   int64_t physical_n = 0;
 };
 
-std::optional<std::pair<AssignStmtPtr, YieldStmtPtr>> MatchSingleAssignYield(const StmtPtr& body,
-                                                                             const char* op_name) {
-  auto seq = As<SeqStmts>(body);
-  if (!seq || seq->stmts_.size() != 2) return std::nullopt;
-  auto assign = As<AssignStmt>(seq->stmts_[0]);
-  auto yield = As<YieldStmt>(seq->stmts_[1]);
+AssignStmtPtr MatchSingleAssignYield(const ControlFlowBodyPtr& body, const char* op_name) {
+  if (body->stmts_->stmts_.size() != 1 || body->yield_values_.size() != 1) return nullptr;
+  auto assign = As<AssignStmt>(body->stmts_->stmts_.front());
   auto call = assign ? As<Call>(assign->value_) : nullptr;
-  if (!assign || !yield || !call || !IsOp(call, op_name) || yield->value_.size() != 1 ||
-      yield->value_[0].get() != assign->var_.get()) {
-    return std::nullopt;
-  }
-  return std::make_pair(assign, yield);
+  if (!call || !IsOp(call, op_name) || body->yield_values_.front() != assign->var_) return nullptr;
+  return assign;
 }
 
 /// Recognize the split-K seed predicate of a *predicated* canonical loop body:
@@ -1296,13 +1291,13 @@ std::optional<CanonicalSplitKAccMatch> MatchCanonicalSplitKAcc(const AssignStmtP
     return std::nullopt;
   }
 
-  auto body = As<SeqStmts>(loop->body_);
-  if (!body || body->stmts_.size() < 2) return std::nullopt;
+  auto body = loop->body_->stmts_;
+  if (body->stmts_.empty()) return std::nullopt;
   // The reduction tail is either an IfStmt (peeled) or a single AssignStmt
   // (predicated); the outer yield follows it in both spellings.
-  const size_t tail_pos = body->stmts_.size() - 2;
-  auto outer_yield = As<YieldStmt>(body->stmts_.back());
-  if (!outer_yield || outer_yield->value_.size() != 1) return std::nullopt;
+  const size_t tail_pos = body->stmts_.size() - 1;
+  auto outer_yield = loop->body_;
+  if (!outer_yield || outer_yield->yield_values_.size() != 1) return std::nullopt;
 
   // Index the body's leading definitions once. The predicated arm resolves its
   // predicate through this map, and the legality sweep below reuses it.
@@ -1321,20 +1316,20 @@ std::optional<CanonicalSplitKAccMatch> MatchCanonicalSplitKAcc(const AssignStmtP
   if (auto if_stmt = As<IfStmt>(body->stmts_[tail_pos])) {
     // Peeled form: a fresh tile.matmul seeds the first K block and a 3-operand
     // tile.matmul_acc accumulates the rest, merged at the IfStmt's phi.
-    if (!if_stmt->else_body_.has_value() || if_stmt->return_vars_.size() != 1 ||
-        outer_yield->value_[0].get() != if_stmt->return_vars_[0].get()) {
+    if (!if_stmt->HasElse() || if_stmt->return_vars_.size() != 1 ||
+        outer_yield->yield_values_[0].get() != if_stmt->return_vars_[0].get()) {
       return std::nullopt;
     }
     auto then_mm = MatchSingleAssignYield(if_stmt->then_body_, "tile.matmul");
-    auto else_mm = MatchSingleAssignYield(*if_stmt->else_body_, "tile.matmul_acc");
+    auto else_mm = MatchSingleAssignYield(if_stmt->else_body_, "tile.matmul_acc");
     auto then_acc = MatchSingleAssignYield(if_stmt->then_body_, "tile.matmul_acc");
-    auto else_plain = MatchSingleAssignYield(*if_stmt->else_body_, "tile.matmul");
+    auto else_plain = MatchSingleAssignYield(if_stmt->else_body_, "tile.matmul");
     if (then_mm && else_mm) {
-      matmul = then_mm->first;
-      matmul_acc = else_mm->first;
+      matmul = then_mm;
+      matmul_acc = else_mm;
     } else if (then_acc && else_plain) {
-      matmul = else_plain->first;
-      matmul_acc = then_acc->first;
+      matmul = else_plain;
+      matmul_acc = then_acc;
     } else {
       return std::nullopt;
     }
@@ -1357,7 +1352,7 @@ std::optional<CanonicalSplitKAccMatch> MatchCanonicalSplitKAcc(const AssignStmtP
     auto assign = As<AssignStmt>(body->stmts_[tail_pos]);
     auto acc_call = assign ? As<Call>(assign->value_) : nullptr;
     if (!assign || !acc_call || !IsOp(acc_call, "tile.matmul_acc") || acc_call->args_.size() != 4 ||
-        outer_yield->value_[0].get() != assign->var_.get() ||
+        outer_yield->yield_values_[0].get() != assign->var_.get() ||
         acc_call->args_[0].get() != loop->iter_args_[0].get()) {
       return std::nullopt;
     }
@@ -1714,12 +1709,12 @@ std::optional<CanonicalSplitKFold> TryFoldCanonicalSplitKAcc(const CanonicalSpli
 /// nested sequences uses indexed lookups rather than recursively rescanning each
 /// subtree. A running remap preserves an earlier store's output chain in later
 /// siblings.
-StmtPtr RewriteCanonicalSplitKSeq(const SeqStmtsPtr& seq, const SiblingUseCounter& census,
-                                  std::vector<Diagnostic>& hints) {
+SeqStmtsPtr RewriteCanonicalSplitKSeq(const SeqStmtsPtr& seq, const SiblingUseCounter& census,
+                                      std::vector<Diagnostic>& hints,
+                                      std::unordered_map<const Var*, VarPtr>& remap) {
   if (!seq || seq->stmts_.size() < 3) return seq;
   std::vector<StmtPtr> out;
   out.reserve(seq->stmts_.size());
-  std::unordered_map<const Var*, VarPtr> remap;
   bool changed = false;
 
   for (size_t i = 0; i < seq->stmts_.size();) {
@@ -1745,7 +1740,20 @@ StmtPtr RewriteCanonicalSplitKSeq(const SeqStmtsPtr& seq, const SiblingUseCounte
     ++i;
   }
   if (!changed) return seq;
-  return SeqStmts::Flatten(std::move(out), seq->span_);
+  return EnsureFlatSeqStmts(SeqStmts::Flatten(std::move(out), seq->span_));
+}
+
+// The sequence rewrite redirects subsequent uses, including the values read
+// at its enclosing control-flow boundary.
+ControlFlowBodyPtr RemapSequenceResults(const ControlFlowBodyPtr& body, const StmtPtr& rewritten,
+                                        const std::unordered_map<const Var*, VarPtr>& remap) {
+  auto stmts = EnsureFlatSeqStmts(rewritten, body->stmts_);
+  if (stmts == body->stmts_ && remap.empty()) return body;
+  auto values = body->yield_values_;
+  if (!remap.empty()) {
+    for (auto& value : values) value = transform_utils::Substitute(value, remap);
+  }
+  return std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
 }
 
 /// First phase of AutoTileMatmulL0: move canonical split-K reductions outside
@@ -1756,6 +1764,12 @@ class CanonicalSplitKPreMutator : public IRMutator {
       : census_(census), hints_(hints) {}
 
  protected:
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    std::unordered_map<const Var*, VarPtr> remap;
+    auto rewritten = RewriteCanonicalSplitKSeq(body->stmts_, census_, hints_, remap);
+    return RemapSequenceResults(body, IRMutator::VisitStmt_(rewritten), remap);
+  }
+
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
     // Match before recursively mutating children so definition identities still
     // refer to the original function-wide read index. The qualified base visit
@@ -1764,9 +1778,8 @@ class CanonicalSplitKPreMutator : public IRMutator {
     // Under PyPTO-owned placement their K schedule is already emitted;
     // ordinary AutoTile sees Left/Right operands and cannot choose again.
     // The PTOAS compatibility route still leaves K to ordinary AutoTile.
-    auto rewritten = As<SeqStmts>(RewriteCanonicalSplitKSeq(op, census_, hints_));
-    INTERNAL_CHECK_SPAN(rewritten, op->span_)
-        << "Internal error: canonical split-K pre-phase did not preserve SeqStmts";
+    std::unordered_map<const Var*, VarPtr> remap;
+    auto rewritten = RewriteCanonicalSplitKSeq(op, census_, hints_, remap);
     return IRMutator::VisitStmt_(rewritten);
   }
 
@@ -1912,7 +1925,6 @@ std::pair<std::vector<StmtPtr>, VarPtr> BuildFullKPipelined(const MatmulTiling& 
     }
     inner_body.push_back(std::make_shared<AssignStmt>(c_var, c_call, sp));
     VarPtr inner_chain = placer.PlaceAt(inner_body, c_var, mi, ni, out_inner, /*step=*/0);
-    inner_body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{inner_chain}, sp));
     // overlap_stores stays false: the one-accumulator schedule
     // (matmul_i, store_i, matmul_{i+1}, store_{i+1}) drains each L0C result before
     // the next matmul overwrites it.  dbC=2 (double_buffer_c) instead sets the
@@ -1933,14 +1945,14 @@ std::pair<std::vector<StmtPtr>, VarPtr> BuildFullKPipelined(const MatmulTiling& 
     auto inner_rv = std::make_shared<Var>(base + "_irv", out_type, sp);
     auto inner_for = std::make_shared<ForStmt>(
         inner_var, MakeIndex(0, sp), MakeIndex(inner_extent, sp), MakeIndex(inner_step, sp),
-        std::vector<IterArgPtr>{out_inner}, SeqStmts::Flatten(std::move(inner_body), sp),
+        std::vector<IterArgPtr>{out_inner},
+        std::make_shared<ControlFlowBody>(std::move(inner_body), std::vector<ExprPtr>{inner_chain}, sp, sp),
         std::vector<VarPtr>{inner_rv}, sp, ForKind::Pipeline, std::move(inner_attrs));
     std::vector<StmtPtr> outer_body{outer_extract};
     if (!row_outer) {
       for (auto& stmt : bias_stmts) outer_body.push_back(std::move(stmt));
     }
     outer_body.push_back(inner_for);
-    outer_body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{inner_rv}, sp));
     // Operand-stationary: the outer loop carries the SINGLE-buffered stationary
     // panel, so it is Sequential — a Pipeline stage=2 outer would double-buffer the
     // held operand (2x its full-L0 budget -> overflow). The inner (moving) loop
@@ -1953,7 +1965,8 @@ std::pair<std::vector<StmtPtr>, VarPtr> BuildFullKPipelined(const MatmulTiling& 
     auto outer_rv = std::make_shared<Var>(base + "_orv", out_type, sp);
     auto outer_for = std::make_shared<ForStmt>(
         outer_var, MakeIndex(0, sp), MakeIndex(outer_extent, sp), MakeIndex(outer_step, sp),
-        std::vector<IterArgPtr>{out_outer}, SeqStmts::Flatten(std::move(outer_body), sp),
+        std::vector<IterArgPtr>{out_outer},
+        std::make_shared<ControlFlowBody>(std::move(outer_body), std::vector<ExprPtr>{inner_rv}, sp, sp),
         std::vector<VarPtr>{outer_rv}, sp, outer_kind, std::move(outer_attrs));
     stmts.push_back(outer_for);
     chain = outer_rv;
@@ -2314,13 +2327,24 @@ class AutoTileMutator : public IRMutator {
     return result;
   }
 
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    std::unordered_map<const Var*, VarPtr> remap;
+    auto rewritten = RewriteSequence(body->stmts_, remap);
+    return RemapSequenceResults(body, rewritten, remap);
+  }
+
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
+    std::unordered_map<const Var*, VarPtr> remap;
+    return RewriteSequence(op, remap);
+  }
+
+ private:
+  StmtPtr RewriteSequence(const SeqStmtsPtr& op, std::unordered_map<const Var*, VarPtr>& remap) {
     // Per-SeqStmts substitution map: when we rewrite ``c = tile.matmul(...)``
     // into a ForStmt with a fresh return_var, subsequent statements in the
     // same SeqStmts that referenced ``c`` need to be redirected to that
     // return_var.  Scoped to this SeqStmts so substitutions don't leak into
     // sibling regions.
-    std::unordered_map<const Var*, VarPtr> remap;
     // Build one scope-local sibling index. Besides ordinary result-use
     // classification, this proves whether a bias load is an immutable snapshot
     // we may replace with window loads at the same observation point.

@@ -196,8 +196,8 @@ phi 看到当前窗口，而不是已废弃的窗口。For/While carry 在访问
 当前 initializer，循环结果在访问之后跟随这些规范 carry，涵盖零次迭代路径。
 存储句柄计数随计划中的分配变化及回滚同步更新，使可选的 producer 重定向保持保守。
 
-支持透明作用域 `SplitAivScopeStmt` 和 `RuntimeScopeStmt` 中的末尾 yield。
-传输保留在同一作用域内，紧邻 yield 之前；嵌套控制流区域的 yield 不会被替换。
+如果源值定义在末尾的 `SplitAivScopeStmt` 或 `RuntimeScopeStmt` 内，传输就在该作用域结束前执行，
+此时源值仍然可用。外层的 `ControlFlowBody::yield_values_` 引用传输后的值。
 
 例如，`if flag: yield a; else: yield b` 的 `a` 和 `b` 在分支后仍然存活时，
 会新增一个结果分配，并在两个分支各复制一次。两个独立的分支内逐元素 producer

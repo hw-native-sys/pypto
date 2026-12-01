@@ -33,12 +33,14 @@ def _count_descendants(node, cls):
         nonlocal count
         if isinstance(n, cls):
             count += 1
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
         elif isinstance(n, ir.IfStmt):
             walk(n.then_body)
-            if n.else_body is not None:
+            if n.has_else():
                 walk(n.else_body)
         elif hasattr(n, "body") and n.body is not None:
             walk(n.body)
@@ -208,7 +210,9 @@ def _find_call(node, op_name):
     def walk(n):
         if isinstance(n, ir.Call) and n.op.name == op_name:
             found.append(n)
-        if isinstance(n, ir.SeqStmts):
+        if isinstance(n, ir.ControlFlowBody):
+            walk(n.stmts)
+        elif isinstance(n, ir.SeqStmts):
             for s in n.stmts:
                 walk(s)
             return

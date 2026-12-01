@@ -846,13 +846,7 @@ def test_for_loop_with_iter_args():
     # Body: new_acc = acc + x; yield new_acc
     new_acc = _scalar("new_acc", DataType.FP32)
     add_expr = ir.Add(acc, x, DataType.FP32, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_acc, add_expr, _span()),
-            ir.YieldStmt([new_acc], _span()),
-        ],
-        _span(),
-    )
+    body = ir.ControlFlowBody([ir.AssignStmt(new_acc, add_expr, _span())], [new_acc], _span(), _span())
 
     result = _scalar("result", DataType.FP32)
     for_stmt = ir.ForStmt(i, _int(0), _int(10), _int(1), [acc], body, [result], _span())
@@ -884,12 +878,8 @@ def test_while_loop_with_iter_args():
     one = _int(1)
     new_counter = _scalar("new_counter")
     add_expr = ir.Add(acc, one, DataType.INT64, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_counter, add_expr, _span()),
-            ir.YieldStmt([new_counter], _span()),
-        ],
-        _span(),
+    body = ir.ControlFlowBody(
+        [ir.AssignStmt(new_counter, add_expr, _span())], [new_counter], _span(), _span()
     )
 
     result = _scalar("result")
@@ -914,8 +904,8 @@ def test_if_else_with_return_vars():
     b = _scalar("b", DataType.FP32)
 
     result = _scalar("result", DataType.FP32)
-    then_body = ir.YieldStmt([a], _span())
-    else_body = ir.YieldStmt([b], _span())
+    then_body = ir.ControlFlowBody([], [a], _span(), _span())
+    else_body = ir.ControlFlowBody([], [b], _span(), _span())
 
     if_stmt = ir.IfStmt(cond_var, then_body, else_body, [result], _span())
     func = _simple_function("f", [cond_var, a, b], if_stmt)
@@ -1794,14 +1784,9 @@ def test_binary_ir_expressions():
 
 
 @pytest.mark.parametrize("kind", ["if", "for", "while"])
-@pytest.mark.parametrize("body_kind", ["empty", "yield", "nested_yield"])
-def test_regions_with_no_emitted_statements_execute(kind, body_kind):
-    if body_kind == "empty":
-        body = ir.SeqStmts([], _span())
-    elif body_kind == "yield":
-        body = ir.YieldStmt([], _span())
-    else:
-        body = ir.SeqStmts([ir.SeqStmts([ir.YieldStmt([], _span())], _span())], _span())
+@pytest.mark.parametrize("nested", [True, False])
+def test_regions_with_no_emitted_statements_execute(kind, nested):
+    body = ir.ControlFlowBody([ir.SeqStmts([], _span())] if nested else [], [], _span())
     flag = _scalar("flag", DataType.BOOL)
     if kind == "if":
         region = ir.IfStmt(flag, body, body, [], _span())
@@ -1831,7 +1816,9 @@ def test_break_continue():
         ],
         _span(),
     )
-    for_stmt = ir.ForStmt(i, _int(0), _int(10), _int(1), [], body, [], _span())
+    for_stmt = ir.ForStmt(
+        i, _int(0), _int(10), _int(1), [], ir.ControlFlowBody(body, [], _span()), [], _span()
+    )
     func = _simple_function("f", [], for_stmt)
     code = torch_codegen(func)
     assert "break" in code
@@ -1872,13 +1859,7 @@ def test_numerical_roundtrip_for_loop():
 
     new_acc = _scalar("new_acc", DataType.FP32)
     add_expr = ir.Add(acc, x, DataType.FP32, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_acc, add_expr, _span()),
-            ir.YieldStmt([new_acc], _span()),
-        ],
-        _span(),
-    )
+    body = ir.ControlFlowBody([ir.AssignStmt(new_acc, add_expr, _span())], [new_acc], _span(), _span())
 
     result = _scalar("result", DataType.FP32)
     for_stmt = ir.ForStmt(i, _int(0), _int(5), _int(1), [acc], body, [result], _span())

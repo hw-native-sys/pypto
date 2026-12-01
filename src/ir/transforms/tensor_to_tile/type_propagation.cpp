@@ -33,32 +33,10 @@ using transform_utils::FlattenToStmts;
 
 namespace {
 
-/**
- * @brief Find the YieldStmt in a list of statements and return its value types.
- *
- * Recurses into SeqStmts and ScopeStmt to find yields in nested containers.
- */
-std::vector<TypePtr> FindYieldTypes(const std::vector<StmtPtr>& stmts) {
-  for (const auto& stmt : stmts) {
-    if (auto yield = As<YieldStmt>(stmt)) {
-      std::vector<TypePtr> types;
-      types.reserve(yield->value_.size());
-      for (const auto& val : yield->value_) {
-        types.push_back(val->GetType());
-      }
-      return types;
-    }
-    if (auto seq = As<SeqStmts>(stmt)) {
-      auto found = FindYieldTypes(seq->stmts_);
-      if (!found.empty()) return found;
-    }
-    if (auto scope = As<ScopeStmt>(stmt)) {
-      auto body_stmts = FlattenToStmts(scope->body_);
-      auto found = FindYieldTypes(body_stmts);
-      if (!found.empty()) return found;
-    }
-  }
-  return {};
+std::vector<TypePtr> YieldTypes(const ControlFlowBodyPtr& body) {
+  std::vector<TypePtr> types;
+  for (const auto& value : body->yield_values_) types.push_back(value->GetType());
+  return types;
 }
 
 }  // namespace
@@ -132,20 +110,17 @@ StmtPtr TypePropagatingMutator::VisitStmt_(const IfStmtPtr& op) {
 
   // Save var_remap_ and visit each branch in isolation
   auto saved_remap = var_remap_;
-  auto new_then_body = VisitStmt(op->then_body_);
+  auto new_then_body = VisitControlFlowBody(op->then_body_);
 
   var_remap_ = saved_remap;
-  std::optional<StmtPtr> new_else_body;
-  if (op->else_body_.has_value()) {
-    new_else_body = VisitStmt(*op->else_body_);
+  auto new_else_body = op->else_body_;
+  if (op->HasElse()) {
+    new_else_body = VisitControlFlowBody(op->else_body_);
   }
   var_remap_ = saved_remap;
 
   // Determine yield types from branches to update return_var types
-  auto yield_types = FindYieldTypes(FlattenToStmts(new_then_body));
-  if (yield_types.empty() && new_else_body.has_value()) {
-    yield_types = FindYieldTypes(FlattenToStmts(*new_else_body));
-  }
+  auto yield_types = YieldTypes(new_then_body);
 
   std::vector<VarPtr> new_return_vars;
   new_return_vars.reserve(op->return_vars_.size());
@@ -162,8 +137,7 @@ StmtPtr TypePropagatingMutator::VisitStmt_(const IfStmtPtr& op) {
 
   // Copy-on-write: return original when nothing changed
   bool rv_changed = (new_return_vars != op->return_vars_);
-  bool else_changed = new_else_body.has_value() != op->else_body_.has_value() ||
-                      (new_else_body.has_value() && new_else_body->get() != op->else_body_->get());
+  bool else_changed = new_else_body != op->else_body_;
   if (!rv_changed && new_condition.get() == op->condition_.get() &&
       new_then_body.get() == op->then_body_.get() && !else_changed) {
     return op;

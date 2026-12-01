@@ -46,9 +46,6 @@
 
 namespace pypto::ir {
 
-// Re-export FindYieldStmt from transform_utils so existing consumers compile unchanged.
-using transform_utils::FindYieldStmt;
-
 inline std::optional<MemRefPtr> GetTypeMemRef(const TypePtr& type) {
   if (auto shaped_type = std::dynamic_pointer_cast<const ShapedType>(type)) {
     return shaped_type->memref_;

@@ -627,9 +627,10 @@ class SoftwarePipelineMutator : public IRMutator {
     for (int64_t i = 0; i < plan.slots - 1; ++i) {
       auto ordinal = MakeConstIndex(i, span);
       auto preload = CloneIteration(op, plan, ordinal, carries, true);
-      result.push_back(std::make_shared<IfStmt>(MakeLt(ordinal, trips, span),
-                                                SeqStmts::Flatten(std::move(preload.stmts), span),
-                                                std::nullopt, std::vector<VarPtr>{}, span));
+      result.push_back(std::make_shared<IfStmt>(
+          MakeLt(ordinal, trips, span),
+          std::make_shared<ControlFlowBody>(std::move(preload.stmts), std::vector<ExprPtr>{}, span),
+          std::make_shared<ControlFlowBody>(span), std::vector<VarPtr>{}, span));
     }
     auto iv = std::make_shared<Var>(op->loop_var_->name_hint_ + "_pipe", op->loop_var_->GetType(), span);
     std::vector<IterArgPtr> iter_args;
@@ -648,41 +649,41 @@ class SoftwarePipelineMutator : public IRMutator {
     auto slot =
         std::make_shared<Var>(op->loop_var_->name_hint_ + "_next_slot", op->loop_var_->GetType(), span);
     auto next = CloneIteration(op, plan, future, carries, true, slot);
-    std::vector<StmtPtr> body{std::make_shared<AssignStmt>(
-                                  slot, MakeFloorMod(future, MakeConstIndex(plan.slots, span), span), span),
-                              std::make_shared<IfStmt>(more, SeqStmts::Flatten(std::move(next.stmts), span),
-                                                       std::nullopt, std::vector<VarPtr>{}, span)};
+    std::vector<StmtPtr> body{
+        std::make_shared<AssignStmt>(slot, MakeFloorMod(future, MakeConstIndex(plan.slots, span), span),
+                                     span),
+        std::make_shared<IfStmt>(
+            more, std::make_shared<ControlFlowBody>(std::move(next.stmts), std::vector<ExprPtr>{}, span),
+            std::make_shared<ControlFlowBody>(span), std::vector<VarPtr>{}, span)};
     body.insert(body.end(), current.stmts.begin(), current.stmts.end());
-    if (!iter_args.empty()) body.push_back(std::make_shared<YieldStmt>(current.yields, span));
     auto limit = MakeConstIndex(std::numeric_limits<int64_t>::max() - plan.slots, span);
     auto fast_returns = plan.needs_overflow_fallback
                             ? pipeline_loop::MakeFreshReturnVars(op->return_vars_, "_pipeline")
                             : op->return_vars_;
     result.push_back(std::make_shared<ForStmt>(
-        iv, zero, MakeMin(trips, limit, span), one, iter_args, SeqStmts::Flatten(std::move(body), span),
-        fast_returns, span, ForKind::Sequential,
+        iv, zero, MakeMin(trips, limit, span), one, iter_args,
+        std::make_shared<ControlFlowBody>(std::move(body), std::move(current.yields), span), fast_returns,
+        span, ForKind::Sequential,
         std::vector<std::pair<std::string, std::any>>{
             {kSoftwarePipelineSlotsAttr, static_cast<int>(plan.slots)}}));
     if (!plan.needs_overflow_fallback) {
       result.insert(result.begin(), std::make_shared<AssignStmt>(trips, count, span));
       return SeqStmts::Flatten(std::move(result), span);
     }
-    if (!fast_returns.empty()) {
-      result.push_back(std::make_shared<YieldStmt>(pipeline_loop::ReturnVarsAsExprs(fast_returns), span));
-    }
     auto cloned = DeepClone(op);
     auto slow = MutableCopy(As<ForStmt>(cloned.cloned_body));
     slow->kind_ = ForKind::Sequential;
     slow->attrs_ = StripAttr(slow->attrs_, kPipelineStagesAttr);
     std::vector<StmtPtr> fallback{slow};
-    if (!slow->return_vars_.empty()) {
-      fallback.push_back(
-          std::make_shared<YieldStmt>(pipeline_loop::ReturnVarsAsExprs(slow->return_vars_), span));
-    }
     return SeqStmts::Flatten(
         {std::make_shared<AssignStmt>(trips, count, span),
-         std::make_shared<IfStmt>(MakeLe(trips, limit, span), SeqStmts::Flatten(std::move(result), span),
-                                  SeqStmts::Flatten(std::move(fallback), span), op->return_vars_, span)},
+         std::make_shared<IfStmt>(
+             MakeLe(trips, limit, span),
+             std::make_shared<ControlFlowBody>(std::move(result),
+                                               pipeline_loop::ReturnVarsAsExprs(fast_returns), span),
+             std::make_shared<ControlFlowBody>(std::move(fallback),
+                                               pipeline_loop::ReturnVarsAsExprs(slow->return_vars_), span),
+             op->return_vars_, span)},
         span);
   }
 
@@ -691,17 +692,15 @@ class SoftwarePipelineMutator : public IRMutator {
     auto positive = MutableCopy(op);
     positive->return_vars_ = pipeline_loop::MakeFreshReturnVars(op->return_vars_, "_nonempty");
     std::vector<StmtPtr> then_stmts{BuildPositiveDynamic(positive, plan)};
-    std::optional<StmtPtr> else_body;
-    if (!op->return_vars_.empty()) {
-      then_stmts.push_back(
-          std::make_shared<YieldStmt>(pipeline_loop::ReturnVarsAsExprs(positive->return_vars_), span));
-      else_body = std::make_shared<YieldStmt>(pipeline_loop::InitValueExprs(op->iter_args_), span);
-    }
+    auto else_body = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{},
+                                                       pipeline_loop::InitValueExprs(op->iter_args_), span);
     // Subtract only in the nonempty domain. Computing max(stop-start, 0)
     // outside this guard overflows for stop=INT64_MIN and a positive start.
-    return std::make_shared<IfStmt>(MakeGt(op->stop_, MakeConstIndex(plan.start, span), span),
-                                    SeqStmts::Flatten(std::move(then_stmts), span), else_body,
-                                    op->return_vars_, span);
+    return std::make_shared<IfStmt>(
+        MakeGt(op->stop_, MakeConstIndex(plan.start, span), span),
+        std::make_shared<ControlFlowBody>(std::move(then_stmts),
+                                          pipeline_loop::ReturnVarsAsExprs(positive->return_vars_), span),
+        else_body, op->return_vars_, span);
   }
 
   static StmtPtr Build(const ForStmtPtr& op, const LoopPlan& plan) {
@@ -726,11 +725,12 @@ class SoftwarePipelineMutator : public IRMutator {
       auto next = CloneIteration(op, plan, OffsetIndex(iv, prefetch, span), steady_carries, true);
       auto current = CloneIteration(op, plan, iv, steady_carries, false);
       next.stmts.insert(next.stmts.end(), current.stmts.begin(), current.stmts.end());
-      if (!iter_args.empty()) next.stmts.push_back(std::make_shared<YieldStmt>(current.yields, span));
       auto returns = pipeline_loop::MakeFreshReturnVars(op->return_vars_, "_steady");
       result.push_back(std::make_shared<ForStmt>(
           iv, MakeConstIndex(0, span), MakeConstIndex(plan.trips - prefetch, span), MakeConstIndex(1, span),
-          iter_args, SeqStmts::Flatten(std::move(next.stmts), span), returns, span, ForKind::Sequential,
+          iter_args,
+          std::make_shared<ControlFlowBody>(std::move(next.stmts), std::move(current.yields), span), returns,
+          span, ForKind::Sequential,
           std::vector<std::pair<std::string, std::any>>{
               {kSoftwarePipelineSlotsAttr, static_cast<int>(plan.slots)}}));
       carries = pipeline_loop::ReturnVarsAsExprs(returns);

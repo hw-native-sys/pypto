@@ -1134,7 +1134,7 @@ def _shard_of_acc(span, shape=None):
     return ir.AssignStmt(sharded, shard, span), sharded
 
 
-def _loop(span, iter_args, body_stmts, return_vars=None):
+def _loop(span, iter_args, body_stmts, return_vars=None, yields=None):
     """A minimal sequential ForStmt carrying ``iter_args``."""
     zero = ir.ConstInt(0, DataType.INDEX, span)
     two = ir.ConstInt(2, DataType.INDEX, span)
@@ -1145,8 +1145,8 @@ def _loop(span, iter_args, body_stmts, return_vars=None):
         two,
         one,
         iter_args,
-        ir.SeqStmts(body_stmts, span),
-        return_vars if return_vars is not None else [],
+        ir.ControlFlowBody(body_stmts, iter_args if yields is None else yields, span),
+        return_vars if return_vars is not None else [ir.Var("result", arg.type, span) for arg in iter_args],
         span,
     )
 
@@ -1196,8 +1196,8 @@ def test_boundary_result_yielded_into_iter_arg_fails():
         [
             _region(ir.SplitMode.NONE, [ir.AssignStmt(inner, add, span)]),
             region,
-            ir.YieldStmt([sharded], span),
         ],
+        yields=[sharded],
         return_vars=[ir.Var("rv", seed_call.type, span)],
     )
     seed_region = _region(ir.SplitMode.NONE, [ir.AssignStmt(seed, seed_call, span)])
@@ -1210,15 +1210,7 @@ def test_boundary_result_yielded_into_iter_arg_fails():
 
 
 def test_boundary_yield_inside_trailing_region_fails():
-    """(i) The yield may sit INSIDE the loop's trailing region, not beside it.
-
-    ConvertToSSA places a loop's carry ``YieldStmt`` inside a trailing
-    ``SplitAivScopeStmt`` (SSAVerifier treats that scope as transparent), which is
-    the shape real DSL input takes: the region is the last thing in the body and
-    the carry is rebound within it. A scan over the body's direct children only
-    would not find that yield, and the back-edge carry would reach the broken
-    lowering unreported.
-    """
+    """The loop yields a value defined inside a trailing split region."""
     span = ir.Span.unknown()
     seed_call = T.full([8, 128], FP32, 0.0, span=span)
     seed = ir.Var("seed", seed_call.type, span)
@@ -1227,12 +1219,11 @@ def test_boundary_yield_inside_trailing_region_fails():
     add = T.add(carry, carry, span)
     inner = ir.Var("inner", add.type, span)
     shard_stmt, sharded = _shard_of_acc(span, shape=[16, 128])
-    # Yield is the trailing statement INSIDE the region, not a sibling of it.
     region = _region(
         ir.SplitMode.UP_DOWN,
-        [ir.AssignStmt(inner, add, span), shard_stmt, ir.YieldStmt([sharded], span)],
+        [ir.AssignStmt(inner, add, span), shard_stmt],
     )
-    loop = _loop(span, [carry], [region], return_vars=[ir.Var("rv", seed_call.type, span)])
+    loop = _loop(span, [carry], [region], yields=[sharded], return_vars=[ir.Var("rv", seed_call.type, span)])
     seed_region = _region(ir.SplitMode.NONE, [ir.AssignStmt(seed, seed_call, span)])
     program = _program(ir.SeqStmts([seed_region, loop], span))
 
@@ -1264,8 +1255,13 @@ def test_non_trailing_yield_is_not_paired_with_iter_args():
         [carry],
         [
             _region(ir.SplitMode.UP_DOWN, [shard_stmt]),
-            ir.YieldStmt([sharded], span),
-            # Trailing statement: the yield above is therefore NOT the back edge.
+            ir.IfStmt(
+                ir.ConstBool(True, span),
+                ir.ControlFlowBody([], [sharded], span),
+                ir.ControlFlowBody([], [carry], span),
+                [ir.Var("branch_value", carry.type, span)],
+                span,
+            ),
             _region(ir.SplitMode.NONE, [ir.AssignStmt(inner, add, span)]),
         ],
         return_vars=[ir.Var("rv", seed_call.type, span)],
@@ -1289,8 +1285,8 @@ def test_boundary_carry_in_while_loop_fails():
     loop = ir.WhileStmt(
         cond,
         [carry],
-        ir.SeqStmts([_region(ir.SplitMode.NONE, [ir.AssignStmt(inner, add, span)])], span),
-        [],
+        ir.ControlFlowBody([_region(ir.SplitMode.NONE, [ir.AssignStmt(inner, add, span)])], [carry], span),
+        [ir.Var("out", carry.type, span)],
         span,
     )
     program = _program(ir.SeqStmts([region, loop], span))
@@ -1749,21 +1745,25 @@ def test_lowered_boundary_checks_locally_defined_operands(in_region, binding):
         stmts.append(
             ir.IfStmt(
                 ir.ConstInt(1, DataType.BOOL, span),
-                ir.YieldStmt([source], span),
-                ir.YieldStmt([source], span),
+                ir.ControlFlowBody([], [source], span, span),
+                ir.ControlFlowBody([], [source], span, span),
                 [local],
                 span,
             )
         )
     else:
         carry = ir.IterArg("carry", source.type, source, span)
-        loop_body: list[ir.Stmt] = [ir.YieldStmt([carry], span)]
+        loop_body: list[ir.Stmt] = []
         if binding == "loop_arg":
             call = T.aiv_shard(carry, split=1, span=span)
             loop_body.insert(0, ir.AssignStmt(ir.Var("inside", call.type, span), call, span))
         stmts.append(
             ir.WhileStmt(
-                ir.ConstInt(1, DataType.BOOL, span), [carry], ir.SeqStmts(loop_body, span), [local], span
+                ir.ConstInt(1, DataType.BOOL, span),
+                [carry],
+                ir.ControlFlowBody(loop_body, [carry], span),
+                [local],
+                span,
             )
         )
     if binding != "loop_arg":

@@ -51,12 +51,9 @@ def _constant(expr: ir.Expr) -> int:
     return expr.value
 
 
-def _yielded_slot(body: ir.Stmt | None) -> int:
-    """Read a branch's owned trailing yield."""
-    while isinstance(body, ir.SeqStmts):
-        body = body.stmts[-1]
-    assert isinstance(body, ir.YieldStmt) and len(body.value) == 1
-    return _constant(body.value[0])
+def _yielded_slot(body: ir.ControlFlowBody) -> int:
+    assert len(body.yield_values) == 1
+    return _constant(body.yield_values[0])
 
 
 def _assert_reused(program: ir.Program, planner, instruments, *, ordinary: bool = False) -> None:
@@ -330,7 +327,7 @@ def test_conditional_selection_slot_liveness(
             assert all(ref.slot_index_ is None for ref in (current, reset, selected))
             assert _constant(selected.byte_offset_) == 0
             assert _yielded_slot(branches[0].then_body) == _yielded_slot(branches[0].else_body) == 0
-            body = branches[0].else_body if reset_in_else else branches[0].then_body
+            body = (branches[0].else_body if reset_in_else else branches[0].then_body).stmts
             assert isinstance(body, ir.SeqStmts)
             # Sharing storage must leave overwrite synchronization to PTOAS.
             assert not any(

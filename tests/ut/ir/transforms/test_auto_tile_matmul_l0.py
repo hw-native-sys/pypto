@@ -5031,7 +5031,7 @@ def _nested_scalar_carry_program(depth):
     for i in range(depth):
         carries.append(ir.IterArg(f"carry_{i}", scalar, seed if i == 0 else carries[-1], span))
         results.append(ir.Var(f"result_{i}", scalar, span))
-    body: ir.Stmt = ir.YieldStmt([carries[-1]], span)
+    body = ir.ControlFlowBody([], [carries[-1]], span)
     for i in reversed(range(depth)):
         loop = ir.ForStmt(
             ir.Var(f"i_{i}", scalar, span),
@@ -5043,9 +5043,15 @@ def _nested_scalar_carry_program(depth):
             [results[i]],
             span,
         )
-        tail = ir.YieldStmt([results[i]], span) if i else ir.ReturnStmt([], span)
-        body = ir.SeqStmts([loop, tail], span)
-    function = ir.Function("kernel", [seed], [], body, span, type=ir.FunctionType.InCore)
+        body = ir.ControlFlowBody([loop], [results[i]], span)
+    function = ir.Function(
+        "kernel",
+        [seed],
+        [],
+        ir.SeqStmts([*body.stmts.stmts, ir.ReturnStmt([], span)], span),
+        span,
+        type=ir.FunctionType.InCore,
+    )
     return ir.Program([function], "NestedCarry", span)
 
 

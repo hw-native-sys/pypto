@@ -4286,7 +4286,10 @@ class TestFlattenTileNdTo2DBatchMatmulAcc:
         out: list[ir.Call] = []
 
         def walk(n):
-            if n is None:
+            if isinstance(n, ir.ControlFlowBody):
+                walk(n.stmts)
+                for value in n.yield_values:
+                    walk(value)
                 return
 
             # Expressions
@@ -4322,8 +4325,7 @@ class TestFlattenTileNdTo2DBatchMatmulAcc:
             elif isinstance(n, ir.IfStmt):
                 walk(n.condition)
                 walk(n.then_body)
-                if n.else_body is not None:
-                    walk(n.else_body)
+                walk(n.else_body)
             elif isinstance(n, ir.ScopeStmt):
                 walk(n.body)
 
@@ -5628,7 +5630,7 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
         walk(node.body)
 
     def walk_leaf(node) -> None:
-        # AssignStmt / ReturnStmt / YieldStmt / EvalStmt.
+        # assignments, returns, yields and evaluations.
         if isinstance(node, ir.AssignStmt):
             defined.add(node.var.unique_id)
             if isinstance(node.value, ir.Call) and node.value.op.name == _OP_TENSOR_VIEW:
@@ -5642,7 +5644,7 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
                 else:
                     loads.append((node.var, "<expr>"))
             use_expr(node.value)
-        elif isinstance(node, (ir.ReturnStmt, ir.YieldStmt)):
+        elif isinstance(node, ir.ReturnStmt):
             for v in node.value:
                 use_expr(v)
         elif isinstance(node, ir.EvalStmt):
@@ -5651,7 +5653,11 @@ def _collect_def_use(fn) -> tuple[set[int], set[int], list[tuple[ir.Var, str]]]:
     def walk(node) -> None:
         if node is None:
             return
-        if isinstance(node, ir.SeqStmts):
+        if isinstance(node, ir.ControlFlowBody):
+            walk(node.stmts)
+            for value in node.yield_values:
+                use_expr(value)
+        elif isinstance(node, ir.SeqStmts):
             for s in node.stmts:
                 walk(s)
         elif isinstance(node, ir.ScopeStmt):

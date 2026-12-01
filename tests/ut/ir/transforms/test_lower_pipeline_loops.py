@@ -346,7 +346,7 @@ class TestLowerPipelineMechanics:
 
     def test_iter_args_dynamic_cascade_threads_through_every_level(self):
         """Dynamic cascade: every IfStmt carries return_vars matching the iter_arg
-        types, every branch ends with a YieldStmt, and the innermost else yields
+        types, every branch has matching yield values, and the innermost else yields
         the main-loop return_var so ``rem == 0`` is a no-op fall-through."""
 
         @pl.program
@@ -570,7 +570,7 @@ class TestLowerPipelineMechanics:
         cascade is a nested if/else (k = factor-1 .. 1, built innermost-first);
         each branch's tail clones seed iter-arg ``a`` from the main-loop
         return_var ``r_main`` and thread sequentially; every IfStmt carries
-        return_vars and ends with a YieldStmt, and the innermost else yields
+        return_vars and has matching branch yields, and the innermost else yields
         ``r_main`` for the ``rem == 0`` fall-through."""
 
         @pl.program

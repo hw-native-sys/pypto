@@ -255,9 +255,10 @@ body is visited, and loop results follow those canonical carries afterward,
 including the zero-iteration path. Handle counts follow planned allocation
 changes and rollback, keeping optional producer retargeting conservative.
 
-Trailing yields inside transparent `SplitAivScopeStmt` and `RuntimeScopeStmt`
-wrappers are supported. Transfers stay inside the same scope immediately before
-the yield; yields belonging to nested control-flow regions are left unchanged.
+Transfers that use a value defined inside a trailing `SplitAivScopeStmt`
+or `RuntimeScopeStmt` run at the end of that scope, while the source is
+available. The enclosing `ControlFlowBody::yield_values_` names the
+transferred values.
 
 For example, `if flag: yield a; else: yield b` with `a` and `b` still live after
 the branch receives a separate result allocation and one copy in each arm.

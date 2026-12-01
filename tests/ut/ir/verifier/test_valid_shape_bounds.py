@@ -193,7 +193,7 @@ def test_checks_iter_arg_type():
         _const(1),
         _const(1),
         [carry],
-        ir.YieldStmt([initial], _SPAN),
+        ir.ControlFlowBody([], [initial], _SPAN, _SPAN),
         [result],
         _SPAN,
     )

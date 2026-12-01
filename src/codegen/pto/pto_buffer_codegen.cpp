@@ -291,12 +291,17 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     IRVisitor::VisitExpr(expr);
   }
 
+  void VisitControlFlowBody(const ir::ControlFlowBodyPtr& body) override {
+    CheckScalarRegionValues(body->yield_values_, body->yield_span_);
+    IRVisitor::VisitControlFlowBody(body);
+  }
+
   void VisitStmt(const ir::StmtPtr& stmt) override {
     if (!stmt) return;
     CHECK_SPAN(!returned_, stmt->span_) << "Direct Buffer IR codegen requires return to end the function";
     const bool region = As<ir::IfStmt>(stmt) || As<ir::ForStmt>(stmt) || As<ir::WhileStmt>(stmt);
     CHECK_SPAN(region || As<ir::SeqStmts>(stmt) || As<ir::AssignStmt>(stmt) || As<ir::EvalStmt>(stmt) ||
-                   As<ir::YieldStmt>(stmt) || As<ir::ReturnStmt>(stmt),
+                   As<ir::ReturnStmt>(stmt),
                stmt->span_)
         << "Statement '" << stmt->TypeName() << "' is not supported by direct Buffer IR codegen";
     if (auto ret = As<ir::ReturnStmt>(stmt)) {
@@ -323,7 +328,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
       CheckScalarRegionValues(loop->iter_args_, stmt->span_);
       CheckScalarRegionValues(loop->return_vars_, stmt->span_);
     }
-    if (auto yield = As<ir::YieldStmt>(stmt)) CheckScalarRegionValues(yield->value_, stmt->span_);
     if (auto loop = As<ir::ForStmt>(stmt)) {
       CheckScalarRegionValues(loop->iter_args_, stmt->span_);
       CheckScalarRegionValues(loop->return_vars_, stmt->span_);

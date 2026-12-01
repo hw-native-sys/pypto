@@ -54,7 +54,8 @@ class TestForLoops:
         _assert_range(for_stmt, start=0, stop=5, step=1)
         assert len(for_stmt.iter_args) == 2
         assert len(for_stmt.return_vars) == 2
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
     def test_for_loop_with_range_params(self):
         """Test for loop with start, stop, step parameters."""
@@ -91,9 +92,10 @@ class TestForLoops:
 
         outer = _find_for_stmt(nested_loops)
         _assert_range(outer, start=0, stop=3, step=1)
-        _assert_body_kinds(outer.body, ir.ForStmt, ir.YieldStmt)
+        _assert_body_kinds(outer.body, ir.ForStmt)
+        assert len(outer.body.yield_values) == len(outer.return_vars) > 0
 
-        inner = _top_level_stmts(outer.body)[0]
+        inner = _top_level_stmts(outer.body.stmts)[0]
         assert isinstance(inner, ir.ForStmt), "outer loop body must open with the nested loop"
         _assert_range(inner, start=0, stop=2, step=1)
         assert len(inner.iter_args) == 1
@@ -114,7 +116,8 @@ class TestForLoops:
         for_stmt = _find_for_stmt(loop_ops)
         _assert_range(for_stmt, start=0, stop=4, step=1)
         assert len(for_stmt.iter_args) == 1
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
 
 class TestIfStatements:
@@ -144,12 +147,13 @@ class TestIfStatements:
 
         for_stmt = _find_for_stmt(if_in_loop)
         _assert_range(for_stmt, start=0, stop=5, step=1)
-        _assert_body_kinds(for_stmt.body, ir.IfStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.IfStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        if_stmt = _top_level_stmts(for_stmt.body)[0]
+        if_stmt = _top_level_stmts(for_stmt.body.stmts)[0]
         assert isinstance(if_stmt, ir.IfStmt)
         assert isinstance(if_stmt.condition, ir.Eq), "condition `i == 0` must parse to Eq"
-        assert if_stmt.else_body is not None, "else branch must be preserved"
+        assert if_stmt.has_else(), "else branch must be preserved"
         assert len(if_stmt.return_vars) == 1
 
     def test_if_yield_type_annotation_preserved(self):
@@ -227,11 +231,12 @@ class TestComplexControlFlow:
         _assert_range(for_stmt, start=0, stop=10, step=1)
         assert len(for_stmt.iter_args) == 2
         assert len(for_stmt.return_vars) == 2
-        _assert_body_kinds(for_stmt.body, ir.IfStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.IfStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        if_stmt = _top_level_stmts(for_stmt.body)[0]
+        if_stmt = _top_level_stmts(for_stmt.body.stmts)[0]
         assert isinstance(if_stmt, ir.IfStmt)
-        assert if_stmt.else_body is not None
+        assert if_stmt.has_else()
         assert len(if_stmt.return_vars) == 2, "both branches yield two values"
 
     def test_sequential_loops(self):
@@ -514,9 +519,9 @@ def _assert_var_is(expr: ir.Expr, definition: ir.AssignStmt) -> None:
     assert expr is definition.var, f"operand {expr.name_hint!r} is not the Var bound at its definition"
 
 
-def _assert_body_kinds(body: ir.Stmt, *kinds: type) -> None:
+def _assert_body_kinds(body: ir.ControlFlowBody, *kinds: type) -> None:
     """Assert the exact statement kinds making up a loop/branch body, in order."""
-    actual = [type(s) for s in _top_level_stmts(body)]
+    actual = [type(s) for s in body.stmts.stmts]
     assert actual == list(kinds), (
         f"body is {[k.__name__ for k in actual]}, expected {[k.__name__ for k in kinds]}"
     )
@@ -788,12 +793,12 @@ class TestWhileLoops:
         # Outer body: `y = 0`, the nested loop, then `x = x + 1`
         _assert_body_kinds(outer_while.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt)
 
-        inner_while = _top_level_stmts(outer_while.body)[1]
+        inner_while = _top_level_stmts(outer_while.body.stmts)[1]
         assert isinstance(inner_while, ir.WhileStmt)
 
         # Inner condition is exactly `y < 3`
         assert isinstance(inner_while.condition, ir.Lt)
-        _assert_var_is(inner_while.condition.left, _find_binding(outer_while.body, "y"))
+        _assert_var_is(inner_while.condition.left, _find_binding(outer_while.body.stmts, "y"))
         assert isinstance(inner_while.condition.right, ir.ConstInt)
         assert inner_while.condition.right.value == 3
         _assert_body_kinds(inner_while.body, ir.AssignStmt)
@@ -819,14 +824,15 @@ class TestWhileLoops:
         assert len(for_stmt.iter_args) == 1
 
         # For body: `x = 0`, the while loop, `new_sum = ...`, then the yield
-        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt, ir.YieldStmt)
+        _assert_body_kinds(for_stmt.body, ir.AssignStmt, ir.WhileStmt, ir.AssignStmt)
+        assert len(for_stmt.body.yield_values) == len(for_stmt.return_vars) > 0
 
-        while_stmt = _top_level_stmts(for_stmt.body)[1]
+        while_stmt = _top_level_stmts(for_stmt.body.stmts)[1]
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # The while condition closes over the enclosing loop variable: `x < i`
         assert isinstance(while_stmt.condition, ir.Lt)
-        _assert_var_is(while_stmt.condition.left, _find_binding(for_stmt.body, "x"))
+        _assert_var_is(while_stmt.condition.left, _find_binding(for_stmt.body.stmts, "x"))
         assert while_stmt.condition.right is for_stmt.loop_var
         _assert_body_kinds(while_stmt.body, ir.AssignStmt)
 
@@ -853,12 +859,7 @@ class TestWhileLoops:
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # Find for statement inside the while loop body
-        for_stmt = None
-        if isinstance(while_stmt.body, ir.SeqStmts):
-            for stmt in while_stmt.body.stmts:
-                if isinstance(stmt, ir.ForStmt):
-                    for_stmt = stmt
-                    break
+        for_stmt = next((stmt for stmt in while_stmt.body.stmts if isinstance(stmt, ir.ForStmt)), None)
 
         assert for_stmt is not None, "Expected ForStmt in while loop body"
         assert isinstance(for_stmt, ir.ForStmt)
@@ -885,10 +886,7 @@ class TestWhileLoops:
         assert isinstance(while_stmt, ir.WhileStmt)
 
         # Body should contain multiple assignments
-        assert while_stmt.body is not None
-        if isinstance(while_stmt.body, ir.SeqStmts):
-            # Should have at least 2 statements (x = x + 1, y = y * 2)
-            assert len(while_stmt.body.stmts) >= 2
+        assert len(while_stmt.body.stmts.stmts) >= 2
 
 
 class TestBreakContinue:

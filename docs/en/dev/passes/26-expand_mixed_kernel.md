@@ -571,7 +571,7 @@ this pass; no call attributes carry placement. See
 **Which carries count as live**: uses in the loop body, the while condition, or
 post-loop uses of the corresponding result seed liveness. A carry used only by
 the while condition stays live even when its final result is unused. An iter_arg
-read only by the loop's own trailing yield is still live when the slot it feeds
+read only by the loop's `ControlFlowBody::yield_values_` is still live when the slot it feeds
 is live — that is exactly the shape of a multi-entry FIFO, whose entry `N` is
 read nowhere but the yield that rotates it
 into entry `N-1`. Liveness therefore closes over the yield instead of being read

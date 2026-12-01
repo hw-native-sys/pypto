@@ -67,7 +67,7 @@ def _collect_decls(node) -> list[tuple[str, list[tuple[str, int]]]]:
                 walk(s)
         elif isinstance(n, ir.IfStmt):
             walk(n.then_body)
-            if n.else_body is not None:
+            if n.has_else():
                 walk(n.else_body)
         elif getattr(n, "body", None) is not None:
             walk(n.body)

@@ -15,17 +15,15 @@ from pypto.pypto_core import ir
 class _HostAccess(ir.IRVisitor):
     """Conservative alias components, in O(N log N) using union by size."""
 
-    def __init__(self, func: ir.Function) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self.parents: dict[int, int] = {}
         self.sizes: dict[int, int] = {}
         self.host: set[ir.Var] = set()
         self.device: set[ir.Var] = set()
-        self.statement_parents = ir.ParentStmtAnalysis()
-        self.statement_parents.build_map(func)
-        self.yield_owners: dict[ir.Stmt, ir.IfStmt | ir.ForStmt | ir.WhileStmt | None] = {}
         self.predicate: ir.Expr | None = None
         self.in_predicate = False
+        self.regions: list[ir.ForStmt | ir.WhileStmt | ir.IfStmt] = []
 
     def root(self, value: ir.Var) -> int:
         var = value.unique_id
@@ -97,42 +95,37 @@ class _HostAccess(ir.IRVisitor):
             self.in_predicate = previous
 
     def loop(self, op: ir.ForStmt | ir.WhileStmt) -> None:
-        for carry, result in zip(op.iter_args, op.return_vars, strict=True):
+        for carry, result, value in zip(op.iter_args, op.return_vars, op.body.yield_values, strict=True):
+            self.alias(result, value)
             self.alias(carry, carry.initValue)
             self.alias(carry, result)
 
     def visit_for_stmt(self, op: ir.ForStmt) -> None:
         self.loop(op)
-        super().visit_for_stmt(op)
+        self.regions.append(op)
 
     def visit_while_stmt(self, op: ir.WhileStmt) -> None:
         self.loop(op)
-        super().visit_while_stmt(op)
+        self.regions.append(op)
 
-    def yield_owner(self, stmt: ir.Stmt) -> ir.IfStmt | ir.ForStmt | ir.WhileStmt | None:
-        # Reuse lexical parents rather than a recursive callback stack: nanobind
-        # can bypass an active Python handler for nested statements of its kind.
-        # Cache transparent ancestors so total parent walking stays linear.
-        path: list[ir.Stmt] = []
-        parent = self.statement_parents.get_parent(stmt)
-        while parent is not None and not isinstance(parent, (ir.IfStmt, ir.ForStmt, ir.WhileStmt)):
-            if parent in self.yield_owners:
-                parent = self.yield_owners[parent]
-                break
-            path.append(parent)
-            parent = self.statement_parents.get_parent(parent)
-        for ancestor in path:
-            self.yield_owners[ancestor] = parent
-        return parent
-
-    def visit_yield_stmt(self, op: ir.YieldStmt) -> None:
-        owner = self.yield_owner(op)
-        if owner is not None:
-            if isinstance(owner, (ir.ForStmt, ir.WhileStmt)):
-                self.loop(owner)
-            for result, value in zip(owner.return_vars, op.value, strict=True):
+    def visit_if_stmt(self, op: ir.IfStmt) -> None:
+        for branch in (op.then_body, op.else_body):
+            for result, value in zip(op.return_vars, branch.yield_values, strict=True):
                 self.alias(result, value)
-        super().visit_yield_stmt(op)
+        self.regions.append(op)
+
+    def analyze(self, func: ir.Function) -> None:
+        self.visit_stmt(func.body)
+        # Enter each region after its Python handler returns. Nanobind skips
+        # active overrides when a nested statement dispatches to the same handler.
+        while self.regions:
+            op = self.regions.pop()
+            if isinstance(op, ir.ForStmt):
+                super().visit_for_stmt(op)
+            elif isinstance(op, ir.WhileStmt):
+                super().visit_while_stmt(op)
+            else:
+                super().visit_if_stmt(op)
 
 
 def host_tensor_indices(func: ir.Function) -> list[int]:
@@ -141,8 +134,8 @@ def host_tensor_indices(func: ir.Function) -> list[int]:
     Device tasks cannot consume these host views. Reject ambiguous mixed uses
     before dispatch, including aliases and branch/loop-carried descriptors.
     """
-    access = _HostAccess(func)
-    access.visit_stmt(func.body)
+    access = _HostAccess()
+    access.analyze(func)
     host = {access.root(var) for var in access.host}
     device = {access.root(var) for var in access.device}
     if host & device:

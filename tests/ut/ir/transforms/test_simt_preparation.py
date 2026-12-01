@@ -589,10 +589,10 @@ class Before:
     aic = function(after, "kernel_aic")
     statements = ir.flatten_to_stmts(aic.body)
     branch = next(stmt for stmt in statements if isinstance(stmt, ir.IfStmt))
-    assert branch.else_body is not None
-    branch_views: list[tuple[ir.Stmt, ir.Var]] = []
+    assert branch.has_else()
+    branch_views: list[tuple[ir.ControlFlowBody, ir.Var]] = []
     for body, param in ((branch.then_body, aic.params[0]), (branch.else_body, aic.params[1])):
-        definitions = [stmt for stmt in ir.flatten_to_stmts(body) if isinstance(stmt, ir.AssignStmt)]
+        definitions = [stmt for stmt in body.stmts.stmts if isinstance(stmt, ir.AssignStmt)]
         assert len(definitions) == 1
         call = definitions[0].value
         assert isinstance(call, ir.Call)
@@ -608,9 +608,7 @@ class Before:
     )
     slot = next(i for i, value in enumerate(branch.return_vars) if load.args[0] is value)
     for body, view in branch_views:
-        yielded = ir.flatten_to_stmts(body)[-1]
-        assert isinstance(yielded, ir.YieldStmt)
-        assert yielded.value[slot] is view
+        assert body.yield_values[slot] is view
     assert "__FREE_VAR" not in ir.python_print(after)
     ir.verify_structural_bindings(after)
 

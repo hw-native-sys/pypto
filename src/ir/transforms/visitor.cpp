@@ -209,22 +209,17 @@ void IRVisitor::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->condition_, op->span_) << "IfStmt has null condition";
   VisitExpr(op->condition_);
   INTERNAL_CHECK_SPAN(op->then_body_, op->span_) << "IfStmt has null then_body";
-  VisitStmt(op->then_body_);
-  if (op->else_body_.has_value()) {
-    INTERNAL_CHECK_SPAN(*op->else_body_, op->span_) << "IfStmt has null else_body";
-    VisitStmt(*op->else_body_);
-  }
+  VisitControlFlowBody(op->then_body_);
+  VisitControlFlowBody(op->else_body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "IfStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
   }
 }
 
-void IRVisitor::VisitStmt_(const YieldStmtPtr& op) {
-  for (size_t i = 0; i < op->value_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->value_[i], op->span_) << "YieldStmt has null value at index " << i;
-    VisitExpr(op->value_[i]);
-  }
+void IRVisitor::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  VisitStmt(body->stmts_);
+  for (const auto& value : body->yield_values_) VisitExpr(value);
 }
 
 void IRVisitor::VisitStmt_(const ReturnStmtPtr& op) {
@@ -248,7 +243,7 @@ void IRVisitor::VisitStmt_(const ForStmtPtr& op) {
     VisitExpr(op->iter_args_[i]);
   }
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "ForStmt has null body";
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "ForStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
@@ -263,7 +258,7 @@ void IRVisitor::VisitStmt_(const WhileStmtPtr& op) {
     VisitExpr(op->iter_args_[i]);
   }
   INTERNAL_CHECK_SPAN(op->body_, op->span_) << "WhileStmt has null body";
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
     INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "WhileStmt has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);

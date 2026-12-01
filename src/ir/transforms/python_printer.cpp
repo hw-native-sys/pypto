@@ -64,6 +64,9 @@ std::string IRPythonPrinter::Print(const IRNodePtr& node) {
     // Var*/IterArg* sharing a name_hint collapse to one printed identifier.
     BuildVarRenameMap({}, stmt);
     VisitStmt(stmt);
+  } else if (auto body = As<ControlFlowBody>(node)) {
+    BuildVarRenameMap({}, body->stmts_, false, body->yield_values_);
+    PrintControlFlowBody(body, {});
   } else if (auto expr = As<Expr>(node)) {
     VisitExpr(expr);
   } else {
@@ -109,7 +112,7 @@ std::string IRPythonPrinter::PrintSubExpr(const ExprPtr& expr, bool typed_index)
 }
 
 void IRPythonPrinter::BuildVarRenameMap(const std::vector<VarPtr>& params, const StmtPtr& body,
-                                        bool is_function) {
+                                        bool is_function, const std::vector<ExprPtr>& yield_values) {
   // Collect Var/IterArg pointers in DFS pre-order: params, then body defs,
   // then body uses. Defs precede uses so a pointer appearing as both keeps
   // its def-site canonical name; pointers appearing only as uses (e.g. a
@@ -128,6 +131,7 @@ void IRPythonPrinter::BuildVarRenameMap(const std::vector<VarPtr>& params, const
   if (body) {
     var_collectors::VarDefUseCollector body_collector;
     body_collector.VisitStmt(body);
+    for (const auto& value : yield_values) body_collector.VisitExpr(value);
     ordered_refs.insert(ordered_refs.end(), body_collector.var_defs_ordered.begin(),
                         body_collector.var_defs_ordered.end());
     ordered_refs.insert(ordered_refs.end(), body_collector.var_uses_ordered.begin(),
@@ -340,35 +344,10 @@ void IRPythonPrinter::VisitFunction(const FunctionPtr& func) {
       } else {
         for (size_t i = 0; i < seq_stmts->stmts_.size(); ++i) {
           if (ShouldSuppressPlaceholder(seq_stmts->stmts_, i)) continue;
-          // Convert yield to return in function context
-          if (auto yield_stmt = As<YieldStmt>(seq_stmts->stmts_[i])) {
-            stream_ << GetIndent();
-            PrintLeadingComments(yield_stmt);
-            stream_ << "return";
-            if (!yield_stmt->value_.empty()) {
-              stream_ << " ";
-              for (size_t j = 0; j < yield_stmt->value_.size(); ++j) {
-                if (j > 0) stream_ << ", ";
-                VisitExpr(yield_stmt->value_[j]);
-              }
-            }
-          } else {
-            PrintStmtBlock(seq_stmts->stmts_[i]);
-          }
+          PrintStmtBlock(seq_stmts->stmts_[i]);
           if (i < seq_stmts->stmts_.size() - 1) {
             stream_ << "\n";
           }
-        }
-      }
-    } else if (auto yield_stmt = As<YieldStmt>(func->body_)) {
-      stream_ << GetIndent();
-      PrintLeadingComments(yield_stmt);
-      stream_ << "return";
-      if (!yield_stmt->value_.empty()) {
-        stream_ << " ";
-        for (size_t i = 0; i < yield_stmt->value_.size(); ++i) {
-          if (i > 0) stream_ << ", ";
-          VisitExpr(yield_stmt->value_[i]);
         }
       }
     } else {

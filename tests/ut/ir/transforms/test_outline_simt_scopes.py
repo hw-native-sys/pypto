@@ -407,10 +407,8 @@ return dst
 def test_raw_ir_yield_cannot_cross_region_boundary():
     span = ir.Span.unknown()
     one = ir.ConstInt(1, DataType.INDEX, span)
-    region = ir.SimtScopeStmt([one, one, one], ir.YieldStmt([], span), span)
-    kernel = ir.Function("kernel", [], [], region, span, ir.FunctionType.AIV)
-    with pytest.raises((Error, ValueError), match="yield cannot cross"):
-        passes.outline_simt_scopes()(ir.Program([kernel], "YieldEscape", span))
+    with pytest.raises(TypeError):
+        ir.SimtScopeStmt([one, one, one], ir.ControlFlowBody(span), span)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

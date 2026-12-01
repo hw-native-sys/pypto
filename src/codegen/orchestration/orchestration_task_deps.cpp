@@ -270,7 +270,7 @@ std::vector<const Var*> OrchestrationStmtCodegen::CollectCompilerDepArrayBarrier
   for (const auto& return_var : for_stmt->return_vars_) {
     if (return_var) collector.body_defined_vars.insert(return_var.get());
   }
-  collector.VisitStmt(for_stmt->body_);
+  collector.VisitControlFlowBody(for_stmt->body_);
 
   std::vector<const Var*> edges;
   for (const auto& [edge, consumers_per_iter] : collector.consumer_counts) {

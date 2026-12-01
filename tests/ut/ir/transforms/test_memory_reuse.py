@@ -96,27 +96,17 @@ def _assert_if_phi_arms_write_the_phi_buffer(program: ir.Program) -> None:
     the loop-carry writeback -- reads whatever the buffer happened to hold.
     """
 
-    def branch_yield(body: ir.Stmt) -> ir.YieldStmt | None:
-        if isinstance(body, ir.YieldStmt):
-            return body
-        if isinstance(body, ir.SeqStmts):
-            return next((s for s in body.stmts if isinstance(s, ir.YieldStmt)), None)
-        return None
-
     checked = 0
 
     class _ArmChecker(ir.IRVisitor):
         def visit_if_stmt(self, op):  # type: ignore[override]
             nonlocal checked
-            bodies = [op.then_body] + ([] if op.else_body is None else [op.else_body])
+            bodies = [op.then_body, op.else_body]
             for body in bodies:
-                yield_stmt = branch_yield(body)
-                if yield_stmt is None:
-                    continue
                 for i, phi in enumerate(op.return_vars):
-                    if i >= len(yield_stmt.value):
+                    if i >= len(body.yield_values):
                         continue
-                    arm_value = yield_stmt.value[i]
+                    arm_value = body.yield_values[i]
                     phi_type, arm_type = phi.type, arm_value.type
                     if not isinstance(phi_type, ir.TileType) or phi_type.memref is None:
                         continue
@@ -168,13 +158,14 @@ def _assert_carry_yield_lands_in_its_buffer(program: ir.Program) -> None:
         def visit_for_stmt(self, op):  # type: ignore[override]
             nonlocal checked
             body = op.body
-            stmts = body.stmts if isinstance(body, ir.SeqStmts) else [body]
-            yield_stmt = next((s for s in stmts if isinstance(s, ir.YieldStmt)), None)
-            if yield_stmt is not None:
+            if body.yield_values:
                 for i, iter_arg in enumerate(op.iter_args):
-                    if i >= len(yield_stmt.value):
+                    if i >= len(body.yield_values):
                         continue
-                    carry, yielded = _carry_memref(iter_arg.initValue), _carry_memref(yield_stmt.value[i])
+                    carry, yielded = (
+                        _carry_memref(iter_arg.initValue),
+                        _carry_memref(body.yield_values[i]),
+                    )
                     if carry is None or yielded is None:
                         continue
                     assert _same_base_address(carry, yielded), (
@@ -213,8 +204,7 @@ def _count_tile_moves_in_loops(program: ir.Program) -> int:
     class _Counter(ir.IRVisitor):
         def visit_for_stmt(self, op):  # type: ignore[override]
             nonlocal total
-            body = op.body
-            stmts = body.stmts if isinstance(body, ir.SeqStmts) else [body]
+            stmts = op.body.stmts.stmts
             for stmt in stmts:
                 if (
                     isinstance(stmt, ir.AssignStmt)
@@ -250,8 +240,7 @@ def _assert_carry_writebacks_do_not_clobber(program: ir.Program) -> None:
         def visit_for_stmt(self, op):  # type: ignore[override]
             nonlocal checked
             carry_buffers = [m for m in (memref_of(a.initValue) for a in op.iter_args) if m is not None]
-            body = op.body
-            stmts = body.stmts if isinstance(body, ir.SeqStmts) else [body]
+            stmts = op.body.stmts.stmts
             overwritten: list[tuple[str, ir.MemRef]] = []
             for stmt in stmts:
                 if not isinstance(stmt, ir.AssignStmt) or not isinstance(stmt.value, ir.Call):
@@ -2943,7 +2932,7 @@ class TestNestedCarryLifetimeCarrier:
         buffer_name = allocs[0].split(":")[0].strip()
 
         # Every tile in the carry nest lands on it -- including the return vars,
-        # which are YieldStmt results rather than AssignStmt definitions.
+        # which are control-flow results rather than AssignStmt definitions.
         for name in ["init_0", "n", "r_inner", "tail", "r_outer"]:
             decl = next((line for line in printed.splitlines() if line.strip().startswith(f"{name}:")), None)
             assert decl is not None, f"{name} missing from the transformed program"
@@ -5570,9 +5559,9 @@ class Before:
         assert loop.condition.left.same_as(loop.iter_args[0])
         assert isinstance(loop.condition.right, ir.ConstInt) and loop.condition.right.value == 0
         assert not any(isinstance(stmt, ir.ForStmt) for stmt in function.body.stmts)
-        assert isinstance(loop.body, ir.SeqStmts)
+        assert isinstance(loop.body.stmts, ir.SeqStmts)
         inner = next(stmt for stmt in loop.body.stmts if isinstance(stmt, ir.ForStmt))
-        assert isinstance(inner.body, ir.SeqStmts)
+        assert isinstance(inner.body.stmts, ir.SeqStmts)
         assert any(
             isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "replacement"
             for stmt in inner.body.stmts
@@ -6102,11 +6091,11 @@ class TestParallelPlaceholdersInIfThen:
                 for s in stmt.stmts:
                     visit(s)
             elif isinstance(stmt, ir.IfStmt):
-                visit(stmt.then_body)
-                if stmt.else_body is not None:
-                    visit(stmt.else_body)
+                visit(stmt.then_body.stmts)
+                if stmt.has_else():
+                    visit(stmt.else_body.stmts)
             elif isinstance(stmt, ir.ForStmt):
-                visit(stmt.body)
+                visit(stmt.body.stmts)
 
         visit(func.body)
         assert "inner_init_a" in inits, "inner_init_a not found in After IR"
@@ -6471,11 +6460,11 @@ class TestL0CrossShapeReuse:
                 for s in stmt.stmts:
                     visit(s)
             elif isinstance(stmt, ir.IfStmt):
-                visit(stmt.then_body)
-                if stmt.else_body is not None:
-                    visit(stmt.else_body)
+                visit(stmt.then_body.stmts)
+                if stmt.has_else():
+                    visit(stmt.else_body.stmts)
             elif isinstance(stmt, ir.ForStmt):
-                visit(stmt.body)
+                visit(stmt.body.stmts)
 
         visit(func.body)
         for name in ("la", "rb", "lc", "rd"):
@@ -7966,11 +7955,11 @@ class TestCapacityGatedReuse:
                 for s in stmt.stmts:
                     visit(s)
             elif isinstance(stmt, ir.IfStmt):
-                visit(stmt.then_body)
-                if stmt.else_body is not None:
-                    visit(stmt.else_body)
+                visit(stmt.then_body.stmts)
+                if stmt.has_else():
+                    visit(stmt.else_body.stmts)
             elif isinstance(stmt, ir.ForStmt):
-                visit(stmt.body)
+                visit(stmt.body.stmts)
 
         visit(func.body)
         missing = [n for n in names if n not in bases]
@@ -7995,11 +7984,11 @@ class TestCapacityGatedReuse:
                 for child in stmt.stmts:
                     visit(child)
             elif isinstance(stmt, ir.IfStmt):
-                visit(stmt.then_body)
-                if stmt.else_body is not None:
-                    visit(stmt.else_body)
+                visit(stmt.then_body.stmts)
+                if stmt.has_else():
+                    visit(stmt.else_body.stmts)
             elif isinstance(stmt, (ir.ForStmt, ir.WhileStmt)):
-                visit(stmt.body)
+                visit(stmt.body.stmts)
 
         visit(func.body)
         missing = [name for name in names if name not in offsets]

@@ -157,11 +157,6 @@ class TypeChecker : public IRVisitor {
   void RecordError(typecheck::ErrorType type, const std::string& message, const Span& span);
 
   /**
-   * @brief Get the last statement in a statement block (recursive for SeqStmts)
-   */
-  StmtPtr GetLastStmt(const StmtPtr& stmt);
-
-  /**
    * @brief Check strict type equality at a call/control-flow boundary
    */
   void CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, const std::string& context,
@@ -749,18 +744,7 @@ void TypeChecker::ValidateTypeValidShape(const TypePtr& type, const std::string&
   }
 }
 
-StmtPtr TypeChecker::GetLastStmt(const StmtPtr& stmt) {
-  if (!stmt) return nullptr;
 
-  // If it's a SeqStmts, recursively get the last statement
-  if (auto seq = As<SeqStmts>(stmt)) {
-    if (!seq->stmts_.empty()) {
-      return GetLastStmt(seq->stmts_.back());
-    }
-  }
-
-  return stmt;
-}
 
 void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, const std::string& context,
                                     const std::string& desc1, const std::string& desc2, const Span& span) {
@@ -956,13 +940,12 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
 
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
-    StmtPtr last_stmt = GetLastStmt(op->body_);
-    auto yield_stmt = As<YieldStmt>(last_stmt);
+    const auto& yield_stmt = op->body_;
 
     if (yield_stmt) {
       // Check that all three vectors have the same size
       size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->value_.size();
+      size_t num_yield_values = yield_stmt->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
@@ -974,7 +957,7 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
         // Check type consistency for each index
         for (size_t i = 0; i < num_iter_args; ++i) {
           const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->value_[i];
+          const auto& yield_value = yield_stmt->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
@@ -1017,13 +1000,12 @@ void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
 
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
-    StmtPtr last_stmt = GetLastStmt(op->body_);
-    auto yield_stmt = As<YieldStmt>(last_stmt);
+    const auto& yield_stmt = op->body_;
 
     if (yield_stmt) {
       // Check that all three vectors have the same size
       size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->value_.size();
+      size_t num_yield_values = yield_stmt->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
@@ -1035,7 +1017,7 @@ void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
         // Check type consistency for each index
         for (size_t i = 0; i < num_iter_args; ++i) {
           const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->value_[i];
+          const auto& yield_value = yield_stmt->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
@@ -1077,17 +1059,13 @@ void TypeChecker::VisitStmt_(const IfStmtPtr& op) {
   }
 
   // Check type consistency only if return_vars is not empty
-  if (!op->return_vars_.empty() && op->else_body_.has_value()) {
-    StmtPtr then_last = GetLastStmt(op->then_body_);
-    StmtPtr else_last = GetLastStmt(op->else_body_.value());
-
-    auto then_yield = As<YieldStmt>(then_last);
-    auto else_yield = As<YieldStmt>(else_last);
-
+  if (!op->return_vars_.empty() && op->HasElse()) {
+    const auto& then_yield = op->then_body_;
+    const auto& else_yield = op->else_body_;
     if (then_yield && else_yield) {
       // Check type consistency between then yield and else yield
-      size_t num_then_values = then_yield->value_.size();
-      size_t num_else_values = else_yield->value_.size();
+      size_t num_then_values = then_yield->yield_values_.size();
+      size_t num_else_values = else_yield->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_then_values != num_else_values || num_then_values != num_return_vars) {
@@ -1098,8 +1076,8 @@ void TypeChecker::VisitStmt_(const IfStmtPtr& op) {
       } else {
         // Check type consistency for each index
         for (size_t i = 0; i < num_then_values; ++i) {
-          const auto& then_value = then_yield->value_[i];
-          const auto& else_value = else_yield->value_[i];
+          const auto& then_value = then_yield->yield_values_[i];
+          const auto& else_value = else_yield->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!then_value || !else_value || !return_var) continue;

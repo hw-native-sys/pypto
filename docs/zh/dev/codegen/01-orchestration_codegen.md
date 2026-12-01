@@ -49,7 +49,7 @@ IR 访问器，预扫描函数体以收集：
 - **AssignStmt** → 张量操作、函数调用或别名生成
 - **ForStmt** → `for` 循环及迭代参数初始化和 yield 更新
 - **IfStmt** → 每个分支带 `SIMPLER_SCOPE` 的条件块及返回变量处理
-- **YieldStmt** → 循环携带值的变量重赋值
+- **ControlFlowBody::yield_values_** → 循环携带值的变量重赋值
 
 私有头文件 `orchestration_stmt_codegen.h` 声明访问器并统一持有共享状态。
 方法实现在 `src/codegen/orchestration/` 下按职责组织：
@@ -472,7 +472,7 @@ for (int64_t i = 0; i < 4; i += 1) {
 }
 ```
 
-迭代参数在循环前初始化。`YieldStmt` 更新在每次迭代末尾发出。
+迭代参数在循环前初始化。`ControlFlowBody::yield_values_` 更新在每次迭代末尾发出。
 
 `IterArg::initValue_` 通常是一个 SSA `Var`，但任意表达式都是合法的 —— 由常量播种的标量
 循环携带值（循环前的 `acc: pl.Scalar[pl.INT64] = 0`，`Simplify` 会将其传播进循环；或者显式
@@ -525,7 +525,7 @@ if i < n:                       # n 为运行期值，该判断会保留到 code
 上，因此两个分支修改的是同一块存储，合并本身是空操作。原生 C 数组既不能由类型
 声明出来，也不能整体赋值——向 `GetCppType` 索取该类型属于内部错误。
 
-取而代之的是：每个分支的 `YieldStmt` 记录它解析到的后端数组，待两个分支都生成
+取而代之的是：每个分支的 `ControlFlowBody::yield_values_` 记录它解析到的后端数组，待两个分支都生成
 完毕后再把 phi 的 emit 名字绑定到该数组，使 `if` 之后的读取直接落到它：
 
 ```cpp
@@ -699,8 +699,8 @@ yield 或存入数组不得被误判为来自已关闭作用域的生产者。�
 但其底层数组声明于 *外层* 作用域的 array carry 必须在恢复后存活。这就是将
 `manual_scope` 产生的 TaskId loop-carry 进 `Array[TASK_ID]` 的场景（issue #1811）——
 例如从外层 `pl.range` 循环的底层存储穿入的 `pl.parallel` array carry，每次迭代写入
-一个槽位（`carry[n] = prod_tid`）。外层循环的 `YieldStmt` 在 `SIMPLER_SCOPE(MANUAL)`
-块 *之后* 发出并引用该 carry；若将其抹除会丢失被 loop-carry 的 TaskId，并触发
+一个槽位（`carry[n] = prod_tid`）。外层循环的 yield 赋值在末尾的 `SIMPLER_SCOPE(MANUAL)`
+块关闭之前发出并引用该 carry；若将其抹除会丢失被 loop-carry 的 TaskId，并触发
 *scalar yield to array carry* 的 `INTERNAL_CHECK`。因此退出时 codegen 会保留底层存储
 为 enclosing-scope-valid（由不在该作用域 local 集合中的标识符命名）的 array carry，
 仅回退作用域内局部的那些。

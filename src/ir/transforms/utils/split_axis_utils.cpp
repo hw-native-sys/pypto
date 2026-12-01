@@ -1835,18 +1835,10 @@ static StmtPtr ProcessStmt(const StmtPtr& stmt, SplitMode mode, int split_dim,
       tile_vars[for_stmt->iter_args_[i].get()] = info;
     }
     std::vector<VarPtr> new_return_vars = for_stmt->return_vars_;
-    auto flat = std::vector<StmtPtr>();
-    if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(for_stmt->body_)) {
-      flat = seq->stmts_;
-    } else {
-      flat.push_back(for_stmt->body_);
-    }
+    const auto& flat = for_stmt->body_->stmts_->stmts_;
     auto new_body_stmts = ProcessStmtsImpl(flat, mode, split_dim, tile_vars, is_aiv, subblock_idx,
                                            var_replacements, lane_stride, varying_lane_values);
-    StmtPtr new_body = (new_body_stmts.size() == 1)
-                           ? new_body_stmts[0]
-                           : std::make_shared<SeqStmts>(new_body_stmts, for_stmt->span_);
-
+    auto new_body = for_stmt->body_->WithStmts(std::move(new_body_stmts));
     // Propagate tile_vars tracking from iter_args to return_vars.
     // ForStmt return_vars are the loop-exit versions of the corresponding
     // iter_args.  If an iter_arg carries a halved tile, the return_var must
@@ -1861,61 +1853,42 @@ static StmtPtr ProcessStmt(const StmtPtr& stmt, SplitMode mode, int split_dim,
                           lane_args);
     new_return_vars = RepairReturnVars(for_stmt->return_vars_, new_iter_args, tile_vars, var_replacements);
     if (!lane_args.empty()) {
-      new_body = transform_utils::RewriteLastYieldStmt(new_body, [&](const YieldStmtPtr& yield) -> StmtPtr {
-        auto values = yield->value_;
-        for (size_t i = 0; i < lane_args.size(); ++i) {
-          if (!lane_args[i]) continue;
-          const auto info = OperandSplitInfo(values[i], tile_vars, var_replacements);
-          INTERNAL_CHECK(info.has_value()) << "A lane companion requires a partitioned backedge";
-          const auto lane = info->validity_lane ? info->validity_lane : subblock_idx;
-          const auto& tile_exit = new_return_vars[i];
-          auto lane_exit = std::make_shared<Var>(tile_exit->name_hint_ + "_aiv_lane", lane_args[i]->GetType(),
-                                                 tile_exit->span_);
-          // Reuse the initial lane at the exit when the backedge simply
-          // forwards it. In other cases the scalar result selects the lane.
-          const auto& initial_lane = lane_args[i]->initValue_;
-          const ExprPtr exit_lane =
-              lane == lane_args[i] ? (initial_lane == subblock_idx ? nullptr : initial_lane) : lane_exit;
-          tile_vars[tile_exit.get()].validity_lane = exit_lane;
-          tile_vars[for_stmt->return_vars_[i].get()].validity_lane = exit_lane;
-          new_iter_args.push_back(lane_args[i]);
-          new_return_vars.push_back(lane_exit);
-          values.push_back(lane);
-        }
-        if (values.size() == yield->value_.size()) return yield;
-        auto result = MutableCopy(yield);
-        result->value_ = std::move(values);
-        return result;
-      });
+      auto values = new_body->yield_values_;
+      for (size_t i = 0; i < lane_args.size(); ++i) {
+        if (!lane_args[i]) continue;
+        const auto info = OperandSplitInfo(values[i], tile_vars, var_replacements);
+        INTERNAL_CHECK(info.has_value()) << "A lane companion requires a partitioned backedge";
+        const auto lane = info->validity_lane ? info->validity_lane : subblock_idx;
+        const auto& tile_exit = new_return_vars[i];
+        auto lane_exit = std::make_shared<Var>(tile_exit->name_hint_ + "_aiv_lane", lane_args[i]->GetType(),
+                                               tile_exit->span_);
+        // Reuse the initial lane at the exit when the backedge simply
+        // forwards it. In other cases the scalar result selects the lane.
+        const auto& initial_lane = lane_args[i]->initValue_;
+        const ExprPtr exit_lane =
+            lane == lane_args[i] ? (initial_lane == subblock_idx ? nullptr : initial_lane) : lane_exit;
+        tile_vars[tile_exit.get()].validity_lane = exit_lane;
+        tile_vars[for_stmt->return_vars_[i].get()].validity_lane = exit_lane;
+        new_iter_args.push_back(lane_args[i]);
+        new_return_vars.push_back(lane_exit);
+        values.push_back(lane);
+      }
+      new_body = new_body->WithYieldValues(std::move(values));
     }
     return loop_repair::RebuildForStmt(for_stmt, new_iter_args, new_body, new_return_vars);
   }
 
   if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    auto then_flat = std::vector<StmtPtr>();
-    if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(if_stmt->then_body_)) {
-      then_flat = seq->stmts_;
-    } else {
-      then_flat.push_back(if_stmt->then_body_);
-    }
+    const auto& then_flat = if_stmt->then_body_->stmts_->stmts_;
     auto new_then = ProcessStmtsImpl(then_flat, mode, split_dim, tile_vars, is_aiv, subblock_idx,
                                      var_replacements, lane_stride, varying_lane_values);
-    StmtPtr new_then_body =
-        (new_then.size() == 1) ? new_then[0] : std::make_shared<SeqStmts>(new_then, if_stmt->span_);
-
-    std::optional<StmtPtr> new_else;
-    if (const auto& else_body_opt = if_stmt->else_body_; else_body_opt.has_value()) {
-      const StmtPtr& else_body = else_body_opt.value();
-      auto else_flat = std::vector<StmtPtr>();
-      if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(else_body)) {
-        else_flat = seq->stmts_;
-      } else {
-        else_flat.push_back(else_body);
-      }
+    auto new_then_body = if_stmt->then_body_->WithStmts(std::move(new_then));
+    auto new_else = if_stmt->else_body_;
+    if (if_stmt->HasElse()) {
+      const auto& else_flat = new_else->stmts_->stmts_;
       auto new_else_stmts = ProcessStmtsImpl(else_flat, mode, split_dim, tile_vars, is_aiv, subblock_idx,
                                              var_replacements, lane_stride, varying_lane_values);
-      new_else = (new_else_stmts.size() == 1) ? new_else_stmts[0]
-                                              : std::make_shared<SeqStmts>(new_else_stmts, if_stmt->span_);
+      new_else = new_else->WithStmts(std::move(new_else_stmts));
     }
     // Repair the merge the same way the ForStmt arm repairs its carry: a merge
     // variable whose branches both yield a lane-local value is lane-local too.
@@ -2056,10 +2029,10 @@ namespace {
 // pre-halving var (the trailing Substitute rewrites it later), and the halving
 // path registers BOTH the old and the new var in ``tile_vars`` -- so looking the
 // yielded value up there is what tells the two apart.
-std::optional<TileInfo> YieldedTileInfo(const YieldStmtPtr& yield, size_t index,
+std::optional<TileInfo> YieldedTileInfo(const ControlFlowBodyPtr& yield, size_t index,
                                         const std::unordered_map<const Var*, TileInfo>& tile_vars,
                                         const std::unordered_map<const Var*, VarPtr>& var_replacements) {
-  if (!yield || index >= yield->value_.size()) return std::nullopt;
+  if (!yield || index >= yield->yield_values_.size()) return std::nullopt;
   // Through OperandSplitInfo, so an INLINE tuple projection on the backedge is seen
   // for what it is. Matching only Var got this wrong in BOTH directions: a full-width
   // carry fed `pl.yield_(pair[1])` looked like "neither side is lane-local" and was
@@ -2070,7 +2043,7 @@ std::optional<TileInfo> YieldedTileInfo(const YieldStmtPtr& yield, size_t index,
   // An inline CALL (`pl.yield_(pl.tile.add(acc, acc))`) still answers nullopt, which is
   // right: this pass halves statements, so a call inline in a Yield is never halved and
   // the carry mismatch it produces must stay rejected.
-  return OperandSplitInfo(yield->value_[index], tile_vars, var_replacements);
+  return OperandSplitInfo(yield->yield_values_[index], tile_vars, var_replacements);
 }
 
 // The halved TupleType a branch yields at @p index, or nullptr when that position is
@@ -2079,9 +2052,10 @@ std::optional<TileInfo> YieldedTileInfo(const YieldStmtPtr& yield, size_t index,
 // OperandSplitInfo returns facts for individual tiles. A tuple merge also needs
 // its exact replacement type, while container facts carry each element's stride.
 std::shared_ptr<const TupleType> YieldedHalvedTupleType(
-    const YieldStmtPtr& yield, size_t index, const std::unordered_map<const Var*, VarPtr>& var_replacements) {
-  if (!yield || index >= yield->value_.size()) return nullptr;
-  auto value_var = AsVarLike(yield->value_[index]);
+    const ControlFlowBodyPtr& yield, size_t index,
+    const std::unordered_map<const Var*, VarPtr>& var_replacements) {
+  if (!yield || index >= yield->yield_values_.size()) return nullptr;
+  auto value_var = AsVarLike(yield->yield_values_[index]);
   auto it = value_var ? var_replacements.find(value_var.get()) : var_replacements.end();
   if (it == var_replacements.end()) return nullptr;
   return std::dynamic_pointer_cast<const TupleType>(it->second->GetType());
@@ -2110,15 +2084,15 @@ bool SameTileInfo(const TileInfo& a, const TileInfo& b, const ExprPtr& lane_stri
 
 }  // namespace
 
-void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr>& new_iter_args,
+void ValidateCarryBackedge(const ControlFlowBodyPtr& new_body, const std::vector<IterArgPtr>& new_iter_args,
                            const std::unordered_map<const Var*, TileInfo>& tile_vars,
                            const std::unordered_map<const Var*, VarPtr>& var_replacements, const Span& span,
                            const ExprPtr& lane_stride, const std::vector<IterArgPtr>& lane_args) {
   if (new_iter_args.empty()) return;
-  auto yield = transform_utils::GetLastYieldStmt(new_body);
+  auto yield = new_body;
   // A loop that carries state ends in a Yield feeding every slot; anything else
   // is malformed IR the SSA verifier rejects, so there is nothing to compare.
-  if (!yield || yield->value_.size() != new_iter_args.size()) return;
+  if (!yield || yield->yield_values_.size() != new_iter_args.size()) return;
 
   for (size_t i = 0; i < new_iter_args.size(); ++i) {
     // Tuple carries need matching exact types and per-element partition facts;
@@ -2126,9 +2100,9 @@ void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr
     if (auto carried_tuple = std::dynamic_pointer_cast<const TupleType>(new_iter_args[i]->GetType())) {
       auto yielded_tuple = YieldedHalvedTupleType(yield, i, var_replacements);
       const bool agrees = yielded_tuple ? structural_equal(yielded_tuple, carried_tuple)
-                                        : structural_equal(yield->value_[i]->GetType(), carried_tuple);
+                                        : structural_equal(yield->yield_values_[i]->GetType(), carried_tuple);
       auto carry = tile_vars.find(new_iter_args[i].get());
-      auto value_var = AsVarLike(yield->value_[i]);
+      auto value_var = AsVarLike(yield->yield_values_[i]);
       auto yielded_info = value_var ? tile_vars.find(value_var.get()) : tile_vars.end();
       const bool same_partition = carry == tile_vars.end() && yielded_info == tile_vars.end()
                                       ? true
@@ -2153,7 +2127,7 @@ void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr
     if (carry_is_lane_local && yielded.has_value() &&
         SameTileInfo(carry_it->second, *yielded, lane_stride, compare_lane) &&
         structural_equal(new_iter_args[i]->GetType(),
-                         EffectiveOperandType(yield->value_[i], var_replacements))) {
+                         EffectiveOperandType(yield->yield_values_[i], var_replacements))) {
       continue;
     }
 
@@ -2167,8 +2141,8 @@ void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr
     // in the Yield where nothing ever halves it. Saying the carry and the backedge were
     // "derived differently" sends the author looking at the two ends of a carry that is
     // fine; the fix is to bind the value first.
-    if (!AsVarLike(yield->value_[i]) &&
-        !std::dynamic_pointer_cast<const TupleGetItemExpr>(yield->value_[i])) {
+    if (!AsVarLike(yield->yield_values_[i]) &&
+        !std::dynamic_pointer_cast<const TupleGetItemExpr>(yield->yield_values_[i])) {
       CHECK_SPAN(false, span)
           << "LowerAutoVectorSplit: the loop carry '" << new_iter_args[i]->name_hint_
           << "' inside the automatically split vector region is fed an expression computed inline in "
@@ -2178,7 +2152,7 @@ void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr
              "region.";
     }
 
-    auto yielded_var = AsVarLike(yield->value_[i]);
+    auto yielded_var = AsVarLike(yield->yield_values_[i]);
     const std::string yielded_name =
         yielded_var ? " '" + yielded_var->name_hint_ + "'" : std::string(" the yielded value");
     CHECK_SPAN(false, span)
@@ -2197,8 +2171,8 @@ void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr
   }
 }
 
-std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, StmtPtr& new_then_body,
-                                       std::optional<StmtPtr>& new_else_body,
+std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars,
+                                       ControlFlowBodyPtr& new_then_body, ControlFlowBodyPtr& new_else_body,
                                        std::unordered_map<const Var*, TileInfo>& tile_vars,
                                        std::unordered_map<const Var*, VarPtr>& var_replacements,
                                        const ExprPtr& lane_stride, const ExprPtr& subblock_idx,
@@ -2211,12 +2185,12 @@ std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, S
   // Yield for a source-level no-else phi. So both definitions exist by the time
   // this pass runs, and a missing one is a compiler bug rather than a shape to
   // support.
-  INTERNAL_CHECK_SPAN(new_else_body.has_value(), span)
+  INTERNAL_CHECK_SPAN(!new_else_body->IsEmpty(), span)
       << "Internal error: LowerAutoVectorSplit found an IfStmt defining " << new_return_vars.size()
       << " return var(s) with no else branch; SSA requires both branches to define the merge.";
 
-  auto then_yield = transform_utils::GetLastYieldStmt(new_then_body);
-  auto else_yield = transform_utils::GetLastYieldStmt(*new_else_body);
+  auto then_yield = new_then_body;
+  auto else_yield = new_else_body;
   std::vector<VarPtr> merged_lanes;
   std::vector<ExprPtr> then_lanes, else_lanes;
 
@@ -2226,10 +2200,12 @@ std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, S
     auto then_tuple = YieldedHalvedTupleType(then_yield, i, var_replacements);
     auto else_tuple = YieldedHalvedTupleType(else_yield, i, var_replacements);
     if (then_tuple || else_tuple) {
-      auto then_var =
-          then_yield && i < then_yield->value_.size() ? AsVarLike(then_yield->value_[i]) : nullptr;
-      auto else_var =
-          else_yield && i < else_yield->value_.size() ? AsVarLike(else_yield->value_[i]) : nullptr;
+      auto then_var = then_yield && i < then_yield->yield_values_.size()
+                          ? AsVarLike(then_yield->yield_values_[i])
+                          : nullptr;
+      auto else_var = else_yield && i < else_yield->yield_values_.size()
+                          ? AsVarLike(else_yield->yield_values_[i])
+                          : nullptr;
       auto left = then_var ? tile_vars.find(then_var.get()) : tile_vars.end();
       auto right = else_var ? tile_vars.find(else_var.get()) : tile_vars.end();
       const bool same_partition = left == tile_vars.end() && right == tile_vars.end()
@@ -2261,16 +2237,18 @@ std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, S
     auto else_info = YieldedTileInfo(else_yield, i, tile_vars, var_replacements);
 
     if (!then_info.has_value() && !else_info.has_value()) continue;
-    const auto new_type = then_info ? EffectiveOperandType(then_yield->value_[i], var_replacements) : nullptr;
+    const auto new_type =
+        then_info ? EffectiveOperandType(then_yield->yield_values_[i], var_replacements) : nullptr;
     const bool same_info = then_info && else_info && SameTileInfo(*then_info, *else_info, lane_stride);
     // Identical full tile types can merge even if later narrowing needs the
     // branch's selected lane. Return that lane as a real scalar result.
     const bool merge_lane = !same_info && subblock_idx && then_info && else_info &&
                             HasFullSplitExtent(new_type, then_info->split_dim) &&
                             SameTileInfo(*then_info, *else_info, lane_stride, /*compare_lane=*/false);
-    CHECK_SPAN(then_info.has_value() && else_info.has_value() && (same_info || merge_lane) &&
-                   structural_equal(new_type, EffectiveOperandType(else_yield->value_[i], var_replacements)),
-               span)
+    CHECK_SPAN(
+        then_info.has_value() && else_info.has_value() && (same_info || merge_lane) &&
+            structural_equal(new_type, EffectiveOperandType(else_yield->yield_values_[i], var_replacements)),
+        span)
         << "LowerAutoVectorSplit: the branches of an if inside the automatically split vector region "
            "disagree about merge variable '"
         << new_return_vars[i]->name_hint_
@@ -2300,15 +2278,13 @@ std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, S
     }
   }
   if (!merged_lanes.empty()) {
-    auto add_lane_yields = [](const StmtPtr& body, const std::vector<ExprPtr>& lanes) {
-      return transform_utils::RewriteLastYieldStmt(body, [&](const YieldStmtPtr& yield) -> StmtPtr {
-        auto result = MutableCopy(yield);
-        result->value_.insert(result->value_.end(), lanes.begin(), lanes.end());
-        return result;
-      });
+    auto add_lane_yields = [](const ControlFlowBodyPtr& body, const std::vector<ExprPtr>& lanes) {
+      auto values = body->yield_values_;
+      values.insert(values.end(), lanes.begin(), lanes.end());
+      return body->WithYieldValues(std::move(values));
     };
     new_then_body = add_lane_yields(new_then_body, then_lanes);
-    new_else_body = add_lane_yields(*new_else_body, else_lanes);
+    new_else_body = add_lane_yields(new_else_body, else_lanes);
     new_return_vars.insert(new_return_vars.end(), merged_lanes.begin(), merged_lanes.end());
   }
   return new_return_vars;
@@ -2386,11 +2362,8 @@ class VaryingLaneValues : public IRVisitor {
     }
   }
 
-  void LinkYields(const StmtPtr& body, const std::vector<VarPtr>& results) {
-    if (results.empty()) return;
-    const auto yield = transform_utils::GetLastYieldStmt(body);
-    if (!yield || yield->value_.size() != results.size()) return;
-    for (size_t i = 0; i < results.size(); ++i) Link(yield->value_[i], results[i]);
+  void LinkYields(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& results) {
+    for (size_t i = 0; i < results.size(); ++i) Link(body->yield_values_[i], results[i]);
   }
 
   void VisitStmt_(const AssignStmtPtr& stmt) override {
@@ -2404,18 +2377,17 @@ class VaryingLaneValues : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& stmt) override {
     LinkYields(stmt->then_body_, stmt->return_vars_);
-    if (stmt->else_body_) LinkYields(*stmt->else_body_, stmt->return_vars_);
+    LinkYields(stmt->else_body_, stmt->return_vars_);
     IRVisitor::VisitStmt_(stmt);
   }
 
   template <typename LoopPtr>
   void LinkLoop(const LoopPtr& stmt) {
-    const auto yield = transform_utils::GetLastYieldStmt(stmt->body_);
-    if (stmt->iter_args_.size() != stmt->return_vars_.size()) return;
+    const auto& backedge = stmt->body_->yield_values_;
     for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
       const auto& arg = stmt->iter_args_[i];
       Link(arg->initValue_, arg);
-      if (yield && i < yield->value_.size()) Link(yield->value_[i], arg);
+      Link(backedge[i], arg);
       Link(arg, stmt->return_vars_[i]);
     }
   }
@@ -2860,16 +2832,19 @@ ExprPtr MakeNonEmpty(const ExprPtr& extent, const Span& span) {
 /// Run `store` only on a lane whose split-axis extent is non-zero. A zero-row
 /// store is outside pto-isa's contract (see the AssignStmt store arm).
 StmtPtr GuardNonEmptyLane(const StmtPtr& store, const ExprPtr& lane_extent, const Span& span) {
-  return std::make_shared<IfStmt>(MakeNonEmpty(lane_extent, span), store, std::nullopt, std::vector<VarPtr>{},
-                                  span);
+  return std::make_shared<IfStmt>(
+      MakeNonEmpty(lane_extent, span),
+      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{store}, std::vector<ExprPtr>{}, span),
+      std::make_shared<ControlFlowBody>(span), std::vector<VarPtr>{}, span);
 }
 
 /// Recurse into a nested body, preserving its statement kind.
-StmtPtr LocalizeNestedBody(const StmtPtr& body, int split_dim, const Span& span, LocalizeState& state) {
-  if (!body) return body;
-  auto inner = LocalizeStmts(transform_utils::FlattenToStmts(body), split_dim, span, state);
-  if (inner.size() == 1) return inner[0];
-  return std::make_shared<SeqStmts>(inner, body->span_);
+ControlFlowBodyPtr LocalizeNestedBody(const ControlFlowBodyPtr& body, int split_dim, const Span& span,
+                                      LocalizeState& state) {
+  auto inner = LocalizeStmts(body->stmts_->stmts_, split_dim, span, state);
+  auto values = body->yield_values_;
+  for (auto& value : values) value = transform_utils::Substitute(value, state.replacements);
+  return body->WithStmts(std::move(inner))->WithYieldValues(std::move(values));
 }
 
 /// Whether another ``tile.store`` in this body writes THROUGH `var`, i.e. takes
@@ -2894,17 +2869,17 @@ StmtPtr LocalizeNestedBody(const StmtPtr& body, int split_dim, const Span& span,
 void CollectChainedStoreDestinations(const std::vector<StmtPtr>& stmts, std::unordered_set<const Var*>* out) {
   for (const auto& s : stmts) {
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(s)) {
-      CollectChainedStoreDestinations(transform_utils::FlattenToStmts(for_stmt->body_), out);
+      CollectChainedStoreDestinations(for_stmt->body_->stmts_->stmts_, out);
       continue;
     }
     if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(s)) {
-      CollectChainedStoreDestinations(transform_utils::FlattenToStmts(while_stmt->body_), out);
+      CollectChainedStoreDestinations(while_stmt->body_->stmts_->stmts_, out);
       continue;
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(s)) {
-      CollectChainedStoreDestinations(transform_utils::FlattenToStmts(if_stmt->then_body_), out);
-      if (if_stmt->else_body_.has_value()) {
-        CollectChainedStoreDestinations(transform_utils::FlattenToStmts(*if_stmt->else_body_), out);
+      CollectChainedStoreDestinations(if_stmt->then_body_->stmts_->stmts_, out);
+      if (if_stmt->HasElse()) {
+        CollectChainedStoreDestinations(if_stmt->else_body_->stmts_->stmts_, out);
       }
       continue;
     }
@@ -2982,9 +2957,9 @@ std::vector<StmtPtr> LocalizeStmts(const std::vector<StmtPtr>& stmts, int split_
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       auto new_then = LocalizeNestedBody(if_stmt->then_body_, split_dim, span, state);
-      std::optional<StmtPtr> new_else = if_stmt->else_body_;
-      if (if_stmt->else_body_.has_value()) {
-        new_else = LocalizeNestedBody(*if_stmt->else_body_, split_dim, span, state);
+      auto new_else = if_stmt->else_body_;
+      if (if_stmt->HasElse()) {
+        new_else = LocalizeNestedBody(if_stmt->else_body_, split_dim, span, state);
       }
       result.push_back(std::make_shared<IfStmt>(if_stmt->condition_, new_then, new_else,
                                                 if_stmt->return_vars_, if_stmt->span_));

@@ -288,7 +288,7 @@ using VarPtr = std::shared_ptr<const Var>;
  * **Usage Pattern:**
  * 1. Create IterArg with initial value
  * 2. Use in ForStmt's iter_args list
- * 3. Update via YieldStmt in loop body
+ * 3. Update via the loop body’s yield values
  * 4. Capture final value in ForStmt's return_vars
  *
  * @example

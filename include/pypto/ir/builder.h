@@ -34,6 +34,7 @@ namespace ir {
 
 // Forward declarations
 class BuildContext;
+struct BodyYield;
 class FunctionContext;
 class ForLoopContext;
 class IfStmtContext;
@@ -369,6 +370,7 @@ class IRBuilder {
    * @throws RuntimeError if not inside a valid context for emitting statements
    */
   void Emit(const StmtPtr& stmt);
+  void SetYield(std::vector<ExprPtr> values, const Span& span);
 
   /**
    * @brief Push leading comments onto the pending stack.
@@ -566,6 +568,8 @@ class IRBuilder {
   [[nodiscard]] std::vector<TypePtr> GetFunctionReturnTypes(const GlobalVarPtr& gvar) const;
 
  private:
+  BodyYield* EnclosingYield() const;
+  void CheckBeforeStatement(const Span& span) const;
   std::vector<std::unique_ptr<BuildContext>> context_stack_;
 
   // Stack of pending leading-comment entries. The parser pushes one entry
@@ -682,10 +686,22 @@ class FunctionContext : public BuildContext {
 };
 
 /**
- * @brief Context for building a for loop
+ * @brief Pending result operands for one loop body or if arm.
  */
+struct BodyYield {
+  std::vector<ExprPtr> yield_values_;
+  std::optional<Span> yield_span_;
+  bool has_yield_ = false;  // Includes an explicitly empty yield.
+
+  ControlFlowBodyPtr Build(const std::vector<StmtPtr>& stmts, const Span& span) const {
+    return std::make_shared<ControlFlowBody>(stmts, yield_values_, span,
+                                             yield_span_.value_or(Span::unknown()));
+  }
+};
+
 class ForLoopContext : public BuildContext {
  public:
+  BodyYield yield_;
   ForLoopContext(VarPtr loop_var, ExprPtr start, ExprPtr stop, ExprPtr step, Span span,
                  ForKind kind = ForKind::Sequential, std::vector<std::pair<std::string, std::any>> attrs = {},
                  HardwareLoopPolicy policy = HardwareLoopPolicy::Auto)
@@ -729,6 +745,7 @@ class ForLoopContext : public BuildContext {
  */
 class WhileLoopContext : public BuildContext {
  public:
+  BodyYield yield_;
   WhileLoopContext(ExprPtr condition, Span span)
       : BuildContext(Type::WHILE_LOOP, std::move(span)), condition_(std::move(condition)) {}
 
@@ -752,6 +769,7 @@ class WhileLoopContext : public BuildContext {
  */
 class IfStmtContext : public BuildContext {
  public:
+  BodyYield then_yield_, else_yield_;
   IfStmtContext(ExprPtr condition, Span span)
       : BuildContext(Type::IF_STMT, std::move(span)), condition_(std::move(condition)) {}
 

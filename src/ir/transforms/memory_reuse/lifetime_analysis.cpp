@@ -176,7 +176,11 @@ class LifetimeAnalyzer : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override { CollectUsesFromValues(op->value_); }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    CollectUsesFromValues(op->yield_values_);
+  }
 
   void VisitStmt_(const ReturnStmtPtr& op) override { CollectUsesFromValues(op->value_); }
 
@@ -188,13 +192,13 @@ class LifetimeAnalyzer : public IRVisitor {
     // Visit then body first, else body second (sequential ordering), recording
     // each branch's order range so we can tell branch-local yield-sources apart.
     int then_start = current_order_;
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     int then_end = current_order_ - 1;
     int else_start = -1;
     int else_end = -1;
-    if (op->else_body_.has_value()) {
+    if (op->HasElse()) {
       else_start = current_order_;
-      VisitStmt(*op->else_body_);
+      VisitControlFlowBody(op->else_body_);
       else_end = current_order_ - 1;
       // Swapping the arms shifts each then point by the else length and each
       // else point back by the then length. Range updates compose for nested
@@ -225,9 +229,8 @@ class LifetimeAnalyzer : public IRVisitor {
     // interference check.  Ids are *per return slot* (not a transitive union): a
     // source shared across slots joins several families without merging them, so
     // two distinct phi results are never exempted.
-    auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-    auto else_yield =
-        op->else_body_.has_value() ? transform_utils::GetLastYieldStmt(*op->else_body_) : nullptr;
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
     auto branch_local = [this](const VarPtr& v, int start, int end) {
       if (start < 0) return false;
       auto it = var_def_order_.find(v);
@@ -260,11 +263,11 @@ class LifetimeAnalyzer : public IRVisitor {
       auto add_source = [&](const ExprPtr& val, int start, int end) {
         if (auto src = AsVarLike(val)) add_source_var(src, start, end);
       };
-      if (then_yield && i < then_yield->value_.size()) {
-        add_source(then_yield->value_[i], then_start, then_end);
+      if (then_yield && i < then_yield->yield_values_.size()) {
+        add_source(then_yield->yield_values_[i], then_start, then_end);
       }
-      if (else_yield && i < else_yield->value_.size()) {
-        add_source(else_yield->value_[i], else_start, else_end);
+      if (else_yield && i < else_yield->yield_values_.size()) {
+        add_source(else_yield->yield_values_[i], else_start, else_end);
       }
       if (!local_sources.empty()) {
         var_family_ids_[rv.get()].insert(family_id);
@@ -330,14 +333,14 @@ class LifetimeAnalyzer : public IRVisitor {
     }
   }
 
-  void ProcessLoopBody(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body) {
+  void ProcessLoopBody(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body) {
     for (const auto& iter_arg : iter_args) {
       if (iter_arg->initValue_) {
         CollectUsesFromExpr(iter_arg->initValue_, current_order_);
       }
     }
     int loop_start = current_order_;
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     int loop_end = current_order_ - 1;
     loop_scopes_.push_back({loop_start, loop_end});
   }

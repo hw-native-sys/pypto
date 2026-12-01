@@ -66,11 +66,11 @@ def _tile_ranges(program) -> dict[str, tuple[int, int]]:
         elif isinstance(stmt, ir.AssignStmt):
             record(stmt.var)
         elif isinstance(stmt, (ir.ForStmt, ir.WhileStmt)):
-            visit(stmt.body)
+            visit(stmt.body.stmts)
         elif isinstance(stmt, ir.IfStmt):
-            visit(stmt.then_body)
-            if stmt.else_body is not None:
-                visit(stmt.else_body)
+            visit(stmt.then_body.stmts)
+            if stmt.has_else():
+                visit(stmt.else_body.stmts)
 
     for param in function.params:
         record(param)

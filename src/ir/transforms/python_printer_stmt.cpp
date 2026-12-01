@@ -131,25 +131,15 @@ void IRPythonPrinter::VisitStmt_(const IfStmtPtr& op) {
   stream_ << ":\n";
 
   IncreaseIndent();
-  VisitStmtBody(op->then_body_, op->return_vars_);
+  PrintControlFlowBody(op->then_body_, op->return_vars_);
   DecreaseIndent();
 
-  if (op->else_body_.has_value()) {
+  if (op->HasElse()) {
     stream_ << "\n" << GetIndent() << "else:\n";
     IncreaseIndent();
-    VisitStmtBody(*op->else_body_, op->return_vars_);
+    PrintControlFlowBody(op->else_body_, op->return_vars_);
     DecreaseIndent();
   }
-}
-
-void IRPythonPrinter::VisitStmt_(const YieldStmtPtr& op) {
-  // Note: In function context, this will be changed to "return" by VisitFunction
-  stream_ << prefix_ << ".yield_(";
-  for (size_t i = 0; i < op->value_.size(); ++i) {
-    if (i > 0) stream_ << ", ";
-    VisitExpr(op->value_[i]);
-  }
-  stream_ << ")";
 }
 
 void IRPythonPrinter::VisitStmt_(const ReturnStmtPtr& op) {
@@ -298,7 +288,7 @@ void IRPythonPrinter::VisitStmt_(const ForStmtPtr& op) {
   stream_ << "):\n";
 
   IncreaseIndent();
-  VisitStmtBody(op->body_, op->return_vars_);
+  PrintControlFlowBody(op->body_, op->return_vars_);
   DecreaseIndent();
 }
 
@@ -311,7 +301,7 @@ void IRPythonPrinter::VisitStmt_(const WhileStmtPtr& op) {
     stream_ << ":\n";
 
     IncreaseIndent();
-    VisitStmtBody(op->body_, op->return_vars_);
+    PrintControlFlowBody(op->body_, op->return_vars_);
     DecreaseIndent();
   } else {
     // SSA-style while with iter_args - print as explicit DSL syntax
@@ -342,7 +332,7 @@ void IRPythonPrinter::VisitStmt_(const WhileStmtPtr& op) {
     VisitExpr(op->condition_);
     stream_ << ")\n";
 
-    VisitStmtBody(op->body_, op->return_vars_);
+    PrintControlFlowBody(op->body_, op->return_vars_);
     DecreaseIndent();
   }
 }
@@ -745,8 +735,7 @@ void IRPythonPrinter::VisitStmt_(const SpmdScopeStmtPtr& op) {
 
 void IRPythonPrinter::VisitStmt_(const SplitAivScopeStmtPtr& op) { PrintSplitAivScope(op); }
 
-void IRPythonPrinter::PrintSplitAivScope(const SplitAivScopeStmtPtr& op,
-                                         const std::vector<VarPtr>& return_vars) {
+void IRPythonPrinter::PrintSplitAivScope(const SplitAivScopeStmtPtr& op) {
   // Round-trips as `for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.X): <body>`.
   // The region body begins with `aiv_id = tile.get_subblock_idx()`; that binding
   // is materialized as the loop variable and skipped in the body.
@@ -768,9 +757,9 @@ void IRPythonPrinter::PrintSplitAivScope(const SplitAivScopeStmtPtr& op,
     auto first_stmt = body_seq->stmts_.begin();
     if (has_idx_binding) ++first_stmt;
     std::vector<StmtPtr> stmts(first_stmt, body_seq->stmts_.end());
-    VisitStmtBody(SeqStmts::Flatten(std::move(stmts), body_seq->span_), return_vars);
+    VisitStmtBody(SeqStmts::Flatten(std::move(stmts), body_seq->span_));
   } else if (!body_seq && !has_idx_binding) {
-    VisitStmtBody(op->body_, return_vars);
+    VisitStmtBody(op->body_);
   } else {
     stream_ << GetIndent() << "pass\n";
   }
@@ -965,15 +954,30 @@ void IRPythonPrinter::PrintYieldAssignmentVars(const std::vector<VarPtr>& return
   }
 }
 
-void IRPythonPrinter::PrintYieldWithResults(const YieldStmtPtr& yield_stmt,
-                                            const std::vector<VarPtr>& return_vars) {
+void IRPythonPrinter::PrintControlFlowBody(const ControlFlowBodyPtr& body,
+                                           const std::vector<VarPtr>& return_vars) {
+  bool printed = false;
+  const auto& stmts = body->stmts_->stmts_;
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    if (ShouldSuppressPlaceholder(stmts, i)) continue;
+    if (printed) stream_ << "\n";
+    PrintStmtBlock(stmts[i]);
+    printed = true;
+  }
+  if (body->yield_values_.empty()) {
+    if (!printed) stream_ << GetIndent() << "pass";
+    return;
+  }
+  if (printed) stream_ << "\n";
   stream_ << GetIndent();
-  PrintLeadingComments(yield_stmt);
-  PrintYieldAssignmentVars(return_vars);
-  stream_ << " = " << prefix_ << (return_vars.size() > 1 ? "._dump.yield_(" : ".yield_(");
-  for (size_t i = 0; i < yield_stmt->value_.size(); ++i) {
+  if (!return_vars.empty()) {
+    PrintYieldAssignmentVars(return_vars);
+    stream_ << " = ";
+  }
+  stream_ << prefix_ << (return_vars.size() > 1 ? "._dump.yield_(" : ".yield_(");
+  for (size_t i = 0; i < body->yield_values_.size(); ++i) {
     if (i > 0) stream_ << ", ";
-    VisitExpr(yield_stmt->value_[i]);
+    VisitExpr(body->yield_values_[i]);
   }
   if (return_vars.size() > 1) {
     stream_ << ", types=[";
@@ -986,61 +990,9 @@ void IRPythonPrinter::PrintYieldWithResults(const YieldStmtPtr& yield_stmt,
   stream_ << ")";
 }
 
-void IRPythonPrinter::VisitStmtBody(const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
-  // A single-statement SeqStmts is a transparent wrapper (e.g. a user-written
-  // `with pl.auto_scope():` body before NormalizeStmtStructure collapses it).
-  // Unwrap it first so a transparent scope reaches its branch below with
-  // return_vars intact — otherwise a trailing return-var yield inside the scope
-  // would lose its `var = pl.yield_(...)` assignment LHS.
-  if (auto seq = As<SeqStmts>(body); seq && seq->stmts_.size() == 1) {
-    VisitStmtBody(seq->stmts_[0], return_vars);
-    return;
-  }
-  // Helper to visit statement body and wrap YieldStmt with assignment if needed
-  if (auto yield_stmt = As<YieldStmt>(body)) {
-    // If parent has return_vars, wrap yield as assignment
-    if (!yield_stmt->value_.empty() && !return_vars.empty()) {
-      PrintYieldWithResults(yield_stmt, return_vars);
-    } else {
-      stream_ << GetIndent();
-      PrintLeadingComments(yield_stmt);
-      VisitStmt(yield_stmt);
-    }
-  } else if (auto seq_stmts = As<SeqStmts>(body)) {
-    // Process each statement in sequence
-    if (seq_stmts->stmts_.empty()) {
-      stream_ << GetIndent() << "pass";
-      return;
-    }
-    for (size_t i = 0; i < seq_stmts->stmts_.size(); ++i) {
-      if (ShouldSuppressPlaceholder(seq_stmts->stmts_, i)) continue;
-      auto stmt = seq_stmts->stmts_[i];
-
-      // Only the trailing spine can yield this owner's results. Forward them
-      // through a trailing sequence/runtime/split wrapper as well as a yield.
-      bool is_last = (i == seq_stmts->stmts_.size() - 1);
-      if (is_last) {
-        VisitStmtBody(stmt, return_vars);
-      } else {
-        PrintStmtBlock(stmt);
-      }
-
-      if (i < seq_stmts->stmts_.size() - 1) {
-        stream_ << "\n";
-      }
-    }
-  } else if (auto rscope = As<RuntimeScopeStmt>(body)) {
-    // Both runtime modes share the enclosing control flow's result bindings.
-    stream_ << GetIndent();
-    PrintLeadingComments(rscope);
-    PrintRuntimeScopeHeader(rscope->manual_, rscope->name_hint_);
-    IncreaseIndent();
-    VisitStmtBody(rscope->body_, return_vars);
-    DecreaseIndent();
-  } else if (auto split = As<SplitAivScopeStmt>(body)) {
-    stream_ << GetIndent();
-    PrintLeadingComments(split);
-    PrintSplitAivScope(split, return_vars);
+void IRPythonPrinter::VisitStmtBody(const StmtPtr& body) {
+  if (auto seq = As<SeqStmts>(body); seq && seq->stmts_.empty()) {
+    stream_ << GetIndent() << "pass";
   } else {
     PrintStmtBlock(body);
   }

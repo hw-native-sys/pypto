@@ -61,7 +61,7 @@ The `run_verifier()` utility creates a standalone `Pass` for ad-hoc use in custo
 
 | Rule Name | IRProperty | Purpose |
 | --------- | ---------- | ------- |
-| **SSAVerify** | SSAForm | No multiple assignment, no name shadowing, no missing yield, scope violations, cardinality checks |
+| **SSAVerify** | SSAForm | Checks multiple assignments, name shadowing and out-of-scope uses, including yield operands |
 | **SimtValid** | SimtValid | Checks canonical SIMT helper signatures, borrowed storage accesses, launch domains and InOut result mappings. See [scalar SIMT IR](../ir/11-simt.md). |
 | **SimtOutputsMaterialized** | SimtOutputsMaterialized | Each writable Tile uses a dedicated initialized SIMT output seed. |
 | **SimtSpecialized** | SimtSpecialized | Each launched helper has derived resources matching its block dimensions and target. |
@@ -372,11 +372,8 @@ buffer lifetime verifiers remain separate obligations.
 | ---------- | ---- | ----------- |
 | 1 | `MULTIPLE_ASSIGNMENT` | Variable assigned more than once in the same scope |
 | 2 | `NAME_SHADOWING` | Variable name shadows an outer scope variable |
-| 3 | `MISSING_YIELD` | ForStmt or IfStmt missing required YieldStmt |
 | 4 | `ITER_ARGS_RETURN_VARS_MISMATCH` | iter_args count != return_vars count in ForStmt/WhileStmt |
-| 5 | `YIELD_COUNT_MISMATCH` | YieldStmt value count != iter_args/return_vars count |
 | 6 | `SCOPE_VIOLATION` | Variable used outside its defining scope |
-| 7 | `MISPLACED_YIELD` | YieldStmt appears before the trailing position in its scope |
 
 ### TypeCheck
 

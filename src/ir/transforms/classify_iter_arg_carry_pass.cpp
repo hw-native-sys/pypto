@@ -315,13 +315,9 @@ int64_t ResolveArrayCarrySize(const ForStmtPtr& for_stmt, size_t idx) {
     return transform_utils::EvalConstTripCount(for_stmt).value_or(0);
   }
   if (for_stmt->kind_ != ForKind::Sequential) return 0;
-  auto yield = transform_utils::GetLastYieldStmt(transform_utils::UnwrapAutoScope(for_stmt->body_));
-  if (!yield || idx >= yield->value_.size()) return 0;
-  auto yield_var = AsVarLike(yield->value_[idx]);
+  auto yield_var = AsVarLike(for_stmt->body_->yield_values_[idx]);
   if (!yield_var) return 0;
-  // Search the raw body (not unwrapped): FindForStmtByReturnVar is a visitor
-  // that descends through RuntimeScopeStmt nodes, unlike GetLastYieldStmt.
-  auto inner = FindForStmtByReturnVar(for_stmt->body_, yield_var.get());
+  auto inner = FindForStmtByReturnVar(for_stmt->body_->stmts_, yield_var.get());
   if (!inner) return 0;
   for (size_t j = 0; j < inner->return_vars_.size(); ++j) {
     if (inner->return_vars_[j].get() == yield_var.get()) return ResolveArrayCarrySize(inner, j);
@@ -336,19 +332,13 @@ std::vector<IterArgCarryPlan> AnalyzeCarries(const ForStmtPtr& for_stmt, const P
                                              int manual_scope_depth) {
   std::vector<IterArgCarryPlan> plans(for_stmt->iter_args_.size());
 
-  auto yield = transform_utils::GetLastYieldStmt(transform_utils::UnwrapAutoScope(for_stmt->body_));
-  if (yield) {
-    INTERNAL_CHECK_SPAN(yield->value_.size() == for_stmt->iter_args_.size(), for_stmt->span_)
-        << "Internal error: ForStmt yield/iter_args size mismatch";
-
-    AliasForest aliases(for_stmt, CollectBodyAliases(for_stmt->body_), program);
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
-      auto yield_var = AsVarLike(yield->value_[i]);
-      plans[i].is_rebind = !yield_var || !aliases.InClassOf(yield_var.get(), for_stmt->iter_args_[i].get());
-      // A TaskId carry is never a trivial alias: the runtime hands back a fresh
-      // TaskId per iteration, so it always needs a materialised carry.
-      if (IsTaskIdScalar(for_stmt->iter_args_[i])) plans[i].is_rebind = true;
-    }
+  AliasForest aliases(for_stmt, CollectBodyAliases(for_stmt->body_->stmts_), program);
+  for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+    auto yield_var = AsVarLike(for_stmt->body_->yield_values_[i]);
+    plans[i].is_rebind = !yield_var || !aliases.InClassOf(yield_var.get(), for_stmt->iter_args_[i].get());
+    // A TaskId carry is never a trivial alias: the runtime hands back a fresh
+    // TaskId per iteration, so it always needs a materialised carry.
+    if (IsTaskIdScalar(for_stmt->iter_args_[i])) plans[i].is_rebind = true;
   }
 
   if (manual_scope_depth > 0) {

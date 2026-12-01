@@ -441,7 +441,13 @@ def test_barrier_rejects_unstructured_exits(exit_kind):
     }
     # Canonical IR must reject bypassing a later barrier too, even when the
     # public scope parser was not involved in constructing the helper.
-    branch = ir.IfStmt(ir.ConstBool(True, SPAN), exits[exit_kind], None, [], SPAN)
+    branch = ir.IfStmt(
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([exits[exit_kind]], [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
+    )
     helper = ir.Function(
         "barrier",
         [],

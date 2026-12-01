@@ -744,10 +744,10 @@ result = ir.Var("result", ir.ScalarType(dtype), span)
 zero = ir.ConstInt(0, dtype, span)
 
 condition = ir.Ge(x, zero, dtype, span)
-then_assign = ir.AssignStmt(result, x, span)
-else_assign = ir.AssignStmt(result, ir.Neg(x, dtype, span), span)
+then_body = ir.ControlFlowBody([], [x], span)
+else_body = ir.ControlFlowBody([], [ir.Neg(x, dtype, span)], span)
 
-abs_stmt = ir.IfStmt(condition, then_assign, else_assign, [result], span)
+abs_stmt = ir.IfStmt(condition, then_body, else_body, [result], span)
 ```
 
 ### Example 3: Loop with Accumulation
@@ -763,10 +763,10 @@ one = ir.ConstInt(1, dtype, span)
 
 sum_iter = ir.IterArg("sum", ir.ScalarType(dtype), zero, span)
 add_expr = ir.Add(sum_iter, i, dtype, span)
-yield_stmt = ir.YieldStmt([add_expr], span)
+body = ir.ControlFlowBody([], [add_expr], span)
 sum_final = ir.Var("sum_final", ir.ScalarType(dtype), span)
 
-loop = ir.ForStmt(i, zero, n, one, [sum_iter], yield_stmt, [sum_final], span)
+loop = ir.ForStmt(i, zero, n, one, [sum_iter], body, [sum_final], span)
 ```
 
 ### Example 4: Function with Operator Calls

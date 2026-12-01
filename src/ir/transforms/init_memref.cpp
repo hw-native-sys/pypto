@@ -174,22 +174,19 @@ class TupleResultStorage {
     fields_[result.get()] = std::move(fields);
   }
 
-  void JoinBranches(const IfStmtPtr& branch, const YieldStmtPtr& lhs, const YieldStmtPtr& rhs) {
-    if (!lhs || !rhs) return;
-    for (size_t i = 0; i < branch->return_vars_.size() && i < lhs->value_.size() && i < rhs->value_.size();
-         ++i) {
+  void JoinBranches(const IfStmtPtr& branch) {
+    for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
       if (As<TupleType>(branch->return_vars_[i]->GetType())) {
-        Join(branch->return_vars_[i], lhs->value_[i], rhs->value_[i]);
+        Join(branch->return_vars_[i], branch->then_body_->yield_values_[i],
+             branch->else_body_->yield_values_[i]);
       }
     }
   }
 
   void JoinLoop(const std::vector<VarPtr>& results, const std::vector<IterArgPtr>& carries,
-                const StmtPtr& body) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
-    if (!yield) return;
-    for (size_t i = 0; i < results.size() && i < carries.size() && i < yield->value_.size(); ++i) {
-      if (As<TupleType>(results[i]->GetType())) Join(results[i], carries[i], yield->value_[i]);
+                const ControlFlowBodyPtr& body) {
+    for (size_t i = 0; i < results.size(); ++i) {
+      if (As<TupleType>(results[i]->GetType())) Join(results[i], carries[i], body->yield_values_[i]);
     }
   }
 
@@ -1259,7 +1256,7 @@ class InitMemRefMutator : public IRMutator {
     }
 
     // Step 3: Visit body
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
 
     // Clean up IterArg remappings
     for (const auto& old_iter_arg : op->iter_args_) {
@@ -1332,16 +1329,13 @@ class InitMemRefMutator : public IRMutator {
     auto new_if = As<IfStmt>(result);
     if (!new_if || new_if->return_vars_.empty()) return result;
 
-    auto then_yield = FindYieldStmt(new_if->then_body_);
-    auto else_yield = new_if->else_body_.has_value() ? FindYieldStmt(new_if->else_body_.value()) : nullptr;
-    tuple_results_.JoinBranches(new_if, then_yield, else_yield);
-    if (!then_yield && !else_yield) return result;
+    auto then_yield = new_if->then_body_;
+    auto else_yield = new_if->else_body_;
+    tuple_results_.JoinBranches(new_if);
 
     auto get_yield_var = [&](size_t i) -> VarPtr {
-      auto then_var =
-          then_yield && i < then_yield->value_.size() ? AsVarLike(then_yield->value_[i]) : nullptr;
-      auto else_var =
-          else_yield && i < else_yield->value_.size() ? AsVarLike(else_yield->value_[i]) : nullptr;
+      auto then_var = AsVarLike(then_yield->yield_values_[i]);
+      auto else_var = AsVarLike(else_yield->yield_values_[i]);
       // A GM phi aliases its source descriptor only when both paths yield
       // that storage. PTO checks the corresponding descriptor SSA at emission.
       if (AsTensorTypeLike(new_if->return_vars_[i]->GetType()) &&
@@ -1598,14 +1592,14 @@ class HasMemRefsVerifier : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    auto then_yield = FindYieldStmt(op->then_body_);
-    auto else_yield = op->else_body_ ? FindYieldStmt(*op->else_body_) : nullptr;
-    if (!then_yield || !else_yield) return;
-    tuple_results_.JoinBranches(op, then_yield, else_yield);
-    for (size_t i = 0;
-         i < op->return_vars_.size() && i < then_yield->value_.size() && i < else_yield->value_.size(); ++i) {
-      if (borrowed_.Find(then_yield->value_[i]) == borrowed_.Find(else_yield->value_[i])) {
-        TrackBufferLessAlias(op->return_vars_[i], then_yield->value_[i]);
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
+    tuple_results_.JoinBranches(op);
+    for (size_t i = 0; i < op->return_vars_.size() && i < then_yield->yield_values_.size() &&
+                       i < else_yield->yield_values_.size();
+         ++i) {
+      if (borrowed_.Find(then_yield->yield_values_[i]) == borrowed_.Find(else_yield->yield_values_[i])) {
+        TrackBufferLessAlias(op->return_vars_[i], then_yield->yield_values_[i]);
       }
     }
   }

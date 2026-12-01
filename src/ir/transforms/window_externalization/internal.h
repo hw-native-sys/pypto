@@ -198,6 +198,10 @@ StmtPtr LocalizeWindowWrites(const StmtPtr& body,
                              const std::unordered_map<const Var*, OutputRewriteInfo>& out_info_by_var,
                              const std::unordered_map<const Var*, ExprPtr>& new_out_vars,
                              WindowRewriteContext& rewrite_context);
+
+ControlFlowBodyPtr LocalizeWindowWrites(
+    const ControlFlowBodyPtr& body, const std::unordered_map<const Var*, OutputRewriteInfo>& out_info_by_var,
+    const std::unordered_map<const Var*, ExprPtr>& new_out_vars, WindowRewriteContext& rewrite_context);
 StmtPtr LocalizeWindowReads(const StmtPtr& body,
                             const std::unordered_map<const Var*, InputRewriteInfo>& in_info_by_var,
                             WindowRewriteContext& rewrite_context);

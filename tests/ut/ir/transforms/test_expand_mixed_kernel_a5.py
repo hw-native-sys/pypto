@@ -583,7 +583,7 @@ def test_nested_mixed_pipe_options_override_existing_false_attributes():
         (branch,) = (stmt for stmt in _flatten_top_level_stmts(function.body) if isinstance(stmt, ir.IfStmt))
         (buffer,) = (
             stmt.value
-            for stmt in _flatten_top_level_stmts(branch.then_body)
+            for stmt in branch.then_body.stmts.stmts
             if isinstance(stmt, ir.AssignStmt)
             and isinstance(stmt.value, ir.Call)
             and _get_stmt_op_name(stmt) in _AUTO_PIPE_SETUP_OPS
@@ -780,12 +780,18 @@ def _make_stmt_body(stmts, span):
     return ir.SeqStmts(stmts, span)
 
 
+def _strip_auto_tfree_from_region(body: ir.ControlFlowBody) -> ir.ControlFlowBody:
+    return body.with_stmts(
+        [new for stmt in body.stmts.stmts if (new := _strip_auto_tfree_from_stmt(stmt)) is not None]
+    )
+
+
 def _strip_auto_tfree_from_stmt(stmt):
     """Strip auto-generated tfree statements recursively."""
     if _get_stmt_op_name(stmt) in _AUTO_TFREE_OPS:
         return None
     if isinstance(stmt, ir.ForStmt):
-        new_body = _strip_auto_tfree_from_body(stmt.body)
+        new_body = _strip_auto_tfree_from_region(stmt.body)
         return ir.ForStmt(
             stmt.loop_var,
             stmt.start,
@@ -799,11 +805,11 @@ def _strip_auto_tfree_from_stmt(stmt):
             stmt.attrs,
         )
     if isinstance(stmt, ir.IfStmt):
-        new_then = _strip_auto_tfree_from_body(stmt.then_body)
-        new_else = _strip_auto_tfree_from_body(stmt.else_body) if stmt.else_body is not None else None
+        new_then = _strip_auto_tfree_from_region(stmt.then_body)
+        new_else = _strip_auto_tfree_from_region(stmt.else_body)
         return ir.IfStmt(stmt.condition, new_then, new_else, stmt.return_vars, stmt.span)
     if isinstance(stmt, ir.WhileStmt):
-        new_body = _strip_auto_tfree_from_body(stmt.body)
+        new_body = _strip_auto_tfree_from_region(stmt.body)
         return ir.WhileStmt(stmt.condition, stmt.iter_args, new_body, stmt.return_vars, stmt.span)
     return stmt
 
@@ -5732,9 +5738,9 @@ class TestDCERegression:
             for stmt in ir.flatten_to_stmts(body):
                 if isinstance(stmt, ir.IfStmt):
                     yield stmt
-                    yield from _walk_if_stmts(stmt.then_body)
-                    if stmt.else_body is not None:
-                        yield from _walk_if_stmts(stmt.else_body)
+                    yield from _walk_if_stmts(stmt.then_body.stmts)
+                    if stmt.has_else():
+                        yield from _walk_if_stmts(stmt.else_body.stmts)
 
         for if_stmt in _walk_if_stmts(aiv.body):
             # Every surviving IfStmt return_var on the AIV side must have a

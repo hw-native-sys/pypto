@@ -164,7 +164,6 @@ int64_t BuildOperandFlatBatchIndex(const std::vector<int64_t>& operand_batch_sha
                                    const std::vector<int64_t>& output_batch_indices);
 int64_t NormalizeAxisIndex(int64_t axis, size_t ndim, const std::string& context);
 bool IsTrailingMatrixAxisSwap(int64_t axis1, int64_t axis2, size_t ndim);
-std::vector<TypePtr> FindYieldTypes(const std::vector<StmtPtr>& stmts);
 
 using AssignDefMap = std::unordered_map<const Var*, AssignStmtPtr>;
 

@@ -85,6 +85,7 @@ using ir::AssignStmtPtr;
 using ir::BinaryExprPtr;
 using ir::CallPtr;
 using ir::CommCtxType;
+using ir::ControlFlowBodyPtr;
 using ir::EvalStmtPtr;
 using ir::ExprPtr;
 using ir::ForStmtPtr;
@@ -98,7 +99,6 @@ using ir::TensorType;
 using ir::TileType;
 using ir::VarPtr;
 using ir::WhileStmtPtr;
-using ir::YieldStmtPtr;
 
 namespace transform_utils = ir::transform_utils;
 
@@ -215,12 +215,14 @@ class TileProvenanceChecker : public ir::IRVisitor {
   void VisitStmt_(const ForStmtPtr& op) override { VisitLoop(op); }
   void VisitStmt_(const WhileStmtPtr& op) override { VisitLoop(op); }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
     if (yield_targets_.empty()) return;
     const auto& targets = yield_targets_.back();
-    INTERNAL_CHECK_SPAN(op->value_.size() == targets.size(), op->span_)
+    INTERNAL_CHECK_SPAN(op->yield_values_.size() == targets.size(), op->yield_span_)
         << "Internal error: Tile provenance yield arity mismatch";
-    for (size_t i = 0; i < targets.size(); ++i) AddEdge(op->value_[i], targets[i]);
+    for (size_t i = 0; i < targets.size(); ++i) AddEdge(op->yield_values_[i], targets[i]);
   }
 
   void VisitStmt_(const ir::SimtLaunchStmtPtr& op) override {
@@ -1239,14 +1241,14 @@ void PTOCodegen::PrepareGMSlotBufferLayout(const ProgramPtr& program) {
         }
       }
       if (auto for_stmt = As<ir::ForStmt>(stmt)) {
-        scan_stmts(FlattenBody(for_stmt->body_));
+        scan_stmts(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = As<ir::IfStmt>(stmt)) {
-        scan_stmts(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) {
-          scan_stmts(FlattenBody(if_stmt->else_body_.value()));
+        scan_stmts(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) {
+          scan_stmts(if_stmt->else_body_->stmts_->stmts_);
         }
       } else if (auto while_stmt = As<ir::WhileStmt>(stmt)) {
-        scan_stmts(FlattenBody(while_stmt->body_));
+        scan_stmts(while_stmt->body_->stmts_->stmts_);
       }
     }
   };
@@ -1432,26 +1434,23 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         // Preserve an unknown incoming edge rather than silently ignoring it.
         incoming_values[target.get()].push_back(ir::AsVarLike(value));
       }
-      void RecordYields(const std::vector<ir::VarPtr>& targets, const ir::StmtPtr& body) {
-        auto yield = ir::transform_utils::GetLastYieldStmt(body);
-        if (!yield) return;
-        for (size_t i = 0; i < std::min(targets.size(), yield->value_.size()); ++i) {
-          RecordIncoming(targets[i], yield->value_[i]);
+      void RecordYields(const std::vector<ir::VarPtr>& targets, const ir::ControlFlowBodyPtr& body) {
+        for (size_t i = 0; i < targets.size(); ++i) {
+          RecordIncoming(targets[i], body->yield_values_[i]);
         }
       }
       void RecordLoopSources(const std::vector<ir::IterArgPtr>& args, const std::vector<ir::VarPtr>& returns,
-                             const ir::StmtPtr& body) {
-        auto yield = ir::transform_utils::GetLastYieldStmt(body);
+                             const ir::ControlFlowBodyPtr& body) {
         for (size_t i = 0; i < args.size(); ++i) {
           RecordIncoming(args[i], args[i]->initValue_);
-          if (yield && i < yield->value_.size()) RecordIncoming(args[i], yield->value_[i]);
+          RecordIncoming(args[i], body->yield_values_[i]);
           if (i < returns.size()) RecordIncoming(returns[i], args[i]);
         }
       }
       void VisitStmt_(const ir::IfStmtPtr& stmt) override {
         ir::IRVisitor::VisitStmt_(stmt);
         RecordYields(stmt->return_vars_, stmt->then_body_);
-        if (stmt->else_body_) RecordYields(stmt->return_vars_, *stmt->else_body_);
+        RecordYields(stmt->return_vars_, stmt->else_body_);
         for (const auto& var : stmt->return_vars_) definitions[var.get()] = next_definition++;
       }
       void VisitStmt_(const ir::ForStmtPtr& stmt) override {

@@ -112,11 +112,11 @@ def test_if_stmt_parent():
     if if_stmt:
         # Check that then_body and else_body have if_stmt as parent
         if if_stmt.then_body:
-            then_parent = analysis.get_parent(if_stmt.then_body)
+            then_parent = analysis.get_parent(if_stmt.then_body.stmts)
             assert then_parent is if_stmt
 
         if if_stmt.else_body:
-            else_parent = analysis.get_parent(if_stmt.else_body)
+            else_parent = analysis.get_parent(if_stmt.else_body.stmts)
             assert else_parent is if_stmt
 
 
@@ -155,7 +155,7 @@ def test_for_stmt_parent():
     if for_stmt:
         # Check that body has for_stmt as parent
         if for_stmt.body:
-            body_parent = analysis.get_parent(for_stmt.body)
+            body_parent = analysis.get_parent(for_stmt.body.stmts)
             assert body_parent is for_stmt
 
 
@@ -209,17 +209,21 @@ def test_deeply_nested_structures():
     assert isinstance(outer_for, ir.ForStmt), "Expected outer_for to be a ForStmt"
 
     # The for loop body contains just an if statement.
-    inner_if = outer_for.body
+    (inner_if,) = outer_for.body.stmts
     assert isinstance(inner_if, ir.IfStmt), "Expected inner_if to be an IfStmt"
 
     # The if's then_body contains just an inner for loop.
-    inner_for = inner_if.then_body
+    (inner_for,) = inner_if.then_body.stmts
     assert isinstance(inner_for, ir.ForStmt), "Expected inner_for to be a ForStmt"
 
     # Verify specific parent relationships
     assert analysis.get_parent(outer_for) is func.body, "Parent of outer_for should be the function body"
-    assert analysis.get_parent(inner_if) is outer_for, "Parent of inner_if should be outer_for's body"
-    assert analysis.get_parent(inner_for) is inner_if, "Parent of inner_for should be inner_if's then_body"
+    assert analysis.get_parent(inner_if) is outer_for.body.stmts, (
+        "Parent of inner_if should be outer_for's body"
+    )
+    assert analysis.get_parent(inner_for) is inner_if.then_body.stmts, (
+        "Parent of inner_for should be inner_if's then_body"
+    )
 
 
 if __name__ == "__main__":

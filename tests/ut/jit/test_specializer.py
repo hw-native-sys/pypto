@@ -4173,7 +4173,6 @@ def test_jit_branch_merge_preserves_last_capture_binding(enabled):
     branches = []
     scopes = []
     aliases = {}
-    yields = []
 
     class Collect(ir.IRVisitor):
         def visit_if_stmt(self, op):
@@ -4190,10 +4189,6 @@ def test_jit_branch_merge_preserves_last_capture_binding(enabled):
                 aliases[op.var.unique_id] = op.value
             super().visit_assign_stmt(op)
 
-        def visit_yield_stmt(self, op):
-            yields.append(op)
-            super().visit_yield_stmt(op)
-
     main = program.get_function("chain")
     assert main is not None
     Collect().visit_function(main)
@@ -4209,10 +4204,7 @@ def test_jit_branch_merge_preserves_last_capture_binding(enabled):
     )
     # Resolve scalar copies at both exits: true exports latest, false exports seed.
     for body, origin in expected_origins:
-        assert body is not None
-        yields.clear()
-        Collect().visit_stmt(body)
-        value = yields[-1].value[index]
+        value = body.yield_values[index]
         while value.unique_id in aliases:
             value = aliases[value.unique_id]
         assert value.unique_id == origin.unique_id
@@ -4671,7 +4663,7 @@ def test_jit_scalar_after_graph_shape_capture_keeps_loop_carry():
         if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.ConstInt)
     )
     loop = next(stmt for stmt in graph.body.stmts if isinstance(stmt, ir.ForStmt))
-    (updated,) = ir.collect_def_vars(loop.body)
+    (updated,) = ir.collect_def_vars(loop.body.stmts)
     assert updated.same_as(initial.var)
 
 

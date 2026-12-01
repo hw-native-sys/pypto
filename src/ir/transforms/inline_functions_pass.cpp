@@ -945,13 +945,13 @@ class InlineCallsMutator : public IRMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto result = As<IfStmt>(IRMutator::VisitStmt_(op));
-    auto yield = transform_utils::GetLastYieldStmt(result->then_body_);
-    if (!yield && result->else_body_) yield = transform_utils::GetLastYieldStmt(*result->else_body_);
+    auto yield = result->then_body_;
+    if (!yield && result->else_body_) yield = result->else_body_;
     if (!yield) return result;
     auto vars = result->return_vars_;
     bool changed = false;
-    for (size_t i = 0; i < vars.size() && i < yield->value_.size(); ++i) {
-      auto type = WithCarriedMemRef(yield->value_[i]->GetType(), vars[i]->GetType());
+    for (size_t i = 0; i < vars.size() && i < yield->yield_values_.size(); ++i) {
+      auto type = WithCarriedMemRef(yield->yield_values_[i]->GetType(), vars[i]->GetType());
       auto var = Retype(op->return_vars_[i], vars[i], type);
       changed |= var.get() != vars[i].get();
       vars[i] = std::move(var);
@@ -982,6 +982,18 @@ class InlineCallsMutator : public IRMutator {
   }
 
   bool Changed() const { return changed_; }
+
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    std::vector<StmtPtr> pending;
+    NestedInlineCallHoister hoister(inline_fns_, &pending);
+    auto values = body->yield_values_;
+    for (auto& value : values) value = hoister.Hoist(value);
+    if (pending.empty()) return IRMutator::VisitControlFlowBody(body);
+    auto stmts = body->stmts_->stmts_;
+    stmts.insert(stmts.end(), pending.begin(), pending.end());
+    return IRMutator::VisitControlFlowBody(
+        body->WithStmts(std::move(stmts))->WithYieldValues(std::move(values)));
+  }
 
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
     std::vector<StmtPtr> new_stmts;
@@ -1450,13 +1462,6 @@ class InlineCallsMutator : public IRMutator {
           }
         }
         break;
-      }
-    } else if (auto yield = As<YieldStmt>(stmt)) {
-      std::vector<ExprPtr> new_values;
-      if (rewrite_all(yield->value_, &new_values)) {
-        auto copy = MutableCopy(yield);
-        copy->value_ = std::move(new_values);
-        rewritten = copy;
       }
     }
 

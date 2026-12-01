@@ -25,11 +25,11 @@ def _collect_leading(stmt: ir.Stmt) -> list[list[str]]:
             return
         out.append(list(s.leading_comments))
         if isinstance(s, ir.IfStmt):
-            _walk(s.then_body)
-            if s.else_body is not None:
-                _walk(s.else_body)
+            _walk(s.then_body.stmts)
+            if s.has_else():
+                _walk(s.else_body.stmts)
         elif isinstance(s, (ir.ForStmt, ir.WhileStmt)):
-            _walk(s.body)
+            _walk(s.body.stmts)
         elif isinstance(s, ir.ScopeStmt):
             _walk(s.body)
 
@@ -82,7 +82,7 @@ class TestCommentsSurviveMutator:
         assert ["second assign"] in after
 
     def test_simplify_preserves_comments(self):
-        """SimplifyMutator rebuilds (AssignStmt/ReturnStmt/YieldStmt/EvalStmt)
+        """SimplifyMutator rebuilds (AssignStmt/ReturnStmt/EvalStmt)
         preserve leading_comments after the simplify pass was updated.
         """
 

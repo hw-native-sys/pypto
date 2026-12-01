@@ -84,7 +84,7 @@ for i in pl.pipeline(64, stage=4):
   # rem_iters == 0 不匹配任何分支，跳过尾部。
   ```
 
-  每个分支 body 为 `k` 份克隆体组成的裸 `SeqStmts`（若源循环存在 `iter_args` 则追加一条 `YieldStmt`）。外层 `IfStmt` 携带 `return_vars`：最外层即原循环的 `return_vars`，内层级联分支使用新鲜变量，通过一系列 `YieldStmt` 向上传递。SSA 依然干净：每个分支自包含，任何条件定义的变量都不会逃出其 IfStmt。
+  每个分支的 `ControlFlowBody` 保存这 `k` 份克隆的语句和循环携带值。内层分支的结果逐层传给外层，最外层分支定义原循环的 `return_vars`。
 
 ## 约束
 

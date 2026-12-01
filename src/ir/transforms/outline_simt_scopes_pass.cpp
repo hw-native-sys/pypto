@@ -123,9 +123,11 @@ class RegionControlChecker : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
     --yield_depth_;
   }
-  void VisitStmt_(const YieldStmtPtr& stmt) override {
-    CHECK_SPAN(yield_depth_ != 0, stmt->span_) << "yield cannot cross a SIMT region boundary";
-    IRVisitor::VisitStmt_(stmt);
+  void VisitControlFlowBody(const ControlFlowBodyPtr& stmt) override {
+    VisitStmt(stmt->stmts_);
+    if (stmt->yield_values_.empty()) return;
+    CHECK_SPAN(yield_depth_ != 0, stmt->yield_span_) << "yield cannot cross a SIMT region boundary";
+    for (const auto& value : stmt->yield_values_) VisitExpr(value);
   }
   void VisitStmt_(const BreakStmtPtr& stmt) override {
     CHECK_SPAN(loop_depth_ != 0, stmt->span_) << "break cannot cross a SIMT region boundary";
@@ -208,7 +210,7 @@ class StoragePermissions : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& stmt) override {
     IRVisitor::VisitStmt_(stmt);
     YieldRoots(stmt->then_body_, stmt->return_vars_);
-    if (stmt->else_body_) YieldRoots(*stmt->else_body_, stmt->return_vars_);
+    if (stmt->HasElse()) YieldRoots(stmt->else_body_, stmt->return_vars_);
   }
 
  private:
@@ -289,17 +291,8 @@ class StoragePermissions : public IRVisitor {
       if (i < results.size()) Unite(results[i], args[i]);
     }
   }
-  void YieldRoots(const StmtPtr& body, const std::vector<VarPtr>& results) {
-    // Only the direct final yield belongs to this control-flow construct.
-    auto tail = body;
-    if (auto seq = As<SeqStmts>(body); seq && !seq->stmts_.empty()) {
-      tail = seq->stmts_.back();
-    }
-    if (auto yield = As<YieldStmt>(tail)) {
-      for (size_t i = 0; i < results.size() && i < yield->value_.size(); ++i) {
-        UniteSource(results[i], yield->value_[i]);
-      }
-    }
+  void YieldRoots(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& results) {
+    for (size_t i = 0; i < results.size(); ++i) UniteSource(results[i], body->yield_values_[i]);
   }
   std::unordered_map<const Var*, Node> nodes_;
   std::unordered_map<const Var*, MakeTuplePtr> tuples_;
@@ -366,7 +359,7 @@ class ScopeOutliner : public IRMutator {
     result->then_body_ = VisitConditionalBody(stmt->then_body_);
     auto then_bindings = bindings_;
     bindings_ = incoming;
-    if (stmt->else_body_) result->else_body_ = VisitConditionalBody(*stmt->else_body_);
+    if (stmt->HasElse()) result->else_body_ = VisitConditionalBody(stmt->else_body_);
     bindings_ = JoinBindings(incoming, then_bindings, bindings_);
     return result;
   }
@@ -544,17 +537,14 @@ class ScopeOutliner : public IRMutator {
       carries.push_back(std::move(storage));
     }
     auto result = IRMutator::VisitStmt_(stmt);
-    auto tail = stmt->body_;
-    if (auto seq = As<SeqStmts>(tail); seq && !seq->stmts_.empty()) {
-      tail = seq->stmts_.back();
-    }
-    auto yield = As<YieldStmt>(tail);
+    const auto& yield = stmt->body_;
     // Evaluate every backedge before checking requirements: a later yield may
     // consume an earlier carry's proof (including through a Tile expression).
     // Two linear passes prevent parameter order from hiding that dependency.
     std::vector<bool> backedge_initialized;
     for (size_t i = 0; i < carries.size(); ++i) {
-      const ExprPtr value = yield && i < yield->value_.size() ? yield->value_[i] : stmt->iter_args_[i];
+      const ExprPtr value =
+          yield && i < yield->yield_values_.size() ? yield->yield_values_[i] : stmt->iter_args_[i];
       backedge_initialized.push_back(InitializedExpression(value));
     }
     std::vector<bool> result_initialized;
@@ -708,9 +698,9 @@ class ScopeOutliner : public IRMutator {
     }
     if (!IsInitialized(destination)) binding.storage->initialized_scope = current_scope_;
   }
-  StmtPtr VisitConditionalBody(const StmtPtr& body) {
+  ControlFlowBodyPtr VisitConditionalBody(const ControlFlowBodyPtr& body) {
     const auto parent_scope = EnterConditional();
-    auto result = VisitStmt(body);
+    auto result = VisitControlFlowBody(body);
     LeaveConditional(parent_scope);
     return result;
   }

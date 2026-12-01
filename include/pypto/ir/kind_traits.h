@@ -89,7 +89,7 @@ DEFINE_KIND_TRAIT(Cast, ObjectKind::Cast)
 // Statement types
 DEFINE_KIND_TRAIT(AssignStmt, ObjectKind::AssignStmt)
 DEFINE_KIND_TRAIT(IfStmt, ObjectKind::IfStmt)
-DEFINE_KIND_TRAIT(YieldStmt, ObjectKind::YieldStmt)
+DEFINE_KIND_TRAIT(ControlFlowBody, ObjectKind::ControlFlowBody)
 DEFINE_KIND_TRAIT(ReturnStmt, ObjectKind::ReturnStmt)
 DEFINE_KIND_TRAIT(ForStmt, ObjectKind::ForStmt)
 DEFINE_KIND_TRAIT(WhileStmt, ObjectKind::WhileStmt)
@@ -154,7 +154,6 @@ template <>
 struct KindTrait<Stmt> {
   static constexpr ObjectKind kinds[] = {ObjectKind::AssignStmt,
                                          ObjectKind::IfStmt,
-                                         ObjectKind::YieldStmt,
                                          ObjectKind::ReturnStmt,
                                          ObjectKind::ForStmt,
                                          ObjectKind::WhileStmt,

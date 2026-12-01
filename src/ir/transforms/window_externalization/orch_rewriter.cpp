@@ -92,7 +92,7 @@ std::unordered_set<const Var*> CollectLoopLocalTensorAllocs(const ForStmtPtr& lo
 
   if (!loop) return {};
   Collector collector;
-  collector.VisitStmt(loop->body_);
+  collector.VisitControlFlowBody(loop->body_);
   return collector.result();
 }
 

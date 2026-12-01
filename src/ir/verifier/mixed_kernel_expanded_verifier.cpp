@@ -185,14 +185,14 @@ void WalkStmtsVerifyInitializePipe(const std::vector<StmtPtr>& stmts, const std:
   for (const auto& stmt : stmts) {
     TryVerifyInitializePipeFromStmt(stmt, func_name, diagnostics);
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(FlattenBody(for_stmt->body_), func_name, diagnostics);
+      WalkStmtsVerifyInitializePipe(for_stmt->body_->stmts_->stmts_, func_name, diagnostics);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(FlattenBody(if_stmt->then_body_), func_name, diagnostics);
+      WalkStmtsVerifyInitializePipe(if_stmt->then_body_->stmts_->stmts_, func_name, diagnostics);
       if (const auto& else_body = if_stmt->else_body_) {
-        WalkStmtsVerifyInitializePipe(FlattenBody(*else_body), func_name, diagnostics);
+        WalkStmtsVerifyInitializePipe(else_body->stmts_->stmts_, func_name, diagnostics);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(FlattenBody(while_stmt->body_), func_name, diagnostics);
+      WalkStmtsVerifyInitializePipe(while_stmt->body_->stmts_->stmts_, func_name, diagnostics);
     }
   }
 }
@@ -247,17 +247,17 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
     AccumulateRequiredReserveImportFromInitializePipe(transform_utils::GetCallFromStmt(stmt), func_type,
                                                       required_reserve_count, required_import_count);
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      WalkStmtsCountReserveImport(FlattenBody(for_stmt->body_), reserve_count, import_count,
+      WalkStmtsCountReserveImport(for_stmt->body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      WalkStmtsCountReserveImport(FlattenBody(if_stmt->then_body_), reserve_count, import_count,
+      WalkStmtsCountReserveImport(if_stmt->then_body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
       if (const auto& else_body = if_stmt->else_body_) {
-        WalkStmtsCountReserveImport(FlattenBody(*else_body), reserve_count, import_count,
+        WalkStmtsCountReserveImport(else_body->stmts_->stmts_, reserve_count, import_count,
                                     required_reserve_count, required_import_count, func_type);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      WalkStmtsCountReserveImport(FlattenBody(while_stmt->body_), reserve_count, import_count,
+      WalkStmtsCountReserveImport(while_stmt->body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
     }
   }
@@ -459,14 +459,14 @@ void VerifyTpopTfreeMatchingInBlock(const std::vector<StmtPtr>& stmts, const Fun
 void VerifyNestedTpopTfreeMatching(const StmtPtr& stmt, const FunctionPtr& func,
                                    std::vector<Diagnostic>& diagnostics) {
   if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(FlattenBody(for_stmt->body_), func, diagnostics);
+    VerifyTpopTfreeMatchingInBlock(for_stmt->body_->stmts_->stmts_, func, diagnostics);
   } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(FlattenBody(if_stmt->then_body_), func, diagnostics);
+    VerifyTpopTfreeMatchingInBlock(if_stmt->then_body_->stmts_->stmts_, func, diagnostics);
     if (const auto& else_body = if_stmt->else_body_) {
-      VerifyTpopTfreeMatchingInBlock(FlattenBody(*else_body), func, diagnostics);
+      VerifyTpopTfreeMatchingInBlock(else_body->stmts_->stmts_, func, diagnostics);
     }
   } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(FlattenBody(while_stmt->body_), func, diagnostics);
+    VerifyTpopTfreeMatchingInBlock(while_stmt->body_->stmts_->stmts_, func, diagnostics);
   }
 }
 
@@ -604,9 +604,9 @@ void CountFixpipeEndpoints(const FunctionPtr& func, FixpipeFunctionInfo& local) 
       if (!literal && input == bool_params.end()) continue;
       const auto guard = literal ? std::nullopt : std::optional<std::size_t>(input->second);
       const int then_mask = literal ? (literal->value_ ? kEitherGuard : 0) : kGuardTrue;
-      for (const auto& child : FlattenBody(branch->then_body_)) count(child, guard, then_mask);
-      if (!branch->else_body_) continue;
-      for (const auto& child : FlattenBody(*branch->else_body_)) {
+      for (const auto& child : branch->then_body_->stmts_->stmts_) count(child, guard, then_mask);
+      if (!branch->HasElse()) continue;
+      for (const auto& child : branch->else_body_->stmts_->stmts_) {
         count(child, guard, kEitherGuard ^ then_mask);
       }
     } else {
@@ -956,12 +956,12 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
         auto call = transform_utils::GetCallFromStmt(stmt);
         if (!call) {
           if (auto loop = As<ForStmt>(stmt)) {
-            verify_block(FlattenBody(loop->body_), visible);
+            verify_block(loop->body_->stmts_->stmts_, visible);
           } else if (auto loop = As<WhileStmt>(stmt)) {
-            verify_block(FlattenBody(loop->body_), visible);
+            verify_block(loop->body_->stmts_->stmts_, visible);
           } else if (auto branch = As<IfStmt>(stmt)) {
-            verify_block(FlattenBody(branch->then_body_), visible);
-            if (branch->else_body_) verify_block(FlattenBody(*branch->else_body_), visible);
+            verify_block(branch->then_body_->stmts_->stmts_, visible);
+            if (branch->HasElse()) verify_block(branch->else_body_->stmts_->stmts_, visible);
           } else {
             continue;
           }

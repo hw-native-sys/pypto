@@ -41,6 +41,7 @@ class IRVisitor : public IRFunctor<void> {
   virtual void VisitFunction(const FunctionPtr& func);
 
   void VisitExpr(const ExprPtr& expr) override;
+  virtual void VisitControlFlowBody(const ControlFlowBodyPtr& body);
   void VisitStmt(const StmtPtr& stmt) override;
 
  protected:
@@ -99,7 +100,6 @@ class IRVisitor : public IRFunctor<void> {
   // Statement types
   void VisitStmt_(const AssignStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
-  void VisitStmt_(const YieldStmtPtr& op) override;
   void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitStmt_(const ForStmtPtr& op) override;
   void VisitStmt_(const WhileStmtPtr& op) override;

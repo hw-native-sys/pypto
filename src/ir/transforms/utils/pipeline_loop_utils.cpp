@@ -110,20 +110,8 @@ VarPtr MakeFreshVar(const VarPtr& original, const std::string& suffix) {
   return std::make_shared<Var>(original->name_hint_ + suffix, original->GetType(), original->span_);
 }
 
-std::pair<StmtPtr, std::vector<ExprPtr>> SplitBodyYield(const StmtPtr& body) {
-  if (auto yield = As<YieldStmt>(body)) {
-    return {std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, body->span_), yield->value_};
-  }
-  auto seq = As<SeqStmts>(body);
-  if (!seq || seq->stmts_.empty()) {
-    return {body, {}};
-  }
-  auto yield = As<YieldStmt>(seq->stmts_.back());
-  if (!yield) {
-    return {body, {}};
-  }
-  std::vector<StmtPtr> without(seq->stmts_.begin(), seq->stmts_.end() - 1);
-  return {std::make_shared<SeqStmts>(std::move(without), seq->span_), yield->value_};
+std::pair<StmtPtr, std::vector<ExprPtr>> SplitBodyYield(const ControlFlowBodyPtr& body) {
+  return {body->stmts_, body->yield_values_};
 }
 
 std::vector<ExprPtr> ReturnVarsAsExprs(const std::vector<VarPtr>& vars) {

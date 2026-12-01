@@ -130,9 +130,9 @@ class BufferRootCollector : public IRVisitor {
   [[nodiscard]] RootCandidates UnionCandidates(RootCandidates left, const RootCandidates& right);
   [[nodiscard]] RootSetId UnionRootSets(RootSetId left, RootSetId right);
   void RecordOwningRoot(const VarPtr& var, bool region_only = false);
-  void InitializeLoopCarryRoots(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  void InitializeLoopCarryRoots(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                                 bool may_repeat);
-  void RecordLoopReturnRoots(const StmtPtr& body, const std::vector<VarPtr>& return_vars,
+  void RecordLoopReturnRoots(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars,
                              const std::vector<IterArgPtr>& iter_args, bool guaranteed_to_run);
   [[nodiscard]] std::vector<OutputRoot> CollectCallOutputRoots(const CallPtr& call) const;
   [[nodiscard]] OutputRoot ResolveTupleOutputRoot(const TupleOutputRoots& tuple, size_t index);

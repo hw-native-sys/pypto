@@ -86,7 +86,7 @@ enum class ObjectKind {
   // Statement kinds
   AssignStmt,
   IfStmt,
-  YieldStmt,
+  ControlFlowBody,
   ReturnStmt,
   ForStmt,
   WhileStmt,

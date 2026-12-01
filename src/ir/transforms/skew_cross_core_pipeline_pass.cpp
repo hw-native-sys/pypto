@@ -127,9 +127,9 @@ class VarUseCollector : public IRVisitor {
 
 /// True when @p body (after stripping any trailing yield) contains BOTH a
 /// cross-core tpush and a tpop — i.e. a bidirectional cross-core loop body.
-bool BodyHasCrossCorePair(const StmtPtr& body) {
+bool BodyHasCrossCorePair(const ControlFlowBodyPtr& body) {
   bool has_push = false, has_pop = false;
-  for (const auto& s : FlattenToStmts(SplitBodyYield(body).first)) {
+  for (const auto& s : body->stmts_->stmts_) {
     has_push |= IsTpushStmt(s);
     has_pop |= IsTpopStmt(s);
   }
@@ -262,7 +262,7 @@ class SkewCrossCoreMutator : public IRMutator {
     auto inner_start = VisitExpr(op->start_);
     auto inner_stop = VisitExpr(op->stop_);
     auto inner_step = VisitExpr(op->step_);
-    auto inner_body = VisitStmt(op->body_);
+    auto inner_body = VisitControlFlowBody(op->body_);
 
     // Preserve named-event and quant-register order in enclosing pipelines, including stage=1.
     if (ordered_effect_count_ != ordered_effects_before) {
@@ -321,7 +321,7 @@ class SkewCrossCoreMutator : public IRMutator {
   /// Rebuild the loop with the recursed bounds/body, preserving kind and attrs.
   /// Returns `op` unchanged (identity fast path) when nothing changed.
   StmtPtr RebuildIfChanged(const ForStmtPtr& op, const ExprPtr& start, const ExprPtr& stop,
-                           const ExprPtr& step, const StmtPtr& body) {
+                           const ExprPtr& step, const ControlFlowBodyPtr& body) {
     if (start.get() == op->start_.get() && stop.get() == op->stop_.get() && step.get() == op->step_.get() &&
         body.get() == op->body_.get()) {
       return op;
@@ -363,19 +363,15 @@ class SkewCrossCoreMutator : public IRMutator {
   /// consumes]` — D distinct produce tiles and D distinct consume tiles per
   /// iteration, so MemoryReuse never collapses the two pipeline stages onto one
   /// L1/L0 buffer (the over-reuse that serialises a depth-1 cube QK/SV pair).
-  StmtPtr LowerSkewed(const ForStmtPtr& op, const StmtPtr& body, int64_t start, int64_t stop, int64_t step,
-                      int64_t depth) {
+  StmtPtr LowerSkewed(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t start, int64_t stop,
+                      int64_t step, int64_t depth) {
     Span sp = op->span_;
     int64_t trip = ComputeStaticTripCount(start, stop, step);
     if (trip < 2) return nullptr;
 
-    // Strip the loop body's trailing YieldStmt (loop-carried iter_args). The yield
-    // lives in the consumer half (after the stores), so split the remaining body.
-    // Use a named pair (not a structured binding) so `body_yields` can be captured
-    // by the clone_half lambda below without a C++20 extension.
-    auto body_split = SplitBodyYield(body);
-    const std::vector<ExprPtr>& body_yields = body_split.second;
-    std::vector<StmtPtr> stmts = FlattenToStmts(body_split.first);
+    // Split the statements between stages; the consumer produces the loop-carried values.
+    const auto& body_yields = body->yield_values_;
+    const auto& stmts = body->stmts_->stmts_;
     // Structural invariants (guaranteed by earlier verified passes): one
     // return_var and one yielded value per iter_arg. Fail fast here rather than
     // index out of bounds when seeding the epilogue from the body's yields.
@@ -600,10 +596,8 @@ class SkewCrossCoreMutator : public IRMutator {
           sel.push_back(stmts[i]);
         }
       }
-      if (with_yield && !op->iter_args_.empty()) {
-        sel.push_back(std::make_shared<YieldStmt>(body_yields, sp));
-      }
-      auto seq = std::make_shared<SeqStmts>(std::move(sel), sp);
+      auto seq = std::make_shared<ControlFlowBody>(std::move(sel),
+                                                   with_yield ? body_yields : std::vector<ExprPtr>{}, sp);
       std::unordered_map<const Var*, ExprPtr> sub;
       sub[op->loop_var_.get()] = lv_sub;
       for (size_t j = 0; j < op->iter_args_.size(); ++j) {
@@ -678,10 +672,8 @@ class SkewCrossCoreMutator : public IRMutator {
       steady_body_parts.push_back(TagPipelineStage(cons_body, group, static_cast<int32_t>(i)));
       steady_subs = cons_yields;  // thread iter_args into the next consume
     }
-    if (!op->iter_args_.empty()) {
-      steady_body_parts.push_back(std::make_shared<YieldStmt>(steady_subs, sp));
-    }
-    auto steady_body = SeqStmts::Flatten(std::move(steady_body_parts), sp);
+    auto steady_body =
+        std::make_shared<ControlFlowBody>(std::move(steady_body_parts), std::move(steady_subs), sp);
 
     std::vector<VarPtr> steady_rv =
         op->return_vars_.empty() ? op->return_vars_ : MakeFreshReturnVars(op->return_vars_, "_swp");
@@ -719,7 +711,7 @@ class SkewCrossCoreMutator : public IRMutator {
   /// together so the bidirectional invariant `kind == Pipeline ⇔ pipeline_stages
   /// attr present` stays whole and the loop is not re-sorted by CanonicalizeIOOrder.
   StmtPtr DemoteToSequential(const ForStmtPtr& op, const ExprPtr& start, const ExprPtr& stop,
-                             const ExprPtr& step, const StmtPtr& inner_body) {
+                             const ExprPtr& step, const ControlFlowBodyPtr& inner_body) {
     auto cleaned = MutableCopy(op);
     cleaned->start_ = start;
     cleaned->stop_ = stop;

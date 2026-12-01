@@ -358,9 +358,9 @@ def test_all_trampoline_handlers_fit_one_instance(base):
     body = ir.EvalStmt(one, span)
     statements = [
         ir.AssignStmt(var, one, span),
-        ir.IfStmt(condition, body, None, [], span),
-        ir.ForStmt(var, one, two, one, [], body, [], span),
-        ir.WhileStmt(condition, [], body, [], span),
+        ir.IfStmt(condition, ir.ControlFlowBody([body], [], span), ir.ControlFlowBody(span), [], span),
+        ir.ForStmt(var, one, two, one, [], ir.ControlFlowBody([body], [], span), [], span),
+        ir.WhileStmt(condition, [], ir.ControlFlowBody([body], [], span), [], span),
         ir.InCoreScopeStmt(body=body, span=span),
         ir.ClusterScopeStmt(body=body, span=span),
         ir.GraphScopeStmt("graph", body=body, span=span),
@@ -370,12 +370,12 @@ def test_all_trampoline_handlers_fit_one_instance(base):
         ir.SplitAivScopeStmt(ir.SplitMode.NONE, body=body, span=span),
         ir.RuntimeScopeStmt(body=body, span=span),
         ir.SeqStmts([body], span),
-        ir.YieldStmt([], span),
         ir.ReturnStmt([], span),
         body,
         ir.BreakStmt(span),
         ir.ContinueStmt(span),
     ]
+    walker.visit_control_flow_body(ir.ControlFlowBody(span))
     for stmt in statements:
         walker.visit_stmt(stmt)
     walker.visit_program(ir.Program([ir.Function("f", [], [], body, span)], "AllHandlers", span))

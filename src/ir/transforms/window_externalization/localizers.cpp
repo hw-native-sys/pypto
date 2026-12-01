@@ -165,7 +165,7 @@ class WindowWriteLocalizer : public IRMutator {
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto result = As<IfStmt>(IRMutator::VisitStmt_(op));
     if (HasLocalizedYield(result->then_body_) ||
-        (result->else_body_ && HasLocalizedYield(*result->else_body_))) {
+        (result->else_body_ && HasLocalizedYield(result->else_body_))) {
       // Branch joins do not yet propagate window provenance to their results.
       // Decline the candidate before an unretyped join can escape the callee.
       failed_ = true;
@@ -228,16 +228,15 @@ class WindowWriteLocalizer : public IRMutator {
 
     // SSA identities are unique across scopes; one traversal can retain their
     // mappings without copying growing maps into every nested loop.
-    new_loop->body_ = VisitStmt(op->body_);
+    new_loop->body_ = VisitControlFlowBody(op->body_);
     if (initial_provenance.empty()) return new_loop;
-    auto stmts = FlattenToStmts(new_loop->body_);
-    auto yield = stmts.empty() ? nullptr : As<YieldStmt>(stmts.back());
-    if (!yield || yield->value_.size() != initial_provenance.size()) {
+    const auto& yield = new_loop->body_;
+    if (!yield || yield->yield_values_.size() != initial_provenance.size()) {
       failed_ = true;
       return op;
     }
     for (size_t i = 0; i < initial_provenance.size(); ++i) {
-      if (!SameProvenance(initial_provenance[i], ProvenanceOf(yield->value_[i], nullptr))) {
+      if (!SameProvenance(initial_provenance[i], ProvenanceOf(yield->yield_values_[i], nullptr))) {
         // A changing carry has no static offset valid for every iteration,
         // including zero trips. Decline the whole candidate rather than
         // silently rebasing a later access with the init's output window.
@@ -249,10 +248,10 @@ class WindowWriteLocalizer : public IRMutator {
   }
 
  private:
-  bool HasLocalizedYield(const StmtPtr& body) const {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+  bool HasLocalizedYield(const ControlFlowBodyPtr& body) const {
+    auto yield = body;
     if (!yield) return false;
-    for (const auto& value : yield->value_) {
+    for (const auto& value : yield->yield_values_) {
       if (ProvenanceOf(value, nullptr)) return true;
     }
     return false;
@@ -448,6 +447,14 @@ StmtPtr LocalizeWindowWrites(const StmtPtr& body,
                              WindowRewriteContext& rewrite_context) {
   WindowWriteLocalizer localizer(out_info_by_var, new_out_vars, rewrite_context);
   auto localized = localizer.VisitStmt(body);
+  return localizer.failed() ? nullptr : localized;
+}
+
+ControlFlowBodyPtr LocalizeWindowWrites(
+    const ControlFlowBodyPtr& body, const std::unordered_map<const Var*, OutputRewriteInfo>& out_info_by_var,
+    const std::unordered_map<const Var*, ExprPtr>& new_out_vars, WindowRewriteContext& rewrite_context) {
+  WindowWriteLocalizer localizer(out_info_by_var, new_out_vars, rewrite_context);
+  auto localized = localizer.VisitControlFlowBody(body);
   return localizer.failed() ? nullptr : localized;
 }
 

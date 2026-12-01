@@ -129,7 +129,7 @@ class SingleCGrid:
         loops = [stmt for stmt in statements(lowered) if isinstance(stmt, ir.ForStmt)]
         assert loops
         for loop in loops:
-            assert isinstance(loop.body, ir.SeqStmts)
+            assert isinstance(loop.body.stmts, ir.SeqStmts)
             local_accumulators = {
                 stmt.var.name_hint
                 for stmt in loop.body.stmts
@@ -280,7 +280,7 @@ def test_init_cond_selects_explicit_initializing_and_accumulating_writes(
     conditionals = [statement for statement in statements(lowered) if isinstance(statement, ir.IfStmt)]
     assert len(conditionals) == branches
     for branch in conditionals:
-        assert branch.else_body is not None and not branch.return_vars
+        assert branch.has_else() and not branch.return_vars
     text = _compile_native(tmp_path, lowered, BackendType.Ascend910, planner != passes.MemoryPlanner.PTOAS)
     assert text.count("scf.if") == branches
 

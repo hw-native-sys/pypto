@@ -61,17 +61,17 @@ void BufferRootCollector::VisitStmt(const StmtPtr& stmt) {
 
 void BufferRootCollector::VisitStmt_(const IfStmtPtr& if_stmt) {
   IRVisitor::VisitStmt_(if_stmt);
-  if (if_stmt->return_vars_.empty() || !if_stmt->else_body_.has_value()) return;
+  if (if_stmt->return_vars_.empty() || !if_stmt->HasElse()) return;
 
-  auto then_yield = transform_utils::GetLastYieldStmt(if_stmt->then_body_);
-  auto else_yield = transform_utils::GetLastYieldStmt(*if_stmt->else_body_);
+  auto then_yield = if_stmt->then_body_;
+  auto else_yield = if_stmt->else_body_;
   if (!then_yield || !else_yield) return;
 
-  for (size_t i = 0;
-       i < if_stmt->return_vars_.size() && i < then_yield->value_.size() && i < else_yield->value_.size();
+  for (size_t i = 0; i < if_stmt->return_vars_.size() && i < then_yield->yield_values_.size() &&
+                     i < else_yield->yield_values_.size();
        ++i) {
-    const auto& then_value = then_yield->value_[i];
-    const auto& else_value = else_yield->value_[i];
+    const auto& then_value = then_yield->yield_values_[i];
+    const auto& else_value = else_yield->yield_values_[i];
     const auto& then_roots = ResolveRootCandidates(then_value);
     const auto& else_roots = ResolveRootCandidates(else_value);
     const bool then_ambiguous = IsAmbiguous(then_value);
@@ -99,14 +99,13 @@ void BufferRootCollector::VisitStmt_(const WhileStmtPtr& while_stmt) {
 }
 
 void BufferRootCollector::InitializeLoopCarryRoots(const std::vector<IterArgPtr>& iter_args,
-                                                   const StmtPtr& body, bool may_repeat) {
-  const auto yield =
-      follow_reshape_ && may_repeat && !iter_args.empty() ? transform_utils::GetLastYieldStmt(body) : nullptr;
+                                                   const ControlFlowBodyPtr& body, bool may_repeat) {
+  const auto yield = follow_reshape_ && may_repeat && !iter_args.empty() ? body : nullptr;
   std::unordered_map<const Var*, VarPtr> backedge_sources;
   if (yield) {
     // Index the straight-line aliases once. Their sources can have known
     // storage even when the yielded SSA definitions have not been visited.
-    for (const auto& stmt : transform_utils::FlattenToStmts(body)) {
+    for (const auto& stmt : body->stmts_->stmts_) {
       const auto assign = As<AssignStmt>(stmt);
       if (!assign) continue;
       auto value = assign->value_;
@@ -122,7 +121,7 @@ void BufferRootCollector::InitializeLoopCarryRoots(const std::vector<IterArgPtr>
   for (size_t i = 0; i < iter_args.size(); ++i) {
     const auto& iter_arg = iter_args[i];
     const auto& init = iter_arg->initValue_;
-    ExprPtr next = yield && i < yield->value_.size() ? yield->value_[i] : nullptr;
+    ExprPtr next = yield && i < yield->yield_values_.size() ? yield->yield_values_[i] : nullptr;
     if (const auto source = backedge_sources.find(AsVarLike(next).get()); source != backedge_sources.end()) {
       next = source->second;
     }
@@ -140,16 +139,17 @@ void BufferRootCollector::InitializeLoopCarryRoots(const std::vector<IterArgPtr>
   }
 }
 
-void BufferRootCollector::RecordLoopReturnRoots(const StmtPtr& body, const std::vector<VarPtr>& return_vars,
+void BufferRootCollector::RecordLoopReturnRoots(const ControlFlowBodyPtr& body,
+                                                const std::vector<VarPtr>& return_vars,
                                                 const std::vector<IterArgPtr>& iter_args,
                                                 bool guaranteed_to_run) {
   // Resolve after visiting the body so fresh-rebind assignments already have
   // roots. An in-place yield of the IterArg still resolves to its init root.
-  auto yield = transform_utils::GetLastYieldStmt(body);
+  auto yield = body;
   if (!yield) return;
 
-  for (size_t i = 0; i < return_vars.size() && i < yield->value_.size(); ++i) {
-    const auto& value = yield->value_[i];
+  for (size_t i = 0; i < return_vars.size() && i < yield->yield_values_.size(); ++i) {
+    const auto& value = yield->yield_values_[i];
     const auto& yielded_roots = ResolveRootCandidates(value);
     bool unresolved = yielded_roots.set == 0 || IsAmbiguous(value);
     if (!guaranteed_to_run && i < iter_args.size()) {

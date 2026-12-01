@@ -401,42 +401,22 @@ std::vector<VarPtr> RebuildLane1LoopReturnVars(const std::vector<VarPtr>& return
   return new_return_vars;
 }
 
-// Follow only the terminal-yield path, matching GetLastYieldStmt. Preserve
-// transparent scopes and the definitions preceding the yield inside them.
-StmtPtr ReplaceReplayTerminalYield(const StmtPtr& body, const StmtPtr& replacement) {
-  if (As<YieldStmt>(body)) return replacement;
-  if (auto seq = As<SeqStmts>(body)) {
-    INTERNAL_CHECK_SPAN(!seq->stmts_.empty(), seq->span_)
-        << "Internal error: replay yield path contains an empty sequence";
-    auto stmts = seq->stmts_;
-    auto tail = ReplaceReplayTerminalYield(stmts.back(), replacement);
-    stmts.pop_back();
-    auto tail_stmts = transform_utils::FlattenToStmts(tail);
-    stmts.insert(stmts.end(), tail_stmts.begin(), tail_stmts.end());
-    return loop_repair::MakeBody(stmts, seq->span_);
-  }
-  if (auto scope = As<RuntimeScopeStmt>(body)) {
-    auto new_scope = MutableCopy(scope);
-    new_scope->body_ = ReplaceReplayTerminalYield(scope->body_, replacement);
-    return new_scope;
-  }
-  if (auto scope = As<SplitAivScopeStmt>(body)) {
-    auto new_scope = MutableCopy(scope);
-    new_scope->body_ = ReplaceReplayTerminalYield(scope->body_, replacement);
-    return new_scope;
-  }
-  INTERNAL_UNREACHABLE_SPAN(body->span_) << "Internal error: replay branch must end in a yield";
+ControlFlowBodyPtr RebuildReplayBody(const ControlFlowBodyPtr& body, std::vector<StmtPtr> stmts,
+                                     const ExprReplacementMap& replacements) {
+  auto values = body->yield_values_;
+  for (auto& value : values) value = SubstituteExprIfNeeded(value, replacements);
+  return body->WithStmts(std::move(stmts))->WithYieldValues(std::move(values));
 }
 
 // Store bypass can expose different destination shapes at a conditional join.
 // Keep the original tensor contract using metadata-only views of those buffers;
 // the empty replay lane never writes through them.
-StmtPtr NormalizeLane1TensorYields(const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
-  auto yield = transform_utils::GetLastYieldStmt(body);
-  auto new_yield = MutableCopy(yield);
+ControlFlowBodyPtr NormalizeLane1TensorYields(const ControlFlowBodyPtr& body,
+                                              const std::vector<VarPtr>& return_vars) {
+  auto values = body->yield_values_;
   std::vector<StmtPtr> stmts;
   for (size_t i = 0; i < return_vars.size(); ++i) {
-    const auto& value = yield->value_[i];
+    const auto& value = values[i];
     auto target = AsTensorTypeLike(return_vars[i]->GetType());
     if (!target || structural_equal(target, value->GetType())) continue;
 
@@ -454,20 +434,20 @@ StmtPtr NormalizeLane1TensorYields(const StmtPtr& body, const std::vector<VarPtr
       new_type->tensor_view_ = view;
       view_type = new_type;
     }
-    std::vector<ExprPtr> args{value, std::make_shared<MakeTuple>(target->shape_, yield->span_)};
+    std::vector<ExprPtr> args{value, std::make_shared<MakeTuple>(target->shape_, body->yield_span_)};
     if (!view.valid_shape.empty()) {
-      args.push_back(std::make_shared<MakeTuple>(view.valid_shape, yield->span_));
+      args.push_back(std::make_shared<MakeTuple>(view.valid_shape, body->yield_span_));
     }
     auto call = std::make_shared<Call>(OpRegistry::GetInstance().GetOp("tensor.view"), std::move(args),
                                        std::vector<std::pair<std::string, std::any>>{{"layout", view.layout}},
-                                       view_type, yield->span_);
-    auto alias = std::make_shared<Var>(return_vars[i]->name_hint_ + "_replay_view", view_type, yield->span_);
-    stmts.push_back(std::make_shared<AssignStmt>(alias, call, yield->span_));
-    new_yield->value_[i] = alias;
+                                       view_type, body->yield_span_);
+    auto alias =
+        std::make_shared<Var>(return_vars[i]->name_hint_ + "_replay_view", view_type, body->yield_span_);
+    stmts.push_back(std::make_shared<AssignStmt>(alias, call, body->yield_span_));
+    values[i] = alias;
   }
   if (stmts.empty()) return body;
-  stmts.push_back(new_yield);
-  return ReplaceReplayTerminalYield(body, loop_repair::MakeBody(stmts, yield->span_));
+  return transform_utils::AppendInTrailingScope(body, stmts)->WithYieldValues(std::move(values));
 }
 
 // Lane 1 still needs to replay cross-core handshakes so Ascend910 GM-backed
@@ -538,14 +518,13 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
       auto loop_replacements = replacements;
       auto new_iter_args = RebuildLane1LoopIterArgs(for_stmt->iter_args_, replacements, loop_replacements);
       auto new_return_vars = RebuildLane1LoopReturnVars(for_stmt->return_vars_, new_iter_args, replacements);
-      auto new_body_stmts =
-          BuildNoSplitLane1ReplayStmts(transform_utils::FlattenToStmts(for_stmt->body_), loop_replacements);
+      auto new_body_stmts = BuildNoSplitLane1ReplayStmts(for_stmt->body_->stmts_->stmts_, loop_replacements);
       auto new_for = MutableCopy(for_stmt);
       new_for->start_ = SubstituteExprIfNeeded(for_stmt->start_, replacements);
       new_for->stop_ = SubstituteExprIfNeeded(for_stmt->stop_, replacements);
       new_for->step_ = SubstituteExprIfNeeded(for_stmt->step_, replacements);
       new_for->iter_args_ = std::move(new_iter_args);
-      new_for->body_ = loop_repair::MakeBody(new_body_stmts, for_stmt->span_);
+      new_for->body_ = RebuildReplayBody(for_stmt->body_, std::move(new_body_stmts), loop_replacements);
       new_for->return_vars_ = std::move(new_return_vars);
       result.push_back(new_for);
       continue;
@@ -557,11 +536,11 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
       auto new_return_vars =
           RebuildLane1LoopReturnVars(while_stmt->return_vars_, new_iter_args, replacements);
       auto new_body_stmts =
-          BuildNoSplitLane1ReplayStmts(transform_utils::FlattenToStmts(while_stmt->body_), loop_replacements);
+          BuildNoSplitLane1ReplayStmts(while_stmt->body_->stmts_->stmts_, loop_replacements);
       auto new_while = MutableCopy(while_stmt);
       new_while->condition_ = SubstituteExprIfNeeded(while_stmt->condition_, loop_replacements);
       new_while->iter_args_ = std::move(new_iter_args);
-      new_while->body_ = loop_repair::MakeBody(new_body_stmts, while_stmt->span_);
+      new_while->body_ = RebuildReplayBody(while_stmt->body_, std::move(new_body_stmts), loop_replacements);
       new_while->return_vars_ = std::move(new_return_vars);
       result.push_back(new_while);
       continue;
@@ -569,26 +548,26 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
 
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       auto then_replacements = replacements;
-      auto new_then_stmts = BuildNoSplitLane1ReplayStmts(transform_utils::FlattenToStmts(if_stmt->then_body_),
-                                                         then_replacements);
-      std::optional<StmtPtr> new_else;
+      auto new_then_stmts =
+          BuildNoSplitLane1ReplayStmts(if_stmt->then_body_->stmts_->stmts_, then_replacements);
+      auto new_else = if_stmt->else_body_;
       if (const auto& else_body = if_stmt->else_body_) {
         auto else_replacements = replacements;
-        auto new_else_stmts =
-            BuildNoSplitLane1ReplayStmts(transform_utils::FlattenToStmts(*else_body), else_replacements);
-        new_else = loop_repair::MakeBody(new_else_stmts, if_stmt->span_);
+        auto new_else_stmts = BuildNoSplitLane1ReplayStmts(else_body->stmts_->stmts_, else_replacements);
+        new_else = RebuildReplayBody(if_stmt->else_body_, std::move(new_else_stmts), else_replacements);
       }
       auto new_if = MutableCopy(if_stmt);
       new_if->condition_ = SubstituteExprIfNeeded(if_stmt->condition_, replacements);
-      new_if->then_body_ = loop_repair::MakeBody(new_then_stmts, if_stmt->span_);
+      new_if->then_body_ =
+          RebuildReplayBody(if_stmt->then_body_, std::move(new_then_stmts), then_replacements);
       new_if->else_body_ = new_else;
       if (!if_stmt->return_vars_.empty()) {
-        auto then_yield = transform_utils::GetLastYieldStmt(new_if->then_body_);
-        auto else_yield = new_else ? transform_utils::GetLastYieldStmt(*new_else) : nullptr;
+        auto then_yield = new_if->then_body_;
+        auto else_yield = new_else ? new_else : nullptr;
         INTERNAL_CHECK_SPAN(then_yield && else_yield, if_stmt->span_)
             << "Internal error: replay IfStmt results require yields in both branches";
-        INTERNAL_CHECK_SPAN(then_yield->value_.size() == if_stmt->return_vars_.size() &&
-                                else_yield->value_.size() == if_stmt->return_vars_.size(),
+        INTERNAL_CHECK_SPAN(then_yield->yield_values_.size() == if_stmt->return_vars_.size() &&
+                                else_yield->yield_values_.size() == if_stmt->return_vars_.size(),
                             if_stmt->span_)
             << "Internal error: replay IfStmt yield arity must match its results";
         for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
@@ -603,9 +582,9 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
           // Identical tensor yields already have a compatible join. Retain
           // their actual destination type and backing view; materializing a
           // separate view in each branch would break in-place codegen.
-          if (AsTensorTypeLike(type) &&
-              structural_equal(then_yield->value_[i]->GetType(), else_yield->value_[i]->GetType())) {
-            type = then_yield->value_[i]->GetType();
+          if (AsTensorTypeLike(type) && structural_equal(then_yield->yield_values_[i]->GetType(),
+                                                         else_yield->yield_values_[i]->GetType())) {
+            type = then_yield->yield_values_[i]->GetType();
           }
           if (type != original->GetType()) {
             auto replacement = std::make_shared<Var>(original->name_hint_, type, original->span_);
@@ -615,7 +594,7 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
         }
         new_if->then_body_ = NormalizeLane1TensorYields(new_if->then_body_, new_if->return_vars_);
         if (new_else) {
-          new_if->else_body_ = NormalizeLane1TensorYields(*new_else, new_if->return_vars_);
+          new_if->else_body_ = NormalizeLane1TensorYields(new_else, new_if->return_vars_);
         }
       }
       result.push_back(new_if);
@@ -680,19 +659,21 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
       << "Internal error: dual-dispatch no-split AIV body must contain injected subblock_idx";
   std::vector<StmtPtr> guarded_stmts(injected.body_stmts.begin() + 1, injected.body_stmts.end());
   auto hoisted_prefix = SplitNoSplitSharedPipeSetupPrefix(guarded_stmts);
-  auto lane0_body = loop_repair::MakeBody(hoisted_prefix.branch_stmts, func->span_);
+  auto lane0_body =
+      std::make_shared<ControlFlowBody>(hoisted_prefix.branch_stmts, std::vector<ExprPtr>{}, func->span_);
 
   ExprReplacementMap lane1_replacements;
   auto lane1_stmts = BuildNoSplitLane1ReplayStmts(hoisted_prefix.branch_stmts, lane1_replacements);
-  auto lane1_body = loop_repair::MakeBody(lane1_stmts, func->span_);
+  ControlFlowBodyPtr lane1_body =
+      std::make_shared<ControlFlowBody>(std::move(lane1_stmts), std::vector<ExprPtr>{}, func->span_);
   auto [lane1_cloned_body, lane1_clone_map_unused] = DeepClone(lane1_body);
   (void)lane1_clone_map_unused;
   lane1_body = lane1_cloned_body;
 
   auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, func->span_);
   auto lane0_cond = MakeEq(injected.subblock_idx_expr, zero, func->span_);
-  auto branch_stmt = std::make_shared<IfStmt>(lane0_cond, lane0_body, std::make_optional(lane1_body),
-                                              std::vector<VarPtr>{}, func->span_);
+  auto branch_stmt =
+      std::make_shared<IfStmt>(lane0_cond, lane0_body, lane1_body, std::vector<VarPtr>{}, func->span_);
 
   std::vector<StmtPtr> new_body_stmts{injected.body_stmts.front()};
   new_body_stmts.insert(new_body_stmts.end(), hoisted_prefix.shared_setup_stmts.begin(),
@@ -763,11 +744,12 @@ FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const Progra
 
   auto injected = InjectSubblockIdx(func, /*is_aiv=*/true);
   auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, func->span_);
-  auto primary = loop_repair::MakeBody(prefix.branch_stmts, func->span_);
+  auto primary = std::make_shared<ControlFlowBody>(prefix.branch_stmts, std::vector<ExprPtr>{}, func->span_);
   auto inactive = std::make_shared<ReturnStmt>(inactive_returns, func->span_);
-  auto branch =
-      std::make_shared<IfStmt>(MakeEq(injected.subblock_idx_expr, zero, func->span_), primary,
-                               std::make_optional<StmtPtr>(inactive), std::vector<VarPtr>{}, func->span_);
+  auto branch = std::make_shared<IfStmt>(
+      MakeEq(injected.subblock_idx_expr, zero, func->span_), primary,
+      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{inactive}, std::vector<ExprPtr>{}, func->span_),
+      std::vector<VarPtr>{}, func->span_);
   std::vector<StmtPtr> body{injected.body_stmts.front()};
   body.insert(body.end(), prefix.shared_setup_stmts.begin(), prefix.shared_setup_stmts.end());
   body.push_back(branch);

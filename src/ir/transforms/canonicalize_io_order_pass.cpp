@@ -141,13 +141,12 @@ IOCategory CategorizeStmt(const StmtPtr& stmt, const IOCategoryOps& ops, bool ov
   return IOCategory::TileCompute;
 }
 
-/// Terminators (`YieldStmt`, `ReturnStmt`, `BreakStmt`, `ContinueStmt`) must
+/// Terminators (`ReturnStmt`, `BreakStmt`, `ContinueStmt`) must
 /// stay last in their scope: moving them ahead of a side-effecting `tile.store`
 /// would make the store unreachable. Valid SSA always places a terminator at
 /// the end of the enclosing `SeqStmts`.
 bool IsTerminator(const StmtPtr& stmt) {
-  return std::dynamic_pointer_cast<const YieldStmt>(stmt) ||
-         std::dynamic_pointer_cast<const ReturnStmt>(stmt) ||
+  return std::dynamic_pointer_cast<const ReturnStmt>(stmt) ||
          std::dynamic_pointer_cast<const BreakStmt>(stmt) ||
          std::dynamic_pointer_cast<const ContinueStmt>(stmt);
 }
@@ -259,7 +258,7 @@ class CanonicalizeIOOrderMutator : public IRMutator {
   /// region's total variable uses, and so O(N²) in the pathological worst
   /// case even though it is linear-with-a-small-constant in practice).
   ///
-  /// A trailing terminator (`YieldStmt` / `ReturnStmt` / `BreakStmt` /
+  /// A trailing terminator (`ReturnStmt` / `BreakStmt` /
   /// `ContinueStmt`) is peeled off before sorting and re-appended at the end
   /// so stores can never be emitted after it (which would make them
   /// unreachable / semantically dropped).

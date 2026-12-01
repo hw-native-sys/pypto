@@ -528,9 +528,9 @@ class GraphBodyChecker : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    const auto then_nodes = CountSubtree([&] { VisitStmt(op->then_body_); });
-    const auto else_nodes =
-        op->else_body_ ? CountSubtree([&] { VisitStmt(*op->else_body_); }) : std::pair<size_t, size_t>{};
+    const auto then_nodes = CountSubtree([&] { VisitControlFlowBody(op->then_body_); });
+    const auto else_nodes = op->else_body_ ? CountSubtree([&] { VisitControlFlowBody(op->else_body_); })
+                                           : std::pair<size_t, size_t>{};
     const size_t maximum = std::max(then_nodes.second, else_nodes.second);
     for (const auto& var : op->return_vars_) VisitExpr(var);
     if (maximum != 0 && !topology_invariant_.IsInvariant(op->condition_)) {

@@ -270,7 +270,7 @@ class ParamReadCollector : public IRVisitor {
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -278,16 +278,16 @@ class ParamReadCollector : public IRVisitor {
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     // Bound to a local so the optional's engagement is provable at the use:
     // through `op->`, the analysis cannot tie the guard to the access.
     const auto& else_body = op->else_body_;
-    if (else_body.has_value()) VisitStmt(else_body.value());
+    if (op->HasElse()) VisitControlFlowBody(else_body);
   }
 
   /// The operand indices ``op`` overwrites in place. Such an operand replaces a
@@ -758,7 +758,7 @@ class UpwardExposedUseCollector : public IRVisitor {
     VisitExpr(op->start_);
     VisitExpr(op->stop_);
     VisitExpr(op->step_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -768,7 +768,7 @@ class UpwardExposedUseCollector : public IRVisitor {
     for (const auto& rv : op->return_vars_) Define(rv);
     for (const auto& ia : op->iter_args_) Define(ia);
     VisitExpr(op->condition_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -781,8 +781,8 @@ class UpwardExposedUseCollector : public IRVisitor {
     // Bound to a local so the optional's engagement is provable at the use:
     // through `op->`, the analysis cannot tie the guard to the access.
     const auto& else_body = op->else_body_;
-    if (!else_body.has_value()) return;
-    const std::vector<const Var*> else_new = VisitBranchIsolated(else_body.value());
+    if (!op->HasElse()) return;
+    const std::vector<const Var*> else_new = VisitBranchIsolated(else_body);
     const std::unordered_set<const Var*> then_set(then_new.begin(), then_new.end());
     for (const auto* var : else_new) {
       if (then_set.count(var) > 0) Define(var);
@@ -815,9 +815,9 @@ class UpwardExposedUseCollector : public IRVisitor {
   /// per arm) keeps the walk linear in the branch's own size; total work is
   /// O(N * if-nesting depth), i.e. O(N) for the straight-line bodies that
   /// dominate InCore scopes.
-  std::vector<const Var*> VisitBranchIsolated(const StmtPtr& body) {
+  std::vector<const Var*> VisitBranchIsolated(const ControlFlowBodyPtr& body) {
     const size_t mark = journal_.size();
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     std::vector<const Var*> introduced(journal_.begin() + static_cast<std::ptrdiff_t>(mark), journal_.end());
     for (const auto* var : introduced) defined_.erase(var);
     journal_.resize(mark);
@@ -897,6 +897,20 @@ VarPtr ScopeOutliner::ResolveCallerBinding(const VarPtr& var) const {
  * For each target scope, collects variables referenced in all subsequent statements
  * plus any variables required by a parent scope (propagated via required_outputs_).
  */
+ControlFlowBodyPtr ScopeOutliner::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  // A value computed in an outlined scope can be used only by the enclosing
+  // region's yield. Include those operands when deciding what to export.
+  var_collectors::VarDefUseCollector collector;
+  for (const auto& value : body->yield_values_) collector.VisitExpr(value);
+  std::vector<const Var*> added;
+  for (auto* var : collector.GetAllVarRefs()) {
+    if (required_outputs_.insert(var).second) added.push_back(var);
+  }
+  auto result = IRMutator::VisitControlFlowBody(body);
+  for (auto* var : added) required_outputs_.erase(var);
+  return result;
+}
+
 StmtPtr ScopeOutliner::VisitStmt_(const SeqStmtsPtr& op) {
   std::vector<StmtPtr> new_stmts;
   bool changed = false;
@@ -1041,23 +1055,12 @@ StmtPtr ScopeOutliner::VisitStmt_(const SplitAivScopeStmtPtr& op) { return Visit
 
 namespace {
 
-/// Append @p extra to @p body's trailing YieldStmt, adding one when the body has
-/// none (a loop that carried nothing yields nothing today).
-///
-/// Existing result slots belong to the enclosing control flow even when a
-/// transparent runtime/split scope wraps their yield. Extend that yield in
-/// place, retaining its metadata and scheduling scope; a separate yield would
-/// leave two terminators and lose the original slots at the trailing spine.
-StmtPtr AppendTrailingYieldValues(const StmtPtr& body, const std::vector<ExprPtr>& extra, const Span& span) {
+ControlFlowBodyPtr AppendYieldValues(const ControlFlowBodyPtr& body, const std::vector<ExprPtr>& extra,
+                                     const Span& span) {
   if (extra.empty()) return body;
-  if (transform_utils::GetLastYieldStmt(body)) {
-    return transform_utils::RewriteLastYieldStmt(body, [&](const YieldStmtPtr& yield) -> StmtPtr {
-      auto result = MutableCopy(yield);
-      result->value_.insert(result->value_.end(), extra.begin(), extra.end());
-      return result;
-    });
-  }
-  return SeqStmts::Flatten({body, std::make_shared<YieldStmt>(extra, span)}, span);
+  auto values = body->yield_values_;
+  values.insert(values.end(), extra.begin(), extra.end());
+  return body->WithYieldValues(std::move(values), body->yield_values_.empty() ? span : body->yield_span_);
 }
 
 /// Rebind loop-body references from a carry's seed onto the carry itself.
@@ -1144,9 +1147,10 @@ void ScopeOutliner::NoteStoreTargetRename(const VarPtr& original, const VarPtr& 
   renames.push_back(BodyStoreRename{original, seed, {fresh}});
 }
 
-StmtPtr ScopeOutliner::VisitControlFlowBody(const StmtPtr& body, std::vector<BodyStoreRename>* renames) {
+ControlFlowBodyPtr ScopeOutliner::VisitBranchWithRenames(const ControlFlowBodyPtr& body,
+                                                         std::vector<BodyStoreRename>* renames) {
   body_rename_stack_.emplace_back();
-  auto visited = VisitStmt(body);
+  auto visited = VisitControlFlowBody(body);
   *renames = std::move(body_rename_stack_.back().renames);
   body_rename_stack_.pop_back();
   return visited;
@@ -1178,9 +1182,10 @@ std::vector<VarPtr> ScopeOutliner::MakeCarryReturnVars(const std::vector<BodySto
   return return_vars;
 }
 
-StmtPtr ScopeOutliner::BuildCarriedLoopBody(const StmtPtr& body, const std::vector<BodyStoreRename>& renames,
-                                            const std::vector<IterArgPtr>& carry_iter_args,
-                                            size_t total_carries, const Span& span) const {
+ControlFlowBodyPtr ScopeOutliner::BuildCarriedLoopBody(const ControlFlowBodyPtr& body,
+                                                       const std::vector<BodyStoreRename>& renames,
+                                                       const std::vector<IterArgPtr>& carry_iter_args,
+                                                       size_t total_carries, const Span& span) const {
   INTERNAL_CHECK_SPAN(renames.size() == carry_iter_args.size(), span)
       << "Internal error: carry iter_arg count does not match the rename count";
   std::unordered_map<const Var*, VarPtr> seed_to_iter_arg;
@@ -1193,10 +1198,10 @@ StmtPtr ScopeOutliner::BuildCarriedLoopBody(const StmtPtr& body, const std::vect
   // Rebind before appending: the yielded values are bound *inside* the body and
   // so are never seeds, but keeping the order explicit makes that obvious.
   CarryRebindMutator rebinder(seed_to_iter_arg);
-  auto result = AppendTrailingYieldValues(rebinder.VisitStmt(body), yields, span);
-  auto yield = transform_utils::GetLastYieldStmt(result);
-  INTERNAL_CHECK_SPAN(yield && yield->value_.size() == total_carries, span)
-      << "Internal error: loop body yields " << (yield ? yield->value_.size() : 0)
+  auto result = AppendYieldValues(rebinder.VisitControlFlowBody(body), yields, span);
+  auto yield = result;
+  INTERNAL_CHECK_SPAN(yield && yield->yield_values_.size() == total_carries, span)
+      << "Internal error: loop body yields " << (yield ? yield->yield_values_.size() : 0)
       << " values after threading " << renames.size() << " store-target carries, expected " << total_carries;
   return result;
 }
@@ -1381,13 +1386,13 @@ StmtPtr ScopeOutliner::VisitStmt_(const IfStmtPtr& op) {
   // branch-local post-store aliases are keyed on Vars the other branch cannot
   // name, so they are free to stay, and PublishCarries retargets them below.
   std::vector<BodyStoreRename> then_renames;
-  auto new_then_body = VisitControlFlowBody(op->then_body_, &then_renames);
+  auto new_then_body = VisitBranchWithRenames(op->then_body_, &then_renames);
   RewindRenames(then_renames);
 
   std::vector<BodyStoreRename> else_renames;
-  std::optional<StmtPtr> new_else_body;
-  if (op->else_body_.has_value()) {
-    new_else_body = VisitControlFlowBody(*op->else_body_, &else_renames);
+  auto new_else_body = op->else_body_;
+  if (op->HasElse()) {
+    new_else_body = VisitBranchWithRenames(op->else_body_, &else_renames);
     RewindRenames(else_renames);
   }
 
@@ -1417,8 +1422,8 @@ StmtPtr ScopeOutliner::VisitStmt_(const IfStmtPtr& op) {
     else_values.push_back(it == else_renames.end() ? rename.seed : it->body_values.back());
   }
 
-  StmtPtr result_then = new_then_body;
-  std::optional<StmtPtr> result_else = new_else_body;
+  auto result_then = new_then_body;
+  auto result_else = new_else_body;
   // Existing results are definitions in the parent scope. Remap their types
   // after rewinding branch-local stores, before publishing synthesized carries.
   std::vector<VarPtr> new_return_vars;
@@ -1432,22 +1437,21 @@ StmtPtr ScopeOutliner::VisitStmt_(const IfStmtPtr& op) {
   if (!renames.empty()) {
     // An `if` that already returns values must have both branches yielding, so
     // the missing-else shortcut below is only sound when it returned nothing.
-    INTERNAL_CHECK_SPAN(op->else_body_.has_value() || op->return_vars_.empty(), op->span_)
+    INTERNAL_CHECK_SPAN(op->HasElse() || op->return_vars_.empty(), op->span_)
         << "Internal error: IfStmt declares " << op->return_vars_.size()
         << " return_vars but has no else branch to yield them";
     auto return_vars = MakeCarryReturnVars(renames, op->span_);
-    result_then = AppendTrailingYieldValues(
-        new_then_body, std::vector<ExprPtr>(then_values.begin(), then_values.end()), op->span_);
+    result_then = AppendYieldValues(new_then_body,
+                                    std::vector<ExprPtr>(then_values.begin(), then_values.end()), op->span_);
     // An ``if`` with no else still has to produce a value on the untaken path.
-    result_else =
-        AppendTrailingYieldValues(new_else_body.value_or(SeqStmts::Flatten({}, op->span_)),
-                                  std::vector<ExprPtr>(else_values.begin(), else_values.end()), op->span_);
+    result_else = AppendYieldValues(new_else_body,
+                                    std::vector<ExprPtr>(else_values.begin(), else_values.end()), op->span_);
     new_return_vars.insert(new_return_vars.end(), return_vars.begin(), return_vars.end());
     const size_t expected = op->return_vars_.size() + renames.size();
-    for (const auto& branch : {result_then, *result_else}) {
-      auto yield = transform_utils::GetLastYieldStmt(branch);
-      INTERNAL_CHECK_SPAN(yield && yield->value_.size() == expected, op->span_)
-          << "Internal error: IfStmt branch yields " << (yield ? yield->value_.size() : 0)
+    for (const auto& branch : {result_then, result_else}) {
+      auto yield = branch;
+      INTERNAL_CHECK_SPAN(yield && yield->yield_values_.size() == expected, op->span_)
+          << "Internal error: IfStmt branch yields " << (yield ? yield->yield_values_.size() : 0)
           << " values after threading " << renames.size() << " store-target carries, expected " << expected;
     }
     PublishCarries(renames, return_vars);
