@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -272,7 +273,9 @@ void LayoutCostModel::ValidateUseHorizon() const {
 
 std::string LayoutCostModel::TargetArch() const {
   if (backend_type.has_value()) {
-    return (*backend_type == backend::BackendType::Ascend950) ? "a5" : "a2a3";
+    return backend::GetBackendInstance(*backend_type)
+        ->RequireExtension<backend::AscendTargetSpec>()
+        .toolchain.pto_target_arch;
   }
   return resolved_arch_hint.empty() ? "a2a3" : resolved_arch_hint;
 }
@@ -284,7 +287,9 @@ int64_t LayoutCostModel::GmAccessGranularityBytes() const {
 bool LayoutCostModel::SupportsWideNzMatLoad() const {
   // The pinned A2/A3 TLOAD implementation splits wide NZ Mat gaps into
   // individual bursts. Other targets keep the 16-bit gap restriction.
-  return backend_type == backend::BackendType::Ascend910;
+  if (!backend_type) return false;
+  const auto* spec = backend::GetBackendInstance(*backend_type)->GetExtension<backend::AscendTargetSpec>();
+  return spec && spec->layout.supports_wide_nz_mat_load;
 }
 
 bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const {
