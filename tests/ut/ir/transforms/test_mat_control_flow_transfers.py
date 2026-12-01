@@ -74,9 +74,15 @@ def test_if_selection_does_not_copy_live_inputs(
     # The exact kernel is assembled and run with all three planners in the
     # default mode by test_live_mat_storage_selection.py. Keep native checks
     # for the explicitly disabled (legacy Tile) route, too.
-    with passes.PassContext(
-        pass_verification_instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir
-    ):
+    instruments = pass_verification_instruments
+    if native_ptoas:
+        # The pure Tile-IR counterpart runs this exact program and planner
+        # with roundtrip verification. Keep property verification here, but
+        # don't repeat the read-only printer/parser checks just to assemble it.
+        instruments = [
+            instrument for instrument in instruments if instrument.get_name() != "RoundtripInstrument"
+        ]
+    with passes.PassContext(instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir):
         ir.compile(
             mat_phi.specialize(),
             output_dir=str(tmp_path),

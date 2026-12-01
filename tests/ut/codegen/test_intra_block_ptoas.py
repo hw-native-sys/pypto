@@ -61,13 +61,14 @@ def test_named_scalar_pipe_native(contracts, tmp_path):
     contracts.test_scalar_pipe_emission(tmp_path, validate_native=True)
 
 
-@pytest.mark.parametrize("stage", [1, 2, 3])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_named_pipeline_native(contracts, tmp_path, stage, nested, dynamic):
-    contracts.test_pipeline_preserves_named_event_fences(
-        stage, nested, dynamic, tmp_path, validate_native=True
-    )
+def test_named_pipeline_native(contracts, tmp_path, nested, dynamic):
+    # The IR suite checks every stage (1, 2, 3) against the same sequential
+    # reference, including the event order in emitted PTO. After demotion the
+    # native input is identical for these stages; keep the stage-3 compile
+    # for each independent nested/static-vs-dynamic event case.
+    contracts.test_pipeline_preserves_named_event_fences(3, nested, dynamic, tmp_path, validate_native=True)
 
 
 if __name__ == "__main__":

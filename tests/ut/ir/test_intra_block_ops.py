@@ -532,6 +532,9 @@ class Expected:
     assert printed.count("pl.system.wait_intra_block(") == 1
     assert printed.count("pl.system.set_intra_block(") == 1
     pto = codegen.PTOCodegen().generate(after)
+    # Also guarantee identical assembler input for every stage: the native
+    # test compiles one sequential result per nested/dynamic event case.
+    assert pto == codegen.PTOCodegen().generate(expected)
     assert pto.index("pto.wait_intra_block") < pto.index("pto.tload")
     assert pto.index("pto.tload") < pto.index("pto.tstore")
     assert pto.index("pto.tstore") < pto.index("pto.set_intra_block")
