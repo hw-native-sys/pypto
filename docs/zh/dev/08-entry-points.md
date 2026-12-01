@@ -344,4 +344,4 @@ return-style 执行自动分配纯 `Out` 参数，按声明顺序返回这些位
 重新排列输出，也不重建嵌套 tuple。程序内部的 Call/Submit 结果绑定则遵循
 被调函数的显式返回值到参数映射。
 
-`allow_reg_spill` 默认为 `False`，仅适用于生成的 A5 RegScope VF helper。
+`allow_reg_spill` 默认为 `True`，仅适用于生成的 A5 RegScope VF helper。

@@ -61,7 +61,7 @@ assert compiled.param_names == ["a", "b", "out"]
 | `backend_type` | `Ascend910` | pass 与 codegen 的目标（`Ascend910` / `Ascend950`） |
 | `platform` | `None` | 产物面向的执行平台；必须与派发它的 worker 一致 |
 | `skip_ptoas` | `False` | 停在 `.pto`（MLIR），不构建设备二进制 |
-| `allow_reg_spill` | `False` | 允许生成的 A5 RegScope VF helper 发生寄存器 spill；其他目标和 SIMT helper 不受影响 |
+| `allow_reg_spill` | `True` | 允许生成的 A5 RegScope VF helper 发生寄存器 spill；其他目标和 SIMT helper 不受影响 |
 | `verification_level` | `None` | `NONE` / `BASIC` / `ROUNDTRIP`；`None` 交给 `PYPTO_VERIFY_LEVEL`，否则 `BASIC` |
 | `memory_planner` | `None` | `PYPTO` / `DSA_RP` / `PTOAS` —— 谁规划片上缓冲（[内存](../performance/05-memory.md)） |
 | `diagnostic_phase` | `None` | 警告与性能提示在哪个阶段设门 |

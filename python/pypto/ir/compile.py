@@ -364,7 +364,7 @@ def compile(  # noqa: PLR0913
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
-    allow_reg_spill: bool = False,
+    allow_reg_spill: bool = True,
 ) -> "CompiledProgram | DistributedCompiledProgram":
     """Compile a Program through passes and codegen.
 
@@ -630,7 +630,7 @@ def _compile_to_files(  # noqa: PLR0913
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
-    allow_reg_spill: bool = False,
+    allow_reg_spill: bool = True,
 ) -> _CompilationResult:
     """Run shared contract analysis, passes and codegen without execution wrappers."""
     from ._compile_contract import (  # noqa: PLC0415

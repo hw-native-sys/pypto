@@ -389,4 +389,4 @@ This execution ABI is distinct from logical IR returns: it does not evaluate
 tuples. Call/Submit result binding inside a program instead follows the
 callee's explicit return-to-parameter map.
 
-`allow_reg_spill` defaults to `False` and applies only to generated A5 RegScope VF helpers.
+`allow_reg_spill` defaults to `True` and applies only to generated A5 RegScope VF helpers.

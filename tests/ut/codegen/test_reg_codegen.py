@@ -1804,7 +1804,7 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
     assert result.error is None
     source = result.files[f"vpto/register_kernel/{helper.symbol}.pto"]
-    policy = "allow" if allowed else "deny"
+    policy = "deny" if allowed is False else "allow"
     assert source == f"// pypto.reg_spill: {policy}\n" + helper.source
     manifest = json.loads(result.files["vpto/register_kernel/manifest.json"])
     assert manifest["helpers"][0]["source_sha256"] == hashlib.sha256(source.encode()).hexdigest()

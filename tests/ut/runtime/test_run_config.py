@@ -1249,11 +1249,12 @@ def test_positional_compile_options_platform_is_deprecated():
     assert options.execution_mode is ExecutionMode.ONBOARD
 
 
-@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("allowed", [None, False, True], ids=["default", "deny", "allow"])
 def test_reg_spill_compile_option_propagation(allowed):
-    config = RunConfig(allow_reg_spill=allowed)
-    assert config.compile_kwargs()["allow_reg_spill"] is allowed
-    assert CompileOptions(allow_reg_spill=allowed).as_compile_kwargs()["allow_reg_spill"] is allowed
+    options = {} if allowed is None else {"allow_reg_spill": allowed}
+    expected = allowed is not False
+    assert RunConfig(**options).compile_kwargs()["allow_reg_spill"] is expected
+    assert CompileOptions(**options).as_compile_kwargs()["allow_reg_spill"] is expected
 
 
 @pytest.mark.parametrize("factory", [RunConfig, CompileOptions])

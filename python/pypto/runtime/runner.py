@@ -209,7 +209,7 @@ class RunConfig:
             (``NONE`` / ``CONCISE`` / ``EXPLICIT``) or a ``bool``
             (``True`` -> ``CONCISE``, ``False`` -> ``NONE``). ``EXPLICIT`` resolves
             implicit tile layouts and distributed window buffers in the dump.
-        allow_reg_spill: Allow A5 RegScope VF helpers to use spill storage. Defaults to False.
+        allow_reg_spill: Allow A5 RegScope VF helpers to use spill storage. Defaults to True.
         dump_ptoas_passes: If ``True``, dump full-module intermediate IR after
             every ptoas pass under
             ``<output_dir>/ptoas_passes/<codegen-unit>/``. Has no effect when
@@ -403,7 +403,7 @@ class RunConfig:
     memory_planner: MemoryPlanner | None = None
     dump_ptoas_passes: bool = False
     enable_software_pipeline: bool | None = None
-    allow_reg_spill: bool = False
+    allow_reg_spill: bool = True
 
     if TYPE_CHECKING:
         # The runtime ``__init__`` wrapper installed at the bottom of this
@@ -930,7 +930,7 @@ class CompileOptions:
     memory_planner: MemoryPlanner | None = None
     distributed_config: "DistributedConfig | None" = None
     enable_software_pipeline: bool | None = None
-    allow_reg_spill: bool = False
+    allow_reg_spill: bool = True
 
     def __post_init__(self) -> None:
         if type(self.allow_reg_spill) is not bool:

@@ -179,7 +179,7 @@ class TestMakeCacheKey:
             ("buffer_ir_version", 0),
             ("gather_compare_scratch_version", 2),
             ("enable_software_pipeline", False),
-            ("allow_reg_spill", False),
+            ("allow_reg_spill", True),
         )
 
     def test_tensor_shape_in_key(self):
@@ -1558,7 +1558,9 @@ def test_reg_spill_policy_splits_cache():
     kwargs: dict[str, Any] = dict(
         source_hash="spill-case", param_names=[], tensor_shapes={}, tensor_dtypes={}, dynamic_dims=set()
     )
-    assert make_cache_key(**kwargs) != make_cache_key(**kwargs, allow_reg_spill=True)
+    default_key = make_cache_key(**kwargs)
+    assert default_key == make_cache_key(**kwargs, allow_reg_spill=True)
+    assert default_key != make_cache_key(**kwargs, allow_reg_spill=False)
 
 
 if __name__ == "__main__":
