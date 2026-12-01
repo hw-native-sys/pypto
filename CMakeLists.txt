@@ -380,6 +380,8 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_pipeline_resolved.cpp
     src/ir/verifier/verify_unroll_resolved.cpp
     src/ir/verifier/verify_iter_arg_carry_classified.cpp
+    src/ir/verifier/verify_closed_type_symbols.cpp
+    src/ir/verifier/verify_runtime_scope_lifetimes.cpp
     src/ir/verifier/verify_runtime_scopes_materialized.cpp
     src/ir/verifier/verify_call_directions.cpp
     src/ir/verifier/verify_tile_type_coherence.cpp

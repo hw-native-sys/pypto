@@ -25,6 +25,8 @@
 
 `PassProperties` 为空（`include/pypto/ir/transforms/pass_properties.h` 中的 `kSimplifyProperties`）是有意为之：Simplify 在重写表达式、删除死绑定，以及折叠可证明的分支或纯零次/单次循环时，仍保留 `SSAForm`、`NormalizedStmtStructure`、`IncoreTileOps` 等已建立的属性。InitMemRef 使用的仅常量辅助函数则保留这些控制流语句及其 yield 槽位。 在进入约束上下文前,它仍会证明分支的可达性：不可达分支只重映射变量,不求值其算术表达式,也不记录相互矛盾的标量边界。
 
+对于 `tensor.dim(x, axis)`，常量轴从张量类型中选取物理维度，负轴从末尾计数。维度大小已知时，Simplify 生成保留调用结果类型和源码位置的整数常量。动态维度和动态轴保留为运行时读取。
+
 整数及 INDEX 表达式重写保留声明的结果类型。若化简选中的操作数具有不同的整数类型，会保留转换（插入 cast，或折叠为对应类型的常量）。例如，结果声明为 INT32 的 `(index + 1) - 1` 会化简为 `cast(index, INT32)`。打印器通过 `pl.const(value, dtype)` 保留非 INDEX 整数常量的类型，包括传播到嵌套 Call 参数中的常量。
 
 布尔绑定通过值代换生效，不参与数值排序分析；浮点绑定同样可以代入已知值，但浮点代数重写规则仍保持禁用，保留类型与带符号零。

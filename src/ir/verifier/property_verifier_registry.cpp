@@ -102,6 +102,8 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::InlineFunctionsEliminated, CreateInlineFunctionsEliminatedPropertyVerifier);
   Register(IRProperty::OrchestrationReferencesResolved,
            CreateOrchestrationReferencesResolvedPropertyVerifier);
+  Register(IRProperty::ClosedTypeSymbols, CreateClosedTypeSymbolsPropertyVerifier);
+  Register(IRProperty::RuntimeScopeLifetimeValid, CreateRuntimeScopeLifetimeValidPropertyVerifier);
   Register(IRProperty::RuntimeScopesMaterialized, CreateRuntimeScopesMaterializedPropertyVerifier);
   Register(IRProperty::GraphBoundaryLegalized, CreateGraphBoundaryLegalizedPropertyVerifier);
   // TensorViewCanonical (RFC #1300 §2.4): strict mode — every TensorView

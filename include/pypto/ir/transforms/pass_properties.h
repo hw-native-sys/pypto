@@ -34,8 +34,12 @@ inline const PassProperties kLowerGraphForRuntimeProperties{
 // into their call sites. A helper may return a final phased accumulator value
 // that the caller immediately consumes with a final store; checking each
 // function separately before inlining would reject that legal pair.
+// Inlining and outlining replace function signatures. Drop any cached proof
+// of closure, then verify the new signatures at each of these boundaries.
 inline const PassProperties kInlineFunctionsProperties{
-    .produced = {IRProperty::InlineFunctionsEliminated, IRProperty::AccStorePhaseValid}};
+    .produced = {IRProperty::InlineFunctionsEliminated, IRProperty::AccStorePhaseValid,
+                 IRProperty::ClosedTypeSymbols},
+    .invalidated = {IRProperty::ClosedTypeSymbols}};
 
 // -- SynthesizeAllReduceSignals and MaterializeCommDomainScopes passes (run
 //    late in the pipeline, after phase-fence expansion and immediately before
@@ -191,12 +195,16 @@ inline const PassProperties kLowerCompositeOpsProperties{};
 // erases the node (pass 23).
 inline const PassProperties kOutlineIncoreScopesProperties{
     .required = {IRProperty::SSAForm},
-    .produced = {IRProperty::SSAForm, IRProperty::SplitIncoreOrch, IRProperty::AivSplitValid}};
+    .produced = {IRProperty::SSAForm, IRProperty::SplitIncoreOrch, IRProperty::AivSplitValid,
+                 IRProperty::ClosedTypeSymbols},
+    .invalidated = {IRProperty::ClosedTypeSymbols}};
 
 // -- Cluster outlining pass ---------------------------------------------------
 
 inline const PassProperties kOutlineClusterScopesProperties{
-    .required = {IRProperty::SSAForm}, .produced = {IRProperty::SSAForm, IRProperty::ClusterOutlined}};
+    .required = {IRProperty::SSAForm},
+    .produced = {IRProperty::SSAForm, IRProperty::ClusterOutlined, IRProperty::ClosedTypeSymbols},
+    .invalidated = {IRProperty::ClosedTypeSymbols}};
 
 inline const PassProperties kDeduplicateOutlinedKernelsProperties{
     .required = {IRProperty::SSAForm, IRProperty::SplitIncoreOrch, IRProperty::ClusterOutlined,
@@ -209,7 +217,8 @@ inline const PassProperties kDeduplicateOutlinedKernelsProperties{
 inline const PassProperties kOutlineHierarchyScopesProperties{
     .required = {IRProperty::SSAForm},
     .produced = {IRProperty::SSAForm, IRProperty::HierarchyOutlined,
-                 IRProperty::OrchestrationReferencesResolved}};
+                 IRProperty::OrchestrationReferencesResolved, IRProperty::ClosedTypeSymbols},
+    .invalidated = {IRProperty::ClosedTypeSymbols}};
 
 // -- Graph outlining pass -----------------------------------------------------
 
@@ -221,7 +230,8 @@ inline const PassProperties kOutlineHierarchyScopesProperties{
 // GraphOutlined claim contradicted by a surviving GraphScopeStmt.
 inline const PassProperties kOutlineGraphScopesProperties{
     .required = {IRProperty::SSAForm, IRProperty::InlineFunctionsEliminated},
-    .produced = {IRProperty::SSAForm, IRProperty::GraphOutlined}};
+    .produced = {IRProperty::SSAForm, IRProperty::GraphOutlined, IRProperty::ClosedTypeSymbols},
+    .invalidated = {IRProperty::ClosedTypeSymbols}};
 
 // -- Tensor-to-tile conversion pass ------------------------------------------
 
