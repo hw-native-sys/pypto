@@ -795,12 +795,12 @@ class TestOpMemorySpecRegistry:
         assert spec["input_constraints"] == []
 
     def test_store_spec(self):
-        """tile.store input 0 accepts Vec or Acc."""
+        """The source accepts Vec or Acc and the optional scale resides in Scaling."""
         spec = ir.get_op_memory_spec("tile.store")
         assert spec is not None
         constraints = spec["input_constraints"]
-        assert len(constraints) == 1
         assert set(constraints[0]) == {ir.MemorySpace.Vec, ir.MemorySpace.Acc}
+        assert constraints[1:] == [[], [], [ir.MemorySpace.Scaling]]
 
     @pytest.mark.parametrize(
         "op_name",
