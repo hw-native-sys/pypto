@@ -309,12 +309,11 @@ def catalog_distributed_names(catalog_path: Path) -> set[str]:
     except OSError as exc:
         raise CatalogError([f"cannot read catalog {catalog_path}: {exc}"]) from exc
 
-    match = _DISTRIBUTED_SECTION.search(text)
+    match = _DISTRIBUTED_SECTION.search(_CODE_FENCE.sub("", text))
     if match is None:
         raise CatalogError([f"no '## Distributed' section found in {catalog_path}"])
 
-    section = _CODE_FENCE.sub("", match.group(1))
-    lines = section.splitlines()
+    lines = match.group(1).splitlines()
     names: set[str] = set()
     row_errors: list[str] = []
     i = 0

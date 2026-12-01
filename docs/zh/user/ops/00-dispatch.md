@@ -43,10 +43,12 @@
 `pld`，即使某次调用本身不跨 rank（例如 `pld.window`、`pld.rank`）。这一分布式范围
 之外的操作使用 `pl`。命名空间的切分与 `pl` 一致 —— `pld.tile.*` 用于 InCore 函数内部的
 tile 操作，`pld.tensor.*` 用于整张张量（编排层或 InCore composite 集合通信），
-`pld.system.*` 用于 rank/信号原语 ——
-`world_size`、`num_workers`、`alloc_window_buffer`、`window`、`get_comm_ctx`、`rank`、`nranks`、
-`remote_load`、`remote_store` 这几个名字有按名字派发的 2 段式简写；其余 `pld` 算子
-都需要完整的 3 段式写法。这些操作所基于的模型见
+`pld.system.*` 用于 rank/信号原语。
+
+`world_size`、`num_workers`、`alloc_window_buffer`、`window`、`get_comm_ctx`、`rank`、
+`nranks` 和 `remote_load` 这八个算子在 `pld` 下都有直接别名。
+`pld.remote_store` 根据源操作数的类型分派：tensor 调用 `pld.tensor.remote_store`，
+tile 调用 `pld.tile.remote_store`。其余 `pld` 算子使用完整的三段式写法。分布式编程模型见
 [分布式编程](../distributed/index.md)。
 
 ```python

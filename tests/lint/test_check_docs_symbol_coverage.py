@@ -60,6 +60,33 @@ def test_catalog_ignores_fenced_example(tmp_path: Path) -> None:
     assert coverage.catalog_distributed_names(catalog) == set()
 
 
+def test_fenced_heading_does_not_end_distributed_section(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.md"
+    catalog.write_text(
+        "# Catalog\n\n## Distributed\n\n"
+        "```text\n## Example\n```\n\n"
+        "| Operation | API |\n"
+        "| --- | --- |\n"
+        "| Put | `pld.tensor.put` |\n",
+        encoding="utf-8",
+    )
+    assert coverage.catalog_distributed_names(catalog) == {"put"}
+
+
+def test_fenced_distributed_section_does_not_count(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.md"
+    catalog.write_text(
+        "# Catalog\n\n```markdown\n## Distributed\n\n"
+        "| Operation | API |\n"
+        "| --- | --- |\n"
+        "| Put | `pld.tensor.put` |\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(coverage.CatalogError, match="no '## Distributed' section"):
+        coverage.catalog_distributed_names(catalog)
+
+
 def test_catalog_requires_table_header_and_separator(tmp_path: Path) -> None:
     """Pipe-prefixed data lines are not a catalog table without the standard header."""
     catalog = tmp_path / "catalog.md"

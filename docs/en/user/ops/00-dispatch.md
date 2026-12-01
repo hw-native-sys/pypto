@@ -51,11 +51,14 @@ window/rank/context primitives that support them even when a particular call sta
 local (`pld.window`, `pld.rank`); everything outside that distributed surface is `pl`.
 The namespace split mirrors `pl` — `pld.tile.*` on tile operands inside an InCore
 function, `pld.tensor.*` on whole tensors (orchestration or an InCore composite
-collective), `pld.system.*` for rank/signal primitives — and a 2-segment short form
-dispatches by name for `world_size`, `num_workers`, `alloc_window_buffer`, `window`,
-`get_comm_ctx`, `rank`, `nranks`, `remote_load`, and `remote_store`; every other `pld`
-op needs its 3-segment spelling. See [Distributed Programming](../distributed/index.md)
-for the model these operate on.
+collective), and `pld.system.*` for rank/signal primitives.
+
+Eight operators have direct aliases under `pld`: `world_size`, `num_workers`,
+`alloc_window_buffer`, `window`, `get_comm_ctx`, `rank`, `nranks`, and `remote_load`.
+`pld.remote_store` dispatches on its source operand: a tensor selects
+`pld.tensor.remote_store` and a tile selects `pld.tile.remote_store`. All other
+`pld` operators use their 3-segment spelling. See
+[Distributed Programming](../distributed/index.md) for the distributed model.
 
 ```python
 c = pl.add(a, b)          # dispatches on the type of a and b
