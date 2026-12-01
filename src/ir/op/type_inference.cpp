@@ -35,6 +35,7 @@
 #include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
@@ -616,6 +617,15 @@ bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
   // The one no-scale FIXPIPE conversion: the f32 accumulator narrowed on the way
   // out. An INT32 accumulator has no unscaled target but INT32 itself.
   return accumulator == DataType::FP32 && (out == DataType::FP16 || out == DataType::BF16);
+}
+
+ExprPtr GetFixpipeScaleOperand(const CallPtr& call) {
+  if (call && ((call->args_.size() == 4 && IsOp(call, "tile.store")) ||
+               (call->args_.size() == 2 && IsOp(call, "tile.move")))) {
+    const auto& operand = call->args_.back();
+    if (operand && As<TileType>(operand->GetType())) return operand;
+  }
+  return nullptr;
 }
 
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant) {

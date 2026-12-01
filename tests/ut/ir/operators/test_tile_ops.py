@@ -10037,13 +10037,28 @@ def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
         ir.Span.unknown(),
     )
     with pytest.raises((TypeError, ValueError), match="valid scale word"):
-        ir.op.tile.move_fp(acc, short_scale, dtype=DataType.FP16)
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=short_scale)
     with pytest.raises((TypeError, ValueError), match="does not support FIXPIPE"):
-        ir.op.tile.move_fp(acc, scale, dtype=DataType.FP32)
-    out = ir.op.tile.move_fp(acc, scale, dtype=DataType.FP16)
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP32, pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="target_memory=Mat"):
+        ir.op.tile.move(acc, ir.MemorySpace.Vec, dtype=DataType.FP16, pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="requires a FIXPIPE scale tile"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16)
+    out = ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale)
     assert isinstance(out.type, ir.TileType)
     assert out.type.dtype == DataType.FP16
     assert out.type.memory_space == ir.MemorySpace.Mat
+
+
+def test_store_channel_scale_excludes_partition_shapes_and_atomic():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
+    scale = ir.Var("scale", ir.TileType([1, 64], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    out = ir.Var("out", ir.TensorType([32, 64], DataType.FP16), span)
+    with pytest.raises(ValueError, match="partition shapes"):
+        tile.store(acc, [0, 0], out, shapes=[32, 64], pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="cannot combine.*atomic"):
+        tile.store(acc, [0, 0], out, atomic=1, pre_quant=scale)
 
 
 if __name__ == "__main__":

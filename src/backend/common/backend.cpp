@@ -46,6 +46,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace backend {
@@ -562,6 +563,18 @@ std::optional<ir::PipeType> InferCommonPtoPipe(const Backend& backend, const ir:
   std::vector<ir::MemorySpace> result_spaces;
   CollectPipeMemorySpaces(call->GetType(), &result_spaces);
   const std::optional<ir::MemorySpace> result_space = UniquePipeMemorySpace(std::move(result_spaces));
+
+  if (const auto scale = ir::GetFixpipeScaleOperand(call)) {
+    // Scaling supplies control words; only the accumulator is transferred.
+    const auto destination = ir::IsOp(call, "tile.move") ? ir::MemorySpace::Mat : ir::MemorySpace::DDR;
+    if (result_space != destination ||
+        GetTypeMemorySpace(call->args_[0]->GetType()) != ir::MemorySpace::Acc ||
+        GetTypeMemorySpace(scale->GetType()) != ir::MemorySpace::Scaling ||
+        !HasDirectMemoryRoute(backend, ir::MemorySpace::Mat, ir::MemorySpace::Scaling)) {
+      return std::nullopt;
+    }
+    return InferTransferPipe(backend, ir::MemorySpace::Acc, destination);
+  }
 
   std::vector<ir::MemorySpace> input_spaces;
   for (const ir::ExprPtr& argument : call->args_) {

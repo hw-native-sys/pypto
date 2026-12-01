@@ -3786,7 +3786,8 @@ class TestFixpipeEpilogueCodegen:
             if ir.is_incore_type(func.func_type)
         )
 
-    def test_a5_vector_fixpipe_assembles(self, tmp_path):
+    @pytest.fixture
+    def vector_fixpipe_program(self):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
@@ -3804,14 +3805,31 @@ class TestFixpipeEpilogueCodegen:
                 a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
                 b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
                 c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
-                gm = pl.tile.store_fp(c, [0, 0], gm, fp, pre_relu=True)
-                c_mat = pl.tile.move_fp(c, fp, dtype=pl.FP16, pre_relu=True)
+                gm = pl.tile.store(c, [0, 0], gm, pre_quant=fp, pre_relu=True)
+                c_mat = pl.tile.move(c, pl.Mem.Mat, dtype=pl.FP16, pre_quant=fp, pre_relu=True)
                 eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
                 copied = pl.tile.matmul(pl.tile.move(c_mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
                 out_mat = pl.tile.store(copied, [0, 0], out_mat)
                 return gm, out_mat
 
-        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        return Prog
+
+    def test_a2a3_rejects_vector_fixpipe(self, vector_fixpipe_program):
+        # Plan on A5 so the A2/A3 emitter sees the actual writeback, including
+        # its Scaling operand, after all memory-routing passes have finished.
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+        with ir.PassContext([], ir.VerificationLevel.BASIC):
+            pipeline = PassManager.get_strategy(OptimizationStrategy.Default)
+            optimized = pipeline.run_passes(vector_fixpipe_program)
+        kernel = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        with pytest.raises(ValueError, match=r"tile\.store with a FIXPIPE scale tile requires A5"):
+            codegen.PTOCodegen().generate(ir.Program([kernel], kernel.name, optimized.span))
+
+    def test_a5_vector_fixpipe_assembles(self, tmp_path, vector_fixpipe_program):
+        mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend950)
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling.*reluPreMode", mlir), mlir
         assert re.search(r"pto\.tmov ins\(.*loc=acc.*, %.*loc=scaling.*loc=mat.*reluPreMode", mlir), mlir
         src = tmp_path / "vector_fixpipe.pto"
@@ -3842,7 +3860,7 @@ class TestFixpipeEpilogueCodegen:
                 a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
                 b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
                 c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
-                return pl.tile.store_fp(c, [0, 0], out, fp)
+                return pl.tile.store(c, [0, 0], out, pre_quant=fp)
 
         mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling", mlir), mlir

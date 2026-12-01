@@ -115,7 +115,8 @@ class AccToGmStoreVisitor : public IRVisitor {
     // only valid with src loc=acc"), but only against a line in a generated
     // `.pto`, and a `pre_quant` on a Vec source it accepts outright and then
     // ignores.
-    const bool has_epilogue = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
+    const auto scale_tile = GetFixpipeScaleOperand(call);
+    const bool has_epilogue = scale_tile || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
                               call->GetKwarg<bool>("pre_relu", false);
     if (*tile_type->memory_space_ != MemorySpace::Acc) {
       if (has_epilogue) {
@@ -137,6 +138,17 @@ class AccToGmStoreVisitor : public IRVisitor {
 
     const auto& dtype = tensor_type->dtype_;
     const auto& src_dtype = tile_type->dtype_;
+
+    if (scale_tile) {
+      // The packed vector modes are validated by tile.store type deduction.
+      // The scalar scale-bearing table below describes different ISA overloads.
+      if (handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "AccToGmStoreValid", 1,
+                                  "tile.store with a FIXPIPE scale tile requires A5 Scaling memory",
+                                  call->span_);
+      }
+      return;
+    }
 
     // A `pre_quant` store is the scale-bearing writeback, so neither rule below
     // applies to it: the destination whitelist excludes exactly the INT8 that a

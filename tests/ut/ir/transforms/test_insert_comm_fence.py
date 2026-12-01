@@ -84,7 +84,7 @@ def test_window_store_then_notify():
     ir.assert_structural_equal(_apply(Before), Expected)
 
 
-def test_window_store_fp_then_notify():
+def test_window_store_with_channel_scale_then_notify():
     # Per-channel FIXPIPE writeback is also a local publishing write.
     @pl.program
     class Before:
@@ -103,7 +103,7 @@ def test_window_store_fp_then_notify():
             c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
             fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
             fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
-            pl.tile.store_fp(c, [0, 0], win, fp)
+            pl.tile.store(c, [0, 0], win, pre_quant=fp)
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)
 
     @pl.program
@@ -123,7 +123,7 @@ def test_window_store_fp_then_notify():
             c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
             fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
             fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
-            pl.tile.store_fp(c, [0, 0], win, fp)
+            pl.tile.store(c, [0, 0], win, pre_quant=fp)
             pl.system.cacheinvalid(win, [32, 32], [0, 0])
             pl.system.fence()
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.AtomicAdd)

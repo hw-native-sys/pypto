@@ -42,9 +42,10 @@
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/phase.h"
-#include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/common/pto_ops_internal.h"
@@ -197,6 +198,7 @@ static const std::unordered_set<std::string_view>& LayoutAwareOps() {
       "tile.matmul",
       "tile.matmul_bias",
       "tile.concat",
+      "tile.move_fp",
       "tile.gather",
   };
   return kLayoutAwareOps;
@@ -1119,6 +1121,7 @@ static const SimpleOpEntry kSimpleOps[] = {
     // Data movement/layout operations
     {"tile.concat",          "pto.tconcat",          2},
     // tile.move has custom codegen (PTOAS same-handle elision and baked-address validation)
+    {"tile.move_fp",         "pto.tmov.fp",          2},
     // tile.transpose has custom codegen (MakeTileTransposeCodegenPTO): pto.ttrans needs
     // ins(%src, %tmp : tile_type, tile_type) where %tmp is a scratch workspace tile, NOT
     // the axis-index integers that tile.transpose(src, axis0, axis1) carries in the IR.
@@ -1262,8 +1265,25 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // in-place same-address instruction.
   reg("tile.move", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
+    if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
+      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+      const auto dst = codegen.GetCurrentResultTileType();
+      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
+          << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
+      const auto& acc = op->args_[0];
+      // The scaled TMOV overload types each input individually in PTO assembly.
+      std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
+                         codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) + " : " +
+                         codegen.GetExprTypeAnnotation(scale) + ") outs(" + codegen.GetCurrentResultTarget() +
+                         " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
+      if (op->GetKwarg<bool>("pre_relu", false)) line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+      codegen.Emit(line);
+      return std::string("");
+    }
     INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-        << "tile.move requires 1 argument, got " << op->args_.size();
+        << "tile.move expects a tile and an optional FIXPIPE scale tile";
+    CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
+        << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
 
     // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
     // and the reuse-packer's not_inplace_safe gate are both skipped). A
@@ -1317,29 +1337,6 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
                  quant_type + ">}");
     return std::string("");
   });
-
-  if (ShouldRegister(exclude_ops, "tile.move_fp")) {
-    backend.RegisterOp("tile.move_fp")
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
-          auto& codegen = AsPto(codegen_base);
-          CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
-              << "tile.move_fp requires a PyPTO memory planner to enforce the 4 KiB FIXPIPE limit";
-          const auto& src = op->args_[0];
-          const auto& fp = op->args_[1];
-          const auto src_ssa = codegen.GetExprAsCode(src);
-          const auto fp_ssa = codegen.GetExprAsCode(fp);
-          std::string line = "pto.tmov ins(" + src_ssa + " : " + codegen.GetExprTypeAnnotation(src) + ", " +
-                             fp_ssa + " : " + codegen.GetExprTypeAnnotation(fp) + ") outs(" +
-                             codegen.GetCurrentResultTarget() + " : " +
-                             codegen.GetCurrentResultTileBufTypeString() + ")";
-          if (op->GetKwarg<bool>("pre_relu", false)) {
-            line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
-          }
-          codegen.Emit(line);
-          return std::string("");
-        })
-        .f_infer_pipe([](const ir::CallPtr&) { return ir::PipeType::FIX; });
-  }
 
   reg("tile.transpose", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileTransposeCodegenPTO(op, codegen);
