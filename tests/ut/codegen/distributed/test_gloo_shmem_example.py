@@ -26,6 +26,7 @@ from pypto.ir._compile_contract import analyze_contract
 from pypto.ir.compiled_artifact import CompiledArtifact
 
 from examples.distributed.gloo_shmem_utils import compile_eager_kernel, load_eager_kernel
+from examples.models.deepseek_v4_flash import runner as deepseek_runner
 from examples.models.qwen3_tp import runner as qwen_runner
 
 
@@ -180,6 +181,69 @@ def test_qwen_runner_clears_signal_before_rank_rendezvous(monkeypatch, tmp_path,
     )
     qwen_runner.Runner(tmp_path, tmp_path, rank=0, local_rank=0, capture=capture)
     assert events == ["zero", "sync", "barrier"]
+
+
+def test_qwen_prepare_updates_inputs_without_advancing_position():
+    runner = qwen_runner.Runner.__new__(qwen_runner.Runner)
+    runner.position = 0
+    runner.ids = torch.zeros(qwen_runner.k.TOK, dtype=torch.int32)
+    runner.attention = {
+        mode: (torch.empty(0), torch.empty(0), torch.empty(qwen_runner.k.TOK, width))
+        for mode, width in ((True, qwen_runner.k.TOK), (False, qwen_runner.k.MAX_CACHE))
+    }
+    runner.npu = SimpleNamespace(synchronize=lambda: None)
+    address = runner.ids.data_ptr()
+    assert runner.prepare_step([11, 12, 13]) == (3, True)
+    assert runner.position == 0
+    assert runner.ids[:4].tolist() == [11, 12, 13, 0]
+    assert runner.attention[True][2][2, :4].tolist() == [0, 0, 0, -1e9]
+    assert runner.prepare_step([21, 22, 23]) == (3, True)
+    assert runner.ids.data_ptr() == address
+    assert runner.ids[:3].tolist() == [21, 22, 23]
+    runner.position = 3
+    assert runner.prepare_step([31]) == (1, False)
+    assert runner.position == 3
+    assert runner.attention[False][2][0, :5].tolist() == [0, 0, 0, 0, -1e9]
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_qwen_finish_retains_captured_resources_until_graph_destruction(capture, monkeypatch):
+    events = []
+    runner = qwen_runner.Runner.__new__(qwen_runner.Runner)
+    runner.capture = capture
+    runner.position = 5
+    runner.logits = torch.arange(12).reshape(3, 4)
+    runner.npu = SimpleNamespace(synchronize=lambda: events.append("sync"))
+    monkeypatch.setattr(runner, "state", SimpleNamespace(drain=lambda: events.append("drain")), raising=False)
+    torch.testing.assert_close(runner.finish_step(1), runner.logits[0])
+    assert runner.position == 6
+    assert events == (["sync"] if capture else ["sync", "drain"])
+
+
+@pytest.mark.parametrize("runner_class", [qwen_runner.Runner, deepseek_runner.Runner])
+def test_runner_close_retires_failed_submissions_before_reporting_error(runner_class):
+    events = []
+    error = RuntimeError("preparation refused")
+
+    def drain():
+        events.append("drain")
+        raise error
+
+    def close():
+        events.append("close")
+        raise error
+
+    runner = runner_class.__new__(runner_class)
+    runner.npu = SimpleNamespace(synchronize=lambda: events.append("sync"))
+    runner.graphs = {"decode": SimpleNamespace(reset=lambda: events.append("reset"))}
+    runner.state = SimpleNamespace(drain=drain, close=close)
+    with pytest.raises(RuntimeError) as raised:
+        runner.close()
+    assert raised.value is error
+    assert "close" in events
+    assert events[0] == "sync"
+    if runner_class is qwen_runner.Runner:
+        assert events.index("reset") < events.index("close")
 
 
 if __name__ == "__main__":

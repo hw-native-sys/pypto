@@ -155,7 +155,8 @@ class Runner:
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
-        self.state.drain()
+        # close() joins submissions and closes the worker before reporting a
+        # retired preparation failure. A separate drain() would skip cleanup.
         self.state.close()
 
     def reset(self) -> None:
@@ -165,7 +166,8 @@ class Runner:
         self.hidden.zero_()
         self.position = 0
 
-    def forward(self, token_ids: list[int]) -> torch.Tensor:
+    def prepare_step(self, token_ids: list[int]) -> tuple[int, bool]:
+        """Update persistent inputs before eager execution or graph replay."""
         n_tok = len(token_ids)
         prefill = self.position == 0
         if not 1 <= n_tok <= k.TOK or (not prefill and n_tok != 1):
@@ -184,6 +186,15 @@ class Runner:
         )
         self.attention[prefill][2].copy_(torch.where(allowed, 0.0, -1e9))
         self.npu.synchronize()
+        return n_tok, prefill
+
+    def submit_forward(self, n_tok: int, prefill: bool) -> torch.Tensor:
+        """Submit only device work; callers own capture and completion."""
+        self._compute(n_tok, prefill)
+        return self.logits
+
+    def forward(self, token_ids: list[int]) -> torch.Tensor:
+        n_tok, prefill = self.prepare_step(token_ids)
         if self.capture:
             key = (self.position, n_tok)
             if key not in self.graphs:
@@ -199,6 +210,10 @@ class Runner:
                 self.graphs[key].replay()
         else:
             self._compute(n_tok, prefill)
+        return self.finish_step(n_tok)
+
+    def finish_step(self, n_tok: int) -> torch.Tensor:
+        """Read the completed output and advance the logical KV position."""
         self.npu.synchronize()
         # Live graphs retain all tickets; replay creates no new submissions.
         # Reclaim them once in close(), after resetting every graph.

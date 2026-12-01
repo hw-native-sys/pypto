@@ -324,10 +324,9 @@ class VariantPlan:
             generated ``@pl.program`` must define them in.
         jit_func: The ``JITFunction`` each variant specializes.
         binding: Folded constexpr text per parameter, per variant.
-        origin: ``(caller variant, call name, call node)`` for the first call
-            site that produced each dep variant. Metadata is resolved from that
-            site, so each binding reads the tensors live at its own call rather
-            than at the first call sharing its name.
+        origin: Candidate ``(caller variant, call name, call node)`` sites for
+            each dep variant, in discovery order. Metadata uses the first live
+            site, so a statically eliminated call cannot seed a live variant.
         call_targets: Per variant, ``(call name, ordinal) -> callee variant``.
             The ordinal is the call's position among same-named calls in source
             order, which is how the specializer tells two otherwise identical
@@ -337,7 +336,7 @@ class VariantPlan:
     order: list[VariantKey]
     jit_func: "dict[VariantKey, JITFunction]"
     binding: dict[VariantKey, dict[str, str]]
-    origin: dict[VariantKey, tuple[VariantKey, str, ast.Call]]
+    origin: dict[VariantKey, list[tuple[VariantKey, str, ast.Call]]]
     call_targets: dict[VariantKey, dict[tuple[str, int], VariantKey]]
     # Submit parses result arity from the emitted declaration.
     submitted: set[VariantKey]
@@ -446,8 +445,8 @@ def expand_constexpr_variants(
                         plan.jit_func[dep_key] = dep
                         plan.binding[dep_key] = values
                         plan.call_targets[dep_key] = {}
-                        plan.origin[dep_key] = (caller_key, call_name, call)
                         variants_by_func.setdefault(id(dep), []).append(dep_key)
+                    plan.origin.setdefault(dep_key, []).append((caller_key, call_name, call))
                     plan.call_targets[caller_key][(call_name, ordinal)] = dep_key
                     # Dependency views only admit a bare call or a Submit.
                     if isinstance(call.func, ast.Attribute):

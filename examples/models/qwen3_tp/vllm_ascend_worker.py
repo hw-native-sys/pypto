@@ -9,17 +9,22 @@
 
 """Fixed-shape Qwen3-14B model execution for the vLLM Ascend V1 executor."""
 
+from functools import partial
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from vllm.compilation import monitor
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.worker.worker import NPUWorker
 
 from . import kernels as k
@@ -70,13 +75,20 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
             or config.speculative_config is not None
             or config.kv_transfer_config is not None
             or config.lora_config is not None
-            or not model.enforce_eager
             or not 1 <= model.max_model_len <= k.MAX_CACHE
         ):
             raise ValueError(
-                "PyPTO worker requires eager TP2 with one sequence, no speculative decoding, "
+                "PyPTO worker requires TP2 with one sequence, no speculative decoding, "
                 "prefix caching, chunked prefill, KV transfer, LoRA or async scheduling"
             )
+        compilation = config.compilation_config
+        self._capture = not model.enforce_eager
+        if self._capture and (
+            compilation.cudagraph_mode != CUDAGraphMode.FULL or compilation.mode != CompilationMode.NONE
+        ):
+            raise ValueError("PyPTO ACL Graph requires compilation mode NONE and cudagraph_mode FULL")
+        self._acl_graphs: dict[tuple[int, int], ACLGraphWrapper] = {}
+        self._graph_replays = 0
         hf = model.hf_config
         if (
             hf.model_type != "qwen3"
@@ -108,7 +120,7 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
             Path(paths["weights"]),
             dist.get_rank(group),
             self.local_rank,
-            capture=False,
+            capture=self._capture,
             gloo_group=group,
         )
         try:
@@ -136,7 +148,51 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
         """The worker accepts text tokens only."""
 
     def _forward(self, runner: Runner, tokens: list[int]) -> torch.Tensor:
-        return runner.forward(tokens)
+        if not self._capture:
+            return runner.forward(tokens)
+        n_tok, prefill = runner.prepare_step(tokens)
+        key = (runner.position, n_tok)
+        wrapper = self._acl_graphs.get(key)
+        if wrapper is None:
+            wrapper = ACLGraphWrapper(
+                partial(runner.submit_forward, n_tok, prefill),
+                self.vllm_config,
+                runtime_mode=CUDAGraphMode.FULL,
+            )
+        with (
+            runner.npu.stream(runner.stream),
+            set_forward_context(
+                None,
+                self.vllm_config,
+                num_tokens=n_tok,
+                cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                batch_descriptor=BatchDescriptor(num_tokens=n_tok, num_reqs=1),
+            ),
+        ):
+            if key not in self._acl_graphs:
+                # Capture is explicit and scoped to this synchronous worker.
+                enabled = monitor.cudagraph_capturing_enabled
+                try:
+                    monitor.set_cudagraph_capturing_enabled(True)
+                    wrapper()
+                except BaseException:
+                    self._reset_acl_graph(wrapper)
+                    raise
+                finally:
+                    monitor.set_cudagraph_capturing_enabled(enabled)
+                self._acl_graphs[key] = wrapper
+                # A peer must finish recording before any rank replays SHMEM.
+                dist.barrier(group=runner.gloo_group)
+            wrapper()
+            self._graph_replays += 1
+        return runner.finish_step(n_tok)
+
+    @staticmethod
+    def _reset_acl_graph(wrapper: ACLGraphWrapper) -> None:
+        for entry in wrapper.concrete_aclgraph_entries.values():
+            if entry.aclgraph is not None:
+                entry.aclgraph.reset()
+        wrapper.concrete_aclgraph_entries.clear()
 
     @torch.inference_mode()
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
@@ -196,5 +252,9 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
     def shutdown(self) -> None:
         runner = getattr(self, "_runner", None)
         if runner is not None:
+            runner.npu.synchronize()
+            for wrapper in self._acl_graphs.values():
+                self._reset_acl_graph(wrapper)
+            self._acl_graphs.clear()
             runner.close()
             self._runner = None

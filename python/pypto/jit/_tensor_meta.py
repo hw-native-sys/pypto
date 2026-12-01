@@ -1971,7 +1971,7 @@ def _preview_static_expressions(
     initializer is known. Source positions associate the copy with the input AST.
     Memoizing the pure constant fold keeps nested unary expressions linear.
     """
-    interesting = (ast.UAdd, ast.Subscript, ast.If) if summarize_return else (ast.UAdd, ast.Subscript)
+    interesting = (ast.UAdd, ast.Subscript, ast.If)
     if not any(isinstance(node, interesting) for node in ast.walk(func_def)):
         return _StaticPreview({}, {}, {}, None)
     values: dict[tuple[int, int], int] = {}
@@ -1997,7 +1997,7 @@ def _preview_static_expressions(
 
     class Preview(BodyTransformer):
         def _visit_literal_if(self, node: ast.If, condition: bool) -> list[ast.stmt]:
-            if summarize_return and hasattr(node, "lineno") and hasattr(node, "col_offset"):
+            if hasattr(node, "lineno") and hasattr(node, "col_offset"):
                 selected_arms[node.lineno, node.col_offset] = condition
             return super()._visit_literal_if(node, condition)
 
@@ -2063,6 +2063,27 @@ def _preview_static_expressions(
         return _StaticPreview({}, {}, {}, None)
     site = _return_site(ast.Module(body=emitted, type_ignores=[])) if selected_arms else None
     return _StaticPreview(values, constants, selected_arms, (site.lineno, site.col_offset) if site else None)
+
+
+def live_call_nodes(
+    func: Any, seed_meta: Mapping[str, TensorMeta], constexpr_values: Mapping[str, str]
+) -> set[ast.Call]:
+    """Collect call sites remaining after the specializer's static If selection."""
+    func_def = _ast_analysis.get_func_def(func)
+    selected = _preview_static_expressions(
+        func_def, seed_meta, _StaticScope.of(func, constexpr_values), constexpr_values
+    ).selected_arms
+    calls: set[ast.Call] = set()
+    stack: list[ast.AST] = [func_def]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Call):
+            calls.add(node)
+        if isinstance(node, ast.If) and (arm := selected.get((node.lineno, node.col_offset))) is not None:
+            stack.extend(node.body if arm else node.orelse)
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return calls
 
 
 def _matching_static_unary_plus(value: int | None, operand: _DimValue) -> int | None:

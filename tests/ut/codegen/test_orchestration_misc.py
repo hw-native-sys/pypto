@@ -15,6 +15,7 @@ import pypto.language as pl
 import pytest
 from _orchestration_codegen_common import (
     SELF_ALIAS_RE,
+    _assert_orchestration_compiles,
     _ensure_return_params_explicit,
     _finalize_for_codegen,
     _generate_orch_code,
@@ -1165,6 +1166,35 @@ class TestScalarScopeOutputCodegen:
             "silently-wrong default\n" + code
         )
         assert "* 32" in off_decls[0], off_decls[0] + "\n" + code
+
+
+@pytest.mark.parametrize("dtype", ["INT32", "INT64", "FP32"])
+def test_branch_yield_of_scalar_parameter_alias_keeps_scalar_name(dtype, tmp_path):
+    """Tensor entry parameters use ext_* names; scalar aliases must not.
+
+    DeepSeek's host prefill plan selects either the rank scalar or its reversed
+    CP segment. The unchanged branch yields an alias of the entry parameter.
+    """
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, out: pl.Tensor[[1], pl.{dtype}], seed: pl.Scalar[pl.{dtype}], flag: pl.Scalar[pl.INT64]):
+        alias = seed
+        if flag > 0:
+            selected = pl.yield_(pl.cast(seed + pl.cast(1, pl.{dtype}), pl.{dtype}))
+        else:
+            selected = pl.yield_(alias)
+        pl.write(out, [0], selected)
+        return out
+""")
+    code = _generate_orch_code(program)
+    assert "ext_seed" not in code, code
+    main_cpp = tmp_path / "scalar_yield.cpp"
+    main_cpp.write_text(code)
+    _assert_orchestration_compiles(main_cpp)
 
 
 if __name__ == "__main__":

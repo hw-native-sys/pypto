@@ -855,9 +855,11 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
     // Scalar rv: existing path.
     std::string value_expr = GenerateExprString(yield_stmt->value_[i]);
     // Function tensor params are renamed to ``ext_<name>`` in the emitted
-    // C++; if the yield value is a Var aliased to a param's bare name,
-    // translate it here. Safe for non-params (returns input unchanged).
-    value_expr = GetExternalTensorName(value_expr);
+    // C++; translate tensor aliases here, but keep scalar parameter names.
+    // param_name_set_ also contains scalars, which have no ext_* declaration.
+    if (AsTensorTypeLike(yield_stmt->value_[i]->GetType())) {
+      value_expr = GetExternalTensorName(value_expr);
+    }
     auto yield_var = AsVarLike(yield_stmt->value_[i]);
     // The destination must be in C++ scope, but this write does not read its
     // old backing storage (including values recorded from the other branch).
