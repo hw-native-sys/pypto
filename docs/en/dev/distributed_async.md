@@ -34,7 +34,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The helper writes one ScatterSegment and one ScatterSource into task-owned GM scratch, then calls Simpler's combined submission and completion-registration entry point. Each physical AIV has its own descriptor cache line. A session is local to the issuing AIV and reads its URMA workspace from the source window's communication domain. See [Explicit PUT and GET completion](distributed_ops.md#explicit-put-and-get-completion-frontend-and-ir) for the event pairing requirement.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
-The local `dst` may be ordinary device GM or a window in another domain. On A5, destinations outside the local registered region require the [PTO-ISA Scatter GET fix](https://gitcode.com/cann/pto-isa/pull/2188).
+The local `dst` may be ordinary device GM or a window in another domain.
 
 ## Supported tensor async transfers
 
