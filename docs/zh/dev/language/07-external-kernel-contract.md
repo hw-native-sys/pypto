@@ -250,9 +250,9 @@ Simpler 或 CANN，也不运行该直接 runtime 测试。不能据仅编译结�
 返回链接后的 ELF 前，编译器要求仅有一个非空、可执行的 `.text`，全局 `kernel_entry`
 位于其首字节，不包含未处理的重定位或未解析符号，且 section
 表和符号表有效，包括索引 0 处的空 section。所有 section 名称必须为 ASCII，避免加载器
-解码名称时忽略无效字符并选择不同的字节。text 提取仅保留 `.text`。自包含 callee 在
-`.text` 之外只允许一个类型的非空已分配段，即 Bisheng 生成的 `__CCE_VF_STACK_SIZE`
-元数据段，其中存放 32 位栈用量记录。非空的 `.ascend.meta*` section 会被拒绝，因为 kernel 启动元数据可能
+解码名称时忽略无效字符并选择不同的字节。text 提取仅保留 `.text`。独立的 text-only callee 拒绝其他
+非空已分配段。链接生成的 VPTO helper 时，加载器允许 Bisheng 生成的
+`__CCE_VF_STACK_SIZE` 元数据段，其中存放 32 位栈用量记录。非空的 `.ascend.meta*` section 会被拒绝，因为 kernel 启动元数据可能
 要求额外预留 SU/SIMT 栈或 UB。每个保留的函数都必须具有编译器生成的**静态零栈用量**报告。缺失报告、
 动态栈帧和正栈用量均会被拒绝，因为持久化 runtime 当前没有每任务编译器栈预留契约。
 具有完全相同非空代码范围的函数别名共享一个栈帧，至少需要一份报告，且所有可用的别名报告

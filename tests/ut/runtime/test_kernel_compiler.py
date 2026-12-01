@@ -290,6 +290,14 @@ def test_vpto_accepts_bisheng_vf_stack_metadata(device_elf, size):
     validate_device_image(image)
 
 
+def test_text_only_rejects_allocated_vf_stack_section(device_elf):
+    image = bytearray(_device_elf_with_extra_section(device_elf, b"__CCE_VF_STACK_SIZE", 1, 3, 4))
+    image[6] = 1
+    struct.pack_into("<I", image, 20, 1)
+    with pytest.raises(ValueError, match="unsupported allocated section.*__CCE_VF_STACK_SIZE"):
+        validate_device_image(bytes(image), entry_symbol="kernel_entry")
+
+
 @pytest.mark.parametrize(
     "name,kind,flags,size",
     [

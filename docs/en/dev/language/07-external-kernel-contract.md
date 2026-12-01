@@ -323,10 +323,10 @@ Before returning the linked ELF, the compiler requires one nonempty executable
 relocations or unresolved symbols, and valid
 section and symbol tables, including a null section at index 0. All section names
 must be ASCII so the loader cannot select different bytes by discarding invalid
-characters during name decoding. Text extraction keeps only `.text`. For
-self-contained callees, the only permitted nonempty allocated section outside
-`.text` is the Bisheng `__CCE_VF_STACK_SIZE` metadata section, which contains
-32-bit stack usage records. Nonempty
+characters during name decoding. Text extraction keeps only `.text`. Standalone text-only
+callees reject all other nonempty allocated sections. When linking generated VPTO
+helpers, the loader permits the Bisheng `__CCE_VF_STACK_SIZE` metadata section
+with 32-bit stack usage records. Nonempty
 `.ascend.meta*` sections are rejected because kernel launch metadata can require
 additional SU/SIMT stack or UB provisioning.
 Every retained function must have a compiler report
