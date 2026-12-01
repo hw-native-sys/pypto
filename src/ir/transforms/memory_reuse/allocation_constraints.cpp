@@ -24,9 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_indexed_recipes.h"
@@ -782,8 +782,9 @@ bool NeedsLoadTpopHazardGuard(const FunctionPtr& func) {
   // AllocationConstraintAnalysis is also used directly outside a pass scope.
   // PassContext's accessor delegates to this same configured backend; absence
   // of a context must not silently turn off a target correctness constraint.
-  const auto* handler = ctx ? ctx->GetBackendHandler() : backend::GetBackend()->GetHandler();
-  if (!handler->RequiresSplitLoadTpopWorkaround()) return false;
+  const auto* backend = ctx ? ctx->GetBackend() : backend::GetBackend();
+  const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
+  if (!(cc && cc->requires_split_load_tpop_workaround)) return false;
   // A split AIV function needs the guard. The split may be signalled either as a
   // function-level mode (single-mode / standalone kernels carry ``split``) or
   // ONLY as the mode-agnostic ``split_aiv`` marker — multi-mode explicit

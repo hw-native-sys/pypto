@@ -67,6 +67,9 @@ enum class BackendType {
  */
 const Backend* GetBackendInstance(BackendType type);
 
+/// Built-in targets in stable registration order.
+[[nodiscard]] const std::vector<const Backend*>& GetBuiltInBackends();
+
 /**
  * @brief Convert BackendType enum to a human-readable string.
  *

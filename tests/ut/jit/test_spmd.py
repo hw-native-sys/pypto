@@ -43,6 +43,20 @@ _CHUNKS = _HALF // _K_CHUNK  # pl.pipeline iterations per block
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_terminal_incore_register_mask_compiles(tmp_path, ascend_backend):
+    @pl.jit
+    def entry(x: pl.Tensor[[64], pl.FP32]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            with pl.reg_scope():
+                _mask = pl.reg.full_mask(lanes=64)
+
+    compiled = entry.compile(
+        config=RunConfig(backend_type=ascend_backend, codegen_only=True, save_kernels_dir=str(tmp_path))
+    )
+    assert (compiled.output_dir / "orchestration" / "entry.cpp").is_file()
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_inline_while_carries_counter_and_store_result(tmp_path, ascend_backend):
     """A zero-trip publish returns its input; subsequent trips use both updated values."""
 
@@ -324,6 +338,36 @@ def test_jit_spmd_sibling_pipeline_loops_reuse_names():
     assert ir.FunctionType.Spmd in func_types, (
         f"expected an Spmd function from sibling pl.pipeline loops, got {func_types}"
     )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_jit_branch_stage_or_spmd_task_id_compiles(tmp_path, ascend_backend):
+    @pl.jit.inline(auto_scope=False)
+    def stage(x: pl.Tensor, scratch: pl.Tensor):
+        with pl.spmd(1) as done:
+            row = pl.tile.get_block_idx()
+            pl.store(pl.load(x, [row, 0], [1, 64]), [row, 0], scratch)
+        return done
+
+    @pl.jit(auto_scope=False)
+    def entry(
+        x: pl.Tensor[[1, 64], pl.FP32], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]], flag: pl.Scalar[pl.INDEX]
+    ):
+        scratch = pl.create_tensor([1, 64], dtype=pl.FP32)
+        if flag > 0:
+            ready = stage(x, scratch)
+        else:
+            with pl.spmd(1) as ready:
+                row = pl.tile.get_block_idx()
+                pl.store(pl.load(x, [row, 0], [1, 64]), [row, 0], scratch)
+        with pl.spmd(1, deps=[ready]):
+            consume_row = pl.tile.get_block_idx()
+            pl.store(pl.load(scratch, [consume_row, 0], [1, 64]), [consume_row, 0], out)
+
+    compiled = entry.compile(
+        config=RunConfig(backend_type=ascend_backend, codegen_only=True, save_kernels_dir=str(tmp_path))
+    )
+    assert "set_dependencies" in (compiled.output_dir / "orchestration" / "entry.cpp").read_text()
 
 
 def test_jit_spmd_with_form_as_tid_captures_and_wires_deps():

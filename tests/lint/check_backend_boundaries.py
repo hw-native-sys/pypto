@@ -75,6 +75,8 @@ FACTORY_INCLUDE_ALLOWLIST = {
 }
 ASCEND_IDENTIFIERS = re.compile(
     r"\b(?:AscendTargetSpec|AscendKernelAbi|Ascend910Handler|Ascend950Handler|"
+    r"AscendMemorySpec|AscendL0Spec|AscendL0CostModel|AscendCrossCoreSpec|AscendSimtSpec|"
+    r"AscendRegSpec|AscendUrmaSpec|AscendMxSpec|AscendBufferIrSpec|AscendLocalSoftwarePipelineSpec|"
     r"pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
 )
 
@@ -89,17 +91,8 @@ LEGACY_ARCH_BRANCH_ALLOWLIST = {
     "src/backend/common/pto_ops_elementwise.cpp": (5, 0),
     "src/backend/common/pto_ops_memory.cpp": (2, 0),
     "src/backend/common/pto_ops_select.cpp": (0, 2),
-    "src/backend/common/sync_resources.cpp": (0, 2),
-    "src/codegen/pto/pto_buffer_codegen.cpp": (1, 0),
-    "src/codegen/pto/pto_codegen.cpp": (1, 0),
-    "src/codegen/pto/pto_urma_codegen.cpp": (1, 0),
-    "src/codegen/pto/simt_codegen.cpp": (1, 0),
-    "src/codegen/pto/vf_codegen.cpp": (1, 0),
-    "src/ir/transforms/expand_mixed_kernel_pass.cpp": (1, 0),
-    "src/ir/transforms/insert_mx_scale_addr_pass.cpp": (1, 0),
     "src/ir/transforms/memory_reuse/storage.cpp": (1, 0),
     "src/ir/transforms/op_conversion_registry.cpp": (1, 0),
-    "src/ir/verifier/verify_reg_scope.cpp": (0, 1),
 }
 
 CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tcc"}

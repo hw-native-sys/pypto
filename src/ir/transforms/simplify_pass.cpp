@@ -49,6 +49,7 @@
 #include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/signature_symbols.h"
 #include "pypto/ir/transforms/utils/simplify.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -608,6 +609,12 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
   ExprPtr VisitExpr_(const CallPtr& op) override {
     auto base = IRMutator::VisitExpr_(op);
     auto call = std::dynamic_pointer_cast<const Call>(base);
+    // Discarding a dim read must preserve evaluation of its tensor operand.
+    // A nested call can have observable effects until FlattenCallExpr runs.
+    if (auto extent = As<ConstInt>(TensorDimExtent(call));
+        extent && !call_presence_.Contains(call->args_[0])) {
+      return std::make_shared<ConstInt>(extent->value_, GetScalarDtype(call), call->span_);
+    }
     if (!constants_only_ && IsOp(call, "tensor.view")) {
       base = SimplifyTensorView(call);
     }

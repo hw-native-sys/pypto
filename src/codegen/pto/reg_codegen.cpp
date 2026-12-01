@@ -19,7 +19,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_reg_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -131,7 +132,8 @@ class ScopeOperands : public IRVisitor {
 }  // namespace
 
 std::string PTOCodegen::GetRegTypeString(const ir::RegTypePtr& type) const {
-  CHECK(type && GetBackendHandler()->SupportsRegType(*type)) << "Unsupported A5 register type";
+  const auto* reg = backend_->GetExtension<backend::AscendRegSpec>();
+  CHECK(type && reg && reg->SupportsRegType(*type)) << "Unsupported A5 register type";
   if (type->GetRegKind() == ir::RegKind::UReg) {
     CHECK(micro_reg_scope_) << "UReg requires squeeze-store micro lowering";
     return "!pto.align";

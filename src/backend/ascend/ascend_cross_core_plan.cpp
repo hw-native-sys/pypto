@@ -1,0 +1,71 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+
+#include "pypto/core/logging.h"
+#include "pypto/ir/memory_space.h"
+#include "pypto/ir/type.h"
+
+namespace pypto::backend {
+
+const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
+  static const AscendCrossCoreSpec spec{
+      /*requires_gm_pipe_buffer=*/true,
+      /*requires_vto_c_fractal_adapt=*/false,
+      /*splits_cube_to_vector_transport_in_hardware=*/false,
+      /*supports_c2v_fixpipe_epilogue=*/false,
+      /*supports_local_pipe_depth=*/true,
+      /*c2v_consumer_ring_uses_transport_slots=*/false,
+      /*requires_split_load_tpop_workaround=*/true,
+      /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/false,
+  };
+  return spec;
+}
+
+const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
+  static const AscendCrossCoreSpec spec{
+      /*requires_gm_pipe_buffer=*/false,
+      /*requires_vto_c_fractal_adapt=*/true,
+      /*splits_cube_to_vector_transport_in_hardware=*/true,
+      /*supports_c2v_fixpipe_epilogue=*/true,
+      /*supports_local_pipe_depth=*/false,
+      /*c2v_consumer_ring_uses_transport_slots=*/true,
+      /*requires_split_load_tpop_workaround=*/false,
+      /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/true,
+  };
+  return spec;
+}
+
+int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num, int local_slot_num) {
+  return spec.c2v_consumer_ring_uses_transport_slots ? slot_num : local_slot_num;
+}
+
+ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*/, ir::MemorySpace dest_ms,
+                                              const ir::TileView& original_view) {
+  // Both transports use NZ at the Mat boundary and preserve the requested Vec view.
+  ir::TileView result = original_view;
+  switch (dest_ms) {
+    case ir::MemorySpace::Left:
+    case ir::MemorySpace::Right:
+    case ir::MemorySpace::Mat:
+      result.blayout = ir::TileLayout::col_major;
+      result.slayout = ir::TileLayout::row_major;
+      return result;
+    case ir::MemorySpace::Vec:
+      return original_view;
+    default:
+      INTERNAL_UNREACHABLE << "cross-core move destination must be Vec, Mat, Left, or Right, got "
+                           << static_cast<int>(dest_ms);
+  }
+}
+
+}  // namespace pypto::backend

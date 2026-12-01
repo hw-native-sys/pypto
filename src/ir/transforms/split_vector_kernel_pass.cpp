@@ -20,8 +20,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -62,7 +64,10 @@ using split_axis::TileInfo;
 bool RequiresNoSplitDualAivSync(const FunctionPtr& func) {
   return func != nullptr && func->func_type_ == FunctionType::AIV &&
          pypto::backend::BackendConfig::IsConfigured() &&
-         pypto::ir::PassContext::Current()->GetBackendHandler()->RequiresNoSplitDualAivDispatch() &&
+         pypto::ir::PassContext::Current()
+             ->GetBackend()
+             ->RequireExtension<backend::AscendTargetSpec>()
+             .kernel_abi.requires_no_split_dual_aiv_dispatch &&
          func->HasAttr(kAttrDualAivDispatch) && func->GetAttr<bool>(kAttrDualAivDispatch, false);
 }
 
@@ -709,7 +714,10 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
 // free a slot: the native no-split producer signals only the primary consumer.
 FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const ProgramPtr& program) {
   if (func->func_type_ != FunctionType::AIV || !backend::BackendConfig::IsConfigured() ||
-      PassContext::Current()->GetBackendHandler()->RequiresGMPipeBuffer() ||
+      PassContext::Current()
+          ->GetBackend()
+          ->RequireExtension<backend::AscendCrossCoreSpec>()
+          .requires_gm_pipe_buffer ||
       func->GetAttr<bool>(kAttrDualAivDispatch, false)) {
     return nullptr;
   }

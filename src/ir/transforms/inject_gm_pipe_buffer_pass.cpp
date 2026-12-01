@@ -40,6 +40,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
@@ -560,9 +563,11 @@ Pass InjectGMPipeBuffer() {
     for (const auto& [gvar, func] : program->functions_) {
       functions.push_back(func);
     }
-    const auto& backend = PassContext::Current()->GetBackendHandler();
-    bool changed = backend->RequiresGMPipeBuffer() && InjectScratchInPlace(functions, kPipeScratch);
-    const auto bytes = backend->GetUrmaScatterScratchBytes();
+    const auto* backend = PassContext::Current()->GetBackend();
+    const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
+    const auto* urma = backend->GetExtension<backend::AscendUrmaSpec>();
+    bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
+    const auto bytes = urma ? urma->scatter_scratch_bytes : 0;
     if (bytes > 0) {
       changed |= InjectScratchInPlace(
           functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_", bytes, DataType::UINT8,

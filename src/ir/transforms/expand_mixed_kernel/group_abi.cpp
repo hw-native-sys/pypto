@@ -22,8 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -121,11 +122,10 @@ bool NeedsInferredNoSplitDualAivDispatch(const FunctionPtr& func) {
     return false;
   }
   const auto* pass_context = PassContext::Current();
-  const auto* backend_handler = pass_context ? pass_context->GetBackendHandler()
-                                             : pypto::backend::BackendConfig::GetBackend()->GetHandler();
-  if (!backend_handler->RequiresNoSplitDualAivDispatch() ||
-      func->GetAttr<bool>(kAttrDualAivDispatch, false) || func->HasAttr(kAttrExternalSource) ||
-      func->requires_runtime_binding_) {
+  const auto* backend = pass_context ? pass_context->GetBackend() : backend::BackendConfig::GetBackend();
+  const auto& abi = backend->RequireExtension<backend::AscendTargetSpec>().kernel_abi;
+  if (!abi.requires_no_split_dual_aiv_dispatch || func->GetAttr<bool>(kAttrDualAivDispatch, false) ||
+      func->HasAttr(kAttrExternalSource) || func->requires_runtime_binding_) {
     return false;
   }
   if (auto mode = func->GetSplitMode(); mode.has_value() && *mode != SplitMode::None) {

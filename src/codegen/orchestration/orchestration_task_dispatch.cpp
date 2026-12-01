@@ -25,9 +25,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
 #include "pypto/codegen/orchestration/orchestration_codegen.h"
 #include "pypto/core/dtype.h"
@@ -730,7 +730,9 @@ std::pair<ExprPtr, bool> OrchestrationStmtCodegen::EffectiveLaunchSpec(const Cal
 void OrchestrationStmtCodegen::EmitLaunchSpec(const std::string& task_var, const ExprPtr& core_num_expr,
                                               bool sync_start) {
   if (core_num_expr) {
-    const std::string method = pypto::backend::GetBackend()->GetHandler()->GetLaunchSpecCoreCountMethod();
+    const std::string method = backend::GetBackend()
+                                   ->RequireExtension<backend::AscendTargetSpec>()
+                                   .toolchain.launch_spec_core_count_method;
     EmitIndentedLine(task_var + ".launch_spec." + method + "(" + RenderLaunchCoreNum(core_num_expr) + ");");
   }
   if (sync_start) {
