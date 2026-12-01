@@ -43,12 +43,12 @@ struct GmAccessPhase {
 bool HasDisjointOutputStores(const GmAccessPhase& phase, const Var* origin);
 bool IsUniformScalar(const ExprPtr& expr, const std::unordered_set<const Var*>& uniform);
 
-// A changing loop carry or conditional phi can connect otherwise distinct
-// allocation roots. Keep these edges so a cross-core access cannot disappear
-// into two apparently independent phases.
+// Tuple projections and control-flow joins can refer to several allocations.
+// Follow their candidate sources when a GM access or an opaque use occurs.
 class AmbiguousGmAliases {
  public:
   void Connect(const Var* result, const Var* source);
+  void PropagateEscapes(std::unordered_set<const Var*>& escaped) const;
   void Check(const std::unordered_map<const Var*, GmAccessPhase>& phases,
              const std::vector<const Var*>& origin_order) const;
 

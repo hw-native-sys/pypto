@@ -256,9 +256,11 @@ each bank separately.
 MTE2 uses local ready/credit IDs 8/9 and MTE3 uses 10/11. A downstream automatic
 C2V FIFO can use its own flags. An unproven address or control-flow match, an
 authored cross-core protocol, or a possible cycle with an earlier FIFO transfer
-requires explicit peers. The address check follows potential origins through
-tuple bindings and loop or branch yields. It diagnoses a cross-core access
-when the projection or yield leaves the shared allocation ambiguous.
+requires explicit peers. Packing a store result into a tuple leaves a later
+load through the original parameter eligible for direct transfer or GM synchronization.
+The pass follows tuple bindings and loop or branch yields when a projection is
+accessed or passed to an opaque operation. It diagnoses a cross-core access
+when the shared allocation or the effects of that operation cannot be established.
 See [intra-block synchronization](../ir/12-intra-block-sync.md).
 
 A2/A3 retains its existing GM-backed pipe behavior: a single producer store and

@@ -1386,6 +1386,35 @@ struct PeerGmHandles {
   GmHandles aiv;
 };
 
+// An expression can pack a handle alongside a call on a different tensor.
+// Only the operands of that call can escape through it.
+class GmCallOperands : public var_collectors::VarDefUseCollector {
+ public:
+  std::unordered_set<const Stmt*> tracked_accesses;
+  var_collectors::VarDefUseCollector operands;
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& op) override { VisitValue(op.get(), op->value_); }
+  void VisitStmt_(const EvalStmtPtr& op) override { VisitValue(op.get(), op->expr_); }
+  void VisitExpr_(const CallPtr& op) override { operands.VisitExpr(op); }
+  void VisitExpr_(const SubmitPtr& op) override { operands.VisitExpr(op); }
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override { operands.VisitStmt(op); }
+  void VisitStmt_(const RegScopeStmtPtr& op) override { operands.VisitStmt(op); }
+  // The loop visitor visits each initializer once. Using a handle does not evaluate it again.
+  void VisitExpr_(const VarPtr&) override {}
+  void VisitExpr_(const IterArgPtr&) override {}
+
+ private:
+  void VisitValue(const Stmt* stmt, const ExprPtr& value) {
+    if (tracked_accesses.count(stmt)) {
+      // The access itself is accounted for in its phase. Its arguments can still contain calls.
+      IRVisitor::VisitExpr_(As<Call>(value));
+    } else {
+      VisitExpr(value);
+    }
+  }
+};
+
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
 // a GM acquire, so an unused FIFO token cannot order a later MTE2 load.
 // Promote a complete, top-level row-partition write phase to a Vec snapshot:
@@ -1394,7 +1423,7 @@ struct PeerGmHandles {
 // Keeping the original stores preserves caller-visible tensor side effects.
 // Consumer loads become copies of slices, preserving their snapshot semantics
 // even when a later vector operation overwrites its input tile in place.
-// This analysis is O(N log N): two IR walks, indexed SSA roots, and one sort
+// This analysis is O(N log N): linear IR walks, indexed SSA roots, and one sort
 // per disjoint tensor's partition list. No element-sized coverage bitmap.
 std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
                                         const std::unordered_map<const Stmt*, CoreAffinity>& stmt_map,
@@ -1409,10 +1438,10 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
   std::vector<const Var*> origin_order;
   std::unordered_set<const Var*> escaped;
   std::unordered_set<const Var*> carried_origins;
-  // A conditional or loop can rebind a tensor to a different allocation. Its
-  // subsequent accesses cannot be assigned to either origin uniquely.
+  // An inline load/store operand may refer to more than one allocation.
   std::unordered_set<const Var*> ambiguous_origins;
   expand_mixed_kernel::AmbiguousGmAliases ambiguous_aliases;
+  GmCallOperands calls;
   bool authored_pipe = false;
   bool unknown_protocol = false;
   std::optional<size_t> first_fifo;
@@ -1448,15 +1477,9 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     }
     return origins;
   };
-  auto record_tensor_uses = [&](const ExprPtr& expr, std::unordered_set<const Var*>& uses_of_origins) {
-    const auto origins = tensor_origins(expr);
-    uses_of_origins.insert(origins.begin(), origins.end());
-  };
-  auto record_possible_aliases = [&](const VarPtr& result, const ExprPtr& expr) {
-    for (const Var* origin : tensor_origins(expr)) {
-      ambiguous_aliases.Connect(result.get(), origin);
-      escaped.insert(origin);
-    }
+  auto record_binding = [&](const VarPtr& result, const ExprPtr& expr) {
+    if (!contains_tensor(result->GetType())) return;
+    for (const Var* origin : tensor_origins(expr)) ambiguous_aliases.Connect(result.get(), origin);
   };
   auto yielded_value = [](const YieldStmtPtr& yield, size_t index) -> ExprPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
@@ -1471,15 +1494,10 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       roots[result.get()] = root(left.get());
       return;
     }
-    ambiguous_origins.insert(result.get());
     // A read through the iteration argument may observe a later yield as well as its initializer.
     if (carry) ambiguous_aliases.Connect(root(carry), result.get());
     for (const auto& value : {lhs, rhs}) {
-      if (!value) continue;
-      for (const Var* origin : tensor_origins(value)) {
-        ambiguous_aliases.Connect(result.get(), origin);
-        ambiguous_origins.insert(origin);
-      }
+      if (value) record_binding(result, value);
     }
   };
   auto enter_carries = [&](const auto& loop) {
@@ -1488,11 +1506,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
         roots[arg.get()] = root(init.get());
         carried_origins.insert(root(init.get()));
       } else {
-        if (contains_tensor(arg->GetType())) {
-          record_possible_aliases(arg, arg->initValue_);
-        } else {
-          record_tensor_uses(arg->initValue_, escaped);
-        }
+        record_binding(arg, arg->initValue_);
       }
     }
   };
@@ -1536,18 +1550,8 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       if (assign && As<ScalarType>(assign->var_->GetType()) && IsUniformScalar(assign->value_, uniform)) {
         uniform.insert(assign->var_.get());
       }
-      if (assign && !call) {
-        if (auto source = AsVarLike(assign->value_); source && contains_tensor(source->GetType())) {
-          roots[assign->var_.get()] = root(source.get());
-        } else if (!AsVarLike(assign->value_)) {
-          // A tuple can hide an output alias from the per-tensor access table.
-          record_tensor_uses(assign->value_, ambiguous_origins);
-          if (contains_tensor(assign->var_->GetType())) {
-            record_possible_aliases(assign->var_, assign->value_);
-          }
-        }
-      }
       if (call && (IsOp(call, "tile.store") || IsOp(call, "tile.load"))) {
+        calls.tracked_accesses.insert(stmt.get());
         const bool store = IsOp(call, "tile.store");
         const auto& operand = call->args_[store ? 2 : 0];
         auto record_access = [&](const Var* origin) {
@@ -1573,16 +1577,13 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
             }
           }
         }
-      } else if (call || As<Submit>(value)) {
-        // Include nested argument tuples and Submit: an opaque operation can
-        // change the tensor through an alias before a later consumer load.
-        if (assign && contains_tensor(assign->var_->GetType())) {
-          record_possible_aliases(assign->var_, assign->value_);
+      } else if (assign) {
+        if (auto source = AsVarLike(value)) {
+          if (contains_tensor(source->GetType())) roots[assign->var_.get()] = root(source.get());
         } else {
-          record_tensor_uses(value, escaped);
+          record_binding(assign->var_, value);
         }
       } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
-        for (const auto& arg : launch->args_) record_tensor_uses(arg, escaped);
         for (size_t i = 0; i < launch->results_.size(); ++i) {
           const auto& result = launch->results_[i];
           if (!AsTensorTypeLike(result->GetType())) continue;
@@ -1590,7 +1591,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
           if (auto source = AsVarLike(operand)) {
             roots[result.get()] = root(source.get());
           } else {
-            record_possible_aliases(result, operand);
+            record_binding(result, operand);
           }
         }
       }
@@ -1619,17 +1620,16 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
           join_tensor_paths(branch->return_vars_[i], yielded_value(then_yield, i),
                             yielded_value(else_yield, i));
         }
-      } else if (auto reg = As<RegScopeStmt>(stmt)) {
-        var_collectors::VarDefUseCollector uses;
-        uses.VisitStmt(reg);
-        for (const Var* var : uses.var_uses) {
-          if (AsTensorTypeLike(var->GetType())) escaped.insert(root(var));
-        }
       }
     }
   };
   collect(stmts, nullptr, true, false);
   ambiguous_aliases.Check(phases, origin_order);
+  for (const auto& stmt : stmts) calls.VisitStmt(stmt);
+  for (const Var* var : calls.operands.var_uses) {
+    if (contains_tensor(var->GetType())) escaped.insert(root(var));
+  }
+  ambiguous_aliases.PropagateEscapes(escaped);
   std::unordered_map<const Stmt*, StmtPtr> replacements;
   auto& registry = OpRegistry::GetInstance();
   auto static_value = [](const ExprPtr& expr) -> int64_t {
@@ -1773,6 +1773,8 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
       gm_sync.Add(phase, origin);
       continue;
     }
+    // Promoting the loads can leave store-result handles in a peer's tuple or yield.
+    if (parameters.count(origin)) bind_handles();
     if (!first_fifo || phase.stores.front().order < *first_fifo) first_fifo = phase.stores.front().order;
 
     VarPtr snapshot;

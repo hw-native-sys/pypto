@@ -631,6 +631,26 @@ def test_gm_read_when_the_full_vec_snapshot_exceeds_capacity():
     _assert_gm_publication(_expand_raw(Before), 4)
 
 
+def _gm_handle_program(binding, operand="slot", columns=16):
+    return pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, {columns}], pl.FP32]],
+             other: pl.Tensor[[16, {columns}], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+             choose: pl.Scalar[pl.BOOL]) -> pl.Tensor[[16, 16], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        written = pl.store(acc, [0, 0], slot)
+        {binding}
+        value = pl.load({operand}, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        result = pl.store(value, [0, 0], out)
+        return result
+""")
+
+
 @pytest.mark.parametrize(
     ("binding", "operand"),
     [
@@ -667,28 +687,51 @@ def test_gm_read_when_the_full_vec_snapshot_exceeds_capacity():
     ],
 )
 def test_gm_fence_tracks_consumer_address(binding, operand):
-    before = pl.parse_program(f"""
-@pl.program
-class Before:
-    @pl.function(type=pl.FunctionType.InCore)
-    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-             other: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-             choose: pl.Scalar[pl.BOOL]) -> pl.Tensor[[16, 16], pl.FP32]:
-        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
-        left = pl.move(mat, target_memory=pl.Mem.Left)
-        right = pl.move(mat, target_memory=pl.Mem.Right)
-        acc = pl.matmul(left, right)
-        written = pl.store(acc, [0, 0], slot)
-        {binding}
-        value = pl.load({operand}, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
-        result = pl.store(value, [0, 0], out)
-        return result
-""")
+    before = _gm_handle_program(binding, operand)
     if operand == "other":
         assert "_intra_block(" not in ir.python_print(_expand_raw(before))
         return
     with pytest.raises(ValueError, match="shared GM parameter"):
         _expand_raw(before)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "_pair = (written, other)",
+        "pair = (written, other)\n        _projected = pair[0]",
+        "_pair = (written, pl.tensor.read(other, [0, 0]))",
+        "if choose:\n            _pair = pl.yield_((written, other))"
+        "\n        else:\n            _pair = pl.yield_((other, written))",
+    ],
+    ids=["unused_pack", "unused_projection", "other_operand_read", "unused_branch_result"],
+)
+@pytest.mark.parametrize("columns", [16, 32], ids=["direct", "gm"])
+def test_gm_packing_preserves_direct_parameter_load(binding, columns):
+    after = _expand_raw(_gm_handle_program(binding, columns=columns))
+    if columns == 32:
+        _assert_gm_publication(after, 1)
+    else:
+        text = ir.python_print(after)
+        assert text.count("pl.tile.tpush_to_aiv(") == text.count("pl.tile.tpop_from_aic(") == 1
+        assert "_intra_block(" not in text
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "_pair = (other, pl.tensor.read(written, [0, 0]))",
+        "pair = (written, other)\n        nested = (pair, other)\n        contained = nested[0]"
+        "\n        pl.system.cacheinvalid(contained[0], [1, 1], [0, 0])",
+        "pair = (written, other)\n        if choose:"
+        "\n            _scalar = pl.yield_(pl.tensor.read(pair[0], [0, 0]))"
+        "\n        else:\n            _scalar = pl.yield_(pl.const(0.0, pl.FP32))",
+    ],
+    ids=["nested_call_operand", "opaque_use_of_packed_handle", "scalar_yield"],
+)
+def test_gm_packed_operand_escapes_at_call(binding):
+    with pytest.raises(ValueError, match="shared GM parameter"):
+        _expand_raw(_gm_handle_program(binding))
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():

@@ -179,6 +179,20 @@ void AmbiguousGmAliases::Connect(const Var* result, const Var* source) {
   if (result && source && result != source) possible_sources_[result].push_back(source);
 }
 
+void AmbiguousGmAliases::PropagateEscapes(std::unordered_set<const Var*>& escaped) const {
+  // An opaque user of a packed handle can access its sources, including through nested tuples.
+  if (possible_sources_.empty()) return;
+  std::vector<const Var*> pending(escaped.begin(), escaped.end());
+  while (!pending.empty()) {
+    const auto it = possible_sources_.find(pending.back());
+    pending.pop_back();
+    if (it == possible_sources_.end()) continue;
+    for (const Var* source : it->second) {
+      if (escaped.insert(source).second) pending.push_back(source);
+    }
+  }
+}
+
 void AmbiguousGmAliases::Check(const std::unordered_map<const Var*, GmAccessPhase>& phases,
                                const std::vector<const Var*>& origin_order) const {
   if (possible_sources_.empty()) return;
