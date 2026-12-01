@@ -14,20 +14,30 @@
 
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/base/visitor.h"
 
 namespace pypto::ir {
 
 inline constexpr const char* kCcuAllGatherTemplate = ":pypto.runtime.builtins.ccu.allgather";
+
+template <typename CallLike>
+inline bool IsCcuAllGather(const std::shared_ptr<const CallLike>& call) {
+  return IsOp(call, "pld.tensor.allgather") &&
+         call->template GetKwarg<int>("engine", static_cast<int>(CollectiveEngine::kDefault)) ==
+             static_cast<int>(CollectiveEngine::kCCU);
+}
 
 inline bool IsCcuAllGatherBuiltin(const FunctionPtr& func) {
   return func && func->GetAttr<std::string>(kAttrBuiltinTemplateDir) == kCcuAllGatherTemplate;

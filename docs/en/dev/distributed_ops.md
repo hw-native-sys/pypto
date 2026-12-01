@@ -22,7 +22,7 @@ lines: a DCCI writeback while staging counts must not overwrite signal credits
 concurrently delivered by a peer into a neighbouring buffer. Views within one
 buffer still require their own synchronization when sharing a cache line.
 
-There are **seventeen ops** and **five ABI enums**:
+There are **seventeen ops** and **six ABI enums**:
 
 | Op | Direction | Result | Hardware |
 | -- | --------- | ------ | -------- |
@@ -153,10 +153,8 @@ the author's job; see `docs/en/user/language/04-scopes.md`.
 
 ## ABI enums (`include/pypto/ir/comm.h`)
 
-The five enums are an **append-only ABI**. Their underlying `int` values are
-serialised as the op's kwarg payload (`op` for notify, `cmp` for wait/defer_wait, `atomic`
-for put, `engine` for async transfers) and cast back to the enum at codegen time. New variants may only be
-added **at the end** so existing IR and cached programs keep their meaning.
+The enum values form an append-only ABI. IR stores the integer values in op kwargs.
+Async transfers and allgather use distinct enums for their respective `engine` kwargs.
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
@@ -164,6 +162,7 @@ enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / 
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put, remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
 enum class CommEngine : int { kURMA = 1 };  // pld.tensor.put_async / get_async
+enum class CollectiveEngine : int { kDefault = 0, kCCU = 1 };  // pld.tensor.allgather
 ```
 
 | Enum | Variant | Meaning |
@@ -179,11 +178,9 @@ enum class CommEngine : int { kURMA = 1 };  // pld.tensor.put_async / get_async
 | `ReduceOp` | `kMin` | min-reduce every participating rank's window slice |
 | `ReduceOp` | `kProd` | product-reduce every participating rank's window slice |
 | `CommEngine` | `kURMA` | URMA asynchronous transfer engine |
+| `CollectiveEngine` | `kDefault`, `kCCU` | Default collective lowering or CCU implementation |
 
-Each enum is mirrored across three layers (C++ `enum class` → `nb::enum_` in the
-bindings → `.pyi` stub) and surfaced to the DSL as `pld.NotifyOp` /
-`pld.WaitCmp` / `pld.AtomicType` / `pld.ReduceOp` / `pld.CommEngine`. The deducer validates the packed `int`
-against the enum range so codegen can cast back without a second guard.
+The DSL exposes all six enums under `pld`. The C++ type deducer validates the stored integers.
 
 ## Barrier-signal protocol
 
@@ -781,15 +778,11 @@ ready barrier absorbs cross-rank launch skew.
 
 ### `pld.tensor.allgather`
 
-`engine="ccu"` supports code generation for Ascend950 CHIP BF16 allgather with domain registration:
-window input `[1, N]`, target `[NR, N]`, signal INT32 `[NR, 1]`, full packed ND
-static positive shapes, 2–64 ranks and straight-line calls. All windows must
-belong to one domain per call; a CHIP can use multiple domains. Input and target
-must be distinct. Runtime execution awaits simpler domain-binding ABI v2. Defaults retain the
-HOST/InCore implementations. See [CCU lowering and source ABI](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
+For Ascend950 CHIP BF16 code generation, `pld.CollectiveEngine.CCU` accepts full, packed ND windows with positive static shapes: input `[1,N]`, target `[NR,N]`, and INT32 signal `[NR,1]` for 2–64 ranks.
+Calls must be straight-line, with distinct input and target in the same domain as the signal. A CHIP can use several domains across calls. The default retains the HOST/InCore implementations. See [CCU lowering and the runtime boundary](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 
 ```text
-pld.tensor.allgather(local_data, target, signal, *, engine="default") -> DistributedTensorType(target)
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CollectiveEngine.Default) -> DistributedTensorType(target)
 ```
 
 Gathers one `[1, SIZE]` local chunk from every rank into the window-bound

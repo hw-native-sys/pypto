@@ -72,6 +72,23 @@ enum class CommEngine : int {
   kURMA = 1,
 };
 
+// Allgather implementation selector. These IR values are independent of PTOAS DmaEngine.
+enum class CollectiveEngine : int {
+  kDefault = 0,
+  kCCU = 1,
+};
+
+inline std::string CollectiveEngineToString(CollectiveEngine engine) {
+  switch (engine) {
+    case CollectiveEngine::kDefault:
+      return "Default";
+    case CollectiveEngine::kCCU:
+      return "CCU";
+    default:
+      throw pypto::TypeError("Unknown CollectiveEngine: " + std::to_string(static_cast<int>(engine)));
+  }
+}
+
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
 enum class MgatherCoalesceMode : int {
   kRow = 0,

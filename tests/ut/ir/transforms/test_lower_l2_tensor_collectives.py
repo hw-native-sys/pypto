@@ -956,7 +956,7 @@ def _require_ccu_func(program: ir.Program, name: str) -> ir.Function:
 
 
 def _ccu_allgather_program(dtype="BF16", size="64", ranks=2, input_kind="pld.DistributedTensor", body=None):
-    body = body or "target = pld.tensor.allgather(data, target, signal, engine='ccu')"
+    body = body or "target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)"
     dynamic = "n: pl.Scalar[pl.INDEX], " if size == "n" else ""
     return pl.parse_program(f"""
 @pl.program
@@ -1025,8 +1025,8 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
     before = _ccu_allgather_program(
         ranks=ranks,
         body=(
-            "target = pld.tensor.allgather(data, target, signal, engine='ccu')\n"
-            "        target = pld.tensor.allgather(data, target, signal, engine='ccu')"
+            "target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)\n"
+            "        target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)"
         ),
     )
     ir.assert_structural_equal(before, pl.parse_program(ir.python_print(before)))
@@ -1081,7 +1081,8 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
         (
             {
                 "body": "for i in pl.range(2):\n"
-                "            target = pld.tensor.allgather(data, target, signal, engine='ccu')"
+                "            target = pld.tensor.allgather(data, target, signal, "
+                "engine=pld.CollectiveEngine.CCU)"
             },
             "straight-line",
         ),
@@ -1103,7 +1104,7 @@ class Before:
              backing: pl.InOut[pld.DistributedTensor[[2, {pitch}], pl.BF16]],
              signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
         target = pl.slice(backing, [2, 64], [0, 0])
-        target = pld.tensor.allgather(data, target, signal, engine="ccu")
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
         return target
 """)
     if pitch == "128":

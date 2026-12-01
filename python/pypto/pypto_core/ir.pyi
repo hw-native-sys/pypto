@@ -2403,6 +2403,12 @@ class AtomicType(enum.IntEnum):
     Add = 1
     """Atomically add the source data into the destination."""
 
+class CollectiveEngine(enum.IntEnum):
+    """Implementation selected by the integer ``engine`` kwarg of ``pld.tensor.allgather``."""
+
+    Default = 0
+    CCU = 1
+
 class CommEngine(enum.IntEnum):
     """Async communication engine for ``pld.tensor.put_async`` / ``get_async``.
 

@@ -1929,6 +1929,11 @@ void BindIR(nb::module_& m) {
       .value("None_", AtomicType::kNone, "Plain store — overwrite the destination")
       .value("Add", AtomicType::kAdd, "Atomically add the source data into the destination");
 
+  nb::enum_<CollectiveEngine>(ir, "CollectiveEngine", nb::is_arithmetic(),
+                              "Collective implementation selected by pld.tensor.allgather")
+      .value("Default", CollectiveEngine::kDefault, "Use the default collective lowering")
+      .value("CCU", CollectiveEngine::kCCU, "Use the CCU collective lowering");
+
   nb::enum_<CommEngine>(ir, "CommEngine", nb::is_arithmetic(),
                         "Async communication engine for pld.tensor.put_async / get_async")
       .value("URMA", CommEngine::kURMA, "A5 URMA remote transfer (V1 accepts this engine only)");

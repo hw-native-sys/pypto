@@ -1080,8 +1080,8 @@ def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks:
             target: pl.InOut[pld.DistributedTensor[[ranks, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[ranks, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[ranks, 64], pl.BF16]:
-            target = pld.tensor.allgather(data, target, signal, engine="ccu")
-            target = pld.tensor.allgather(data, target, signal, engine="ccu")
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
             return target
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -1360,7 +1360,7 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
             target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            target = pld.tensor.allgather(data, target, signal, engine="ccu")
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
             return target
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1373,8 +1373,8 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
             target2: pl.InOut[pld.DistributedTensor[[2, 32], pl.BF16]],
             signal2: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            target = pld.tensor.allgather(data, target, signal, engine="ccu")
-            target2 = pld.tensor.allgather(data2, target2, signal2, engine="ccu")
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CollectiveEngine.CCU)
+            target2 = pld.tensor.allgather(data2, target2, signal2, engine=pld.CollectiveEngine.CCU)
             return target, target2
 
     _compile_to_files(

@@ -40,7 +40,10 @@ def overlapping_domains(
             signal = "b_sig" if bad_signal and rank == 1 and name == "a" else f"{name}_sig"
             if missing_rank and rank == 2 and name == "z":
                 continue
-            calls.append(f"{name}_dst = pld.tensor.allgather({name}_src, {name}_dst, {signal}, engine='ccu')")
+            calls.append(
+                f"{name}_dst = pld.tensor.allgather({name}_src, {name}_dst, {signal}, "
+                "engine=pld.CollectiveEngine.CCU)"
+            )
         functions.append(
             "    @pl.function(type=pl.FunctionType.Orchestration)\n"
             f"    def chip{rank}(self, " + ", ".join(params) + "):\n        " + "\n        ".join(calls)
@@ -199,7 +202,7 @@ class Shared:
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
-        dst = pld.tensor.allgather(src, dst, sig, engine="ccu")
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CollectiveEngine.CCU)
         return dst
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -452,7 +455,7 @@ class RankLoop:
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
-        dst = pld.tensor.allgather(src, dst, sig, engine="ccu")
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CollectiveEngine.CCU)
         return dst
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -460,7 +463,7 @@ class RankLoop:
               dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
               sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
-        dst = pld.tensor.allgather(src, dst, sig, engine="ccu")
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CollectiveEngine.CCU)
         return dst
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -646,7 +649,7 @@ class Case:
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], other: {window_type}) -> {window_type}:
         packed = self.pair(other, dst)
         selected = packed[{element}]
-        dst = pld.tensor.allgather(src, selected, sig, engine="ccu")
+        dst = pld.tensor.allgather(src, selected, sig, engine=pld.CollectiveEngine.CCU)
         return dst
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -684,7 +687,7 @@ class Conditional:
     def unused_ccu(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
                    dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
                    sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
-        dst = pld.tensor.allgather(src, dst, sig, engine="ccu")
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CollectiveEngine.CCU)
         return dst
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)

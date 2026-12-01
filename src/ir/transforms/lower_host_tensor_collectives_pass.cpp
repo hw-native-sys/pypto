@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/window_alias_utils.h"
@@ -635,9 +636,7 @@ class LowerHostTensorCollectivesMutator : public IRMutator {
  private:
   StmtPtr LowerCollective(const CallPtr& call, const Span& span,
                           const std::vector<std::string>& leading_comments) {
-    CHECK_SPAN(
-        !IsOp(call, "pld.tensor.allgather") || call->GetKwarg<std::string>("engine", "default") != "ccu",
-        call->span_)
+    CHECK_SPAN(!IsCcuAllGather(call), call->span_)
         << "CCU collective is supported only in CHIP orchestration, not HOST";
     const auto* rule = LookupHostCollectiveRule(call->op_->name_);
     INTERNAL_CHECK(rule) << "LowerHostTensorCollectives: missing rule for " << call->op_->name_;

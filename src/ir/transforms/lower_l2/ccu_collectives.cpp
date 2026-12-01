@@ -46,11 +46,6 @@
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
-bool IsCcuAllGather(const CallPtr& call) {
-  return IsOp(call, "pld.tensor.allgather") && call->GetKwarg<std::string>("engine", "default") == "ccu";
-}
-bool IsCcuCollective(const CallPtr& call) { return IsCcuAllGather(call); }
-
 namespace {
 
 // SimplerCcuRegistrationBinding::channels has SIMPLER_CCU_MAX_RANKS entries.
@@ -103,7 +98,7 @@ class CcuFinder : public IRVisitor {
 
  protected:
   void VisitExpr_(const CallPtr& call) override {
-    if (IsCcuCollective(call)) {
+    if (IsCcuAllGather(call)) {
       CHECK_SPAN(IsOrchAt(func_, Level::CHIP), call->span_)
           << "CCU collective is supported only in CHIP orchestration, not HOST/InCore";
       CHECK_SPAN(depth_ == 0, call->span_) << "CHIP CCU collective requires a straight-line sequence; loops "
@@ -113,9 +108,7 @@ class CcuFinder : public IRVisitor {
     IRVisitor::VisitExpr_(call);
   }
   void VisitExpr_(const SubmitPtr& submit) override {
-    CHECK_SPAN(
-        !IsOp(submit, "pld.tensor.allgather") || submit->GetKwarg<std::string>("engine", "default") != "ccu",
-        submit->span_)
+    CHECK_SPAN(!IsCcuAllGather(submit), submit->span_)
         << "CCU collective direct-op Submit is unsupported; submit a CHIP callable instead";
     IRVisitor::VisitExpr_(submit);
   }

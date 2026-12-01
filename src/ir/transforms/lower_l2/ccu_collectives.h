@@ -12,13 +12,9 @@
 #ifndef SRC_IR_TRANSFORMS_LOWER_L2_CCU_COLLECTIVES_H_
 #define SRC_IR_TRANSFORMS_LOWER_L2_CCU_COLLECTIVES_H_
 
-#include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
 
 namespace pypto::ir {
-bool IsCcuAllGather(const CallPtr& call);
-bool IsCcuCollective(const CallPtr& call);
-
 // Part of LowerL2TensorCollectives, before direction/dependency derivation.
 ProgramPtr LowerCcuCollectives(const ProgramPtr& program);
 }  // namespace pypto::ir
