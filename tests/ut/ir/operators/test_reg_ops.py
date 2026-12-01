@@ -302,6 +302,9 @@ def test_reject_nonvec_and_noncontiguous_and_uninitialized():
 
 _COMPARE_DTYPES = {
     DataType.FP16,
+    DataType.BF16,
+    DataType.INT8,
+    DataType.INT16,
     DataType.FP32,
     DataType.INT32,
     DataType.UINT8,
@@ -348,7 +351,6 @@ def test_dtype_matrix(name, dtype):
         or (name == "mul" and dtype in (DataType.INT8, DataType.UINT8))
         or (name == "div" and dtype not in (DataType.FP16, DataType.FP32))
         or (name == "compare" and dtype not in _COMPARE_DTYPES)
-        or (name == "select" and dtype == DataType.BF16)
     )
 
     def construct():
@@ -411,12 +413,26 @@ def test_convert_whitelist(src, dst, attrs):
         (DataType.FP32, DataType.FP16, {"rounding": "F", "saturate": False}),
         (DataType.FP16, DataType.FP32, {"rounding": "R"}),
         (DataType.INT32, DataType.INT8, {"saturate": True}),
+        (DataType.INT16, DataType.INT8, {"saturate": True}),
         (DataType.INT32, DataType.FP32, {"saturate": False}),
+        (DataType.FP16, DataType.INT32, {"rounding": "Z", "saturate": False}),
+        (DataType.FP16, DataType.BF16, {"rounding": "R", "saturate": False}),
+        (DataType.BF16, DataType.FP16, {"rounding": "R"}),
+        (DataType.INT32, DataType.INT16, {}),
+        (DataType.FP32, DataType.BF16, {"rounding": "H", "saturate": True}),
     ],
 )
 def test_convert_rejects_unapproved_pairs_and_attributes(src, dst, attrs):
     with pytest.raises(ValueError):
         call("convert", [vec(dtype=src)], dtype=dst, **attrs)
+
+
+@pytest.mark.parametrize("name", ["compare", "compares"])
+def test_integer_comparison_rejects_ordered_predicate(name):
+    value = vec(dtype=DataType.INT16)
+    rhs = value if name == "compare" else ir.ConstInt(1, DataType.INT16, SPAN)
+    with pytest.raises(ValueError, match="Invalid compare predicate"):
+        call(name, [value, rhs, mask()], predicate="one")
 
 
 @pytest.mark.parametrize("name", ["reduce_sum", "reduce_max", "reduce_min"])
@@ -503,7 +519,7 @@ _FLOAT_DTYPES = {DataType.FP16, DataType.FP32}
 _ORDINARY_DTYPES = _INTEGER_DTYPES | _FLOAT_DTYPES
 _WIDE_DTYPES = _ORDINARY_DTYPES - {DataType.INT8, DataType.UINT8}
 _COMPUTE_DTYPES = {
-    "abs": _FLOAT_DTYPES | {DataType.INT8, DataType.INT16, DataType.INT32},
+    "abs": _FLOAT_DTYPES | {DataType.BF16, DataType.INT8, DataType.INT16, DataType.INT32},
     "neg": _ORDINARY_DTYPES,
     "relu": _FLOAT_DTYPES | {DataType.INT32},
     "exp": _FLOAT_DTYPES,
@@ -515,10 +531,10 @@ _COMPUTE_DTYPES = {
     "bitwise_xor": _INTEGER_DTYPES,
     "shift_left": _INTEGER_DTYPES,
     "shift_right": _INTEGER_DTYPES,
-    "adds": _ORDINARY_DTYPES,
+    "adds": _ORDINARY_DTYPES | {DataType.BF16},
     "muls": _WIDE_DTYPES,
-    "maximums": _ORDINARY_DTYPES,
-    "minimums": _ORDINARY_DTYPES,
+    "maximums": _ORDINARY_DTYPES | {DataType.BF16},
+    "minimums": _ORDINARY_DTYPES | {DataType.BF16},
     "shift_lefts": _INTEGER_DTYPES,
     "shift_rights": _INTEGER_DTYPES,
     "compares": _COMPARE_DTYPES,

@@ -13,10 +13,12 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -260,60 +262,121 @@ TypePtr Binary(const Args& a, const Kwargs& k, const std::string& name) {
   return x;
 }
 
-TypePtr Convert(const Args& a, const Kwargs& k) {
-  CHECK(a.size() == 1) << "reg.convert expects one VecReg";
-  auto x = Register(a[0], RegKind::VecReg, true);
-  auto dst = GetRequiredKwarg<DataType>(k, "dtype", "reg.convert");
-  const auto src = x->GetDType();
-  // Pooling and normalization round through BF16 without changing logical lanes.
-  bool narrow_float =
-      src == DataType::FP32 && (dst == DataType::FP16 || dst == DataType::BF16 || dst == DataType::FP8E4M3FN);
-  bool float_int = src == DataType::FP32 && dst == DataType::INT32;
-  bool narrow_int = src == DataType::INT32 && dst == DataType::INT8;
-  const bool packed_decode = src.IsPackedFp4() && dst == DataType::BF16;
-  const bool fp8_decode = (src == DataType::FP8E4M3FN || src == DataType::FP8E5M2) && dst == DataType::FP32;
-  bool plain = packed_decode || fp8_decode ||
-               ((src == DataType::FP16 || src == DataType::BF16) && dst == DataType::FP32) ||
-               (src == DataType::INT32 && dst == DataType::FP32) ||
-               (src == DataType::INT8 && dst == DataType::FP16) ||
-               (src == DataType::INT8 && dst == DataType::INT16) ||
-               (src == DataType::INT16 && dst == DataType::INT32) ||
-               (src == DataType::UINT8 && dst == DataType::UINT16) ||
-               (src == DataType::UINT16 && dst == DataType::UINT32);
-  CHECK(plain || narrow_float || float_int || narrow_int || src == dst) << "Unsupported convert dtype pair";
-  bool rounding = false, saturate = false;
-  for (const auto& [key, value] : k) {
+enum class Saturation { Forbidden, Required, NoSatOnly };
+
+struct ConversionRule {
+  std::string_view rounding;
+  Saturation saturation;
+  DataType source;
+  DataType target;
+};
+
+// Keep the operand and attribute contract explicit for each pair. Same-width
+// floating conversions can have different saturation rules in each direction.
+constexpr ConversionRule kConversionRules[] = {
+    {"", Saturation::Forbidden, DataType::FP16, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::BF16, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP4E2M1X2, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::FP4E1M2X2, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::INT32, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::INT16},
+    {"", Saturation::Forbidden, DataType::INT8, DataType::INT32},
+    {"", Saturation::Forbidden, DataType::INT16, DataType::INT32},
+    {"", Saturation::Forbidden, DataType::UINT8, DataType::UINT16},
+    {"", Saturation::Forbidden, DataType::UINT8, DataType::UINT32},
+    {"", Saturation::Forbidden, DataType::UINT16, DataType::UINT32},
+    {"", Saturation::NoSatOnly, DataType::INT32, DataType::INT8},
+    {"", Saturation::Required, DataType::INT32, DataType::INT16},
+    {"", Saturation::NoSatOnly, DataType::INT16, DataType::INT8},
+    {"", Saturation::Required, DataType::UINT32, DataType::UINT8},
+    {"", Saturation::Required, DataType::UINT32, DataType::UINT16},
+    {"", Saturation::Required, DataType::UINT16, DataType::UINT8},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::FP16},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::BF16},
+    {"RAHZ", Saturation::Forbidden, DataType::FP16, DataType::BF16},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP16},
+    {"RAFCZ", Saturation::Required, DataType::FP32, DataType::INT32},
+    {"RAFCZ", Saturation::Required, DataType::FP32, DataType::INT16},
+    {"RAFCZ", Saturation::Forbidden, DataType::FP16, DataType::INT32},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::INT16},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::INT8},
+    {"RAFCZ", Saturation::Required, DataType::FP16, DataType::UINT8},
+    {"RAFCZ", Saturation::Required, DataType::BF16, DataType::INT32},
+    {"RAZ", Saturation::Required, DataType::FP32, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::FP32, DataType::FP8E5M2},
+    {"RAHZ", Saturation::Required, DataType::FP16, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::FP16, DataType::FP8E5M2},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP8E4M3FN},
+    {"RAHZ", Saturation::Required, DataType::BF16, DataType::FP8E5M2},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::FP8E4M3FN, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::BF16},
+};
+
+TypePtr Convert(const Args& args, const Kwargs& kwargs) {
+  CHECK(args.size() == 1) << "reg.convert expects one VecReg";
+  auto value = Register(args[0], RegKind::VecReg, true);
+  const auto src = value->GetDType();
+  const auto dst = GetRequiredKwarg<DataType>(kwargs, "dtype", "reg.convert");
+  const ConversionRule identity{"", Saturation::Forbidden, src, src};
+  const auto* rule = src == dst ? &identity
+                                : std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
+                                               [src, dst](const auto& entry) {
+                                                 return entry.source == src && entry.target == dst;
+                                               });
+  CHECK(rule != std::end(kConversionRules))
+      << "reg.convert: Unsupported convert dtype pair " << src.ToString() << " -> " << dst.ToString();
+
+  bool has_rounding = false;
+  bool has_saturate = false;
+  for (const auto& [key, attr] : kwargs) {
     if (key == "rounding") {
-      rounding = true;
-      auto mode = AnyCast<std::string>(value, key);
-      CHECK((narrow_float && (mode == "R" || mode == "A" || mode == "Z")) ||
-            (float_int && (mode == "R" || mode == "A" || mode == "F" || mode == "C" || mode == "Z")))
-          << "Unsupported rounding for convert pair";
-    }
-    if (key == "saturate") {
-      saturate = true;
-      CHECK(narrow_float || float_int || (narrow_int && !AnyCast<bool>(value, key)))
-          << "Unsupported saturate for convert pair";
+      has_rounding = true;
+      const auto mode = AnyCast<std::string>(attr, key);
+      CHECK(mode.size() == 1 && rule->rounding.find(mode[0]) != std::string_view::npos)
+          << "reg.convert: Unsupported rounding for convert pair " << src.ToString() << " -> "
+          << dst.ToString();
+    } else if (key == "saturate") {
+      has_saturate = true;
+      CHECK(rule->saturation == Saturation::Required ||
+            (rule->saturation == Saturation::NoSatOnly && !AnyCast<bool>(attr, key)))
+          << "reg.convert: Unsupported saturate for convert pair " << src.ToString() << " -> "
+          << dst.ToString();
     }
   }
-  CHECK(!(narrow_float || float_int || narrow_int) || saturate) << "convert requires explicit saturate";
-  CHECK(!(narrow_float || float_int) || rounding) << "convert requires normalized rounding";
-  // Each packed FP4 carrier contains two logical values. VMI converts it
-  // through its native bf16x2 element type before exposing ordinary BF16 lanes.
-  CHECK(!packed_decode || x->GetShape() <= std::numeric_limits<int64_t>::max() / 2)
+  CHECK(rule->rounding.empty() || has_rounding) << "reg.convert requires normalized rounding";
+  CHECK(rule->saturation == Saturation::Forbidden || has_saturate)
+      << "reg.convert requires explicit saturate";
+  // Each packed FP4 carrier decodes to two consecutive BF16 lanes.
+  const bool packed_decode = src.IsPackedFp4() && dst == DataType::BF16;
+  CHECK(!packed_decode || value->GetShape() <= std::numeric_limits<int64_t>::max() / 2)
       << "Packed FP4 conversion lane count overflows";
-  return std::make_shared<RegType>(x->GetShape() * (packed_decode ? 2 : 1), dst, RegKind::VecReg);
-}
-bool Integer(DataType dtype) { return dtype.IsInt() && dtype.GetBit() <= 32 && dtype.GetBit() >= 8; }
-bool Float(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
-bool SupportsCompare(DataType dtype) {
-  return Float(dtype) || dtype == DataType::INT32 || dtype == DataType::UINT32 || dtype == DataType::UINT8 ||
-         dtype == DataType::UINT16;
+  return std::make_shared<RegType>(value->GetShape() * (packed_decode ? 2 : 1), dst, RegKind::VecReg);
 }
 
-RegTypePtr Vec(const ExprPtr& expr) {
+bool Integer(DataType dtype) { return dtype.IsInt() && dtype.GetBit() <= 32 && dtype.GetBit() >= 8; }
+bool Float(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+
+void CheckComparison(DataType dtype, const Kwargs& kwargs, const std::string& op) {
+  const bool floating = Float(dtype) || dtype == DataType::BF16;
+  CHECK(floating || Integer(dtype)) << "Unsupported " << op << " dtype";
+  const auto predicate = GetRequiredKwarg<std::string>(kwargs, "predicate", op);
+  CHECK(predicate == "eq" || predicate == "ne" || predicate == "lt" || predicate == "le" ||
+        predicate == "gt" || predicate == "ge" ||
+        (floating && (predicate == "oeq" || predicate == "one" || predicate == "olt" || predicate == "ole" ||
+                      predicate == "ogt" || predicate == "oge")))
+      << "Invalid compare predicate " << predicate << " for " << op << " with " << dtype.ToString();
+}
+
+RegTypePtr Vec(const ExprPtr& expr, bool allow_bf16 = false) {
   auto type = Register(expr, RegKind::VecReg);
-  CHECK_SPAN(Integer(type->GetDType()) || Float(type->GetDType()), expr->span_)
+  CHECK_SPAN(Integer(type->GetDType()) || Float(type->GetDType()) ||
+                 (allow_bf16 && type->GetDType() == DataType::BF16),
+             expr->span_)
       << "Unsupported VF dtype " << type->GetDType().ToString();
   return type;
 }
@@ -330,10 +393,11 @@ void Pmode(const Kwargs& kwargs) {
 
 TypePtr Unary(const Args& args, const Kwargs& kwargs, const std::string& name) {
   CHECK(args.size() == 1 || args.size() == 2) << "Unary VF expects value and optional mask";
-  auto x = Vec(args[0]);
+  auto x = Vec(args[0], name == "abs");
   auto dtype = x->GetDType();
   if (name == "abs") {
-    CHECK(Float(dtype) || dtype.IsSignedInt()) << "reg.abs requires float or signed integer dtype";
+    CHECK(Float(dtype) || dtype == DataType::BF16 || dtype.IsSignedInt())
+        << "reg.abs requires float or signed integer dtype";
   } else if (name == "relu") {
     CHECK(Float(dtype) || dtype == DataType::INT32) << "reg.relu requires FP16/FP32/INT32 dtype";
   } else if (name == "bitwise_not") {
@@ -359,7 +423,7 @@ TypePtr IntegerBinary(const Args& args, const Kwargs& kwargs) {
 
 TypePtr ScalarOperation(const Args& args, const Kwargs& kwargs, const std::string& name) {
   CHECK(args.size() == 3) << "Scalar VF expects vector, scalar and mask";
-  auto x = Vec(args[0]);
+  auto x = Vec(args[0], name == "adds" || name == "maximums" || name == "minimums" || name == "compares");
   auto scalar = As<ScalarType>(args[1]->GetType());
   bool shift = name == "shift_lefts" || name == "shift_rights";
   auto dtype = shift ? DataType::INT16 : x->GetDType();
@@ -369,11 +433,7 @@ TypePtr ScalarOperation(const Args& args, const Kwargs& kwargs, const std::strin
   auto mask = Mask(args[2], x);
   Pmode(kwargs);
   if (name != "compares") return x;
-  CHECK(SupportsCompare(x->GetDType())) << "Unsupported compares dtype";
-  auto predicate = GetRequiredKwarg<std::string>(kwargs, "predicate", "reg.compares");
-  CHECK(predicate == "eq" || predicate == "ne" || predicate == "lt" || predicate == "le" ||
-        predicate == "gt" || predicate == "ge")
-      << "Invalid compare predicate";
+  CheckComparison(x->GetDType(), kwargs, "reg.compares");
   return mask;
 }
 
@@ -745,10 +805,7 @@ REGISTER_OP("reg.compare")
       Match(x, Register(a[1], RegKind::VecReg));
       auto m = Register(a[2], RegKind::MaskReg);
       CHECK(m->GetShape() == x->GetShape()) << "Mask lane mismatch";
-      CHECK(SupportsCompare(x->GetDType())) << "Unsupported compare dtype";
-      auto p = GetRequiredKwarg<std::string>(k, "predicate", "reg.compare");
-      CHECK(p == "eq" || p == "ne" || p == "lt" || p == "le" || p == "gt" || p == "ge")
-          << "Invalid compare predicate";
+      CheckComparison(x->GetDType(), k, "reg.compare");
       return m;
     });
 REGISTER_OP("reg.select")
@@ -765,7 +822,6 @@ REGISTER_OP("reg.select")
       auto v = Register(a[1], RegKind::VecReg);
       Match(v, Register(a[2], RegKind::VecReg));
       CHECK(v->GetShape() == m->GetShape()) << "Mask lane mismatch";
-      CHECK(v->GetDType() != DataType::BF16) << "select rejects BF16 dtype";
       return v;
     });
 static bool RegisterMaskLogic() {
