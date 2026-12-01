@@ -1415,6 +1415,22 @@ class GmCallOperands : public var_collectors::VarDefUseCollector {
   }
 };
 
+// Use the proven parameter for a live GM access through a tuple projection.
+// This lets dead tuple-valued control-flow results disappear before PTO codegen.
+class BindProjectedGmAccesses : public IRMutator {
+ public:
+  std::unordered_map<const Call*, VarPtr> parameters;
+
+ protected:
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    const auto it = parameters.find(call.get());
+    if (it == parameters.end()) return IRMutator::VisitExpr_(call);
+    auto args = call->args_;
+    args[IsOp(call, "tile.store") ? 2 : 0] = it->second;
+    return std::make_shared<Call>(call->op_, args, call->kwargs_, call->attrs_, call->GetType(), call->span_);
+  }
+};
+
 // A5's C2V FIFO carries Acc data directly into Vec. Its PIPE_V wait is not
 // a GM acquire, so an unused FIFO token cannot order a later MTE2 load.
 // Promote a complete, top-level row-partition write phase to a Vec snapshot:
@@ -1465,6 +1481,29 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     tuple_contains_tensor.emplace(tuple.get(), found);
     return found;
   };
+  // A tuple has one GM root only when every tensor it carries is known to name
+  // that allocation. The operands of a call do not prove where its result lives.
+  std::function<const Var*(const ExprPtr&)> binding_root = [&](const ExprPtr& expr) -> const Var* {
+    if (!expr) return nullptr;
+    if (auto var = AsVarLike(expr)) return root(var.get());
+    if (auto item = As<TupleGetItemExpr>(expr)) {
+      const Var* source = binding_root(item->tuple_);
+      return source && AsTensorTypeLike(source->GetType()) ? source : nullptr;
+    }
+    auto tuple = As<MakeTuple>(expr);
+    if (!tuple) return nullptr;
+    const Var* common = nullptr;
+    for (const auto& element : tuple->elements_) {
+      if (!contains_tensor(element->GetType())) {
+        if (transform_utils::ExprContainsCallLike(element)) return nullptr;
+        continue;
+      }
+      const Var* source = binding_root(element);
+      if (!source || !AsTensorTypeLike(source->GetType()) || (common && common != source)) return nullptr;
+      common = source;
+    }
+    return common;
+  };
   auto tensor_origins = [&](const ExprPtr& expr) {
     var_collectors::VarDefUseCollector uses;
     uses.VisitExpr(expr);
@@ -1477,9 +1516,22 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     }
     return origins;
   };
+  auto connect_sources = [&](const VarPtr& result, const ExprPtr& expr) {
+    for (const Var* origin : tensor_origins(expr)) ambiguous_aliases.Connect(result.get(), origin);
+  };
+  std::unordered_set<const Var*> projected_handles;
+  auto via_projection = [&](const ExprPtr& expr) {
+    auto var = AsVarLike(expr);
+    return As<TupleGetItemExpr>(expr) || (var && projected_handles.count(var.get()));
+  };
   auto record_binding = [&](const VarPtr& result, const ExprPtr& expr) {
     if (!contains_tensor(result->GetType())) return;
-    for (const Var* origin : tensor_origins(expr)) ambiguous_aliases.Connect(result.get(), origin);
+    if (const Var* origin = binding_root(expr)) {
+      roots[result.get()] = origin;
+      if (via_projection(expr)) projected_handles.insert(result.get());
+    } else {
+      connect_sources(result, expr);
+    }
   };
   auto yielded_value = [](const YieldStmtPtr& yield, size_t index) -> ExprPtr {
     if (!yield || index >= yield->value_.size()) return nullptr;
@@ -1488,25 +1540,26 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
   auto join_tensor_paths = [&](const VarPtr& result, const ExprPtr& lhs, const ExprPtr& rhs,
                                const Var* carry = nullptr) {
     if (!contains_tensor(result->GetType())) return;
-    const auto left = AsVarLike(lhs);
-    const auto right = AsVarLike(rhs);
-    if (left && right && root(left.get()) == root(right.get())) {
-      roots[result.get()] = root(left.get());
+    const Var* left = binding_root(lhs);
+    if (left && left == binding_root(rhs)) {
+      roots[result.get()] = left;
+      if (via_projection(lhs) || via_projection(rhs)) projected_handles.insert(result.get());
       return;
     }
     // A read through the iteration argument may observe a later yield as well as its initializer.
     if (carry) ambiguous_aliases.Connect(root(carry), result.get());
     for (const auto& value : {lhs, rhs}) {
-      if (value) record_binding(result, value);
+      if (value) connect_sources(result, value);
     }
   };
   auto enter_carries = [&](const auto& loop) {
     for (const auto& arg : loop->iter_args_) {
-      if (auto init = AsVarLike(arg->initValue_); init && contains_tensor(init->GetType())) {
-        roots[arg.get()] = root(init.get());
-        carried_origins.insert(root(init.get()));
+      if (!contains_tensor(arg->GetType())) continue;
+      if (const Var* origin = binding_root(arg->initValue_)) {
+        roots[arg.get()] = origin;
+        carried_origins.insert(origin);
       } else {
-        record_binding(arg, arg->initValue_);
+        connect_sources(arg, arg->initValue_);
       }
     }
   };
@@ -1561,8 +1614,7 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
           (store ? phase.stores : phase.loads)
               .push_back({stmt, call, affinity, position, outer, uniform_control, in_loop});
         };
-        if (auto tensor = AsVarLike(operand)) {
-          const Var* origin = root(tensor.get());
+        if (const Var* origin = binding_root(operand)) {
           record_access(origin);
           if (store && assign) roots[assign->var_.get()] = origin;
         } else {
@@ -1578,21 +1630,13 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
           }
         }
       } else if (assign) {
-        if (auto source = AsVarLike(value)) {
-          if (contains_tensor(source->GetType())) roots[assign->var_.get()] = root(source.get());
-        } else {
-          record_binding(assign->var_, value);
-        }
+        record_binding(assign->var_, value);
       } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
         for (size_t i = 0; i < launch->results_.size(); ++i) {
           const auto& result = launch->results_[i];
           if (!AsTensorTypeLike(result->GetType())) continue;
           const auto& operand = launch->args_[launch->result_param_indices_[i]];
-          if (auto source = AsVarLike(operand)) {
-            roots[result.get()] = root(source.get());
-          } else {
-            record_binding(result, operand);
-          }
+          record_binding(result, operand);
         }
       }
       if (auto loop = As<ForStmt>(stmt)) {
@@ -1657,8 +1701,9 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
     }
     return std::make_shared<MakeTuple>(values, expr->span_);
   };
-  std::unordered_set<const Var*> parameters;
-  for (const auto& param : params) parameters.insert(param.get());
+  std::unordered_map<const Var*, VarPtr> parameters;
+  for (const auto& param : params) parameters.emplace(param.get(), param);
+  BindProjectedGmAccesses projected_accesses;
   for (const Var* origin : origin_order) {
     const auto& phase = phases.at(origin);
     if (phase.stores.empty()) continue;
@@ -1677,7 +1722,16 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
                  phase.stores.front().stmt->span_)
           << "Cannot establish a shared GM parameter for cross-core accesses to '" << origin->name_hint_
           << "'";
+      auto bind_projection = [&](const GmAccess& access, size_t index) {
+        const auto& operand = access.call->args_[index];
+        if (!via_projection(operand)) return;
+        CHECK_SPAN(structural_equal(operand->GetType(), origin->GetType()), operand->span_)
+            << "Cannot bind a GM tuple projection to a different view of '" << origin->name_hint_ << "'";
+        projected_accesses.parameters.emplace(access.call.get(), parameters.at(origin));
+      };
+      for (const auto& read : phase.loads) bind_projection(read, 0);
       for (const auto& write : phase.stores) {
+        bind_projection(write, 2);
         if (auto assign = As<AssignStmt>(write.stmt)) {
           auto& peer = write.affinity == CoreAffinity::CUBE ? handles.aiv : handles.aic;
           peer.emplace(assign->var_.get(), origin);
@@ -1904,10 +1958,12 @@ std::vector<StmtPtr> LowerA5GmExchanges(const std::vector<StmtPtr>& stmts,
    private:
     const std::unordered_map<const Stmt*, StmtPtr>& replacements_;
   } rewriter(replacements);
-  if (replacements.empty() && after_outer.empty()) return stmts;
+  if (replacements.empty() && after_outer.empty() && projected_accesses.parameters.empty()) return stmts;
   std::vector<StmtPtr> result;
   for (const auto& stmt : stmts) {
-    auto children = FlattenBody(rewriter.VisitStmt(stmt));
+    auto rewritten = rewriter.VisitStmt(stmt);
+    if (!projected_accesses.parameters.empty()) rewritten = projected_accesses.VisitStmt(rewritten);
+    auto children = FlattenBody(rewritten);
     result.insert(result.end(), children.begin(), children.end());
     if (auto tail = after_outer.find(stmt.get()); tail != after_outer.end()) {
       result.insert(result.end(), tail->second.begin(), tail->second.end());

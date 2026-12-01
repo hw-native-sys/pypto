@@ -258,6 +258,9 @@ C2V FIFO can use its own flags. An unproven address or control-flow match, an
 authored cross-core protocol, or a possible cycle with an earlier FIFO transfer
 requires explicit peers. Packing a store result into a tuple leaves a later
 load through the original parameter eligible for direct transfer or GM synchronization.
+A load through a pure tuple projection is also eligible when every tensor in
+the tuple refers to that parameter and the projected view matches. Both arms
+of a branch may yield such a tuple.
 The pass follows tuple bindings and loop or branch yields when a projection is
 accessed or passed to an opaque operation. It diagnoses a cross-core access
 when the shared allocation or the effects of that operation cannot be established.

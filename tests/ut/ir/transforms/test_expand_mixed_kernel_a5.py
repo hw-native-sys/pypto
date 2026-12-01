@@ -388,7 +388,7 @@ def test_cube_read_of_inout_before_vector_output_loop():
 
 @pytest.mark.parametrize("column", [32, 16])
 def test_cube_store_in_tuple_loop_initializer(column):
-    """An unproven output handle must not pull a missing Cube store back into AIV."""
+    """Both tuple entries name y, so the loop may carry the shared output on AIV."""
 
     @pl.program
     class Before:
@@ -404,12 +404,18 @@ def test_cube_store_in_tuple_loop_initializer(column):
             vec = pl.move(product, target_memory=pl.Mem.Vec)
             for half, (dest,) in pl.range(2, init_values=((written, y)[0],)):
                 chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
-                stored = pl.store(chunk, [half * 16, column], dest)
+                stored = pl.store(chunk, [half * 16, column], (dest, y)[0])
                 result = pl.yield_(stored)
             return result
 
-    with pytest.raises(ValueError, match="ambiguous tensor binding|Cube store.*AIV loop initializer"):
-        _expand_raw(Before)
+    after = _expand_raw(Before)
+    cube = ir.python_print(after.get_function("main_aic"))
+    vec = ir.python_print(after.get_function("main_aiv"))
+    assert cube.count("pl.tile.store(") == vec.count("pl.tile.store(") == 1
+    assert "pl.tile.matmul(" not in vec
+    assert "pl.tile.tpush_to_aiv(" in cube and "pl.tile.tpop_from_aic(" in vec
+    assert ("set_intra_block(pipe=pl.PipeType.FIX, event_id=10," in cube) == (column == 16)
+    assert ("wait_intra_block(pipe=pl.PipeType.MTE3, event_id=10," in vec) == (column == 16)
 
 
 @pytest.mark.parametrize("dual", [False, True])
@@ -659,6 +665,8 @@ class Before:
         ("pair = (written, other)", "pair[0]"),
         ("_pair = (written, other)", "other"),
         ("pair = (written, other)\n        alias = pair\n        source = alias[0]", "source"),
+        ("pair = (written, pl.create_tensor([16, 16], pl.FP32))", "pair[1]"),
+        ("", "(written, pl.tensor.read(other, [0, 0]))[0]"),
         (
             "if choose:\n            source = pl.yield_((written, other)[0])"
             "\n        else:\n            source = pl.yield_(other)",
@@ -674,6 +682,12 @@ class Before:
             "\n            source = pl.yield_((written, other)[0])",
             "source",
         ),
+        (
+            "for i, (carry,) in pl.range(2, init_values=(slot,)):"
+            "\n            _read = pl.load((carry, carry)[0], [0, 0], [16, 16], target_memory=pl.Mem.Vec)"
+            "\n            source = pl.yield_(other)",
+            "source",
+        ),
     ],
     ids=[
         "conditional",
@@ -681,9 +695,12 @@ class Before:
         "bound_tuple",
         "independent_parameter",
         "tuple_alias",
+        "fresh_tuple_element",
+        "inline_scalar_call",
         "branch_yield",
         "loop_init",
         "loop_yield",
+        "changing_carry",
     ],
 )
 def test_gm_fence_tracks_consumer_address(binding, operand):
@@ -696,21 +713,42 @@ def test_gm_fence_tracks_consumer_address(binding, operand):
 
 
 @pytest.mark.parametrize(
-    "binding",
+    ("binding", "operand"),
     [
-        "_pair = (written, other)",
-        "pair = (written, other)\n        _projected = pair[0]",
-        "_pair = (written, pl.tensor.read(other, [0, 0]))",
-        "if choose:\n            _pair = pl.yield_((written, other))"
-        "\n        else:\n            _pair = pl.yield_((other, written))",
+        ("_pair = (written, other)", "slot"),
+        ("pair = (written, other)\n        _projected = pair[0]", "slot"),
+        ("_pair = (written, pl.tensor.read(other, [0, 0]))", "slot"),
+        (
+            "if choose:\n            _pair = pl.yield_((written, other))"
+            "\n        else:\n            _pair = pl.yield_((other, written))",
+            "slot",
+        ),
+        ("pair = (written, slot)", "pair[0]"),
+        ("", "(written, slot)[1]"),
+        ("pair = (written, slot)\n        nested = (choose, pair)\n        alias = nested[1][0]", "alias"),
+        (
+            "if choose:\n            pair = pl.yield_((written, slot))"
+            "\n        else:\n            pair = pl.yield_((slot, written))",
+            "pair[0]",
+        ),
     ],
-    ids=["unused_pack", "unused_projection", "other_operand_read", "unused_branch_result"],
+    ids=[
+        "unused_pack",
+        "unused_projection",
+        "other_operand_read",
+        "unused_branch_result",
+        "same_buffer",
+        "same_buffer_inline",
+        "same_buffer_nested",
+        "same_buffer_branch",
+    ],
 )
 @pytest.mark.parametrize("columns", [16, 32], ids=["direct", "gm"])
-def test_gm_packing_preserves_direct_parameter_load(binding, columns):
-    after = _expand_raw(_gm_handle_program(binding, columns=columns))
+def test_gm_packing_preserves_parameter_load(binding, operand, columns):
+    after = _expand_raw(_gm_handle_program(binding, operand, columns))
     if columns == 32:
         _assert_gm_publication(after, 1)
+        assert "pl.tile.load(slot" in ir.python_print(after.get_function("main_aiv"))
     else:
         text = ir.python_print(after)
         assert text.count("pl.tile.tpush_to_aiv(") == text.count("pl.tile.tpop_from_aic(") == 1
@@ -723,11 +761,12 @@ def test_gm_packing_preserves_direct_parameter_load(binding, columns):
         "_pair = (other, pl.tensor.read(written, [0, 0]))",
         "pair = (written, other)\n        nested = (pair, other)\n        contained = nested[0]"
         "\n        pl.system.cacheinvalid(contained[0], [1, 1], [0, 0])",
+        "pair = (written, slot)\n        pl.system.cacheinvalid(pair[0], [1, 1], [0, 0])",
         "pair = (written, other)\n        if choose:"
         "\n            _scalar = pl.yield_(pl.tensor.read(pair[0], [0, 0]))"
         "\n        else:\n            _scalar = pl.yield_(pl.const(0.0, pl.FP32))",
     ],
-    ids=["nested_call_operand", "opaque_use_of_packed_handle", "scalar_yield"],
+    ids=["nested_call_operand", "opaque_use_of_packed_handle", "opaque_use_of_same_buffer", "scalar_yield"],
 )
 def test_gm_packed_operand_escapes_at_call(binding):
     with pytest.raises(ValueError, match="shared GM parameter"):
