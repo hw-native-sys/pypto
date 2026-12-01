@@ -38,6 +38,16 @@ and other marked compilation tests with its pinned PTOAS installation:
 python -m pytest tests/ut/ --require-ptoas -m ptoas_compile -v
 ```
 
+The ordinary `unit-tests` CI job runs the complementary set:
+
+```bash
+pytest tests/ut -n auto --maxprocesses 8 -m "not ptoas_compile" -v
+```
+
+Both selectors cover the entire UT tree and are mutually exclusive on collected
+test items. Marked items are selected by the pinned-PTOAS job, not repeated in
+ordinary CI. Other optional prerequisites can still cause individual skips.
+
 `--require-ptoas` fails test setup when PTOAS is missing, cannot run, or is older
 than the supported version, so native compilation cannot silently skip for a
 missing compiler. The tests cover PTOAS-owned memory planning and the PYPTO/DSA_RP
