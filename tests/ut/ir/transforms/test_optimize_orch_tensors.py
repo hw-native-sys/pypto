@@ -6831,6 +6831,123 @@ class Program:
             with pytest.raises(ValueError, match="cannot prove|physical strides"):
                 passes.optimize_orch_tensors()(program)
 
+    @pytest.mark.parametrize("reverse", [False, True], ids=["forward-order", "reverse-order"])
+    @pytest.mark.parametrize(
+        "formal,second",
+        [("1, W", "1, 128"), ("1, w", "1, 128"), ("R, W", "4, 128"), ("R, 64", "4, 64")],
+        ids=["descriptor-width", "scalar-width", "varying-shape", "fixed-pitch"],
+    )
+    def test_packed_helper_with_singleton_row(self, formal, second, reverse):
+        scalar = formal == "1, w"
+        calls = (
+            ["self.forward(64, a)", "self.forward(128, b)"]
+            if scalar
+            else ["self.forward(a)", "self.forward(b)"]
+        )
+        if reverse:
+            calls.reverse()
+        program = pl.parse_program(f"""
+R = pl.dynamic("R")
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, {"w: pl.Scalar[pl.INDEX], " if scalar else ""}x: pl.Tensor[[{formal}], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, {"n: pl.Scalar[pl.INDEX], " if scalar else ""}x: pl.Tensor[[R, W], pl.FP32]):
+        self.kernel({"n, " if scalar else ""}x)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[1, 64], pl.FP32], b: pl.Tensor[[{second}], pl.FP32]):
+        {calls[0]}
+        {calls[1]}
+""")
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("helper", [False, True], ids=["direct", "helper"])
+    @pytest.mark.parametrize("scalar", [False, True], ids=["descriptor", "scalar"])
+    @pytest.mark.parametrize("rows", ["1", "R"], ids=["literal-row", "dynamic-row"])
+    @pytest.mark.parametrize("clamp", [False, True], ids=["shorter-width", "clamped-width"])
+    def test_singleton_dynamic_slice_keeps_implicit_stride(self, helper, scalar, rows, clamp):
+        width = "n" if clamp else "n - 1"
+        arg = f"pl.tensor.slice(a, [1, {width}], [0, 1]{', clamp=True' if clamp else ''})"
+        parameters = (
+            f"{'w: pl.Scalar[pl.INDEX], ' if scalar else ''}"
+            f"x: pl.Tensor[[{rows}, {'w' if scalar else 'W'}], pl.FP32]"
+        )
+        forward = (
+            f"""
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, {parameters}):
+        self.kernel({"w, " if scalar else ""}x)
+"""
+            if helper
+            else ""
+        )
+        program = pl.parse_program(f"""
+R = pl.dynamic("R")
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, {parameters}):
+        return
+    {forward}
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, n: pl.Scalar[pl.INDEX], a: pl.Tensor[[1, n], pl.FP32]):
+        self.{"forward" if helper else "kernel"}({width + ", " if scalar else ""}{arg})
+""")
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("clamp", [False, True])
+    def test_singleton_slices_allow_different_unused_pitches(self, reverse, clamp):
+        first = (
+            "pl.tensor.slice(a, [1, 32], [0, 1], clamp=True)"
+            if clamp
+            else "pl.tensor.slice(a, [1, 31], [0, 1])"
+        )
+        calls = [f"self.kernel({first})", "self.kernel(pl.tensor.slice(b, [1, 32], [0, 0]))"]
+        if reverse:
+            calls.reverse()
+        program = pl.parse_program(f"""
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[1, W], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[1, 32], pl.FP32], b: pl.Tensor[[1, 64], pl.FP32]):
+        {calls[0]}
+        {calls[1]}
+""")
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
+    @pytest.mark.parametrize("later", [False, True])
+    def test_singleton_dynamic_pitch_checks_later_rows(self, later):
+        program = pl.parse_program(f"""
+R = pl.dynamic("R")
+W = pl.dynamic("W")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[R, W], pl.FP32]):
+        return
+    @pl.function(type=pl.FunctionType.Graph)
+    def forward(self, x: pl.Tensor[[R, W], pl.FP32]):
+        self.kernel(x)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, n: pl.Scalar[pl.INDEX], a: pl.Tensor[[4, n], pl.FP32]):
+        self.forward(pl.tensor.slice(a, [1, n], [0, 1], clamp=True))
+        {"self.forward(pl.tensor.slice(a, [2, n], [0, 1], clamp=True))" if later else ""}
+""")
+        if later:
+            with pytest.raises(ValueError, match="cannot prove|physical strides"):
+                passes.optimize_orch_tensors()(program)
+        else:
+            ir.assert_structural_equal(passes.optimize_orch_tensors()(program), program)
+
     @pytest.mark.parametrize("later", [False, True])
     def test_singleton_uses_definition_and_all_callers(self, later):
         program = pl.parse_program(f"""

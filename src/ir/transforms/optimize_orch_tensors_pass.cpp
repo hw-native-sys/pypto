@@ -1876,17 +1876,26 @@ class SliceInputStridesOptimizer {
       ExprPtr initial;
       bool unchanged = false;
     };
+    // Tie each conclusion to the shape premise it actually needs. Later callers
+    // invalidate only proofs that depend on a stable shape.
+    struct ShapeProof {
+      bool holds;
+      std::optional<size_t> stable_shape;
+
+      [[nodiscard]] bool Holds(const std::vector<StrideConstraint>& constraints) const {
+        return holds && (!stable_shape || !constraints[*stable_shape].shape_changes);
+      }
+    };
     struct StaticSite {
       const Function* callee;
       size_t index;
       Storage storage;
       std::vector<ExprPtr> expected;
-      bool implicit;
-      bool runtime_packed;
+      ShapeProof implicit;
+      ShapeProof runtime_packed;
       std::vector<std::pair<std::optional<size_t>, bool>> shared_dimensions;
       std::vector<size_t> explicit_stride_sources;
       std::vector<const AxisProof*> scalar_axes;
-      std::optional<size_t> singleton_shape;
     };
     struct Consensus {
       const StaticSite* first;
@@ -2766,48 +2775,60 @@ class SliceInputStridesOptimizer {
       bool implicit = expected.size() == info.strides.size() && info.consistent;
       bool runtime_packed = implicit && AcceptsPackedND(view, formal_packed) && info.packed_nd;
       bool dynamic = false;
-      bool used_singleton = false;
+      bool used_dynamic_singleton = false;
+      auto literal_singleton = [&](size_t axis) {
+        auto extent = As<ConstInt>(formal->shape_[axis]);
+        return extent && extent->value_ == 1;
+      };
       auto singleton = [&](size_t axis) {
         auto a = As<ConstInt>(shape[axis]);
         auto b = axis < info.shape.size() ? As<ConstInt>(info.shape[axis]) : nullptr;
         return !view && a && b && a->value_ == 1 && b->value_ == 1;
       };
+      auto use_singleton = [&](size_t axis) {
+        const bool unused = singleton(axis);
+        used_dynamic_singleton |= unused && !literal_singleton(axis);
+        return unused;
+      };
       var_collectors::VarDefUseCollector pitch_symbols;
       for (size_t axis = 0; implicit && axis < expected.size(); ++axis) {
-        // An implicit view never addresses a nonzero index on a singleton axis.
-        // An explicit stride annotation above is still a strict contract.
-        if (singleton(axis)) {
-          used_singleton |= !ExtentsEqual(compare[axis], info.strides[axis]);
+        // Compare first so equal pitches retain their dynamic dimension and
+        // source proofs, even on currently unused axes.
+        if (!ExtentsEqual(compare[axis], info.strides[axis])) {
+          implicit = use_singleton(axis);
           continue;
         }
-        implicit = ExtentsEqual(compare[axis], info.strides[axis]);
         if (!As<ConstInt>(formal_packed[axis])) {
           dynamic = true;
           pitch_symbols.VisitExpr(formal_packed[axis]);
+          // A shifted crop needs packed storage only for pitches that affect
+          // an address. Unused axes use the same singleton proof as mismatches.
+          if (info.layout == TensorLayout::ND && !info.packed_nd) implicit = use_singleton(axis);
         } else if (axis + 1 < expected.size()) {
           // Across an unresolved join, a fixed outer pitch cannot be derived
           // from packed storage alone.
           runtime_packed = false;
         }
       }
-      // A shifted inner crop can clamp to a smaller width at runtime while
-      // its raw parent pitch stays fixed. Never infer a dynamic packed ND
-      // stride from an apparent shape match on that path.
-      if (dynamic && info.layout == TensorLayout::ND && !info.packed_nd) implicit = false;
       bool singleton_row =
           !view && info.layout == TensorLayout::ND && !shape.empty() && shape.size() == info.shape.size();
-      for (size_t i = 0; singleton_row && i + 1 < shape.size(); ++i) singleton_row = singleton(i);
+      bool dynamic_singleton_row = false;
+      for (size_t i = 0; singleton_row && i + 1 < shape.size(); ++i) {
+        singleton_row = singleton(i);
+        dynamic_singleton_row |= !literal_singleton(i);
+      }
       StaticSite site{
           &callee,
           index,
           info,
           expected,
-          implicit,
-          implicit && (singleton_row || (dynamic && runtime_packed)),
+          {implicit, used_dynamic_singleton ? shape_constraint : std::nullopt},
+          {implicit && (singleton_row || (dynamic && runtime_packed)),
+           singleton_row && dynamic_singleton_row && !(dynamic && runtime_packed) ? shape_constraint
+                                                                                  : std::nullopt},
           {},
           std::move(explicit_stride_sources),
-          std::move(proofs),
-          used_singleton || (singleton_row && shape.size() > 1) ? shape_constraint : std::nullopt};
+          std::move(proofs)};
       if (implicit && dimensions) {
         for (const auto* symbol : pitch_symbols.var_uses_ordered) {
           if (proven_symbols.count(symbol)) continue;
@@ -2867,14 +2888,13 @@ class SliceInputStridesOptimizer {
       StaticConsensus result;
       for (const auto& site : static_sites_) {
         const auto& info = site.storage;
-        bool implicit = site.implicit;
+        bool implicit = site.implicit.Holds(constraints_);
         const size_t missing = constraints_.size();
         const size_t node = info.constraint.value_or(missing);
         const size_t group = node == missing ? 0 : constraints_[node].descriptor_group;
         const bool varying_pitch = node != missing && pitch_conflict[node];
         for (const auto* proof : site.scalar_axes) implicit &= proof->holds;
         if (!site.scalar_axes.empty() && node != missing) implicit &= constraints_[node].packed_nd;
-        if (site.singleton_shape && constraints_[*site.singleton_shape].shape_changes) implicit = false;
         for (const auto& [source, same_axes] : site.shared_dimensions) {
           const size_t other = source.value_or(missing);
           const bool same_descriptor =
@@ -2887,8 +2907,8 @@ class SliceInputStridesOptimizer {
             implicit = false;
           }
         }
-        const bool runtime =
-            implicit && site.runtime_packed && (node == missing || constraints_[node].packed_nd);
+        const bool runtime = implicit && site.runtime_packed.Holds(constraints_) &&
+                             (node == missing || constraints_[node].packed_nd);
         if (node != missing) {
           (runtime ? descriptor_roots_ : constraint_roots_).push_back(node);
           implicit &= runtime || !pitch_conflict[node];
