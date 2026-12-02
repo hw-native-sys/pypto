@@ -754,7 +754,7 @@ def matmul(
         out_dtype: Output data type. Optional; inferred from the operands when
             omitted. When given it must be one of the dtypes the Cube writeback
             can produce: FP32/FP16/BF16 for float operands, INT32 for int
-            operands (see ``pl.matmul``)
+            operands (see ``pl.matmul``). INT8 inputs default to INT32.
         a_trans: Whether to transpose lhs (requires a 2D+ lhs)
         b_trans: Whether to transpose rhs (requires a 2D+ rhs)
         c_matrix_nz: C matrix non-zero flag

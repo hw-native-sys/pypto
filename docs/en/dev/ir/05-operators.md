@@ -273,10 +273,9 @@ reject anyway still reach the backend as they always have. Matmul codegen
 rejects a table pair the configured target lacks (an FP8 or HF8 operand on
 `a2a3`) before PTOAS sees it; pairs outside the table are left to PTOAS, unchanged.
 
-`tensor.matmul` defaults an omitted `out_dtype` to the accumulator whenever either
-operand is FP8 or HF8: dtype promotion would answer FP8, which the unscaled
-FIXPIPE writeback cannot produce, and for a mixed pair the answer would depend on
-operand order. Wider operand pairs keep their promoted default.
+`tensor.matmul` defaults to INT32 for INT8 operands and FP32 for FP8 or HF8
+operands. These are the accumulator dtypes that the unscaled FIXPIPE writeback
+can produce. FP16, BF16 and FP32 operands keep their input dtype by default.
 
 Physical K must stay a multiple of 32 for a 1-byte operand (the Left/Right
 fractal packs 32 bytes along K); valid K carries no such restriction.

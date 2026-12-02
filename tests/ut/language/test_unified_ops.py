@@ -1621,11 +1621,12 @@ class TestUnifiedOpsCrossPathKwargs:
         assert "int32" in msg  # names the accumulator it actually gets
         assert "pl.cast" in msg
 
-    def test_matmul_tensor_accepts_int32_out_dtype_on_int_operands(self):
+    @pytest.mark.parametrize("out_dtype", [None, DataType.INT32])
+    def test_matmul_tensor_uses_int32_out_dtype_on_int_operands(self, out_dtype):
         """INT32 is the one dtype an integer accumulator leaves L0C in unscaled."""
         lhs, rhs = _tensor("lhs", [32, 128], DataType.INT8), _tensor("rhs", [128, 64], DataType.INT8)
 
-        result_type = unified_ops.matmul(lhs, rhs, out_dtype=DataType.INT32).unwrap().type
+        result_type = unified_ops.matmul(lhs, rhs, out_dtype=out_dtype).unwrap().type
         assert isinstance(result_type, ir.TensorType)
         assert result_type.dtype == DataType.INT32
 

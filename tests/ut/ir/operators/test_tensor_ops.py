@@ -476,10 +476,10 @@ def test_tensor_matmul_rejects_unpaired_operand_dtypes(lhs_dtype, rhs_dtype):
 
 @pytest.mark.parametrize(
     "lhs_dtype,rhs_dtype",
-    [(DataType.FP16, DataType.FP16), (DataType.INT8, DataType.INT8), (DataType.FP32, DataType.FP32)],
+    [(DataType.FP16, DataType.FP16), (DataType.BF16, DataType.BF16), (DataType.FP32, DataType.FP32)],
 )
 def test_tensor_matmul_wide_pair_keeps_promoted_default_out_dtype(lhs_dtype, rhs_dtype):
-    """Only 1-byte float pairs change: every other pair keeps its historical default."""
+    """The unscaled writeback supports the promoted dtype for wider float pairs."""
     span = ir.Span.unknown()
     lhs, rhs = _fp8_matmul_operands(lhs_dtype, rhs_dtype, span)
 

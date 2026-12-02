@@ -142,13 +142,10 @@ TypePtr DeduceTensorMatMulType(const std::vector<ExprPtr>& args,
     out_dtype = GetKwarg<DataType>(kwargs, "out_dtype");
     out_dtype_requested = true;
   } catch (const ValueError& e) {
-    // A 1-byte float operand pair defaults to the accumulator, not to a promoted
-    // operand dtype: the unscaled FIXPIPE writeback cannot reproduce FP8 / HF8
-    // (CheckTensorMatmulOutDataType below rejects it when asked explicitly), and
-    // promotion of a mixed pair would additionally depend on operand order --
-    // E4M3FN for E4M3FN x E5M2 but E5M2 for the reverse. Wider operand pairs keep
-    // their historical promoted default.
-    if (backend::IsCubeFloat8Operand(lhs_type->dtype_) || backend::IsCubeFloat8Operand(rhs_type->dtype_)) {
+    // The unscaled writeback cannot narrow an accumulator back to INT8, FP8,
+    // or HF8. Other pairs retain their historical promoted default.
+    if (lhs_type->dtype_ == DataType::INT8 || backend::IsCubeFloat8Operand(lhs_type->dtype_) ||
+        backend::IsCubeFloat8Operand(rhs_type->dtype_)) {
       out_dtype = accumulator;
     } else {
       auto promoted = PromoteDataTypes(lhs_type->dtype_, rhs_type->dtype_);
