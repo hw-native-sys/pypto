@@ -374,6 +374,9 @@ bool CubeWritebackSupportsDataType(DataType accumulator, DataType out);
 /// partition tuple occupies the same store slot and is not a scale.
 [[nodiscard]] ExprPtr GetFixpipeScaleOperand(const CallPtr& call);
 
+/// Return the optional FP32 multiplier or packed INT64/UINT64 scalar input of a FIXPIPE transfer.
+[[nodiscard]] ExprPtr GetFixpipeScalarOperand(const CallPtr& call);
+
 /// Validate a per-column FIXPIPE writeback, including the packed scale geometry.
 void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
                                     bool to_gm, const Span& span, const std::string& op_name,

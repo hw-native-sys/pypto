@@ -361,8 +361,8 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     // v0.61 by round-tripping the op through `--emit-pto-ir`). `pto.tstore`
     // spells the same operand differently — see MakeTileStoreCodegenPTO.
     if (pre_quant.has_value()) {
-      const int64_t word = codegen::EncodeFixpipePreQuant(*pre_quant, result_tile_type->dtype_);
-      tins << " pre_quant " << codegen.GetOrEmitConstant(word, DataType::INT64) << " : i64";
+      tins << " pre_quant "
+           << pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile_type->dtype_, pre_quant) << " : i64";
     }
     tins << ") outs(" << dst;
     if (!dst_type.empty()) tins << " : " << dst_type;
