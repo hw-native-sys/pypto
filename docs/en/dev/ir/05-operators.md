@@ -193,9 +193,9 @@ is PyPTO's copy of PTOAS `verifyMatmulTypeTriple` and pto-isa `npu/a5/TMatmul.hp
 | BF16 x BF16 | FP32 | yes | yes | matmul, gemv |
 | FP32 x FP32 | FP32 | yes | yes | matmul, gemv |
 | FP8E4M3FN x FP8E4M3FN | FP32 | no | yes | matmul, gemv, mx |
-| FP8E4M3FN x FP8E5M2 | FP32 | no | yes | matmul, gemv |
-| FP8E5M2 x FP8E4M3FN | FP32 | no | yes | matmul, gemv |
-| FP8E5M2 x FP8E5M2 | FP32 | no | yes | matmul, gemv |
+| FP8E4M3FN x FP8E5M2 | FP32 | no | yes | matmul, gemv, mx |
+| FP8E5M2 x FP8E4M3FN | FP32 | no | yes | matmul, gemv, mx |
+| FP8E5M2 x FP8E5M2 | FP32 | no | yes | matmul, gemv, mx |
 | HF8 x HF8 | FP32 | no | yes | matmul, gemv |
 
 So on Ascend950 `tile.matmul`, `tile.matmul_acc`, `tile.matmul_bias`,

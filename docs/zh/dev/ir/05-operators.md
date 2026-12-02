@@ -185,9 +185,9 @@ Cube 能相乘的元素类型是一张硬件表，而不是“两边必须相同
 | BF16 x BF16 | FP32 | 支持 | 支持 | matmul、gemv |
 | FP32 x FP32 | FP32 | 支持 | 支持 | matmul、gemv |
 | FP8E4M3FN x FP8E4M3FN | FP32 | 不支持 | 支持 | matmul、gemv、mx |
-| FP8E4M3FN x FP8E5M2 | FP32 | 不支持 | 支持 | matmul、gemv |
-| FP8E5M2 x FP8E4M3FN | FP32 | 不支持 | 支持 | matmul、gemv |
-| FP8E5M2 x FP8E5M2 | FP32 | 不支持 | 支持 | matmul、gemv |
+| FP8E4M3FN x FP8E5M2 | FP32 | 不支持 | 支持 | matmul、gemv、mx |
+| FP8E5M2 x FP8E4M3FN | FP32 | 不支持 | 支持 | matmul、gemv、mx |
+| FP8E5M2 x FP8E5M2 | FP32 | 不支持 | 支持 | matmul、gemv、mx |
 | HF8 x HF8 | FP32 | 不支持 | 支持 | matmul、gemv |
 
 因此在 Ascend950 上，`tile.matmul`、`tile.matmul_acc`、`tile.matmul_bias`、
@@ -431,7 +431,7 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 | 约束 | 要点 |
 | ---- | ---- |
 | 独立 scale buffer | Cube **不**把 scale 折进 Left/Right data；`TileType::ScaleLeft` / `ScaleRight`（L0A/L0B sidecar）↔ PyPTO `LeftScale` / `RightScale` |
-| payload | scale 为 FP8E8M0；操作数为 FP8E4M3FN 对或打包 FP4 对（E2M1/E1M2）。拒绝 FP8E5M2 与 FP4/FP8 混合。K 和 scale 组数使用逻辑数值维度，scale fractal 为 32。 |
+| payload | scale 为 FP8E8M0；两侧操作数可各选 FP8E4M3FN 或 FP8E5M2，也可各选一种打包 FP4 格式（E2M1/E1M2）。FP4/FP8 混合需先显式转换。K 和 scale 组数使用逻辑数值维度，scale fractal 为 32。 |
 | layout | `mx_a_zz` → row-major ZZ；`mx_b_nn` → col-major NN；`TLoadMxCube*`（AZZ2ZZ 等） |
 | `TMov` `CommonCheckMX` | 允许 `uint8_t` Mat → `float8_e8m0` ScaleLeft/Right；canonical：ui8 Mat reshape 再 ui8→f8 Scale |
 | bind-then-fill | **先**绑定对应 Left/Right 地址再填 sidecar；运行时 `GetScaleAddr` 或直接抽取时的 A5 静态配对均可；写 provisional alloc 地址在 rebound 后无效 |
