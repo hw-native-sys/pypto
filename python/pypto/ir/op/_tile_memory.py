@@ -931,7 +931,7 @@ def extract(
             a constant column offset aligned to 16 words.
         pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset (int or Expr)
-        index_col: Starting col offset (int or Expr)
+        index_col: Starting column offset (int or Expr). FIXPIPE requires a multiple of 16.
         shape: Static destination shape (2-element sequence or MakeTuple of ConstInt)
         target_memory: Destination memory space (Left/Right for Mat sources, Mat for Acc sources)
         span: Optional source span for debugging (auto-captured if not provided)

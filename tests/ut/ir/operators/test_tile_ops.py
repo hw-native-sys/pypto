@@ -7081,6 +7081,13 @@ class TestTileExtractOp:
         assert kwargs["pre_quant"] == 0.5
         assert kwargs["pre_relu"]
 
+    def test_reject_unaligned_scalar_fixpipe_window(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        with pytest.raises((TypeError, ValueError), match="source column offset must be a multiple of 16"):
+            tile.extract(
+                src, 1, 3, [16, 32], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=1
+            )
+
     def test_reject_extract_scale_on_mat_input(self):
         src = self._make_src_var(memory_space=ir.MemorySpace.Mat)
         with pytest.raises((TypeError, ValueError), match="require an Acc-to-Mat window"):

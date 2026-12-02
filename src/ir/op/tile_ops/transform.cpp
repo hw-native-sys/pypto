@@ -904,6 +904,12 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
                args[0]->span_)
         << "tile.extract requires pre_quant for this destination dtype; unscaled conversion supports "
            "FP32 to FP16 or BF16";
+    // FIXPIPE addresses the 32-bit L0C source in 64-byte units. A dynamic
+    // origin carries the same alignment precondition as the ISA window.
+    if (const auto col = As<ConstInt>(args[2])) {
+      CHECK_SPAN(col->value_ % 16 == 0, args[2]->span_)
+          << "tile.extract FIXPIPE source column offset must be a multiple of 16";
+    }
     // The NZ write uses physical row counts for both source and destination pitches.
     const auto acc_view = tile_view_semantics::GetEffectiveTileView(*src_type);
     CHECK_SPAN(

@@ -463,7 +463,8 @@ def extract(
             Select a supported destination dtype with ``dtype``.
         pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset
-        index_col: Starting col offset
+        index_col: Starting column. FIXPIPE requires a multiple of 16, including at runtime
+            when a scalar scale uses a dynamic column.
         shape: Static 2D shape of the extracted sub-tile. FIXPIPE Mat tiles have a multiple
             of 16 physical rows and row widths in whole 32-byte blocks.
         target_memory: Destination memory space —
