@@ -284,12 +284,19 @@ std::optional<SliceInfo> ParseSliceWindow(const AssignStmtPtr& assign,
   if (!assign || !assign->var_) return std::nullopt;
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_ || !IsOp(call, "tile.slice")) return std::nullopt;
-  // Rewriting is restricted to canonical 3-arg slices (input, shape, offset): a
-  // slice carrying valid_shape / drop_dims is not a plain window, so the
-  // canonicalization rules below do not apply to it. The writeback safety
-  // checks still need the physical base and offset of non-canonical slices,
-  // so they parse with `require_canonical = false`.
-  if (require_canonical ? call->args_.size() != 3 : call->args_.size() < 3) return std::nullopt;
+  // Rewrites require a plain window. An Acc slice may also spell out its full
+  // valid extent. Writeback safety checks inspect the origins of all windows.
+  if (call->args_.size() < 3) return std::nullopt;
+  if (require_canonical && call->args_.size() != 3) {
+    const auto tile = As<TileType>(assign->var_->GetType());
+    const auto shape = As<MakeTuple>(call->args_[1]);
+    const auto valid = call->args_.size() == 4 ? As<MakeTuple>(call->args_[3]) : nullptr;
+    // An explicit full valid extent is also an exact Acc window.
+    if (!tile || tile->memory_space_ != MemorySpace::Acc || !shape || !valid ||
+        !tile_view_semantics::ShapeExprListsEquivalent(shape->elements_, valid->elements_)) {
+      return std::nullopt;
+    }
+  }
 
   auto src = AsVarLike(call->args_[0]);
   if (!src) return std::nullopt;
@@ -1296,6 +1303,7 @@ class CanonicalizeMutator : public IRMutator {
  public:
   explicit CanonicalizeMutator(const SliceCollector& collector)
       : slices_(collector.slices),
+        windows_(collector.windows),
         packed_windows_(collector.packed_windows),
         scalar_defs_(collector.scalar_defs) {}
 
@@ -1359,6 +1367,35 @@ class CanonicalizeMutator : public IRMutator {
   }
 
  protected:
+  ExprPtr VisitExpr_(const CallPtr& op) override {
+    auto result = IRMutator::VisitExpr_(op);
+    const auto call = As<Call>(result);
+    if (!IsOp(call, "tile.extract") || (call->args_.size() != 4 && call->args_.size() != 5)) return result;
+    const auto src = AsVarLike(call->args_[0]);
+    const auto it = slices_.find(src.get());
+    const auto window = windows_.find(src.get());
+    if (window != windows_.end() && window->second.memory_space == MemorySpace::Acc &&
+        (it == slices_.end() || windows_.count(it->second.base.get()))) {
+      const auto src_tile = As<TileType>(src->GetType());
+      const auto dst_tile = As<TileType>(call->GetType());
+      const bool fixpipe = dst_tile->memory_space_ == MemorySpace::Mat &&
+                           (call->args_.size() == 5 || call->HasKwarg("pre_quant") ||
+                            call->GetKwarg<bool>("pre_relu", false) || src_tile->dtype_ != dst_tile->dtype_);
+      CHECK_SPAN(!fixpipe, call->span_)
+          << "tile.extract FIXPIPE requires an exact accumulator window; pass the original accumulator and "
+             "absolute offsets when using a narrowed valid shape or a carried view";
+    }
+    if (it == slices_.end()) return result;
+    // TEXTRACT and its packed scale both index the original accumulator.
+    // Rebuild with absolute coordinates while retaining all instruction operands.
+    const auto& info = it->second;
+    auto args = call->args_;
+    args[0] = info.base;
+    args[1] = MakeCanonicalIndexAdd(args[1], info.off_row, call->span_);
+    args[2] = MakeCanonicalIndexAdd(args[2], info.off_col, call->span_);
+    return OpRegistry::GetInstance().Create("tile.extract", args, call->kwargs_, call->span_);
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     if (op && op->var_) {
       auto planned = definition_site_extracts_.find(op->var_.get());
@@ -1386,24 +1423,6 @@ class CanonicalizeMutator : public IRMutator {
         }
       }
     }
-    if (call && call->op_ && IsOp(call, "tile.extract") && call->args_.size() == 4) {
-      auto src = AsVarLike(call->args_[0]);
-      auto it = src ? slices_.find(src.get()) : slices_.end();
-      if (it != slices_.end()) {
-        // extract(slice(base, _, [or, oc]), ir, ic, shape)
-        //   -> extract(base, ir + or, ic + oc, shape)
-        const auto& info = it->second;
-        const Span& sp = call->span_;
-        std::vector<ExprPtr> args = {info.base, MakeCanonicalIndexAdd(call->args_[1], info.off_row, sp),
-                                     MakeCanonicalIndexAdd(call->args_[2], info.off_col, sp), call->args_[3]};
-        auto& reg = OpRegistry::GetInstance();
-        auto new_call = reg.Create("tile.extract", args, call->kwargs_, sp);
-        auto new_assign = MutableCopy(assign);
-        new_assign->value_ = new_call;
-        return new_assign;
-      }
-    }
-
     if (auto rewrite = TryRewriteMatmul(assign)) return SeqStmts::Flatten(std::move(*rewrite), assign->span_);
     if (auto rewrite = TryRewriteColExpand(assign)) {
       return SeqStmts::Flatten(std::move(*rewrite), assign->span_);
@@ -1849,6 +1868,7 @@ class CanonicalizeMutator : public IRMutator {
 
   /// Own copy: planning rebases chained windows in place.
   std::unordered_map<const Var*, SliceInfo> slices_;
+  const std::unordered_map<const Var*, SliceInfo>& windows_;
   const std::unordered_map<const Var*, SliceInfo>& packed_windows_;
   const std::unordered_map<const Var*, ExprPtr>& scalar_defs_;
   /// Slice Var -> the `tile.extract` assignment that replaces its definition.
@@ -1984,11 +2004,9 @@ Pass CanonicalizeTileSlice() {
       storage.VisitStmt(new_body);
       CanonicalizeMutator mutator(*collector);
       mutator.CheckDirectBf16WritebackDestinations(storage, collector->windows);
-      if (!collector->slice_order.empty()) {
-        mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
-        new_body = mutator.VisitStmt(new_body);
-        new_body = DropDeadViews(new_body, *collector);
-      }
+      mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
+      new_body = mutator.VisitStmt(new_body);
+      new_body = DropDeadViews(new_body, *collector);
     }
 
     if (new_body.get() == func->body_.get()) return func;

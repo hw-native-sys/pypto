@@ -179,10 +179,11 @@ def score_dequant_relu_extract_window(
             pl.tile.move(k_mat, target_memory=pl.Mem.Left),
             pl.tile.move(pl.tile.transpose_view(q_mat), target_memory=pl.Mem.Right),
         )
+        source = pl.tile.slice(acc, [M // 2, N // 2], [16, 32])
         score_mat = pl.tile.extract(
-            acc,
-            16,
-            32,
+            source,
+            0,
+            0,
             [M // 2, N // 2],
             target_memory=pl.Mem.Mat,
             dtype=pl.FP16,
@@ -401,10 +402,11 @@ def vector_scale_extract(
         fp = pl.tile.move(
             pl.tile.load(channel_words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling
         )
+        source = pl.tile.slice(acc, [16, 16], [16, 16])
         window = pl.tile.extract(
-            acc,
-            16,
-            16,
+            source,
+            0,
+            0,
             [16, 16],
             target_memory=pl.Mem.Mat,
             dtype=pl.FP16,
