@@ -298,7 +298,7 @@ output elements outside the valid rectangle.
 | pto.tquant | TQUANT | tile | ✅ | ✅ | ❌ | ✅ | — | Ascend950 symmetric INT8 and asymmetric UINT8 through `pl.tile.quant` |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |
-| pto.tdequant | TDEQUANT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 numerical ST covers signed INT8 and INT16 with per-row scale and offset. |
+| pto.tdequant | TDEQUANT | tile | ✅ | ✅ | ❌ | ✅ | — | Ascend910 and Ascend950 support signed INT8 and INT16 with per-row FP32 scale and offset. |
 | **Synchronization (8)** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.barrier_sync | barrier lowering | internal | ✅ | — | — | — | — | internal synchronization/scheduling primitive; no standalone ST |
