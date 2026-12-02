@@ -72,7 +72,7 @@ from pypto.pypto_core.ir import TensorLayout
 from . import _specialize_values as values
 from ._call_syntax import dependency_call
 from ._source import _UNBOUND, cache_in_snapshot, function_namespace
-from ._specialize_body import BodyTransformer, remap_peer_references
+from ._specialize_body import BodyTransformer, remap_peer_references, return_value
 from ._specialize_types import DynDim, ShapeDim, TensorMeta
 from .external._call_normalizer import CallBinding, normalize_calls
 from .external.contracts import KernelContract
@@ -1788,6 +1788,24 @@ def _infer_tuple_return_type(  # noqa: PLR0913
     return f"tuple[{', '.join(elt_annotations)}]"
 
 
+def _is_none_return_annotation(annotation: ast.expr | None) -> bool:
+    """Recognize explicit None, including a quoted annotation."""
+    return (isinstance(annotation, ast.Constant) and annotation.value in (None, "None")) or (
+        isinstance(annotation, ast.Name) and annotation.id == "None"
+    )
+
+
+def _return_site(tree: ast.AST) -> ast.Return | None:
+    """Prefer a value return, retaining a void return to distinguish it from fallthrough."""
+    void_return = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return):
+            if return_value(node) is not None:
+                return node
+            void_return = node
+    return void_return
+
+
 def _infer_return_type(  # noqa: PLR0913
     func_def: ast.FunctionDef,
     tensor_meta: dict[str, TensorMeta],
@@ -1796,6 +1814,7 @@ def _infer_return_type(  # noqa: PLR0913
     py_globals: Mapping[str, Any] | None = None,
     constexpr_values: Mapping[str, str] | None = None,
     *,
+    allow_implicit_out: bool = True,
     eager_annotation: Any = None,
     emit_expression_contract: bool = False,
     return_metas: tuple[TensorMeta | None, ...] | None = None,
@@ -1810,6 +1829,8 @@ def _infer_return_type(  # noqa: PLR0913
       ``name`` is a tensor-typed param.
     - ``return f(...)``     -> a fully resolved explicit contract, otherwise
       ``None`` so the ordinary call can infer its result type.
+    - A void return -> ``None``. On fallthrough, only an eligible CHIP entry
+      or legacy extern can infer its first ``Out`` as a result.
     - No tensor-typed params -> ``None``.
 
     Falls back to the first ``Out`` param's tensor type as a last resort —
@@ -1830,18 +1851,17 @@ def _infer_return_type(  # noqa: PLR0913
     """
     dist_set = distributed_params or set()
 
-    # Find the first return-with-value
-    return_node: ast.Return | None = None
-    for node in ast.walk(func_def):
-        if isinstance(node, ast.Return) and node.value is not None:
-            return_node = node
-            break
-
-    if return_node is None and emit_expression_contract:
+    return_node = _return_site(func_def)
+    value = return_value(return_node)
+    if value is None and (
+        return_node is not None
+        or _is_none_return_annotation(func_def.returns)
+        or not allow_implicit_out
+        or emit_expression_contract
+    ):
         return None
 
-    if return_node is not None and return_node.value is not None:
-        value = return_node.value
+    if value is not None:
         annotation = func_def.returns
         if emit_expression_contract and (
             isinstance(eager_annotation, _LangTuple)
@@ -1880,7 +1900,7 @@ def _infer_return_type(  # noqa: PLR0913
     # return a task ID, constant, or computed scalar to its caller rather than
     # being treated as a void function.
     if (
-        return_node is not None
+        value is not None
         and isinstance(func_def.returns, ast.Subscript)
         and _is_scalar_annotation(func_def.returns.value)
     ):
@@ -1890,10 +1910,9 @@ def _infer_return_type(  # noqa: PLR0913
     # which we don't have here. Emit no annotation rather than wrongly assuming
     # `out_params[0]` — the caller may be a multi-return function.
     if (
-        return_node is not None
-        and return_node.value is not None
-        and (isinstance(return_node.value, ast.Call) or emit_expression_contract)
-        and not (isinstance(return_node.value, ast.Name) and return_node.value.id in tensor_meta)
+        value is not None
+        and (isinstance(value, ast.Call) or emit_expression_contract)
+        and not (isinstance(value, ast.Name) and value.id in tensor_meta)
     ):
         return _infer_expression_return_type(
             func_def.returns,
@@ -1905,12 +1924,8 @@ def _infer_return_type(  # noqa: PLR0913
         )
 
     # `return name`: use that name's tensor type if known.
-    if (
-        return_node is not None
-        and isinstance(return_node.value, ast.Name)
-        and return_node.value.id in tensor_meta
-    ):
-        name = return_node.value.id
+    if isinstance(value, ast.Name) and value.id in tensor_meta:
+        name = value.id
         return _build_tensor_annotation(tensor_meta[name], is_out=False, is_distributed=name in dist_set)
 
     # Fallback: first Out param's tensor type (legacy single-return convention).
@@ -1925,7 +1940,11 @@ def _implicit_entry_output_name(
     func_def: ast.FunctionDef, func_type: str | None, out_params: list[str]
 ) -> str | None:
     """Name the legacy first-Out result only for a no-return CHIP entry."""
-    if func_type not in (None, "orchestration") or not out_params:
+    if (
+        func_type not in (None, "orchestration")
+        or not out_params
+        or _is_none_return_annotation(func_def.returns)
+    ):
         return None
     if any(isinstance(node, ast.Return) for node in ast.walk(func_def)):
         return None
@@ -2410,6 +2429,7 @@ class Specializer:
             distributed_params,
             ctx.py_globals,
             ctx.constexpr_values,
+            allow_implicit_out=implicit_out is not None,
             eager_annotation=ctx.eager_return_annotation,
             emit_expression_contract=ctx.requires_return_contract and implicit_out is None,
             return_metas=ctx.return_metas,
@@ -2821,7 +2841,9 @@ class Specializer:
                     f"Extern '{func_def.name}' must declare returned tensor parameters with a single "
                     "return statement; its body is not executed"
                 )
-            value = returns[0].value
+            value = return_value(returns[0])
+            if value is None:
+                return []
             elements = value.elts if isinstance(value, ast.Tuple) else [value]
             tensor_param_names = set(tensor_params)
             if any(
