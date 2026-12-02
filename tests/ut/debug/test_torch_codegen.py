@@ -1979,23 +1979,29 @@ def test_tensor_write_returns_tensor():
 # ---------------------------------------------------------------------------
 
 
-def test_tile_extract_scaled_reference():
+@pytest.mark.parametrize("runtime", [False, True])
+def test_tile_extract_scaled_reference(runtime):
     source = ir.Var("src", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scalar = ir.Var("scale", ir.ScalarType(DataType.FP32), _span())
+    scale_args = [scalar] if runtime else []
+    kwargs = {"target_memory": ir.MemorySpace.Mat, "dtype": DataType.INT8, "pre_relu": True}
+    if not runtime:
+        kwargs["pre_quant"] = -0.5
     call = _op_call(
         "tile.extract",
-        [source, _int(16), _int(32), _make_tuple(_int(16), _int(32))],
-        {"target_memory": ir.MemorySpace.Mat, "dtype": DataType.INT8, "pre_quant": -0.5, "pre_relu": True},
+        [source, _int(16), _int(32), _make_tuple(_int(16), _int(32)), *scale_args],
+        kwargs,
     )
     result = ir.Var("result", call.type, _span())
     body = ir.SeqStmts([ir.AssignStmt(result, call, _span()), ir.ReturnStmt([result], _span())], _span())
-    func = _simple_function("f", [source], body, [call.type])
+    func = _simple_function("f", [source, *scale_args], body, [call.type])
     namespace: dict = {}
     exec(torch_codegen(func), namespace)  # noqa: S102
     values = torch.arange(32 * 64, dtype=torch.int32).reshape(32, 64) - 1261
     # Negative scale distinguishes the pre-activation order; the slice contains
     # negative, positive, half-integer and saturated results.
     expected = (values[16:, 32:].relu().float() * -0.5).round().clamp(-128, 127).to(torch.int8)
-    torch.testing.assert_close(namespace["f"](values), expected)
+    torch.testing.assert_close(namespace["f"](values, *([-0.5] if runtime else [])), expected)
 
 
 def test_tile_assemble_writes_source():

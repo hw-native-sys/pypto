@@ -168,7 +168,9 @@ def score_dequant_relu_to_mat(k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, out: pl.
 
 
 @pl.jit
-def score_dequant_relu_extract_window(k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, out: pl.Out[pl.Tensor]):
+def score_dequant_relu_extract_window(
+    k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, coefficient: pl.Tensor, out: pl.Out[pl.Tensor]
+):
     """Extract a scaled, non-origin window and consume the resulting FP16 L1 tile."""
     with pl.at(level=pl.Level.CORE_GROUP):
         k_mat = pl.tile.load(k, [0, 0], [M, K], target_memory=pl.Mem.Mat)
@@ -184,7 +186,7 @@ def score_dequant_relu_extract_window(k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, 
             [M // 2, N // 2],
             target_memory=pl.Mem.Mat,
             dtype=pl.FP16,
-            pre_quant=SCALE,
+            pre_quant=pl.tensor.read(coefficient, [0]),
             pre_relu=True,
         )
         w_mat = pl.tile.load(w, [0, 0], [N // 2, H], target_memory=pl.Mem.Mat)
@@ -471,7 +473,7 @@ def test_fixpipe_vector_extract(case_run):
     case_run.assert_passed()
 
 
-def _scaled_extract_case():
+def _scaled_extract_case(*, packed: bool):
     torch.manual_seed(0)
     k = torch.randint(-4, 5, (M, K), dtype=torch.int8)
     q = torch.randint(-4, 5, (N, K), dtype=torch.int8)
@@ -482,11 +484,16 @@ def _scaled_extract_case():
         window = _int_score(k, q)[16 : 16 + M // 2, 32 : 32 + N // 2]
         return _fixpipe_dequant(window, SCALE, relu=True).float() @ w.float()
 
-    return st.case(score_dequant_relu_extract_window, k, q, w, out, golden=golden, rtol=2e-2, atol=2e-2)
+    coefficient = torch.tensor([SCALE], dtype=torch.float32)
+    if packed:
+        coefficient = coefficient.view(torch.int32).to(torch.int64)
+    return st.case(
+        score_dequant_relu_extract_window, k, q, w, coefficient, out, golden=golden, rtol=2e-2, atol=2e-2
+    )
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5")
-@st.cases(_scaled_extract_case())
+@st.cases(_scaled_extract_case(packed=False), _scaled_extract_case(packed=True))
 def test_scaled_extract_window(case_run):
     case_run.assert_passed()
 

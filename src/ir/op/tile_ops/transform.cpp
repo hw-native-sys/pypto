@@ -874,10 +874,19 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
 
   const DataType dtype = GetKwargOr<DataType>(kwargs, "dtype", src_type->dtype_);
   const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
-  const bool channel_scale = args.size() == 5;
+  const auto operand_type = args.size() == 5 ? args.back()->GetType() : nullptr;
+  const auto runtime_scale = As<ScalarType>(operand_type);
+  const auto channel_scale = As<TileType>(operand_type);
+  if (operand_type) {
+    CHECK_SPAN(!scalar_scale, args[0]->span_) << "tile.extract requires a single pre_quant control";
+    CHECK_SPAN(channel_scale || (runtime_scale && (runtime_scale->dtype_ == DataType::FP32 ||
+                                                   runtime_scale->dtype_ == DataType::INT64 ||
+                                                   runtime_scale->dtype_ == DataType::UINT64)),
+               args[4]->span_)
+        << "tile.extract requires an FP32 multiplier, INT64/UINT64 word, or Scaling tile";
+  }
   if (channel_scale) {
-    CHECK_SPAN(!scalar_scale, args[0]->span_) << "tile.extract cannot combine scalar and per-column scales";
-    const auto scale = As<TileType>(args.back()->GetType());
+    const auto& scale = channel_scale;
     const auto col = As<ConstInt>(args[2]);
     const auto width = As<ConstInt>(dst_shape[1]);
     // SetFPC discards the low seven bits of the FP-buffer byte address.
@@ -889,7 +898,7 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
     ValidateFixpipeVectorWriteback(src_type, scale, dtype, /*to_gm=*/false, args[0]->span_, "tile.extract",
                                    col->value_ + width->value_);
   }
-  const bool scaled = scalar_scale || channel_scale;
+  const bool scaled = scalar_scale || runtime_scale || channel_scale;
   if (scaled || GetKwargOr<bool>(kwargs, "pre_relu", false) || dtype != src_type->dtype_) {
     // FIXPIPE reads L0C and writes a compact NZ512 L1 window. Keep the dtype
     // and activation attached to that transfer as its memory space is inferred.

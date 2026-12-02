@@ -68,10 +68,17 @@ def _validate_reference_call(op: _ir.Call) -> None:
     _validate_reference_type(op.type)
     op_name = op.op.name
     args = op.args
+    if len(args) == 5 and op_name == "tile.extract" and isinstance(args[4].type, _ir.ScalarType):
+        if args[4].type.dtype != DataType.FP32:
+            raise ValueError("torch_codegen does not implement packed FIXPIPE control words for tile.extract")
     # A vector FIXPIPE epilogue uses packed control words. Ordinary move
     # and store handlers would silently discard the per-channel conversion.
     if (
-        (len(args) == 5 and op_name == _ir.get_op("tile.extract").name)
+        (
+            len(args) == 5
+            and op_name == _ir.get_op("tile.extract").name
+            and isinstance(args[4].type, _ir.TileType)
+        )
         or (len(args) == 2 and op_name == _ir.get_op("tile.move").name)
         or (
             len(args) == 4
@@ -1064,11 +1071,13 @@ def _handle_tile_extract(a: list[str], kw: dict[str, Any]) -> str:
         window = f"torch.relu({window})"
     if "pre_quant" in kw:
         window = f"({window}.float() * float({str(kw['pre_quant'])!r}))"
+    elif len(a) == 5:
+        window = f"({window}.float() * float({a[4]}))"
     dtype = kw.get("dtype")
     if dtype is None:
         return window
     torch_dtype = "torch.float8_e4m3fn" if dtype == DataType.FP8E4M3FN else _torch_dtype(dtype)
-    if "pre_quant" in kw:
+    if "pre_quant" in kw or len(a) == 5:
         if dtype in (DataType.INT8, DataType.UINT8):
             bounds = f"torch.iinfo({torch_dtype})"
             window = f"{window}.round().clamp({bounds}.min, {bounds}.max)"

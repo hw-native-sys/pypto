@@ -963,10 +963,7 @@ def extract(
     row_expr = _normalize_expr(index_row, actual_span, int_dtype=DataType.INDEX)
     col_expr = _normalize_expr(index_col, actual_span, int_dtype=DataType.INDEX)
     args: list[Expr] = [src, row_expr, col_expr, shape_tuple]
-    if isinstance(pre_quant, Expr) and isinstance(pre_quant.type, _ir_core.TileType):
-        args.append(pre_quant)
-        pre_quant = None
-    kwargs = _fixpipe_epilogue_kwargs("tile.extract", pre_quant, pre_relu)
+    kwargs = _fixpipe_epilogue_kwargs("tile.extract", pre_quant, pre_relu, args=args)
     kwargs["target_memory"] = target_memory
     if dtype is not None:
         kwargs["dtype"] = dtype

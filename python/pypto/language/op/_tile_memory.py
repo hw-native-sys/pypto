@@ -447,7 +447,7 @@ def extract(
     *,
     target_memory: MemorySpace,
     dtype: DataType | None = None,
-    pre_quant: float | Tile | None = None,
+    pre_quant: float | Scalar | Tile | None = None,
     pre_relu: bool = False,
 ) -> Tile:
     """Extract a sub-tile from ``src`` at ``(index_row, index_col)`` — ISA TEXTRACT.
@@ -457,7 +457,7 @@ def extract(
     Args:
         src: Source tile (typically in Mat or Acc memory)
         dtype: Destination dtype. The default preserves the source dtype.
-        pre_quant: Constant FP32 FIXPIPE multiplier for an Acc-to-Mat window.
+        pre_quant: A literal or FP32 scalar multiplier, or a packed INT64/UINT64 scalar control word.
             On A5 a packed ``Mem.Scaling`` tile selects per-column scaling. The starting column
             must be a constant multiple of 16. Scale words are indexed by source column.
             Select a supported destination dtype with ``dtype``.
@@ -481,7 +481,7 @@ def extract(
         shape=_normalize_intlike(shape),
         target_memory=target_memory,
         dtype=dtype,
-        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, Tile) else pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
         pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)

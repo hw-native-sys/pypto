@@ -1775,7 +1775,8 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
   auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     const auto channel_scale = ir::GetFixpipeScaleOperand(op);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 4 || channel_scale, op->span_)
+    const auto runtime_scale = ir::GetFixpipeScalarOperand(op);
+    INTERNAL_CHECK_SPAN(op->args_.size() == 4 || channel_scale || runtime_scale, op->span_)
         << op->op_->name_ << " requires four arguments and an optional scale tile";
 
     const bool explicit_destination = ir::IsOp(op, "tile.extract_into");
@@ -1830,7 +1831,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     const bool relu = op->GetKwarg<bool>("pre_relu", false);
     const auto result_tile = codegen.GetCurrentResultTileType();
     const auto source_tile = ir::As<ir::TileType>(op->args_[source_index]->GetType());
-    if (scale || channel_scale || relu ||
+    if (scale || runtime_scale || channel_scale || relu ||
         (result_tile && source_tile && result_tile->dtype_ != source_tile->dtype_)) {
       CHECK_SPAN(source_tile && source_tile->memory_space_ == ir::MemorySpace::Acc && result_tile &&
                      result_tile->memory_space_ == ir::MemorySpace::Mat,
@@ -1839,19 +1840,18 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     }
     std::ostringstream oss;
     oss << "pto.textract ins(" << src << ", " << offsets[0] << ", " << offsets[1];
-    if (scale) {
+    if (scale || runtime_scale) {
       CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(
                      source_tile->dtype_, result_tile->dtype_, BackendHandler::FixpipeDest::kExtractMat),
                  op->span_)
           << "tile.extract pre_quant does not support " << source_tile->dtype_.ToString() << " -> "
           << result_tile->dtype_.ToString() << " on this backend";
       oss << ", "
-          << codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(*scale, result_tile->dtype_),
-                                       DataType::INT64);
+          << pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile->dtype_, scale, runtime_scale);
     }
     if (!src_type.empty()) {
       oss << " : " << src_type << ", index, index";
-      if (scale) oss << ", i64";
+      if (scale || runtime_scale) oss << ", i64";
     }
     if (channel_scale) {
       const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, channel_scale, codegen);

@@ -1431,8 +1431,8 @@ class TileToBufferMutator : public IRMutator {
       return Empty(call->span_);
     }
     if (IsOp(call, "tile.extract")) {
-      CHECK_SPAN(!GetFixpipeScaleOperand(call), call->span_)
-          << "LowerTileToBuffer: per-column tile.extract requires TileIR";
+      CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call), call->span_)
+          << "LowerTileToBuffer: tile.extract FIXPIPE scale operand requires TileIR";
       INTERNAL_CHECK_SPAN(result && call->args_.size() == 4, call->span_)
           << "Internal error: tile.extract requires source, offsets, shape and a result";
       const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
