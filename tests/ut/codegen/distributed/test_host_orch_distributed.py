@@ -1354,10 +1354,7 @@ def test_backend_materializes_builtin_next_level_files(tmp_path):
     [
         (BackendType.Ascend910, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, "tensormap_and_ringbuffer"),
         (BackendType.Ascend910, passes.RuntimeKind.HOST_BUILD_GRAPH, "host_build_graph"),
-        # Simpler #3262 retired the distinct "percounter" implementation and renamed its
-        # directory to host_build_graph, so both A5 RuntimeKinds now record the same name.
         (BackendType.Ascend950, passes.RuntimeKind.HOST_BUILD_GRAPH, "host_build_graph"),
-        (BackendType.Ascend950, passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, "host_build_graph"),
     ],
     indirect=["ascend_backend"],
 )

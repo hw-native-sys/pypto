@@ -55,9 +55,7 @@ platform before writing `RUNTIME_CONFIG["runtime"]`.
 | Compile-time selection | Target | Name in the artifact |
 | ---------------------- | ------ | -------------------- |
 | `TENSORMAP_AND_RINGBUFFER` | Supported platforms | `tensormap_and_ringbuffer` |
-| `HOST_BUILD_GRAPH` | A2/A3 | `host_build_graph` |
-| `HOST_BUILD_GRAPH` | A5 and A5 simulation | `host_build_graph` |
-| `HOST_BUILD_GRAPH_EXPERIMENTAL` | A5 and A5 simulation | `host_build_graph` |
+| `HOST_BUILD_GRAPH` | A2/A3, A5, and their simulators | `host_build_graph` |
 
 `passes.runtime_kind_to_name` and `passes.runtime_kind_from_name` convert
 compile-time selections. When loading an artifact, the runner reads its
@@ -65,28 +63,19 @@ resolved implementation name directly and uses it to select the matching
 Simpler runtime. The resolved implementation also participates in the
 `@pl.jit` cache key.
 
-Until Simpler's `#3262` ("make calendar scheduling the A5 HBG runtime"),
-`HOST_BUILD_GRAPH` on A5 resolved to a distinct Simpler implementation
-(`percounter`) from `HOST_BUILD_GRAPH_EXPERIMENTAL` (`host_build_graph`,
-"the original A5 host graph scheduler"). That PR retired the original
-implementation's directory and renamed `percounter`'s directory to
-`host_build_graph`, so both `RuntimeKind` values on A5 now resolve to the
-same implementation. `HOST_BUILD_GRAPH_EXPERIMENTAL` remains selectable for
-compatibility but no longer names a physically distinct implementation.
+Before Simpler `#3262`, `HOST_BUILD_GRAPH_EXPERIMENTAL` selected the original
+A5 host graph scheduler, named `host_build_graph`, while `HOST_BUILD_GRAPH`
+selected `percounter` on A5. Simpler `#3262` retired the original scheduler and
+renamed `percounter` to `host_build_graph`. PyPTO then removed the experimental
+runtime option.
 
-An A5 artifact compiled before that bump is not supported going forward and is
-not migrated automatically. A `Generated` artifact recorded as `HOST_BUILD_GRAPH`
-names the retired `percounter`; loading it fails once that include path no
-longer resolves — delete and recompile. One recorded as `HOST_BUILD_GRAPH_EXPERIMENTAL`
-already named `host_build_graph`, which still resolves after the bump, so it
-rebuilds its sources fresh against the current (now-unified) implementation
-instead — consistent with `HOST_BUILD_GRAPH_EXPERIMENTAL` now being an alias,
-and safe because `Generated` always recompiles from source rather than reusing
-a stale binary. A `BINARY_READY` artifact (prebuilt, possibly without sources to
-rebuild from) is rejected before any callable is constructed regardless of which
-name it recorded: the manifest's `_BINARY_SCHEMA` version gates every pre-#3262
-A5 HBG manifest unconditionally — closing the `host_build_graph`-name ambiguity
-a per-string check alone could not, without maintaining one.
+For pre-#3262 A5 `GENERATED` artifacts, a recorded `percounter` name points to
+an include path that no longer resolves. Delete and recompile those artifacts.
+A recorded `host_build_graph` name still resolves, so the loader rebuilds from
+source against the current implementation. `_BINARY_SCHEMA = 3` rejects all
+schema-2 `BINARY_READY` manifests before constructing any callable. This includes
+artifacts recorded under either A5 HBG name, since `host_build_graph` alone
+cannot distinguish the original scheduler's binaries from the current ones.
 
 ## Argument Unpacking
 

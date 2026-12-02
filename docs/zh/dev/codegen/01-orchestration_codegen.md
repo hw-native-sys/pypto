@@ -93,10 +93,8 @@ REGISTER_ORCHESTRATION_OP("tensor.slice", TensorSliceHandler);
 ```
 
 运行时 SDK 从 `build_config.py` 提供包含路径和辅助源文件。
-A5 上使用 `RuntimeKind.HOST_BUILD_GRAPH` 编译 Program 时，PyPTO 选择 Simpler 的
-`host_build_graph` 实现。`RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL` 解析到同一
-实现（两个选择为何现已重合，见 `docs/zh/dev/codegen/02-kernel_wrapper.md`）。
-A2/A3 的 HBG 延用 `host_build_graph`。
+在 A2/A3 和 A5 上使用 `RuntimeKind.HOST_BUILD_GRAPH` 编译 Program 时，
+PyPTO 均选择 Simpler 的 `host_build_graph` 实现。
 每个 chip 子制品（包括内建集合通信）都会把实际实现写入 `kernel_config.py`。
 加载以前编好的制品时使用其中记录的实现。
 

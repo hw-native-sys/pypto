@@ -29,13 +29,10 @@ from pypto.jit._artifact_manifest import (
 
 BINARY_MANIFEST = "binary_manifest.json"
 # Schema 2 certifies that hardware kernel entries were checked before .text extraction.
-# Schema 3 (Simpler #3262): A5 HOST_BUILD_GRAPH_EXPERIMENTAL used to name a physically
-# distinct, now-retired implementation under the same "host_build_graph" string that
-# HOST_BUILD_GRAPH itself now uses — so a schema-2 manifest's runtime_name cannot be
-# trusted to identify which A5 scheduler its binaries were actually built against
-# ("percounter" and a pre-rename "host_build_graph" are both ambiguous/retired). The
-# unconditional schema check in _read_json below rejects every schema-2 manifest
-# outright, forcing a clean recompile rather than attempting a per-string heuristic.
+# Schema 3 (Simpler #3262) rejects all schema-2 manifests and requires a rebuild.
+# The retired A5 HOST_BUILD_GRAPH_EXPERIMENTAL option recorded "host_build_graph"
+# for the original scheduler. After #3262, that same name identifies the former
+# "percounter" implementation, so the runtime name alone cannot identify the ABI.
 _BINARY_SCHEMA = 3
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 

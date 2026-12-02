@@ -132,11 +132,6 @@ class RuntimeKind(Enum):
     HOST_BUILD_GRAPH = ...
     """Host CPU builds the whole task graph up front; required for Graph Execution."""
 
-    HOST_BUILD_GRAPH_EXPERIMENTAL = ...
-    """Explicit selection of the original A5 host graph implementation. Since Simpler #3262
-    retired that implementation, this now resolves to the same implementation as
-    HOST_BUILD_GRAPH on A5 — kept for compatibility, not a distinct implementation."""
-
 def is_host_build_graph(kind: RuntimeKind) -> bool: ...
 def runtime_kind_to_name(kind: RuntimeKind) -> str:
     """Application-facing runtime selection, e.g. ``"host_build_graph"``."""

@@ -83,6 +83,11 @@ def test_pass_context_runtime_is_independent_of_memory_planner():
 # ---------------------------------------------------------------------------
 
 
+def test_runtime_kind_from_name_rejects_retired_runtime():
+    with pytest.raises(ValueError, match="Unknown runtime 'host_build_graph_experimental'"):
+        passes.runtime_kind_from_name("host_build_graph_experimental")
+
+
 def test_compile_rejects_runtime_when_a_context_is_active(tmp_path):
     # Same rule as memory_planner: an explicit argument alongside an active
     # context is ambiguous, so it is refused rather than silently ranked.
@@ -144,13 +149,7 @@ def test_context_runtime_reaches_kernel_config(tmp_path, runtime, stub_ptoas):
 @pytest.mark.parametrize(
     ("runtime", "subdir", "implementation"),
     [
-        # Before Simpler #3262, HOST_BUILD_GRAPH on A5 named a distinct physical
-        # implementation ("percounter") from HOST_BUILD_GRAPH_EXPERIMENTAL
-        # ("host_build_graph", "the original A5 host graph scheduler"). That PR
-        # retired the original implementation and renamed percounter's directory
-        # to host_build_graph, so both kinds now record the same implementation.
         (passes.RuntimeKind.HOST_BUILD_GRAPH, "hbg", "host_build_graph"),
-        (passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, "hbg_experimental", "host_build_graph"),
         (passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, "tmrb", "tensormap_and_ringbuffer"),
     ],
 )
