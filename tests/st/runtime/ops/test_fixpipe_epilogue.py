@@ -603,6 +603,53 @@ def test_constant_scaled_assemble(case_run):
 
 
 @pl.jit
+def _insert_before_tail_store(
+    x: pl.Tensor[[32, 32], pl.INT8],
+    eye: pl.Tensor[[32, 32], pl.INT8],
+    out: pl.Out[pl.Tensor[[32, 32], pl.INT32]],
+    raw: pl.InOut[pl.Tensor[[32, 32], pl.INT32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        identity = pl.tile.load(eye, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        left = pl.tile.move(a, pl.Mem.Left)
+        right = pl.tile.move(identity, pl.Mem.Right)
+        for _ in pl.range(2):
+            acc = pl.tile.matmul(left, right)
+            mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+            mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)
+            observed = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), right)
+            pl.tile.store(observed, [0, 0], out)
+            tail = pl.tile.set_validshape(acc, 16, 32)
+            pl.tile.store(tail, [0, 0], raw)
+    return out, raw
+
+
+def _insert_then_store_golden(inputs):
+    raw = inputs["raw"].clone()
+    raw[:16] = inputs["x"][:16].int()
+    return {"out": inputs["x"].int() // 2, "raw": raw}
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(
+    st.case(
+        _insert_before_tail_store,
+        2 * (torch.arange(1024).reshape(32, 32) % 63 - 31).to(torch.int8),
+        torch.eye(32).to(torch.int8),
+        torch.zeros(32, 32, dtype=torch.int32),
+        torch.full((32, 32), -999, dtype=torch.int32),
+        name="assemble_before_tail_store",
+        golden=_insert_then_store_golden,
+        atol=0,
+        rtol=0,
+    )
+)
+def test_scaled_assemble_before_tail_store(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
 def _wide_mat_assemble(
     x: pl.Tensor[[16, 32], pl.INT8],
     right: pl.Tensor[[32, 32], pl.INT8],

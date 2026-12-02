@@ -587,10 +587,11 @@ class PTOCodegen : public CodegenBase {
   struct NZInsertShape {
     ir::Span span;
     int64_t column_block;
-    ir::ExprPtr physical_rows = nullptr;
-    std::optional<int64_t> verified_width = std::nullopt;
-    bool requires_full_width = false;
+    ir::ExprPtr physical_rows;
+    int64_t verified_width;
+    bool requires_full_width;
   };
+  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
@@ -1023,6 +1024,10 @@ class PTOCodegen : public CodegenBase {
   void VisitExpr_(const ir::BitNotPtr& op) override;
 
  private:
+  void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
+  [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
+                                                                    size_t position) const;
+  void ValidateFixpipeInsertShapes() const;
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
                             const char* api_name);
@@ -1286,8 +1291,23 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    std::map<std::string, std::vector<NZInsertShape>> nz_insert_sources;
-    std::map<std::string, std::vector<std::pair<ir::ExprPtr, ir::ExprPtr>>> tile_valid_shape_updates;
+    std::map<std::string, ir::Span> nz_insert_sources;
+    std::set<std::string> unaligned_valid_column_updates;
+    // Node zero is function entry. Writes name the emitted descriptor. Empty
+    // names are joins with predecessors from both branches or a loop backedge.
+    struct ShapeNode {
+      std::string descriptor;
+      std::vector<ir::ExprPtr> shape;
+      std::vector<size_t> predecessors;
+    };
+    struct ScaledInsertShape {
+      std::string descriptor;
+      NZInsertShape requirement;
+      size_t position;
+    };
+    std::vector<ShapeNode> shape_nodes{ShapeNode{}};
+    size_t shape_position = 0;
+    std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
     struct C2VView {
@@ -1441,7 +1461,10 @@ class PTOCodegen : public CodegenBase {
       tile_view_names.clear();
       mutable_tile_names.clear();
       nz_insert_sources.clear();
-      tile_valid_shape_updates.clear();
+      unaligned_valid_column_updates.clear();
+      shape_nodes.assign(1, ShapeNode{});
+      shape_position = 0;
+      scaled_insert_shapes.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
       vec_reservations.clear();

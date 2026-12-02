@@ -210,7 +210,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                op->span_)
         << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires a compile-time valid column count "
            "and column offset that are each a multiple of 16";
-    codegen.RequireNZInsertShape(src, {op->span_, 16});
+    codegen.RequireNZInsertSourceAlignment(src, op->span_);
   }
 
   if (source_tile_type->dtype_.IsPackedFp4()) {

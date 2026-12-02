@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -2034,32 +2035,15 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     VisitStmt(func->body_);
   }
 
+  ValidateFixpipeInsertShapes();
+
   // A later textual update may execute before an insertion on a loop backedge.
-  // Check every update against each destination's block and window requirements.
-  for (const auto& [source, requirements] : fs_.nz_insert_sources) {
-    const auto updates = fs_.tile_valid_shape_updates.find(source);
-    if (updates == fs_.tile_valid_shape_updates.end()) continue;
-    for (const auto& req : requirements) {
-      for (const auto& [rows, cols] : updates->second) {
-        const auto width = As<ir::ConstInt>(cols);
-        CHECK_SPAN(width && width->value_ % req.column_block == 0, req.span)
-            << "tile.assemble: NZ insertion requires every valid column update to its source handle "
-               "(including aliases) to be a compile-time multiple of "
-            << req.column_block;
-        if (req.physical_rows) {
-          CHECK_SPAN(ir::AreExprsEqual(rows, req.physical_rows), req.span)
-              << "tile.assemble with pre_quant requires every valid row update to preserve the physical Acc "
-                 "rows";
-        }
-        if (req.verified_width) {
-          CHECK_SPAN(width->value_ <= *req.verified_width, req.span)
-              << "tile.assemble with pre_quant requires valid column updates to fit the verified insertion "
-                 "window";
-          CHECK_SPAN(!req.requires_full_width || width->value_ == *req.verified_width, req.span)
-              << "tile.assemble with pre_quant requires a full-width Acc when the Mat target is not reused";
-        }
-      }
-    }
+  // Conservatively require every update to a consumed descriptor to be aligned;
+  // an aligned write in another branch must not erase an unsafe possibility.
+  for (const auto& [source, span] : fs_.nz_insert_sources) {
+    CHECK_SPAN(fs_.unaligned_valid_column_updates.count(source) == 0, span)
+        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires every valid column update to its "
+           "source handle (including aliases) to be a compile-time multiple of 16";
   }
 
   CHECK_SPAN(fs_.vf_received_tiles.empty() || !fs_.has_explicit_pipe_flags, func->span_)
@@ -2780,6 +2764,10 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   RegisterTileBufType(tile_buf, fields.type_str, tile_type);
   RegisterMutableTileName(tile_buf);
+  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc) {
+    // A loop-local alloc_tile initializes the descriptor on every iteration.
+    RecordTileShapeDefinition(tile_buf, ir::GetValidShape(tile_type));
+  }
 }
 
 // ========================================================================
@@ -3021,13 +3009,65 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
   return fs_.tile_view_names.count(ssa_name) > 0;
 }
 
+void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span) {
+  fs_.nz_insert_sources.emplace(ssa_name, span);
+}
+
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
-  fs_.nz_insert_sources[ssa_name].push_back(std::move(requirement));
+  fs_.scaled_insert_shapes.push_back({ssa_name, std::move(requirement), fs_.shape_position});
 }
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                             const ir::ExprPtr& cols) {
-  fs_.tile_valid_shape_updates[ssa_name].emplace_back(rows, cols);
+  const auto width = As<ir::ConstInt>(cols);
+  if (!width || width->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
+  RecordTileShapeDefinition(ssa_name, {rows, cols});
+}
+
+void PTOCodegen::RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape) {
+  fs_.shape_nodes.push_back({descriptor, std::move(shape), {fs_.shape_position}});
+  fs_.shape_position = fs_.shape_nodes.size() - 1;
+}
+
+std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::string& descriptor,
+                                                                size_t position) const {
+  std::vector<size_t> definitions;
+  std::vector<size_t> pending{position};
+  std::unordered_set<size_t> visited;
+  while (!pending.empty()) {
+    const size_t current = pending.back();
+    pending.pop_back();
+    if (!visited.insert(current).second) continue;
+    const auto& node = fs_.shape_nodes[current];
+    if (node.descriptor == descriptor) {
+      // This definition supersedes earlier writes to the same descriptor on this path.
+      definitions.push_back(current);
+    } else {
+      pending.insert(pending.end(), node.predecessors.begin(), node.predecessors.end());
+    }
+  }
+  return definitions;
+}
+
+void PTOCodegen::ValidateFixpipeInsertShapes() const {
+  for (const auto& insert : fs_.scaled_insert_shapes) {
+    const auto& req = insert.requirement;
+    for (const size_t pos : GetReachingTileShapeDefinitions(insert.descriptor, insert.position)) {
+      const auto& shape = fs_.shape_nodes[pos].shape;
+      INTERNAL_CHECK_SPAN(shape.size() == 2, req.span) << "Internal error: expected rank-2 Acc shape";
+      const auto width = As<ir::ConstInt>(shape[1]);
+      CHECK_SPAN(width && width->value_ % req.column_block == 0, req.span)
+          << "tile.assemble: NZ insertion requires the live Acc valid columns to be a compile-time multiple "
+             "of "
+          << req.column_block;
+      CHECK_SPAN(ir::AreExprsEqual(shape[0], req.physical_rows), req.span)
+          << "tile.assemble with pre_quant requires the live shape to preserve the physical Acc rows";
+      CHECK_SPAN(width->value_ <= req.verified_width, req.span)
+          << "tile.assemble with pre_quant requires the live Acc width to fit the verified insertion window";
+      CHECK_SPAN(!req.requires_full_width || width->value_ == req.verified_width, req.span)
+          << "tile.assemble with pre_quant requires a full-width Acc when the Mat target is not reused";
+    }
+  }
 }
 
 void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
@@ -3319,7 +3359,27 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
-  ir::IRVisitor::VisitStmt(stmt);
+  if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
+    const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
+    const size_t entry = fs_.shape_position;
+    const size_t header = fs_.shape_nodes.size();
+    const size_t first_insert = fs_.scaled_insert_shapes.size();
+    fs_.shape_nodes.push_back({{}, {}, {entry}});
+    fs_.shape_position = header;
+    ir::IRVisitor::VisitStmt(stmt);
+    if (trip_count == 0) {
+      fs_.shape_position = entry;
+      while (fs_.scaled_insert_shapes.size() > first_insert) fs_.scaled_insert_shapes.pop_back();
+    } else {
+      if ((!trip_count || *trip_count > 1) && fs_.shape_position != header) {
+        fs_.shape_nodes[header].predecessors.push_back(fs_.shape_position);
+      }
+      // A dynamic loop can exit without executing the body.
+      if (!trip_count) fs_.shape_position = header;
+    }
+  } else {
+    ir::IRVisitor::VisitStmt(stmt);
+  }
   if (region_boundary) fs_.slot_index_ssa.clear();
 }
 

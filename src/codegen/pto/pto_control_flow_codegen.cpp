@@ -249,6 +249,16 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->condition_ != nullptr, op->span_) << "Internal error: IfStmt has null condition";
   INTERNAL_CHECK_SPAN(op->then_body_ != nullptr, op->span_) << "Internal error: IfStmt has null then_body";
 
+  auto emit_else = [&](size_t entry, const auto& emit_body) {
+    const size_t then_exit = fs_.shape_position;
+    fs_.shape_position = entry;
+    emit_body();
+    if (fs_.shape_position != then_exit) {
+      fs_.shape_nodes.push_back({{}, {}, {then_exit, fs_.shape_position}});
+      fs_.shape_position = fs_.shape_nodes.size() - 1;
+    }
+  };
+
   // Evaluate condition
   VisitExpr(op->condition_);
   std::string condition = fs_.current_expr_value;
@@ -258,16 +268,18 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     // Simple scf.if (no return values)
     EmitStructural("scf.if " + condition + " {");
     IncreaseIndent();
+    const size_t shape_entry = fs_.shape_position;
     VisitStmt(op->then_body_);
     DecreaseIndent();
 
-    const auto& else_body = op->else_body_;
-    if (else_body) {
-      EmitStructural("} else {");
-      IncreaseIndent();
-      VisitStmt(*else_body);
-      DecreaseIndent();
-    }
+    emit_else(shape_entry, [&] {
+      if (op->else_body_) {
+        EmitStructural("} else {");
+        IncreaseIndent();
+        VisitStmt(*op->else_body_);
+        DecreaseIndent();
+      }
+    });
     EmitStructural("}");
   } else {
     // Like loops, keep allocated tile return values out of scf.if results. Pre-declare
@@ -592,6 +604,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       fs_.yield_buffer.clear();
     };
 
+    const size_t shape_entry = fs_.shape_position;
     emit_branch(op->then_body_, "then");
     DecreaseIndent();
 
@@ -600,7 +613,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     const auto& else_body = op->else_body_;
     INTERNAL_CHECK_SPAN(else_body.has_value(), op->span_)
         << "Internal error: IfStmt with return_vars has no else_body";
-    emit_branch(*else_body, "else");
+    emit_else(shape_entry, [&] { emit_branch(*else_body, "else"); });
     DecreaseIndent();
     EmitStructural("}");
 

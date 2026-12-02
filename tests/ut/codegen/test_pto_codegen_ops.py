@@ -17,6 +17,7 @@ and verifies the generated orchestration code.
 
 import re
 import subprocess
+import textwrap
 import warnings
 
 import pypto
@@ -4017,9 +4018,9 @@ class Program:
     @pytest.mark.parametrize(
         ("destination", "scale", "valid_rows", "valid_cols", "expected"),
         [
-            ("INT8", "0.5", 32, 16, "every valid column update.*multiple of 32"),
-            ("FP16", "fp", 32, 17, "every valid column update.*multiple of 16"),
-            ("FP16", "0.5", 16, 32, "every valid row update.*physical Acc rows"),
+            ("INT8", "0.5", 32, 16, "live Acc valid columns.*multiple of 32"),
+            ("FP16", "fp", 32, 17, "live Acc valid columns.*multiple of 16"),
+            ("FP16", "0.5", 16, 32, "live shape.*physical Acc rows"),
             ("FP16", "fp", 32, 16, None),
         ],
     )
@@ -4048,6 +4049,67 @@ class Program:
         else:
             mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
             assert "pto.set_validshape" in mlir and re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "after_insert",
+            "restored",
+            "other_branch",
+            "zero_iterations",
+            "one_iteration",
+            "loop_local",
+            "loop_backedge",
+            "loop_local_stale",
+        ],
+    )
+    def test_scaled_assemble_uses_reaching_acc_shape(self, order):
+        make_acc = "acc = pl.tile.matmul(left, right)\n"
+        insert = (
+            "mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)\n"
+            "mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)\n"
+            "result = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(mat, pl.Mem.Right))\n"
+            "out = pl.tile.store(result, [0, 0], out)\n"
+        )
+        narrow = "tail = pl.tile.set_validshape(acc, 16, 32)\nraw = pl.tile.store(tail, [0, 0], raw)\n"
+        restore = "pl.tile.set_validshape(acc, 32, 32)\n"
+        loop = "for _ in pl.range(2):\n"
+        body = {
+            "after_insert": make_acc + insert + narrow,
+            "restored": make_acc + narrow + restore + insert,
+            "other_branch": make_acc
+            + "if condition:\n"
+            + textwrap.indent(narrow, "    ")
+            + "else:\n"
+            + textwrap.indent(insert, "    "),
+            "zero_iterations": make_acc
+            + "for _ in pl.range(0):\n"
+            + textwrap.indent(narrow + insert, "    ")
+            + insert,
+            "one_iteration": make_acc + "for _ in pl.range(1):\n" + textwrap.indent(insert + narrow, "    "),
+            "loop_local": loop + textwrap.indent(make_acc + insert + narrow, "    "),
+            "loop_backedge": make_acc + loop + textwrap.indent(insert + narrow, "    "),
+            "loop_local_stale": loop + textwrap.indent(make_acc + narrow + insert, "    "),
+        }[order]
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], condition: pl.Scalar[pl.BOOL],\n"
+            "               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],\n"
+            "               raw: pl.Out[pl.Tensor[[32, 32], pl.INT32]]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        right = pl.tile.move(panel, pl.Mem.Right)\n" + textwrap.indent(body, "        ")
+        )
+        if order in ("loop_backedge", "loop_local_stale"):
+            with pytest.raises(ValueError, match="preserve the physical Acc rows"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.tinsert" in mlir
+            if order != "zero_iterations":
+                assert "pto.set_validshape" in mlir
 
     def test_scaled_assemble_rejects_growing_past_the_verified_window(self):
         @pl.program
