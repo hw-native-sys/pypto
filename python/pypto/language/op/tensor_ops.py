@@ -820,7 +820,7 @@ def quant_mx(
 def matmul_mx(lhs: Tensor, lhs_scale: Tensor, rhs: Tensor, rhs_scale: Tensor) -> Tensor:
     """MXFP8/MXFP4 matrix multiplication returning an FP32 tensor.
 
-    Both data tensors must be FP8E4M3FN or both packed FP4 (E2M1x2,
+    The two data tensors can be any FP8E4M3FN/FP8E5M2 pair or any packed FP4 pair (E2M1x2,
     E1M2x2, or one of each). FP4 ND carriers have shapes ``[M, K/2]``
     and ``[K, N/2]``; DN carriers have ``[M/2, K]`` and ``[K/2, N]``.
     Each operand may independently use ND or DN. Scale shapes always count
