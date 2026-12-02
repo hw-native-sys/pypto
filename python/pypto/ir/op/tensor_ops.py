@@ -471,7 +471,7 @@ def quant(src: Expr, scale: Expr, offset: Expr | None = None, span: Span | None 
 
 
 def dequant(src: Expr, scale: Expr, offset: Expr, span: Span | None = None) -> Call:
-    """Dequantize a signed INT8 or INT16 matrix to FP32 on Ascend950.
+    """Dequantize a signed INT8 or INT16 matrix to FP32 on targets supporting TDEQUANT.
 
     Computes ``(float(src) - offset) * scale`` using FP32 column tensors
     of shape ``[rows, 1]``, preserving the source shape and valid region.

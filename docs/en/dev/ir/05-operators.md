@@ -421,7 +421,7 @@ later unrolls the batched form into per-batch 2D ops.
 
 ### Row-wise integer quantization
 
-On Ascend950, `pl.quant(src, scale, offset=None)` and `pl.dequant(src, scale, offset)` accept either tensors or tiles. Both use FP32 coefficient columns of shape `[rows, 1]`. Quantization rounds `src * scale` to saturated INT8, or `src * scale + offset` to saturated UINT8, rounding ties to even. Dequantization computes `(float(src) - offset) * scale` for signed INT8 or INT16 input. Tensor calls lower to the existing tile operations and retain the source valid region. The physical tile must cover all 64-column vector reads.
+`pl.quant(src, scale, offset=None)` and `pl.dequant(src, scale, offset)` accept either tensors or tiles. Both use FP32 coefficient columns of shape `[rows, 1]`. On Ascend950, quantization rounds `src * scale` to saturated INT8, or `src * scale + offset` to saturated UINT8, rounding ties to even. On targets with TDEQUANT, dequantization computes `(float(src) - offset) * scale` for signed INT8 or INT16 input. Tensor calls lower to the existing tile operations and retain the source valid region. The physical tile must cover all 64-column vector reads.
 
 ### MX block-scale matmul (Ascend950)
 

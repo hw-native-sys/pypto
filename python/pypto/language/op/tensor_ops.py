@@ -788,7 +788,7 @@ def quant(src: Tensor, scale: Tensor, offset: Tensor | None = None) -> Tensor:
 
 
 def dequant(src: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
-    """Dequantize a signed INT8 or INT16 matrix to FP32 on Ascend950.
+    """Dequantize a signed INT8 or INT16 matrix to FP32 on targets supporting TDEQUANT.
 
     Computes ``(float(src) - offset) * scale`` using FP32 column tensors
     of shape ``[rows, 1]``, preserving the source shape and valid region.

@@ -1174,7 +1174,7 @@ def dequant(src: Tensor, scale: Tensor, offset: Tensor) -> Tensor: ...
 @overload
 def dequant(src: Tile, scale: Tile, offset: Tile) -> Tile: ...
 def dequant(src: object, scale: object, offset: object) -> Tensor | Tile:
-    """Dequantize INT8 or INT16 to FP32 using per-row offsets and scales on Ascend950."""
+    """Dequantize INT8 or INT16 to FP32 using per-row offsets and scales on targets supporting TDEQUANT."""
     if isinstance(src, Tensor) and isinstance(scale, Tensor) and isinstance(offset, Tensor):
         return _tensor.dequant(src, scale, offset)
     if isinstance(src, Tile) and isinstance(scale, Tile) and isinstance(offset, Tile):
