@@ -35,6 +35,7 @@ from pypto.ir.op.system_ops import (
 )
 from pypto.ir.utils import _get_span_or_capture
 from pypto.pypto_core import DataType
+from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
 
 from ..typing import Array, IntLike, Scalar, Tensor, Tile
@@ -759,3 +760,27 @@ def available_aiv_count(*, span: Span | None = None) -> Scalar:
     """
     call = _ir_ops.available_aiv_count(span=span)
     return Scalar(DataType.INT32, call)
+
+
+def assert_(
+    predicate: Scalar | Expr,
+    *,
+    message: str,
+    code: str = "SIMPLER_ERROR_INVALID_ARGS",
+    span: Span | None = None,
+) -> Call:
+    """Runtime assertion: on a false ``predicate`` at run time, the emitted
+    orchestration calls ``rt_report_fatal(code, message)`` and latches the error
+    (every later submit / scope boundary is turned into a no-op).
+
+    Compiler-inserted; typically emitted by lowering passes guarding dynamic
+    launch parameters. Exposed through the DSL surface so printed IR with a
+    ``pl.system.assert_(...)`` call round-trips through the parser.
+    """
+    pred = predicate.unwrap() if isinstance(predicate, Scalar) else predicate
+    return _ir_core.create_op_call(
+        "system.assert",
+        [pred],
+        {"message": message, "code": code},
+        _get_span_or_capture(span, frame_offset=2),
+    )

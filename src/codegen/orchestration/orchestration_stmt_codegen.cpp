@@ -510,6 +510,21 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   // Submit; view it as a Call so the dispatch is still emitted.
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
+    // system.assert: when the predicate is false at runtime, call rt_report_fatal
+    // with the attached error code and message. The runtime latches the fatal and
+    // turns every later submit / scope boundary into a no-op, so no return is
+    // emitted (this dispatch may sit inside a scope with a non-void return type).
+    if (IsOp(call, "system.assert")) {
+      INTERNAL_CHECK_SPAN(call->args_.size() == 1, eval->span_)
+          << "Internal error: system.assert expects exactly 1 predicate argument, got " << call->args_.size();
+      const std::string pred_expr = GenerateExprString(call->args_[0]);
+      const std::string code = call->GetKwarg<std::string>("code", "SIMPLER_ERROR_INVALID_ARGS");
+      const std::string message = call->GetKwarg<std::string>("message", "assertion failed");
+      EmitIndentedLine("if (!(" + pred_expr + ")) {");
+      EmitIndentedLine("    rt_report_fatal(" + code + ", \"" + message + "\");");
+      EmitIndentedLine("}");
+      return;
+    }
     if (IsTensorOp(op_name) || IsArrayOp(op_name)) {
       GenerateTensorOpCode(call, "", nullptr);
     } else if (!IsBuiltinOp(op_name)) {
