@@ -143,8 +143,9 @@ class BufferKernelSupport : public IRVisitor {
       }
       if (const auto memory = tile->memref_.value_or(nullptr)) {
         supported &= !memory->is_pinned_;
-        if (supported && (memory->slot_count_ > 1 || memory->slot_index_))
+        if (supported && (memory->slot_count_ > 1 || memory->slot_index_)) {
           supported = QualifySlot(tile, memory);
+        }
       }
     } else if (auto tensor = As<TensorType>(type)) {
       supported &= StaticShape(tensor->shape_) &&
@@ -180,9 +181,9 @@ class BufferKernelSupport : public IRVisitor {
           // Only a slice with a known typed parent can carry a symbolic
           // member offset. Allocation origins themselves remain static.
           if (memory->slot_count_ > 1 || memory->slot_index_) {
-            supported &= !view.window;
+            const auto index = memory->slot_index_.value_or(nullptr);
+            supported &= index && !view.window;
             if (supported && !loop_slots_.empty()) {
-              const auto index = *memory->slot_index_;
               auto [entry, inserted] = loop_slots_.front().emplace(memory->base_.get(), index);
               supported &= inserted || structural_equal(entry->second, index);
             }
@@ -622,8 +623,9 @@ class BufferKernelSupport : public IRVisitor {
     const auto space = tile->GetMemorySpace();
     if (!space || (*space != MemorySpace::Vec && *space != MemorySpace::Mat && *space != MemorySpace::Acc) ||
         !memory->base_ || !memory->slot_index_ || !*memory->slot_index_ || memory->slot_count_ == 0 ||
-        memory->slot_count_ > 16)
+        memory->slot_count_ > 16) {
       return false;
+    }
     const auto capacity = allocation_capacities_.find(memory->base_.get());
     const auto bytes = TileBytes(tile);
     const auto origin = FixedMultiBufferBase(memory);

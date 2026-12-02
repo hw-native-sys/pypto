@@ -543,37 +543,35 @@ class StorageIndex : public IRVisitor {
         << "LowerTileToBuffer: uniform slots must exactly fill their planned allocation";
     CHECK_SPAN(!HasDynamicValid(descriptor), span)
         << "LowerTileToBuffer: slot metadata must have static valid extents";
-    std::optional<int64_t> origin;
+    const auto origin = FixedMultiBufferBase(first.memory);
+    CHECK_SPAN(origin && (addressed_ || *origin == 0), first.span)
+        << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
+    const int64_t base_address = *origin;
+    auto multi = std::make_shared<MultiBufferType>(descriptor, static_cast<int64_t>(count));
+    storage.handle = std::make_shared<Var>(base->name_hint_ + "_slots", multi, span);
     for (const auto& member : storage.members) {
-      CHECK_SPAN(member.tile && member.memory->slot_index_ && member.memory->slot_count_ == count &&
+      const auto index = member.memory->slot_index_.value_or(nullptr);
+      CHECK_SPAN(member.tile && index && member.memory->slot_count_ == count &&
                      member.memory->size_ == *bytes && structural_equal(member.descriptor, descriptor) &&
                      !window_sources_.count(member.tile.get()),
                  member.span)
           << "LowerTileToBuffer: slots require identical whole-slot descriptors and no partial write views";
-      const auto member_origin = FixedMultiBufferBase(member.memory);
-      CHECK_SPAN(
-          member_origin && (!origin || *origin == *member_origin) && (addressed_ || *member_origin == 0),
-          member.span)
+      CHECK_SPAN(FixedMultiBufferBase(member.memory) == origin, member.span)
           << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
-      origin = member_origin;
+      slots.emplace(member.tile.get(), SlotSelection{storage.handle, index});
     }
     const auto* context = PassContext::Current();
     const auto* target = context ? context->GetBackend() : backend::GetBackend();
     const auto alignment = target->GetMemAlignment(descriptor->memory_space_);
     CHECK_SPAN(count == 1 || (alignment > 0 && *bytes % alignment == 0 &&
-                              static_cast<uint64_t>(*origin) % alignment == 0),
+                              static_cast<uint64_t>(base_address) % alignment == 0),
                span)
         << "LowerTileToBuffer: uniform slots require native-aligned stride and allocation base";
-    auto multi = std::make_shared<MultiBufferType>(descriptor, static_cast<int64_t>(count));
-    storage.handle = std::make_shared<Var>(base->name_hint_ + "_slots", multi, span);
     std::vector<ExprPtr> args{std::make_shared<MakeTuple>(std::vector<ExprPtr>{}, span)};
-    if (addressed_) args.push_back(std::make_shared<ConstInt>(*origin, DataType::INDEX, span));
+    if (addressed_) args.push_back(std::make_shared<ConstInt>(base_address, DataType::INDEX, span));
     storage.definitions.push_back(std::make_shared<AssignStmt>(
         storage.handle, OpRegistry::GetInstance().CreateInternal("buffer.alloc_multi", args, {}, multi, span),
         span));
-    for (const auto& member : storage.members) {
-      slots.emplace(member.tile.get(), SlotSelection{storage.handle, *member.memory->slot_index_});
-    }
   }
 
   // Every descriptor field except the root's shared memory space.
