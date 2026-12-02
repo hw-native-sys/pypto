@@ -106,6 +106,8 @@ class BackendHandler:
     branching on :class:`BackendType` directly.
     """
 
+    def get_fixpipe_extract_error(self, call: ir.Call) -> str:
+        """Return the target-specific FIXPIPE extract diagnostic, or an empty string."""
     def get_pto_target_arch(self) -> str: ...
     def has_hardware_loop_evidence(self, qualification: ir.HardwareLoopQualification, artifact: str) -> bool:
         """Check final artifact evidence; unsupported targets return false."""

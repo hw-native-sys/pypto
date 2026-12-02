@@ -908,9 +908,7 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
         << "tile.extract dtype conversion, pre_quant and pre_relu require an Acc-to-Mat window";
     CHECK_SPAN(src_type->dtype_ == DataType::INT32 || src_type->dtype_ == DataType::FP32, args[0]->span_)
         << "tile.extract FIXPIPE requires an INT32 or FP32 accumulator";
-    CHECK_SPAN(scaled || (src_type->dtype_ == DataType::FP32 &&
-                          (dtype == DataType::BF16 || dtype == DataType::FP16)),
-               args[0]->span_)
+    CHECK_SPAN(CubeMatWritebackUsesFixpipe(src_type->dtype_, dtype, scaled), args[0]->span_)
         << "tile.extract requires pre_quant for this destination dtype; unscaled conversion supports "
            "FP32 to FP16 or BF16";
     // FIXPIPE addresses the 32-bit L0C source in 64-byte units. A dynamic

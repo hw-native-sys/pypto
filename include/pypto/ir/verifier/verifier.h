@@ -19,6 +19,7 @@
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
 
 namespace pypto {
@@ -110,14 +111,17 @@ PropertyVerifierPtr CreateAccToGmStoreValidPropertyVerifier();
 /**
  * @brief Factory for the Acc->Mat FIXPIPE-epilogue property verifier
  *
- * Checks that every ``tile.assemble`` carrying ``pre_quant`` / ``pre_relu`` is
- * an Acc-to-Mat writeback whose dtype pair the backend's fix-pipe supports, and
- * that a per-column ``tile.move`` has Scaling memory on the target. The Acc->GM
+ * Checks that scaled or activated extracts and assembles use an Acc-to-Mat
+ * writeback supported by the target. Per-column moves and extracts require
+ * Scaling memory on the target. The Acc->GM
  * half of the same contract is ``AccToGmStoreValid``.
  *
  * @return Shared pointer to FixpipeEpilogueValid PropertyVerifier
  */
 PropertyVerifierPtr CreateFixpipeEpilogueValidPropertyVerifier();
+
+/// Return an error for a resolved FIXPIPE extract unsupported on this target, or an empty string.
+std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call);
 
 /**
  * @brief List the fix-pipe pre-quant destinations reachable from @p src_dtype

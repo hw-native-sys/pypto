@@ -64,7 +64,7 @@ def _validate_reference_type(typ: _ir.Type) -> None:
         _validate_reference_type(typ.element_type)
 
 
-def _validate_reference_call(op: _ir.Call) -> None:
+def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | None) -> None:
     _validate_reference_type(op.type)
     op_name = op.op.name
     args = op.args
@@ -87,6 +87,9 @@ def _validate_reference_call(op: _ir.Call) -> None:
         )
     ):
         raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
+    if backend is not None and op_name == "tile.extract":
+        if error := backend.get_fixpipe_extract_error(op):
+            raise ValueError(error)
 
 
 # ---------------------------------------------------------------------------
@@ -1737,10 +1740,11 @@ class TorchCodegen(_ir.IRVisitor):
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
         if backend_type is None and _backend.is_backend_configured():
             backend_type = _backend.get_backend_type()
+        self._backend_handler: _backend.BackendHandler | None = None
         self._hardware_c2v_split = False
         if backend_type is not None:
-            handler = _backend.get_backend_instance(backend_type).get_handler()
-            self._hardware_c2v_split = handler.splits_cube_to_vector_transport_in_hardware()
+            self._backend_handler = _backend.get_backend_instance(backend_type).get_handler()
+            self._hardware_c2v_split = self._backend_handler.splits_cube_to_vector_transport_in_hardware()
 
     # -- helpers --
 
@@ -2066,7 +2070,7 @@ class TorchCodegen(_ir.IRVisitor):
         return f"({rows}, {cols})"
 
     def visit_call(self, op: _ir.Call) -> None:
-        _validate_reference_call(op)
+        _validate_reference_call(op, self._backend_handler)
         op_name = op.op.name
         handler = _OP_MAP.get(op_name)
 
@@ -2437,7 +2441,8 @@ def torch_codegen(
         node: A Program or Function IR node
         check_shapes: If True, emit runtime assertions to verify that every
             tensor/tile variable's shape and dtype match the IR type annotations.
-        backend_type: Backend whose cross-core transport is replayed. Defaults to the configured backend.
+        backend_type: Target used to validate FIXPIPE extracts and replay cross-core transport. Defaults to
+            the configured backend.
 
     Returns:
         String of executable Python/PyTorch code
