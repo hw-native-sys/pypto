@@ -603,8 +603,9 @@ static std::string MakeTfreeCodegenPTO(const char* target, const CallPtr& op,
   const int split = op->GetKwarg<int>("split", 0);
 
   std::ostringstream oss;
-  if (AsTensorTypeLike(op->args_.front()->GetType()))
+  if (AsTensorTypeLike(op->args_.front()->GetType())) {
     return EmitGlobalEntryRelease(op, codegen, target, false);
+  }
   if (std::string_view(target) == "aic") codegen.EmitVFC2VRelease(op->args_[0]);
   oss << "pto.tfree_from_" << target << " " << FormatFrontendPipeAttrs(op, split);
   codegen.Emit(oss.str());

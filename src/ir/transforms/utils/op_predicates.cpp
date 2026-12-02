@@ -66,6 +66,15 @@ bool IsTPush(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPush); 
 bool IsTFree(const CallPtr& call) { return HasRole(call, CrossCoreRole::TFree); }
 bool IsInitializePipe(const CallPtr& call) { return HasRole(call, CrossCoreRole::InitializePipe); }
 
+bool IsGmFifoEntryOp(const CallPtr& call) {
+  if (!call) return false;
+  if (AsTensorTypeLike(call->GetType())) {
+    return IsOp(call, "system.talloc_to_aic") || IsOp(call, "system.talloc_to_aiv") || IsTPop(call);
+  }
+  return !call->args_.empty() && AsTensorTypeLike(call->args_.front()->GetType()) &&
+         (IsTPush(call) || IsTFree(call));
+}
+
 bool IsTilePipeInitializer(const CallPtr& call) {
   return IsInitializePipe(call) &&
          !(call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType()));

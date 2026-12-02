@@ -11,7 +11,7 @@ See [Cluster Architecture](00-cluster_architecture.md) for hardware background.
 Baseline 2026-12-02, PyPTO `524185fea`, [PTOAS v0.79](https://github.com/hw-native-sys/PTOAS/tree/v0.79) and [PTO-ISA `d5008d76`](https://github.com/hw-native-sys/pto-isa/tree/d5008d76c67d180e2a8a184001576b68d81d6c3e). The GM entry API and the M/FIX device regression below are additions to that baseline. A CPU simulator run and an NPU run are recorded separately. An empty evidence cell (—) means no result is cited for that combination.
 
 | Transport or operation | DSL | IR / lowering | PTOAS compilation | CPU simulator | A5 device |
-| --- | --- | --- | --- | --- | --- |
+| ---------------------- | --- | ------------- | ----------------- | ------------- | --------- |
 | SRAM Tile, L0C → UB and UB → L1, split 1/2 | Push, pop, free, pipe ID | Consumer ring, V2C layout adaptation | Both directions | [Split cases][sim] | [Split cases][device] |
 | SRAM Tile, split 0 | Both directions | No-split protocol | Both directions | [Cases][sim] | V2C covered. Generic C2V and bidirectional no-split cases exclude A5 after 507018 |
 | GM-backed **Tile**, C2V odd row/column split 3/4 | C2V split | GM workspace **and** consumer buffer | Requires GM. SRAM odd split and V2C odd split rejected | — | — |

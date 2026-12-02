@@ -3408,7 +3408,9 @@ Pass ExpandMixedKernel() {
       func = adapted;
     }
 
-    return std::make_shared<Program>(new_functions, program->name_, program->span_);
+    auto expanded = std::make_shared<Program>(new_functions, program->name_, program->span_);
+    cross_core_pipe::ValidateGmFifoContracts(expanded);
+    return expanded;
   };
 
   return CreateProgramPass(pass_func, "ExpandMixedKernel", kExpandMixedKernelProperties);

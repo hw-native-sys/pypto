@@ -698,6 +698,8 @@ static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const Cal
     // a column, mirroring the matmul b_trans load (which loads a DN view into an
     // NZ tile). Without this the straight ND2NZ tload scrambles in the fractal
     // layout (wrong results / AICore 507018 at scale).
+    CHECK_SPAN(!codegen.IsFifoEntry(src), op->span_)
+        << "tile.gather_row with transpose=True cannot read a GM FIFO entry; use transpose=False";
     INTERNAL_CHECK_SPAN(src_tensor_type->shape_.size() == 2, op->span_)
         << "tile.gather_row transpose requires a 2D src";
     const auto& view = src_tensor_type->tensor_view_;

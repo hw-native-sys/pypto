@@ -11,7 +11,7 @@
 基线为 2026-12-02 的 PyPTO `524185fea`、[PTOAS v0.79](https://github.com/hw-native-sys/PTOAS/tree/v0.79) 和 [PTO-ISA `d5008d76`](https://github.com/hw-native-sys/pto-isa/tree/d5008d76c67d180e2a8a184001576b68d81d6c3e)。下表中的 GM 条目 API 和 M/FIX 真机回归是相对该基线的增量。CPU 模拟器和 NPU 分别列出；“—”表示尚无对应组合的验证记录。
 
 | 传输或操作 | DSL | IR / 降低 | PTOAS 编译 | CPU 模拟器 | A5 真机 |
-| --- | --- | --- | --- | --- | --- |
+| ---------- | --- | --------- | ---------- | ---------- | ------- |
 | SRAM Tile，L0C → UB、UB → L1，split 1/2 | Push、pop、free、pipe ID | 消费端环形缓冲，V2C 布局转换 | 两个方向 | [拆分用例][sim] | [拆分用例][device] |
 | SRAM Tile，split 0 | 两个方向 | 无拆分协议 | 两个方向 | [模拟器用例][sim] | 已覆盖 V2C。通用 C2V 及双向无拆分用例因 507018 排除 A5 |
 | GM 支撑的 **Tile**，C2V 奇数行/列 split 3/4 | C2V 拆分 | 同时需要 GM 工作区和消费端缓冲 | 需要 GM，拒绝 SRAM 奇数拆分和 V2C 奇数拆分 | — | — |

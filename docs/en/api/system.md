@@ -17,6 +17,8 @@ Directional event handoffs still use a separate
 
 Pass the same contiguous ND tensor as `gm_slot_tensor` to both peer initializers. Each direction
 uses its own pipe ID and ring. The ring needs at least `slot_size * slot_num` bytes of static storage.
+Both peers must agree on `slot_size` and the effective `slot_num` (8 by default for a one-way pipe).
+Initialize each pipe once, outside loops, on every path that reaches a transfer.
 Use separate ring storage for core groups that execute concurrently. Only the payload tiles consume
 on-chip storage. The FIFO slots are in GM.
 
@@ -39,10 +41,12 @@ pl.tfree_to_aiv(entry)
 ```
 
 Use the same dtype, split and pipe ID on both peers. Entry shapes are static 2D shapes local to
-the calling core. Row split 1 halves the AIC row count on each AIV. For C2V, use `dir_mask=1`,
+the calling core. With row split 1, each AIV supplies half the AIC row count and the same column count.
+Keep loads and stores at that lane-local shape. For C2V, use `dir_mask=1`,
 `talloc_to_aiv`, `tpush_to_aiv`, `tpop_entry_from_aic` and `tfree_to_aic`. Finish all stores
 before publishing and all reads before releasing a slot. Access the descriptor using a tile load,
-store or `gather_row`. Scalar pointer access and column-split GM entries require further backend support.
+store or `gather_row(..., transpose=False)`. A transposed gather requires a GM tensor with a raw base
+pointer. Scalar pointer access and column-split GM entries require further backend support.
 A5 V2C requires row split 1 because the pinned A5 TALLOC applies a lane offset for split 0.
 See the [transport matrix](../reference/pto-isa/01-tpush_tpop.md#a5-support-and-evidence) and the
 [two-direction example](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py).

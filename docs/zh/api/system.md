@@ -15,7 +15,9 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 ## GM FIFO 条目
 
 AIC 和 AIV 初始化时把同一个连续 ND Tensor 传给 `gm_slot_tensor`。每个方向使用独立的 pipe ID
-和环形缓冲区。缓冲区的静态容量至少为 `slot_size * slot_num` 字节。并发执行的核组应各自
+和环形缓冲区。缓冲区的静态容量至少为 `slot_size * slot_num` 字节。两端的 `slot_size` 和
+实际生效的 `slot_num` 必须一致，单向 pipe 的默认槽数为 8。每条可能执行传输的路径都要先在
+循环外初始化一次。并发执行的核组应各自
 使用独立缓冲区。FIFO 槽位于 GM，片上只需为实际参与搬运和计算的 Tile 分配空间。
 
 下面的 BF16 V2C 示例中，两个物理 AIV lane 各写 16 行，AIC 一次拿到 32 行并装入已有的
@@ -36,9 +38,11 @@ pl.tfree_to_aiv(entry)
 ```
 
 两端的 dtype、split 和 pipe ID 必须匹配。条目形状是当前核看到的静态二维形状。
-按行拆分时（split 1），每个 AIV 的行数为 AIC 的一半。C2V 使用 `dir_mask=1`、
+按行拆分时（split 1），每个 AIV 的行数为 AIC 的一半，两端的列数一致。每个 AIV 按本 lane
+的形状读写。C2V 使用 `dir_mask=1`、
 `talloc_to_aiv`、`tpush_to_aiv`、`tpop_entry_from_aic` 和 `tfree_to_aic`。
-生产端写完再发布，消费端读完再释放槽。通过 tile load、store 或 `gather_row` 访问条目。
+生产端写完再发布，消费端读完再释放槽。通过 tile load、store 或 `gather_row(..., transpose=False)`
+访问条目。转置 gather 的源必须是有 GM 基址指针的 Tensor。
 标量裸指针访问和按列拆分的 GM 条目仍需后端支持。当前 PTO-ISA 的 A5 TALLOC 会在 split 0
 时施加 lane 偏移，A5 V2C 因此要求按行拆分。参见[传输矩阵](../reference/pto-isa/01-tpush_tpop.md#a5-支持与验证记录)
 和[双向用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py)。

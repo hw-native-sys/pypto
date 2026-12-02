@@ -68,6 +68,9 @@ bool IsTPush(const CallPtr& call);
 /// True if the Call targets a tfree op (system.tfree_to_aic / system.tfree_to_aiv).
 bool IsTFree(const CallPtr& call);
 
+/// A Tensor-entry TALLOC, TPOP, TPUSH or TFREE on a caller-owned GM ring.
+bool IsGmFifoEntryOp(const CallPtr& call);
+
 /// True if the Call targets an initialize_pipe op
 /// (system.aic_initialize_pipe / system.aiv_initialize_pipe).
 bool IsInitializePipe(const CallPtr& call);

@@ -37,6 +37,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/pipeline_loop_utils.h"
 #include "pypto/ir/transforms/utils/pipeline_origin.h"
@@ -258,8 +259,10 @@ class SkewCrossCoreMutator : public IRMutator {
   explicit SkewCrossCoreMutator(bool track_origins) : track_origins_(track_origins) {}
 
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    if (IsOp(op, "system.set_intra_block") || IsOp(op, "system.wait_intra_block") ||
-        IsOp(op, "system.set_quant_scalar") || IsOp(op, "system.set_quant_vector")) {
+    // FIFO publication and release must stay ordered with payload stores and loads.
+    if (op_predicates::IsGmFifoEntryOp(op) || IsOp(op, "system.set_intra_block") ||
+        IsOp(op, "system.wait_intra_block") || IsOp(op, "system.set_quant_scalar") ||
+        IsOp(op, "system.set_quant_vector")) {
       ++ordered_effect_count_;
     }
     return IRMutator::VisitExpr_(op);

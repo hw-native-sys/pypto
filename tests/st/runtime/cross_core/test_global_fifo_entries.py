@@ -17,10 +17,9 @@ from harness import st
 
 @pl.jit.incore(level=pl.Level.AIV)
 def publish(source: pl.Tensor, slots: pl.Tensor):
-    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, slot_num=2, id=2)
     lane = pl.tile.get_subblock_idx()
-    for chunk in pl.range(4):
+    for chunk in pl.pipeline(4, stage=2):
         entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
         data = pl.tile.load(source, [chunk * 32 + lane * 16, 0], [16, 512], target_memory=pl.Mem.Vec)
         pl.tile.store(data, [0, 0], entry)

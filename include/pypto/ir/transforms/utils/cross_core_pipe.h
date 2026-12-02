@@ -23,6 +23,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
@@ -112,6 +113,9 @@ int BuildDirMask(const CrossCorePipeMetadata& metadata);
 /// only hand-written `pl.system.{aic,aiv}_initialize_pipe` still reaches that path, since automatic
 /// pipes always emit an explicit `slot_num`.
 int GetPtoasImplicitSlotNum(int dir_mask);
+
+/// Verify setup dominance and the shared layout of caller-owned GM FIFOs in each Group.
+void ValidateGmFifoContracts(const ProgramPtr& program);
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata);
 std::string BuildPipeBufferName(const std::string& func_name, core_affinity::PipeDirection direction);
 

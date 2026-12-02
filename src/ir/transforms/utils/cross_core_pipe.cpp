@@ -15,10 +15,14 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,8 +32,10 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
@@ -40,7 +46,9 @@
 #include "pypto/ir/transforms/utils/core_side_ops.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -260,6 +268,161 @@ int GetPtoasImplicitSlotNum(int dir_mask) {
   return dir_mask == (core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C) ? 4 : 8;
 }
 
+namespace {
+
+struct GmPipeContract {
+  CallPtr init;
+  // dtype, full slot rows, columns, split (an AIV describes only its own rows).
+  std::optional<std::tuple<DataType, int64_t, int64_t, int>> entry_layout;
+};
+using GmPipeContracts = std::map<int, GmPipeContract>;
+
+void CheckGmRingConfig(const CallPtr& first, const CallPtr& next, int id) {
+  const int direction = first->GetKwarg<int>("dir_mask");
+  CHECK_SPAN(next->GetKwarg<int>("dir_mask") == direction, next->span_)
+      << "GM FIFO pipe " << id << " requires matching dir_mask";
+  CHECK_SPAN(first->GetKwarg<int>("slot_size") == next->GetKwarg<int>("slot_size"), next->span_)
+      << "GM FIFO pipe " << id << " requires matching slot_size";
+  const int implicit_slots = GetPtoasImplicitSlotNum(direction);
+  CHECK_SPAN(
+      first->GetKwarg<int>("slot_num", implicit_slots) == next->GetKwarg<int>("slot_num", implicit_slots),
+      next->span_)
+      << "GM FIFO pipe " << id << " requires matching effective slot_num";
+  CHECK_SPAN(first->GetKwarg<bool>("nosplit", false) == next->GetKwarg<bool>("nosplit", false), next->span_)
+      << "GM FIFO pipe " << id << " requires matching nosplit";
+}
+
+class GmPipeContractCollector : public IRVisitor {
+ public:
+  explicit GmPipeContractCollector(FunctionType core) : core_(core) {}
+
+  GmPipeContracts Collect(const StmtPtr& body, const ProgramPtr& program) {
+    VisitStmt(body);
+    if (!entries_.empty() && !transposed_reads_.empty()) {
+      std::vector<ExprPtr> sources;
+      sources.reserve(transposed_reads_.size());
+      for (const auto& read : transposed_reads_) sources.push_back(read->args_[1]);
+      const auto origins =
+          return_lineage::TraceExprsToParamIndices(sources, body, entries_, program, 0, true);
+      for (size_t i = 0; i < origins.size(); ++i) {
+        CHECK_SPAN(!origins[i].has_value(), transposed_reads_[i]->span_)
+            << "tile.gather_row with transpose=True cannot read a GM FIFO entry; use transpose=False";
+      }
+    }
+    return std::move(pipes_);
+  }
+
+ private:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    const auto call = As<Call>(op->value_);
+    if (op_predicates::IsGmFifoEntryOp(call) && AsTensorTypeLike(call->GetType())) {
+      entries_.push_back(op->var_);
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    auto incoming = initialized_;
+    VisitExpr(op->condition_);
+    VisitControlFlowBody(op->then_body_);
+    incoming.swap(initialized_);
+    VisitControlFlowBody(op->else_body_);
+    std::set<int> on_both_paths;
+    std::set_intersection(incoming.begin(), incoming.end(), initialized_.begin(), initialized_.end(),
+                          std::inserter(on_both_paths, on_both_paths.end()));
+    initialized_.swap(on_both_paths);
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    IRVisitor::VisitExpr_(call);
+    if (IsOp(call, "tile.gather_row") && call->GetKwarg<bool>("transpose", false)) {
+      transposed_reads_.push_back(call);
+    }
+    if (op_predicates::IsInitializePipe(call) && !op_predicates::IsTilePipeInitializer(call)) {
+      const int id = call->GetKwarg<int>("id", 0);
+      CHECK_SPAN(loop_depth_ == 0, call->span_)
+          << "Initialize GM FIFO pipe " << id << " outside the transfer loop";
+      CHECK_SPAN(initialized_.insert(id).second, call->span_)
+          << "GM FIFO pipe " << id << " is already initialized";
+      auto& pipe = pipes_[id];
+      if (pipe.init) CheckGmRingConfig(pipe.init, call, id);
+      pipe.init = call;
+      return;
+    }
+    // Operand-only TFREE inherits its id from TPOP later in the pipeline.
+    if (!op_predicates::IsGmFifoEntryOp(call) || (op_predicates::IsTFree(call) && !call->HasKwarg("id"))) {
+      return;
+    }
+    const int id = call->GetKwarg<int>("id", 0);
+    CHECK_SPAN(initialized_.count(id), call->span_)
+        << call->op_->name_ << " requires a dominating gm_slot_tensor initializer for pipe " << id;
+    const auto type = AsTensorTypeLike(call->GetType());
+    if (!type) return;
+    CHECK_SPAN(type->shape_.size() == 2, call->span_) << "GM FIFO entry requires a static 2D shape";
+    const auto rows = TryGetNonNegativeConstInt(type->shape_[0]);
+    const auto cols = TryGetNonNegativeConstInt(type->shape_[1]);
+    const int split = call->GetKwarg<int>("split", 0);
+    const int lanes = core_ == FunctionType::AIV && split == 1 ? 2 : 1;
+    CHECK_SPAN(rows && cols && *rows > 0 && *cols > 0 && *rows <= std::numeric_limits<int64_t>::max() / lanes,
+               call->span_)
+        << "GM FIFO entry requires positive static dimensions within the slot extent";
+    const auto layout = std::make_tuple(type->dtype_, *rows * lanes, *cols, split);
+    auto& saved = pipes_.at(id).entry_layout;
+    CHECK_SPAN(!saved || *saved == layout, call->span_)
+        << "GM FIFO pipe " << id << " requires matching entry dtype, shape and split";
+    saved = layout;
+  }
+
+  FunctionType core_;
+  int loop_depth_ = 0;
+  std::set<int> initialized_;
+  GmPipeContracts pipes_;
+  std::vector<VarPtr> entries_;
+  std::vector<CallPtr> transposed_reads_;
+};
+
+}  // namespace
+
+void ValidateGmFifoContracts(const ProgramPtr& program) {
+  std::map<std::string, GmPipeContracts> kernels;
+  for (const auto& [name, func] : program->functions_) {
+    if (!func->body_ || func->HasAttr(kAttrExternalSource) ||
+        (func->func_type_ != FunctionType::AIC && func->func_type_ != FunctionType::AIV)) {
+      continue;
+    }
+    kernels.emplace(name->name_, GmPipeContractCollector(func->func_type_).Collect(func->body_, program));
+  }
+  for (const auto& [name, func] : program->functions_) {
+    if (func->func_type_ != FunctionType::Group) continue;
+    const auto peers = FindGroupCallees(func, program);
+    const auto aic = kernels.find(peers.aic_name);
+    const auto aiv = kernels.find(peers.aiv_name);
+    if (aic == kernels.end() || aiv == kernels.end()) continue;
+    CHECK_SPAN(aic->second.size() == aiv->second.size(), func->span_)
+        << "GM FIFO peers in " << name->name_ << " must initialize the same pipe IDs";
+    for (const auto& [id, pipe] : aic->second) {
+      const auto peer = aiv->second.find(id);
+      CHECK_SPAN(peer != aiv->second.end(), pipe.init->span_) << "GM FIFO peer is missing pipe " << id;
+      CheckGmRingConfig(pipe.init, peer->second.init, id);
+      CHECK_SPAN(
+          !pipe.entry_layout || !peer->second.entry_layout || pipe.entry_layout == peer->second.entry_layout,
+          pipe.init->span_)
+          << "GM FIFO peers on pipe " << id << " require matching entry dtype, shape and split";
+    }
+  }
+}
+
 std::optional<int64_t> GetCommonSlotSizeBytes(const CrossCorePipeMetadata& metadata) {
   std::optional<int64_t> common_slot_size;
   for (const auto* direction : {&metadata.c2v, &metadata.v2c}) {
@@ -343,9 +506,7 @@ void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePi
     auto op = call ? std::dynamic_pointer_cast<const Op>(call->op_) : nullptr;
     // A GM descriptor does not carry a Tile requiring reserve/import storage.
     // Only Tile transfers participate in automatic consumer-buffer sizing.
-    if (call && ((op_predicates::IsTPop(call) && AsTensorTypeLike(call->GetType())) ||
-                 (op_predicates::IsTPush(call) && !call->args_.empty() &&
-                  AsTensorTypeLike(call->args_[0]->GetType())))) {
+    if (op_predicates::IsGmFifoEntryOp(call)) {
       continue;
     }
     if (op) {

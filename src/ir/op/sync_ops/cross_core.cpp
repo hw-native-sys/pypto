@@ -73,7 +73,7 @@ TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
     }
     const auto count = reinterpret_view_semantics::detail::StaticElementCount(
         slots->shape_, "shape", "gm_slot_tensor", args.front()->span_);
-    const int64_t bits = slots->dtype_.GetBit();
+    const auto bits = static_cast<int64_t>(slots->dtype_.GetBit());
     const int64_t bytes = static_cast<int64_t>(size) * depth;
     CHECK_SPAN(bits >= 8 && bits % 8 == 0, args.front()->span_)
         << "gm_slot_tensor requires byte-addressable elements";

@@ -367,6 +367,9 @@ class PTOCodegen : public CodegenBase {
   void RegisterFifoEntry(const ir::VarPtr& var, const std::string& ssa, int pipe_id, int split,
                          bool producer);
   void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
+  [[nodiscard]] bool IsFifoEntry(const ir::VarPtr& var) const {
+    return fs_.fifo_entries.count(TryGetTensorView(var)) != 0;
+  }
   void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init) { fs_.global_entry_pipes[id] = init; }
   [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const {
     const auto it = fs_.global_entry_pipes.find(id);

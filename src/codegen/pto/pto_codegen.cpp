@@ -3865,13 +3865,13 @@ void PTOCodegen::RegisterBasePtr(const VarPtr& var, const std::string& ptr_name,
 }
 
 void PTOCodegen::InheritTensorBasePtr(const VarPtr& result, const VarPtr& source) {
-  if (!fs_.fifo_entries.count(TryGetTensorView(source))) RegisterBasePtr(result, GetTensorBasePtr(source));
+  if (!IsFifoEntry(source)) RegisterBasePtr(result, GetTensorBasePtr(source));
 }
 
 std::string PTOCodegen::GetTensorBasePtr(const VarPtr& tensor) const {
-  CHECK_SPAN(!fs_.fifo_entries.count(TryGetTensorView(tensor)), tensor->span_)
+  CHECK_SPAN(!IsFifoEntry(tensor), tensor->span_)
       << "This operation requires a raw GM pointer. Access a GM FIFO entry through tile.load, "
-         "tile.store, or tile.gather_row";
+         "tile.store, or tile.gather_row with transpose=False";
   auto it = fs_.tensor_to_base_ptr.find(GetVarKey(tensor));
   if (it != fs_.tensor_to_base_ptr.end()) return it->second;
   // For IterArg, follow initValue_ to the original tensor parameter (mirrors GetOrCreateTensorView).
