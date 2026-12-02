@@ -142,7 +142,7 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
   }
   const bool column = gm_layout == ir::TensorLayout::DN || codegen::UsesImplicitColumnTensorLayout(*tensor);
   const auto layout = column ? ir::TileLayout::col_major : ir::TileLayout::row_major;
-  const auto& view = *tile->tile_view_;
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   if (view.blayout == layout) return;
   const auto transfer_type = codegen::FormatTileBufTypeString(
       "vec", codegen.GetTypeString(tile->dtype_), column ? *pitch : 1, column ? 1 : *pitch, layout,
