@@ -698,7 +698,7 @@ A5 两端 init 接受 `nosplit` 和 `acc_push_epilogue={layout, quant, relu}`。
 A5 FIFO 在 NZ2ND 和 NZ2DN 布局下支持以下模式
 
 | Acc 输入 | FIFO 输出 | 标量模式 | 按列模式 |
-| --- | --- | --- | --- |
+| -------- | --------- | -------- | -------- |
 | INT32 | INT8 | `req8_scalar` | `req8_vec` |
 | INT32 | UINT8 | `req8_scalar` | — |
 | INT32 | FP16 | `deqf16_scalar` | `deqf16_vec` |

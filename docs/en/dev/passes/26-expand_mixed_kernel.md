@@ -810,7 +810,7 @@ A5 pipe initializers accept `nosplit` and `acc_push_epilogue={layout, quant, rel
 Supported A5 FIFO modes for NZ2ND and NZ2DN
 
 | Acc input | FIFO output | Scalar mode | Per-column mode |
-| --- | --- | --- | --- |
+| --------- | ----------- | ----------- | --------------- |
 | INT32 | INT8 | `req8_scalar` | `req8_vec` |
 | INT32 | UINT8 | `req8_scalar` | — |
 | INT32 | FP16 | `deqf16_scalar` | `deqf16_vec` |
