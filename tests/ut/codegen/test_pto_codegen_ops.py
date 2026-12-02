@@ -3872,7 +3872,17 @@ class TestFixpipeEpilogueCodegen:
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling", mlir), mlir
 
     @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type):
+    @pytest.mark.parametrize(
+        ("control", "word"),
+        [
+            ("1.0 / 1024", SCALE_WORD),
+            ("2", 0x40000000),
+            ("-2", 0xC0000000),
+            ("pl.const(0x3e800000, pl.INT64)", 0x3E800000),
+            ("pl.const(0x4000003e800001, pl.UINT64)", 0x4000003E800001),
+        ],
+    )
+    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type, control, word):
         """An INT32 accumulator dequantized into an FP16 Mat scratch, then read by
         a second matmul — the whole chain stays on the cube.
 
@@ -3906,13 +3916,21 @@ class TestFixpipeEpilogueCodegen:
                 )
                 return pl.tile.store(y, [0, 0], out)
 
-        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        # Substitute the DSL spelling at the same real Acc writeback site so this
+        # checks parsing and reprinting of both Python literals and typed words.
+        source, count = re.subn(r"pre_quant=[^,)]+", f"pre_quant={control}", ir.python_print(Prog), count=1)
+        assert count == 1
+        program = pl.parse_program(source)
+        printed = ir.python_print(program)
+        if control.startswith("pl.const"):
+            assert "pre_quant=pl.const(" in printed
+        reparsed = pl.parse_program(printed)
+        ir.assert_structural_equal(program, reparsed)
+        mlir = self._generate_mlir_all_incore(reparsed, backend_type=backend_type)
         tinserts = [line for line in mlir.splitlines() if "pto.tinsert" in line]
         assert len(tinserts) == 1, f"one Acc->Mat writeback expected, got {len(tinserts)}:\n{mlir}"
         line = tinserts[0]
-        assert f"arith.constant {self.SCALE_WORD} : i64" in mlir, (
-            f"pre_quant=1/1024 must encode as the FP32 bit pattern {self.SCALE_WORD:#x}:\n{mlir}"
-        )
+        assert f"arith.constant {word} : i64" in mlir, mlir
         assert "index, index pre_quant %" in line and " : i64)" in line, (
             f"pre_quant belongs inside ins(...) after the type list:\n{line}"
         )

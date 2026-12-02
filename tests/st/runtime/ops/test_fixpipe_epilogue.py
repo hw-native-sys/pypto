@@ -555,5 +555,52 @@ def test_runtime_scaled_assemble(case_run):
     case_run.assert_passed()
 
 
+def _constant_assemble_case(control, dtype, multiplier):
+    typed = dtype is not None
+
+    @pl.jit
+    def main(
+        a: pl.Tensor[[32, 32], pl.INT8],
+        eye: pl.Tensor[[32, 32], pl.INT8],
+        out: pl.Out[pl.Tensor[[32, 32], pl.INT32]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            left = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            right = pl.tile.load(eye, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            identity = pl.tile.move(right, pl.Mem.Right)
+            acc = pl.tile.matmul(pl.tile.move(left, pl.Mem.Left), identity)
+            mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+            if typed:
+                mat = pl.assemble(mat, acc, [0, 0], pre_quant=pl.const(control, dtype))
+            else:
+                mat = pl.assemble(mat, acc, [0, 0], pre_quant=control)
+            observed = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), identity)
+            pl.tile.store(observed, [0, 0], out)
+        return out
+
+    values = torch.tensor([-96, -16, 0, 8, 96], dtype=torch.int8)[torch.arange(1024) % 5].reshape(32, 32)
+    return st.case(
+        main,
+        values,
+        torch.eye(32).to(torch.int8),
+        torch.zeros(32, 32, dtype=torch.int32),
+        name=f"constant_assemble_{dtype}_{control}",
+        golden=lambda _: {"out": (values.float() * multiplier).clamp(-128, 127).int()},
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(
+    _constant_assemble_case(2, None, 2),
+    _constant_assemble_case(-2, None, -2),
+    _constant_assemble_case((1 << 46) | 0x3E800000, pl.INT64, 0.25),
+    _constant_assemble_case((1 << 46) | 0x3E800000, pl.UINT64, 0.25),
+)
+def test_constant_scaled_assemble(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
