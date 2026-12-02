@@ -51,10 +51,28 @@ output_dir/
 再写入 `RUNTIME_CONFIG["runtime"]`。
 
 - `TENSORMAP_AND_RINGBUFFER` 生成 `tensormap_and_ringbuffer`。
-- `HOST_BUILD_GRAPH` 在 A2/A3 上生成 `host_build_graph`，
-  在 A5 和 A5 模拟器上生成 `percounter`。
+- `HOST_BUILD_GRAPH` 在 A2/A3、A5 和 A5 模拟器上均生成
+  `host_build_graph`。
 - `HOST_BUILD_GRAPH_EXPERIMENTAL` 在 A5 和 A5 模拟器上生成
   `host_build_graph`。
+
+Simpler `#3262`（"make calendar scheduling the A5 HBG runtime"）之前，A5 上的
+`HOST_BUILD_GRAPH` 对应 Simpler 中独立的 `percounter` 实现，与
+`HOST_BUILD_GRAPH_EXPERIMENTAL` 对应的"原始 A5 host graph 调度器"
+（`host_build_graph`）是两套不同代码。该 PR 废弃了原实现的目录，并将
+`percounter` 的目录改名为 `host_build_graph`，因此两个 `RuntimeKind` 在 A5
+上现在解析到同一实现。`HOST_BUILD_GRAPH_EXPERIMENTAL` 为兼容性保留，但不再
+对应物理上独立的实现。
+
+该次升级之前编译的 A5 制品不再受支持，也不会被自动迁移。记录为 `HOST_BUILD_GRAPH`
+的 GENERATED 制品记录的是已废弃的 `percounter` 名；该 include 路径无法解析后加载
+即失败——需删除后重新编译。记录为 `HOST_BUILD_GRAPH_EXPERIMENTAL` 的制品本就记录
+`host_build_graph`，升级后该名字仍可解析，于是会针对当前（已统一的）实现重新从源码
+构建——这与 `HOST_BUILD_GRAPH_EXPERIMENTAL` 现为别名的事实一致，且是安全的，因为
+GENERATED 制品总是从源码重新编译，不会复用过期的二进制。`BINARY_READY` 制品（预编译，
+可能已无源码可重建）无论记录的是哪个名字，都会在构造任何 callable 之前即被拒绝：
+清单的 `_BINARY_SCHEMA` 版本号无条件拒绝每一份 #3262 之前的 A5 HBG 清单——这消除了
+仅靠字符串、且需要持续维护的检查也无法区分的 `host_build_graph` 歧义。
 
 `passes.runtime_kind_to_name` 和 `passes.runtime_kind_from_name` 转换编译时的
 运行时选择。加载制品时，runner 直接读取记录的实现名，并选择对应的 Simpler

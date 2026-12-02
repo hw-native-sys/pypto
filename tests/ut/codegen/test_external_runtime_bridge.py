@@ -433,7 +433,7 @@ def test_graph_checks_rebound_native_arguments_in_device_order(tmp_path):
         args.tensor(1).ref().buffer.addr == bits[0]) throw 1;
 }"""
     attrs = dict(
-        external_runtime="percounter",
+        external_runtime="host_build_graph",
         external_preflight_source=checker,
         external_preflight_symbol="verify_binding",
     )
@@ -461,7 +461,7 @@ class P:
     orch = _generate_orch_code(program)
     source = tmp_path / "entry.cpp"
     source.write_text(orch)
-    _assert_orchestration_compiles(source, runtime_name="percounter", arch="a5")
+    _assert_orchestration_compiles(source, runtime_name="host_build_graph", arch="a5")
     config = orch[orch.index("struct pypto_graph_stageConfig") : orch.index("static void pypto_graph_stage(")]
     _compile_run(
         tmp_path / "bindings.cpp",
@@ -488,7 +488,7 @@ int main() {
     }
 }
 """,
-        runtime_name="percounter",
+        runtime_name="host_build_graph",
     )
 
 
@@ -498,7 +498,7 @@ def test_graph_forwards_float_and_literal_scalars_and_rejects_uncheckable_bindin
     if (args.scalar_count() != 3 || bits[0] != 0x3FC00000ULL || bits[1] != 7ULL || bits[2] != 1ULL) throw 1;
 }"""
     attrs = dict(
-        external_runtime="percounter",
+        external_runtime="host_build_graph",
         external_preflight_source=checker,
         external_preflight_symbol="verify_scalars",
     )
@@ -527,7 +527,7 @@ class P:
     orch = _generate_orch_code(program)
     source = tmp_path / "entry_scalars.cpp"
     source.write_text(orch)
-    _assert_orchestration_compiles(source, runtime_name="percounter", arch="a5")
+    _assert_orchestration_compiles(source, runtime_name="host_build_graph", arch="a5")
     config = orch[orch.index("struct pypto_graph_stageConfig") : orch.index("static void pypto_graph_stage(")]
     _compile_run(
         tmp_path / "scalar_bindings.cpp",
@@ -548,7 +548,7 @@ int main() {
     pypto_graph_stageConfig::check_bindings(args);
 }
 """,
-        runtime_name="percounter",
+        runtime_name="host_build_graph",
     )
 
     tmr_attrs = dict(
@@ -571,7 +571,9 @@ class P:
     def entry(self, x: pl.Tensor[[32], pl.FP32], out: pl.InOut[pl.Tensor[[32], pl.FP32]]):
         self.stage(x, out)
 """)
-    with pytest.raises(ValueError, match="Recorded Graph replay requires a percounter external binding"):
+    with pytest.raises(
+        ValueError, match="Recorded Graph replay requires a host_build_graph external binding"
+    ):
         _generate_orch_code(tmr_program)
 
     local_scalar_program = pl.parse(f"""import pypto.language as pl

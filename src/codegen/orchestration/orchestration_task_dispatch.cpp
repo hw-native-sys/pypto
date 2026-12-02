@@ -951,9 +951,9 @@ void OrchestrationStmtCodegen::AppendExternalPreflight(TaskDispatchPlan& plan,
   CHECK_SPAN(kernel_func->HasAttr(kAttrExternalSource), kernel_func->span_)
       << "External preflight requires a native external source";
   if (graph_tensor_slots_) {
-    CHECK_SPAN(kernel_func->GetAttr<std::string>(kAttrExternalRuntime, "") == "percounter",
+    CHECK_SPAN(kernel_func->GetAttr<std::string>(kAttrExternalRuntime, "") == "host_build_graph",
                kernel_func->span_)
-        << "Recorded Graph replay requires a percounter external binding";
+        << "Recorded Graph replay requires a host_build_graph external binding";
     CHECK_SPAN(graph_control_depth_ == 0 && !plan.call->HasAttr(kAttrPredicate), plan.call->span_)
         << "Move the conditional or loop around the native call outside the recorded Graph";
     const auto count = As<ConstInt>(plan.launch_core_num);

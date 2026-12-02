@@ -787,7 +787,7 @@ def _compile_call(
     return result, output
 
 
-@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "percounter"])
+@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("bits", [0x80000000, 0x7FC12345, 0x3F800000])
 @pytest.mark.parametrize("reorder", [False, True])
 def test_call_adapter_packs_runtime_views_and_preserves_scalar_bits(
@@ -798,7 +798,7 @@ def test_call_adapter_packs_runtime_views_and_preserves_scalar_bits(
         compiler.manifest["parameters"][:2] = reversed(compiler.manifest["parameters"][:2])
         source = source.replace("NativeTensor x, NativeTensor out", "NativeTensor out, NativeTensor x")
     prepared = _prepare_call(compiler, source)
-    artifact = build_call_adapter(prepared, host_graph=runtime_name == "percounter")
+    artifact = build_call_adapter(prepared, host_graph=runtime_name == "host_build_graph")
     # Generated adapters are callable headers, not loadable runtime entries.
     assert artifact.entry == "call_adapter.hpp" and artifact.symbol.endswith("::invoke")
     assert b"kernel_entry" not in artifact.files[-1].content
@@ -811,7 +811,7 @@ def test_call_adapter_packs_runtime_views_and_preserves_scalar_bits(
 int main() {{
     float input[100]{{}}, output[120]{{}};
     for (int i = 0; i < 100; ++i) input[i] = float(i + 1);
-    simpler::{"hbg" if runtime_name == "percounter" else "tmr"}::Tensor x{{}}, out{{}};
+    simpler::{"hbg" if runtime_name == "host_build_graph" else "tmr"}::Tensor x{{}}, out{{}};
     x.dtype = out.dtype = DataType::FLOAT32;
     x.buffer = {{uint64_t(input), sizeof(input)}}; x.ndims = 2;
     x.start_offset = 3; x.shapes[0] = 2; x.shapes[1] = 32;
@@ -1086,7 +1086,7 @@ def _prepare_binding(compiler, tensor, *, element="f32", cpp_type="float"):
 
 
 def _run_binding_checker(artifact, tmp_path, body, *, runtime_name="tensormap_and_ringbuffer"):
-    namespace = "hbg" if runtime_name == "percounter" else "tmr"
+    namespace = "hbg" if runtime_name == "host_build_graph" else "tmr"
     main = (
         f"using Tensor = simpler::{namespace}::Tensor;\n"
         """
@@ -1116,7 +1116,7 @@ int main() {
     assert result.returncode == 0, f"checker exited {result.returncode}: {result.stderr}"
 
 
-@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "percounter"])
+@pytest.mark.parametrize("runtime_name", ["tensormap_and_ringbuffer", "host_build_graph"])
 def test_binding_checker_rechecks_actual_arguments(compiler, tmp_path, runtime_name):
     artifact = build_binding_checker(_prepare_call(compiler))
     # One generated checker observes mutations between invocations. Assertions
@@ -1163,7 +1163,7 @@ def test_binding_checker_rechecks_actual_arguments(compiler, tmp_path, runtime_n
     )
 
 
-def test_percounter_bf16_rebinding_checks_offset_in_bytes(compiler, tmp_path):
+def test_host_build_graph_bf16_rebinding_checks_offset_in_bytes(compiler, tmp_path):
     compiler.cb.dtypes.bfloat16 = object()
     tensor = TensorSpec((64,), DataType.BF16, strides=(1,), alignment=64)
     artifact = build_binding_checker(
@@ -1183,7 +1183,7 @@ def test_percounter_bf16_rebinding_checks_offset_in_bytes(compiler, tmp_path):
     x.start_offset = 1; if (!rejects("alignment")) return 1;
     x.start_offset = 32; x.buffer.size = 191; if (!rejects("storage bounds")) return 2;
 """,
-        runtime_name="percounter",
+        runtime_name="host_build_graph",
     )
 
 
@@ -1952,7 +1952,7 @@ def test_jit_binding_publishes_callback_for_selected_runtime(compiler, tmp_path,
         passes.RuntimeKind.HOST_BUILD_GRAPH if host_graph else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
     )
     CANNBotDSLBinding(adapter.CANNBotDSLProvider(), _kernel).prepare(context, "a5", runtime, str(tmp_path))
-    assert context.external_runtime == ("percounter" if host_graph else "tensormap_and_ringbuffer")
+    assert context.external_runtime == ("host_build_graph" if host_graph else "tensormap_and_ringbuffer")
     assert context.external_aiv_source is not None
     header = Path(context.external_aiv_source).with_name("call_adapter.hpp").read_text()
     assert ("simpler::hbg::Tensor" if host_graph else "simpler::tmr::Tensor") in header
@@ -1960,7 +1960,7 @@ def test_jit_binding_publishes_callback_for_selected_runtime(compiler, tmp_path,
 
 
 @pytest.mark.parametrize("core", ["aic", "aiv", "mixed"])
-def test_percounter_compiles_device_entry_with_pinned_runtime_headers(compiler, core, tmp_path):
+def test_host_build_graph_compiles_device_entry_with_pinned_runtime_headers(compiler, core, tmp_path):
     pytest.importorskip("simpler_setup")
     if not shutil.which("ccec"):
         pytest.skip("A5 CCEC toolchain unavailable")
@@ -1969,7 +1969,7 @@ def test_percounter_compiles_device_entry_with_pinned_runtime_headers(compiler, 
 
     _aiv_runtime_manifest(compiler, core)
     prepared = _prepare_call(compiler)
-    task = lower(prepared, replace(_aiv_target(prepared), runtime="percounter"))
+    task = lower(prepared, replace(_aiv_target(prepared), runtime="host_build_graph"))
     images = compile_task(task, KernelCompiler("a5"), pto_isa_root=str(tmp_path))
     assert len(images) == len(prepared.execution.cores)
     assert all(images)
@@ -1977,16 +1977,16 @@ def test_percounter_compiles_device_entry_with_pinned_runtime_headers(compiler, 
         build_submitter((task,), (tuple(range(len(images))),))
 
 
-def test_percounter_bridge_provenance_and_tmr_bridge_rejection(compiler):
+def test_host_build_graph_bridge_provenance_and_tmr_bridge_rejection(compiler):
     from pypto.backend.cannbotdsl_runtime import lower  # noqa: PLC0415
     from pypto.backend.tmr_bridge import materialize  # noqa: PLC0415
 
     _aiv_runtime_manifest(compiler)
     prepared = _prepare_call(compiler)
-    percounter_target = replace(_aiv_target(prepared), runtime="percounter")
+    host_build_graph_target = replace(_aiv_target(prepared), runtime="host_build_graph")
     with pytest.raises(ContractError, match="TMR"):
-        TMRBridge().lower(prepared, percounter_target)
-    task = lower(prepared, percounter_target)
+        TMRBridge().lower(prepared, host_build_graph_target)
+    task = lower(prepared, host_build_graph_target)
     assert task.bridge_version == "percounter-cannbotdsl-1"
     with materialize(task) as source:
         assert Path(source.source).is_file()

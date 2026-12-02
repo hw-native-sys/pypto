@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Compile-only CANNBotDSL call adapters for TMR and percounter argument storage.
+"""Compile-only CANNBotDSL call adapters for TMR and host_build_graph argument storage.
 
 This module constructs native arguments, not runtime tasks. Generated adapters
 have no kernel_entry and cannot be passed to tmr_bridge.materialize() directly.

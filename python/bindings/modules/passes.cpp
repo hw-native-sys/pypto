@@ -238,7 +238,9 @@ void BindPass(nb::module_& m) {
       .value("HOST_BUILD_GRAPH", RuntimeKind::HostBuildGraph,
              "Host CPU builds the whole task graph up front; required for Graph Execution")
       .value("HOST_BUILD_GRAPH_EXPERIMENTAL", RuntimeKind::HostBuildGraphExperimental,
-             "Explicit original A5 host graph implementation");
+             "Explicit selection of the original A5 host graph implementation. Since Simpler "
+             "#3262 retired that implementation, this now resolves to the same implementation "
+             "as HOST_BUILD_GRAPH on A5 — kept for compatibility, not a distinct implementation");
 
   passes.def("is_host_build_graph", &IsHostBuildGraph, nb::arg("kind"));
 
@@ -274,7 +276,13 @@ void BindPass(nb::module_& m) {
              "pl.write from concurrent task instances may share a 64-byte cache line")
       .value("InParamWritten", DiagnosticCheck::InParamWritten,
              "A parameter declared In that its own function body writes. The write is invisible to "
-             "dependency analysis, so nothing is ordered against it");
+             "dependency analysis, so nothing is ordered against it")
+      .value("ParamDirectionOrder", DiagnosticCheck::ParamDirectionOrder,
+             "Tensor parameters are out of In, InOut, Out order")
+      .value("ReturnWritableContract", DiagnosticCheck::ReturnWritableContract,
+             "Return slots do not match writable tensor parameters")
+      .value("SubmitOmittedOut", DiagnosticCheck::SubmitOmittedOut,
+             "A task submission omits a callee parameter");
 
   // Bind DiagnosticCheckSet
   auto diagnostic_check_set =

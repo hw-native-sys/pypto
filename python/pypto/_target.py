@@ -25,7 +25,7 @@ def runtime_implementation_name(kind: RuntimeKind, platform: str | None) -> str:
             raise ValueError("The experimental host graph implementation requires an A5 target")
         return "host_build_graph"
     if a5 and kind == RuntimeKind.HOST_BUILD_GRAPH:
-        return "percounter"
+        return "host_build_graph"
     return runtime_kind_to_name(kind)
 
 

@@ -39,6 +39,7 @@ from pypto.ir.compiled_program import _ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
 from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
     _L3_SWIMLANE_GRAPH_END,
@@ -709,7 +710,10 @@ class TestPreparedSwimlaneTwoPass:
         for program in programs:
             _write_chip_program(compiled.output_dir, program, f"{program}_kernel")
             if prebuilt:
-                manifest = {"schema": 2, "kernels": [{"func_id": 0, "name": f"{program}_kernel"}]}
+                manifest = {
+                    "schema": _BINARY_SCHEMA,
+                    "kernels": [{"func_id": 0, "name": f"{program}_kernel"}],
+                }
                 (compiled.output_dir / "next_levels" / program / "binary_manifest.json").write_text(
                     json.dumps(manifest)
                 )

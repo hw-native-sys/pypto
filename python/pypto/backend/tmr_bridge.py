@@ -476,7 +476,7 @@ def publish(task: ExternalTask, output_dir: str | Path) -> MaterializedTask:
 
 
 def _write_materialized(task: ExternalTask, root: Path) -> MaterializedTask:
-    if task.target.runtime == "percounter":
+    if task.target.runtime == "host_build_graph":
         from .cannbotdsl_runtime import lower  # noqa: PLC0415
 
         expected = lower(task.prepared, task.target)

@@ -526,7 +526,7 @@ def test_cannbotdsl_jit_compute_chain(tmp_path, test_config, kind, runtime):
         torch.testing.assert_close(out, (lhs + rhs) * lhs, rtol=0, atol=0)
 
 
-@pytest.mark.platforms("a5", reason="CANNBotDSL Graph replay requires the A5 percounter runtime")
+@pytest.mark.platforms("a5", reason="CANNBotDSL Graph replay requires the A5 host_build_graph runtime")
 def test_cannbotdsl_graph_rebinds_native_operands(tmp_path, test_config):
     from dataclasses import replace  # noqa: PLC0415
 
@@ -563,7 +563,7 @@ def test_cannbotdsl_graph_rebinds_native_operands(tmp_path, test_config):
     torch.testing.assert_close(second, (x + y) * y, rtol=0, atol=0)
 
 
-@pytest.mark.platforms("a5", reason="CANNBotDSL Graph chain requires the A5 percounter runtime")
+@pytest.mark.platforms("a5", reason="CANNBotDSL Graph chain requires the A5 host_build_graph runtime")
 def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config):
     from dataclasses import replace  # noqa: PLC0415
 
@@ -617,7 +617,7 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
     torch.testing.assert_close(out1, (p1 + p1) * p1, rtol=0, atol=0)
 
 
-@pytest.mark.platforms("a5", reason="CANNBotDSL BF16 view replay requires the A5 percounter runtime")
+@pytest.mark.platforms("a5", reason="CANNBotDSL BF16 view replay requires the A5 host_build_graph runtime")
 def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config):
     from dataclasses import replace  # noqa: PLC0415
 
@@ -665,7 +665,9 @@ def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config):
         compiled(x, out, 65, config=config)
 
 
-@pytest.mark.platforms("a5", reason="CANNBotDSL BF16 cache-hit replay requires the A5 percounter runtime")
+@pytest.mark.platforms(
+    "a5", reason="CANNBotDSL BF16 cache-hit replay requires the A5 host_build_graph runtime"
+)
 def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path, test_config):
     from dataclasses import replace  # noqa: PLC0415
 

@@ -24,6 +24,12 @@ Severity 与 phase 解耦：`Warning` 可以在 `PrePipeline` 触发，`PerfHint
 
 `PYPTO_LOG_LEVEL` release 默认值为 `INFO`，因此 `[perf_hint] N hints …` 摘要行（无 `ReportInstrument` 时为完整的 `[perf_hint PH…] …` 行）开箱可见。设置 `PYPTO_LOG_LEVEL=warn` 可在 stderr 上静音性能提示。上下文中存在 `ReportInstrument` 时，无论日志级别如何逐条详情仍写入 `perf_hints.log`（文件输出独立）；若无 `ReportInstrument` 则没有该文件，静音 stderr 会彻底丢弃性能提示。
 
+## 函数约定告警
+
+在 `PrePipeline` 阶段，`ParamDirectionOrder`（1005）检查张量参数顺序，
+`ReturnWritableContract`（1006）检查返回值数量与各槽位类型，`SubmitOmittedOut`（1007）指出实参不全的任务提交。
+三者均默认启用，严重级别为 `Warning`，可通过 `disabled_diagnostics` 分别关闭。详见[验证器参考](99-verifier.md#签名与任务提交告警)。
+
 ## 触发流程
 
 ```text

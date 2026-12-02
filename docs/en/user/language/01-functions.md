@@ -150,10 +150,12 @@ Sub-function dependencies (`.incore` / `.inline` / `.opaque` / `.graph`) are aut
 the entry's body — call them by name. Functions passed to `pl.submit` or
 `pl.spmd_submit` are discovered too; callee constexpr arguments specialize the
 function, while `deps` and other dispatch metadata remain on the submission.
-A first submission can omit runtime-allocated Out parameters when their complete
-tensor annotations determine shape and dtype, including call-owned constexpr
-values. JIT uses the specialized result metadata and fills unavailable slots
-from complete annotations. A genuinely void callee contributes no tensor result. Submit appends one TaskId
+
+**Deprecated:** Omitting trailing `Out` tensors emits the `SubmitOmittedOut` warning.
+Allocate temporary outputs with `pl.create_tensor(...)` and pass all arguments.
+Legacy first submissions can still infer an omitted output's shape and dtype
+from its complete annotation, including call-owned constexpr values. JIT uses the specialized
+result metadata and fills unavailable slots from complete annotations. A genuinely void callee contributes no tensor result. Submit appends one TaskId
 after the callee values. Tensor metadata follows single-variable tuple bindings
 and constant projections, including projections used directly as call arguments;
 the TaskId slot is never treated as a tensor.
@@ -403,6 +405,28 @@ def normalize(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
 
 The decorated object is a `pl.InlineFunction` — a template the parser splices, not a
 function you can call from Python.
+
+### Tensor parameters and return values
+
+List tensor parameters (including distributed tensors) in `In -> InOut -> Out` order. Plain tensors
+default to `In`. Scalar parameters can appear anywhere. A function may return `None`, even when it
+writes outputs. If it returns values, provide one slot for every writable tensor, first the `InOut`
+parameters and then the `Out` parameters, in declaration order within each group. Match each slot's
+tensor kind, dtype, rank, and dimension sizes. These conventions apply to all signatures except
+`Inline`, `SIMT`, and `VF`.
+
+```python
+@pl.jit.incore
+def accumulate(
+    x: pl.Tensor[[64], pl.FP32],
+    scale: pl.Scalar[pl.FP32],
+    state: pl.InOut[pl.Tensor[[64], pl.FP32]],
+    out: pl.Out[pl.Tensor[[64], pl.FP32]],
+) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
+    state[:] = pl.add(state, x)
+    out[:] = pl.mul(state, scale)
+    return state, out
+```
 
 ### Function attributes: `pl.func_attr`
 
