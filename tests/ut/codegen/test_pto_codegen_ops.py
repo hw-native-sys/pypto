@@ -4971,6 +4971,7 @@ class TestTileExtractCodegen:
                     pl.move(x_mat, target_memory=pl.MemorySpace.Left),
                     pl.move(y_mat, target_memory=pl.MemorySpace.Right),
                 )
+                factor: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
                 window = pl.tile.extract(
                     acc,
                     16,
@@ -4978,7 +4979,7 @@ class TestTileExtractCodegen:
                     [16, 32],
                     target_memory=pl.MemorySpace.Mat,
                     dtype=pl.FP16,
-                    pre_quant=0.5,
+                    pre_quant=factor,
                     pre_relu=True,
                 )
                 w = pl.load(weight, [0, 0], [32, 16], target_memory=pl.MemorySpace.Mat)
@@ -4988,7 +4989,11 @@ class TestTileExtractCodegen:
                 )
                 return pl.store(out, [0, 0], dst)
 
-        source = self._generate_mlir(Prog)
+        folded = passes.simplify()(Prog)
+        printed = ir.python_print(folded)
+        assert "pl._dump.call(" in printed
+        ir.assert_structural_equal(folded, pl.parse_program(printed))
+        source = self._generate_mlir(folded)
         scale = re.search(r"(%[\w]+) = arith.constant 1056964608 : i64", source)
         assert scale is not None
         extract = next(

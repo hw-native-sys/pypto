@@ -139,13 +139,16 @@ void CheckArity(const CallPtr& op, std::string_view pto_op_name, size_t arity) {
 std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dtype,
                                   std::optional<double> constant, const ir::ExprPtr& operand) {
   INTERNAL_CHECK(constant.has_value() != static_cast<bool>(operand)) << "Expected one FIXPIPE scalar source";
+  if (const auto folded = As<ir::ConstFloat>(operand); folded && folded->dtype() == DataType::FP32) {
+    constant = folded->value_;
+  }
   if (constant) {
     return codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(*constant, dst_dtype), DataType::INT64);
   }
   const auto type = ir::As<ir::ScalarType>(operand->GetType());
-  CHECK_SPAN(type && (type->dtype_ == DataType::FP32 || type->dtype_ == DataType::INT64 ||
-                      type->dtype_ == DataType::UINT64),
-             operand->span_)
+  INTERNAL_CHECK_SPAN(type && (type->dtype_ == DataType::FP32 || type->dtype_ == DataType::INT64 ||
+                               type->dtype_ == DataType::UINT64),
+                      operand->span_)
       << "FIXPIPE scalar operand must be an FP32 multiplier or an INT64/UINT64 control word";
   auto value = codegen.GetExprAsCode(operand);
   if (type->dtype_ == DataType::INT64) return value;
