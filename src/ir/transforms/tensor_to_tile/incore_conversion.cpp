@@ -392,15 +392,6 @@ bool NeedsPackedFp4DnCastLoad(const CallPtr& call, size_t index) {
          source->tensor_view_.has_value() && source->tensor_view_->layout == TensorLayout::DN;
 }
 
-/// A native row coefficient occupies whole 32-byte blocks of eight FP32 values.
-std::optional<int64_t> PaddedCoefficientRows(const CallPtr& call, size_t index) {
-  if (index == 0 || !(IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant"))) return std::nullopt;
-  auto tensor = AsTensorTypeLike(call->args_[index]->GetType());
-  if (!tensor) return std::nullopt;
-  auto capacity = tile_conversion_utils::Fp32ColumnCapacity(tensor->shape_, tensor->dtype_);
-  return capacity && !IsConstValue(tensor->shape_[0], *capacity) ? capacity : std::nullopt;
-}
-
 /**
  * @brief Visitor that collects tensor-typed variables used directly by converted ops.
  *
@@ -465,8 +456,7 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
       // Other args (e.g. matmul_acc's acc, which has no input_req) still need Phase-1 loads
       // so they reach the converter as TileType.
       for (size_t i = 0; i < call->args_.size(); ++i) {
-        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i) ||
-            PaddedCoefficientRows(call, i)) {
+        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i)) {
           continue;
         }
         const auto& arg = call->args_[i];
@@ -590,9 +580,17 @@ class ConsumerSpaceCollector : public IRVisitor {
   /// (output/dst defined after input/src), a single reverse-order sweep
   /// reaches the fixed point in O(N). Total pass cost stays O(N log N).
   void PropagateThroughInheritInputOps() {
-    // A computed coefficient can depend on a GM column through arithmetic or a loop initializer.
-    for (auto it = coefficient_edges_.rbegin(); it != coefficient_edges_.rend(); ++it) {
-      if (FeedsRowCoefficient(it->first)) row_coefficients_.insert(it->second);
+    // A pointwise column expression needs compatible storage for all of its
+    // operands, including a sibling used only by an ordinary result.
+    std::vector<const Var*> columns(row_coefficients_.begin(), row_coefficients_.end());
+    while (!columns.empty()) {
+      const auto* column = columns.back();
+      columns.pop_back();
+      const auto edges = coefficient_edges_.find(column);
+      if (edges == coefficient_edges_.end()) continue;
+      for (const auto* next : edges->second) {
+        if (row_coefficients_.insert(next).second) columns.push_back(next);
+      }
     }
     for (auto it = propagation_edges_.rbegin(); it != propagation_edges_.rend(); ++it) {
       const auto& [dst, src] = *it;
@@ -627,7 +625,7 @@ class ConsumerSpaceCollector : public IRVisitor {
     if (op && op->initValue_) {
       if (auto seed = AsVarLike(op->initValue_)) {
         propagation_edges_.emplace_back(op.get(), seed.get());
-        coefficient_edges_.emplace_back(op.get(), seed.get());
+        coefficient_edges_[op.get()].push_back(seed.get());
       }
     }
     IRVisitor::VisitExpr_(op);
@@ -640,7 +638,13 @@ class ConsumerSpaceCollector : public IRVisitor {
     if (output_type && output_type->dtype_ == DataType::FP32 && output_type->shape_.size() == 2 &&
         IsConstValue(output_type->shape_[1], 1)) {
       auto record_input = [&](const ExprPtr& input) {
-        if (const auto var = AsVarLike(input)) coefficient_edges_.emplace_back(op->var_.get(), var.get());
+        if (const auto var = AsVarLike(input)) {
+          coefficient_edges_[op->var_.get()].push_back(var.get());
+          const auto src = AsTensorTypeLike(var->GetType());
+          if (src && src->dtype_ == DataType::FP32 && AreExprVectorsEqual(src->shape_, output_type->shape_)) {
+            coefficient_edges_[var.get()].push_back(op->var_.get());
+          }
+        }
       };
       if (const auto rhs = As<Call>(op->value_)) {
         for (const auto& input : rhs->args_) record_input(input);
@@ -717,7 +721,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   const OpConversionRegistry& registry_;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
   std::unordered_set<const Var*> row_coefficients_;
-  std::vector<std::pair<const Var*, const Var*>> coefficient_edges_;
+  std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -1062,13 +1066,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0));
 
-    // Run the converter with bridged args
-    auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
-    if (IsOp(call, "tensor.slice") && consumer_collector_.FeedsRowCoefficient(op->var_.get())) {
-      if (const auto load = As<Call>(conv_result.result); IsOp(load, "tile.load")) {
-        conv_result = pass::MaterializeTensorCoefficientLoad(load);
-      }
-    }
+    auto conv_result = ConvertWithCoefficientLayout(*entry, op->var_, call, bridged_args, bridge_stmts);
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
     std::vector<StmtPtr> stmts;
@@ -1135,6 +1133,55 @@ class TensorToTileMutator : public TypePropagatingMutator {
   }
 
  private:
+  ConversionResult ConvertWithCoefficientLayout(const ConversionEntry& entry, const VarPtr& result,
+                                                const CallPtr& call, std::vector<ExprPtr>& args,
+                                                std::vector<StmtPtr>& prologue) {
+    const auto& span = call->span_;
+    const auto convert = [&]() { return entry.func(args, call->kwargs_, span, conversion_context_); };
+    const auto logical = AsTensorTypeLike(result->GetType());
+    if (!logical || !consumer_collector_.FeedsRowCoefficient(result.get())) return convert();
+    const auto capacity = tile_conversion_utils::Fp32ColumnCapacity(logical->shape_, logical->dtype_);
+    if (!capacity) return convert();
+    const bool padded = !IsConstValue(logical->shape_[0], *capacity);
+    if (padded && (IsOp(call, "tensor.row_max") || IsOp(call, "tensor.row_min") ||
+                   IsOp(call, "tensor.row_sum") || IsOp(call, "tensor.row_prod"))) {
+      // The reduction inherits its input row capacity. Pad this operand locally
+      // so the coefficient occupies whole Vec blocks without changing matrix users.
+      const auto matrix = As<TileType>(args[0]->GetType());
+      if (!IsConstValue(matrix->shape_[0], *capacity)) {
+        const auto rows = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
+        const auto shape = MakeShapeTuple({rows, matrix->shape_[1]}, span);
+        const auto fill = op_registry_.Create("tile.fillpad_expand", {args[0], shape}, span);
+        const auto storage = std::make_shared<Var>("reduction_storage", fill->GetType(), span);
+        prologue.push_back(std::make_shared<AssignStmt>(storage, fill, span));
+        const auto valid = GetValidShape(matrix);
+        const auto trim = op_registry_.Create("tile.set_validshape", {storage, valid[0], valid[1]}, span);
+        const auto input = std::make_shared<Var>("reduction_input", trim->GetType(), span);
+        prologue.push_back(std::make_shared<AssignStmt>(input, trim, span));
+        args[0] = input;
+      }
+    }
+
+    auto lowered = convert();
+    const auto value = As<Call>(lowered.result);
+    if (IsOp(call, "tensor.slice") && IsOp(value, "tile.load")) {
+      return pass::MaterializeTensorCoefficientLoad(value);
+    }
+    if (!padded) return lowered;
+    const auto valid = GetValidShape(logical);
+    if (IsOp(call, "tensor.full") && IsOp(value, "tile.slice")) {
+      // The fill already allocated an aligned column. Keep its physical capacity.
+      lowered.result =
+          op_registry_.Create("tile.set_validshape", {value->args_[0], valid[0], valid[1]}, span);
+    } else if (IsOp(call, "tensor.fillpad")) {
+      // Fill only up to the public tensor's extent, including its own logical pad.
+      const auto filled = std::make_shared<Var>("filled_column", lowered.result->GetType(), span);
+      lowered.prologue.push_back(std::make_shared<AssignStmt>(filled, lowered.result, span));
+      lowered.result = op_registry_.Create("tile.set_validshape", {filled, valid[0], valid[1]}, span);
+    }
+    return lowered;
+  }
+
   std::optional<int> GetCachePolicy(const ExprPtr& value) const {
     if (cache_policies_.empty()) return std::nullopt;
     auto source = value;
@@ -1258,6 +1305,15 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (req && req->cube_m_align > 0) {
       auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
+    } else if (var && consumer_collector_.FeedsRowCoefficient(var.get()) &&
+               (!req || req->space == MemorySpace::Vec)) {
+      // Every GM input of a coefficient expression needs the same aligned
+      // column storage, including factors consumed before the quant instruction.
+      const auto rows = tile_conversion_utils::Fp32ColumnCapacity(tensor_type->shape_, tensor_type->dtype_);
+      if (rows && !IsConstValue(tensor_type->shape_[0], *rows)) {
+        const auto padded = std::make_shared<ConstInt>(*rows, DataType::INDEX, span);
+        shapes = MakeShapeTuple({padded, tensor_type->shape_[1]}, span);
+      }
     }
     auto load = MarkCompilerMatBridge(
         op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span),
@@ -1508,21 +1564,6 @@ class TensorToTileMutator : public TypePropagatingMutator {
           auto column_tile = std::make_shared<Var>("fp4_dn_values", transpose->GetType(), call->span_);
           stmts.push_back(std::make_shared<AssignStmt>(column_tile, transpose, call->span_));
           args[i] = std::move(column_tile);
-          continue;
-        }
-        if (const auto padded_rows = PaddedCoefficientRows(call, i)) {
-          const auto tensor = AsTensorTypeLike(args[i]->GetType());
-          const auto padded = std::make_shared<ConstInt>(*padded_rows, DataType::INDEX, call->span_);
-          auto shape = MakeShapeTuple({padded, tensor->shape_[1]}, call->span_);
-          std::vector<std::pair<std::string, std::any>> kwargs{{"target_memory", MemorySpace::Vec}};
-          AppendCachePolicyKwarg(args[i], cache_policies_, &kwargs);
-          auto load = op_registry_.Create("tile.load",
-                                          {args[i], MakeZeroOffsets(2, call->span_), shape,
-                                           MakeShapeTuple(GetValidShape(tensor), call->span_)},
-                                          kwargs, call->span_);
-          auto coeff = std::make_shared<Var>("row_coefficient", load->GetType(), call->span_);
-          stmts.push_back(std::make_shared<AssignStmt>(coeff, load, call->span_));
-          args[i] = std::move(coeff);
           continue;
         }
         auto [it, inserted] = loaded_args.try_emplace(args[i].get());

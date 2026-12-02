@@ -259,6 +259,29 @@ def test_gm_column_without_quant_preserves_ordinary_consumers():
     assert "pto.tgetval" not in mlir
 
 
+def test_pointwise_scale_load_preserves_gm_extent_and_pads_tile_capacity():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            src: pl.Tensor[[5, 64], pl.FP32],
+            table: pl.Tensor[[5, 8], pl.FP32],
+            factor: pl.Tensor[[5, 1], pl.FP32],
+        ) -> pl.Tensor[[5, 64], pl.INT8]:
+            column = pl.slice(table, [5, 1], [0, 1])
+            return pl.quant(src, pl.mul(column, factor))
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line and "factor" in line)
+    assert "partition_tensor_view<5x1xf32>" in load
+    assert "rows=8, cols=1," in load and "blayout=col_major" in load
+    assert "pto.tmul " in mlir and "pto.tquant " in mlir
+
+
 def test_tensor_quant_preserves_returned_coefficient_view():
     @pl.program
     class Program:

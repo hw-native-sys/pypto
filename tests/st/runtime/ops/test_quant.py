@@ -130,6 +130,38 @@ def _quant_and_mul_padded_column(
     return codes, product
 
 
+def _quant_with_pointwise_scale(mode):
+    @pl.jit
+    def kernel(
+        src: pl.Tensor[[5, 64], pl.FP32],
+        table: pl.Tensor[[5, 8], pl.FP32],
+        factor: pl.Tensor[[5, 1], pl.FP32],
+        codes: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+        ordinary: pl.Out[pl.Tensor[[5, 1], pl.FP32]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            raw = pl.slice(table, [5, 1], [0, 1])
+            if mode == "full":
+                second = pl.full([5, 1], dtype=pl.FP32, value=2.0)
+            elif mode == "reduction":
+                second = pl.row_max(src)
+            else:
+                second = factor
+            if mode == "lhs":
+                combined = pl.mul(second, raw)
+            else:
+                combined = pl.mul(raw, second)
+            if mode == "side":
+                codes = pl.assemble(codes, pl.quant(src, raw), [0, 0])
+                ordinary = pl.assemble(ordinary, combined, [0, 0])
+            else:
+                codes = pl.assemble(codes, pl.quant(src, combined), [0, 0])
+                ordinary = pl.assemble(ordinary, pl.mul(second, 3.0), [0, 0])
+        return codes, ordinary
+
+    return kernel
+
+
 @pl.jit
 def _computed_row_coefficients(
     src: pl.Tensor[[16, 64], pl.FP32],
@@ -339,6 +371,32 @@ def _quant_cases():
         rtol=0,
         atol=0,
     )
+    for mode in ("lhs", "rhs", "side", "full", "reduction"):
+
+        def pointwise_golden(t, mode=mode):
+            raw = t["table"][:, 1:2]
+            if mode == "full":
+                second = torch.full_like(raw, 2.0)
+            elif mode == "reduction":
+                second = t["src"].amax(dim=1, keepdim=True)
+            else:
+                second = t["factor"]
+            combined = raw * second
+            codes = (t["src"] * (raw if mode == "side" else combined)).round().clamp(-128, 127).to(torch.int8)
+            return {"codes": codes, "ordinary": combined if mode == "side" else 3.0 * second}
+
+        yield st.case(
+            _quant_with_pointwise_scale(mode),
+            src[:5].clone(),
+            padded[:5].clone(),
+            torch.tensor([[0.5], [-1.0], [2.0], [0.25], [1.0]]),
+            torch.empty_like(src[:5], dtype=torch.int8),
+            torch.empty((5, 1)),
+            name=f"quant_with_pointwise_scale_{mode}",
+            golden=pointwise_golden,
+            rtol=0,
+            atol=0,
+        )
     yield st.case(
         _computed_row_coefficients,
         src,
