@@ -58,7 +58,7 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
 | `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. The current A5 Gather PUT ISA requires `dst` and `src` to use the same communication domain. |
+| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. PyPTO requires `dst` and `src` to be window-bound in the same communication domain. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
 
