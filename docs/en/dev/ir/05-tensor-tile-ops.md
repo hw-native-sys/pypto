@@ -178,7 +178,7 @@ The per-column store uses an ordinary overwrite with default store phase and cac
 INT32 Acc converts to FP16, BF16, INT8 or UINT8. FP32 Acc additionally supports
 FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
-### Row-wise integer dequantization (Ascend950)
+### Row-wise integer dequantization (Ascend910 and Ascend950)
 
 | Operation | Inputs | Result |
 | --------- | ------ | ------ |
@@ -195,7 +195,7 @@ counts before lowering. The copies read only the valid coefficient values using
 the original view's pitch.
 
 The A5 instruction reads full 64-element source vectors, including the
-last partial vector. The physical source row must be 32-byte aligned and
+last partial vector. On both backends, the frontend requires a 32-byte-aligned physical row
 wide enough to cover the valid columns rounded up to 64 elements. With a
 runtime valid width, the physical width must be a multiple of 64 elements.
 For a `[16, 96]` tensor, `pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`

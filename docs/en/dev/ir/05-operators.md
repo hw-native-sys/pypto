@@ -193,9 +193,9 @@ is PyPTO's copy of PTOAS `verifyMatmulTypeTriple` and pto-isa `npu/a5/TMatmul.hp
 | BF16 x BF16 | FP32 | yes | yes | matmul, gemv |
 | FP32 x FP32 | FP32 | yes | yes | matmul, gemv |
 | FP8E4M3FN x FP8E4M3FN | FP32 | no | yes | matmul, gemv, mx |
-| FP8E4M3FN x FP8E5M2 | FP32 | no | yes | matmul, gemv |
-| FP8E5M2 x FP8E4M3FN | FP32 | no | yes | matmul, gemv |
-| FP8E5M2 x FP8E5M2 | FP32 | no | yes | matmul, gemv |
+| FP8E4M3FN x FP8E5M2 | FP32 | no | yes | matmul, gemv, mx |
+| FP8E5M2 x FP8E4M3FN | FP32 | no | yes | matmul, gemv, mx |
+| FP8E5M2 x FP8E5M2 | FP32 | no | yes | matmul, gemv, mx |
 | HF8 x HF8 | FP32 | no | yes | matmul, gemv |
 
 So on Ascend950 `tile.matmul`, `tile.matmul_acc`, `tile.matmul_bias`,
@@ -273,10 +273,9 @@ reject anyway still reach the backend as they always have. Matmul codegen
 rejects a table pair the configured target lacks (an FP8 or HF8 operand on
 `a2a3`) before PTOAS sees it; pairs outside the table are left to PTOAS, unchanged.
 
-`tensor.matmul` defaults an omitted `out_dtype` to the accumulator whenever either
-operand is FP8 or HF8: dtype promotion would answer FP8, which the unscaled
-FIXPIPE writeback cannot produce, and for a mixed pair the answer would depend on
-operand order. Wider operand pairs keep their promoted default.
+`tensor.matmul` defaults to INT32 for INT8 operands and FP32 for FP8 or HF8
+operands. These are the accumulator dtypes that the unscaled FIXPIPE writeback
+can produce. FP16, BF16 and FP32 operands keep their input dtype by default.
 
 Physical K must stay a multiple of 32 for a 1-byte operand (the Left/Right
 fractal packs 32 bytes along K); valid K carries no such restriction.
@@ -425,7 +424,7 @@ later unrolls the batched form into per-batch 2D ops.
 
 ### MX block-scale matmul (Ascend950)
 
-Tile `matmul_mx` supports all four FP8E4M3FN/FP8E5M2 pairs. Tensor `matmul_mx` supports FP8E4M3FN on both sides. Both APIs also accept native packed FP4 (E2M1x2 or E1M2x2 on each side). For mixed FP4/FP8, cast the FP4 operand to FP8 explicitly. A5 can cast E2M1 directly to E4M3 for supported descriptors. Other packed-FP4-to-FP8 casts use a BF16/FP32 bridge. The conversion leaves scale values unchanged.
+Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs also accept native packed FP4 (E2M1x2 or E1M2x2 on each side). For mixed FP4/FP8, cast the FP4 operand to FP8 explicitly. A5 can cast E2M1 directly to E4M3 for supported descriptors. Other packed-FP4-to-FP8 casts use a BF16/FP32 bridge. The conversion leaves scale values unchanged.
 
 | IR / DSL | Contract |
 | -------- | -------- |
@@ -817,7 +816,7 @@ See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Bu
 | -------- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | A pair containing an alias of the local destination and a completion event |
-| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. The current A5 Scatter GET ISA requires `dst` and `src` to use the same communication domain. |
+| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
 | `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window |
 | `pld.system.wait_event(event[, session])` | A BOOL success flag after waiting in the issuing kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement registering the event for completion by the issuing task |

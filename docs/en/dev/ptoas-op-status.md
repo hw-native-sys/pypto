@@ -165,7 +165,7 @@ output elements outside the valid rectangle.
 | pto.tmatmul | TMATMUL | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 also accepts mixed FP8 operand pairs (E4M3FN x E5M2 in either order), E5M2 x E5M2 and HF8 x HF8; see [Cube operand dtype pairs](ir/05-operators.md#cube-operand-dtype-pairs) |
 | pto.tmatmul.acc | TMATMUL_ACC | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Same A5 operand pairs as `pto.tmatmul`; acc_in stays FP32 |
 | pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | Same A5 operand pairs as `pto.tmatmul`; bias stays FP32 |
-| pto.tmatmul.mx | TMATMUL_MX | tile | ✅ | ✅ | ✅ | ✅ | — | A5 host-prequant frontend+codegen+ST for all four E4M3FN/E5M2 pairs; native FP4×FP4 tiles use PTOAS v0.72 logical Cube dimensions; mixed FP4/FP8 requires an explicit cast; see [operators MX constraints](ir/05-operators.md#mx--ascend950-pto-isa-constraints) A5 task-submit ST covers `AccPhase.Partial` for E4M3FN × E5M2. |
+| pto.tmatmul.mx | TMATMUL_MX | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 host-prequant frontend+codegen+ST for all four E4M3FN/E5M2 pairs; native FP4×FP4 tiles use PTOAS v0.72 logical Cube dimensions; mixed FP4/FP8 requires an explicit cast; see [operators MX constraints](ir/05-operators.md#mx--ascend950-pto-isa-constraints) A5 task-submit ST covers `AccPhase.Partial` for E4M3FN × E5M2. |
 | pto.tmatmul.mx.acc | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 frontend+codegen+ST for all four E4M3FN/E5M2 pairs (`tile.matmul_mx_acc`) A5 task-submit ST covers `AccPhase.Final` for E4M3FN × E5M2. |
 | pto.tmatmul.mx.bias | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 frontend+codegen+ST for all four E4M3FN/E5M2 pairs (`tile.matmul_mx_bias`) A5 task-submit ST covers `AccPhase.Final` for E4M3FN × E5M2. |
 | pto.tgemv | TGEMV | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST passed. Shares `pto.tmatmul`'s operand-pair table, so A5 also accepts the four FP8 pairs (E4M3FN / E5M2, either order) and HF8 x HF8; see [Cube operand dtype pairs](ir/05-operators.md#cube-operand-dtype-pairs). A5 ST covers every dtype (the static-valid Acc bridge is what makes a5 GEMV assemble at all) |
@@ -298,7 +298,7 @@ output elements outside the valid rectangle.
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |
-| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | `pl.dequant` converts signed INT8 or INT16 to FP32 using per-row scales and offsets. |
+| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | `pl.dequant` converts signed INT8 or INT16 to FP32 on Ascend910 and Ascend950 using per-row FP32 scales and offsets. |
 | **Synchronization (8)** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.barrier_sync | barrier lowering | internal | ✅ | — | — | — | — | internal synchronization/scheduling primitive; no standalone ST |

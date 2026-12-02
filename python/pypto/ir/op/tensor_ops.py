@@ -527,7 +527,8 @@ def matmul_mx(
 ) -> Call:
     """MXFP8/MXFP4 matrix multiplication of oriented GM data and scale tensors.
 
-    Both data tensors are FP8E4M3FN or both packed FP4 (either format).
+    Each FP8 data tensor can independently use FP8E4M3FN or FP8E5M2.
+    Two packed FP4 tensors are also supported (either format).
     FP4 ND data uses carrier shapes ``[M,K/2]`` / ``[K,N/2]``; DN uses
     ``[M/2,K]`` / ``[K/2,N]``. Scales and results use logical dimensions,
     and the operands must have matching logical valid K extents. For FP4,

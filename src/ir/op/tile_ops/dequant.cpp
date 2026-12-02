@@ -99,7 +99,7 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
 
 REGISTER_OP("tile.dequant")
     .set_op_category("TileOp")
-    .set_description("A5 row-wise INT8/INT16 to FP32 dequantization")
+    .set_description("Row-wise INT8/INT16 to FP32 dequantization")
     .add_argument("src", "Signed INT8 or INT16 data tile")
     .add_argument("scale", "FP32 per-row scale column tile")
     .add_argument("offset", "FP32 per-row offset column tile")

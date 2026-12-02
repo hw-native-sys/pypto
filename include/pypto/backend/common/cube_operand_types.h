@@ -72,7 +72,8 @@ inline constexpr uint8_t kMatmulGemvMx = kMatmulGemv | static_cast<uint8_t>(Cube
  * gemv families share one PTOAS rule (``pto.tgemv*`` verifies through the same
  * ``verifyMatmulTypeTriple``, and the a5 TileLib templates for ``pto.tgemv`` /
  * ``.acc`` / ``.bias`` carry the same ``MATMUL_*_DTYPES`` signature lists as
- * ``pto.tmatmul``), so every row belongs to both; MX data is E4M3FN x E4M3FN only.
+ * ``pto.tmatmul``), so every row belongs to both. A5 MX accepts all four E4M3FN/E5M2
+ * pairs. Packed FP4 MX pairs use separate logical-shape and carrier checks.
  *
  * The ``kGemv`` bits are not decoration: ``CheckMatmulOperandArch`` skips the
  * architecture check entirely for a pair it cannot find here, so clearing one
@@ -87,9 +88,9 @@ inline constexpr CubeOperandPair kCubeOperandPairs[] = {
     {DataType::FP32, DataType::FP32, DataType::FP32, kCubeArchAll, cube_operand_detail::kMatmulGemv},
     {DataType::FP8E4M3FN, DataType::FP8E4M3FN, DataType::FP32, kCubeArchA5,
      cube_operand_detail::kMatmulGemvMx},
-    {DataType::FP8E4M3FN, DataType::FP8E5M2, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemv},
-    {DataType::FP8E5M2, DataType::FP8E4M3FN, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemv},
-    {DataType::FP8E5M2, DataType::FP8E5M2, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemv},
+    {DataType::FP8E4M3FN, DataType::FP8E5M2, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemvMx},
+    {DataType::FP8E5M2, DataType::FP8E4M3FN, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemvMx},
+    {DataType::FP8E5M2, DataType::FP8E5M2, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemvMx},
     {DataType::HF8, DataType::HF8, DataType::FP32, kCubeArchA5, cube_operand_detail::kMatmulGemv},
 };
 

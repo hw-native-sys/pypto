@@ -136,7 +136,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.tmatmul | TMATMUL | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 还接受 FP8 混合配对（E4M3FN x E5M2，两种顺序）、E5M2 x E5M2 与 HF8 x HF8；见 [Cube 操作数类型配对](ir/05-operators.md#cube-操作数类型配对operand-dtype-pairs) |
 | pto.tmatmul.acc | TMATMUL_ACC | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 操作数配对同 `pto.tmatmul`；acc_in 仍为 FP32 |
 | pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | 操作数配对同 `pto.tmatmul`；bias 仍为 FP32 |
-| pto.tmatmul.mx | TMATMUL_MX | tile | ✅ | ✅ | ✅ | ✅ | — | A5 预量化 E4M3FN/E5M2 四种配对的 frontend+codegen+ST；原生 FP4×FP4 tile 使用 PTOAS v0.72 的 Cube 逻辑维度；混合 FP4/FP8 需显式 cast；见 [operators MX 约束](ir/05-operators.md#mx--ascend950pto-isa-约束) A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Partial`。 |
+| pto.tmatmul.mx | TMATMUL_MX | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 预量化 E4M3FN/E5M2 四种配对的 frontend+codegen+ST；原生 FP4×FP4 tile 使用 PTOAS v0.72 的 Cube 逻辑维度；混合 FP4/FP8 需显式 cast；见 [operators MX 约束](ir/05-operators.md#mx--ascend950pto-isa-约束) A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Partial`。 |
 | pto.tmatmul.mx.acc | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 E4M3FN/E5M2 四种配对的 frontend+codegen+ST（`tile.matmul_mx_acc`） A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Final`。 |
 | pto.tmatmul.mx.bias | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 E4M3FN/E5M2 四种配对的 frontend+codegen+ST（`tile.matmul_mx_bias`） A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Final`。 |
 | pto.tgemv | TGEMV | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 task-submit ST 已通过。与 `pto.tmatmul` 共用操作数配对表，因此 A5 同样接受四种 FP8 配对（E4M3FN / E5M2，两种顺序）与 HF8 x HF8；见 [Cube 操作数类型配对](ir/05-operators.md#cube-操作数类型配对operand-dtype-pairs)。A5 ST 已覆盖全部 dtype（静态 valid 累加器桥接才使 a5 GEMV 可汇编）|
@@ -269,7 +269,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` 支持对称 INT8 和非对称 UINT8，每行使用一个 FP32 缩放系数。 |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 独立量化前端+codegen+真机 ST（`group_axis` A/B）：MXFP8 支持 FP16/BF16/FP32 源，MXFP4_E2M1 支持 FP16/BF16 源；`pl.tile.quant_mx_raw` 另外覆盖原始 TQUANT 形式 |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` 使用打包的按列量化参数。硬件 ST 覆盖 INT32 到 FP16。 |
-| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | `pl.dequant` 使用逐行缩放系数和偏移将有符号 INT8 或 INT16 转换为 FP32。 |
+| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 在 Ascend910 和 Ascend950 上，`pl.dequant` 使用逐行 FP32 缩放系数和偏移将有符号 INT8 或 INT16 转换为 FP32。 |
 | **同步（8）** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
 | pto.barrier_sync | barrier lowering | internal | ✅ | — | — | — | — | 同步/调度内部原语，不独立建 ST |

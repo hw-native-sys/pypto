@@ -52,7 +52,7 @@ def _create_tile_binary_call(
 
 
 def dequant(src: Expr, scale: Expr, offset: Expr, span: Span | None = None) -> Call:
-    """Dequantize an A5 integer tile to FP32 with per-row parameters.
+    """Dequantize an integer tile to FP32 with per-row parameters.
 
     Computes `(float(src[i,j]) - offset[i,0]) * scale[i,0]` on the valid region.
     Physical source rows must be 32-byte aligned and have room for each full

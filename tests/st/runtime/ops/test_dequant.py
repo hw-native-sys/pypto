@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Exercise per-row INT8 and INT16 dequantization on A5."""
+"""Exercise per-row INT8 and INT16 dequantization on Ascend910 and Ascend950."""
 
 import pypto.language as pl
 import pytest
@@ -264,7 +264,7 @@ def _dequant_loop_case():
     )
 
 
-@pytest.mark.platforms("a5")
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(*_dequant_cases(), *_dequant_transpose_cases(), *_dequant_vector_view_cases(), _dequant_loop_case())
 def test_dequantization(case_run):
     case_run.assert_passed()
