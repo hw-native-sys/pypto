@@ -94,10 +94,53 @@ class TestSliceIntoExtract:
     def test_scaled_acc_extract_uses_absolute_window_and_preserves_control(self, control, bare):
         before = self._fixpipe_extract(control, 16, 32, bare=bare)
         expected = self._fixpipe_extract(control, 16, 32, folded=True, bare=bare)
+        # Packed words keep their original column indices when the data window is rebased.
         ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize(
+        "input_slice", [None, "", ", valid_shape=[8, 32]"], ids=["root", "slice", "partial"]
+    )
+    @pytest.mark.parametrize("final_slice", [False, True])
+    def test_fixpipe_extract_rejects_shape_changing_acc_alias(self, input_slice, final_slice):
+        # Changing the origin's shape changes which physical accumulator columns an apparent row spans.
+        # A final slice or even a full new extent cannot restore the original coordinates.
+        origin = (
+            "        origin = pl.tile.reshape(acc, [64, 32])\n"
+            if input_slice is None
+            else f"        origin = pl.tile.slice(acc, [16, 32], [16, 16]{input_slice})\n"
+        )
+        new_shape = "[64, 32]" if input_slice is None else "[32, 16]"
+        source = "sub" if final_slice else "reshaped"
+        last = "        sub = pl.tile.slice(reshaped, [16, 16], [0, 0])\n" if final_slice else ""
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.InCore)\n"
+            "    def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], "
+            "factor: pl.Scalar[pl.FP32]):\n"
+            f"{origin}        reshaped = pl.tile.reshape(origin, {new_shape})\n"
+            f"{last}        pl.tile.extract({source}, 0, 0, [16, 16], target_memory=pl.Mem.Mat, "
+            "dtype=pl.FP16, pre_quant=factor)\n"
+        )
+        with pytest.raises(ValueError, match="requires an exact accumulator window"):
+            _run_pass(program)
+
+    def test_reshaped_sibling_does_not_invalidate_original_accumulator(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], factor: pl.Scalar[pl.FP32]):
+                sibling = pl.tile.reshape(acc, [64, 32])
+                pl.tile.extract(
+                    acc, 16, 16, [16, 16], target_memory=pl.Mem.Mat, dtype=pl.FP16, pre_quant=factor
+                )
+                return sibling
+
+        ir.assert_structural_equal(_run_pass(Program), Program)
 
     def test_scaled_acc_extract_explicit_valid_extent(self):
         expected = self._fixpipe_extract("words", 16, 32, folded=True)
+        # All 32 valid columns preserve the exact slice. Twelve cannot provide the requested 16 columns.
         full = self._fixpipe_extract("words", 16, 32, valid_cols=32)
         ir.assert_structural_equal(_run_pass(full), expected)
         narrowed = self._fixpipe_extract("factor", 16, 32, valid_cols=12)

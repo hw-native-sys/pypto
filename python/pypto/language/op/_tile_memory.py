@@ -459,7 +459,8 @@ def extract(
         dtype: Destination dtype. The default preserves the source dtype.
         pre_quant: A literal or FP32 scalar multiplier, or a packed INT64/UINT64 scalar control word.
             On A5 a packed ``Mem.Scaling`` tile selects per-column scaling. The starting column
-            must be a constant multiple of 16. Scale words are indexed by source column.
+            in the original accumulator must be a constant multiple of 16. Word ``k`` scales original
+            accumulator column ``k`` even when ``src`` is a slice.
             Select a supported destination dtype with ``dtype``.
         pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset

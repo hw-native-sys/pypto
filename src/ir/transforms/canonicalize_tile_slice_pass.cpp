@@ -556,6 +556,8 @@ class SliceCollector : public IRVisitor {
   /// the MAD with exactly the same broken stride — and then extended along
   /// identity-preserving edges by `BindWindowAlias`.
   std::unordered_map<const Var*, SliceInfo> windows;
+  // Metadata views that change how an accumulator column maps to storage.
+  std::unordered_set<const Var*> reindexed_views;
   // A non-slice metadata view can also have a different native valid-shape
   // template from an allocation even when its logical geometry is identical.
   std::unordered_set<const Var*> coefficient_views;
@@ -896,9 +898,13 @@ class SliceCollector : public IRVisitor {
     if (!op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) return;
     size_t source_index = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()).value_or(0);
     if (source_index >= call->args_.size()) return;
+    auto source_type = As<TileType>(call->args_[source_index]->GetType());
     bool swaps_axes = IsOp(call, "tile.transpose_view");
+    if (source_type && (!source_type->memory_space_ || source_type->memory_space_ == MemorySpace::Acc) &&
+        (swaps_axes || !NamesSameWindowExtent(As<TileType>(op->var_->GetType()), source_type))) {
+      reindexed_views.insert(op->var_.get());
+    }
     if (IsOp(call, "tile.reshape")) {
-      auto source_type = As<TileType>(call->args_[source_index]->GetType());
       if (source_type && source_type->shape_.size() == 2) {
         auto rows = As<ConstInt>(source_type->shape_[0]);
         auto cols = As<ConstInt>(source_type->shape_[1]);
@@ -1301,8 +1307,10 @@ class RowWiseCoefficientMutator : public IRMutator {
 /// storage, and unaligned Vec operands are materialized before ordinary ops.
 class CanonicalizeMutator : public IRMutator {
  public:
-  explicit CanonicalizeMutator(const SliceCollector& collector)
+  CanonicalizeMutator(const SliceCollector& collector, const SliceStorageAnalysis& storage)
       : slices_(collector.slices),
+        storage_(storage),
+        reindexed_views_(collector.reindexed_views),
         windows_(collector.windows),
         packed_windows_(collector.packed_windows),
         scalar_defs_(collector.scalar_defs) {}
@@ -1373,17 +1381,15 @@ class CanonicalizeMutator : public IRMutator {
     if (!IsOp(call, "tile.extract") || (call->args_.size() != 4 && call->args_.size() != 5)) return result;
     const auto src = AsVarLike(call->args_[0]);
     const auto it = slices_.find(src.get());
-    const auto window = windows_.find(src.get());
-    if (window != windows_.end() && window->second.memory_space == MemorySpace::Acc &&
-        (it == slices_.end() || windows_.count(it->second.base.get()))) {
-      const auto src_tile = As<TileType>(src->GetType());
-      const auto dst_tile = As<TileType>(call->GetType());
-      const bool fixpipe = dst_tile->memory_space_ == MemorySpace::Mat &&
-                           (call->args_.size() == 5 || call->HasKwarg("pre_quant") ||
-                            call->GetKwarg<bool>("pre_relu", false) || src_tile->dtype_ != dst_tile->dtype_);
-      CHECK_SPAN(!fixpipe, call->span_)
+    const auto src_tile = As<TileType>(call->args_[0]->GetType());
+    const auto dst_tile = As<TileType>(call->GetType());
+    if (src && src_tile && dst_tile && dst_tile->memory_space_ == MemorySpace::Mat &&
+        (call->args_.size() == 5 || call->HasKwarg("pre_quant") || call->GetKwarg<bool>("pre_relu", false) ||
+         src_tile->dtype_ != dst_tile->dtype_)) {
+      const auto* base = it == slices_.end() ? src.get() : it->second.base.get();
+      CHECK_SPAN(HasExactAccumulatorOrigin(base), call->span_)
           << "tile.extract FIXPIPE requires an exact accumulator window; pass the original accumulator and "
-             "absolute offsets when using a narrowed valid shape or a carried view";
+             "absolute offsets when using a narrowed, reshaped or carried view";
     }
     if (it == slices_.end()) return result;
     // TEXTRACT and its packed scale both index the original accumulator.
@@ -1866,8 +1872,27 @@ class CanonicalizeMutator : public IRMutator {
     info.off_col = MakeCanonicalIndexAdd(source->second.off_col, info.source_off_col, span);
   }
 
+  // The canonical offsets may be complete for their immediate base while an earlier reshape or
+  // control-flow edge hides another window. Follow every possible storage source of that base.
+  bool HasExactAccumulatorOrigin(const Var* base) const {
+    std::vector<const Var*> pending{base};
+    std::unordered_set<const Var*> visited;
+    while (!pending.empty()) {
+      const auto* var = pending.back();
+      pending.pop_back();
+      if (!visited.insert(var).second) continue;
+      if (windows_.count(var) || reindexed_views_.count(var)) return false;
+      if (const auto* sources = storage_.FindAliasSources(var)) {
+        pending.insert(pending.end(), sources->begin(), sources->end());
+      }
+    }
+    return true;
+  }
+
   /// Own copy: planning rebases chained windows in place.
   std::unordered_map<const Var*, SliceInfo> slices_;
+  const SliceStorageAnalysis& storage_;
+  const std::unordered_set<const Var*>& reindexed_views_;
   const std::unordered_map<const Var*, SliceInfo>& windows_;
   const std::unordered_map<const Var*, SliceInfo>& packed_windows_;
   const std::unordered_map<const Var*, ExprPtr>& scalar_defs_;
@@ -1999,10 +2024,10 @@ Pass CanonicalizeTileSlice() {
 
     // Phase 2 — materialize Vec slices at their definition where that is
     // provably equivalent, then fold or materialize the remaining consumers.
-    if (!collector->windows.empty()) {
+    if (!collector->windows.empty() || !collector->reindexed_views.empty()) {
       SliceStorageAnalysis storage;
       storage.VisitStmt(new_body);
-      CanonicalizeMutator mutator(*collector);
+      CanonicalizeMutator mutator(*collector, storage);
       mutator.CheckDirectBf16WritebackDestinations(storage, collector->windows);
       mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
       new_body = mutator.VisitStmt(new_body);

@@ -947,8 +947,8 @@ def extract(
         src: Source tile expression (TileType, 2D)
         dtype: Destination dtype. The default preserves the source dtype.
         pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or an A5
-            packed Scaling tile indexed by source column. The latter requires
-            a constant column offset aligned to 16 words.
+            packed Scaling tile indexed by original accumulator column even for sliced sources.
+            Its absolute column offset must be a constant multiple of 16 words.
         pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset (int or Expr)
         index_col: Starting column offset (int or Expr). FIXPIPE requires a multiple of 16.

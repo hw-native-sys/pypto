@@ -151,6 +151,7 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
                       operand->span_)
       << "FIXPIPE scalar operand must be an FP32 multiplier or an INT64/UINT64 control word";
   auto value = codegen.GetExprAsCode(operand);
+  // Packed words already include the mode bits. Preserve their full 64-bit pattern.
   if (type->dtype_ == DataType::INT64) return value;
   if (type->dtype_ == DataType::UINT64) {
     const auto word = codegen.NewTemp();
@@ -159,9 +160,11 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
   }
   const auto bits = codegen.NewTemp();
   codegen.Emit(bits + " = arith.bitcast " + value + " : f32 to i32");
+  // Preserve all FP32 bits (including the sign) in the low word. Zero-extension leaves mode bits clear.
   auto wide = codegen.NewTemp();
   codegen.Emit(wide + " = arith.extui " + bits + " : i32 to i64");
   if (dst_dtype != DataType::INT8) return wide;
+  // Encoding +0.0 supplies just the signed INT8 flag without changing the multiplier bits.
   const auto sign =
       codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(0.0, dst_dtype), DataType::INT64);
   const auto word = codegen.NewTemp();
