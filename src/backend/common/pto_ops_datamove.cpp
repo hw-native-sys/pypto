@@ -293,7 +293,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
         << "tile.assemble with scalar pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
-    const auto block_cols = 32 / result_tile_type->dtype_.GetByte();
+    const int64_t block_cols = result_tile_type->dtype_.GetBit() == 8 ? 32 : 16;
     const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     CHECK_SPAN(ir::AreExprsEqual(source_tile_type->shape_[0], source_view.valid_shape[0]) && valid_cols &&
                    valid_cols->value_ % block_cols == 0 &&

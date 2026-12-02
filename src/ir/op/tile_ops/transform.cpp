@@ -717,7 +717,7 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(offsets->elements_.size() == 2, span)
         << "tile.assemble with a scale tile requires two offsets";
     auto col = As<ConstInt>(offsets->elements_[1]);
-    const int64_t channels = 32 / target_type->dtype_.GetByte();
+    const int64_t channels = target_type->dtype_.GetBit() == 8 ? 32 : 16;
     CHECK_SPAN(col && col->value_ % channels == 0, span)
         << "tile.assemble with a scale tile requires a constant column offset aligned to " << channels;
   }
