@@ -130,21 +130,14 @@ constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
          *func->level_ == Level::CHIP;
 }
 
-/// The admitted block count ``B`` for a requested limit ``L`` over ``P`` ranks
-/// (RFC #2521 frozen item #3): ``L`` while ``L < P``, otherwise the largest
-/// multiple of ``P`` not exceeding ``L``. Payload size never enters.
-///
-/// This is the compiler-side copy of the formula. The HOST rail evaluates it in
-/// its generated entry (``entry.cpp.in``), which is compiled standalone and cannot
-/// link against this file, so the two sites are kept in step by tests that run
-/// the RFC's worked-example table through both.
+/// The admitted block count ``B`` for a requested limit ``L`` over ``P`` ranks:
+/// ``L`` while ``L < P``, otherwise the largest multiple of ``P`` not exceeding
+/// ``L``. The HOST rail evaluates the same formula in its generated entry
+/// (``entry.cpp.in``); both sites must agree.
 [[nodiscard]] int64_t CalAllToAllVBlocks(int64_t p, int64_t l) { return l < p ? l : (l / p) * p; }
 
 /// Variant suffix and C++ element type the builtin kernel template is
-/// instantiated with.
-///
-/// Both rails use DataType's string conversions to render the same template.
-/// FP32 and INT8 are the current pair; INT8 is the RFC #2521 A1 canonical payload.
+/// instantiated with. FP32 and INT8 are the current pair.
 struct BuiltinDType {
   std::string suffix;
   std::string cpp;
@@ -383,16 +376,10 @@ class BindCallsToVars : public IRMutator {
  protected:
   ExprPtr VisitExpr_(const CallPtr& op) override { return bind_(IRMutator::VisitExpr_(op)); }
 
-  // The inherited IRMutator::VisitExpr_(SubmitPtr) also remaps core_num_ and
-  // predicate_ -- declarative SSA fields evaluated at dispatch time, not
-  // operands to extract eagerly. Visiting predicate_ with this mutator would
-  // hoist its own Call (e.g. the tensor.read of a ``pl.spmd_submit(...,
-  // predicate=(t[i] > 0))`` guard) into a prefix assignment, turning a
-  // deliberately deferred read into an eager one: EmitPredicateHint requires
-  // the original tensor.read expression shape, and the extra read can stall a
-  // dispatch that should be skipped entirely. Mirror
-  // FlattenCallExprMutator::VisitExpr_(SubmitPtr): visit only args_, leave
-  // deps_/core_num_/predicate_/attrs_/kwargs_ untouched.
+  // Mirror FlattenCallExprMutator::VisitExpr_(SubmitPtr): visit only args_ and
+  // leave predicate_/core_num_/deps_/attrs_/kwargs_ alone. Those are evaluated
+  // at dispatch time; hoisting them would turn a deferred read into an eager
+  // one and lose the shape EmitPredicateHint expects.
   ExprPtr VisitExpr_(const SubmitPtr& op) override {
     std::vector<ExprPtr> new_args;
     new_args.reserve(op->args_.size());
@@ -595,17 +582,11 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
       }
     }
 
-    // The trailing argument (`args_[5]`, or `args_[6]` for the indexed variant)
-    // is the requested block limit L, carried as a Scalar[INDEX] argument. It is
-    // consumed here and then dropped from the kernel call — it never reaches the
-    // kernel, whose argument layout must stay identical to the HOST rail's. What
-    // it becomes instead is the launch spec on the call (see the end of this
-    // function).
-    //
-    // Both forms are accepted (RFC #2521 O2). A literal folds to a ConstInt
-    // launch width here, exactly as it always has; a runtime value becomes
-    // orchestration arithmetic over the signal's static rank count -- see
-    // EmitRuntimeLaunchWidth.
+    // The trailing argument (``args_[5]``, or ``args_[6]`` for the indexed
+    // variant) is the requested block limit ``L`` as Scalar[INDEX]. It becomes
+    // the launch spec and is dropped from the kernel call, so the kernel ABI
+    // stays identical to the HOST rail's. A literal folds to a ConstInt width;
+    // a runtime value becomes orchestration arithmetic via EmitRuntimeLaunchWidth.
     const ExprPtr& core_num_expr = call->args_.back();
     auto core_num_scalar = As<ScalarType>(core_num_expr->GetType());
     INTERNAL_CHECK_SPAN(core_num_scalar != nullptr, call->span_)
@@ -630,16 +611,10 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(target_type, call->span_)
         << "LowerL2TensorCollectives: pld.tensor.all_to_all_v target must be DistributedTensorType";
 
-    // The deducer requires `signal` to be [NR, S] with static NR and S, so both
-    // are literals here. A literal `core_num` lets this pass fold
-    // B = CalAllToAllVBlocks(NR, L) inline; a runtime one instead emits width
-    // arithmetic over that static NR. This is deliberately *not* a read of the
-    // runtime CommContext: the materialized CommCtx reaching a CHIP
-    // orchestration is the per-rank device pointer, so dereferencing it in
-    // orchestration C++ would fault. NR is the same invariant the kernel
-    // already relies on -- every counts address it derives comes from NR -- so
-    // a runtime rank count that disagrees with NR is a malformed caller
-    // program, not a case to support here.
+    // The deducer requires ``signal`` to be [NR, S] with static NR and S. ``P``
+    // is this static NR -- not a CommContext read, because the CommCtx reaching
+    // a CHIP orchestration is a per-rank device pointer. A runtime domain size
+    // disagreeing with NR is a caller error.
     auto signal_type = As<DistributedTensorType>(call->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(signal_type && signal_type->shape_.size() == 2, call->span_)
         << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal must be a 2D DistributedTensor";
@@ -657,15 +632,10 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     const int64_t launched_blocks =
         core_num_const ? (indexed ? requested_blocks : CalAllToAllVBlocks(nranks, requested_blocks)) : 0;
 
-    // A stride narrower than the launched gang is a defect, not something the
-    // kernel should clamp its way past (RFC #2521 §13.3). Compare against the
-    // folded B, never the raw L: L=10, P=8 launches 8 blocks, so S=8 is enough.
-    // Same condition and wording as the HOST rail's entry.
-    //
-    // Static capacity stays a compile-time rejection (RFC #2521 §12.1). A
-    // runtime B is not checked here or in the emitted orchestration: dynamic
-    // validity is the caller's responsibility, and a non-positive B takes
-    // LegalizeSpmdLaunches' empty path instead of launching.
+    // Static capacity is a compile-time rejection; compare against the folded
+    // ``B``, not the raw ``L`` (``L=10, P=8`` launches 8 blocks, so ``S=8``
+    // suffices). A runtime ``B`` is not checked here: dynamic validity is the
+    // caller's; a non-positive ``B`` takes LegalizeSpmdLaunches' empty path.
     if (core_num_const) {
       CHECK_SPAN(signal_stride >= launched_blocks, call->span_)
           << "CHIP pld.tensor.all_to_all_v: signal stride (" << signal_stride
@@ -898,29 +868,15 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     return *param < args.size() ? args[*param] : ExprPtr(nullptr);
   }
 
-  /// Emit the orchestration arithmetic for a runtime launch width, and return
-  /// the expression to put in the ``core_num`` launch attribute.
-  ///
-  /// ``B = CalAllToAllVBlocks(P, L)`` (RFC #2521 frozen item #3) without a
-  /// ternary, which the expression codegen does not have:
+  /// Emit the orchestration arithmetic for a runtime launch width and return
+  /// the expression to attach as ``core_num``. Branch-free because the
+  /// expression codegen has no ternary and ``min``/``max`` cannot express it:
   ///
   ///     B = L - (L % P) * (L >= P)
   ///
-  /// ``L < P`` leaves ``L % P == L`` and the predicate 0, so ``B = L``; at
-  /// ``L >= P`` the remainder is subtracted, giving the largest multiple of
-  /// ``P`` not exceeding ``L``. ``Min``/``Max`` alone cannot express the split.
-  /// The indexed variant launches exactly ``L`` and needs no arithmetic.
-  ///
-  /// ``P`` is the signal's static ``NR``. It must equal the runtime domain size
-  /// -- every counts address the kernel derives comes from ``NR`` -- so it is
-  /// the same value the orchestration would read from the CommContext, without
-  /// dereferencing the per-rank *device* pointer a CHIP orchestration receives.
-  ///
-  /// The width is attached as computed, without a positivity clamp.
-  /// ``LegalizeSpmdLaunches`` runs next and wraps any launch whose width it
-  /// cannot prove positive in ``if (B > 0)``; that wrapper is the correct
-  /// behaviour for a malformed request, which is the caller's responsibility to
-  /// avoid. Clamping to ``max(B, 1)`` would launch one block instead.
+  /// ``P`` is the signal's static ``NR``. The indexed variant launches exactly
+  /// ``L`` and needs no arithmetic. No positivity clamp: ``LegalizeSpmdLaunches``
+  /// wraps the dispatch in ``if (B > 0)``, preserving the empty path.
   [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, const ExprPtr& core_num,
                                                DataType dtype, int64_t nranks) {
     const Span& span = call->span_;

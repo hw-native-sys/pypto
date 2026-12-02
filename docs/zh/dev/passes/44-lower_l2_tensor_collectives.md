@@ -61,7 +61,7 @@ def chip_pipeline(self, inp, out, stage, data, signal, counts, recv):
 
 ```python
 data = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv)
-# INT8（RFC #2521 A1 规范负载）合成为 __builtin_all_to_all_v__int8，
+# INT8 合成为 __builtin_all_to_all_v__int8，
 # builtin_template_vars = "dtype_cpp=int8_t"
 ```
 
@@ -132,8 +132,7 @@ Indexed all-to-all-v 在 `args[5]` 增加本地 index tensor，将三个 context
 ## 启动宽度
 
 `core_num` 是请求的 block 上限 `L`，准入的 block 数为 `B = CalAllToAllVBlocks(P, L)`：当 `L < P`
-时取 `L`，否则取不超过 `L` 的最大 `P` 的倍数（RFC #2521 冻结项 #3 —— 它是 `(P, L)` 的纯函数，
-不含任何 payload 输入）。`B` 在何处计算取决于 `L` 是否为编译期已知。
+时取 `L`，否则取不超过 `L` 的最大 `P` 的倍数。`B` 在何处计算取决于 `L` 是否为编译期已知。
 
 **编译期 `L`**。pass 自己折叠 `B`，其中 `P` 取 `[NR, S]` signal 的静态 `NR`。
 
@@ -165,8 +164,7 @@ indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 
 同样接受编译期或运行期形式。
 
 两种情况下启动规格都放在调用的 attrs 上，而 attrs 不是 kernel 参数，所以上文的五操作数 ABI 不变，
-同一个二进制可服务于任意运行期 `L`。HOST 通路在其生成的 entry 中计算同一个 `B`；所有实现都对照
-RFC #2521 的算例表固定。
+同一个二进制可服务于任意运行期 `L`。HOST 通路在其生成的 entry 中计算同一个 `B`。
 
 ## 约束与诊断
 
@@ -174,7 +172,7 @@ RFC #2521 的算例表固定。
 | ---- | ---- |
 | 编译期 `core_num` 不在 `[1, INT32_MAX]` 内 | 拒绝 —— 与 HOST 通路 entry 在运行期强制的上界相同 |
 | 编译期 `signal` 步长 `S < B` | 拒绝 —— `B` 是折叠后的 block 数（见 *启动宽度*），不是原始 `core_num` |
-| 运行期 `core_num` / signal 步长 | 不在此诊断 —— 动态有效性由调用方负责（RFC #2521 冻结项 #10）；runtime 仍会在提交时拒绝超容量的 sync-start 启动 |
+| 运行期 `core_num` / signal 步长 | 不在此诊断 —— 动态有效性由调用方负责；runtime 仍会在提交时拒绝超容量的 sync-start 启动 |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
 | 集合通信残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
 
@@ -194,11 +192,10 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 ## 当前限制
 
-- **运行期 `core_num` 校验被推迟**。动态 `L`、非正的 `L`、`NR != P` 以及 `S < B` 都不在编译期诊断，
-  本变更也不会发射运行期守卫。RFC #2521 §12.3 要求这些检查；将其表示为 IR（由通用代码生成降低的
-  带副作用运行期断言）属于后续工作。在此之前，动态参数的有效性由调用方负责；故障仍是逐 rank 的：
-  其对端会阻塞在没有超时的 exchange barrier 上，因此畸形请求会一直挂到看门狗触发（冻结项 #10 接受
-  这一点）。
+- **运行期 `core_num` 校验被推迟**。非正的 `L`、`NR != P` 以及 `S < B` 都不在编译期诊断，本变更也
+  不会发射运行期守卫。将其表示为 IR（由通用代码生成降低的带副作用运行期断言）属于后续工作。在此之前，
+  动态参数的有效性由调用方负责；故障仍是逐 rank 的：其对端会阻塞在没有超时的 exchange barrier 上，
+  因此畸形请求会一直挂到看门狗触发。
 - **除连续性外，操作数校验是静态的，且别名只覆盖了一部分**。`pld.tensor.all_to_all_v` 的类型
   推导只拒绝仅凭操作数类型即可证明的违规：非 ND 布局、与紧凑步长不符的 stride
   向量、比 shape 更窄的 `valid_shape`，以及 `input` 与 `target` 是**同一个表达式**。
