@@ -361,10 +361,11 @@ TypePtr DeduceTensorMatMulMxType(const std::vector<ExprPtr>& args,
              span)
       << kOpName << " requires oriented 2D data and scale tensors";
   const bool packed = lhs->dtype_.IsPackedFp4() && rhs->dtype_.IsPackedFp4();
-  CHECK_SPAN(packed || (lhs->dtype_ == DataType::FP8E4M3FN && rhs->dtype_ == DataType::FP8E4M3FN), span)
+  CHECK_SPAN(packed || (IsMxFp8DataType(lhs->dtype_) && IsMxFp8DataType(rhs->dtype_)), span)
       << kOpName
-      << " requires two FP8E4M3FN data tensors or two packed FP4 data tensors; "
-         "mixed FP4/FP8 operands require an explicit cast";
+      << " requires FP8E4M3FN or FP8E5M2 on each side, or two packed FP4 data tensors; "
+         "mixed FP4/FP8 operands require an explicit cast, but got "
+      << lhs->dtype_.ToString() << " x " << rhs->dtype_.ToString();
   CHECK_SPAN(lhs_scale->dtype_ == DataType::FP8E8M0 && rhs_scale->dtype_ == DataType::FP8E8M0, span)
       << kOpName << " requires FP8E8M0 scale tensors";
   const auto lhs_layout =
@@ -504,9 +505,9 @@ REGISTER_OP("tensor.quant_mx")
 REGISTER_OP("tensor.matmul_mx")
     .set_op_category("TensorOp")
     .set_description("MXFP8/MXFP4 matrix multiplication of oriented data and scale tensors")
-    .add_argument("lhs", "Left FP8E4M3FN or packed FP4 tensor (logical [M, K])")
-    .add_argument("lhs_scale", "Left FP8E8M0 MX_A_ZZ scale tensor [M, K/32]")
-    .add_argument("rhs", "Right FP8E4M3FN or packed FP4 tensor (logical [K, N])")
+    .add_argument("lhs", "Left FP8E4M3FN, FP8E5M2, or packed FP4 tensor (logical [M, K])")
+    .add_argument("lhs_scale", "Left FP8E8M0 MX_A_ZZ or MX_A_ND scale tensor [M, K/32]")
+    .add_argument("rhs", "Right FP8E4M3FN, FP8E5M2, or packed FP4 tensor (logical [K, N])")
     .add_argument("rhs_scale", "Right FP8E8M0 MX_B_NN scale tensor [K/32, N]")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
