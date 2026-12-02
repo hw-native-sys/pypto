@@ -830,6 +830,7 @@ IR 构建 API 支持：
 
 `CcuRegistrationType` 是内部 `pld.system.register_ccu` 返回的 HOST 专用不透明
 资源类型，属于 allocation token 选定的存活通信域和必填 `worker` 指定的设备。
-只允许别名、SSA 合流选择及同 device HOST dispatch 的 `ccu_bindings` 消费它。
+句柄可用于别名、SSA 合流选择和 HOST dispatch 的绑定属性。`ccu_bindings` 中的句柄须属于
+本次提交的 worker；`ccu_bindings_by_worker` 中的直接注册句柄归入其所属 worker 的列表。
 类型检查器禁止在函数形参、返回值、普通调用或任务提交的位置实参中使用句柄，包括嵌套在元组中的句柄。printer 使用
 `pl._dump.CcuRegistration` 保留编译器 IR 的无损往返。

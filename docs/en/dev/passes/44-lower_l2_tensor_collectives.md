@@ -304,20 +304,24 @@ parameter aliases to resolve each collective's windows at each HOST dispatch.
 All operands of one request, including signal, must resolve to the same domain;
 one CHIP can contain requests for different domains.
 
-For each used `(worker, domain, CHIP callable, native CCU module)` combination, the pass inserts a
-HOST-only operation after its representative allocation and inside the domain:
+For each used `(worker, domain, CHIP callable, native CCU module)` combination,
+the pass inserts a HOST-only registration after its representative allocation
+inside the domain. For a dispatch that selects between workers, the
+`ccu_bindings_by_worker` attribute references the registrations for all reachable
+workers. Each registration supplies its own logical worker ID. Generated HOST
+Python builds the dictionary when the last required handle becomes available.
 
-```text
-reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=0}
-reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=1}
+```python
+reg0 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=0)
+reg1 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=1)
+bindings = {0: [reg0], 1: [reg1]}
 for rank in range(2):
-    window = pld.tensor.window(buffer, ...)
-    if rank == 0:
-        reg = reg0
-    else:
-        reg = reg1
-    chip(window, ..., worker=rank, ccu_bindings=[reg])
+    # Construct this rank's task_args from its windows.
+    _submit_chip(orch, callables["chip"], task_args, config, rank, ccu_bindings=bindings[rank])
 ```
+
+A dispatch with a single known worker passes its handle list directly. HOST
+codegen preserves rank-dependent branches written by the caller.
 
 `worker` is required. Each registration returns that worker's local handle.
 All potentially new registrations precede the run's first task submission, even
@@ -350,25 +354,29 @@ registrations there.
 
 ### Native source contract and validation boundary
 
-This migration is **codegen-only**. `CCU_DOMAIN_ABI_VERSION = 2` and
-`CCU_RUNTIME_SUPPORTED = False` mark generated artifacts. The runtime builder
-rejects execution before compiling/registering native modules; `_submit_chip`
-also refuses bound submissions pending PyPTO integration and end-to-end validation.
-The pinned simpler runtime includes PR #3093's domain registration and coordinated
-prepare/activation interfaces, including `ChipCallable.build(..., ccu_modules=...)`.
+Generated CHIP artifacts with native CCU modules declare `CCU_DOMAIN_ABI_VERSION = 2`
+and `CCU_RUNTIME_SUPPORTED = True`. Before compilation, the builder checks the
+`a5` platform, the ABI version and the contiguous, zero-based module IDs.
+Simpler's `ccu_compile_cache_token()` supplies the host compiler, flags, include
+and library paths, and the SDK/PTO-ISA identity header for the native manifest.
+PyPTO compiles each module under a timeout and passes the complete host ELF
+binaries to `ChipCallable.build(..., ccu_modules=...)` in ID order. Prebuilt
+replay restores those binaries in the same order without invoking a compiler.
 
-The device call follows simpler PR #3093's checked interface:
-`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)`. The context chooses
-the domain and the definition ID chooses its unique local mission. Repeated
-requests for that pair share the mission and are serialized by task dependencies.
-There is no separate CHIP execution accessor. Wrapper/native ABI guards and the
-runtime execution guard remain until the pinned runtime is integrated and verified.
+HOST registers each module in its communication domain before the first task
+submission. `_submit_chip` forwards the registrations via `ccu_bindings`,
+including when DFX is enabled. On device,
+`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` selects the domain
+by context and the local mission by ID. Task dependencies serialize repeated
+requests that share the mission.
 
 Requests retain `9 + 3 * NR` uint64 words, aligned to 64 bytes: input address/token,
 byte count, source row byte offset, segment count, four GoSize values, then each
 destination's address/token and **domain-logical rank**. Peers use ordinary scalar
 arguments; `PeerRank` conversion is removed. Registration channels are indexed
-in domain-logical order, including local-copy selection.
+in domain-logical order, including local-copy selection. Each destination is
+resolved before constructing the HCOMM LoopGroups because their bodies permit
+transfers and waits but forbid `CCU_IF`.
 
 The HBM algorithm retains 32 KiB chunks, 16 lanes, 4 GiB segmentation, separate
 main/remainder LoopGroups, readiness/completion handshakes and the resident
@@ -381,7 +389,7 @@ for completion. All requests sharing a domain channel must be serialized to
 reuse this index safely. The callable-local `ccu_id` selects a mission only;
 it does not select the peer notify index and may differ across ranks.
 
-CPU tests cover the full lowering/codegen pipeline, overlapping domains,
-registration reuse, definition-ID consistency, ordinary ctx forwarding, source packaging,
-and generated wrapper/native code with mocked primitives. They do not validate
-hardware scheduling, resource lifetime, or HCOMM instruction synthesis.
+CPU tests cover lowering and codegen across overlapping domains, registration reuse,
+callable-local IDs, compiler arguments, prebuilt replay and binding forwarding.
+The two-rank A5 system test runs BF16 allgather twice per invocation and checks
+the gathered rows on both ranks over repeated one-shot and persistent invocations.

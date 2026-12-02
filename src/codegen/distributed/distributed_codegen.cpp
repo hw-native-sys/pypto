@@ -150,6 +150,8 @@ std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
   comm_domain_stack_.clear();
 
   ccu_definitions_.clear();
+  ccu_binding_tables_.clear();
+  ccu_tables_after_registration_.clear();
   allocation_domains_.clear();
   // Consume the actual CHIP codegen table. Reconstructing IDs from another IR
   // scan can disagree with dispatch order or include kernels not packaged.
@@ -508,11 +510,39 @@ class HostOrchVarDefCollector : public ir::IRVisitor {
   void VisitStmt_(const ir::AssignStmtPtr& op) override {
     if (auto var = ir::As<ir::Var>(op->var_)) {
       defs_[var.get()] = op->value_;
+      if (auto call = ir::As<ir::Call>(op->value_); ir::IsOp(call, "pld.system.register_ccu")) {
+        if (auto worker = ir::As<ir::ConstInt>(call->GetAttr<ir::ExprPtr>(ir::kAttrWorker))) {
+          registrations.emplace(var.get(), Registration{worker->value_, registrations.size()});
+        }
+      }
     }
     IRVisitor::VisitStmt_(op);
   }
 
+  void VisitExpr_(const ir::CallPtr& op) override {
+    CollectBindingTable(op);
+    IRVisitor::VisitExpr_(op);
+  }
+  void VisitExpr_(const ir::SubmitPtr& op) override {
+    CollectBindingTable(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  struct Registration {
+    int64_t worker;
+    size_t order;
+  };
+  std::unordered_map<const ir::Var*, Registration> registrations;
+  std::vector<std::vector<ir::VarPtr>> binding_tables;
+
  private:
+  template <typename T>
+  void CollectBindingTable(const T& op) {
+    if (op->HasAttr(ir::kAttrCcuBindingsByWorker)) {
+      binding_tables.push_back(op->template GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker));
+    }
+  }
+
   std::unordered_map<const ir::Var*, ir::ExprPtr>& defs_;
 };
 
@@ -523,6 +553,46 @@ void DistributedCodegen::CollectHostOrchVarDefs(const ir::FunctionPtr& func) {
   if (!func->body_) return;
   HostOrchVarDefCollector collector(host_orch_var_defs_);
   collector.VisitStmt(func->body_);
+
+  // Place each table immediately after its last registration. All handles are then live
+  // in the owning domains, and repeated dispatches can share it across rank loops.
+  for (const auto& bindings : collector.binding_tables) {
+    if (ccu_binding_tables_.count(bindings)) continue;
+    INTERNAL_CHECK(!bindings.empty()) << "Empty worker-indexed CCU binding table";
+    std::map<int64_t, std::vector<ir::VarPtr>> rows;
+    const ir::Var* last = nullptr;
+    size_t last_order = 0;
+    for (const auto& reg : bindings) {
+      const auto it = collector.registrations.find(reg.get());
+      CHECK_SPAN(it != collector.registrations.end(), reg->span_)
+          << "CCU binding table requires a direct registration with a constant worker";
+      rows[it->second.worker].push_back(reg);
+      if (it->second.order >= last_order) {
+        last = reg.get();
+        last_order = it->second.order;
+      }
+    }
+    std::string name = "__ccu_bindings_" + std::to_string(ccu_binding_tables_.size());
+    while (!local_names_.insert(name).second) name += "_";
+    ccu_binding_tables_.emplace(bindings, name);
+    auto& lines = ccu_tables_after_registration_[last];
+    lines.push_back(name + " = {");
+    for (const auto& [worker, regs] : rows) {
+      lines.push_back("    " + std::to_string(worker) + ": " + FormatCcuBindings(regs) + ",");
+    }
+    lines.emplace_back("}");
+  }
+}
+
+std::string DistributedCodegen::FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const {
+  std::string row = "[";
+  for (const auto& reg : regs) {
+    INTERNAL_CHECK_SPAN(ir::IsA<ir::CcuRegistrationType>(reg->GetType()), reg->span_)
+        << "CCU binding must reference a HOST registration";
+    if (row.size() > 1) row += ", ";
+    row += GetVarName(reg);
+  }
+  return row + "]";
 }
 
 namespace {
@@ -1020,6 +1090,10 @@ void DistributedCodegen::VisitStmt_(const ir::AssignStmtPtr& op) {
   if (!current_expr_value_.empty()) {
     emitter_.EmitLine(var_name + " = " + current_expr_value_);
     current_expr_value_ = "";
+    const auto tables = ccu_tables_after_registration_.find(op->var_.get());
+    if (tables != ccu_tables_after_registration_.end()) {
+      for (const auto& line : tables->second) emitter_.EmitLine(line);
+    }
   }
 
   current_target_var_ = "";
@@ -1710,18 +1784,12 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     emitter_.EmitLine("_keep.append(" + ta_var + ")");
     const std::string worker_arg = rank_expr.empty() ? "None" : rank_expr;
     std::string ccu_config;
-    const auto regs = submit ? submit->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings)
-                             : call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings);
-    if (!regs.empty()) {
-      ccu_config = ", ccu_bindings=[";
-      for (size_t index = 0; index < regs.size(); ++index) {
-        // MaterializeCcuBindings verifies dominance and device ownership;
-        INTERNAL_CHECK_SPAN(ir::IsA<ir::CcuRegistrationType>(regs[index]->GetType()), call->span_)
-            << "CCU binding must reference a HOST registration";
-        if (index) ccu_config += ", ";
-        ccu_config += GetVarName(regs[index]);
-      }
-      ccu_config += "]";
+    // SubmitToCallView carries both binding attrs through to this common dispatch path.
+    if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
+      const auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
+      ccu_config = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
+    } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
+      ccu_config = ", ccu_bindings=" + FormatCcuBindings(regs);
     }
     const std::string submit_expr = "_submit_chip(orch, callables[\"" + callee->name_ + "\"], " + ta_var +
                                     ", config, " + worker_arg + ccu_config + ")";

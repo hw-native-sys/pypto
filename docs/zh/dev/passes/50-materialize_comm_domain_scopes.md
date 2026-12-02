@@ -293,6 +293,7 @@ worker 创建时固定来源映射与文件列表，修改原来的字典或列�
 
 建域后，CCU 使用通过现有 allocation slot 解析。pass 插入
 `pld.system.register_ccu(allocation, callee=..., chip_callee=...)`，并在 HOST dispatch 上附加
-`ccu_bindings` SSA 引用。同一 worker 上，使用相同域、CHIP callable 和原生 CCU 模块的调用复用注册句柄。
+注册句柄的 SSA 引用。固定 worker 使用 `ccu_bindings`；rank 循环内同一提交点
+匹配多个 worker 时使用 `ccu_bindings_by_worker`。同一 worker 上，使用相同域、CHIP callable 和原生 CCU 模块的调用复用注册句柄。
 注册携带 dispatch 的 device，返回本地 handle。注册先于首次任务提交。保留的 rank 循环在提交处选择
-对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时支持范围见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时注册和提交流程见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
