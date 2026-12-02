@@ -1293,7 +1293,8 @@ class TestL3UrmaAsync:
             )
 
     @pytest.mark.parametrize("tile_size", [4096, 32768], ids=["stock", "8x"])
-    def test_put_barrier_stress(self, test_config, device_ids, monkeypatch, tile_size):
+    @pytest.mark.parametrize("source", ["registered", "plain"])
+    def test_put_barrier_stress(self, test_config, device_ids, monkeypatch, tile_size, source):
         """Store a fresh payload and submit Gather PUT in the same kernel.
 
         Both tile sizes must observe the new payload in every round. Override
@@ -1310,7 +1311,7 @@ class TestL3UrmaAsync:
         inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE).share_memory_()
         scratch = torch.full_like(inputs, -17).share_memory_()
         outputs = torch.zeros_like(inputs).share_memory_()
-        compiled = _build_local_async("gather_put_registered_dst").compile(
+        compiled = _build_local_async(f"gather_put_{source}_src").compile(
             inputs,
             scratch,
             outputs,
@@ -1960,7 +1961,8 @@ def _build_local_async(case: str):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
     scatter_into_scratch = case == "scatter_get_plain_dst"
-    gather = case == "gather_put_registered_dst"
+    gather_from_scratch = case == "gather_put_plain_src"
+    gather = gather_from_scratch or case == "gather_put_registered_src"
     window_rows = 2 if registered_dst or gather else 1
     readback_row = window_rows - 1
 
@@ -2042,6 +2044,22 @@ def _build_local_async(case: str):
         return data
 
     @pl.jit.incore
+    def gather_put_from_scratch(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        ctx = pld.get_comm_ctx(data)
+        session = pld.system.make_session(ctx)
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
+        peer = 1 - pld.rank(ctx)
+        src = pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], scratch)
+        _, event = pld.tile.put_async(dst, peer, src, session)
+        pld.system.defer_wait_event(event, session)
+        return data
+
+    @pl.jit.incore
     def readback(
         data: pl.Tensor[[window_rows, SIZE], pl.FP32],
         done: pld.DistributedTensor[[2, 1], pl.INT32],
@@ -2106,7 +2124,10 @@ def _build_local_async(case: str):
         # Seed a distinct payload so a stale read fails the correctness check.
         initialized = fill(scratch, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = gather_put_local(inp, initialized, ready_signal)
+        if gather_from_scratch:
+            transferred = gather_put_from_scratch(inp, scratch, initialized, ready_signal)
+        else:
+            transferred = gather_put_local(inp, initialized, ready_signal)
         done_signal = rendezvous(transferred, done)
         return readback(transferred, done_signal, out)
 
@@ -2115,7 +2136,8 @@ def _build_local_async(case: str):
         "get_plain_dst": chip_get,
         "scatter_get_registered_dst": chip_scatter_get,
         "scatter_get_plain_dst": chip_get,
-        "gather_put_registered_dst": chip_gather_put,
+        "gather_put_registered_src": chip_gather_put,
+        "gather_put_plain_src": chip_gather_put,
     }[case]
 
     @pl.jit.host
@@ -2145,7 +2167,7 @@ def _build_local_async(case: str):
         "get_plain_dst",
         "scatter_get_registered_dst",
         "scatter_get_plain_dst",
-        "gather_put_registered_dst",
+        "gather_put_registered_src",
     ],
 )
 def test_plain_local_async_endpoint(test_config, device_ids, case):

@@ -28,7 +28,7 @@ def put_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Sp
     Args:
         dst: Window-bound destination on the remote rank.
         peer: Rank receiving the transfer.
-        src: Local window-bound GM source in the destination domain with the same shape and dtype.
+        src: Local GM source with the same shape and dtype as dst.
         session: AIV-local URMA session created by pld.system.make_session.
         span: Source location for the call. Captured from the caller when omitted.
 

@@ -3464,12 +3464,14 @@ def test_tile_put_async_requires_distributed_destination():
         )
 
 
-def test_tile_put_async_requires_distributed_source():
+def test_tile_put_async_accepts_ordinary_gm_source():
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
     src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
-    with pytest.raises(ValueError, match="src must be a window-bound DistributedTensor"):
-        dist_tile_ops.put_async(dst, 1, src, _make_session(span), span=span)
+    call = dist_tile_ops.put_async(dst, 1, src, _make_session(span), span=span)
+    assert call.args[2] is src
+    assert isinstance(call.type, ir.TupleType)
+    assert call.type.types[0] == dst.type
 
 
 def test_tile_put_async_rejects_dtype_mismatch():

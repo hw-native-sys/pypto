@@ -83,14 +83,21 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   }
   std::string bytes = GetOrEmitConstant(fixed_bytes, DataType::INT64);
   for (const auto& dim : dynamic_dims) {
-    // Saturate each factor before multiplying. An oversized dynamic request
-    // must reach the helper's range diagnostic even when the product would wrap.
-    auto limit = GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
     auto extent = EmitCastToI64(dim, GetExprAsCode(dim));
-    auto factor = NewTemp(), partial = NewTemp(), product = NewTemp();
-    Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
-    Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
-    Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
+    auto product = NewTemp();
+    if (is_put) {
+      // Gather PUT validates fixed extents at compile time and forwards dynamic
+      // sizes to Simpler, which owns the runtime request-capacity contract.
+      Emit(product + " = arith.muli " + bytes + ", " + extent + " : i64");
+    } else {
+      // Scatter GET retains its saturating length so its adapter can report an
+      // oversized dynamic request without allowing the byte count to wrap.
+      auto limit = GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
+      auto factor = NewTemp(), partial = NewTemp();
+      Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
+      Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+      Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
+    }
     bytes = product;
   }
 
@@ -126,6 +133,12 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // fail downstream in PTOAS as an unrelated parse error.
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
+  if (is_put && !ir::IsA<ir::DistributedTensorType>(src->GetType())) {
+    // InsertCommFence publishes stores into windows. An ordinary source may
+    // have been written in this kernel, so publish local GM before URMA reads it.
+    Emit("pto.cmo.cacheinvalid all #pto.address_space<gm>");
+    Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
+  }
   Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " +
        GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " +
        GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");

@@ -2692,6 +2692,9 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     assert "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
     assert "PyptoGatherDescriptors" in adapter
     assert "UrmaTput(&desc.destination, 1, &desc.source, 1)" in adapter
+    assert "comm->winSize" not in adapter
+    assert "nbytes <= 0" not in adapter
+    assert "static_cast<uint64_t>(peer) >= comm->rankNum" in adapter
     # No pipe_barrier(PIPE_ALL) before the descriptor publish; see
     # pypto_urma_gather_put's own comment and test_put_barrier_stress.
     assert "pipe_barrier(PIPE_ALL);" not in adapter
@@ -2718,6 +2721,30 @@ def test_urma_gather_put_orders_producer_store_before_submission():
     submit = mlir.index("func.call @pypto_urma_gather_put_f32", store)
     producer_release = mlir[store:submit]
     assert producer_release.index("pto.cmo.cacheinvalid") < producer_release.index(
+        "pto.fence.barrier_all #pto.fence_scope<gm>"
+    ), mlir
+
+
+def test_urma_gather_put_publishes_plain_gm_source_before_submission():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            src: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[1, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    store = mlir.index("pto.tstore")
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32", store)
+    producer_release = mlir[store:submit]
+    assert producer_release.index("pto.cmo.cacheinvalid all #pto.address_space<gm>") < producer_release.index(
         "pto.fence.barrier_all #pto.fence_scope<gm>"
     ), mlir
 
@@ -2760,6 +2787,26 @@ def test_urma_gather_put_single_segment_byte_limit(elements):
     else:
         with pytest.raises(ValueError, match="1 byte through 256 MiB"):
             _generate_mlir_a5(P)
+
+
+def test_urma_gather_put_dynamic_size_is_forwarded_without_saturation():
+    n = pl.dynamic("GATHER_PUT_DYNAMIC_SIZE")
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pld.DistributedTensor[[n], pl.FP32],
+            src: pl.Tensor[[n], pl.FP32],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+
+    mlir = _generate_mlir_a5(P)
+    assert "arith.muli" in mlir
+    assert "arith.minui" not in mlir
 
 
 def test_urma_gather_put_wait_event_has_no_backend_lowering():

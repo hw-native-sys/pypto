@@ -42,24 +42,24 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
 
 
 def put_async(
-    dst: DistributedTensor, peer: IntLike, src: DistributedTensor, session: AsyncSession
+    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Submit a single-peer PUT from a dense local GM view to a remote window.
 
-    PyPTO requires dst and src to be window-bound in the same communication domain.
+    src may be ordinary device GM or a window in the destination domain.
     The session is created from the destination window's communication context.
 
     Args:
         dst: Window-bound destination on the remote rank.
         peer: Rank receiving the transfer.
-        src: Local window-bound GM source with the same shape and dtype as dst.
+        src: Local GM source with the same shape and dtype as dst.
         session: AIV-local URMA session created by pld.system.make_session.
 
     Returns:
         The destination alias and its completion event. Pass the event to wait_event or defer_wait_event.
     """
-    dst_expr, src_expr = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst, src=src)
-    call = _ir_tile.put_async(dst_expr, _unwrap(peer), src_expr, _unwrap(session))
+    (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
+    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))
     return _wrap_async_transfer_result(dst, call)
 
 
