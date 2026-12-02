@@ -1067,7 +1067,8 @@ class RegionAllocationChecker : public IRVisitor {
     for (const auto& extent : tensor->shape_) {
       CHECK_SPAN(IsLiteralScalarExpr(extent), op->span_)
           << "Graph function '" << func_->name_
-          << "' allocates a tensor whose shape is not a compile-time constant. Recording copies the "
+          << "' allocates a tensor whose shape is not a compile-time constant or a closed resource-width "
+             "expression. Recording copies the "
              "shape into the node and derives the buffer's address from it, and replay never re-runs "
              "the body — so a later call with a different extent would reuse the first call's "
              "buffer. Allocate it in the caller and pass it in as a pl.InOut parameter.";
@@ -1094,9 +1095,7 @@ class RegionAllocationChecker : public IRVisitor {
 class LaunchSpecChecker : public IRVisitor {
  public:
   LaunchSpecChecker(FunctionPtr func, ProgramPtr program)
-      : func_(std::move(func)), program_(std::move(program)), invariant_(func_) {
-    invariant_.Collect(func_->body_);
-  }
+      : func_(std::move(func)), program_(std::move(program)) {}
 
  protected:
   void VisitExpr_(const CallPtr& op) override {
@@ -1122,24 +1121,23 @@ class LaunchSpecChecker : public IRVisitor {
     return program_->GetFunction(gvar->name_);
   }
 
-  [[nodiscard]] bool IsResourceCountWidth(const ExprPtr& core_num, const FunctionPtr& callee) const {
-    return invariant_.IsResourceCount(core_num) || resource_counts_.Resolve(core_num, callee) != nullptr;
-  }
-
   void Check(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) const {
-    if (!core_num || IsLiteralScalarExpr(core_num) || IsResourceCountWidth(core_num, callee)) return;
+    if (!core_num || IsLiteralScalarExpr(core_num) || resource_counts_.Resolve(core_num, func_, callee)) {
+      return;
+    }
     CHECK_SPAN(false, span)
         << "Graph function '" << func_->name_
-        << "' launches a task whose core_num is not a compile-time constant. Recording copies the "
+        << "' launches a task whose core_num is not a compile-time constant or a closed resource-width "
+           "expression. Recording copies the "
            "launch spec into the node and replay restores it unchanged — only boundary tensors and "
            "scalars are patched — so the first call's block count would be replayed for every later "
-           "call, leaving the rest of the work unexecuted. Use a constant core_num inside the Graph, "
+           "call, leaving the rest of the work unexecuted. Compute core_num from literals and run-local "
+           "resource counts, "
            "or move the launch to the call site.";
   }
 
   FunctionPtr func_;
   ProgramPtr program_;
-  graph_replay::ReplayInvariantSet invariant_;
   graph_replay::ResourceCountResolver resource_counts_;
 };
 

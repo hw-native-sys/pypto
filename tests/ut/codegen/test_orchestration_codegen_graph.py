@@ -1084,7 +1084,10 @@ class P:
     ("record_graph", "width_kind"),
     [
         (False, "literal"),
-        *[(True, kind) for kind in ("literal", "cluster", "cluster-alias", "aiv", "aiv-alias")],
+        *[
+            (True, kind)
+            for kind in ("literal", "cluster", "cluster-alias", "aiv", "aiv-alias", "aiv-capped-alias")
+        ],
     ],
 )
 @pytest.mark.parametrize("manual", [False, True], ids=["spmd-scope", "manual-submit"])
@@ -1116,6 +1119,8 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
         query = "available_cluster_count" if width_kind.startswith("cluster") else "available_aiv_count"
         width = f"pl.system.{query}()"
         runtime_query = f"rt_{query}()"
+        if width_kind == "aiv-capped-alias":
+            width = f"pl.min(20, {width})"
         if width_kind.endswith("-alias"):
             resource = f"        width = {width}\n        alias = width\n"
             width = "alias"
@@ -1222,7 +1227,17 @@ class PipeCapacities:
             # Hoisting must emit a query, never the Graph-local alias. The C++
             # integration check below independently catches leaked identifiers.
             assert runtime_query in expression, expression
-            expression = expression.replace(runtime_query, str(core_num))
+            if width_kind == "aiv-capped-alias":
+                # Flattening can bind the cohort in the Graph body. At the outer
+                # allocation the entire capped expression must be self-contained.
+                query = re.escape(runtime_query)
+                value = rf"(?:static_cast<\w+>\({query}\)|{query})"
+                bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
+                assert re.search(bounded, expression), expression
+                assert "std::min<" in body and "20" in body, body
+                expression = re.sub(bounded, str(core_num), expression)
+            else:
+                expression = expression.replace(runtime_query, str(core_num))
         factors = expression.replace("(", "").replace(")", "").split("*")
         assert all(factor.isdigit() for factor in factors), expression
         capacity = 1

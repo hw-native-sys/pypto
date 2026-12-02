@@ -437,12 +437,29 @@ class TestLaunchSpec:
     call — the rest of the blocks are never scheduled, with no diagnostic.
     """
 
-    @pytest.mark.parametrize("query", ["available_cluster_count", "available_aiv_count"])
+    @pytest.mark.parametrize(
+        "width",
+        [
+            "pl.system.available_cluster_count()",
+            "pl.system.available_aiv_count()",
+            "pl.min(20, pl.system.available_cluster_count())",
+            "pl.cast(pl.max(1, pl.min(50, pl.system.available_aiv_count())), pl.INT32)",
+            "pl.min(50, 2 * pl.system.available_cluster_count())",
+        ],
+    )
     @pytest.mark.parametrize("bind_width", [False, True])
-    def test_run_local_resource_query_width_is_accepted(self, query, bind_width):
+    def test_run_local_resource_query_width_is_accepted(self, width, bind_width):
         """A run's resource cohort remains fixed while its Graph Definition lives."""
-        width = f"pl.system.{query}()"
-        binding = f"blocks = {width}\n                alias = blocks" if bind_width else ""
+        binding = ""
+        if bind_width:
+            query = next(
+                q
+                for q in ("pl.system.available_cluster_count()", "pl.system.available_aiv_count()")
+                if q in width
+            )
+            binding = "\n                ".join(
+                [f"cohort = {query}", f"blocks = {width.replace(query, 'cohort')}", "alias = blocks"]
+            )
         launch = "alias" if bind_width else width
         before = pl.parse(f"""
 import pypto.language as pl
@@ -476,7 +493,8 @@ class Before:
         diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
         assert not [d for d in diagnostics if d.rule_name == "GraphBoundaryLegalized"]
 
-    def test_core_num_from_a_boundary_scalar_is_rejected(self):
+    @pytest.mark.parametrize("cap_by_cohort", [False, True])
+    def test_core_num_from_a_boundary_scalar_is_rejected(self, cap_by_cohort):
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
@@ -497,7 +515,12 @@ class Before:
                 blocks: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 with pl.manual_scope():
-                    c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
+                    if cap_by_cohort:
+                        c, _ = pl.spmd_submit(
+                            self.kernel, a, c, core_num=pl.min(blocks, pl.system.available_cluster_count())
+                        )
+                    else:
+                        c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
                 return c
 
             @pl.function(type=pl.FunctionType.Orchestration)

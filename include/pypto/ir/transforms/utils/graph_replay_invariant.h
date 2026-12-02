@@ -103,10 +103,6 @@ class ReplayInvariantSet {
   /// True when @p expr evaluates to the same value on every replay.
   [[nodiscard]] bool IsInvariant(const ExprPtr& expr) const;
 
-  /// A local resource query or its simple SSA alias, excluding boundary inputs
-  /// and arithmetic. Launch specifications use this narrower invariant proof.
-  [[nodiscard]] bool IsResourceCount(const ExprPtr& expr) const;
-
   /// True for `tensor.dim` of a boundary tensor or a proven metadata-only
   /// view of one, with a literal axis.
   ///
@@ -141,17 +137,17 @@ class ReplayInvariantSet {
   std::unordered_map<const Var*, std::vector<Proof>> fixed_local_axes_;
   std::unordered_map<const Var*, Roots> boundary_tensors_;
   std::unordered_map<const Var*, Roots> invariant_;
-  std::unordered_set<const Var*> resource_counts_;
 };
 
-/// Resolve resource-width aliases to their defining query, safe to emit at
-/// another allocation site. Cache each unchanged function's SSA definitions
-/// once; boundary scalars and arithmetic expressions never qualify.
+/// Resolve closed integer arithmetic on literals and run-local resource queries.
+/// The result can be emitted at another allocation site. Index SSA bindings once per function.
 class ResourceCountResolver {
  public:
-  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& func) const;
+  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller,
+                                const FunctionPtr& callee) const;
 
  private:
+  [[nodiscard]] ExprPtr ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
   mutable std::unordered_map<const Function*, std::unordered_map<const Var*, ExprPtr>> queries_;
 };
 

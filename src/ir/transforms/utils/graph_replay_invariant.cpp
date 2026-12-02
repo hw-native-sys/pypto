@@ -94,32 +94,71 @@ bool IsResourceCountQuery(const CallPtr& call) {
          (IsOp(call, "system.available_cluster_count") || IsOp(call, "system.available_aiv_count"));
 }
 
-ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& func) const {
-  if (IsResourceCountQuery(As<Call>(expr))) return expr;
-  auto var = AsVarLike(expr);
-  if (!var || !func || !func->body_) return nullptr;
+namespace {
+
+using WidthBindings = std::unordered_map<const Var*, ExprPtr>;
+
+// Only arithmetic that Host orchestration can emit may be frozen. Collect the
+// SSA replacements used by this expression, not every width in the function.
+bool CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings, WidthBindings& used) {
+  if (As<ConstInt>(expr) || IsResourceCountQuery(As<Call>(expr))) return true;
+  if (auto var = AsVarLike(expr)) {
+    auto it = bindings.find(var.get());
+    if (it == bindings.end()) return false;
+    used.emplace(*it);
+    return true;
+  }
+  auto type = As<ScalarType>(expr->GetType());
+  if (!type || !(type->dtype_.IsInt() || type->dtype_ == DataType::INDEX)) return false;
+  if (As<Add>(expr) || As<Sub>(expr) || As<Mul>(expr) || As<FloorDiv>(expr) || As<FloorMod>(expr) ||
+      As<Min>(expr) || As<Max>(expr)) {
+    auto binary = As<BinaryExpr>(expr);
+    return CollectWidthOperands(binary->left_, bindings, used) &&
+           CollectWidthOperands(binary->right_, bindings, used);
+  }
+  if (As<Cast>(expr) || As<Neg>(expr)) {
+    return CollectWidthOperands(As<UnaryExpr>(expr)->operand_, bindings, used);
+  }
+  return false;
+}
+
+ExprPtr ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings) {
+  WidthBindings used;
+  if (!CollectWidthOperands(expr, bindings, used)) return nullptr;
+  return used.empty() ? expr : transform_utils::Substitute(expr, used);
+}
+
+}  // namespace
+
+ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,
+                                       const FunctionPtr& callee) const {
+  // An outlined launch wrapper can own the SSA binding instead of the caller.
+  auto width = ResolveIn(expr, caller);
+  return width ? width : ResolveIn(expr, callee);
+}
+
+ExprPtr ResourceCountResolver::ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const {
+  if (!expr) return nullptr;
+  if (IsResourceCountQuery(As<Call>(expr)) || As<ConstInt>(expr)) return expr;
+  if (!func || !func->body_) return nullptr;
   auto found = queries_.find(func.get());
   if (found == queries_.end()) {
     class Collector : public IRVisitor {
      public:
-      std::unordered_map<const Var*, ExprPtr> queries;
+      WidthBindings widths;
 
      protected:
       void VisitStmt_(const AssignStmtPtr& op) override {
-        if (auto query = As<Call>(op->value_); IsResourceCountQuery(query)) {
-          queries.emplace(op->var_.get(), query);
-        } else if (auto source = AsVarLike(op->value_)) {
-          auto it = queries.find(source.get());
-          if (it != queries.end()) queries.emplace(op->var_.get(), it->second);
+        if (auto closed = ExpandWidth(op->value_, widths)) {
+          widths.emplace(op->var_.get(), std::move(closed));
         }
         IRVisitor::VisitStmt_(op);
       }
     } collector;
     collector.VisitStmt(func->body_);
-    found = queries_.emplace(func.get(), std::move(collector.queries)).first;
+    found = queries_.emplace(func.get(), std::move(collector.widths)).first;
   }
-  auto query = found->second.find(var.get());
-  return query != found->second.end() ? query->second : nullptr;
+  return ExpandWidth(expr, found->second);
 }
 
 ReplayInvariantSet::ReplayInvariantSet(const FunctionPtr& graph_func,
@@ -292,7 +331,6 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
       owner_->TrackTensorAlias(op);
       auto var = AsVarLike(op->var_);
       if (!var || As<ScalarType>(var->GetType()) == nullptr) return;
-      if (owner_->IsResourceCount(op->value_)) owner_->resource_counts_.insert(var.get());
       if (auto proof = owner_->ProveExpr(op->value_)) {
         owner_->invariant_.try_emplace(var.get(), std::move(*proof));
       }
@@ -435,11 +473,6 @@ ReplayInvariantSet::Proof ReplayInvariantSet::ProveDimRead(const CallPtr& call) 
 }
 
 bool ReplayInvariantSet::IsInvariant(const ExprPtr& expr) const { return ProveExpr(expr).has_value(); }
-
-bool ReplayInvariantSet::IsResourceCount(const ExprPtr& expr) const {
-  if (auto var = AsVarLike(expr)) return resource_counts_.count(var.get()) != 0;
-  return IsResourceCountQuery(As<Call>(expr));
-}
 
 ReplayInvariantSet::Proof ReplayInvariantSet::ProveExpr(const ExprPtr& expr) const {
   if (!expr) return std::nullopt;

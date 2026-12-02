@@ -39,6 +39,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -208,6 +209,9 @@ std::string OrchestrationStmtCodegen::GenerateExprString(const ExprPtr& expr) co
     graph_scalar_value_reads_.insert(slot);
     return "from_u64<" + scalar_type->dtype_.ToCTypeString() + ">(_pypto_graph_config.scalar_" +
            std::to_string(slot) + ")";
+  }
+  if (auto call = As<Call>(expr); graph_replay::IsResourceCountQuery(call)) {
+    return RenderAvailableCoreCount(call);
   }
   // Tensor extents can retain nested dim calls after tile-to-buffer lowering.
   // Use the same physical-shape semantics as the standalone tensor.dim emitter.

@@ -87,7 +87,9 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/spmd_launch_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -104,7 +106,7 @@ struct HardSyncall {
 // literal; the two query kinds name a `pl.system.available_*_count()` call,
 // which resolves on device to that core type's own count and therefore fills
 // it by construction; `Unknown` is anything else and is left unchecked.
-enum class LaunchWidthKind { Const, ClusterCount, AivCount, Unknown };
+enum class LaunchWidthKind { Const, ClusterCount, AivCount, ResourceExpression, Unknown };
 
 struct LaunchWidth {
   LaunchWidthKind kind = LaunchWidthKind::Unknown;
@@ -200,6 +202,11 @@ std::string WrongQueryMessage(const std::string& detail, LaunchWidthKind used, L
 std::optional<std::string> OccupancyGateMessage(const LaunchWidth& width, LaunchWidthKind matching_query,
                                                 int64_t required, bool sync_start, const std::string& detail,
                                                 const std::string& requirement) {
+  if (width.kind == LaunchWidthKind::ResourceExpression) {
+    return "hard pl.system.syncall" + detail + " requires the SPMD launch to " + requirement +
+           "; a computed resource width does not guarantee full occupancy. Use " + QueryName(matching_query) +
+           " or a soft barrier.";
+  }
   if (width.kind == LaunchWidthKind::Const) {
     if (width.value != required) return OccupancyMessage(detail, width.value, requirement);
   } else if (width.kind != matching_query) {
@@ -251,10 +258,28 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
       if (fn && fn->body_) query_defs.VisitStmt(fn->body_);
     }
 
+    graph_replay::ResourceCountResolver widths;
     SyncallCache syncall_cache;
     ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
-      CheckLaunchSite(site.core_num, site.sync_start, site.kernels, total_vector, total_cube, program,
-                      query_defs, &syncall_cache, diagnostics);
+      auto width = ClassifyWidth(site.core_num, query_defs);
+      // Graph recording also accepts computed cohort widths. Freezing a width does
+      // not prove that a hard barrier has all participants on this device.
+      if (width.kind == LaunchWidthKind::Unknown && site.caller->func_type_ == FunctionType::Graph) {
+        auto closed = widths.Resolve(site.core_num, site.caller, site.launch_wrapper);
+        if (closed) {
+          width.kind = QueryKindOf(As<Call>(closed));
+          if (width.kind == LaunchWidthKind::Unknown) {
+            auto constant = transform_utils::EvalConstInt(closed);
+            width = constant ? LaunchWidth{LaunchWidthKind::Const, *constant}
+                             : LaunchWidth{LaunchWidthKind::ResourceExpression, 0};
+          }
+        }
+      }
+      if (width.kind == LaunchWidthKind::Unknown) return;
+      for (const auto& callee : site.kernels) {
+        CheckLaunchedKernel(callee, width, site.sync_start, total_vector, total_cube, program, &syncall_cache,
+                            diagnostics);
+      }
     });
   }
 
@@ -273,19 +298,6 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
       if (it != query_defs.var_to_query.end()) return {it->second, 0};
     }
     return {LaunchWidthKind::Unknown, 0};
-  }
-
-  static void CheckLaunchSite(const ExprPtr& core_num_expr, bool sync_start,
-                              const std::vector<FunctionPtr>& callees, int total_vector, int total_cube,
-                              const ProgramPtr& program, const LaunchQueryDefCollector& query_defs,
-                              SyncallCache* syncalls, std::vector<Diagnostic>& diagnostics) {
-    if (!core_num_expr) return;
-    const LaunchWidth width = ClassifyWidth(core_num_expr, query_defs);
-    if (width.kind == LaunchWidthKind::Unknown) return;  // opaque launch count — cannot check statically
-    for (const auto& callee : callees) {
-      CheckLaunchedKernel(callee, width, sync_start, total_vector, total_cube, program, syncalls,
-                          diagnostics);
-    }
   }
 
   static void CheckLaunchedKernel(const FunctionPtr& kernel, const LaunchWidth& width, bool sync_start,

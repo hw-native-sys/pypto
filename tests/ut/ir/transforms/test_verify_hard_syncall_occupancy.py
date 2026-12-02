@@ -29,6 +29,7 @@ import pypto.language as pl
 import pytest
 from pypto import backend
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.pypto_core import passes
 
 TR = TC = 128
 
@@ -786,6 +787,28 @@ class TestHardSyncallOccupancy:
         """pl.cluster()-nested pl.spmd(48) at full occupancy but without sync_start is rejected."""
         with pytest.raises(pypto.Error, match="sync_start=True"):
             _run(_cluster_spmd_program_no_sync(48))
+
+    def test_capped_resource_width_does_not_prove_full_occupancy(self):
+        @pl.program
+        class Capped:
+            @pl.function(type=pl.FunctionType.AIV)
+            def barrier(self, out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                return out
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(self, out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+                with pl.manual_scope():
+                    blocks = pl.min(20, pl.system.available_aiv_count())
+                    out, _ = pl.spmd_submit(self.barrier, out, core_num=blocks, sync_start=True)
+                return out
+
+        backend.reset_for_testing()
+        backend.set_backend_type(backend.BackendType.Ascend910)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.HardSyncallOccupancyValid)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, Capped)
+        assert any("full occupancy" in d.message for d in diagnostics)
 
     def test_aiv_query_width_accepted(self):
         """A launch sized by available_aiv_count() fills the AIVs by construction."""
