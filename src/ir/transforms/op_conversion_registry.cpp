@@ -107,13 +107,16 @@ ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
     return ConversionResult{reg.Create("tile.mul", args, kwargs, span)};
   }
 
-  // An expand instruction repeats one physical row or column. Both operands
-  // must already agree on the other axis (in particular, exclude outer products).
+  // A native column operand can have extra physical rows for block alignment.
+  // Row expansion reads the matrix's valid rows.
   std::optional<size_t> broadcast_axis;
   if (lhs->shape_.size() == 2 && rhs->shape_.size() == 2) {
     for (size_t axis = 0; axis < 2; ++axis) {
-      if (DimensionsEqual(lhs->shape_[1 - axis], rhs->shape_[1 - axis]) &&
-          (IsConstOne(lhs->shape_[axis]) || IsConstOne(rhs->shape_[axis]))) {
+      const bool same_extent =
+          DimensionsEqual(lhs->shape_[1 - axis], rhs->shape_[1 - axis]) ||
+          (axis == 1 &&
+           ProveValidExtentEqual(GetValidShape(lhs)[0], GetValidShape(rhs)[0]) == ProofResult::kTrue);
+      if (same_extent && IsConstOne(lhs->shape_[axis]) != IsConstOne(rhs->shape_[axis])) {
         broadcast_axis = axis;
         break;
       }

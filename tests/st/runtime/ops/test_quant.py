@@ -117,6 +117,20 @@ def _quant_strided_gm_column(
 
 
 @pl.jit
+def _quant_and_mul_padded_column(
+    src: pl.Tensor[[5, 64], pl.FP32],
+    table: pl.Tensor[[5, 8], pl.FP32],
+    codes: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+    product: pl.Out[pl.Tensor[[5, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scale = pl.slice(table, [5, 1], [0, 1])
+        codes = pl.assemble(codes, pl.quant(src, scale), [0, 0])
+        product = pl.assemble(product, pl.mul(src, scale), [0, 0])
+    return codes, product
+
+
+@pl.jit
 def _computed_row_coefficients(
     src: pl.Tensor[[16, 64], pl.FP32],
     padded: pl.Tensor[[16, 8], pl.FP32],
@@ -307,6 +321,20 @@ def _quant_cases():
         golden=lambda t: {
             "out": (t["src"] * (2.0 * t["table"][:, 1:2])).round().clamp(-128, 127).to(torch.int8),
             "summed": t["src"] + t["table"][:, 1:2],
+        },
+        rtol=0,
+        atol=0,
+    )
+    yield st.case(
+        _quant_and_mul_padded_column,
+        src[:5].clone(),
+        padded[:5].clone(),
+        torch.empty_like(src[:5], dtype=torch.int8),
+        torch.empty_like(src[:5]),
+        name="quant_and_mul_padded_column",
+        golden=lambda t: {
+            "codes": (t["src"] * t["table"][:, 1:2]).round().clamp(-128, 127).to(torch.int8),
+            "product": t["src"] * t["table"][:, 1:2],
         },
         rtol=0,
         atol=0,
