@@ -63,6 +63,12 @@ AscendL0CostModel Make950CostModel() {
 
 }  // namespace
 
+bool AscendL0Spec::SupportsMatToBiasMove(const DataType& source_dtype, const DataType& bias_dtype) const {
+  return (source_dtype == DataType::INT32 && bias_dtype == DataType::INT32) ||
+         (bias_dtype == DataType::FP32 && (source_dtype == DataType::FP32 || source_dtype == DataType::FP16 ||
+                                           (supports_bf16_mat_to_bias && source_dtype == DataType::BF16)));
+}
+
 int AscendL0Spec::GetL0cMAlignment(const DataType& accumulator_dtype) const {
   return accumulator_dtype == DataType::INT32 ? int32_l0c_m_alignment : fractal_alignment;
 }
@@ -73,6 +79,8 @@ const AscendL0Spec& GetAscend910L0Spec() {
       /*int32_l0c_m_alignment=*/32,
       /*min_l0_tile_dim=*/16,
       /*requires_low_precision_mat_scratch=*/true,
+      /*acc_to_nz_gm_store_max_cols=*/(1 << 12) - 1,
+      /*supports_bf16_mat_to_bias=*/false,
       /*cost_model=*/
       {
           /*bw_l0a=*/129.7,
@@ -96,6 +104,8 @@ const AscendL0Spec& GetAscend950L0Spec() {
       /*int32_l0c_m_alignment=*/16,
       /*min_l0_tile_dim=*/16,
       /*requires_low_precision_mat_scratch=*/false,
+      /*acc_to_nz_gm_store_max_cols=*/0,
+      /*supports_bf16_mat_to_bias=*/true,
       /*cost_model=*/Make950CostModel(),
   };
   return spec;

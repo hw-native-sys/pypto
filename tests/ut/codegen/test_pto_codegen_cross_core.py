@@ -1167,7 +1167,7 @@ class TestCrossCoreTpushTpopCodegen:
         to the box shape; consumer-side localisation through
         LocalizeValidDimForSplit clamps the logical valid_shape back to
         the truthful per-subblock extent. See
-        src/backend/common/pto_ops_common.cpp::EmitSplitTpushTransportValidShape.
+        src/backend/ascend/pto_ops_crosscore.cpp::EmitTpushTransportValidShape.
         """
         transport_valid_shape = ", %c16_index, %c16_index :"
         span = ir.Span.unknown()
@@ -1295,7 +1295,7 @@ class TestCrossCoreTpushTpopCodegen:
         stays a true 0-row no-op instead of racing garbage rows into subblock
         0's slot. Genuine split==1/2 paths widen both axes; plain split==0
         without ``dual_aiv_dispatch`` emits no transport at all. See
-        src/backend/common/pto_ops_common.cpp::EmitSplitTpushTransportValidShape.
+        src/backend/ascend/pto_ops_crosscore.cpp::EmitTpushTransportValidShape.
         """
         span = ir.Span.unknown()
         memory_space = ir.MemorySpace.Vec
@@ -1422,7 +1422,7 @@ class TestCrossCoreTpushTpopCodegen:
         transport rows are statically 0, EmitSplitTpushTransportValidShape
         skips the transport entirely; only the real, non-zero-row subblock-0
         push gets it. See
-        src/backend/common/pto_ops_common.cpp::EmitSplitTpushTransportValidShape.
+        src/backend/ascend/pto_ops_crosscore.cpp::EmitTpushTransportValidShape.
         """
         span = ir.Span.unknown()
         memory_space = ir.MemorySpace.Vec

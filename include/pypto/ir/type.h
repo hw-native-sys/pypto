@@ -466,7 +466,7 @@ using MultiBufferTypePtr = std::shared_ptr<const MultiBufferType>;
  *       (NZ/ZN) layout the inner box is `M0 = 16` rows by
  *       `fractal / dtype_bytes / M0` columns, so the same byte value describes
  *       a different element geometry per dtype — see the `box_cols`
- *       computation in `src/backend/common/pto_ops_datamove.cpp`. The two
+ *       computation in `src/backend/ascend/pto_ops_datamove.cpp`. The two
  *       matmul-path values are both 16x16 boxes: `512` (Mat/Left/Right
  *       operand, 16x16 FP16) and `1024` (Acc accumulator, 16x16 FP32/INT32).
  *       MX scale tiles (LeftScale/RightScale) instead carry `kMXScaleFractal`

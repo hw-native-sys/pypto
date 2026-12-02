@@ -16,9 +16,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
-#include "pypto/backend/common/pto_ops_common.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -26,36 +26,35 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/type.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto::backend {
 namespace {
 
 // These differences are local to the select family. They are captured during
 // backend registration, rather than queried via a growing handler interface.
-enum class SelectTarget { A2A3, A5 };
 enum class SelectForm { Tile, Scalar };
 
-bool SupportsSelect(SelectTarget target, SelectForm form, DataType dtype) {
+bool SupportsSelect(AscendPtoTarget target, SelectForm form, DataType dtype) {
   if (dtype == DataType::BF16) return form == SelectForm::Tile;
-  if (dtype == DataType::INT8 || dtype == DataType::UINT8) return target == SelectTarget::A5;
+  if (dtype == DataType::INT8 || dtype == DataType::UINT8) return target == AscendPtoTarget::kA5;
   return dtype == DataType::INT16 || dtype == DataType::UINT16 || dtype == DataType::INT32 ||
          dtype == DataType::UINT32 || dtype == DataType::FP16 || dtype == DataType::FP32;
 }
 
-OpScratchPlan PlanSelectScratch(SelectTarget target, SelectForm form, const OpScratchRequest& request) {
+OpScratchPlan PlanSelectScratch(AscendPtoTarget target, SelectForm form, const OpScratchRequest& request) {
   if (request.source_dtype && !SupportsSelect(target, form, *request.source_dtype)) {
     return {OpScratchStatus::Unsupported, std::nullopt, "Select source dtype is not supported"};
   }
   if (form == SelectForm::Tile) {
-    const auto spec = target == SelectTarget::A5 ? TileScratchSpec{DataType::UINT8, 1, 32}
-                                                 : TileScratchSpec{DataType::UINT32, 1, 16};
+    const auto spec = target == AscendPtoTarget::kA5 ? TileScratchSpec{DataType::UINT8, 1, 32}
+                                                     : TileScratchSpec{DataType::UINT32, 1, 16};
     return {OpScratchStatus::Required, spec, ""};
   }
   if (!request.source_dtype) {
     return {OpScratchStatus::Unknown, std::nullopt, "TSELS source dtype is required"};
   }
-  if (target == SelectTarget::A5) {
+  if (target == AscendPtoTarget::kA5) {
     return {OpScratchStatus::Required, TileScratchSpec{DataType::UINT8, 1, 32}, ""};
   }
   if (!request.source_cols) {
@@ -67,7 +66,7 @@ OpScratchPlan PlanSelectScratch(SelectTarget target, SelectForm form, const OpSc
   return {OpScratchStatus::Required, TileScratchSpec{*request.source_dtype, 1, *request.source_cols}, ""};
 }
 
-void ValidateSels(SelectTarget target, const ir::CallPtr& op, const ir::TypePtr& result_type) {
+void ValidateSels(AscendPtoTarget target, const ir::CallPtr& op, const ir::TypePtr& result_type) {
   pto_ops_detail::CheckArity(op, "pto.tsels", 4);
   const auto mask = ir::As<ir::TileType>(op->args_[0]->GetType());
   const auto src = ir::As<ir::TileType>(op->args_[1]->GetType());
@@ -92,7 +91,7 @@ void ValidateSels(SelectTarget target, const ir::CallPtr& op, const ir::TypePtr&
   }
   CHECK_SPAN(!ir::MemRef::MayAlias(regions[0], regions[3]), op->span_)
       << "tile.sels requires mask and dst to use non-overlapping memory regions";
-  if (target == SelectTarget::A2A3) {
+  if (target == AscendPtoTarget::kA2A3) {
     for (const size_t other : {size_t{0}, size_t{1}}) {
       CHECK_SPAN(!ir::MemRef::MayAlias(regions[2], regions[other]), op->span_)
           << "tile.sels on A2/A3 requires tmp not to overlap mask or src, but tmp overlaps "
@@ -105,7 +104,7 @@ void ValidateSels(SelectTarget target, const ir::CallPtr& op, const ir::TypePtr&
   // the assembler boundary; this refactor moves the existing compiler checks.
 }
 
-void RegisterSelect(Backend& backend, SelectTarget target, SelectForm form) {
+void RegisterSelect(Backend& backend, AscendPtoTarget target, SelectForm form) {
   const bool scalar = form == SelectForm::Scalar;
   auto entry = backend.RegisterOp(scalar ? "tile.sels" : "tile.sel");
   entry.f_plan_scratch(
@@ -131,19 +130,7 @@ void RegisterSelect(Backend& backend, SelectTarget target, SelectForm form) {
 
 }  // namespace
 
-void RegisterSelectOps(Backend& backend, BackendType backend_type) {
-  SelectTarget target;
-  switch (backend_type) {
-    case BackendType::Ascend910:
-      target = SelectTarget::A2A3;
-      break;
-    case BackendType::Ascend950:
-      target = SelectTarget::A5;
-      break;
-    default:
-      INTERNAL_CHECK(false) << "Internal error: no select rules for backend";
-      return;
-  }
+void RegisterSelectOps(Backend& backend, AscendPtoTarget target) {
   RegisterSelect(backend, target, SelectForm::Tile);
   RegisterSelect(backend, target, SelectForm::Scalar);
 }

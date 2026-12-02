@@ -925,7 +925,7 @@ for the complete programming contract and examples.
 ## Shared codegen infrastructure
 
 The low-level RMA and synchronization ops lower through PTO codegen helpers in
-`src/backend/common/pto_ops_distributed.cpp` and `src/codegen/pto/pto_codegen.cpp`.
+`src/backend/ascend/pto_ops_distributed.cpp` and `src/codegen/pto/pto_codegen.cpp`.
 The reusable pieces — shared so each op's lowering carries no bespoke peer
 arithmetic — are:
 

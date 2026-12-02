@@ -25,10 +25,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
@@ -69,15 +69,13 @@ constexpr int kCastModeRound = 2;
 
 bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
 
-const backend::BackendHandler* GetActiveBackendHandler() {
-  return tile_conversion_utils::ActiveBackendHandler();
-}
-
-// A5 index-form gather needs full-tile flat indices; A2A3 keeps the legacy
-// per-row path (see RegisterGatherOps Case 1/2).
-bool IsA5TargetArch() {
-  const auto* handler = GetActiveBackendHandler();
-  return handler != nullptr && handler->GetPtoTargetArch() == "a5";
+// Without flat-index gather, lower each row separately.
+bool SupportsFlatIndexGather() {
+  const auto* ctx = PassContext::Current();
+  const auto* backend =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  return backend && backend->GetExtension<backend::AscendFlatGatherSpec>() != nullptr;
 }
 
 // Detect row-broadcast pattern: [M, N] op [M, 1] or [M, 1] op [M, N]
@@ -1949,7 +1947,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t S1 = get_const(input_shape[1], "input.shape[1]");
           int64_t K = get_const(index_shape[1], "index.shape[1]");
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             // INT16 flat-index range guard (same bound as tensor.scatter).
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
@@ -2005,7 +2003,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t I1K = I1 * K;
           int64_t I0I1 = I0 * I1;
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
               const int64_t max_rows = S2 == 0 ? kMaxFlat : kMaxFlat / S2;

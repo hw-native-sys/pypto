@@ -39,6 +39,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
 #include "pypto/codegen/gm_pipe_layout.h"
@@ -3733,22 +3734,9 @@ std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
 }
 
 std::string PTOCodegen::GetTypeString(const DataType& dtype) const {
-  const auto* handler = GetBackendHandler();
-  INTERNAL_CHECK(handler) << "PTOCodegen requires a backend handler";
-  if (!handler->SupportsIncoreDataType(dtype)) {
-    const std::string arch = handler->GetPtoTargetArch();
-    const char* dtype_kind = (dtype.GetBit() == 4) ? "The 4-bit dtype " : "The dtype ";
-    if (arch == "a2a3" && (dtype.GetBit() == 4 || dtype.IsPackedFp4())) {
-      CHECK(false) << dtype_kind << dtype.ToString()
-                   << " is not supported for end-to-end in-core codegen on backend 'a2a3'. "
-                      "A2/A3 exposes only an isolated FP16<->INT4 conversion, while direct packed "
-                      "4-bit load/store and carrier ABI are unavailable";
-    }
-    CHECK(false) << dtype_kind << dtype.ToString()
-                 << " is not supported for end-to-end in-core codegen on backend '" << arch
-                 << "'. A5 supports packed FP4E2M1X2 and FP4E1M2X2; "
-                    "INT4 / UINT4 / HF4 are rejected (see docs/en/dev/fp4.md)";
-  }
+  const auto support = backend::CheckAscendIncoreDataTypeSupport(
+      backend_->RequireExtension<backend::AscendTargetSpec>(), dtype);
+  CHECK(support.status == backend::OpSupportStatus::Supported) << support.reason;
   return DataTypeToMLIR(dtype);
 }
 

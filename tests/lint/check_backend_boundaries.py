@@ -77,22 +77,13 @@ ASCEND_IDENTIFIERS = re.compile(
     r"\b(?:AscendTargetSpec|AscendKernelAbi|Ascend910Handler|Ascend950Handler|"
     r"AscendMemorySpec|AscendL0Spec|AscendL0CostModel|AscendCrossCoreSpec|AscendSimtSpec|"
     r"AscendRegSpec|AscendUrmaSpec|AscendMxSpec|AscendBufferIrSpec|AscendLocalSoftwarePipelineSpec|"
-    r"pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
+    r"AscendCastSpec|AscendFlatGatherSpec|AscendPtoTarget|pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
 )
 
 # (Target getter comparisons, direct C++ BackendType references). A decrease
 # must tighten this baseline so the removed uses cannot be reintroduced.
 LEGACY_ARCH_BRANCH_ALLOWLIST = {
     "src/backend/common/backend.cpp": (0, 4),
-    "src/backend/common/pto_ops_cast.cpp": (1, 2),
-    "src/backend/common/pto_ops_crosscore.cpp": (2, 0),
-    "src/backend/common/pto_ops_datamove.cpp": (6, 0),
-    "src/backend/common/pto_ops_distributed.cpp": (1, 0),
-    "src/backend/common/pto_ops_elementwise.cpp": (5, 0),
-    "src/backend/common/pto_ops_memory.cpp": (2, 0),
-    "src/backend/common/pto_ops_select.cpp": (0, 2),
-    "src/ir/transforms/memory_reuse/storage.cpp": (1, 0),
-    "src/ir/transforms/op_conversion_registry.cpp": (1, 0),
 }
 
 CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tcc"}
@@ -178,7 +169,10 @@ def find_violations(root: Path) -> list[str]:
             if path.suffix not in CPP_SUFFIXES | PYTHON_SUFFIXES or not path.is_file():
                 continue
             name = path.relative_to(root).as_posix()
-            if name.startswith(ARCH_PREFIXES) or name == "python/bindings/modules/backend.cpp":
+            ascend_pto_ops = path.match("src/backend/ascend/pto_ops_*.cpp")
+            if (
+                name.startswith(ARCH_PREFIXES) and not ascend_pto_ops
+            ) or name == "python/bindings/modules/backend.cpp":
                 continue
             source = path.read_text(encoding="utf-8")
             if path.suffix in CPP_SUFFIXES:
@@ -190,7 +184,7 @@ def find_violations(root: Path) -> list[str]:
                 code = _cpp_code(source)
             else:
                 code = _python_code(source)
-            if name == BACKEND_HEADER:
+            if name in (BACKEND_HEADER, "include/pypto/backend/common/op_rules.h"):
                 for identifier in sorted(set(ASCEND_IDENTIFIERS.findall(code))):
                     violations.append(f"{name}: Rule B: Ascend-specific identifier {identifier}")
             comparisons = len(FORWARD_COMPARISON.findall(code)) + len(REVERSE_COMPARISON.findall(code))

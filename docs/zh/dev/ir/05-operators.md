@@ -226,7 +226,7 @@ Acc 箱——于是该规则用 lhs 的 1 行去比 dst 的 16 行，在任何 d
 `pto.tgemv*`。A2/A3 不会走到这条规则：`verifyGemvTileOperandsA2A3` 使用
 `verifyGemvValidShapes`，只比较 *valid* 行。
 
-因此 `EmitStaticValidGemvAccView`（`src/backend/common/pto_ops_elementwise.cpp`）
+因此 `EmitStaticValidGemvAccView`（`src/backend/ascend/pto_ops_elementwise.cpp`）
 仅在 a5 上发出一个零拷贝的 `pto.treshape`，其*结果类型*携带累加器的静态 valid 尺寸——
 与 `pto.tquant.mx` 所用的桥接相同——并让 GEMV 的 `outs()`（以及 `.acc` 的 `ins()`
 累加器）指向该视图。累加器自身的分配与下游的 `pto.tstore` 保持不变，A2/A3 发出的指令
@@ -247,7 +247,7 @@ pto-isa `npu/a5/TExtractCommon.hpp`）要求 `Cols % (512 / sizeof(dtype)) == 0`
 （`ValidateMatmulOperandDataTypes`，`src/ir/op/type_inference.cpp`）接受表中的配对
 **或**两边 dtype 相同的配对——后者保留历史上“lhs 与 rhs 相同”的契约，使那些
 PTOAS 本来就会拒绝的类型仍像以前一样下达到后端；随后矩阵乘代码生成
-（`CheckMatmulOperandArch`，`src/backend/common/pto_ops_elementwise.cpp`）在 PTOAS
+（`CheckMatmulOperandArch`，`src/backend/ascend/pto_ops_elementwise.cpp`）在 PTOAS
 之前拒绝当前目标不具备的表内配对（`a2a3` 上的 FP8 或 HF8 操作数），表外配对保持原样
 交给 PTOAS。
 

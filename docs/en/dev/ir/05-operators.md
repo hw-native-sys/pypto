@@ -242,7 +242,7 @@ rows 1 against dst rows 16 and rejected every `pto.tgemv*` for a5, at every
 dtype. A2/A3 never reaches that rule: `verifyGemvTileOperandsA2A3` uses
 `verifyGemvValidShapes`, which compares *valid* rows only.
 
-`EmitStaticValidGemvAccView` (`src/backend/common/pto_ops_elementwise.cpp`)
+`EmitStaticValidGemvAccView` (`src/backend/ascend/pto_ops_elementwise.cpp`)
 therefore emits, on a5 only, a zero-copy `pto.treshape` whose *result type*
 carries the accumulator's static valid extents — the same bridge `pto.tquant.mx`
 uses — and points the GEMV's `outs()` (and, for `.acc`, its `ins()` accumulator)
@@ -267,7 +267,7 @@ compilation target while type deduction does not see one. Type deduction
 that is in the table **or** whose operands share one dtype — the second arm
 preserves the historical "identical lhs and rhs" contract, so dtypes PTOAS would
 reject anyway still reach the backend as they always have. Matmul codegen
-(`CheckMatmulOperandArch`, `src/backend/common/pto_ops_elementwise.cpp`) then
+(`CheckMatmulOperandArch`, `src/backend/ascend/pto_ops_elementwise.cpp`) then
 rejects a table pair the configured target lacks (an FP8 or HF8 operand on
 `a2a3`) before PTOAS sees it; pairs outside the table are left to PTOAS, unchanged.
 

@@ -15,11 +15,10 @@
  *
  * Converts (src, dst) pairs that the active pto.tcvt profile cannot emit as a
  * single instruction into a shortest sequence of native casts. Path search is
- * BFS over the native-conversion table the active BackendHandler supplies via
- * GetTcvtAdjacency(), so this pass holds no per-architecture knowledge of its
- * own for the cast graph. Typical outcome for A5 INT32→FP16 is INT32→FP32→FP16
- * — same byte-width to float, then resize — which adds no precision loss beyond
- * the final narrow.
+ * BFS over the native conversions in the active backend's AscendCastSpec, so this pass holds no
+ * per-architecture knowledge of its own for the cast graph. Typical outcome for A5 INT32→FP16 is
+ * INT32→FP32→FP16 — same byte-width to float, then resize — which adds no precision loss beyond the final
+ * narrow.
  *
  * Scratch required by the final native hops is materialized immediately before
  * MemRef initialization, after this pass has finished constructing the chain.
@@ -38,9 +37,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cast_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -77,10 +77,9 @@ void AddEdge(AdjList& adj, DataType from, DataType to) {
 }
 
 // Build the BFS graph from the backend's native `pto.tcvt` pair list. The table
-// itself lives on the BackendHandler (see pass-context-config.md: passes never
-// branch on the backend), so a new architecture ships its own table and this
-// pass needs no change.
-AdjList BuildAdj(const backend::TcvtAdjacency& table) {
+// belongs to the target's AscendCastSpec, so every legalizer uses the same
+// instruction edges as the backend's compatibility handler.
+AdjList BuildAdj(const backend::AscendCastSpec& table) {
   AdjList adj;
   for (const auto& [from, to] : table.edges) {
     AddEdge(adj, from, to);
@@ -320,8 +319,8 @@ bool HasFutureAivSplit(const FunctionPtr& func) {
 
 class LegalizeTileCastMutator : public IRMutator {
  public:
-  LegalizeTileCastMutator(const backend::TcvtAdjacency& table, std::string arch_name, bool addressed_fp4_cast,
-                          bool future_aiv_split, std::vector<Diagnostic>* diags)
+  LegalizeTileCastMutator(const backend::AscendCastSpec& table, std::string arch_name,
+                          bool addressed_fp4_cast, bool future_aiv_split, std::vector<Diagnostic>* diags)
       : arch_name_(std::move(arch_name)),
         adj_(BuildAdj(table)),
         addressed_fp4_cast_(addressed_fp4_cast),
@@ -485,11 +484,7 @@ FunctionPtr TransformLegalizeTileCast(const FunctionPtr& func) {
     return func;
   }
   const auto* ctx = PassContext::Current();
-  const backend::BackendHandler* handler =
-      ctx != nullptr ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-  if (handler == nullptr) {
-    return func;
-  }
+  const auto* backend = ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
   std::vector<Diagnostic> diags;
   bool addressed_fp4_cast = GetFunctionMemoryPlanner(func) != MemoryPlanner::PtoAS;
   if (addressed_fp4_cast && func->func_type_ == FunctionType::InCore) {
@@ -498,8 +493,10 @@ FunctionPtr TransformLegalizeTileCast(const FunctionPtr& func) {
     const auto options = cross_core_pipe::CollectMixedPipePtoasOptions(func->body_);
     addressed_fp4_cast = !(options.aic.plan_memory && options.aiv.plan_memory);
   }
-  LegalizeTileCastMutator mutator(handler->GetTcvtAdjacency(), handler->GetPtoTargetArch(),
-                                  addressed_fp4_cast, HasFutureAivSplit(func), &diags);
+  LegalizeTileCastMutator mutator(
+      backend->RequireExtension<backend::AscendCastSpec>(),
+      backend->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch, addressed_fp4_cast,
+      HasFutureAivSplit(func), &diags);
   auto result = mutator.VisitFunction(func);
   EmitDiagnostics(diags, "LegalizeTileCast");
   return result;

@@ -14,7 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/comm.h"
@@ -31,10 +33,8 @@ namespace pypto::ir {
 // TStoreVecNZ copies complete 16x32 byte boxes using the source's physical
 // panel pitch. Keep the same checks before logical NZ blocking and before
 // final backend emission so accepted stores use identical layout contracts.
-inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source,
-                                  const TensorTypePtr& destination, const backend::BackendHandler* handler) {
-  CHECK_SPAN(handler && handler->SupportsVecFp8NzGmStore(), call->span_)
-      << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
+inline void ValidateVecFp8NzStoreOperands(const CallPtr& call, const TileTypePtr& source,
+                                          const TensorTypePtr& destination) {
   CHECK_SPAN(source->GetMemorySpace() == MemorySpace::Vec && source->dtype_ == DataType::FP8E4M3FN &&
                  destination->dtype_ == DataType::FP8E4M3FN,
              call->span_)
@@ -62,6 +62,20 @@ inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source
                      static_cast<int>(STPhase::kUnspecified),
              call->span_)
       << "Vec NZ tile.store requires a plain store without atomic, epilogue, or st_phase options";
+}
+
+inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source,
+                                  const TensorTypePtr& destination, const backend::BackendHandler* handler) {
+  CHECK_SPAN(handler && handler->SupportsVecFp8NzGmStore(), call->span_)
+      << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
+  ValidateVecFp8NzStoreOperands(call, source, destination);
+}
+
+inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source,
+                                  const TensorTypePtr& destination, const backend::Backend& backend) {
+  const auto result = backend.CheckOpSupport(call);
+  CHECK_SPAN(result.status == backend::OpSupportStatus::Supported, call->span_) << result.reason;
+  ValidateVecFp8NzStoreOperands(call, source, destination);
 }
 
 }  // namespace pypto::ir

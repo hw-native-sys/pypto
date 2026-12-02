@@ -19,9 +19,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/cast_saturation.h"
@@ -32,7 +33,6 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
-#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
@@ -97,15 +97,22 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis, LoweringBuilde
   // This recipe needs the native E5M2 narrowing, signed ordering
   // comparisons and the MX exponent-packing operator. Query backend policy
   // through the active pass context, independent of its architecture name.
-  const auto* handler = tile_conversion_utils::ActiveBackendHandler();
-  const auto* context = PassContext::Current();
-  if (handler != nullptr) {
-    const auto* target = context != nullptr ? context->GetBackend() : backend::BackendConfig::GetBackend();
-    const auto& edges = handler->GetTcvtAdjacency().edges;
+  const auto* ctx = PassContext::Current();
+  const auto* target =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  if (target) {
+    const auto& edges = target->RequireExtension<backend::AscendCastSpec>().edges;
+    const auto int_tile = std::make_shared<TileType>(As<TileType>(src->GetType())->shape_, DataType::INT32);
+    const auto operand = std::make_shared<Var>("cmp_src", int_tile, span);
+    const auto ordering = std::make_shared<Call>(
+        OpRegistry::GetInstance().GetOp("tile.cmps"),
+        std::vector<ExprPtr>{operand, std::make_shared<ConstInt>(0, DataType::INT32, span)},
+        std::vector<std::pair<std::string, std::any>>{{"cmp_type", 2}}, span);
     const auto narrowing = std::make_pair(DataType::FP32, DataType::FP8E5M2);
     CHECK_SPAN(std::find(edges.begin(), edges.end(), narrowing) != edges.end() &&
-                   handler->SupportsOrderingCompareDataType(DataType::INT32) &&
-                   target->GetOpInfo("tile.tmov_x2zz") != nullptr,
+                   target->CheckOpSupport(ordering).status == backend::OpSupportStatus::Supported &&
+                   target->CheckOpSupport("tile.tmov_x2zz").status == backend::OpSupportStatus::Supported,
                span)
         << "tile.tquant_mx with FP8E5M2 requires native E5M2 narrowing and MX exponent packing";
   }

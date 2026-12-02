@@ -99,8 +99,12 @@ struct AscendL0Spec {
   int min_l0_tile_dim = 16;
   /// Acc-to-Mat scratch must use a narrowed element type.
   bool requires_low_precision_mat_scratch = false;
+  /// TStoreAccNz2nz nSize limit in columns. Zero disables this writeback.
+  int acc_to_nz_gm_store_max_cols = 0;
+  bool supports_bf16_mat_to_bias = false;
   AscendL0CostModel cost_model{};
 
+  [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype, const DataType& bias_dtype) const;
   [[nodiscard]] int GetL0cMAlignment(const DataType& accumulator_dtype) const;
 };
 

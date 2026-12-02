@@ -43,12 +43,17 @@ Both targets register the following contracts in `backend/ascend/`.
 
 - `AscendTargetSpec::toolchain` describes PTOAS invocation, the simulator and
   launch API, explicit level-3 temporary scratch, and the precision selector.
+  `CheckAscendIncoreDataTypeSupport` uses `supports_packed_fp4_incore` to check
+  the packed FP4 carrier ABI. Only 950 supports the two packed FP4 formats.
   `kernel_abi` owns the wrapper and lane-dispatch contract, including the runtime
   subblock bridge and no-split dual-AIV dispatch. `memory` supplies GM access
   granularity, L2 cache line size, and the innermost-dimension hint threshold.
+- `AscendCastSpec::edges` lists directed, single-instruction TCVT conversions for cast legalization.
 - `AscendL0Spec` supplies cube tiling constraints, accumulator alignment,
   Mat scratch precision, and the calibrated `AscendL0CostModel`. The tile
   chooser and physical allocator use the same L0C alignment rule.
+  `SupportsMatToBiasMove` checks source and bias dtypes. The Acc-to-NZ GM
+  store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on 910 and zero on 950.
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.
@@ -63,7 +68,8 @@ A null result means the target does not support that feature.
   and indexed operations, and `AscendLocalSoftwarePipelineSpec` for runtime-bound loops.
 - **950** registers `AscendSimtSpec` for block dimensions, thread limits, and
   register tiers, `AscendRegSpec` for RegScope, VF, and legal register types,
-  `AscendUrmaSpec` for descriptor scratch, and `AscendMxSpec` for scale addressing.
+  `AscendUrmaSpec` for descriptor scratch, `AscendMxSpec` for scale addressing, and `AscendFlatGatherSpec` for full-tile
+  2D flat-index gather. Without the gather extension, lowering processes one row at a time.
 
 The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.
 `PassContext::GetHardwareLoopProfile()` returns its profile when registered.
@@ -124,6 +130,29 @@ the existing loop fallback until a backend enables this lowering. It is
 independent of cross-core transport and does not describe hardware event support.
 
 ## Registered operator rules
+
+`Backend::CheckOpSupport(op_name)` checks registration on the selected backend.
+`Backend::CheckOpSupport(call)` also evaluates the registered operand rule, when present.
+The shared registrations in `src/backend/ascend/pto_ops_*.cpp` bind `AscendPtoTarget`
+when each backend registers its operators. For example, both targets register
+`tile.cmps`, but only A5 implements INT32 ordering comparisons.
+
+```python
+from pypto import backend
+
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
+result = target.check_op_support("tile.matmul_mx")
+assert result.status == backend.OpSupportStatus.Unsupported
+assert not result.supported
+# target.check_op_support(call) checks an existing ir.Call and returns the same result type.
+```
+
+`OpSupportResult.reason` explains a rejection or missing information (`Unknown`).
+A supported query has an empty reason. The C++ allocator queries
+`Backend::GetOpAliasRule(call)` for input indices that must stay disjoint from the output.
+An absent rule or absent index list uses the IR operator defaults. An explicit empty
+list adds no restrictions. A5 PReLU forbids indices 0 and 1. Cast forbids index 0
+for widening on both targets and narrowing on A2/A3.
 
 `tile.sel` and `tile.sels` register their scratch planners in
 `BackendOpInfo::scratch_plan_func`; TSELS also registers its existing dtype and

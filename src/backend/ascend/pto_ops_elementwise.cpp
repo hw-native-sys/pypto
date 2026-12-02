@@ -27,9 +27,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/cube_operand_types.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -38,17 +40,14 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
-#include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -305,7 +304,8 @@ static std::string AccPhaseAttr(const CallPtr& op) {
 static std::string MatmulAttrs(const CallPtr& op, codegen::PTOCodegen& codegen) {
   auto attrs =
       (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_acc") || ir::IsOp(op, "tile.matmul_bias"))
-          ? codegen::FormatMatmulTf32Attr(op, codegen.GetBackendHandler()->GetPtoTargetArch())
+          ? codegen::FormatMatmulTf32Attr(
+                op, codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch)
           : "";
   auto phase = AccPhaseAttr(op);
   if (attrs.empty()) return phase;
@@ -327,7 +327,7 @@ static bool IsOrdinaryGemv(const CallPtr& op) {
 /// A2/A3 neither (PTOAS `verifyMatmulTypeTriple`; pto-isa `npu/a5/TMatmul.hpp`).
 /// Type deduction cannot decide it -- it also runs with no backend configured,
 /// and the identical DSL program is legal on one target and not the other -- so
-/// the target-dependent half of the contract is checked here, where the handler
+/// the target-dependent half of the contract is checked here, where the target spec
 /// is known. Same placement as the `tile.mgather` FP8 guard in pto_ops_memory.cpp.
 ///
 /// Only pairs the table knows are judged. A pair outside it reached codegen
@@ -342,10 +342,8 @@ static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t r
   const auto family = IsOrdinaryGemv(op) ? backend::CubeOpFamily::kGemv : backend::CubeOpFamily::kMatmul;
   const auto* pair = backend::FindCubeOperandPair(family, lhs->dtype_, rhs->dtype_);
   if (pair == nullptr) return;
-  const auto* handler = codegen.GetBackendHandler();
-  INTERNAL_CHECK_SPAN(handler, op->span_)
-      << "Internal error: " << op->op_->name_ << " codegen requires a backend handler";
-  const std::string arch = handler->GetPtoTargetArch();
+  const std::string arch =
+      codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
   CHECK_SPAN(pair->SupportsArch(arch), op->span_)
       << op->op_->name_ << " operand dtypes " << lhs->dtype_.ToString() << " x " << rhs->dtype_.ToString()
       << " are not supported on the '" << arch << "' backend; it multiplies "
@@ -400,14 +398,11 @@ struct StaticValidAccView {
 ///   the two provably agree, because `BuildGemvResultType` takes the result's
 ///   physical N straight from the rhs's. A partially-valid N needs every GEMV
 ///   operand re-typed, not just the accumulator -- deliberately out of scope here.
-static StaticValidAccView EmitStaticValidGemvAccView(const CallPtr& op, codegen::PTOCodegen& codegen,
-                                                     const std::string& acc_ssa,
+static StaticValidAccView EmitStaticValidGemvAccView(AscendPtoTarget pto_target, const CallPtr& op,
+                                                     codegen::PTOCodegen& codegen, const std::string& acc_ssa,
                                                      const std::string& acc_type) {
   if (!IsOrdinaryGemv(op)) return {};
-  const auto* handler = codegen.GetBackendHandler();
-  INTERNAL_CHECK_SPAN(handler, op->span_)
-      << "Internal error: " << op->op_->name_ << " codegen requires a backend handler";
-  if (handler->GetPtoTargetArch() != "a5") return {};
+  if (pto_target != AscendPtoTarget::kA5) return {};
   if (acc_ssa.empty() || acc_type.empty()) return {};
   // Nothing to bridge when the type already states its valid extents.
   if (acc_type.find("v_row=?") == std::string::npos) return {};
@@ -434,14 +429,15 @@ static StaticValidAccView EmitStaticValidGemvAccView(const CallPtr& op, codegen:
   return {view, static_type};
 }
 
-static std::string MakePhasedMatmulCodegenPTO(const std::string& pto_op_name, size_t arity, const CallPtr& op,
+static std::string MakePhasedMatmulCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
+                                              size_t arity, const CallPtr& op,
                                               codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, arity);
   CheckMatmulOperandArch(op, /*lhs_index=*/0, /*rhs_index=*/1, codegen);
   // The A5 GEMV accumulator needs a static-valid type at the instruction; every
   // other case keeps the shared ins/outs clause verbatim.
-  const auto acc_view = EmitStaticValidGemvAccView(op, codegen, codegen.GetCurrentResultTarget(),
+  const auto acc_view = EmitStaticValidGemvAccView(pto_target, op, codegen, codegen.GetCurrentResultTarget(),
                                                    codegen.GetCurrentResultTileBufTypeString());
   if (acc_view.ssa.empty()) {
     codegen.Emit(pto_op_name + " " + GenerateInsOutsClause(op, codegen) + MatmulAttrs(op, codegen));
@@ -529,28 +525,38 @@ static std::string MakeModalCodegenPTO(const std::string& pto_op_name, size_t ar
 // and DISCARDS the requested mode -- an ordering compare then returns an
 // equality mask with no diagnostic anywhere (pto-isa issue #321). Reject the
 // pairing here so the user gets an error instead of wrong data.
+bool SupportsAscendOrderingCompare(AscendPtoTarget target, const DataType& dtype) {
+  return target == AscendPtoTarget::kA5 || dtype != DataType::INT32;
+}
+
+static OpSupportResult CheckCompareSupport(AscendPtoTarget target, const CallPtr& call) {
+  const int mode = call->GetKwarg<int>("cmp_type", 0);
+  const auto src =
+      !call->args_.empty() && call->args_[0] ? As<ir::TileType>(call->args_[0]->GetType()) : nullptr;
+  if (!src) return {OpSupportStatus::Unknown, "comparison requires a source tile"};
+  if (mode >= 2 && mode <= 5 && !SupportsAscendOrderingCompare(target, src->dtype_)) {
+    const std::string name = ir::IsOp(call, "tile.cmp") ? "pto.tcmp" : "pto.tcmps";
+    return {OpSupportStatus::Unsupported,
+            name + " cannot evaluate an ordering comparison (cmp_type 2-5: lt/le/gt/ge) on " +
+                src->dtype_.ToString() +
+                " values for target arch 'a2a3', which has no ordering compare for that element type and "
+                "would silently produce an "
+                "EQUALITY mask instead. Use cmp_type=0 (eq) or cmp_type=1 (ne), or cast the source to "
+                "FP32 with tile.cast first (exact for |value| < 2^24)"};
+  }
+  return {OpSupportStatus::Supported, ""};
+}
+
 static std::string MakeCmpCodegenPTO(const std::string& pto_op_name, const CallPtr& op,
                                      codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, 2);
-  // cmp_modes is {eq, ne, lt, le, gt, ge}; indices 2..5 are the ordering forms.
-  // eq is the instruction actually issued and ne is eq plus TCmps' vnot
-  // fix-up, so both stay correct for every dtype the ISA admits.
-  constexpr int kFirstOrderingMode = 2;
-  const int mode = op->GetKwarg<int>("cmp_type");
-  if (mode >= kFirstOrderingMode) {
-    auto src_type = As<ir::TileType>(op->args_[0]->GetType());
-    INTERNAL_CHECK_SPAN(src_type, op->span_)
+  if (op->GetKwarg<int>("cmp_type") >= 2) {
+    INTERNAL_CHECK_SPAN(As<ir::TileType>(op->args_[0]->GetType()), op->span_)
         << "Internal error: " << pto_op_name << " requires a TileType first operand";
-    const auto* handler = codegen.GetBackendHandler();
-    CHECK_SPAN(handler->SupportsOrderingCompareDataType(src_type->dtype_), op->span_)
-        << pto_op_name << " cannot evaluate an ordering comparison (cmp_type " << kFirstOrderingMode
-        << "-5: lt/le/gt/ge) on " << src_type->dtype_.ToString() << " values for target arch '"
-        << handler->GetPtoTargetArch()
-        << "', which has no ordering compare for that element type and would silently produce an "
-           "EQUALITY mask instead. Use cmp_type=0 (eq) or cmp_type=1 (ne), or cast the source to "
-           "FP32 with tile.cast first (exact for |value| < 2^24)";
   }
+  const auto support = codegen.GetBackend().CheckOpSupport(op);
+  CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
   return MakeModalCodegenPTO(pto_op_name, 2, "cmp_type", cmp_modes, "Tile cmp", "cmpMode", "cmp", op,
                              codegen_base);
 }
@@ -601,8 +607,8 @@ static int64_t GetA2A3RemainderScratchColumns(const std::shared_ptr<const ir::Ti
   return required;
 }
 
-static std::string MakeRemainderCodegenPTO(const std::string& pto_op_name, size_t arity,
-                                           const char* precision_attr_kind, const CallPtr& op,
+static std::string MakeRemainderCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
+                                           size_t arity, const char* precision_attr_kind, const CallPtr& op,
                                            codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, arity);
@@ -610,7 +616,7 @@ static std::string MakeRemainderCodegenPTO(const std::string& pto_op_name, size_
   INTERNAL_CHECK_SPAN(src_type, op->span_)
       << "Internal error: " << op->op_->name_ << " first argument must be a TileType";
 
-  const bool is_a5 = codegen.GetBackendHandler()->GetPtoTargetArch() == "a5";
+  const bool is_a5 = pto_target == AscendPtoTarget::kA5;
   if (!is_a5) {
     const bool is_floor_remainder = pto_op_name == "pto.trem" || pto_op_name == "pto.trems";
     const bool is_scalar_remainder = pto_op_name == "pto.trems" || pto_op_name == "pto.tfmods";
@@ -704,14 +710,14 @@ static std::string MakeRemainderCodegenPTO(const std::string& pto_op_name, size_
 }
 
 // Helper function for full op
-static std::string MakeFullCodegenPTO(const std::string& pto_op_name, const CallPtr& op,
-                                      codegen::CodegenBase& codegen_base) {
+static std::string MakeFullCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
+                                      const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, 2);
   const ir::ExprPtr& scalar = op->args_[1];
   auto tile = As<ir::TileType>(op->GetType());
   if (tile && (tile->dtype_ == DataType::INT64 || tile->dtype_ == DataType::UINT64) &&
-      codegen.GetBackendHandler()->GetPtoTargetArch() == "a5") {
+      pto_target == AscendPtoTarget::kA5) {
     // A5 TEXPANDS has no 64-bit integer lane. TSETVAL takes an element
     // offset and preserves all 64 bits of the scalar without narrowing.
     int64_t count = 1;
@@ -757,7 +763,8 @@ static std::string MakeCiCodegenPTO(const std::string& pto_op_name, const CallPt
   INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
       << "Operation:[" << pto_op_name << "] requires 2 or 3 arguments (start, shape[, tmp]), but got "
       << op->args_.size();
-  const bool level3 = codegen.GetBackendHandler()->RequiresLevel3TmpScratch();
+  const bool level3 =
+      codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.requires_level3_tmp_scratch;
   bool descending = op->GetKwarg<bool>("descending");
   std::string src = codegen.GetExprAsCode(op->args_[0]);
   std::string src_type = codegen.GetExprTypeAnnotation(op->args_[0]);
@@ -802,16 +809,15 @@ static std::string MakeCiCodegenPTO(const std::string& pto_op_name, const CallPt
 
 // TTRI's upper/lower selector is only accepted through the generic MLIR form.
 // Shape and optional valid_shape operands are type-only and are not emitted.
-static std::string MakeTriCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeTriCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                     codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
       << "Operation:[pto.ttri] requires 2 or 3 arguments (diagonal, shape, [valid_shape]), but got "
       << op->args_.size();
   auto result_type = As<ir::TileType>(op->GetType());
   INTERNAL_CHECK(result_type) << "tile.tri result must be a TileType";
-  const auto* handler = codegen.GetBackendHandler();
-  INTERNAL_CHECK(handler) << "tile.tri requires a backend handler";
-  if (handler->GetPtoTargetArch() == "a2a3") {
+  if (pto_target == AscendPtoTarget::kA2A3) {
     CHECK_SPAN(result_type->dtype_ != DataType::INT8 && result_type->dtype_ != DataType::UINT8 &&
                    result_type->dtype_ != DataType::BF16,
                op->span_)
@@ -924,7 +930,8 @@ static std::string MakePrintCodegenPTO(const std::string& pto_op_name, const Cal
   return "";
 }
 
-static std::string MakePreluCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakePreluCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                       codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, "pto.tprelu", 3);
   auto src_type = As<ir::TileType>(op->args_[0]->GetType());
@@ -937,7 +944,7 @@ static std::string MakePreluCodegenPTO(const CallPtr& op, codegen::CodegenBase& 
   auto dst_type = As<ir::TileType>(dst_var->GetType());
   INTERNAL_CHECK_SPAN(dst_type, op->span_) << "Internal error: tile.prelu result must be a TileType";
 
-  if (codegen.GetBackendHandler()->GetPtoTargetArch() == "a5") {
+  if (pto_target == AscendPtoTarget::kA5) {
     INTERNAL_CHECK_SPAN(src_type->memref_.has_value(), op->span_)
         << "Internal error: tile.prelu src must carry a MemRef before PTO codegen";
     INTERNAL_CHECK_SPAN(slope_type->memref_.has_value(), op->span_)
@@ -1124,7 +1131,8 @@ static const SimpleOpEntry kSimpleOps[] = {
 };
 // clang-format on
 
-void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
+                            const std::unordered_set<std::string>& exclude_ops) {
   // Register simple N-ary ops
   for (const auto& entry : kSimpleOps) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
@@ -1158,8 +1166,9 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   for (const auto& entry : kRemainderOps) {
     if (!ShouldRegister(exclude_ops, entry.op_name)) continue;
     auto reg_entry = backend.RegisterOp(entry.op_name);
-    reg_entry.f_codegen([entry](const CallPtr& op, codegen::CodegenBase& codegen) {
-      return MakeRemainderCodegenPTO(entry.pto_op_name, entry.arity, entry.precision_attr_kind, op, codegen);
+    reg_entry.f_codegen([pto_target, entry](const CallPtr& op, codegen::CodegenBase& codegen) {
+      return MakeRemainderCodegenPTO(pto_target, entry.pto_op_name, entry.arity, entry.precision_attr_kind,
+                                     op, codegen);
     });
     for (size_t i = 0; i < entry.arity; ++i) {
       reg_entry.set_input_layout(i, ir::TileLayout::row_major);
@@ -1169,7 +1178,13 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
 
   if (ShouldRegister(exclude_ops, "tile.prelu")) {
     auto entry = backend.RegisterOp("tile.prelu");
-    entry.f_codegen(MakePreluCodegenPTO);
+    if (pto_target == AscendPtoTarget::kA5) {
+      // A5 TPRELU keeps the scratch operand in its ABI but never reads it.
+      entry.f_alias_rule([](const CallPtr&) { return OpAliasRule{std::vector<size_t>{0, 1}}; });
+    }
+    entry.f_codegen([pto_target](const CallPtr& op, codegen::CodegenBase& codegen) {
+      return MakePreluCodegenPTO(pto_target, op, codegen);
+    });
     for (size_t i = 0; i < 3; ++i) {
       entry.set_input_layout(i, ir::TileLayout::row_major);
     }
@@ -1240,78 +1255,6 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
     });
   }
 
-  // tile.move → pto.tmov.
-  //
-  // tile.move is registered not_inplace_safe(), so the PyPTO and DSA-RP
-  // planners must assign distinct source and destination addresses. Validate
-  // that invariant here as well: explicit MemRef bindings and hand-built IR can
-  // bypass planner-created no-alias constraints, and TMOV does not support an
-  // in-place same-address instruction.
-  reg("tile.move", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
-    auto& codegen = AsPto(codegen_base);
-    if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
-      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
-      const auto dst = codegen.GetCurrentResultTileType();
-      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
-          << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
-      const auto& acc = op->args_[0];
-      // The scaled TMOV overload types each input individually in PTO assembly.
-      std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
-                         codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) + " : " +
-                         codegen.GetExprTypeAnnotation(scale) + ") outs(" + codegen.GetCurrentResultTarget() +
-                         " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
-      if (op->GetKwarg<bool>("pre_relu", false)) line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
-      codegen.Emit(line);
-      return std::string("");
-    }
-    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-        << "tile.move expects a tile and an optional FIXPIPE scale tile";
-    CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
-        << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
-
-    // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
-    // and the reuse-packer's not_inplace_safe gate are both skipped). A
-    // redundant loop-carry write-back that YieldFixupMutator inserts collapses
-    // onto a single tile_buf handle, and PTO codegen re-points the producer at
-    // the phi handle (#1956/#1985). Elide only that exact case — src and dst
-    // denote one handle — so we never emit an illegal same-handle pto.tmov.
-    if (!codegen.EmitTileAddr()) {
-      std::string src_ssa = codegen.GetExprAsCode(op->args_[0]);
-      if (!src_ssa.empty() && src_ssa == codegen.GetCurrentResultTarget()) {
-        return std::string("");  // no-op: one handle, the op already wrote in place
-      }
-      codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
-      return std::string("");
-    }
-
-    const auto src_var = AsVarLike(op->args_[0]);
-    const auto dst_var = codegen.GetCurrentResultVar();
-    if (src_var && dst_var) {
-      const auto src_tile = As<ir::TileType>(src_var->GetType());
-      const auto dst_tile = As<ir::TileType>(dst_var->GetType());
-      if (src_tile && dst_tile && src_tile->memref_.has_value() && dst_tile->memref_.has_value()) {
-        const auto src_space = src_tile->GetMemorySpace();
-        const auto dst_space = dst_tile->GetMemorySpace();
-        if (src_space.has_value() && dst_space.has_value() && *src_space == *dst_space) {
-          const ir::MemRefPtr& src_memref = *src_tile->memref_;
-          const ir::MemRefPtr& dst_memref = *dst_tile->memref_;
-          if (src_memref && dst_memref && src_memref->byte_offset_ && dst_memref->byte_offset_ &&
-              ir::AreExprsEqual(src_memref->byte_offset_, dst_memref->byte_offset_)) {
-            const auto const_offset = As<ir::ConstInt>(src_memref->byte_offset_);
-            const std::string address = const_offset ? "byte offset " + std::to_string(const_offset->value_)
-                                                     : "the same symbolic byte offset";
-            CHECK_SPAN(false, op->span_)
-                << "tile.move requires distinct source and destination addresses in "
-                << ir::MemorySpaceToString(*src_space) << ", but both resolve to " << address;
-          }
-        }
-      }
-    }
-
-    codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
-    return std::string("");
-  });
-
   reg("tile.quant", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)
@@ -1343,6 +1286,7 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // and silently yields a wrong mask.
   if (ShouldRegister(exclude_ops, "tile.cmp")) {
     backend.RegisterOp("tile.cmp")
+        .f_check_support([pto_target](const CallPtr& call) { return CheckCompareSupport(pto_target, call); })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeCmpCodegenPTO("pto.tcmp", op, codegen);
         })
@@ -1414,8 +1358,8 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // tile.full (TEXPANDS): output is row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.full")) {
     backend.RegisterOp("tile.full")
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-          return MakeFullCodegenPTO(GetPtoNativeOpSpec("tile.full").native_op, op, codegen);
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeFullCodegenPTO(pto_target, GetPtoNativeOpSpec("tile.full").native_op, op, codegen);
         })
         .set_output_layout(ir::TileLayout::row_major);
   }
@@ -1423,6 +1367,7 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // tile.cmps (TCMPS): tile input and output must be row_major per ISA
   if (ShouldRegister(exclude_ops, "tile.cmps")) {
     backend.RegisterOp("tile.cmps")
+        .f_check_support([pto_target](const CallPtr& call) { return CheckCompareSupport(pto_target, call); })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeCmpCodegenPTO("pto.tcmps", op, codegen);
         })
@@ -1449,8 +1394,8 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
 
   if (ShouldRegister(exclude_ops, "tile.tri")) {
     backend.RegisterOp("tile.tri")
-        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-          return MakeTriCodegenPTO(op, codegen);
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTriCodegenPTO(pto_target, op, codegen);
         })
         .set_output_layout(ir::TileLayout::row_major);
   }
@@ -1482,8 +1427,9 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // to a branch over the two.  No phi is needed: both arms write `dst` in place.
   // Both ops reaching here accept the predicate: GEMV is a matmul whose M is 1,
   // run on the same cube MAD, so it carries the same `cmatrixInit` bit.
-  auto make_acc_codegen = [](const std::string& pto_op, const std::string& init_pto_op) {
-    return [pto_op, init_pto_op](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) -> std::string {
+  auto make_acc_codegen = [pto_target](const std::string& pto_op, const std::string& init_pto_op) {
+    return [pto_target, pto_op, init_pto_op](const ir::CallPtr& op,
+                                             codegen::CodegenBase& codegen_base) -> std::string {
       auto& codegen = AsPto(codegen_base);
       INTERNAL_CHECK_SPAN(op->args_.size() == 3 || op->args_.size() == 4, op->span_)
           << pto_op << " requires 3 arguments (acc, lhs, rhs) or 4 with init_cond, but got "
@@ -1501,7 +1447,8 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
       // both the ins() acc_in and the outs() dst -- the same SSA by
       // construction, since InitMemRef makes the result reuse the accumulator's
       // MemRef -- so the view replaces it in both positions and they stay equal.
-      if (auto acc_view = EmitStaticValidGemvAccView(op, codegen, dst, dst_type); !acc_view.ssa.empty()) {
+      if (auto acc_view = EmitStaticValidGemvAccView(pto_target, op, codegen, dst, dst_type);
+          !acc_view.ssa.empty()) {
         dst = acc_view.ssa;
         dst_type = acc_view.type;
       }
@@ -1674,15 +1621,15 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
     };
   };
 
-  reg("tile.matmul", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO("pto.tmatmul", 2, op, codegen);
+  reg("tile.matmul", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul", 2, op, codegen);
   });
   reg("tile.matmul_acc", make_acc_codegen("pto.tmatmul.acc", "pto.tmatmul"));
-  reg("tile.matmul_bias", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO("pto.tmatmul.bias", 3, op, codegen);
+  reg("tile.matmul_bias", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul.bias", 3, op, codegen);
   });
-  reg("tile.gemv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO("pto.tgemv", 2, op, codegen);
+  reg("tile.gemv", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv", 2, op, codegen);
   });
   reg("tile.gemv_acc", make_acc_codegen("pto.tgemv.acc", "pto.tgemv"));
   reg("tile.matmul_mx", make_mx_codegen("pto.tmatmul.mx", 4));
@@ -1691,8 +1638,8 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   reg("tile.gemv_mx", make_mx_gemv_codegen("pto.tgemv.mx", 4));
   reg("tile.gemv_mx_acc", make_mx_gemv_codegen("pto.tgemv.mx.acc", 5, /*accumulates=*/true));
   reg("tile.gemv_mx_bias", make_mx_gemv_codegen("pto.tgemv.mx.bias", 5));
-  reg("tile.gemv_bias", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO("pto.tgemv.bias", 3, op, codegen);
+  reg("tile.gemv_bias", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv.bias", 3, op, codegen);
   });
 }
 }  // namespace backend

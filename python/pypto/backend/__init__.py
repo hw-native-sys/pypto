@@ -22,6 +22,8 @@ from pypto.pypto_core.backend import (
     Mem,
     OpScratchPlan,
     OpScratchStatus,
+    OpSupportResult,
+    OpSupportStatus,
     SoC,
     TileScratchSpec,
     # Backend configuration
@@ -43,6 +45,8 @@ __all__ = [
     "SoC",
     "OpScratchPlan",
     "OpScratchStatus",
+    "OpSupportResult",
+    "OpSupportStatus",
     "TileScratchSpec",
     "Backend",
     "Backend910",

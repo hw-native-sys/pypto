@@ -369,7 +369,7 @@ gmGap = (gStride1 - gShape2*gShape3*gShape4) * sizeof(T) / 32
 
 这里度量的窗口是 codegen 最终生成 `pto.partition_view` 所用的那个——load 带
 `valid_shape` 时取 `valid_shape`，否则取 `shapes`
-（`src/backend/common/pto_ops_memory.cpp`）。该 view 就是 pto-isa 的 `gShape`，
+（`src/backend/ascend/pto_ops_memory.cpp`）。该 view 就是 pto-isa 的 `gShape`，
 因此收窄的 `valid_shape` 载入的行 fractal **更少**，留下的间隔反而**更大**，比只看
 `shapes` 得到的值更大。一个 `[65552, 64]` 的 INT8 权重若以 `shapes=[32, 64]`、
 `valid_shape=[16, 64]` 读取，生成的是 `partition_tensor_view<1x2x1x16x32>`，

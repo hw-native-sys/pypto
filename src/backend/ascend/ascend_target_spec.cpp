@@ -11,7 +11,27 @@
 
 #include "pypto/backend/ascend/ascend_target_spec.h"
 
+#include <string>
+
+#include "pypto/backend/common/op_rules.h"
+#include "pypto/core/dtype.h"
+
 namespace pypto::backend {
+
+OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec, const DataType& dtype) {
+  if (dtype.GetBit() != 4 && (!dtype.IsPackedFp4() || spec.toolchain.supports_packed_fp4_incore)) {
+    return {OpSupportStatus::Supported, ""};
+  }
+  const std::string prefix = (dtype.GetBit() == 4 ? "The 4-bit dtype " : "The dtype ") + dtype.ToString() +
+                             " is not supported for end-to-end in-core codegen on backend '" +
+                             spec.toolchain.pto_target_arch + "'. ";
+  return {OpSupportStatus::Unsupported,
+          prefix + (spec.toolchain.supports_packed_fp4_incore
+                        ? "A5 supports packed FP4E2M1X2 and FP4E1M2X2; INT4 / UINT4 / HF4 are rejected (see "
+                          "docs/en/dev/fp4.md)"
+                        : "A2/A3 exposes only an isolated FP16<->INT4 conversion, while direct packed "
+                          "4-bit load/store and carrier ABI are unavailable")};
+}
 
 // Function-local statics let backend registration query the specs during
 // static initialization in any translation unit.
@@ -24,7 +44,8 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
        /*default_sim_platform=*/"a2a3sim",
        /*launch_spec_core_count_method=*/"set_block_num",
        /*requires_level3_tmp_scratch=*/true,
-       /*honors_high_precision_algorithm=*/false},
+       /*honors_high_precision_algorithm=*/false,
+       /*supports_packed_fp4_incore=*/false},
       {
           /*uses_l2_bypass_alias_offset=*/true,
           /*requires_runtime_subblock_bridge=*/true,
@@ -47,7 +68,8 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
        /*default_sim_platform=*/"a5sim",
        /*launch_spec_core_count_method=*/"set_block_num",
        /*requires_level3_tmp_scratch=*/false,
-       /*honors_high_precision_algorithm=*/true},
+       /*honors_high_precision_algorithm=*/true,
+       /*supports_packed_fp4_incore=*/true},
       {
           /*uses_l2_bypass_alias_offset=*/false,
           /*requires_runtime_subblock_bridge=*/false,

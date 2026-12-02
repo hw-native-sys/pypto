@@ -26,8 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/dtype.h"
@@ -46,7 +47,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -112,7 +113,9 @@ static bool EmitTpushTransportValidShape(const char* target, const CallPtr& op, 
   const bool compact_acc_to_vec = acc_to_vec && tile_view.compact == ir::CompactMode::normal;
   // Where the transported row count IS the lane partition (a dual-mode TMOV that
   // hands each lane half the pushed rows), a split push has to carry the box.
-  const bool lanes_locate_own_band = !codegen.GetBackendHandler()->SplitsCubeToVectorTransportInHardware();
+  const bool lanes_locate_own_band = !codegen.GetBackend()
+                                          .RequireExtension<AscendCrossCoreSpec>()
+                                          .splits_cube_to_vector_transport_in_hardware;
 
   // The default transport is the producer's full box on both axes. Columns
   // always need it: the FIFO slot's row pitch is the transported column count,
@@ -230,11 +233,11 @@ static std::string FormatFrontendPipeAttrs(const CallPtr& op, int split) {
 }
 
 static std::string FormatInitializePipeAttrs(const CallPtr& op, int dir_mask, int slot_size,
-                                             const BackendHandler& handler) {
+                                             const AscendCrossCoreSpec& spec) {
   const bool epilogue = op->HasKwarg("c2v_dtype");
   const bool relu = op->GetKwarg<bool>("pre_relu", false);
   CHECK_SPAN(!relu || epilogue, op->span_) << "pre_relu requires an explicit c2v_dtype";
-  CHECK_SPAN(!epilogue || (dir_mask == 1 && handler.SupportsC2VFixpipeEpilogue()), op->span_)
+  CHECK_SPAN(!epilogue || (dir_mask == 1 && spec.supports_c2v_fixpipe_epilogue), op->span_)
       << "C2V epilogues require an A5 C2V-only pipe (dir_mask=1)";
   const auto dtype = op->GetKwarg<DataType>("c2v_dtype", DataType::FP32);
   CHECK_SPAN(!epilogue || dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16,
@@ -339,7 +342,9 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
   // both preserves MAD's pitch and places each half at the start of its lane's slot.
   const bool split_valid_rows =
       std::string_view(target) == "aiv" && split == ir::kSplitUpDown &&
-      codegen.GetBackendHandler()->SplitsCubeToVectorTransportInHardware() &&
+      codegen.GetBackend()
+          .RequireExtension<AscendCrossCoreSpec>()
+          .splits_cube_to_vector_transport_in_hardware &&
       !codegen.GetC2VPipeDtype(op->GetKwarg<int>("id", 0)).has_value() && !op->HasKwarg("lane_stride") &&
       ir::cross_core_pipe::GetA5C2VRowTailBoxStride(op->args_[0]->GetType()).has_value();
   const bool restore_valid_shape =
@@ -450,7 +455,9 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
           << "Internal error: " << op_name << " lane_stride exceeds the physical lane capacity";
       // A hardware-split transport has already assigned the lane's box before
       // TPOP; changing its valid extent cannot relocate that physical band.
-      CHECK_SPAN(!codegen.GetBackendHandler()->SplitsCubeToVectorTransportInHardware() ||
+      CHECK_SPAN(!codegen.GetBackend()
+                         .RequireExtension<AscendCrossCoreSpec>()
+                         .splits_cube_to_vector_transport_in_hardware ||
                      lane_stride == capacity->value_,
                  op->span_)
           << op_name << ": lane_stride must equal the physical lane capacity for hardware split transport";
@@ -590,7 +597,8 @@ static std::string MakeInitializePipeCodegenPTO(const char* target, const CallPt
 
   std::ostringstream oss;
   oss << "pto." << target << "_initialize_pipe "
-      << FormatInitializePipeAttrs(op, dir_mask, slot_size, *codegen.GetBackendHandler());
+      << FormatInitializePipeAttrs(op, dir_mask, slot_size,
+                                   codegen.GetBackend().RequireExtension<AscendCrossCoreSpec>());
   const int pipe_id = op->GetKwarg<int>("id", 0);
   constexpr int c2v = ir::core_affinity::kDirMaskC2V;
   constexpr int both = c2v | ir::core_affinity::kDirMaskV2C;
@@ -653,8 +661,8 @@ static std::string MakeCrossCoreSyncCodegenPTO(const char* action, const CallPtr
   return "";
 }
 
-static std::string MakeIntraBlockSyncCodegenPTO(const char* action, const CallPtr& op,
-                                                codegen::CodegenBase& codegen_base) {
+static std::string MakeIntraBlockSyncCodegenPTO(AscendPtoTarget pto_target, const char* action,
+                                                const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() <= 1, op->span_)
       << "Named intra-block sync accepts at most one dynamic event-id operand";
@@ -673,7 +681,7 @@ static std::string MakeIntraBlockSyncCodegenPTO(const char* action, const CallPt
     INTERNAL_CHECK_SPAN(event_id >= 0 && event_id <= 31, op->span_)
         << "Named intra-block static event_id must be in [0, 31]";
   }
-  if (codegen.GetBackendHandler()->GetPtoTargetArch() != "a5") {
+  if (pto_target != AscendPtoTarget::kA5) {
     CHECK_SPAN(pipe != static_cast<int>(ir::PipeType::S), op->span_)
         << "Named intra-block PIPE_S requires A5; A2/A3 supports FIX, MTE1, MTE2, MTE3, or V";
     CHECK_SPAN(!op->HasKwarg("event_id") || op->GetKwarg<int>("event_id") <= 15, op->span_)
@@ -712,7 +720,8 @@ static std::string MakeSetFFTSCodegenPTO(const CallPtr& op, codegen::CodegenBase
   return "";
 }
 
-void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
+                          const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;
@@ -745,9 +754,10 @@ void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string
     return emit_flag(op, base, "wait_flag");
   });
 
-  auto emit_buffer_lock = [](const ir::CallPtr& op, codegen::CodegenBase& base, const char* instruction) {
+  auto emit_buffer_lock = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& base,
+                                       const char* instruction) {
     auto& codegen = AsPto(base);
-    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" && codegen.IsAICFunction(), op->span_)
+    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
         << op->op_->name_ << " requires an A5 AIC function";
     codegen.RecordExplicitPipeFlag();
     INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Buffer lock requires one buffer ID";
@@ -814,11 +824,11 @@ void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string
   reg("system.sync_wait", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeCrossCoreSyncCodegenPTO("wait", op, codegen);
   });
-  reg("system.set_intra_block", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeIntraBlockSyncCodegenPTO("set", op, codegen);
+  reg("system.set_intra_block", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakeIntraBlockSyncCodegenPTO(pto_target, "set", op, codegen);
   });
-  reg("system.wait_intra_block", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeIntraBlockSyncCodegenPTO("wait", op, codegen);
+  reg("system.wait_intra_block", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakeIntraBlockSyncCodegenPTO(pto_target, "wait", op, codegen);
   });
   reg("system.set_ffts", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSetFFTSCodegenPTO(op, codegen);

@@ -24,10 +24,13 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -36,6 +39,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
@@ -47,7 +51,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -66,6 +70,7 @@ using pto_ops_detail::CheckSubviewTileCompat;
 using pto_ops_detail::EmitPartitionViewPTO;
 using pto_ops_detail::EnsureStaticViewTileSsa;
 using pto_ops_detail::EnsureTileViewSsa;
+using pto_ops_detail::GenerateInsOutsClause;
 using pto_ops_detail::GetDimStrings;
 using pto_ops_detail::GetIndexOffsetCodes;
 using pto_ops_detail::GetSizeCodes;
@@ -82,7 +87,8 @@ using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
 //      and FIXPIPE Acc->Mat writebacks;
 //      otherwise pto.subview + pto.tmov into the destination window.
 // Arguments: args[0] = target (destination base), args[1] = source, args[2] = offset MakeTuple
-static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                              codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 3, op->span_)
       << "tile.assemble requires 3 arguments (target, source, offset), got " << op->args_.size();
@@ -109,10 +115,9 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                                       result_tile_type->memory_space_ == ir::MemorySpace::Mat;
   const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
   const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(*target_tile_type);
-  const bool is_a5_bf16_vec_to_mat = codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" &&
-                                     source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
-                                     result_tile_type->memory_space_ == ir::MemorySpace::Mat &&
-                                     source_tile_type->dtype_ == DataType::BF16;
+  const bool is_a5_bf16_vec_to_mat =
+      pto_target == AscendPtoTarget::kA5 && source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+      result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16;
   const bool padded_bf16_mat_insert =
       is_a5_bf16_vec_to_mat && target_tile_type->dtype_ == DataType::BF16 &&
       source_view.compact == ir::CompactMode::row_plus_one && target_view.compact == ir::CompactMode::null &&
@@ -345,7 +350,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                           source_view.blayout == ir::TileLayout::row_major &&
                           source_view.slayout == ir::TileLayout::none_box &&
                           (dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16);
-  if (vec_insert && codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3") {
+  if (vec_insert && pto_target == AscendPtoTarget::kA2A3) {
     // The A2/A3 ISA checks this at runtime. Reject a known-invalid offset here
     // instead of turning an assembler failure into a device-side assertion.
     // Dynamic offsets retain the same alignment precondition.
@@ -513,7 +518,8 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
 // because ptoas types pto.subview's `sizes` as a static I64ArrayAttr while
 // `valid_row`/`valid_col` are Optional<Index> SSA operands (PTOOps.td SubViewOp) —
 // so only the valid side, and the GM partition_view sizes, can be dynamic.
-static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                           codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 5 || op->args_.size() == 6, op->span_)
       << "tile.gather_row requires 5-6 arguments "
@@ -602,8 +608,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const auto& source_view = src_tensor_type->tensor_view_;
   const bool mx_scale = source_view.has_value() && source_view->layout == ir::TensorLayout::MX_A_ND;
   if (mx_scale) {
-    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
-        << "MX_A_ND gather requires A5";
+    CHECK_SPAN(pto_target == AscendPtoTarget::kA5, op->span_) << "MX_A_ND gather requires A5";
     CHECK_SPAN(!codegen.IsTileViewName(input_dst) && !codegen.IsTileViewName(dst), op->span_)
         << "MX_A_ND gather destination must be a packed local Mat allocation";
   }
@@ -741,7 +746,9 @@ static std::string MakeSort32CodegenPTO(const std::string& pto_op_name, const Ca
 
   // Preserve the existing A2/A3 bridge for every planner. A5 additionally
   // needs it only when PyPTO/DSA-RP emits fixed addresses and invokes level3.
-  const bool level3 = codegen.GetBackendHandler()->RequiresLevel3TmpScratch() || codegen.EmitTileAddr();
+  const bool level3 =
+      codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.requires_level3_tmp_scratch ||
+      codegen.EmitTileAddr();
   std::string src = codegen.GetExprAsCode(op->args_[0]);
   std::string idx = codegen.GetExprAsCode(op->args_[1]);
   std::string src_type = codegen.GetExprTypeAnnotation(op->args_[0]);
@@ -885,7 +892,7 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op, codegen::Codeg
   std::string kv_ty = codegen.GetExprTypeAnnotation(op->args_[1]);
   std::string tmp_ty = codegen.GetExprTypeAnnotation(op->args_[2]);
 
-  if (codegen.GetBackendHandler()->RequiresLevel3TmpScratch()) {
+  if (codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.requires_level3_tmp_scratch) {
     const auto scratch = StaticLogicalBufferDescriptor(op->args_[2]->GetType());
     // Runtime valid extents do not change the physical workspace layout.
     const auto source_tile = As<ir::TileType>(op->args_[0]->GetType());
@@ -1400,7 +1407,43 @@ static std::string MakeTMovX2ZzCodegenPTO(const CallPtr& op, codegen::CodegenBas
   return "";
 }
 
-void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+bool SupportsAscendExtractPreQuant(AscendPtoTarget target, const DataType& src, const DataType& dst) {
+  // CheckTMovAccToMat on A2/A3 accepts only signed INT8 from an FP32 Acc.
+  if (target == AscendPtoTarget::kA2A3 && src == DataType::FP32) return dst == DataType::INT8;
+  // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
+  if (target == AscendPtoTarget::kA5 && dst == DataType::HF8) return false;
+  return SupportsAscendGmPreQuant(target, src, dst);
+}
+
+bool SupportsAscendMatPreQuant(const DataType& src, const DataType& dst) {
+  // PTOAS 0.65 resolves the typed scale overload for the validated DEQF16 path.
+  return src == DataType::INT32 && dst == DataType::FP16;
+}
+
+static OpSupportResult CheckAssembleSupport(const CallPtr& call) {
+  if (!ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant")) return {OpSupportStatus::Supported, ""};
+  if (call->args_.size() < 2 || !call->args_[0] || !call->args_[1]) {
+    return {OpSupportStatus::Unknown, "tile.assemble requires target and source tiles"};
+  }
+  const auto dst = As<ir::TileType>(call->args_[0]->GetType());
+  const auto src = As<ir::TileType>(call->args_[1]->GetType());
+  if (!src || !dst || !src->GetMemorySpace() || !dst->GetMemorySpace()) {
+    return {OpSupportStatus::Unknown, "tile.assemble requires resolved tile memory spaces"};
+  }
+  if (src->GetMemorySpace() != ir::MemorySpace::Acc || dst->GetMemorySpace() != ir::MemorySpace::Mat) {
+    return {OpSupportStatus::Unsupported, "pre_quant requires an Acc-to-Mat writeback"};
+  }
+  if (SupportsAscendMatPreQuant(src->dtype_, dst->dtype_)) return {OpSupportStatus::Supported, ""};
+  return {OpSupportStatus::Unsupported,
+          "the fix-pipe has no scale-bearing " + src->dtype_.ToString() + " -> " + dst->dtype_.ToString() +
+              " mode. Supported Mat targets from a '" + src->dtype_.ToString() + "' accumulator here are " +
+              (SupportsAscendMatPreQuant(src->dtype_, DataType::FP16) ? "fp16" : "none") +
+              ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move that to "
+              "Mat."};
+}
+
+void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
+                         const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;
@@ -1743,9 +1786,9 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     return std::string("");
   });
 
-  reg("tile.tpush_to_aiv_direct", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg("tile.tpush_to_aiv_direct", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
-    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" && codegen.IsAICFunction(), op->span_)
+    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
         << "Direct tpush_to_aiv requires an explicit A5 AIC function";
     const auto& acc = op->args_[0];
     const auto& dst = op->args_[1];
@@ -1789,17 +1832,120 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     return std::string("");
   });
 
-  reg("tile.mark_remote_written", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg("tile.mark_remote_written", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
-    CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5" && codegen.IsAIVFunction(), op->span_)
+    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAIVFunction(), op->span_)
         << "tile.mark_remote_written requires an explicit A5 AIV function";
     // The peer write has already happened; this is an IR memory effect only.
     return std::string("");
   });
 
-  reg("tile.assemble", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileAssembleCodegenPTO(op, codegen);
-  });
+  // tile.move → pto.tmov.
+  //
+  // tile.move is registered not_inplace_safe(), so the PyPTO and DSA-RP
+  // planners must assign distinct source and destination addresses. Validate
+  // that invariant here as well: explicit MemRef bindings and hand-built IR can
+  // bypass planner-created no-alias constraints, and TMOV does not support an
+  // in-place same-address instruction.
+  if (ShouldRegister(exclude_ops, "tile.move")) {
+    backend.RegisterOp("tile.move")
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          if (ir::GetFixpipeScaleOperand(call) && backend.GetMemSize(ir::MemorySpace::Scaling) == 0) {
+            return {OpSupportStatus::Unsupported,
+                    "tile.move with a FIXPIPE scale tile requires A5 Scaling memory"};
+          }
+          const auto src =
+              !call->args_.empty() && call->args_[0] ? As<ir::TileType>(call->args_[0]->GetType()) : nullptr;
+          const auto dst = As<ir::TileType>(call->GetType());
+          if (!src || !dst) {
+            return {OpSupportStatus::Unknown, "tile.move requires source and result tile types"};
+          }
+          if (src->GetMemorySpace() == ir::MemorySpace::Mat &&
+              dst->GetMemorySpace() == ir::MemorySpace::Bias &&
+              !backend.RequireExtension<AscendL0Spec>().SupportsMatToBiasMove(src->dtype_, dst->dtype_)) {
+            return {OpSupportStatus::Unsupported, "cannot move a " + src->dtype_.ToString() +
+                                                      " Mat bias into a " + dst->dtype_.ToString() +
+                                                      " Bias tile"};
+          }
+          return {OpSupportStatus::Supported, ""};
+        })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+          auto& codegen = AsPto(codegen_base);
+          if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
+            const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+            const auto dst = codegen.GetCurrentResultTileType();
+            CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
+                << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
+            const auto& acc = op->args_[0];
+            // The scaled TMOV overload types each input individually in PTO assembly.
+            std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
+                               codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) +
+                               " : " + codegen.GetExprTypeAnnotation(scale) + ") outs(" +
+                               codegen.GetCurrentResultTarget() + " : " +
+                               codegen.GetCurrentResultTileBufTypeString() + ")";
+            if (op->GetKwarg<bool>("pre_relu", false)) {
+              line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+            }
+            codegen.Emit(line);
+            return std::string("");
+          }
+          INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
+              << "tile.move expects a tile and an optional FIXPIPE scale tile";
+          CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
+              << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
+
+          // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
+          // and the reuse-packer's not_inplace_safe gate are both skipped). A
+          // redundant loop-carry write-back that YieldFixupMutator inserts collapses
+          // onto a single tile_buf handle, and PTO codegen re-points the producer at
+          // the phi handle (#1956/#1985). Elide only that exact case — src and dst
+          // denote one handle — so we never emit an illegal same-handle pto.tmov.
+          if (!codegen.EmitTileAddr()) {
+            std::string src_ssa = codegen.GetExprAsCode(op->args_[0]);
+            if (!src_ssa.empty() && src_ssa == codegen.GetCurrentResultTarget()) {
+              return std::string("");  // no-op: one handle, the op already wrote in place
+            }
+            codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
+            return std::string("");
+          }
+
+          const auto src_var = AsVarLike(op->args_[0]);
+          const auto dst_var = codegen.GetCurrentResultVar();
+          if (src_var && dst_var) {
+            const auto src_tile = As<ir::TileType>(src_var->GetType());
+            const auto dst_tile = As<ir::TileType>(dst_var->GetType());
+            if (src_tile && dst_tile && src_tile->memref_.has_value() && dst_tile->memref_.has_value()) {
+              const auto src_space = src_tile->GetMemorySpace();
+              const auto dst_space = dst_tile->GetMemorySpace();
+              if (src_space.has_value() && dst_space.has_value() && *src_space == *dst_space) {
+                const ir::MemRefPtr& src_memref = *src_tile->memref_;
+                const ir::MemRefPtr& dst_memref = *dst_tile->memref_;
+                if (src_memref && dst_memref && src_memref->byte_offset_ && dst_memref->byte_offset_ &&
+                    ir::AreExprsEqual(src_memref->byte_offset_, dst_memref->byte_offset_)) {
+                  const auto const_offset = As<ir::ConstInt>(src_memref->byte_offset_);
+                  const std::string address = const_offset
+                                                  ? "byte offset " + std::to_string(const_offset->value_)
+                                                  : "the same symbolic byte offset";
+                  CHECK_SPAN(false, op->span_)
+                      << "tile.move requires distinct source and destination addresses in "
+                      << ir::MemorySpaceToString(*src_space) << ", but both resolve to " << address;
+                }
+              }
+            }
+          }
+
+          codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
+          return std::string("");
+        });
+  }
+
+  if (ShouldRegister(exclude_ops, "tile.assemble")) {
+    backend.RegisterOp("tile.assemble")
+        .f_check_support(CheckAssembleSupport)
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTileAssembleCodegenPTO(pto_target, op, codegen);
+        });
+  }
 
   reg("tile.tquant_mx_raw", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTQuantMxCodegenPTO(op, codegen);
@@ -1809,11 +1955,11 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     return MakeTMovX2ZzCodegenPTO(op, codegen);
   });
 
-  reg("tile.gather_row", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherRowCodegenPTO(op, codegen);
+  reg("tile.gather_row", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakeGatherRowCodegenPTO(pto_target, op, codegen);
   });
 
-  auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto emit_extract = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     const auto channel_scale = ir::GetFixpipeScaleOperand(op);
     const auto runtime_scale = ir::GetFixpipeScalarOperand(op);
@@ -1882,8 +2028,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     std::ostringstream oss;
     oss << "pto.textract ins(" << src << ", " << offsets[0] << ", " << offsets[1];
     if (scale || runtime_scale) {
-      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(
-                     source_tile->dtype_, result_tile->dtype_, BackendHandler::FixpipeDest::kExtractMat),
+      CHECK_SPAN(SupportsAscendExtractPreQuant(pto_target, source_tile->dtype_, result_tile->dtype_),
                  op->span_)
           << "tile.extract pre_quant does not support " << source_tile->dtype_.ToString() << " -> "
           << result_tile->dtype_.ToString() << " on this backend";
@@ -2023,7 +2168,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     return std::string("");
   });
 
-  reg("tile.transpose_view", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  reg("tile.transpose_view", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     // Zero-copy fractal-layout reinterpretation (NZ<->ZN).
     //  - The result var owns a pre-declared pto.alloc_tile already carrying the
     //    transposed (ZN) type, aliased to the source buffer's address through the
@@ -2117,8 +2262,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
       return tile && tile->GetMemorySpace() == ir::MemorySpace::Vec &&
              ir::tile_view_semantics::IsMxScaleView(*tile);
     };
-    if (is_vec_scale(src_tile) && is_vec_scale(result_tile) &&
-        codegen.GetBackendHandler()->GetPtoTargetArch() == "a5") {
+    if (is_vec_scale(src_tile) && is_vec_scale(result_tile) && pto_target == AscendPtoTarget::kA5) {
       // PTOAS accepts the direct boxed E8M0 transpose only in Mat. Both Vec
       // orientations alias the same packed bytes: transpose a uint8 view,
       // then bind the result's E8M0 type over those bytes.

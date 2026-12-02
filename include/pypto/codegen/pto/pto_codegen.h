@@ -131,11 +131,12 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Backend handler for backend-specific codegen decisions.
    *
-   * Never null: the constructor requires a backend that exposes a handler.
-   * Used by op-emit callbacks that must gate behaviour on the target backend
-   * (e.g. rejecting a bf16 atomic-add store on Ascend950).
+   * Retained for callers of the legacy handler interface.
    */
   [[nodiscard]] const backend::BackendHandler* GetBackendHandler() const;
+
+  /// Target whose registered rules and extensions govern this emission.
+  [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }
 
   /**
    * @brief Warn that `high_precision=True` will not run on the target backend.

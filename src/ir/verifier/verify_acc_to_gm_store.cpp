@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -16,9 +17,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
@@ -43,7 +46,7 @@ namespace {
 ///
 /// **The destination must be in the backend's whitelist.** The fix-pipe writes
 /// an accumulator to global memory through a fixed destination set
-/// (INT32/FP32/FP16[/BF16], see `BackendHandler::SupportsAccToGmDtype`). An
+/// (INT32/FP32/FP16/BF16, checked by the registered store rule). An
 /// INT8/INT16 destination is not in it, and ptoas rejects the resulting
 /// `pto.tstore` -- but only after codegen, pointing at a line in a generated
 /// `.pto` the user never wrote. One such program also tends to trip a *second*,
@@ -71,8 +74,8 @@ namespace {
 class AccToGmStoreVisitor : public IRVisitor {
  public:
   AccToGmStoreVisitor(std::vector<Diagnostic>& diagnostics, std::string func_name,
-                      const backend::BackendHandler* handler)
-      : diagnostics_(diagnostics), func_name_(std::move(func_name)), handler_(handler) {}
+                      const backend::Backend* backend)
+      : diagnostics_(diagnostics), func_name_(std::move(func_name)), backend_(backend) {}
 
   void VisitExpr_(const CallPtr& op) override {
     CheckStore(op);
@@ -142,7 +145,7 @@ class AccToGmStoreVisitor : public IRVisitor {
     if (scale_tile) {
       // The packed vector modes are validated by tile.store type deduction.
       // The scalar scale-bearing table below describes different ISA overloads.
-      if (handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+      if (backend_->GetMemSize(MemorySpace::Scaling) == 0) {
         diagnostics_.emplace_back(DiagnosticSeverity::Error, "AccToGmStoreValid", 1,
                                   "tile.store with a FIXPIPE scale tile requires A5 Scaling memory",
                                   call->span_);
@@ -150,73 +153,43 @@ class AccToGmStoreVisitor : public IRVisitor {
       return;
     }
 
-    // A `pre_quant` store is the scale-bearing writeback, so neither rule below
-    // applies to it: the destination whitelist excludes exactly the INT8 that a
-    // requantizing store exists to reach, and the unscaled conversion table is
-    // the set this one is the complement of. One backend query decides it.
-    if (GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value()) {
-      CheckPreQuantStore(call, src_dtype, dtype);
-      return;
+    // This verifier owns the FIXPIPE dtype contract. A combined atomic or NZ
+    // store also has independent target rules. Query its ordinary GM writeback
+    // in that case so an unrelated failure cannot be reported as a dtype error.
+    CallPtr writeback = call;
+    if (call->GetKwarg<int>("atomic", 0) != 0 ||
+        (tensor_type->tensor_view_ && tensor_type->tensor_view_->layout == TensorLayout::NZ)) {
+      auto operands = args;
+      operands[kOutputTensorArg] = std::make_shared<Var>(
+          "dst", std::make_shared<TensorType>(tensor_type->shape_, dtype, std::nullopt), call->span_);
+      auto kwargs = call->kwargs_;
+      kwargs.erase(
+          std::remove_if(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "atomic"; }),
+          kwargs.end());
+      writeback = std::make_shared<Call>(call->op_, std::move(operands), std::move(kwargs), call->span_);
     }
-
-    if (!handler_->SupportsAccToGmDtype(dtype)) {
-      diagnostics_.emplace_back(
-          DiagnosticSeverity::Error, "AccToGmStoreValid", /*error_code=*/1,
-          "cube accumulator cannot be stored directly into a '" + dtype.ToString() +
-              "' global tensor on the '" + handler_->GetPtoTargetArch() + "' backend (function '" +
-              func_name_ + "'). The fix-pipe narrows an Acc tile only into INT32/FP32/FP16" +
-              (handler_->SupportsAccToGmDtype(DataType::BF16) ? "/BF16" : "") +
-              ". Narrow through the vector unit first -- cast the matmul result to '" + dtype.ToString() +
-              "' (e.g. pl.cast(result, ...)) and store that -- or accumulate "
-              "into an INT32/FP32 tensor and convert afterwards.",
-          call->span_);
-      return;
+    const auto support = backend_->CheckOpSupport(writeback);
+    if (support.status != backend::OpSupportStatus::Unsupported) return;
+    const auto& arch = backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch;
+    std::string context;
+    if (GetOptionalDoubleKwarg(call->kwargs_, "pre_quant")) {
+      context = "a '" + src_dtype.ToString() + "' cube accumulator cannot be stored into a '" +
+                dtype.ToString() + "' global tensor with a pre_quant scale on the '" + arch +
+                "' backend (function '" + func_name_ + "'): ";
+    } else if (!backend::SupportsAscendAccToGmDtype(dtype)) {
+      context = "cube accumulator cannot be stored directly into a '" + dtype.ToString() +
+                "' global tensor on the '" + arch + "' backend (function '" + func_name_ + "'). ";
+    } else {
+      context = "a '" + src_dtype.ToString() + "' cube accumulator cannot be stored into a '" +
+                dtype.ToString() + "' global tensor (function '" + func_name_ + "'): ";
     }
-
-    // Whitelisted destination, but not one the fix-pipe can reach from this
-    // accumulator: the unscaled writeback only narrows f32 -> f16/bf16, so an
-    // INT32 accumulator leaves as INT32 or not at all.
-    if (CubeWritebackSupportsDataType(src_dtype, dtype)) return;
-
-    diagnostics_.emplace_back(
-        DiagnosticSeverity::Error, "AccToGmStoreValid", /*error_code=*/1,
-        "a '" + src_dtype.ToString() + "' cube accumulator cannot be stored into a '" + dtype.ToString() +
-            "' global tensor (function '" + func_name_ +
-            "'): the fix-pipe writeback converts only FP32 -> FP16/BF16, so reaching '" + dtype.ToString() +
-            "' from '" + src_dtype.ToString() + "' is " +
-            DescribeCubeWritebackScaledConversion(src_dtype, dtype) +
-            " and needs a scale this store cannot carry. Convert in the vector unit instead -- "
-            "pl.cast(result, " +
-            dtype.ToString() + ") and store that -- or store into a '" + src_dtype.ToString() +
-            "' tensor (for a matmul, that is out_dtype=" + src_dtype.ToString() + ").",
-        call->span_);
-  }
-
-  /// The scale-bearing Acc->GM writeback: legality is one backend table
-  /// (`SupportsFixpipePreQuant`), transcribed from pto-isa rather than from the
-  /// assembler, because a5's ptoas verifies no dtype pair here and pto-isa
-  /// answers an unsupported one by dropping the scale instead of failing. So a
-  /// pair this table rejects would otherwise reach the device and return
-  /// unscaled numbers, which is why it is an error and not a perf hint.
-  void CheckPreQuantStore(const CallPtr& call, const DataType& src_dtype, const DataType& dst_dtype) {
-    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, backend::BackendHandler::FixpipeDest::kGm)) {
-      return;
-    }
-    diagnostics_.emplace_back(
-        DiagnosticSeverity::Error, "AccToGmStoreValid", /*error_code=*/1,
-        "a '" + src_dtype.ToString() + "' cube accumulator cannot be stored into a '" + dst_dtype.ToString() +
-            "' global tensor with a pre_quant scale on the '" + handler_->GetPtoTargetArch() +
-            "' backend (function '" + func_name_ + "'): the fix-pipe has no scale-bearing " +
-            src_dtype.ToString() + " -> " + dst_dtype.ToString() + " mode. Supported destinations from a '" +
-            src_dtype.ToString() + "' accumulator here are " +
-            DescribeFixpipePreQuantTargets(*handler_, src_dtype, backend::BackendHandler::FixpipeDest::kGm) +
-            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and store that.",
-        call->span_);
+    diagnostics_.emplace_back(DiagnosticSeverity::Error, "AccToGmStoreValid", 1, context + support.reason,
+                              call->span_);
   }
 
   std::vector<Diagnostic>& diagnostics_;
   std::string func_name_;
-  const backend::BackendHandler* handler_;
+  const backend::Backend* backend_;
 };
 
 }  // namespace
@@ -233,13 +206,13 @@ class AccToGmStoreValidPropertyVerifierImpl : public PropertyVerifier {
     // accepts. Both lookups below CHECK-fail when unconfigured, so probe first.
     if (!backend::BackendConfig::IsConfigured()) return;
     const auto* ctx = PassContext::Current();
-    const backend::BackendHandler* handler =
-        ctx != nullptr ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-    if (handler == nullptr) return;
+    const backend::Backend* backend =
+        ctx != nullptr ? ctx->TryGetBackend() : backend::BackendConfig::GetBackend();
+    if (backend == nullptr) return;
 
     for (const auto& [global_var, func] : program->functions_) {
       if (!func) continue;
-      AccToGmStoreVisitor visitor(diagnostics, func->name_, handler);
+      AccToGmStoreVisitor visitor(diagnostics, func->name_, backend);
       visitor.VisitFunction(func);
     }
   }

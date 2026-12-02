@@ -17,7 +17,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend_handler.h"
-#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
@@ -122,22 +121,6 @@ PropertyVerifierPtr CreateFixpipeEpilogueValidPropertyVerifier();
 
 /// Return an error for a resolved FIXPIPE extract unsupported on this target, or an empty string.
 std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call);
-
-/**
- * @brief List the fix-pipe pre-quant destinations reachable from @p src_dtype
- *
- * Both halves of the epilogue contract reject a dtype pair, and a diagnostic
- * that only refuses leaves the author guessing which dtype would work. Shared
- * so the Acc->Mat and Acc->GM messages cannot drift apart while describing the
- * same backend table.
- *
- * @param handler Backend whose table is consulted
- * @param src_dtype Accumulator element type
- * @param dest Which writeback is being described
- * @return Slash-separated dtype names, or "none" when the source reaches nothing
- */
-std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest);
 
 /**
  * @brief Factory for the Acc compact-mode property verifier

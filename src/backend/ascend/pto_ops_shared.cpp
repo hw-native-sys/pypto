@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -41,7 +40,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -177,7 +176,7 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
 // Scaling allocation, whereas PTOAS cannot enforce the 4 KiB hardware limit.
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen) {
-  const auto capacity = codegen.GetBackendHandler()->GetCapacityBytes(ir::MemorySpace::Scaling);
+  const auto capacity = codegen.GetBackend().GetMemSize(ir::MemorySpace::Scaling);
   CHECK_SPAN(capacity != 0, op->span_) << op->op_->name_ << " with a FIXPIPE scale tile requires A5";
   CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
       << op->op_->name_ << " requires a PyPTO memory planner to enforce the 4 KiB FIXPIPE limit";

@@ -2580,31 +2580,22 @@ class TopDownRetargeter {
       return false;
     }
     if (FixedOutputMemoryConflicts(entry, *call, target_memory)) return false;
-    if (!entry.IsInplaceSafe()) {
-      const size_t read_arg_count = IsA5Prelu(call) ? 2 : call->args_.size();
-      if (CallReadsBase(*call, target->base_.get(), read_arg_count)) return false;
+    const auto rule = GetOutputAliasRule(call);
+    ExprReadBaseCollector reads;
+    if (rule && rule->forbidden_output_alias_args) {
+      for (size_t index : *rule->forbidden_output_alias_args) {
+        if (index < call->args_.size()) reads.VisitExpr(call->args_[index]);
+      }
+    } else if (!entry.IsInplaceSafe()) {
+      for (const auto& arg : call->args_) reads.VisitExpr(arg);
     }
-    if (op_predicates::CastRequiresDisjointSource(call, !IsA5Target()) &&
-        CallReadsBase(*call, target->base_.get(), 1)) {
-      return false;
-    }
+    if (reads.bases.count(target->base_.get())) return false;
 
     // Unconstrained: check liveness, then plan retype.  (Skipped for if-phi
     // branch coalescing, where branch exclusivity is a stronger guarantee.)
     if (check_liveness && !IsTargetDeadAtAssign(def, target)) return false;
     PlanRewrite(var, target, target_memory);
     return true;
-  }
-
-  /// True if any argument of the call is a TileType Var whose MemRef base
-  /// is `target_base`.  Used to detect would-be in-place execution before
-  /// we retype the output onto the same buffer.
-  static bool CallReadsBase(const Call& call, const Var* target_base, size_t arg_count) {
-    ExprReadBaseCollector c;
-    for (size_t i = 0; i < std::min(arg_count, call.args_.size()); ++i) {
-      c.VisitExpr(call.args_[i]);
-    }
-    return c.bases.count(target_base) > 0;
   }
 
   static bool HasKwarg(const Call& call, const std::string& key) {

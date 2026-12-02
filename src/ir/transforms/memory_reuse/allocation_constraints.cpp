@@ -60,9 +60,8 @@ namespace pypto {
 namespace ir {
 namespace {
 using memory_reuse::ForbidAliasMap;
+using memory_reuse::GetOutputAliasRule;
 using memory_reuse::HazardInputs;
-using memory_reuse::IsA5Prelu;
-using memory_reuse::IsA5Target;
 using memory_reuse::TileMemRefBase;
 
 // ---------------------------------------------------------------------------
@@ -322,13 +321,13 @@ class ForbidAliasCollector : public IRVisitor {
             if (auto v = AsVarLike(call->args_[i])) forbidden_inputs.push_back(v);
           }
         };
-        if (!entry.IsInplaceSafe()) {
-          // Non-in-place ops forbid output aliasing active inputs. A5 TPRELU
-          // retains tmp (arg 2) in the ABI but does not read it, so only src
-          // and slope remain active.
-          const size_t forbidden_arg_count = IsA5Prelu(call) ? 2 : call->args_.size();
-          for (size_t i = 0; i < forbidden_arg_count; ++i) forbid_arg(i);
-        } else {
+        const auto rule = GetOutputAliasRule(call);
+        if (rule && rule->forbidden_output_alias_args) {
+          for (size_t i : *rule->forbidden_output_alias_args) forbid_arg(i);
+        } else if (!entry.IsInplaceSafe()) {
+          for (size_t i = 0; i < call->args_.size(); ++i) forbid_arg(i);
+        }
+        if (entry.IsInplaceSafe()) {
           for (size_t i : entry.ForbidOutputAliasArgs()) forbid_arg(i);
         }
         // Buffer conversion contracts constrain packing before lowering. This
@@ -353,11 +352,6 @@ class ForbidAliasCollector : public IRVisitor {
               if (pair.second == conversion->input_count && !pair.exact_allowed) forbid_arg(pair.first);
             }
           }
-        }
-        // Narrowing is also unsafe on A2/A3: TCVT writes every row's head
-        // before reading the tails, clobbering earlier rows' unread source.
-        if (op_predicates::CastRequiresDisjointSource(call, !IsA5Target())) {
-          forbid_arg(0);
         }
         // In-place safety permits exact aliases, not a packed output placed
         // inside a strided input window. Constrain the input's whole storage

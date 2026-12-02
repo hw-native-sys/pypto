@@ -35,10 +35,15 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 两个目标均注册以下契约，其 Ascend 实现在 `backend/ascend/` 下。
 
 - `AscendTargetSpec::toolchain` 描述 PTOAS 调用、仿真器、启动 API、三级算子的显式临时空间和精度选择。
+  `CheckAscendIncoreDataTypeSupport` 通过 `supports_packed_fp4_incore` 检查打包 FP4 的载体 ABI。
+  仅 950 支持两种打包 FP4 格式。
   `kernel_abi` 管理包装器与 lane 下发的契约，包括运行时 subblock 桥接和无切分时的双 AIV 下发。
   `memory` 提供 GM 访问粒度、L2 缓存行大小与最内维性能提示阈值。
+- `AscendCastSpec::edges` 列出类型转换合法化所用的有向单指令 TCVT 转换。
 - `AscendL0Spec` 提供 Cube 分块约束、累加器对齐、Mat 临时缓冲区精度和经过标定的
   `AscendL0CostModel`。分块选择与物理空间分配使用同一条 L0C 对齐规则。
+  `SupportsMatToBiasMove` 检查源类型与偏置类型。`acc_to_nz_gm_store_max_cols`
+  表示 Acc 写入 NZ 格式 GM 的最大列数，910 为 4095，950 为零。
 - `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
   传输视图与消费者环槽位规划函数显式接收该规格。
 - `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`
@@ -49,8 +54,9 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 - **910** 注册 `AscendBufferIrSpec` 以支持 Buffer IR 选择、转换及索引操作，并注册
   `AscendLocalSoftwarePipelineSpec` 以支持运行时确定迭代次数的本地软件流水线。
 - **950** 注册 `AscendSimtSpec`（线程块维度、线程数上限及寄存器分档）、
-  `AscendRegSpec`（RegScope、VF 和合法寄存器类型）、`AscendUrmaSpec`（描述符临时空间）及
-  `AscendMxSpec`（缩放因子寻址）。
+  `AscendRegSpec`（RegScope、VF 和合法寄存器类型）、`AscendUrmaSpec`（描述符临时空间）、
+  `AscendMxSpec`（缩放因子寻址）和 `AscendFlatGatherSpec`（使用扁平索引对整个二维 tile 做 gather）。
+  缺少 gather 扩展时，降级过程逐行处理。
 
 架构无关的 `HardwareLoopCapability` 位于 `backend/common/`。注册后，
 `PassContext::GetHardwareLoopProfile()` 返回该扩展的配置。两个内置目标目前均使用默认的不支持配置。
@@ -104,6 +110,27 @@ pass 通过 `PassContext::CurrentBackend()` 查询后端扩展，通过
 路径前保留既有循环回退行为。该查询独立于跨核传输，不表示硬件是否支持相关事件。
 
 ## 注册算子规则
+
+`Backend::CheckOpSupport(op_name)` 检查算子是否在指定后端注册。
+`Backend::CheckOpSupport(call)` 还会执行已注册的操作数规则。
+`src/backend/ascend/pto_ops_*.cpp` 中的共享实现会在各后端注册算子时绑定 `AscendPtoTarget`。
+例如，两个目标都注册了 `tile.cmps`，其中仅 A5 支持 INT32 的大小比较。
+
+```python
+from pypto import backend
+
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
+result = target.check_op_support("tile.matmul_mx")
+assert result.status == backend.OpSupportStatus.Unsupported
+assert not result.supported
+# target.check_op_support(call) checks an existing ir.Call and returns the same result type.
+```
+
+`OpSupportResult.reason` 说明拒绝原因或缺失的信息（`Unknown`），支持时为空字符串。
+C++ 分配器通过 `Backend::GetOpAliasRule(call)` 查询必须与输出分开存储的输入下标。
+缺少规则或下标列表时使用 IR 算子的默认规则。显式空列表表示没有额外限制。
+A5 上的 PReLU 禁止输入 0 和 1 与输出共用存储。Cast 在两个目标上做拓宽转换时均禁止输入 0
+与输出共用存储，A2/A3 上的窄化转换也有此限制。
 
 `tile.sel` 和 `tile.sels` 在 `BackendOpInfo::scratch_plan_func` 中注册临时空间
 规划函数。TSELS 还在 `validate_func` 中注册既有的 dtype 和 MemRef 别名检查。

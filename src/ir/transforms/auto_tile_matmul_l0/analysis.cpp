@@ -250,10 +250,11 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // active backend. Preserve the historical fail-loud behavior here; the
   // explicit-L0 diagnostic above is optional when capacity is unavailable.
   const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
+  const auto& l0 = backend->RequireExtension<backend::AscendL0Spec>();
   const auto* handler = backend->GetHandler();
   INTERNAL_CHECK(handler) << "Internal error: BackendHandler is null";
   if (is_bias && bias_tile->GetMemorySpace() == MemorySpace::Mat &&
-      !handler->SupportsMatToBiasMove(bias_tile->dtype_, out_tile->dtype_)) {
+      !l0.SupportsMatToBiasMove(bias_tile->dtype_, out_tile->dtype_)) {
     hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-011",
                        "tile.matmul_bias: this backend cannot move a " + bias_tile->dtype_.ToString() +
                            " Mat bias into a " + out_tile->dtype_.ToString() +
@@ -278,7 +279,6 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.l0a_bytes = static_cast<uint32_t>(l0a_bytes);
   cfg.l0b_bytes = static_cast<uint32_t>(l0b_bytes);
   cfg.l0c_bytes = static_cast<uint32_t>(l0c_bytes);
-  const auto& l0 = backend->RequireExtension<backend::AscendL0Spec>();
   const auto& cost_model = l0.cost_model;
   cfg.bw_a = cost_model.bw_l0a;
   cfg.bw_b = cost_model.bw_l0b;
@@ -493,7 +493,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     cfg.min_m = static_cast<int>(M);
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
-    const int max_nz_store_columns = handler->GetAccToNzGmStoreMaxCols();
+    const int max_nz_store_columns = l0.acc_to_nz_gm_store_max_cols;
     CHECK_SPAN(max_nz_store_columns > 0, assign->span_)
         << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
     cfg.max_n = cfg.max_n == 0 ? max_nz_store_columns : std::min(cfg.max_n, max_nz_store_columns);
