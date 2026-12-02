@@ -70,8 +70,14 @@ def _validate_reference_call(op: _ir.Call) -> None:
     args = op.args
     # A vector FIXPIPE epilogue uses packed control words. Ordinary move
     # and store handlers would silently discard the per-channel conversion.
-    if (len(args) == 2 and op_name == _ir.get_op("tile.move").name) or (
-        len(args) == 4 and op_name == _ir.get_op("tile.store").name and isinstance(args[3].type, _ir.TileType)
+    if (
+        (len(args) == 5 and op_name == _ir.get_op("tile.extract").name)
+        or (len(args) == 2 and op_name == _ir.get_op("tile.move").name)
+        or (
+            len(args) == 4
+            and op_name == _ir.get_op("tile.store").name
+            and isinstance(args[3].type, _ir.TileType)
+        )
     ):
         raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
 
@@ -1052,12 +1058,23 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
 
 
-def _handle_tile_extract(a: list[str], _kw: dict[str, Any]) -> str:
-    # args: [src, idx_row, idx_col, shape] — the SSA-form Mat->Left/Right slice
-    # produced by AutoTileMatmulL0.  Numerically a 2D slice
-    # ``src[idx_row : idx_row + shape[0], idx_col : idx_col + shape[1]]``; the
-    # target memory space is irrelevant to the reference semantics.
-    return f"_tensor_slice({a[0]}, [{a[1]}, {a[2]}], {a[3]})"
+def _handle_tile_extract(a: list[str], kw: dict[str, Any]) -> str:
+    window = f"_tensor_slice({a[0]}, [{a[1]}, {a[2]}], {a[3]})"
+    if kw.get("pre_relu"):
+        window = f"torch.relu({window})"
+    if "pre_quant" in kw:
+        window = f"({window}.float() * float({str(kw['pre_quant'])!r}))"
+    dtype = kw.get("dtype")
+    if dtype is None:
+        return window
+    torch_dtype = "torch.float8_e4m3fn" if dtype == DataType.FP8E4M3FN else _torch_dtype(dtype)
+    if "pre_quant" in kw:
+        if dtype in (DataType.INT8, DataType.UINT8):
+            bounds = f"torch.iinfo({torch_dtype})"
+            window = f"{window}.round().clamp({bounds}.min, {bounds}.max)"
+        else:
+            window = f"{window}.clamp(-torch.finfo({torch_dtype}).max, torch.finfo({torch_dtype}).max)"
+    return f"{window}.to({torch_dtype})"
 
 
 def _pad_mode_literal(kw: dict[str, Any]) -> str:

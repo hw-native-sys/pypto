@@ -566,7 +566,7 @@ std::optional<ir::PipeType> InferCommonPtoPipe(const Backend& backend, const ir:
 
   if (const auto scale = ir::GetFixpipeScaleOperand(call)) {
     // Scaling supplies control words; only the accumulator is transferred.
-    const auto destination = ir::IsOp(call, "tile.move") ? ir::MemorySpace::Mat : ir::MemorySpace::DDR;
+    const auto destination = ir::IsOp(call, "tile.store") ? ir::MemorySpace::DDR : ir::MemorySpace::Mat;
     if (result_space != destination ||
         GetTypeMemorySpace(call->args_[0]->GetType()) != ir::MemorySpace::Acc ||
         GetTypeMemorySpace(scale->GetType()) != ir::MemorySpace::Scaling ||

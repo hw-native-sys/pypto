@@ -1979,6 +1979,25 @@ def test_tensor_write_returns_tensor():
 # ---------------------------------------------------------------------------
 
 
+def test_tile_extract_scaled_reference():
+    source = ir.Var("src", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    call = _op_call(
+        "tile.extract",
+        [source, _int(16), _int(32), _make_tuple(_int(16), _int(32))],
+        {"target_memory": ir.MemorySpace.Mat, "dtype": DataType.INT8, "pre_quant": -0.5, "pre_relu": True},
+    )
+    result = ir.Var("result", call.type, _span())
+    body = ir.SeqStmts([ir.AssignStmt(result, call, _span()), ir.ReturnStmt([result], _span())], _span())
+    func = _simple_function("f", [source], body, [call.type])
+    namespace: dict = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+    values = torch.arange(32 * 64, dtype=torch.int32).reshape(32, 64) - 1261
+    # Negative scale distinguishes the pre-activation order; the slice contains
+    # negative, positive, half-integer and saturated results.
+    expected = (values[16:, 32:].relu().float() * -0.5).round().clamp(-128, 127).to(torch.int8)
+    torch.testing.assert_close(namespace["f"](values), expected)
+
+
 def test_tile_assemble_writes_source():
     """tile.assemble should write source into target at offset."""
     target = _tile_var("target", [8, 8])

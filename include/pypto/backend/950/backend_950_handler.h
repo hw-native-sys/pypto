@@ -143,6 +143,8 @@ class Ascend950Handler : public BackendHandler {
   [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
                                              FixpipeDest dest) const override {
     if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
+    // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
+    if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
     if (src == DataType::FP32) {
       return dst_is_byte || dst == DataType::HF8 || dst == DataType::FP16 || dst == DataType::BF16 ||
