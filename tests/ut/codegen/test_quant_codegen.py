@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
-from pypto import ir
+from pypto import backend, codegen, ir
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.runtime import RunConfig
 
 
@@ -160,6 +161,65 @@ def test_quant_assembles_a5(asymmetric, dst_dtype, mode, scale_rows, scale_cols,
         assert "pto.tgetval" in mlir
         assert "pto.tsetval" in mlir
         assert "pto.textract" not in mlir
+
+
+@pytest.mark.parametrize(
+    ("mode", "source_dtype", "result_dtype", "instruction"),
+    [
+        ("symmetric", pl.FP32, pl.INT8, "quant_type = #pto<quant_type INT8_SYM>"),
+        ("asymmetric", pl.FP32, pl.UINT8, "quant_type = #pto<quant_type INT8_ASYM>"),
+        ("dequant", pl.INT16, pl.FP32, "pto.tdequant ins("),
+    ],
+)
+def test_tensor_row_quant_lowers_to_existing_instruction(mode, source_dtype, result_dtype, instruction):
+    symmetric = mode == "symmetric"
+    asymmetric = mode == "asymmetric"
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            src: pl.Tensor[[16, 64], source_dtype, pl.TensorView(valid_shape=[16, 47])],
+            scale: pl.Tensor[[16, 1], pl.FP32],
+            offset: pl.Tensor[[16, 1], pl.FP32],
+        ) -> pl.Tensor[[16, 64], result_dtype, pl.TensorView(valid_shape=[16, 47])]:
+            if symmetric:
+                result = pl.quant(src, scale)
+            elif asymmetric:
+                result = pl.tensor.quant(src, scale, offset)
+            else:
+                result = pl.dequant(src, scale, offset)
+            return result
+
+    reparsed = pl.parse_program(str(Program))
+    ir.assert_structural_equal(reparsed, Program)
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    assert instruction in mlir
+    assert "pto.tstore" in mlir
+    assert "v_col=47" in mlir
+
+
+def test_tensor_row_quant_preserves_valid_region_and_checks_parameters():
+    span = ir.Span.unknown()
+    src_view = ir.TensorView(layout=ir.TensorLayout.ND, valid_shape=[8, 47])
+    src = ir.Var("src", ir.TensorType([16, 64], pl.FP32, tensor_view=src_view), span)
+    scale_view = ir.TensorView(layout=ir.TensorLayout.ND, valid_shape=[8, 1])
+    scale = ir.Var("scale", ir.TensorType([16, 1], pl.FP32, tensor_view=scale_view), span)
+    result = ir.op.tensor.quant(src, scale)
+    assert isinstance(result.type, ir.TensorType)
+    assert result.type.dtype == pl.INT8
+    ir.assert_structural_equal(result.type, ir.TensorType([16, 64], pl.INT8, tensor_view=src_view))
+
+    with pytest.raises(ValueError, match="offset.*matching valid rows"):
+        ir.op.tensor.quant(src, scale, ir.Var("offset", ir.TensorType([16, 1], pl.FP32), span))
+    with pytest.raises(ValueError, match="signed INT8 or INT16"):
+        ir.op.tensor.dequant(src, scale, scale)
+    with pytest.raises(ValueError, match="rank-2 FP32 scale"):
+        ir.op.tensor.dequant(result, result, scale)
 
 
 if __name__ == "__main__":

@@ -419,6 +419,10 @@ INT32 for integer inputs (mirroring `tile.matmul_acc`). At conversion time
 this batched path whenever any operand has rank > 2; `FlattenTileNdTo2D`
 later unrolls the batched form into per-batch 2D ops.
 
+### Row-wise integer quantization
+
+On Ascend950, `pl.quant(src, scale, offset=None)` and `pl.dequant(src, scale, offset)` accept either tensors or tiles. Both use FP32 coefficient columns of shape `[rows, 1]`. Quantization rounds `src * scale` to saturated INT8, or `src * scale + offset` to saturated UINT8, rounding ties to even. Dequantization computes `(float(src) - offset) * scale` for signed INT8 or INT16 input. Tensor calls lower to the existing tile operations and retain the source valid region. The physical tile must cover all 64-column vector reads.
+
 ### MX block-scale matmul (Ascend950)
 
 Tile `matmul_mx` supports all four FP8E4M3FN/FP8E5M2 pairs. Tensor `matmul_mx` supports FP8E4M3FN on both sides. Both APIs also accept native packed FP4 (E2M1x2 or E1M2x2 on each side). For mixed FP4/FP8, cast the FP4 operand to FP8 explicitly. A5 can cast E2M1 directly to E4M3 for supported descriptors. Other packed-FP4-to-FP8 casts use a BF16/FP32 bridge. The conversion leaves scale values unchanged.

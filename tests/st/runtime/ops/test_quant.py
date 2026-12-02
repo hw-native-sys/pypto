@@ -58,6 +58,20 @@ def _quant_asym(
     return _quant_asym_kernel(src, scale, offset, out)
 
 
+@pl.jit
+def _tensor_quant_dequant(
+    src: pl.Tensor[[16, 64], pl.FP32],
+    scale: pl.Tensor[[16, 1], pl.FP32],
+    offset: pl.Tensor[[16, 1], pl.FP32],
+    out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        quantized = pl.quant(src, scale)
+        restored = pl.dequant(quantized, scale, offset)
+        out = pl.assemble(out, restored, [0, 0])
+    return out
+
+
 _TAIL_COLUMNS = 47
 _TAIL_SENTINEL = 77
 
@@ -108,6 +122,18 @@ def _quant_cases():
         torch.empty_like(src, dtype=torch.uint8),
         name="uint8_asymmetric",
         golden=lambda t: (t["src"] * t["scale"] + t["offset"]).round().clamp(0, 255).to(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+
+    yield st.case(
+        _tensor_quant_dequant,
+        src,
+        scale,
+        offset,
+        torch.empty_like(src),
+        name="tensor_quant_dequant",
+        golden=lambda t: ((t["src"] * t["scale"]).round().clamp(-128, 127) - t["offset"]) * t["scale"],
         rtol=0,
         atol=0,
     )

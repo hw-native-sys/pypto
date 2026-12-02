@@ -36,6 +36,68 @@
 namespace pypto {
 namespace ir {
 
+// Per-row quantization has a fixed broadcast axis. In particular, a [1, N]
+// parameter is not a row-scale vector even when it has the same element count.
+static TypePtr DeduceRowQuantType(const std::vector<ExprPtr>& args, bool dequantize) {
+  const char* name = dequantize ? "tensor.dequant" : "tensor.quant";
+  CHECK(args.size() == 3 || (!dequantize && args.size() == 2))
+      << name << " requires src, scale, and " << (dequantize ? "offset" : "an optional offset");
+  auto source = AsTensorTypeLike(args[0]->GetType());
+  CHECK_SPAN(source && source->shape_.size() == 2, args[0]->span_) << name << " requires a rank-2 source";
+  CHECK_SPAN(dequantize ? (source->dtype_ == DataType::INT8 || source->dtype_ == DataType::INT16)
+                        : source->dtype_ == DataType::FP32,
+             args[0]->span_)
+      << name << " requires a " << (dequantize ? "signed INT8 or INT16" : "FP32") << " source";
+  auto valid = GetValidShape(source);
+  for (size_t i = 1; i < args.size(); ++i) {
+    auto parameter = AsTensorTypeLike(args[i]->GetType());
+    const char* role = i == 1 ? "scale" : "offset";
+    CHECK_SPAN(parameter && parameter->shape_.size() == 2 && parameter->dtype_ == DataType::FP32,
+               args[i]->span_)
+        << name << " requires a rank-2 FP32 " << role;
+    auto cols = As<ConstInt>(parameter->shape_[1]);
+    auto parameter_valid = GetValidShape(parameter);
+    auto valid_cols = As<ConstInt>(parameter_valid[1]);
+    CHECK_SPAN(cols && cols->value_ == 1 && valid_cols && valid_cols->value_ == 1 &&
+                   DimensionsEqual(valid[0], parameter_valid[0]),
+               args[i]->span_)
+        << name << " requires " << role << " to have shape [rows, 1] with matching valid rows";
+    // TQUANT and TDEQUANT instantiate both coefficients with one tile type.
+    if (i == 2) {
+      const auto scale = AsTensorTypeLike(args[1]->GetType());
+      CHECK_SPAN(DimensionsEqual(scale->shape_[0], parameter->shape_[0]), args[i]->span_)
+          << name << " requires scale and offset to have matching physical shapes";
+    }
+  }
+  const DataType result_dtype =
+      dequantize ? DataType::FP32 : (args.size() == 3 ? DataType::UINT8 : DataType::INT8);
+  return MakeFreshTensorType(source->shape_, result_dtype, std::move(valid));
+}
+
+REGISTER_OP("tensor.quant")
+    .set_op_category("TensorOp")
+    .set_description("Quantize an FP32 tensor with one scale and optional offset per row")
+    .add_argument("src", "FP32 data tensor")
+    .add_argument("scale", "FP32 scale column")
+    .add_argument("offset", "Optional FP32 offset column")
+    .no_arg_writes()
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>&) {
+      return DeduceRowQuantType(args, false);
+    });
+
+REGISTER_OP("tensor.dequant")
+    .set_op_category("TensorOp")
+    .set_description("Dequantize an INT8 or INT16 tensor to FP32 with per-row coefficients")
+    .add_argument("src", "Integer data tensor")
+    .add_argument("scale", "FP32 scale column")
+    .add_argument("offset", "FP32 offset column")
+    .no_arg_writes()
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>&) {
+      return DeduceRowQuantType(args, true);
+    });
+
 static bool IsTDivDataType(DataType dtype) {
   return dtype == DataType::INT16 || dtype == DataType::INT32 || dtype == DataType::FP16 ||
          dtype == DataType::FP32;

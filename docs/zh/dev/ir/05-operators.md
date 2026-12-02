@@ -371,6 +371,10 @@ lhs/rhs 广播后的 batch 形状完全一致；matmul 的 (M, N) 必须与 acc 
 `tensor.matmul` / `tensor.matmul_acc` 在任一操作数 rank > 2 时分派到该批量路径；后续由
 `FlattenTileNdTo2D` 将其展开为逐 batch 的 2D 操作。
 
+### 逐行整数量化
+
+在 Ascend950 上，`pl.quant(src, scale, offset=None)` 和 `pl.dequant(src, scale, offset)` 均接受 Tensor 或 Tile，系数为形状 `[rows, 1]` 的 FP32 列。量化将 `src * scale` 舍入并饱和至 INT8；提供偏移时将 `src * scale + offset` 舍入并饱和至 UINT8，中点舍入到偶数。反量化接受有符号 INT8 或 INT16，计算 `(float(src) - offset) * scale`。Tensor 形式降为现有 Tile 算子并保留源有效区域。物理 Tile 宽度须覆盖按 64 列发起的整向量读取。
+
 ### MX block-scale matmul（Ascend950）
 
 MX 使用独立的 `LeftScale` / `RightScale` 内存空间与 `FP8E8M0` scale

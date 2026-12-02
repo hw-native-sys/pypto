@@ -351,6 +351,8 @@ void OpConversionRegistry::RegisterScalarAndUnaryOps() {
   RegisterSimple("tensor.sin", "tile.sin");
   RegisterSimple("tensor.cos", "tile.cos");
   RegisterSimple("tensor.sqrt", "tile.sqrt");
+  RegisterSimple("tensor.quant", "tile.quant");
+  RegisterSimple("tensor.dequant", "tile.dequant");
   RegisterSimple("tensor.cast", "tile.cast");
 
   // tensor.rsqrt preserves high_precision when lowering to tile.rsqrt.

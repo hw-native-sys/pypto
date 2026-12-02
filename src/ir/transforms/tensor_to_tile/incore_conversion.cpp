@@ -1188,7 +1188,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto tensor_type = AsTensorTypeLike(source->GetType());
     INTERNAL_CHECK_SPAN(tensor_type, span) << "Internal error: expected a GM tensor operand";
     auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), span);
-    auto valid = MakeShapeTuple(tensor_type->shape_, span);
+    // A parameter or GM view can already carry a narrowed valid region.
+    // Allocate its physical shape, but read only the elements the tensor owns.
+    auto valid = MakeShapeTuple(GetValidShape(tensor_type), span);
     auto var = AsVarLike(source);
     auto req = var ? consumer_collector_.GetConsumerReq(var.get()) : std::nullopt;
     // There is no GM -> Acc load. Keep the natural load so memory inference
@@ -1197,7 +1199,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     std::vector<std::pair<std::string, std::any>> kwargs;
     if (req) kwargs.emplace_back("target_memory", req->space);
     AppendCachePolicyKwarg(source, cache_policies_, &kwargs);
-    ExprPtr shapes = valid;
+    ExprPtr shapes = MakeShapeTuple(tensor_type->shape_, span);
     if (req && req->cube_m_align > 0) {
       auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
