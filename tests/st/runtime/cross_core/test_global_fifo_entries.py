@@ -60,17 +60,25 @@ def assemble_from_fifo(source: pl.Tensor, slots: pl.Tensor, identity: pl.Tensor,
     return output
 
 
+def _source(rows: int, cols: int):
+    return st.tensor(
+        (rows, cols),
+        torch.bfloat16,
+        init=lambda: ((torch.arange(rows * cols).reshape(rows, cols) % 251) - 125).bfloat16(),
+    )
+
+
 def _v2c_case():
-    values = torch.arange(128 * 512).reshape(128, 512)
-    source = ((values % 251) - 125).bfloat16()
     # Two physical slots force wraparound on chunks 2 and 3. A stale half,
     # overwritten GM slot or misaligned L1 window changes the golden.
     return st.case(
         assemble_from_fifo,
-        source,
-        torch.zeros(64, 512, dtype=torch.bfloat16),
-        torch.eye(16, dtype=torch.bfloat16),
-        torch.full(source.shape, float("nan")),
+        inputs={
+            "source": _source(128, 512),
+            "slots": st.zeros((64, 512), torch.bfloat16),
+            "identity": st.tensor((16, 16), torch.bfloat16, init=lambda: torch.eye(16, dtype=torch.bfloat16)),
+            "output": st.full((128, 512), float("nan"), torch.float32),
+        },
         name="v2c_gm_entry_to_l1",
         golden=lambda tensors: tensors["source"].float(),
         rtol=0,
@@ -104,16 +112,16 @@ def exchange_vector(source: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.O
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def exchange_cube(identity: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
+def exchange_cube(weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
     pl.aic_initialize_pipe(gm_slot_tensor=v2c, dir_mask=2, slot_size=2048, slot_num=2, id=2)
     pl.aic_initialize_pipe(gm_slot_tensor=c2v, dir_mask=1, slot_size=4096, slot_num=2, id=4)
-    unit = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
-    right = pl.tile.move(unit, target_memory=pl.Mem.Right)
+    scale = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+    left = pl.tile.move(scale, target_memory=pl.Mem.Left)
     for _ in pl.range(6):
         received = pl.tpop_entry_from_aiv(shape=[32, 32], dtype=pl.BF16, split=1, id=2)
         data = pl.tile.load(received, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         pl.tfree_to_aiv(received)
-        result = pl.tile.matmul(pl.tile.move(data, target_memory=pl.Mem.Left), right)
+        result = pl.tile.matmul(left, pl.tile.move(data, target_memory=pl.Mem.Right))
         sent = pl.talloc_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
         pl.tile.store(result, [0, 0], sent)
         pl.tpush_to_aiv(sent, split=1, id=4)
@@ -121,33 +129,39 @@ def exchange_cube(identity: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def exchange_group(
-    source: pl.Tensor, unit: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]
+    source: pl.Tensor, weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]
 ):
     out = exchange_vector(source, v2c, c2v, out)
-    exchange_cube(unit, v2c, c2v)
+    exchange_cube(weights, v2c, c2v)
     return out
 
 
 @pl.jit(auto_scope=False)
-def echo(source: pl.Tensor, unit: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]):
+def echo(source: pl.Tensor, weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]):
     with pl.spmd(1):
-        exchange_group(source, unit, v2c, c2v, out)
+        exchange_group(source, weights, v2c, c2v, out)
     return out
 
 
 def _echo_case():
-    # Two independent pipes wrap three times. AIC widens the return path to
-    # FP32 so mixing up either the descriptor or the slot stride corrupts data.
-    data = ((torch.arange(192 * 32).reshape(192, 32) % 251) - 125).bfloat16()
+    def weights():
+        # The AIC doubles the lower 16 rows in every frame so that even swapping
+        # the two AIV lanes in both directions changes the round-trip result.
+        scales = torch.ones(32, dtype=torch.bfloat16)
+        scales[16:] = 2
+        return torch.diag(scales)
+
     return st.case(
         echo,
-        data,
-        torch.eye(32, dtype=torch.bfloat16),
-        torch.zeros(64, 32, dtype=torch.bfloat16),
-        torch.zeros(64, 32),
-        torch.full(data.shape, float("nan")),
+        inputs={
+            "source": _source(192, 32),
+            "weights": st.tensor((32, 32), torch.bfloat16, init=weights),
+            "v2c": st.zeros((64, 32), torch.bfloat16),
+            "c2v": st.zeros((64, 32), torch.float32),
+            "out": st.full((192, 32), float("nan"), torch.float32),
+        },
         name="gm_entry_two_pipe_echo",
-        golden=lambda tensors: tensors["source"].float(),
+        golden=lambda tensors: tensors["source"].float() * tensors["weights"].diagonal().repeat(6)[:, None],
         rtol=0,
         atol=0,
     )
