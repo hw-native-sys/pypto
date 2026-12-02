@@ -124,6 +124,36 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, codegen::PTOCo
   INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
 }
 
+// A dense [1,1] Vec has one live address in either block layout. A GM
+// transfer must match its ND/DN tensor descriptor, while elementwise users
+// retain the layout selected for them by ResolveBackendOpLayouts. Both callers
+// guard empty transfers, so the one element is valid wherever this alias is used.
+static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::TensorTypePtr& tensor,
+                                     codegen::PTOCodegen& codegen, std::string& value, std::string& type) {
+  if (!tile || tile->shape_.size() != 2 || !ir::IsConstValue(tile->shape_[0], 1) ||
+      !ir::IsConstValue(tile->shape_[1], 1)) {
+    return;
+  }
+  const auto pitch = ir::tile_view_semantics::DenseVectorPitch(*tile);
+  const auto gm_layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : ir::TensorLayout::ND;
+  if (!pitch || (gm_layout != ir::TensorLayout::ND && gm_layout != ir::TensorLayout::DN) ||
+      tensor->dtype_.IsPackedFp4()) {
+    return;
+  }
+  const bool column = gm_layout == ir::TensorLayout::DN || codegen::UsesImplicitColumnTensorLayout(*tensor);
+  const auto layout = column ? ir::TileLayout::col_major : ir::TileLayout::row_major;
+  const auto& view = *tile->tile_view_;
+  if (view.blayout == layout) return;
+  const auto transfer_type = codegen::FormatTileBufTypeString(
+      "vec", codegen.GetTypeString(tile->dtype_), column ? *pitch : 1, column ? 1 : *pitch, layout,
+      view.slayout, view.fractal, view.pad, view.compact, 1, 1);
+  const auto alias = codegen.NewNamedTemp("singleton_transfer");
+  codegen.RegisterTileViewName(alias, value);
+  codegen.Emit(alias + " = pto.treshape " + value + " : " + type + " -> " + transfer_type);
+  value = alias;
+  type = transfer_type;
+}
+
 // tile.load: emit pto.subview + pto.tload
 static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
@@ -232,6 +262,7 @@ static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBas
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
+  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, codegen, tile_buf, tile_buf_type);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
   tload_line << tile_buf << " : " << tile_buf_type << ")";
@@ -478,6 +509,7 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
                                           partition_type, offset_codes, size_codes, codegen);
   }
 
+  UseSingletonTransferView(tile_type, tensor_type, codegen, tile_buf, tile_buf_type);
   std::ostringstream tstore_line;
   tstore_line << "pto.tstore ins(" << tile_buf;
   if (!tile_buf_type.empty()) {

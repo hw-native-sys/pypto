@@ -235,6 +235,23 @@ def _rank_reduced_scale_case(strided):
     )
 
 
+@pl.jit
+def _quant_with_singleton_arithmetic(
+    src: pl.Tensor[[1, 64], pl.FP32],
+    input_scale: pl.Tensor[[1, 1], pl.FP16],
+    table: pl.Tensor[[1, 8], pl.FP32],
+    codes: pl.Out[pl.Tensor[[1, 64], pl.INT8]],
+    returned_scale: pl.Out[pl.Tensor[[1, 1], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        value = pl.cast(input_scale, pl.FP32)
+        selected = pl.slice(table, [1, 1], [0, 3])
+        scale = pl.add(pl.mul(value, 2.0), selected)
+        codes = pl.assemble(codes, pl.quant(src, scale), [0, 0])
+        returned_scale = pl.assemble(returned_scale, scale, [0, 0])
+    return codes, returned_scale
+
+
 def _quant_with_pointwise_scale(mode):
     @pl.jit
     def kernel(
@@ -415,6 +432,21 @@ def _quant_cases():
         atol=0,
     )
 
+    yield st.case(
+        _quant_with_singleton_arithmetic,
+        src[:1].clone(),
+        torch.tensor([[0.5]], dtype=torch.float16),
+        torch.tensor([[7.0, 8.0, 9.0, 0.25, 11.0, 12.0, 13.0, 14.0]]),
+        torch.empty((1, 64), dtype=torch.int8),
+        torch.empty((1, 1), dtype=torch.float32),
+        name="singleton_coefficient_arithmetic",
+        golden=lambda t: {
+            "codes": (t["src"] * 1.25).round().clamp(-128, 127).to(torch.int8),
+            "returned_scale": torch.full_like(t["returned_scale"], 1.25),
+        },
+        rtol=0,
+        atol=0,
+    )
     yield st.case(
         _single_row_tensor_quant_dequant,
         src[:1].clone(),

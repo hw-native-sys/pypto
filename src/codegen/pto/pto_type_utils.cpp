@@ -49,6 +49,12 @@ std::string FormatMatmulTf32Attr(const ir::CallPtr& call, const std::string& tar
   return " {tf32_mode = #pto<tf32_mode " + mode + ">}";
 }
 
+bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor) {
+  const auto layout = tensor.tensor_view_ ? tensor.tensor_view_->layout : ir::TensorLayout::ND;
+  return tensor.shape_.size() >= 2 && ir::IsConstValue(tensor.shape_.back(), 1) &&
+         !ir::IsMxTensorLayout(layout) && !tensor.dtype_.IsPackedFp4();
+}
+
 std::string DataTypeToMLIR(DataType dtype) {
   if (dtype == DataType::FP32) {
     return "f32";

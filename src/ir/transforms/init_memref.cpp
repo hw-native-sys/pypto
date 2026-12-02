@@ -601,8 +601,6 @@ TypePtr WithVectorPitch(const TypePtr& type, const VectorCastAlignment& vectors,
   const auto rows = As<ConstInt>(tile->shape_[0]);
   const auto cols = As<ConstInt>(tile->shape_[1]);
   if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0) return type;
-  // Singleton GM tensors use DN. Both axes represent the same address here.
-  if (rows->value_ == 1 && cols->value_ == 1) view.blayout = TileLayout::col_major;
   const bool column = view.blayout == TileLayout::col_major;
   if ((column ? cols : rows)->value_ != 1) return type;
   const auto extent = (column ? rows : cols)->value_;
@@ -620,6 +618,21 @@ TypePtr WithVectorPitch(const TypePtr& type, const VectorCastAlignment& vectors,
   const auto one = column ? cols : rows;
   view.stride = column ? std::vector<ExprPtr>{one, stride} : std::vector<ExprPtr>{stride, one};
   return std::make_shared<TileType>(tile->shape_, tile->dtype_, tile->memref_, view, tile->GetMemorySpace());
+}
+
+/// A zero-origin prefix of an unpacked Vec vector can use its first physical block.
+bool IsDenseVectorPrefix(const CallPtr& call, const ShapedTypePtr& parent, const ExprPtr& offset) {
+  const auto tile = As<TileType>(parent);
+  const auto start = As<ConstInt>(offset);
+  if (!IsOp(call, "tile.slice") || !tile || tile->GetMemorySpace() != MemorySpace::Vec ||
+      tile->shape_.size() != 2 || !start || start->value_ != 0) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto singleton = As<ConstInt>(tile->shape_[view.blayout == TileLayout::col_major ? 1 : 0]);
+  return singleton && singleton->value_ == 1 && view.slayout == TileLayout::none_box &&
+         view.compact == CompactMode::null && !view.start_offset &&
+         (view.stride.empty() || tile_view_semantics::DenseVectorPitch(*tile));
 }
 
 /// Collect every declared allocation in a function, deriving each one's size
@@ -1011,6 +1024,7 @@ class InitMemRefMutator : public IRMutator {
     // is measured in the same layout model as the byte offset just computed —
     // physical strides for rectangular GM slices, NZ boxes for eligible
     // accumulator windows, and row-major elements for packed slices.
+    auto view_type = op->var_->GetType();
     uint64_t view_size = parent_memref->size_;  // default: same size as parent
     if (auto call = As<Call>(new_value)) {
       auto parent_shaped = std::dynamic_pointer_cast<const ShapedType>(source->GetType());
@@ -1020,6 +1034,17 @@ class InitMemRefMutator : public IRMutator {
         view_size = StaticTensorViewSpanBytes(tensor, tensor->shape_).value_or(0);
       } else if (auto slice_span = StaticSliceViewSpanBytes(call, parent_shaped, out_shaped)) {
         view_size = *slice_span;
+        if (align_vectors_.enabled && !non_dense_source &&
+            IsDenseVectorPrefix(call, parent_shaped, additional_offset)) {
+          // Borrow only the bounded aligned prefix. Other views keep the exact touched envelope.
+          const auto pitched = WithVectorPitch(view_type, align_vectors_, parent_memref->size_);
+          if (pitched != view_type) {
+            view_type = pitched;
+            view_size =
+                utils::StaticPhysicalAllocationBytes(As<TileType>(pitched), MemorySpace::Vec, handler_)
+                    .value_or(view_size);
+          }
+        }
       }
     }
 
@@ -1030,7 +1055,6 @@ class InitMemRefMutator : public IRMutator {
     if (non_dense_source) non_dense_view_memrefs_.insert(view_memref);
 
     std::optional<MemRefPtr> view_opt = view_memref;
-    auto view_type = op->var_->GetType();
     // A full dense alias can describe the same block. A sliced rectangular
     // parent keeps its original pitch and bounds until it is materialized.
     if (!non_dense_source && view_size == parent_memref->size_) {

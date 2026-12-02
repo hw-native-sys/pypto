@@ -16,6 +16,7 @@
 #include <set>
 #include <vector>
 
+#include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -34,11 +35,7 @@ TensorParameterView PrepareTensorParameterView(const ir::VarPtr& parameter, cons
   const size_t rank = type->shape_.size();
   const auto& view = type->tensor_view_;
   auto layout = view ? view->layout : ir::TensorLayout::ND;
-  const auto last_dim = rank >= 2 ? ir::As<ir::ConstInt>(type->shape_.back()) : nullptr;
-  // PTOAS infers DN for ordinary column vectors. MX and FP4 carrier shapes
-  // already encode their physical layout and must keep the declared layout.
-  const bool force_column_dn =
-      last_dim && last_dim->value_ == 1 && !ir::IsMxTensorLayout(layout) && !type->dtype_.IsPackedFp4();
+  const bool force_column_dn = UsesImplicitColumnTensorLayout(*type);
   if (force_column_dn) layout = ir::TensorLayout::DN;
 
   TensorParameterView result{parameter, type, layout, {}};
