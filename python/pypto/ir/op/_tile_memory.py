@@ -53,11 +53,12 @@ def _fixpipe_epilogue_kwargs(
     ``float`` is always stored (the op declares ``set_attr<double>``, which an
     ``int`` would fail to cast).
     """
-    if (
-        args is not None
-        and isinstance(pre_quant, Expr)
-        and not isinstance(pre_quant, (_ir_core.ConstInt, _ir_core.ConstFloat))
-    ):
+    # Bare DSL integers can arrive as INDEX constants. Only an explicit 64-bit
+    # integer dtype makes a constant a packed word, exactly like the same SSA scalar.
+    numeric_constant = isinstance(pre_quant, _ir_core.ConstFloat) or (
+        isinstance(pre_quant, _ir_core.ConstInt) and pre_quant.dtype not in (DataType.INT64, DataType.UINT64)
+    )
+    if args is not None and isinstance(pre_quant, Expr) and not numeric_constant:
         value_type = pre_quant.type
         if not isinstance(value_type, _ir_core.TileType) and not (
             isinstance(value_type, _ir_core.ScalarType)
