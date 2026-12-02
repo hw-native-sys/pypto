@@ -576,6 +576,74 @@ def test_no_return_entry_without_out_does_not_invent_an_inout_result():
 
 
 @pytest.mark.parametrize(
+    "decorator", [jit.incore, jit.graph, jit.opaque, jit.inline], ids=["incore", "graph", "opaque", "inline"]
+)
+def test_non_chip_fallthrough_is_void(decorator):
+    def helper(out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+        pass
+
+    function = decorator(helper).specialize().get_function("helper")
+    assert function is not None and function.return_types == []
+
+
+def test_explicit_chip_return_is_void():
+    @jit
+    def bare(out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+        return
+
+    @jit
+    def literal(out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+        return None
+
+    for entry in (bare, literal):
+        function = entry.specialize().get_function(entry.__name__)
+        assert function is not None and function.return_types == []
+        assert "pypto_implicit_out" not in function.as_python()
+        assert _tensor_meta.specialized_return_metas(entry, {}, {}, _discover_dep_bindings) == ()
+
+
+def test_host_dispatches_void_chip_with_out():
+    @jit
+    def chip(state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]) -> None:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out[:, :] = state[:, :]
+
+    @jit.host
+    def host(state: pl.InOut[pl.Tensor[[2, M, N], pl.FP32]], out: pl.Out[pl.Tensor[[2, M, N], pl.FP32]]):
+        for r in pl.range(pld.world_size()):
+            chip(state[r], out[r], device=r)
+
+    assert _tensor_meta.scan_dep_io(host._func, "host", discover_deps=_discover_dep_bindings)["chip"][1] == []
+    program = host.specialize()
+    for name in ("host", "chip"):
+        function = program.get_function(name)
+        assert function is not None and function.return_types == []
+        assert "pypto_implicit_out" not in function.as_python()
+    assert host.lower().get_function("host") is not None
+
+
+def test_void_extern_keeps_out_writeback_private(tmp_path):
+    native = tmp_path / "write.cpp"
+    native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
+
+    @jit.extern(core_type="aiv", source=native)
+    def write(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> None: ...
+
+    @jit
+    def entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+        return write(x, out)
+
+    assert _tensor_meta.scan_dep_io(entry._func, discover_deps=_discover_dep_bindings)["write"][1] == []
+    assert _tensor_meta.specialized_return_metas(write, {}, {}, _discover_dep_bindings) == ()
+    program = entry.specialize(torch.empty(M, N), torch.empty(M, N))
+    caller = program.get_function("entry")
+    callee = program.get_function("write")
+    assert caller is not None and caller.return_types == []
+    # The normalized extern still carries the writeback for its Out parameter.
+    assert callee is not None and ir.returned_param_indices(callee, program) == [1]
+
+
+@pytest.mark.parametrize(
     "first_result",
     [
         "name",

@@ -2213,6 +2213,13 @@ class TestInferReturnType:
         )
         assert _infer_return_type(func_def, {}, []) == "pl.Scalar[pl.TASK_ID]"
 
+    @pytest.mark.parametrize(
+        "signature, body", [("", "return"), ("", "return None"), (" -> None", "..."), (" -> 'None'", "...")]
+    )
+    def test_void_return_skips_legacy_out_fallback(self, signature, body):
+        func_def = _parse_func(f"def f(out){signature}: {body}")
+        assert _infer_return_type(func_def, {"out": self._meta()}, ["out"]) is None
+
     def test_return_call_drops_annotation(self):
         """`return f(...)` can't be inferred — caller may have multi-return."""
         func_def = _parse_func(
