@@ -2129,7 +2129,7 @@ class L1DmaSignalUsage : public IRVisitor {
  public:
   explicit L1DmaSignalUsage(const Span& span) : span_(span) {}
 
-  std::pair<int, int> Allocate() const {
+  [[nodiscard]] std::pair<int, int> Allocate() const {
     std::bitset<16> fixed;
     fixed.set(14).set(15);  // Hard SYNCALL.
     std::vector<int> automatic;
@@ -2214,8 +2214,9 @@ class AssignL1DmaSignals : public IRMutator {
 
  protected:
   ExprPtr VisitExpr_(const CallPtr& call) override {
-    if (!IsOp(call, "tile.l1_dma_send") && !IsOp(call, "tile.l1_dma_receive"))
+    if (!IsOp(call, "tile.l1_dma_send") && !IsOp(call, "tile.l1_dma_receive")) {
       return IRMutator::VisitExpr_(call);
+    }
     auto updated = MutableCopy(call);
     updated->kwargs_.emplace_back("ready", ready_);
     updated->kwargs_.emplace_back("released", released_);
@@ -2236,8 +2237,9 @@ L1DmaPlan PlanL1Dma(const FunctionPtr& func, const std::map<const Stmt*, CVBound
   for (const auto& [stmt, boundary] : boundaries) {
     auto src = As<TileType>(boundary.source_tile->GetType());
     if (boundary.direction != CVDirection::CUBE_TO_VECTOR || !src ||
-        src->GetMemorySpace() != MemorySpace::Mat)
+        src->GetMemorySpace() != MemorySpace::Mat) {
       continue;
+    }
     CHECK_SPAN(!dual || boundary.op_driven, stmt->span_)
         << "A5 L1-to-UB tile.move has no defined lane in a dual-AIV mixed kernel. "
            "Use pl.aiv_shard for the transfer or outline the move in a single-AIV mixed kernel.";

@@ -49,7 +49,7 @@ inline TileGeometry Describe(const TileTypePtr& tile, const Span& span) {
   const auto cols = transform_utils::EvalConstInt(tile->shape_[1]);
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   const int64_t bits = static_cast<int64_t>(tile->dtype_.GetBit());
-  constexpr int64_t max_bytes = kMaxBurstLength * kBurstBytes;
+  constexpr int64_t max_bytes = static_cast<int64_t>(kMaxBurstLength) * kBurstBytes;
   CHECK_SPAN(rows && cols && *rows > 0 && *cols > 0 && bits >= 8 && bits % 8 == 0 &&
                  *cols <= max_bytes / (bits / 8) && *rows <= max_bytes / (*cols * (bits / 8)),
              span)
