@@ -325,8 +325,8 @@ def assemble(
     source: Tile,
     offset: Sequence[IntLike],
     *,
-    pre_quant: float | Tile | None = None,
-    pre_relu: bool = False,
+    pre_quant: float | Scalar | Tile | Expr | None = None,
+    pre_relu: bool | Expr = False,
 ) -> Tile:
     """Write source tile data into target tile at specified offset.
 
@@ -350,6 +350,8 @@ def assemble(
             target and fully valid Acc rows. The valid source width and destination
             column offset must span whole 32-byte blocks of the destination dtype.
 
+            An FP32 scalar supplies a runtime multiplier. An INT64 or UINT64
+            scalar supplies the packed FIXPIPE word, including its sign flag.
             An A5 Acc tile can take packed INT64/UINT64 per-column
             controls in ``Mem.Scaling``. Channel zero applies to the first
             source column at the insertion offset. The destination is an NZ Mat
@@ -373,7 +375,7 @@ def assemble(
         target.unwrap(),
         source.unwrap(),
         _normalize_intlike(offset),
-        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, Tile) else pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
         pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)

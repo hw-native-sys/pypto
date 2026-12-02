@@ -94,9 +94,10 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     }
     if (!IsOp(call, "tile.assemble")) return;
 
-    const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+    const bool has_scale =
+        GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() || GetFixpipeScalarOperand(call);
     const bool pre_relu = call->GetKwarg<bool>("pre_relu", false);
-    if (!pre_quant.has_value() && !pre_relu) return;
+    if (!has_scale && !pre_relu) return;
 
     const auto& args = call->args_;
     if (args.size() <= kSourceArg) return;
@@ -128,7 +129,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     // same-dtype assemble is an MTE1 `pto.subview` + `pto.tmov` with no fix-pipe
     // in the path, so it can carry neither pre-op -- unlike the Acc -> GM store,
     // where every write is a fix-pipe drain and `pre_relu` alone is fine.
-    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, pre_quant.has_value())) {
+    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, has_scale)) {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
           "tile.assemble carries pre_relu but writes a '" + dst_dtype.ToString() + "' Mat tile from a '" +
@@ -141,7 +142,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       return;
     }
 
-    if (!pre_quant.has_value()) return;  // pre_relu alone rides the unscaled narrowing.
+    if (!has_scale) return;  // pre_relu alone rides the unscaled narrowing.
 
     constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
     if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat)) return;

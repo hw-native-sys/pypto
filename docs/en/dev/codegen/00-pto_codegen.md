@@ -343,7 +343,7 @@ the per-backend dtype tables.
 For scalar-scaled `tile.assemble`, the `pto.tinsert` instruction drains Acc to Mat.
 Ascend910 accepts FP32 → INT8 and INT32 → INT8/UINT8/FP16. Ascend950 also
 accepts FP32 → UINT8/FP16/BF16/HF8/FP8E4M3FN and INT32 → BF16. The scale
-uses the same packed register word as `tile.store`. Row and column offsets
+uses the same packed register word as `tile.store`. An FP32 scalar operand supplies a runtime multiplier. An INT64 or UINT64 scalar supplies the packed word verbatim, including bit 46 for signed-byte output. Row and column offsets
 locate the converted window in a noncompact 512-byte NZ Mat tile. Use fully valid Acc rows and
 align both the valid width and the column offset to 32 destination bytes. For scalar and per-column scales,
 updates to the Acc descriptor through any alias must preserve the physical rows, the column alignment, and the

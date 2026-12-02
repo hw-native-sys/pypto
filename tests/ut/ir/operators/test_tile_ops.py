@@ -7020,18 +7020,20 @@ class TestTileAssembleOp:
         with pytest.raises(ValueError, match="same dtype"):
             tile.assemble(target_var, source_var, [0, 0], pre_relu=True)
 
-    def test_runtime_scale_is_rejected_with_a_reason(self):
-        """The fix-pipe reads its scale from a configuration register written at
-        assembly time, so a runtime scalar genuinely cannot be encoded. Saying so
-        here beats letting it reach codegen as an un-castable kwarg."""
+    @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT64, DataType.UINT64, DataType.FP16])
+    def test_runtime_assemble_control(self, dtype):
+        """Runtime multipliers and register words are SSA operands."""
         span = ir.Span.unknown()
         dim = ir.ConstInt(128, DataType.INT32, span)
         target_var = ir.Var("target", ir.TileType([dim, dim], DataType.FP16), span)
         source_var = ir.Var("source", ir.TileType([dim, dim], DataType.INT32), span)
-        runtime_scale = ir.Var("scale", ir.ScalarType(DataType.FP32), span)
-
-        with pytest.raises(TypeError, match="compile-time constant scale"):
-            tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        runtime_scale = ir.Var("scale", ir.ScalarType(dtype), span)
+        if dtype == DataType.FP16:
+            with pytest.raises(TypeError, match="FP32 multiplier"):
+                tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        else:
+            call = tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+            assert call.args[3] is runtime_scale and "pre_quant" not in dict(call.kwargs)
 
 
 class TestTileExtractOp:

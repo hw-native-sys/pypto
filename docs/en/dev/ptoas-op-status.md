@@ -275,7 +275,7 @@ output elements outside the valid rectangle.
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | tensor flat-element Vec interface via `pl.gather(src, index=idx)` when src remains in GM; canonical tile Vec/Mat overloads with row/elem coalesce; expanded Vec/Mat matrix pending |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` and automatic matmul lowering emit TINSERT. Numeric `pre_quant` scales an Acc-to-Mat window on A2/A3 and A5. |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` and automatic matmul lowering emit TINSERT. Acc-to-Mat windows on A2/A3 and A5 accept a numeric scale, runtime FP32 multiplier or INT64/UINT64 control word. |
 | pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | Includes A5 `tile.extract_into` with an explicit dense L0 destination (CPU codegen/BiSheng validation) |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |

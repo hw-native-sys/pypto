@@ -246,7 +246,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 源仍在 GM 时，通过 `pl.gather(src, index=idx)` 提供 tensor 层扁平元素 Vec 接口；tile 层保留规范 Vec/Mat overload 及 row/elem coalesce；扩展后的 Vec/Mat 矩阵待验证 |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` 和自动 matmul lowering 均可生成 TINSERT。A2/A3 与 A5 支持通过数值型 `pre_quant` 对 Acc 到 Mat 的写入窗口进行缩放。 |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` 和自动 matmul lowering 均可生成 TINSERT。A2/A3 与 A5 的 Acc 到 Mat 写入窗口支持数值 scale、运行时 FP32 乘数和 INT64/UINT64 控制字。 |
 | pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | 含 A5 显式连续 L0 目标的 `tile.extract_into`（CPU codegen/BiSheng 验证） |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |

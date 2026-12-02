@@ -157,8 +157,9 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   const auto pre_quant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
   const bool pre_relu = op->GetKwarg<bool>("pre_relu", false);
   const auto scale_tile = ir::GetFixpipeScaleOperand(op);
+  const auto scalar_operand = ir::GetFixpipeScalarOperand(op);
   if (scale_tile) pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale_tile, codegen);
-  const bool has_scale = pre_quant.has_value() || scale_tile;
+  const bool has_scale = pre_quant.has_value() || scalar_operand || scale_tile;
   const bool has_epilogue = has_scale || pre_relu;
   const bool fixpipe_insert =
       cross_space_acc_to_mat &&
@@ -389,9 +390,10 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     if (scale_tile) {
       tins << " fp " << codegen.GetExprAsCode(scale_tile) << " : "
            << codegen.GetExprTypeAnnotation(scale_tile);
-    } else if (pre_quant.has_value()) {
-      tins << " pre_quant "
-           << pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile_type->dtype_, pre_quant) << " : i64";
+    } else if (has_scale) {
+      const auto word =
+          pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile_type->dtype_, pre_quant, scalar_operand);
+      tins << " pre_quant " << word << " : i64";
     }
     tins << ") outs(" << dst;
     if (!dst_type.empty()) tins << " : " << dst_type;

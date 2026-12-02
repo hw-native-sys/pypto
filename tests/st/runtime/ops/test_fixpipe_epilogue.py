@@ -504,5 +504,56 @@ def test_a5_assemble_scaled_float8(case_run):
     case_run.assert_passed()
 
 
+@pl.jit
+def runtime_scaled_assemble(
+    a: pl.Tensor[[32, 32], pl.INT8],
+    eye: pl.Tensor[[32, 32], pl.INT8],
+    control: pl.Tensor,
+    out: pl.Out[pl.Tensor[[32, 32], pl.INT32]],
+    unsigned_word: pl.constexpr,
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scale = pl.tensor.read(control, [0])
+        if unsigned_word:
+            scale = pl.cast(scale, pl.UINT64)
+        left = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        right = pl.tile.load(eye, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        identity = pl.tile.move(right, pl.Mem.Right)
+        acc = pl.tile.matmul(pl.tile.move(left, pl.Mem.Left), identity)
+        mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+        mat = pl.assemble(mat, acc, [0, 0], pre_quant=scale)
+        observed = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), identity)
+        pl.tile.store(observed, [0, 0], out)
+    return out
+
+
+def _runtime_assemble_case(dtype):
+    a = torch.tensor([-90, -3, 0, 2, 100], dtype=torch.int8)[torch.arange(1024) % 5].reshape(32, 32)
+    scale = torch.tensor([2.0])
+    if dtype == torch.float32:
+        control = scale
+    else:
+        # A raw word carries its own signed-output bit above the FP32 multiplier.
+        control = scale.view(torch.int32).long() | (1 << 46)
+    return st.case(
+        runtime_scaled_assemble,
+        a,
+        torch.eye(32).to(torch.int8),
+        control,
+        torch.zeros(32, 32, dtype=torch.int32),
+        dtype == torch.uint64,
+        name=f"runtime_assemble_{dtype}",
+        golden=lambda _: {"out": (a.int() * 2).clamp(-128, 127)},
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(*(_runtime_assemble_case(dtype) for dtype in (torch.float32, torch.int64, torch.uint64)))
+def test_runtime_scaled_assemble(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -658,7 +658,7 @@ REGISTER_OP("tile.transpose_view")
 TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
                                const std::vector<std::pair<std::string, std::any>>& kwargs) {
   CHECK(args.size() == 3 || args.size() == 4)
-      << "tile.assemble requires target, source, offset and an optional FIXPIPE scale tile, got "
+      << "tile.assemble requires target, source, offset and an optional FIXPIPE scale operand, got "
       << args.size();
 
   auto target_type = As<TileType>(args[0]->GetType());
@@ -696,10 +696,18 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
   // deducer free of backend knowledge and keeps the error message able to name
   // the memory spaces involved.
   const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
-  const bool vector_scale = args.size() == 4;
-  if (vector_scale) {
+  const bool has_operand = args.size() == 4;
+  const auto runtime_scalar = has_operand ? As<ScalarType>(args[3]->GetType()) : nullptr;
+  if (has_operand) {
+    CHECK_SPAN(!scalar_scale, args[3]->span_) << "tile.assemble expects exactly one pre_quant control";
+  }
+  if (runtime_scalar) {
+    CHECK_SPAN(runtime_scalar->dtype_ == DataType::FP32 || runtime_scalar->dtype_ == DataType::INT64 ||
+                   runtime_scalar->dtype_ == DataType::UINT64,
+               args[3]->span_)
+        << "tile.assemble pre_quant requires an FP32 multiplier or INT64/UINT64 control word";
+  } else if (has_operand) {
     const auto& span = args[3]->span_;
-    CHECK_SPAN(!scalar_scale, span) << "tile.assemble requires a scalar or a per-column scale";
     ValidateFixpipeMatWriteback(source_type, args[3], target_type->dtype_, span, "tile.assemble");
     const auto view = tile_view_semantics::GetEffectiveTileView(*target_type);
     CHECK_SPAN(target_type->GetMemorySpace() == MemorySpace::Mat && target_type->shape_.size() == 2 &&
@@ -725,7 +733,7 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
     CHECK_SPAN(!col || col->value_ % channels == 0, span)
         << "tile.assemble with a scale tile requires a column offset aligned to " << channels;
   }
-  const bool has_pre_quant = scalar_scale || vector_scale;
+  const bool has_pre_quant = scalar_scale || has_operand;
   CHECK(target_type->dtype_ == source_type->dtype_ || fixpipe_downcast || has_pre_quant)
       << "tile.assemble requires target and source to have the same dtype (or an "
          "Acc->Mat FIXPIPE downcast to bf16/f16, or an explicit pre_quant scale), but got "
@@ -803,7 +811,7 @@ REGISTER_OP("tile.assemble")
     .add_argument("target", "Target tile (TileType)")
     .add_argument("source", "Source tile to write (TileType)")
     .add_argument("offset", "Offset dimensions (TupleType of ScalarType(INT64/UINT64/INDEX))")
-    .add_argument("scale", "Optional packed per-column FIXPIPE control tile")
+    .add_argument("scale", "Optional runtime scalar or packed per-column FIXPIPE controls")
     .set_input_memory(3, MemorySpace::Scaling)
     // Acc-to-Mat TINSERT applies pre_relu to the accumulator, then applies
     // either the scalar pre_quant or the per-column controls from Scaling.

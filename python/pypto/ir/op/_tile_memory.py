@@ -392,8 +392,9 @@ def assemble(
             accumulator land in an FP16 Mat tile the next matmul can read.
             ``None`` (default) emits no scale at all — distinct from ``1.0``,
             which still selects the quantizing instruction form.
-        pre_relu: Apply ReLU inside the same writeback, *after* ``pre_quant`` and
-            the clamp — it reproduces ``maximum(tile * pre_quant, 0)``.
+            An FP32 scalar operand supplies a runtime multiplier. INT64/UINT64
+            scalar operands supply the encoded FIXPIPE word.
+        pre_relu: Apply ReLU to the accumulator before scaling.
 
     Returns:
         Call expression that returns a TileType with the same shape/dtype as target
@@ -402,10 +403,7 @@ def assemble(
     offset_tuple = _to_make_tuple(offset, actual_span)
 
     args: list[Expr] = [target, source, offset_tuple]
-    if isinstance(pre_quant, Expr) and isinstance(pre_quant.type, _ir_core.TileType):
-        args.append(pre_quant)
-        pre_quant = None
-    kwargs = _fixpipe_epilogue_kwargs("tile.assemble", pre_quant, pre_relu)
+    kwargs = _fixpipe_epilogue_kwargs("tile.assemble", pre_quant, pre_relu, args=args)
     return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 

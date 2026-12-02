@@ -3925,6 +3925,28 @@ class TestFixpipeEpilogueCodegen:
             f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
         )
 
+    @pytest.mark.parametrize(
+        ("dtype", "packing"),
+        [("FP32", "arith.bitcast"), ("INT64", None), ("UINT64", "ui64 to i64")],
+    )
+    def test_assemble_runtime_scalar_control(self, dtype, packing):
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            f"    def kernel(self, control: pl.Scalar[pl.{dtype}]):\n"
+            "        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)\n"
+            "        mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)\n"
+            "        mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=control)\n"
+        )
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tinsert ins\(.*pre_quant %\w+ : i64", mlir)
+        if packing:
+            assert packing in mlir
+        else:
+            assert "pre_quant %arg0 : i64" in mlir
+        assert ("arith.ori" in mlir) == (dtype == "FP32")
+
     def test_scaled_assemble_rejects_an_unaligned_nz_window(self):
         @pl.program
         class Prog:
