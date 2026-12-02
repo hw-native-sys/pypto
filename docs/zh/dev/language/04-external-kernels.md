@@ -126,7 +126,8 @@ def entry(a: pl.Tensor, y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
 
 拆包后的输出也可以传给后续 JIT kernel。裸的 `tuple[pl.Tensor, pl.Tensor]` 无法为
 仅签名声明提供完整返回类型。已有的单输出 stub 在未提供完整返回类型注解时，仍可从
-第一个 `pl.Out` 参数推断返回类型。
+第一个 `pl.Out` 参数推断返回类型。显式 `-> None` 声明没有公开返回值，编译器仍在内部跟踪
+对 `pl.Out` 和 `pl.InOut` 缓冲区的写入。
 
 对于仅签名 stub，完整的显式返回类型注解必须按声明顺序匹配**全部** `pl.Out` 和 `pl.InOut` 参数，
 包括每个输出特化后的形状和数据类型。仅靠类型无法确定重排或部分输出的身份。

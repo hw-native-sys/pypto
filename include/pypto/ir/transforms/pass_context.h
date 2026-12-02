@@ -253,16 +253,9 @@ enum class RuntimeKind : uint8_t {
   /// Host CPU builds the whole task graph up front, which is what makes Graph
   /// Execution (record once, replay) possible.
   HostBuildGraph = 1,
-  /// Explicit selection of the original A5 host graph scheduler. Since Simpler #3262
-  /// retired that implementation's directory, this now resolves to the same
-  /// implementation as HostBuildGraph on A5 — kept for compatibility, not a distinct
-  /// physical implementation.
-  HostBuildGraphExperimental = 2,
 };
 
-inline constexpr bool IsHostBuildGraph(RuntimeKind kind) {
-  return kind == RuntimeKind::HostBuildGraph || kind == RuntimeKind::HostBuildGraphExperimental;
-}
+inline constexpr bool IsHostBuildGraph(RuntimeKind kind) { return kind == RuntimeKind::HostBuildGraph; }
 
 inline constexpr RuntimeKind kDefaultRuntimeKind = RuntimeKind::TensorMapAndRingBuffer;
 
@@ -403,6 +396,14 @@ class PassContext {
    * @return Pointer to current context, or nullptr if none
    */
   static PassContext* Current();
+
+  /// Resolve the backend through the active context, falling back to the configured
+  /// backend for standalone passes. Raises ValueError if no backend is configured.
+  [[nodiscard]] static const backend::Backend* CurrentBackend();
+
+  /// Resolve the handler through the active context or, for standalone passes,
+  /// the configured backend. Raises ValueError if no backend is configured.
+  [[nodiscard]] static const backend::BackendHandler* CurrentBackendHandler();
 
   /// Access registered operator rules through the same target resolution as
   /// GetBackendHandler; this does not introduce per-context target ownership.

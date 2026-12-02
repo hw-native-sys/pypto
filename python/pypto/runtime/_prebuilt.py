@@ -29,13 +29,10 @@ from pypto.jit._artifact_manifest import (
 
 BINARY_MANIFEST = "binary_manifest.json"
 # Schema 2 certifies that hardware kernel entries were checked before .text extraction.
-# Schema 3 (Simpler #3262): A5 HOST_BUILD_GRAPH_EXPERIMENTAL used to name a physically
-# distinct, now-retired implementation under the same "host_build_graph" string that
-# HOST_BUILD_GRAPH itself now uses — so a schema-2 manifest's runtime_name cannot be
-# trusted to identify which A5 scheduler its binaries were actually built against
-# ("percounter" and a pre-rename "host_build_graph" are both ambiguous/retired). The
-# unconditional schema check in _read_json below rejects every schema-2 manifest
-# outright, forcing a clean recompile rather than attempting a per-string heuristic.
+# Schema 3 (Simpler #3262) rejects all schema-2 manifests and requires a rebuild.
+# The retired A5 HOST_BUILD_GRAPH_EXPERIMENTAL option recorded "host_build_graph"
+# for the original scheduler. After #3262, that same name identifies the former
+# "percounter" implementation, so the runtime name alone cannot identify the ABI.
 _BINARY_SCHEMA = 3
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
@@ -88,6 +85,8 @@ def write_chip_binaries(
     orchestration_binary: bytes,
     runtime_name: str,
     runtime_config: dict[str, Any],
+    *,
+    ccu_modules: list[bytes] | None = None,
 ) -> None:
     """Record final device bytes in a private build, after successful compilation."""
     # Keep every registration while storing identical immutable bytes once.
@@ -119,6 +118,11 @@ def write_chip_binaries(
         },
         "kernels": kernel_records,
     }
+    if ccu_modules:
+        record["ccu_modules"] = [
+            _save_bytes(directory, f"prebuilt/ccu_{index}.so", binary)
+            for index, binary in enumerate(ccu_modules)
+        ]
     (directory / BINARY_MANIFEST).write_bytes(encode_manifest(record))
 
 
@@ -292,12 +296,35 @@ def _binary(
     return data
 
 
+def _read_ccu_modules(
+    root: Path,
+    record: dict[str, Any],
+    validated_files: dict[Path, dict[str, Any]] | None,
+    binary_cache: dict[Path, tuple[bytes, str]],
+) -> None:
+    """Validate each native module before assembling any callable."""
+    modules = record.get("ccu_modules", [])
+    if not isinstance(modules, list):
+        raise ValueError(f"Invalid prebuilt CCU module list: {root}")
+    if modules:
+        record["ccu_modules"] = [
+            _binary(root, module, validated_files, binary_cache) for module in cast("list[Any]", modules)
+        ]
+
+
 def _read_chip(
     root: Path, platform: str, validated_files: dict[Path, dict[str, Any]] | None
 ) -> dict[str, Any]:
     record = _read_json(root)
     binary_cache: dict[Path, tuple[bytes, str]] = {}
-    if set(record) != {"schema", "platform", "runtime_name", "runtime_config", "orchestration", "kernels"}:
+    if set(record) - {"ccu_modules"} != {
+        "schema",
+        "platform",
+        "runtime_name",
+        "runtime_config",
+        "orchestration",
+        "kernels",
+    }:
         raise ValueError(f"Invalid prebuilt chip fields: {root}")
     if record["platform"] != platform:
         raise ValueError(f"Prebuilt platform {record['platform']!r} does not match {platform!r}")
@@ -338,6 +365,7 @@ def _read_chip(
             raise ValueError(f"Invalid prebuilt kernel name: {root}")
         _signature(kernel["signature"])
         kernel["binary"] = _binary(root, kernel["binary"], validated_files, binary_cache)
+    _read_ccu_modules(root, record, validated_files, binary_cache)
     return record
 
 
@@ -416,6 +444,7 @@ def load_prebuilt(
             func_name=orch["function_name"],
             binary=orch["binary"],
             children=kernels,
+            **({"ccu_modules": record["ccu_modules"]} if record.get("ccu_modules") else {}),
         )
         register_callable_identity(orch["binary"], orch["display_name"])
         result[name] = (callable_, record["runtime_name"], record["runtime_config"])

@@ -184,6 +184,7 @@ def make_pair(x: pl.Tensor[[1, 8], pl.FP32]):
 @pl.jit.incore
 def relu_kernel(x: pl.Tensor, out: pl.Out[pl.Tensor]):   # 调用方分配，kernel 填充
     ...
+    return out
 
 @pl.jit
 def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
@@ -195,6 +196,10 @@ def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
 
 设备 kernel（`@pl.jit.incore`）不能分配内存，所以它只能用第二种写法 —— `pl.create_tensor`
 属于控制平面。`@pl.jit.inline` helper 会被拼接进调用方，两种写法都可以用。
+
+CHIP 入口（`@pl.jit`）省略返回类型注解且没有 `return` 语句时，会隐式返回第一个
+`pl.Out` 参数（如有）。要让入口不返回值，可以写 `-> None`、单独的 `return`
+或 `return None`。Host、in-core、graph、opaque 和 inline 函数执行到末尾时不返回值。
 
 NZ 张量的完整一维视图也能保留可推断的元数据。例如，对于
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`，`w_flat = pl.reshape(w, [131072])`

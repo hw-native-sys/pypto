@@ -234,6 +234,7 @@ def make_pair(x: pl.Tensor[[1, 8], pl.FP32]):
 @pl.jit.incore
 def relu_kernel(x: pl.Tensor, out: pl.Out[pl.Tensor]):   # caller allocates, kernel fills
     ...
+    return out
 
 @pl.jit
 def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]):
@@ -246,6 +247,11 @@ def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
 A device kernel (`@pl.jit.incore`) cannot allocate, so it always takes the second form —
 `pl.create_tensor` belongs on the control plane. An `@pl.jit.inline` helper is spliced into
 the caller, so either form is available to it.
+
+A CHIP entry (`@pl.jit`) with an omitted return annotation and no `return`
+statement implicitly returns its first `pl.Out` parameter, if present. Write
+`-> None`, a bare `return`, or `return None` for a void entry. Host, in-core,
+graph, opaque, and inline functions return zero values when they fall through.
 
 A complete one-dimensional view of an NZ tensor also keeps inferable metadata. For
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`, `w_flat = pl.reshape(w, [131072])`

@@ -64,8 +64,7 @@ using split_axis::TileInfo;
 bool RequiresNoSplitDualAivSync(const FunctionPtr& func) {
   return func != nullptr && func->func_type_ == FunctionType::AIV &&
          pypto::backend::BackendConfig::IsConfigured() &&
-         pypto::ir::PassContext::Current()
-             ->GetBackend()
+         pypto::ir::PassContext::CurrentBackend()
              ->RequireExtension<backend::AscendTargetSpec>()
              .kernel_abi.requires_no_split_dual_aiv_dispatch &&
          func->HasAttr(kAttrDualAivDispatch) && func->GetAttr<bool>(kAttrDualAivDispatch, false);
@@ -714,8 +713,7 @@ FunctionPtr ProcessNoSplitDualAivFunction(const FunctionPtr& func) {
 // free a slot: the native no-split producer signals only the primary consumer.
 FunctionPtr ProcessNativeC2VInitialization(const FunctionPtr& func, const ProgramPtr& program) {
   if (func->func_type_ != FunctionType::AIV || !backend::BackendConfig::IsConfigured() ||
-      PassContext::Current()
-          ->GetBackend()
+      PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendCrossCoreSpec>()
           .requires_gm_pipe_buffer ||
       func->GetAttr<bool>(kAttrDualAivDispatch, false)) {

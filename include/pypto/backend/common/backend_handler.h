@@ -36,6 +36,9 @@ inline constexpr char kUrmaScatterScratchParam[] = "__urma_scatter_scratch";
 
 class Backend;
 
+/// Presence of this backend extension enables CCU collective lowering.
+struct CcuCollectiveSupport {};
+
 /**
  * @brief The (src, dst) dtype pairs an architecture converts in one `pto.tcvt`.
  *
@@ -149,6 +152,10 @@ struct SimtLimits {
 class BackendHandler {
  public:
   virtual ~BackendHandler() = default;
+
+  /// Compiler-side CCU capability; source generation/runtime support
+  /// are separate milestones. Unsupported targets reject before synthesizing IR.
+  [[nodiscard]] bool SupportCcu() const;
 
   /// Unsupported by default: narrowing or MLIR loop syntax is not final evidence.
   [[nodiscard]] virtual ir::HardwareLoopProfile GetHardwareLoopProfile() const { return {}; }

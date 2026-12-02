@@ -125,6 +125,16 @@ def tmov_x2zz(
 # ============================================================================
 
 
+def _matmul_kwargs(acc_phase: AccPhase, tf32_mode: str | None = None) -> dict[str, int | str]:
+    kwargs: dict[str, int | str] = {}
+    if tf32_mode is not None:
+        kwargs["tf32_mode"] = tf32_mode
+    phase = int(acc_phase)
+    if phase != int(AccPhase.Unspecified):
+        kwargs["acc_phase"] = phase
+    return kwargs
+
+
 def matmul(
     lhs: Expr,
     rhs: Expr,
@@ -148,12 +158,9 @@ def matmul(
         Call expression for matrix multiplication
     """
     actual_span = _get_span_or_capture(span)
-    kwargs: dict[str, int | str] = {} if tf32_mode is None else {"tf32_mode": tf32_mode}
-    # Keep the historical default IR unchanged; explicit phases are opt-in.
-    phase = int(acc_phase)
-    if phase != int(AccPhase.Unspecified):
-        kwargs["acc_phase"] = phase
-    return _ir_core.create_op_call("tile.matmul", [lhs, rhs], kwargs, actual_span)
+    return _ir_core.create_op_call(
+        "tile.matmul", [lhs, rhs], _matmul_kwargs(acc_phase, tf32_mode), actual_span
+    )
 
 
 def matmul_acc(
@@ -194,16 +201,17 @@ def matmul_acc(
     """
     actual_span = _get_span_or_capture(span)
     args = [acc, lhs, rhs] if init_cond is None else [acc, lhs, rhs, init_cond]
-    kwargs: dict[str, int | str] = {} if tf32_mode is None else {"tf32_mode": tf32_mode}
-    # Keep the predicate as an operand, independently of the optional phase.
-    phase = int(acc_phase)
-    if phase != int(AccPhase.Unspecified):
-        kwargs["acc_phase"] = phase
-    return _ir_core.create_op_call("tile.matmul_acc", args, kwargs, actual_span)
+    return _ir_core.create_op_call("tile.matmul_acc", args, _matmul_kwargs(acc_phase, tf32_mode), actual_span)
 
 
 def matmul_bias(
-    lhs: Expr, rhs: Expr, bias: Expr, span: Span | None = None, *, tf32_mode: str | None = None
+    lhs: Expr,
+    rhs: Expr,
+    bias: Expr,
+    span: Span | None = None,
+    *,
+    tf32_mode: str | None = None,
+    acc_phase: AccPhase = AccPhase.Unspecified,
 ) -> Call:
     """Matrix multiplication with bias add: C = lhs @ rhs + bias.
 
@@ -215,18 +223,16 @@ def matmul_bias(
         span: Optional source span for debugging (auto-captured if not provided)
         tf32_mode: Optional HF32 input rounding: "round_even" or "round_away".
             Requires 2D FP32 operands, Ascend950, and PTOAS 0.77+. None preserves FP32.
+        acc_phase: Producer-side unit-flag phase. Pair a final product with an
+            output store using ``STPhase.Final``.
 
     Returns:
         Call expression for matrix multiplication with bias
     """
     actual_span = _get_span_or_capture(span)
-    kwargs = {} if tf32_mode is None else {"tf32_mode": tf32_mode}
-    return _ir_core.create_op_call("tile.matmul_bias", [lhs, rhs, bias], kwargs, actual_span)
-
-
-def _mx_phase_kwargs(acc_phase: AccPhase) -> dict[str, int]:
-    phase = int(acc_phase)
-    return {} if phase == int(AccPhase.Unspecified) else {"acc_phase": phase}
+    return _ir_core.create_op_call(
+        "tile.matmul_bias", [lhs, rhs, bias], _matmul_kwargs(acc_phase, tf32_mode), actual_span
+    )
 
 
 def matmul_mx(
@@ -241,7 +247,7 @@ def matmul_mx(
     """MX block-scale matrix multiplication: C = matmul_mx(A, A_scale, B, B_scale)."""
     actual_span = _get_span_or_capture(span)
     return _ir_core.create_op_call(
-        "tile.matmul_mx", [lhs, lhs_scale, rhs, rhs_scale], _mx_phase_kwargs(acc_phase), actual_span
+        "tile.matmul_mx", [lhs, lhs_scale, rhs, rhs_scale], _matmul_kwargs(acc_phase), actual_span
     )
 
 
@@ -258,7 +264,7 @@ def matmul_mx_acc(
     """MX block-scale matmul with accumulation: acc += matmul_mx(...)."""
     actual_span = _get_span_or_capture(span)
     return _ir_core.create_op_call(
-        "tile.matmul_mx_acc", [acc, lhs, lhs_scale, rhs, rhs_scale], _mx_phase_kwargs(acc_phase), actual_span
+        "tile.matmul_mx_acc", [acc, lhs, lhs_scale, rhs, rhs_scale], _matmul_kwargs(acc_phase), actual_span
     )
 
 
@@ -277,7 +283,7 @@ def matmul_mx_bias(
     return _ir_core.create_op_call(
         "tile.matmul_mx_bias",
         [lhs, lhs_scale, rhs, rhs_scale, bias],
-        _mx_phase_kwargs(acc_phase),
+        _matmul_kwargs(acc_phase),
         actual_span,
     )
 
@@ -294,7 +300,7 @@ def gemv_mx(
     """MX block-scale matrix-vector multiplication: C = gemv_mx(A, A_scale, B, B_scale)."""
     actual_span = _get_span_or_capture(span)
     return _ir_core.create_op_call(
-        "tile.gemv_mx", [lhs, lhs_scale, rhs, rhs_scale], _mx_phase_kwargs(acc_phase), actual_span
+        "tile.gemv_mx", [lhs, lhs_scale, rhs, rhs_scale], _matmul_kwargs(acc_phase), actual_span
     )
 
 
@@ -311,7 +317,7 @@ def gemv_mx_acc(
     """MX block-scale GEMV with accumulation: acc += gemv_mx(...)."""
     actual_span = _get_span_or_capture(span)
     return _ir_core.create_op_call(
-        "tile.gemv_mx_acc", [acc, lhs, lhs_scale, rhs, rhs_scale], _mx_phase_kwargs(acc_phase), actual_span
+        "tile.gemv_mx_acc", [acc, lhs, lhs_scale, rhs, rhs_scale], _matmul_kwargs(acc_phase), actual_span
     )
 
 
@@ -328,7 +334,7 @@ def gemv_mx_bias(
     """MX block-scale GEMV with bias: C = gemv_mx(...) + bias."""
     actual_span = _get_span_or_capture(span)
     return _ir_core.create_op_call(
-        "tile.gemv_mx_bias", [lhs, lhs_scale, rhs, rhs_scale, bias], _mx_phase_kwargs(acc_phase), actual_span
+        "tile.gemv_mx_bias", [lhs, lhs_scale, rhs, rhs_scale, bias], _matmul_kwargs(acc_phase), actual_span
     )
 
 

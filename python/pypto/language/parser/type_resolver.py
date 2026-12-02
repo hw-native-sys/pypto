@@ -586,6 +586,7 @@ class TypeResolver:
                 "Unknown": ir.UnknownType,
                 "UReg": ir.RegType.ureg,
                 "SqueezeStore": ir.RegType.ureg,
+                "CcuRegistration": ir.CcuRegistrationType.get,
             }
             getter = getters.get(node.attr)
             return getter() if getter is not None else None

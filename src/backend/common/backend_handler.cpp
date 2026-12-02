@@ -19,6 +19,8 @@
 namespace pypto {
 namespace backend {
 
+bool BackendHandler::SupportCcu() const { return backend_.GetExtension<CcuCollectiveSupport>() != nullptr; }
+
 uint64_t BackendHandler::GetCapacityBytes(ir::MemorySpace memory_space) const {
   return backend_.GetMemSize(memory_space);
 }

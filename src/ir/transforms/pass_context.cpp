@@ -284,7 +284,6 @@ std::string DiagnosticInstrument::GetName() const { return "DiagnosticInstrument
 constexpr std::pair<RuntimeKind, const char*> kRuntimeNames[] = {
     {RuntimeKind::TensorMapAndRingBuffer, "tensormap_and_ringbuffer"},
     {RuntimeKind::HostBuildGraph, "host_build_graph"},
-    {RuntimeKind::HostBuildGraphExperimental, "host_build_graph_experimental"},
 };
 
 std::string RuntimeKindToName(RuntimeKind kind) {
@@ -381,6 +380,13 @@ void PassContext::RunAfterPipeline(const ProgramPtr& program) {
 }
 
 PassContext* PassContext::Current() { return current_; }
+
+const backend::Backend* PassContext::CurrentBackend() {
+  const auto* ctx = Current();
+  return ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
+}
+
+const backend::BackendHandler* PassContext::CurrentBackendHandler() { return CurrentBackend()->GetHandler(); }
 
 const backend::Backend* PassContext::GetBackend() const { return backend::BackendConfig::GetBackend(); }
 

@@ -93,10 +93,8 @@ REGISTER_ORCHESTRATION_OP("tensor.slice", TensorSliceHandler);
 ```
 
 运行时 SDK 从 `build_config.py` 提供包含路径和辅助源文件。
-A5 上使用 `RuntimeKind.HOST_BUILD_GRAPH` 编译 Program 时，PyPTO 选择 Simpler 的
-`host_build_graph` 实现。`RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL` 解析到同一
-实现（两个选择为何现已重合，见 `docs/zh/dev/codegen/02-kernel_wrapper.md`）。
-A2/A3 的 HBG 延用 `host_build_graph`。
+在 A2/A3 和 A5 上使用 `RuntimeKind.HOST_BUILD_GRAPH` 编译 Program 时，
+PyPTO 均选择 Simpler 的 `host_build_graph` 实现。
 每个 chip 子制品（包括内建集合通信）都会把实际实现写入 `kernel_config.py`。
 加载以前编好的制品时使用其中记录的实现。
 
@@ -569,6 +567,20 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 ```
 
 编排文件在生成的文件映射中命名为 `orchestration/<func_name>.cpp`。
+
+`OrchestrationResult.ccu_modules` 按顺序返回当前 callable 使用的 native CCU
+实现描述 `CcuModule`。Codegen 从已生成的 kernel registrations 构造描述，
+无关函数不会创建 mission。每项携带 callable 内的 ID、模板变量、AIV wrapper
+名称、native 源文件路径及入口符号，以及以字节为单位的参数区大小和对齐。
+C++ 根据这些描述构造渲染规格；Python 序列化运行时配置，不再重新收集 entry
+或分配 ID。ABI 及运行时接入边界见
+[CCU allgather 源码生成](../passes/44-lower_l2_tensor_collectives.md)。
+
+`OrchestrationResult.builtin_sources` 统一描述普通 AIV builtin、CCU 提交 wrapper、
+native module 和共享头文件。每个 `BuiltinSourceSpec` 提供 `template_dir`、
+`template_file`、`output_path` 和完整的替换变量 `variables`。C++ 仅选择已注册的
+kernel，注入 CCU ID，共享头文件只输出一次。Python 直接渲染列表，不再遍历 IR
+或硬编码具体算子的路径、文件名和模板判断。
 
 ## Manual Scope 与 TaskId 降级
 

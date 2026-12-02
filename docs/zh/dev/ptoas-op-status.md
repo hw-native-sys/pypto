@@ -135,7 +135,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | **矩阵计算（12）** |  |  |  |  |  |  |  |  |
 | pto.tmatmul | TMATMUL | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 还接受 FP8 混合配对（E4M3FN x E5M2，两种顺序）、E5M2 x E5M2 与 HF8 x HF8；见 [Cube 操作数类型配对](ir/05-operators.md#cube-操作数类型配对operand-dtype-pairs) |
 | pto.tmatmul.acc | TMATMUL_ACC | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 操作数配对同 `pto.tmatmul`；acc_in 仍为 FP32 |
-| pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | 操作数配对同 `pto.tmatmul`；bias 仍为 FP32 |
+| pto.tmatmul.bias | TMATMUL_BIAS | tile | ✅ | ✅ | ❌ | ✅ | — | 操作数配对同 `pto.tmatmul`。浮点输入使用 FP32 bias，INT8 输入使用 INT32 bias。现有接口支持 `acc_phase`，并检查配对的 final store。 |
 | pto.tmatmul.mx | TMATMUL_MX | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | A5 预量化 E4M3FN/E5M2 四种配对的 frontend+codegen+ST；原生 FP4×FP4 tile 使用 PTOAS v0.72 的 Cube 逻辑维度；混合 FP4/FP8 需显式 cast；见 [operators MX 约束](ir/05-operators.md#mx--ascend950pto-isa-约束) A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Partial`。 |
 | pto.tmatmul.mx.acc | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 E4M3FN/E5M2 四种配对的 frontend+codegen+ST（`tile.matmul_mx_acc`） A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Final`。 |
 | pto.tmatmul.mx.bias | TMATMUL_MX (overload) | tile | ✅ | ✅ | ✅ | ✅ | — | A5 E4M3FN/E5M2 四种配对的 frontend+codegen+ST（`tile.matmul_mx_bias`） A5 task-submit ST 覆盖 E4M3FN × E5M2 的 `AccPhase.Final`。 |

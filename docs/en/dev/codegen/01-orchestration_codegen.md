@@ -94,11 +94,9 @@ This allows extensible operation codegen without modifying the core visitor.
 ```
 
 The runtime SDK supplies include paths and helper sources from its `build_config.py`.
-On A5, compiling a Program with `RuntimeKind.HOST_BUILD_GRAPH` selects Simpler's
-`host_build_graph` implementation. `RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL`
-resolves to the same implementation (see `docs/en/dev/codegen/02-kernel_wrapper.md`
-for why the two selections, once distinct, now coincide). A2/A3 HBG continues to
-use `host_build_graph`. Each chip sub-build records the selected implementation in
+Compiling a Program with `RuntimeKind.HOST_BUILD_GRAPH` selects Simpler's
+`host_build_graph` implementation on both A2/A3 and A5.
+Each chip sub-build records the selected implementation in
 `kernel_config.py`, including built-in collectives. Loading a previously compiled
 artifact uses the implementation recorded in that artifact.
 
@@ -598,6 +596,24 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 ```
 
 The orchestration file is named `orchestration/<func_name>.cpp` in the generated file map.
+
+`OrchestrationResult.ccu_modules` contains ordered `CcuModule` descriptors for
+native CCU implementations used by this callable. Codegen derives them from
+emitted kernel registrations, so unrelated functions cannot create missions.
+Each descriptor carries the callable-local ID, template variables, AIV wrapper
+names, native source path and entry symbol, plus parameter size/alignment in
+bytes. C++ derives the rendering specifications from these descriptors; Python
+serializes their runtime configuration without rediscovering entries or assigning
+IDs. See
+[CCU allgather source generation](../passes/44-lower_l2_tensor_collectives.md)
+for the ABI and runtime integration boundary.
+
+`OrchestrationResult.builtin_sources` is the complete rendering contract for
+ordinary AIV builtins, CCU submission wrappers, native modules and shared headers.
+Each `BuiltinSourceSpec` supplies `template_dir`, `template_file`, `output_path`
+and all substitution `variables`. C++ selects only registered kernels, injects
+CCU IDs and emits shared headers once. Python renders this list without IR
+traversal or operator-specific paths, filenames or template checks.
 
 ## Manual Scope and TaskId Lowering
 

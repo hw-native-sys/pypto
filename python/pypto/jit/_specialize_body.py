@@ -36,6 +36,13 @@ if TYPE_CHECKING:
 _BindingValue = TypeVar("_BindingValue")
 
 
+def return_value(node: ast.Return | None) -> ast.expr | None:
+    """Treat a literal `return None` and a bare return as the same JIT return."""
+    if node is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+        return None
+    return node.value
+
+
 def _restore_bindings(
     current: dict[str, _BindingValue], before: dict[str, _BindingValue], names: set[str]
 ) -> None:
@@ -352,6 +359,12 @@ class BodyTransformer(ast.NodeTransformer):
     # ------------------------------------------------------------------
     # Statement-level transforms
     # ------------------------------------------------------------------
+
+    def visit_Return(self, node: ast.Return) -> ast.Return:
+        # The IR parser treats a None expression as a TaskId sentinel. Emit
+        # a bare return for the JIT spelling of a zero-result return.
+        node.value = return_value(node)
+        return cast("ast.Return", self.generic_visit(node))
 
     def visit_Expr(self, node: ast.Expr) -> ast.stmt | None:
         """Remove bind_dynamic(...) and dynvar assignment statements."""

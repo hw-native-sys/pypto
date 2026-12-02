@@ -292,11 +292,9 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
 
 
 def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
-    """Before Simpler #3262, HOST_BUILD_GRAPH_EXPERIMENTAL already recorded
-    runtime_name="host_build_graph" — the name a fresh post-#3262 HOST_BUILD_GRAPH
-    artifact now also uses, for a physically different (retired) implementation.
-    A name-based check alone cannot tell these apart; the schema bump to 3 rejects
-    every pre-#3262 (schema 2) A5 HBG manifest regardless of which name it recorded."""
+    """Schema 3 rejects binaries for the retired A5 scheduler even when their
+    manifest records the current runtime name, ``host_build_graph``.
+    """
     _chip(tmp_path)
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
     manifest = tmp_path / _prebuilt.BINARY_MANIFEST
@@ -1728,6 +1726,39 @@ def test_private_output_base_inside_cache_keeps_runtime_outside(
     assert len(builds) == 1
     assert files_before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert not (root / "runs").exists()
+
+
+def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
+    _chip(tmp_path)
+    modules = [{"ccu_id": i, "source": f"ccu/module_{i}.cpp"} for i in range(2)]
+    for module in modules:
+        _write(tmp_path / module["source"], "// native module")
+    with (tmp_path / "kernel_config.py").open("a") as stream:
+        stream.write(f"\nCCU_MODULES = {modules!r}\n")
+        stream.write("CCU_DOMAIN_ABI_VERSION = 2\nCCU_RUNTIME_SUPPORTED = False\n")
+        stream.write("CCU_BUILD_IDENTITY = {'pypto_ccu_module_abi': 1}\n")
+    package_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    validate_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    config = read_kernel_config(tmp_path / "kernel_config.py")
+    assert config.CCU_MODULES == modules
+    assert config.CCU_DOMAIN_ABI_VERSION == 2
+    assert config.CCU_RUNTIME_SUPPORTED is False
+    assert config.CCU_BUILD_IDENTITY == {"pypto_ccu_module_abi": 1}
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        "a5",
+        config.ORCHESTRATION,
+        [(kernel, b"aiv") for kernel in config.KERNELS],
+        b"orchestration",
+        "test_runtime",
+        config.RUNTIME_CONFIG,
+        ccu_modules=[b"first native ELF", b"second native ELF"],
+    )
+    loaded = _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
+    assert loaded["."][0]["ccu_modules"] == [b"first native ELF", b"second native ELF"]
+    (tmp_path / "prebuilt/ccu_0.so").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="size mismatch"):
+        _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
 
 
 if __name__ == "__main__":

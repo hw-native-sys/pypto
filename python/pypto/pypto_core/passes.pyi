@@ -13,7 +13,7 @@ from enum import Enum
 from types import TracebackType
 from typing import Any, overload
 
-from pypto.pypto_core.backend import Backend
+from pypto.pypto_core.backend import Backend, BackendHandler
 from pypto.pypto_core.ir import Function, HardwareLoopProfile, HardwareLoopQualification, Program, Span, Stmt
 
 class IRProperty(Enum):
@@ -131,11 +131,6 @@ class RuntimeKind(Enum):
 
     HOST_BUILD_GRAPH = ...
     """Host CPU builds the whole task graph up front; required for Graph Execution."""
-
-    HOST_BUILD_GRAPH_EXPERIMENTAL = ...
-    """Explicit selection of the original A5 host graph implementation. Since Simpler #3262
-    retired that implementation, this now resolves to the same implementation as
-    HOST_BUILD_GRAPH on A5 — kept for compatibility, not a distinct implementation."""
 
 def is_host_build_graph(kind: RuntimeKind) -> bool: ...
 def runtime_kind_to_name(kind: RuntimeKind) -> str:
@@ -392,6 +387,16 @@ class PassContext:
 
     def get_instruments(self) -> list[PassInstrument]:
         """Get the instruments registered on this context."""
+        ...
+
+    @staticmethod
+    def current_backend() -> Backend:
+        """Use the active context or configured backend. Raise ValueError if no backend is configured."""
+        ...
+
+    @staticmethod
+    def current_backend_handler() -> BackendHandler:
+        """Use the active context or configured backend. Raise ValueError if no backend is configured."""
         ...
 
     @staticmethod
@@ -857,6 +862,10 @@ def lower_l2_tensor_collectives() -> Pass:
     kernel backed by the same hand-written builtin template source. The kernel
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.
+
+    Explicit ``allgather(engine=pld.CommEngine.CCU)`` lowers to a BF16 AIV wrapper and native
+    CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local
+    order token per CCU function. Host signatures stay unchanged.
 
     Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.

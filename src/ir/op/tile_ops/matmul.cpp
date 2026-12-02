@@ -597,8 +597,10 @@ REGISTER_OP("tile.matmul_bias")
     .set_input_memory(2, MemorySpace::Bias)
     .set_output_memory(MemorySpace::Acc)
     .set_attr<std::string>("tf32_mode")
+    .set_attr<int>("acc_phase")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      ValidateAccPhase(kwargs, "tile.matmul_bias");
       return DeduceTileMatMulBiasType(args, kwargs, "tile.matmul_bias");
     });
 

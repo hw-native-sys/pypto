@@ -134,7 +134,8 @@ The unpacked outputs can also feed later JIT kernels. A bare
 `tuple[pl.Tensor, pl.Tensor]` does not supply complete return types for a
 signature-only declaration. Existing single-output stubs can still infer their
 return type from the first `pl.Out` parameter when no complete return annotation
-is supplied.
+is supplied. An explicit `-> None` declares zero public results. The compiler
+still tracks writes to `pl.Out` and `pl.InOut` buffers internally.
 
 For a signature-only stub, complete explicit return annotations must match **all**
 `pl.Out` and `pl.InOut` parameters in declaration order, including each output's

@@ -33,17 +33,19 @@ from . import _arguments, _ast_analysis, _call_binding
 from ._call_syntax import dependency_call
 from ._call_syntax import writeback_return_operand as _writeback_return_operand
 from ._scalar_meta import ScalarTypes
-from ._specialize_body import BodyTransformer
+from ._specialize_body import BodyTransformer, return_value
 from .specializer import (
     DynDim,
     ShapeDim,
     TensorMeta,
     _classify_params,
     _implicit_entry_output_name,
+    _is_none_return_annotation,
     _LangDynVar,
     _LangTensor,
     _LangTuple,
     _legacy_inout_return_params,
+    _return_site,
     _tuple_annotation_elements,
     func_name_lookup,
 )
@@ -109,6 +111,11 @@ def _build_dynvar_anchor_index(
     return anchors
 
 
+def _uses_extern_signature(dep: "JITFunction", func_def: ast.FunctionDef, site: ast.Return | None) -> bool:
+    """Only a signature-only extern can declare public results without a return statement."""
+    return dep._func_type == "extern" and site is None and not _is_none_return_annotation(func_def.returns)
+
+
 def scan_dep_io(
     func: Any, caller_func_type: str = "orchestration", *, discover_deps: _call_binding.DiscoverDeps
 ) -> dict[str, tuple[list[str], list[str]]]:
@@ -131,6 +138,7 @@ def scan_dep_io(
     declaration order for the ordinary positional output convention in
     ``_dep_out_metas``. Explicit extern aliases bypass that convention and
     propagate metadata from their returned parameter names instead.
+    A void callee has no output positions even when it writes tensor parameters.
 
     ``caller_func_type`` mirrors ``_discover_deps``'s gating: a host
     orchestrator also admits ``orchestration`` deps (its chip orchestrators).
@@ -150,6 +158,10 @@ def scan_dep_io(
         implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params)
         if implicit_out is not None:
             output_params = [implicit_out]
+        elif output_params:
+            site = _return_site(func_def)
+            if return_value(site) is None and not _uses_extern_signature(dep, func_def, site):
+                output_params = []
         out[call_name] = (param_names, output_params)
     return out
 
@@ -271,14 +283,6 @@ class _ReturnMeta:
                         local[name] = meta
 
 
-def _return_site(tree: ast.AST) -> ast.Return | None:
-    """Find the first value-carrying return."""
-    return next(
-        (node for node in ast.walk(tree) if isinstance(node, ast.Return) and node.value is not None),
-        None,
-    )
-
-
 def _returned_element_name(value: ast.expr) -> str:
     if isinstance(value, ast.Name):
         return value.id
@@ -356,7 +360,7 @@ def _dep_out_metas(
     dep_params, out_params = deps.io[dep_name]
     names = _target_names(target)
     dep = deps.funcs.get(dep_name)
-    if dep is not None and dep._func_type == "extern" and len(names) == 1:
+    if out_params and dep is not None and dep._func_type == "extern" and len(names) == 1:
         definition = _ast_analysis.get_func_def(dep._func)
         outputs, inouts, _, _, _ = _classify_params(definition)
         if outputs:
@@ -543,12 +547,13 @@ def _summarize_dep_results(
     else:
         site = _return_site(func_def)
     out_params, _, tensors, _, distributed = _classify_params(func_def)
-    if site is None or site.value is None:
+    value = return_value(site)
+    if value is None:
         implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params)
         if implicit_out is not None and (meta := seed_meta.get(implicit_out)) is not None:
             return _DepResults((replace(meta, is_distributed=implicit_out in distributed),), frozenset())
-        return None if dep._func_type == "extern" else _DepResults((), frozenset())
-    elements = site.value.elts if isinstance(site.value, ast.Tuple) else [site.value]
+        return None if _uses_extern_signature(dep, func_def, site) else _DepResults((), frozenset())
+    elements = value.elts if isinstance(value, ast.Tuple) else [value]
     return_meta = _ReturnMeta(site, elements) if track_returns or preview.selected_arms else None
     _validate_dep_packed_fp4_dtypes(dep, seed_meta, constexpr)
     seed_meta = {
