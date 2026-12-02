@@ -24,11 +24,6 @@ The pass enforces the ptoas data-before-signal contract with purely-local rules
   ``pl.system.fence()``.
 * **After every wait**: a whole-GM ``pl.system.cacheinvalid()`` (no args).
 
-The **remote** writes land at a peer-offset address that a local-target
-cacheinvalid cannot address, so the pass inserts only their release fence — the
-peer-region cacheinvalid comes from their own codegen (see the codegen tests).
-That asymmetry is what ``test_remote_store_gets_fence_only`` pins down.
-
 Each test builds a ``Before`` program, runs the pass, and structurally compares
 the result against a hand-written ``Expected``. The pass runs inside
 ``passes.PassContext([])`` so the autouse verification context is bypassed —
@@ -138,9 +133,6 @@ def test_scalar_write_to_plain_tensor_is_not_published():
 
 
 def test_remote_store_gets_fence_only():
-    # A remote_store lands at a peer-offset address the pass can't invalidate, so
-    # the pass inserts only the GM `system.fence` (the peer-region cacheinvalid is
-    # emitted by codegen — the peer offset is not yet IR-expressible).
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -556,7 +548,7 @@ def test_wait_then_read_inserts_whole_gm_cacheinvalid():
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -591,7 +583,7 @@ def test_notify_wait_read_handshake():
         ):
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -632,7 +624,7 @@ def test_pure_wait_loop_gets_single_whole_gm_cacheinvalid():
             for src in pl.range(nranks):
                 if src != me:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -665,7 +657,7 @@ def test_consecutive_waits_share_one_whole_gm_cacheinvalid():
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pld.system.wait(signal=signal, offsets=[0, 1], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -702,7 +694,7 @@ def test_bare_pure_wait_loop_batches_to_single_invalidate():
             for src in pl.range(nranks):
                 if src != me:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
 
     ir.assert_structural_equal(_apply(Before), Expected)
 
@@ -739,7 +731,7 @@ def test_control_expression_read_prevents_batching():
             for src in pl.range(nranks):
                 if pl.read(signal, [0, src]) != 0:
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
-                    pl.system.cacheinvalid()
+                    pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 
@@ -845,7 +837,7 @@ def test_if_with_wait_and_empty_else_is_still_pure():
                     pld.system.wait(signal=signal, offsets=[0, src], expected=1, cmp=pld.WaitCmp.Ge)
                 else:
                     pass
-            pl.system.cacheinvalid()
+            pl.system.cacheinvalid(comm_acquire=True)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
 

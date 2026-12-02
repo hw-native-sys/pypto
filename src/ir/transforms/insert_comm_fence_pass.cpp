@@ -14,17 +14,12 @@
  * @brief Insert the ptoas data-before-signal memory markers around cross-rank
  *        publish (`pld.system.notify`) and consume (`pld.system.wait`) points.
  *
- * The latest PTOAS enforces a two-sided contract in its `pto-memory-consistency`
- * pass and pushes the markers onto the compiler. Verified empirically on ptoas
- * 0.50, the contract reduces to exactly two purely-local rules — the *notify*
- * itself needs nothing:
- *
- *   - Publish side: each publishing GM write requires a `pto.cmo.cacheinvalid`
- *     of the written region **immediately followed by** a
- *     `pto.fence.barrier_all #pto.fence_scope<gm>`. Any later `pto.comm.tnotify`
- *     that releases that data is satisfied by this fence — including a notify in a
- *     different loop; the fence does *not* need to sit next to the notify. A pure
- *     barrier notify (no data at all) needs nothing.
+ *   - Publish side: each publishing GM write requires a
+ *     `pto.fence.barrier_all #pto.fence_scope<gm>`. Local and opaque writes
+ *     also receive cache maintenance before the fence. Any later
+ *     `pto.comm.tnotify` that releases that data is satisfied by this fence,
+ *     including a notify in a different loop; the fence does *not* need to sit
+ *     next to the notify. A pure barrier notify (no data at all) needs nothing.
  *   - Consume side: a cacheable GM load after `pto.comm.twait` / a successful
  *     `pto.comm.ttest` requires a `pto.cmo.cacheinvalid all #pto.address_space<gm>`
  *     first (so the reader sees the peer's fresh write).
@@ -39,14 +34,10 @@
  *     into a local destination): a whole-tensor region `system.cacheinvalid` of
  *     the written region followed **immediately** by a GM `system.fence`.
  *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
- *     `system.fence`. The data lands at a peer-offset GM address that a
- *     local-target cacheinvalid cannot address; the peer offset is not yet
- *     expressible in the IR, so the peer-region cacheinvalid is emitted by the
- *     op's codegen as a WORKAROUND (see pto_ops_distributed.cpp). The GM release
- *     fence, however, is always an explicit `system.fence` op inserted here — the
- *     codegen must not embed it. (TODO: a first-class IR representation of the
- *     peer-region cacheinvalid would let the pass own the whole marker.)
- *   - after each **wait**: a no-arg (whole-GM) `system.cacheinvalid`. Batched:
+ *     `system.fence`. Both transfers bypass the producer scalar data cache.
+ *   - after each **wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
+ *     communication acquire. PTOAS may omit a marked CMO if scalar GM cache
+ *     maintenance is unnecessary. Batched:
  *     a *pure wait-loop* (a for/while whose body contains only waits through
  *     seq/if nesting, with memory-inert control expressions) and a run of
  *     consecutive waits each share ONE whole-GM cacheinvalid after the loop/run
@@ -54,11 +45,12 @@
  *     the waits, so after the last is equivalent to after every wait.
  *   - **notify**: nothing.
  *
- * Example shapes (`cacheinvalid(peer)` shown in brackets is codegen-only, not IR):
+ * Example sequences:
  *
- *   remote_store; notify         -> remote_store; [cacheinvalid(peer)]; fence; notify
+ *   remote_store; notify         -> remote_store; fence; notify
+ *   put; notify                  -> put; fence; notify
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
- *   wait; read                   -> wait; cacheinvalid(); read
+ *   wait; read                   -> wait; cacheinvalid(comm_acquire=True); read
  *
  * The region cacheinvalid covers the whole target tensor (full shape at zero
  * offsets), reusing the tensor type's dim exprs; narrowing to the precise written
@@ -158,13 +150,7 @@ ExprPtr PublishingWriteTarget(const CallPtr& call) {
   return nullptr;  // remote_store / put -> remote write, see IsRemoteWrite
 }
 
-// True if `call` is a remote publishing write (`remote_store` / `put`). Its data
-// lands at a peer-offset GM address; the peer offset is only known during codegen
-// (`EmitCommRemoteView`) and is not yet expressible in the IR, so its codegen
-// emits the peer-region `pto.cmo.cacheinvalid` itself — a WORKAROUND pending a
-// first-class IR representation of the peer address. The GM release **fence**,
-// however, IS inserted here as an explicit `system.fence`, uniformly with the
-// local writes (codegen must not embed the fence).
+// Remote writes use a peer-offset GM address. The pass inserts their release fence.
 bool IsRemoteWrite(const CallPtr& call) {
   if (!call || !call->op_) return false;
   return IsOp(call, "pld.tile.remote_store") || IsOp(call, "pld.tile.put") || IsOp(call, "pld.tensor.put");
@@ -266,11 +252,16 @@ StmtPtr MakeNoArgOp(const char* op_name, const Span& span) {
 // Whole-GM cacheinvalid: the no-argument form of `system.cacheinvalid`.
 StmtPtr MakeCacheInvalidAll(const Span& span) { return MakeNoArgOp("system.cacheinvalid", span); }
 
+StmtPtr MakeCommAcquire(const Span& span) {
+  auto call = OpRegistry::GetInstance().Create("system.cacheinvalid", {}, {{"comm_acquire", true}}, span);
+  return std::make_shared<EvalStmt>(call, span);
+}
+
 // Structural traversal: emit `cacheinvalid; fence` after every publishing write
-// and `cacheinvalid()` after every wait. No control-flow state is needed — both
-// rules are purely local — so if/for/while bodies are visited normally; the only
-// special handling is wrapping a bare single-statement body (a write/wait that is
-// the sole body of an if/for without an enclosing SeqStmts).
+// and `cacheinvalid(comm_acquire=True)` after every wait. No control-flow state
+// is needed — both rules are purely local — so if/for/while bodies are visited
+// normally; the only special handling is wrapping a bare single-statement body
+// (a write/wait that is the sole body of an if/for without an enclosing SeqStmts).
 class InsertCommMarkers : public IRMutator {
  public:
   explicit InsertCommMarkers(ProgramPtr program) : program_(std::move(program)) {}
@@ -308,8 +299,6 @@ class InsertCommMarkers : public IRMutator {
           changed = true;
         }
       } else if (IsRemoteWrite(LeafCall(child))) {
-        // Remote write: codegen emits the peer-region cacheinvalid (peer offset is
-        // not IR-expressible yet); the pass inserts only the GM release fence.
         if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
@@ -331,14 +320,14 @@ class InsertCommMarkers : public IRMutator {
       // one after the run (no memory access between the waits in either case).
       if (pure_wait_loop) {
         if (!(i + 1 < stmts.size() && IsCacheInvalidAll(stmts[i + 1]))) {
-          out.push_back(MakeCacheInvalidAll(child->span_));
+          out.push_back(MakeCommAcquire(child->span_));
           changed = true;
         }
       } else if (eff == Effect::kWait && !in_pure_wait_loop_) {
         const bool next_is_wait = i + 1 < stmts.size() && GetEffect(stmts[i + 1]) == Effect::kWait;
         const bool already = i + 1 < stmts.size() && IsCacheInvalidAll(stmts[i + 1]);
         if (!next_is_wait && !already) {
-          out.push_back(MakeCacheInvalidAll(child->span_));
+          out.push_back(MakeCommAcquire(child->span_));
           changed = true;
         }
       }
@@ -387,16 +376,16 @@ class InsertCommMarkers : public IRMutator {
       out.push_back(MakeCacheInvalid(target, body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (IsRemoteWrite(LeafCall(body))) {
-      out.push_back(MakeNoArgOp("system.fence", body->span_));  // codegen emits the peer cacheinvalid
+      out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (eff == Effect::kWrite) {
       // Opaque write (Submit / unregistered op): conservative whole-GM ci + fence.
       out.push_back(MakeCacheInvalidAll(body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     }
-    if (eff == Effect::kWait && !saved_pwl) out.push_back(MakeCacheInvalidAll(body->span_));
+    if (eff == Effect::kWait && !saved_pwl) out.push_back(MakeCommAcquire(body->span_));
     // A bare body that is itself a pure wait-loop (e.g. a single-loop function
     // or if/for body): one whole-GM cacheinvalid after the loop.
-    if (!saved_pwl && pure_wait_loop) out.push_back(MakeCacheInvalidAll(body->span_));
+    if (!saved_pwl && pure_wait_loop) out.push_back(MakeCommAcquire(body->span_));
     if (out.size() == 1) return visited;
     return SeqStmts::Flatten(std::move(out), body->span_);
   }

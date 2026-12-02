@@ -1203,11 +1203,8 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert "#pto<notify_op atomic_add>" in mlir_add
 
 
-def test_remote_store_cacheinvalid_fence_before_releasing_notify():
-    """A remote_store followed by a notify lowers to a peer-region
-    ``pto.cmo.cacheinvalid`` + GM ``pto.fence.barrier_all`` (emitted by the
-    remote_store codegen at the peer address), in that order, before the
-    ``pto.comm.tnotify`` that releases it (data-before-signal)."""
+def test_remote_store_release_and_wait_acquire():
+    """Order the direct peer store before notify and acquire after wait."""
 
     @pl.program
     class P:
@@ -1222,21 +1219,25 @@ def test_remote_store_cacheinvalid_fence_before_releasing_notify():
             local = pl.load(inp, [0, 0], [1, 32])
             pld.tile.remote_store(local, target=dst, peer=peer, offsets=[0, 0])
             pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
+            pld.system.wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
 
     mlir = _generate_mlir(P)
     lines = mlir.splitlines()
-    store_idx = next(i for i, line in enumerate(lines) if "pto.tstore" in line)
-    cinv_idx = next(i for i, line in enumerate(lines) if "pto.cmo.cacheinvalid" in line)
+    stores = [i for i, line in enumerate(lines) if "pto.tstore" in line]
+    assert len(stores) == 1
+    (store_idx,) = stores
+    assert "pto.comm.tput" not in mlir
+    assert "!pto.partition_tensor_view<1x32xf32>" in lines[store_idx]
     fence_idx = next(i for i, line in enumerate(lines) if "pto.fence.barrier_all" in line)
     tnotify_idx = next(i for i, line in enumerate(lines) if "pto.comm.tnotify(" in line)
-    # Order: publishing store -> cacheinvalid -> GM fence -> tnotify.
-    assert store_idx < cinv_idx < fence_idx < tnotify_idx, (
-        f"expected store({store_idx}) < cacheinvalid({cinv_idx}) < fence({fence_idx}) "
-        f"< tnotify({tnotify_idx})"
-    )
+    assert store_idx < fence_idx < tnotify_idx
     assert "#pto.fence_scope<gm>" in lines[fence_idx], lines[fence_idx]
-    # Whole-tensor cacheinvalid: the region form addresses the dst via a partition view.
-    assert "single_cache_line" in lines[cinv_idx], lines[cinv_idx]
+    between = "\n".join(lines[store_idx + 1 : fence_idx])
+    assert "pto.barrier <PIPE_ALL>" not in between, between
+    assert "single_cache_line" not in mlir, mlir
+    wait_idx = next(i for i, line in enumerate(lines) if "pto.comm.twait(" in line)
+    acquire_idx = next(i for i, line in enumerate(lines) if "{pto.comm_acquire}" in line)
+    assert tnotify_idx < wait_idx < acquire_idx
 
 
 def test_wait_emits_comm_twait_with_attr():
@@ -1645,15 +1646,10 @@ def test_put_chunk_shrinks_staging_tile_keeping_full_partition_view():
     assert "rows=4" in stage_alloc_line and "cols=32" in stage_alloc_line, (
         f"staging tile must be the [4, 32] chunk, got: {stage_alloc_line}"
     )
-    # After the tput: a tail `pto.barrier <PIPE_ALL>` to drain the DMA pipe (the GM
-    # fence does not drain the MTE pipe — without this, atomic/subregion put flakes
-    # on device), then the peer-region `pto.cmo.cacheinvalid` + GM
-    # `pto.fence.barrier_all` (data-before-signal at the peer address).
     lines = mlir.splitlines()
     tput_idx = next(i for i, line in enumerate(lines) if "pto.comm.tput(" in line)
-    assert "pto.barrier <PIPE_ALL>" in lines[tput_idx + 1], lines[tput_idx + 1]
-    assert "pto.cmo.cacheinvalid" in lines[tput_idx + 2], lines[tput_idx + 2]
-    assert "pto.fence.barrier_all #pto.fence_scope<gm>" in lines[tput_idx + 3], lines[tput_idx + 3]
+    assert "pto.barrier <PIPE_ALL>" in lines[tput_idx - 1]
+    assert "pto.fence.barrier_all #pto.fence_scope<gm>" in lines[tput_idx + 1]
 
 
 def test_put_pipeline_emits_two_staging_buffers_in_one_buf_group():
