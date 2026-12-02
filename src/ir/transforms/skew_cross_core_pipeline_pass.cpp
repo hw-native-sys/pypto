@@ -31,12 +31,15 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/pipeline_loop_utils.h"
+#include "pypto/ir/transforms/utils/pipeline_origin.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -172,7 +175,12 @@ bool BodyHasCrossCorePair(const ControlFlowBodyPtr& body) {
 /// tagged — exactly the tile definitions MemoryReuse keys on.
 class MembershipTagger : public IRMutator {
  public:
-  MembershipTagger(int32_t group, int32_t stage) : group_(group), stage_(stage) {}
+  MembershipTagger(int32_t group, int32_t stage, int requested_stage, Span origin_span, bool track_origins)
+      : group_(group),
+        stage_(stage),
+        requested_stage_(requested_stage),
+        origin_span_(std::move(origin_span)),
+        track_origins_(track_origins) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     // Skip the cross-core receive (`e = tpop_*`): its result is not a load buffer,
@@ -191,6 +199,12 @@ class MembershipTagger : public IRMutator {
     packed = AppendPipelineMembership(packed, group_, stage_);
     auto new_attrs = StripAttr(call->attrs_, kPipelineMembershipAttr);
     new_attrs.emplace_back(kPipelineMembershipAttr, std::move(packed));
+    if (track_origins_) {
+      auto origins = GetPipelineOriginsAttr(call->attrs_);
+      origins = AppendPipelineOrigin(origins, group_, requested_stage_, origin_span_);
+      new_attrs = StripAttr(new_attrs, kPipelineOriginsAttr);
+      new_attrs.emplace_back(kPipelineOriginsAttr, std::move(origins));
+    }
     auto new_call = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
                                            call->GetType(), call->span_);
     return std::make_shared<AssignStmt>(assign->var_, new_call, assign->span_);
@@ -198,11 +212,15 @@ class MembershipTagger : public IRMutator {
 
  private:
   int32_t group_, stage_;
+  int requested_stage_;
+  Span origin_span_;
+  bool track_origins_;
 };
 
 /// Apply `MembershipTagger(group, stage)` to a cloned produce/consume half.
-StmtPtr TagPipelineStage(const StmtPtr& body, int32_t group, int32_t stage) {
-  MembershipTagger tagger(group, stage);
+StmtPtr TagPipelineStage(const StmtPtr& body, int32_t group, int32_t stage, int requested_stage,
+                         const Span& origin_span, bool track_origins) {
+  MembershipTagger tagger(group, stage, requested_stage, origin_span, track_origins);
   return tagger.VisitStmt(body);
 }
 
@@ -237,6 +255,8 @@ StmtPtr TagPipelineStage(const StmtPtr& body, int32_t group, int32_t stage) {
  */
 class SkewCrossCoreMutator : public IRMutator {
  public:
+  explicit SkewCrossCoreMutator(bool track_origins) : track_origins_(track_origins) {}
+
   ExprPtr VisitExpr_(const CallPtr& op) override {
     if (IsOp(op, "system.set_intra_block") || IsOp(op, "system.wait_intra_block") ||
         IsOp(op, "system.set_quant_scalar") || IsOp(op, "system.set_quant_vector")) {
@@ -310,6 +330,7 @@ class SkewCrossCoreMutator : public IRMutator {
 
  private:
   size_t ordered_effect_count_ = 0;
+  const bool track_origins_;
 
   /// Monotonic pipeline-group id for the membership tags this pass stamps. Started
   /// at a high base so it never collides with LowerPipelineLoops' own 0-based group
@@ -629,6 +650,7 @@ class SkewCrossCoreMutator : public IRMutator {
     // keeps the per-stage Mat-L1 load buffers private instead of coalescing the D
     // copies onto one buffer (the fa_fused_aic over-reuse). See MembershipTagger.
     const int32_t group = next_skew_group_++;
+    const int requested_stage = op->GetAttr<int>(kPipelineStagesAttr, 1);
 
     // Prologue: produce(start + i*step) for i in [0, D) — primes the peer with the
     // first D tiles so it can start consuming while the steady loop runs D ahead.
@@ -636,7 +658,8 @@ class SkewCrossCoreMutator : public IRMutator {
     for (int64_t i = 0; i < D; ++i) {
       auto half =
           clone_half(produce_set, MakeConstIndex(start + i * step, sp), init, /*with_yield=*/false).first;
-      result.push_back(TagPipelineStage(half, group, static_cast<int32_t>(i)));
+      result.push_back(
+          TagPipelineStage(half, group, static_cast<int32_t>(i), requested_stage, sp, track_origins_));
     }
 
     // Steady loop: G-1 iterations (G = trip/D groups), loop var k = the FIRST produce
@@ -660,7 +683,8 @@ class SkewCrossCoreMutator : public IRMutator {
       auto half =
           clone_half(produce_set, OffsetIndex(new_lv, i * step, sp), steady_init_subs, /*with_yield=*/false)
               .first;
-      steady_body_parts.push_back(TagPipelineStage(half, group, static_cast<int32_t>(i)));
+      steady_body_parts.push_back(
+          TagPipelineStage(half, group, static_cast<int32_t>(i), requested_stage, sp, track_origins_));
     }
     std::vector<ExprPtr> steady_subs = steady_init_subs;
     for (int64_t i = 0; i < D; ++i) {
@@ -669,7 +693,8 @@ class SkewCrossCoreMutator : public IRMutator {
       // keeps the printed index clean and reparse-stable.
       ExprPtr cons_idx = MakeSub(new_lv, MakeConstIndex((D - i) * step, sp), sp);
       auto [cons_body, cons_yields] = clone_half(consume_set, cons_idx, steady_subs, /*with_yield=*/true);
-      steady_body_parts.push_back(TagPipelineStage(cons_body, group, static_cast<int32_t>(i)));
+      steady_body_parts.push_back(
+          TagPipelineStage(cons_body, group, static_cast<int32_t>(i), requested_stage, sp, track_origins_));
       steady_subs = cons_yields;  // thread iter_args into the next consume
     }
     auto steady_body =
@@ -694,7 +719,8 @@ class SkewCrossCoreMutator : public IRMutator {
       auto [epi_body, epi_yields] =
           clone_half(consume_set, MakeConstIndex(start + (trip - D) * step + i * step, sp), epi_subs,
                      /*with_yield=*/true);
-      result.push_back(TagPipelineStage(epi_body, group, static_cast<int32_t>(i)));
+      result.push_back(
+          TagPipelineStage(epi_body, group, static_cast<int32_t>(i), requested_stage, sp, track_origins_));
       epi_subs = epi_yields;
     }
 
@@ -766,7 +792,8 @@ class SkewCrossCoreMutator : public IRMutator {
 FunctionPtr TransformSkewCrossCorePipeline(const FunctionPtr& func) {
   INTERNAL_CHECK(func) << "SkewCrossCorePipeline cannot run on null function";
   pipeline_loop::CheckExplicitFlagsOutsidePipeline(func->body_);
-  SkewCrossCoreMutator mutator;
+  // Keep diagnostic-only metadata out of planners that skip MemoryReuse.
+  SkewCrossCoreMutator mutator(GetFunctionMemoryPlanner(func) == MemoryPlanner::PyPTO);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) return func;
   auto new_func = MutableCopy(func);

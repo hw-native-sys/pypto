@@ -40,6 +40,7 @@
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -51,7 +52,9 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/pipeline_loop_utils.h"
+#include "pypto/ir/transforms/utils/pipeline_origin.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -145,12 +148,40 @@ class TileDefinitions : public IRVisitor {
   }
 };
 
+/// Attach source configuration without adding membership or allocation constraints.
+class PipelineOriginTagger : public IRMutator {
+ public:
+  PipelineOriginTagger(int32_t group, int requested_stage, Span origin_span)
+      : group_(group), requested_stage_(requested_stage), origin_span_(std::move(origin_span)) {}
+
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    auto visited = IRMutator::VisitStmt_(op);
+    auto assign = As<AssignStmt>(visited);
+    if (!assign || !As<TileType>(assign->var_->GetType())) return visited;
+    auto call = As<Call>(assign->value_);
+    if (!call) return visited;
+    auto origins = GetPipelineOriginsAttr(call->attrs_);
+    origins = AppendPipelineOrigin(origins, group_, requested_stage_, origin_span_);
+    auto attrs = StripAttr(call->attrs_, kPipelineOriginsAttr);
+    attrs.emplace_back(kPipelineOriginsAttr, std::move(origins));
+    auto marked = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs),
+                                         call->GetType(), call->span_);
+    return std::make_shared<AssignStmt>(assign->var_, marked, assign->span_);
+  }
+
+ private:
+  int32_t group_;
+  int requested_stage_;
+  Span origin_span_;
+};
+
 /// Eligibility deliberately requires direct ordinary GM parameters. Tensor views,
 /// distributed windows and aliases outside the loop need a broader alias proof;
 /// rejecting them keeps prefetch from crossing a hidden read-after-write edge.
 class SoftwarePipelineMutator : public IRMutator {
  public:
-  explicit SoftwarePipelineMutator(const FunctionPtr& func) : io_(IOCategoryOps::Build()) {
+  explicit SoftwarePipelineMutator(const FunctionPtr& func)
+      : io_(IOCategoryOps::Build()), track_origins_(GetFunctionMemoryPlanner(func) == MemoryPlanner::PyPTO) {
     for (const auto& param : func->params_) {
       if (As<TensorType>(param->GetType())) tensor_params_.insert(param.get());
     }
@@ -183,7 +214,12 @@ class SoftwarePipelineMutator : public IRMutator {
       return result;
     }
     changed = true;
-    return Build(op, plan);
+    // Diagnostic ids occupy their own range and never enter pipeline_membership.
+    // Keep the slot/base numbering and all scheduling decisions unchanged.
+    auto result = Build(op, plan);
+    if (!track_origins_) return result;
+    PipelineOriginTagger origin(next_pipeline_origin_++, op->GetAttr<int>(kPipelineStagesAttr, 1), op->span_);
+    return origin.VisitStmt(result);
   }
 
  private:
@@ -751,7 +787,9 @@ class SoftwarePipelineMutator : public IRMutator {
   TileDefinitions definitions_;
   arith::Analyzer scalar_bounds_;
   int next_region_ = 0;
+  int32_t next_pipeline_origin_ = 1 << 21;
   bool inside_pipeline_ = false;
+  const bool track_origins_;
 };
 
 }  // namespace

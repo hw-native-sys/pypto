@@ -158,6 +158,12 @@ program_optimized = reuse_pass(program)
 - `DSA_RP` skips `MemoryReuse`; it represents requested pipeline depth as hard
   separations and performs its pipeline-only fallback in `AllocateMemoryAddr`.
 
+**Overflow diagnostics.** When the legacy fallback still overflows and pipeline source provenance is available, the existing warning reports the function's complete packing footprint for that memory space, including scratch, other pipelines, reserves, and alignment. A single original loop supplies its requested `stage=` and source location; multiple origins are deduplicated by source and stage and listed without attributing the whole footprint to one loop. A successful fallback does not report an exceeded capacity, and missing provenance retains the generic warning without inventing a stage. This only enriches diagnostics: packing, depth shedding, fallback decisions, and warning conditions are unchanged. For example (illustrative source location):
+
+```text
+Vec reuse plan exceeds capacity in 'hc_head_rms' (328192 B > 188416 B); check pipeline(stage=4) at rms.py:30:13
+```
+
 **No shape / dtype / TileView compatibility gate**: tiles that share a physical MemRef may carry **different** shapes, dtypes, or `TileView` attributes. PTO codegen binds a per-variable `alloc_tile` to each tile, so each alias declares the shared base with its own static shape / dtype / layout / `valid_shape`. This permits, for example:
 
 - cross-dtype reuse — a BF16 tile reusing a dead FP32 tile's buffer (e.g. across a narrowing `tile.cast` on A5, or after the source lifetime has ended);

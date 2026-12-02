@@ -143,6 +143,12 @@ program_optimized = reuse_pass(program)
 - `DSA_RP` 跳过 `MemoryReuse`；它把请求的流水线深度表示为硬分离，并在
   `AllocateMemoryAddr` 中执行仅放宽流水线意图的回退。
 
+**超限诊断。** 当 legacy 回退后仍然超限，且保留了流水线源码来源时，现有 warning 会报告该函数在相应内存空间的完整装箱占用（packing footprint），包括 scratch、其他流水线、预留区和对齐。只有一个原始循环时，诊断附上它请求的 `stage=`，并定位到该循环源码；存在多个来源时，按源码位置和 stage 去重列出，不把整个占用归给某一个循环。回退成功时不声称容量超限；缺少来源时保留通用 warning，不编造 stage。该增强只改变诊断内容，不改变装箱、深度削减、回退决策或 warning 触发条件。例如（源码位置为示意）：
+
+```text
+Vec reuse plan exceeds capacity in 'hc_head_rms' (328192 B > 188416 B); check pipeline(stage=4) at rms.py:30:13
+```
+
 **不再有 shape / dtype / TileView 兼容性门槛**：共享同一物理 MemRef 的 tile 可以携带**不同**的 shape、dtype 或 `TileView` 属性。PTO codegen 为每个 tile 绑定一条 per-variable 的 `alloc_tile`，因此每个别名都以各自的静态 shape / dtype / layout / `valid_shape` 声明共享基址。这允许例如：
 
 - 跨 dtype 复用 —— BF16 tile 复用已死亡的 FP32 tile 的缓冲区（例如 A5 的降精度 `tile.cast`，或源生命周期结束后的复用）；
