@@ -507,21 +507,21 @@ class ControlFlowBody : public IRNode {
   std::vector<ExprPtr> yield_values_;
   Span yield_span_;
 
-  ControlFlowBody(SeqStmtsPtr stmts, std::vector<ExprPtr> values, Span span,
+  ControlFlowBody(const SeqStmtsPtr& stmts, std::vector<ExprPtr> values, Span span,
                   Span yield_span = Span::unknown());
-  ControlFlowBody(std::vector<StmtPtr> stmts, std::vector<ExprPtr> values, Span span,
+  ControlFlowBody(std::vector<StmtPtr> stmts, std::vector<ExprPtr> values, const Span& span,
                   Span yield_span = Span::unknown());
-  explicit ControlFlowBody(Span span);
+  explicit ControlFlowBody(const Span& span);
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::ControlFlowBody; }
   [[nodiscard]] std::string TypeName() const override { return "ControlFlowBody"; }
   [[nodiscard]] bool IsEmpty() const { return stmts_->stmts_.empty() && yield_values_.empty(); }
   [[nodiscard]] ControlFlowBodyPtr AppendStmt(StmtPtr stmt) const;
   [[nodiscard]] ControlFlowBodyPtr PrependStmt(StmtPtr stmt) const;
-  [[nodiscard]] ControlFlowBodyPtr WithStmts(SeqStmtsPtr stmts) const;
+  [[nodiscard]] ControlFlowBodyPtr WithStmts(const SeqStmtsPtr& stmts) const;
   [[nodiscard]] ControlFlowBodyPtr WithStmts(std::vector<StmtPtr> stmts) const;
   [[nodiscard]] ControlFlowBodyPtr WithYieldValues(std::vector<ExprPtr> values,
-                                                   std::optional<Span> span = std::nullopt) const;
+                                                   const std::optional<Span>& span = std::nullopt) const;
 
   static constexpr auto GetFieldDescriptors() {
     return std::tuple_cat(
@@ -582,10 +582,10 @@ class IfStmt : public Stmt {
 
  public:
   [[nodiscard]] bool HasElse() const { return !else_body_->IsEmpty(); }
-  ExprPtr condition_;                 // Condition expression
-  ControlFlowBodyPtr then_body_;      // Then branch statement
-  ControlFlowBodyPtr else_body_;      // Empty for an omitted else
-  std::vector<VarPtr> return_vars_;   // Return variables (can be empty)
+  ExprPtr condition_;                // Condition expression
+  ControlFlowBodyPtr then_body_;     // Then branch statement
+  ControlFlowBodyPtr else_body_;     // Empty for an omitted else
+  std::vector<VarPtr> return_vars_;  // Return variables (can be empty)
 };
 
 using IfStmtPtr = std::shared_ptr<const IfStmt>;

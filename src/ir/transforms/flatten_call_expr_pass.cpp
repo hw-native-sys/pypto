@@ -27,6 +27,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -394,14 +395,14 @@ ControlFlowBodyPtr FlattenCallExprMutator::VisitControlFlowBody(const ControlFlo
     value = VisitExpr(value);
     if (As<Call>(value) || As<Submit>(value)) value = ExtractCallToTemp(value);
   }
-  if (!pending_stmts_.empty()) {
-    auto appended = stmts->stmts_;
-    appended.insert(appended.end(), pending_stmts_.begin(), pending_stmts_.end());
-    stmts = std::make_shared<SeqStmts>(std::move(appended), stmts->span_);
+  auto result = body;
+  if (stmts != body->stmts_ || values != body->yield_values_) {
+    result = std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
   }
+  // Yield operands may reference definitions inside the trailing scope.
+  result = transform_utils::AppendInTrailingScope(result, pending_stmts_);
   pending_stmts_ = std::move(outer_pending);
-  if (stmts == body->stmts_ && values == body->yield_values_) return body;
-  return std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
+  return result;
 }
 
 StmtPtr FlattenCallExprMutator::VisitStmt_(const InCoreScopeStmtPtr& op) {

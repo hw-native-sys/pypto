@@ -152,26 +152,16 @@ DEFINE_KIND_TRAIT(GlobalVar, ObjectKind::GlobalVar)
 // Stmt base class - matches any statement kind
 template <>
 struct KindTrait<Stmt> {
-  static constexpr ObjectKind kinds[] = {ObjectKind::AssignStmt,
-                                         ObjectKind::IfStmt,
-                                         ObjectKind::ReturnStmt,
-                                         ObjectKind::ForStmt,
-                                         ObjectKind::WhileStmt,
-                                         ObjectKind::InCoreScopeStmt,
-                                         ObjectKind::ClusterScopeStmt,
-                                         ObjectKind::HierarchyScopeStmt,
-                                         ObjectKind::SpmdScopeStmt,
-                                         ObjectKind::SplitAivScopeStmt,
-                                         ObjectKind::RuntimeScopeStmt,
-                                         ObjectKind::CommDomainScopeStmt,
-                                         ObjectKind::GraphScopeStmt,
-                                         ObjectKind::RegScopeStmt,
-                                         ObjectKind::SeqStmts,
-                                         ObjectKind::EvalStmt,
-                                         ObjectKind::SimtLaunchStmt,
-                                         ObjectKind::SimtScopeStmt,
-                                         ObjectKind::BreakStmt,
-                                         ObjectKind::ContinueStmt,
+  static constexpr ObjectKind kinds[] = {ObjectKind::AssignStmt,       ObjectKind::IfStmt,
+                                         ObjectKind::ReturnStmt,       ObjectKind::ForStmt,
+                                         ObjectKind::WhileStmt,        ObjectKind::InCoreScopeStmt,
+                                         ObjectKind::ClusterScopeStmt, ObjectKind::HierarchyScopeStmt,
+                                         ObjectKind::SpmdScopeStmt,    ObjectKind::SplitAivScopeStmt,
+                                         ObjectKind::RuntimeScopeStmt, ObjectKind::CommDomainScopeStmt,
+                                         ObjectKind::GraphScopeStmt,   ObjectKind::RegScopeStmt,
+                                         ObjectKind::SeqStmts,         ObjectKind::EvalStmt,
+                                         ObjectKind::SimtLaunchStmt,   ObjectKind::SimtScopeStmt,
+                                         ObjectKind::BreakStmt,        ObjectKind::ContinueStmt,
                                          ObjectKind::InlineStmt};
   static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
 };

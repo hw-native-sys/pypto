@@ -144,7 +144,7 @@ class Operands : public var_collectors::VarDefUseCollector {
   size_t conditional_depth_ = 0;
   void LoopAliases(const std::vector<IterArgPtr>& args, const std::vector<VarPtr>& results,
                    const ControlFlowBodyPtr& body) {
-    auto yield = body;
+    const auto& yield = body;
     for (size_t i = 0; i < args.size(); ++i) {
       objects.emplace(args[i].get(), args[i]);
       if (As<TileType>(args[i]->GetType())) {

@@ -39,7 +39,6 @@
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
@@ -192,7 +191,7 @@ class TileStorageVisitor : public IRVisitor {
 
   void CheckLoop(const std::vector<IterArgPtr>& arguments, const std::vector<VarPtr>& results,
                  const ControlFlowBodyPtr& body, const Span& span) {
-    auto yield = body;
+    const auto& yield = body;
     for (const auto& result : results) CheckTile(result);
     std::vector<TileTypePtr> targets;
     for (size_t i = 0; i < arguments.size(); ++i) {

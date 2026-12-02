@@ -251,8 +251,9 @@ static std::unordered_set<const Var*> ComputeSeqLiveIn(const std::vector<StmtPtr
   }
   UseCollector uc;
   for (const auto& value : yields) uc.CollectExpr(value);
-  for (const auto* var : uc.used)
+  for (const auto* var : uc.used) {
     if (!defined.count(var)) live_in.insert(var);
+  }
   return live_in;
 }
 
@@ -474,7 +475,7 @@ class SSAConverter {
     auto kind = s->GetKind();
     CHECK_SPAN(kind != ObjectKind::SimtScopeStmt, s->span_) << "Run OutlineSimtScopes before ConvertToSSA";
     if (kind == ObjectKind::AssignStmt) return ConvertAssign(As<AssignStmt>(s));
-    if (kind == ObjectKind::SeqStmts) return ConvertSeq(As<SeqStmts>(s));
+    if (kind == ObjectKind::SeqStmts) return ConvertSeq(As<SeqStmts>(s), future_needs_);
     if (kind == ObjectKind::ForStmt) return ConvertFor(As<ForStmt>(s));
     if (kind == ObjectKind::WhileStmt) return ConvertWhile(As<WhileStmt>(s));
     if (kind == ObjectKind::IfStmt) return ConvertIf(As<IfStmt>(s));
@@ -515,14 +516,14 @@ class SSAConverter {
 
   // ── SeqStmts — computes future uses per-statement for escaping detection
 
-  StmtPtr ConvertSeq(const SeqStmtsPtr& op, std::unordered_set<const Var*> yield_uses = {}) {
+  StmtPtr ConvertSeq(const SeqStmtsPtr& op, std::unordered_set<const Var*> live_out) {
     size_t n = op->stmts_.size();
 
     // Precompute suffix_needs[i] = variables needed from the outer scope by stmts[i..N-1].
     // Uses order-aware live-in analysis: a variable defined before use within a compound
     // statement is NOT counted as needed. Single backward pass, O(N * stmt_size).
     std::vector<std::unordered_set<const Var*>> suffix_needs(n + 1);
-    suffix_needs[n] = std::move(yield_uses);
+    suffix_needs[n] = std::move(live_out);
     for (size_t j = n; j > 0; --j) {
       auto live_in = ComputeStmtLiveIn(op->stmts_[j - 1]);
       std::unordered_set<const Var*> stmt_defs;
@@ -535,12 +536,16 @@ class SSAConverter {
       }
     }
 
-    // Forward pass: convert each statement with correct future_needs_
+    // Each child sees the live-out of its statement. Restore the enclosing
+    // live-out when returning from a nested sequence.
+    auto saved_future_needs = std::move(future_needs_);
     std::vector<StmtPtr> out;
+    out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      future_needs_ = suffix_needs[i + 1];
+      future_needs_ = std::move(suffix_needs[i + 1]);
       out.push_back(ConvertStmt(op->stmts_[i]));
     }
+    future_needs_ = std::move(saved_future_needs);
     return SeqStmts::Flatten(std::move(out), op->span_);
   }
 
@@ -839,13 +844,14 @@ class SSAConverter {
     auto cond = SubstExpr(op->condition_);
     auto before = cur_;
 
-    // Convert then branch
-    auto new_then = ConvertBody(op->then_body_);
+    // A use after the if can require an implicit phi, so each arm needs
+    // the enclosing live-out in addition to its explicit yield operands.
+    auto new_then = ConvertBody(op->then_body_, future_needs_);
     auto then_ver = cur_;
 
     // Restore and convert else branch
     cur_ = before;
-    auto new_else = ConvertBody(op->else_body_);
+    auto new_else = ConvertBody(op->else_body_, future_needs_);
     auto else_ver = cur_;
 
     // Find variables that diverged between branches
@@ -961,8 +967,12 @@ class SSAConverter {
     return result;
   }
 
-  ControlFlowBodyPtr ConvertBody(const ControlFlowBodyPtr& body) {
+  // Loops register their carried and escaping variables before converting
+  // the body, so only explicit yields add live-out requirements there.
+  ControlFlowBodyPtr ConvertBody(const ControlFlowBodyPtr& body,
+                                 const std::unordered_set<const Var*>& live_out = {}) {
     UseCollector uses;
+    uses.used.insert(live_out.begin(), live_out.end());
     for (const auto& value : body->yield_values_) uses.CollectExpr(value);
     auto stmts = EnsureFlatSeqStmts(ConvertSeq(body->stmts_, std::move(uses.used)), body->stmts_);
     auto values = body->yield_values_;
@@ -1124,19 +1134,26 @@ class SSAConverter {
   // ── Helpers ────────────────────────────────────────────────────────
 
   VarPtr FindInitValue(const TypePtr& type, const std::unordered_map<const Var*, VarPtr>& pre) {
+    // Scalar expressions can produce distinct type objects for the same dtype.
+    auto scalar = As<ScalarType>(type);
+    auto matches_type = [&type, &scalar](const TypePtr& candidate) {
+      if (candidate == type) return true;
+      auto candidate_scalar = As<ScalarType>(candidate);
+      return scalar && candidate_scalar && scalar->dtype_ == candidate_scalar->dtype_;
+    };
     // Prefer Out/InOut parameter with matching type
     for (size_t i = 0; i < orig_params_.size(); ++i) {
       if (orig_param_directions_[i] == ParamDirection::Out ||
           orig_param_directions_[i] == ParamDirection::InOut) {
         auto key = orig_params_[i].get();
         auto it = pre.find(key);
-        if (it != pre.end() && it->second->GetType() == type) return it->second;
+        if (it != pre.end() && matches_type(it->second->GetType())) return it->second;
       }
     }
     // Fall back to any pre-loop variable with matching type (deterministic ordering by UniqueId)
     std::vector<std::pair<uint64_t, VarPtr>> candidates;
     for (const auto& [key, v] : pre) {
-      if (v->GetType() == type) {
+      if (matches_type(v->GetType())) {
         candidates.emplace_back(key->UniqueId(), v);
       }
     }

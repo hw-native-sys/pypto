@@ -15,7 +15,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/logging.h"
+#include "pypto/ir/core.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 
 namespace pypto::ir {
@@ -54,7 +58,8 @@ SeqStmtsPtr EnsureFlatSeqStmts(const StmtPtr& stmt, const SeqStmtsPtr& original)
   return std::make_shared<SeqStmts>(std::move(flat), seq->span_);
 }
 
-ControlFlowBody::ControlFlowBody(SeqStmtsPtr stmts, std::vector<ExprPtr> values, Span span, Span yield_span)
+ControlFlowBody::ControlFlowBody(const SeqStmtsPtr& stmts, std::vector<ExprPtr> values, Span span,
+                                 Span yield_span)
     : IRNode(std::move(span)),
       stmts_(EnsureFlatSeqStmts(stmts)),
       yield_values_(std::move(values)),
@@ -62,15 +67,15 @@ ControlFlowBody::ControlFlowBody(SeqStmtsPtr stmts, std::vector<ExprPtr> values,
   detail::CheckValueOperands(yield_values_, span_, "ControlFlowBody yield value");
 }
 
-ControlFlowBody::ControlFlowBody(std::vector<StmtPtr> stmts, std::vector<ExprPtr> values, Span span,
+ControlFlowBody::ControlFlowBody(std::vector<StmtPtr> stmts, std::vector<ExprPtr> values, const Span& span,
                                  Span yield_span)
     : ControlFlowBody(std::make_shared<SeqStmts>(std::move(stmts), span), std::move(values), span,
                       std::move(yield_span)) {}
 
-ControlFlowBody::ControlFlowBody(Span span) : ControlFlowBody(std::vector<StmtPtr>{}, {}, std::move(span)) {}
+ControlFlowBody::ControlFlowBody(const Span& span) : ControlFlowBody(std::vector<StmtPtr>{}, {}, span) {}
 
-ControlFlowBodyPtr ControlFlowBody::WithStmts(SeqStmtsPtr stmts) const {
-  return std::make_shared<ControlFlowBody>(std::move(stmts), yield_values_, span_, yield_span_);
+ControlFlowBodyPtr ControlFlowBody::WithStmts(const SeqStmtsPtr& stmts) const {
+  return std::make_shared<ControlFlowBody>(stmts, yield_values_, span_, yield_span_);
 }
 
 ControlFlowBodyPtr ControlFlowBody::WithStmts(std::vector<StmtPtr> stmts) const {
@@ -78,7 +83,7 @@ ControlFlowBodyPtr ControlFlowBody::WithStmts(std::vector<StmtPtr> stmts) const 
 }
 
 ControlFlowBodyPtr ControlFlowBody::WithYieldValues(std::vector<ExprPtr> values,
-                                                    std::optional<Span> span) const {
+                                                    const std::optional<Span>& span) const {
   return std::make_shared<ControlFlowBody>(stmts_, std::move(values), span_, span.value_or(yield_span_));
 }
 

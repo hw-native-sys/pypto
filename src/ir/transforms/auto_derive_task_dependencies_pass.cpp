@@ -1112,7 +1112,7 @@ class SubmitTaskIdCollector : public IRVisitor {
 
   void PropagateLoopCarriedTaskIds(const std::vector<IterArgPtr>& iter_args,
                                    const std::vector<VarPtr>& return_vars, const ControlFlowBodyPtr& body) {
-    auto yield = body;
+    const auto& yield = body;
     if (!yield) return;
 
     const size_t count = std::min({iter_args.size(), return_vars.size(), yield->yield_values_.size()});
@@ -1349,7 +1349,7 @@ class AutoDepMutator : public IRMutator {
     }
     auto merge = [&](std::vector<StorageAccess>& accesses, const ControlFlowBodyPtr& body) {
       std::unordered_map<uint64_t, VarPtr> lifted_ids;
-      if (auto yield = body) {
+      if (const auto& yield = body) {
         for (size_t i = 0; i < op->return_vars_.size() && i < yield->yield_values_.size(); ++i) {
           const auto& result = op->return_vars_[i];
           if (!IsTaskIdVar(result)) continue;

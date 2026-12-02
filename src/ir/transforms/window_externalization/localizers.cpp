@@ -249,7 +249,7 @@ class WindowWriteLocalizer : public IRMutator {
 
  private:
   bool HasLocalizedYield(const ControlFlowBodyPtr& body) const {
-    auto yield = body;
+    const auto& yield = body;
     if (!yield) return false;
     for (const auto& value : yield->yield_values_) {
       if (ProvenanceOf(value, nullptr)) return true;

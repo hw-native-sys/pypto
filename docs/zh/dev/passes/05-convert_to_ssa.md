@@ -41,9 +41,9 @@ program_ssa = ssa_pass(program)
 1. **变量重命名**：为每次赋值添加 SSA 后缀（x -> x__ssa_v0, x__ssa_v1, x__ssa_v2）
 2. **If 的 Phi 节点**：为在 if 分支中修改的变量添加 phi 节点（return_vars + ControlFlowBody::yield_values_），包括在两个分支中独立定义的变量
 3. **循环的 Iter_args**：将循环中修改的变量转换为 iter_args + return_vars 模式，带有 ControlFlowBody::yield_values_
-4. **逃逸变量提升**：通过前向使用分析，将首次在循环体内定义但在循环后使用的变量提升为 iter_args + return_vars
+4. **逃逸变量提升**：通过前向使用分析，将首次在循环体内定义但在循环后使用的变量提升为 iter_args + return_vars。显式 yield 操作数视为控制流体末尾的使用，if 语句之后的使用也传递到两个分支，以支持隐式 phi 节点。
 5. **作用域跟踪**：跨嵌套作用域跟踪变量定义
-6. **跨作用域的 escaping 防护**：除 `RuntimeScopeStmt` 外的 `ScopeStmt` 子类（`HierarchyScopeStmt` / `InCoreScopeStmt` / `ClusterScopeStmt` / `SpmdScopeStmt`），`ConvertScope` 在进入 body 前把 `future_needs_` 裁剪到仅包含 scope 之前已经存在的变量。这样可以阻止 scope body 内的嵌套循环把 **scope-local 新变量**根据 scope 之后的引用错误地提升成 `init_values=(foo__FREE_VAR,)`。scope body 内首次定义、然后在 scope 之外引用的变量仍然能正常替换（`OutlineIncoreScopes` 等后续 pass 依赖这一行为）。`RuntimeScopeStmt`（`pl.scope()`）只是 codegen 包装节点，保持完全透传。
+6. **跨作用域的 escaping 防护**：`RuntimeScopeStmt`、`SplitAivScopeStmt` 和 `RegScopeStmt` 将作用域出口处的活跃变量传递到作用域体内。在 `InCoreScopeStmt` 等提取边界，`ConvertScope` 将 `future_needs_` 限制为进入作用域时已可见的变量。这可以避免作用域外的引用将作用域内的循环变量提升为初始值未定义的迭代参数。作用域体内首次定义的变量仍然可以在作用域外替换，供 `OutlineIncoreScopes` 等后续 pass 使用。
 7. **保留**：保持现有 SSA 构造不变
 
 对于新建的二维 tensor 累加器，matmul 的 yield 有效范围可能小于 `tensor.create` 种子。

@@ -29,6 +29,7 @@
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -51,7 +52,6 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
 #include "src/ir/transforms/memory_reuse/storage.h"
@@ -2680,7 +2680,7 @@ class TopDownRetargeter {
     size_t idx = def.return_idx;
 
     auto visit_branch = [&](const ControlFlowBodyPtr& body) -> bool {
-      auto y = body;
+      const auto& y = body;
       if (!y || idx >= y->yield_values_.size()) return false;
       auto yv = AsVarLike(y->yield_values_[idx]);
       if (!yv) return false;

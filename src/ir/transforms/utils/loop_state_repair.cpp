@@ -18,6 +18,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "pypto/core/logging.h"
@@ -716,8 +717,10 @@ std::vector<StmtPtr> StripDanglingIfReturnVars(const std::vector<StmtPtr>& stmts
         auto new_if = MutableCopy(if_stmt);
         new_if->then_body_ =
             transform_utils::SelectYieldSlots(if_stmt->then_body_->WithStmts(new_then_stmts), kept_indices);
-        new_if->else_body_ =
-            transform_utils::SelectYieldSlots(if_stmt->else_body_->WithStmts(*new_else_stmts), kept_indices);
+        if (new_else_stmts) {
+          auto else_body = if_stmt->else_body_->WithStmts(*new_else_stmts);
+          new_if->else_body_ = transform_utils::SelectYieldSlots(else_body, kept_indices);
+        }
         new_if->return_vars_ = new_return_vars;
         new_stmt = new_if;
       }

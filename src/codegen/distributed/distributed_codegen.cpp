@@ -1172,6 +1172,7 @@ void DistributedCodegen::EmitLoop(const std::string& header, const std::vector<i
                                   const std::vector<ir::VarPtr>& results) {
   std::vector<ir::VarPtr> carries(args.begin(), args.end());
   std::vector<ir::ExprPtr> seeds;
+  seeds.reserve(args.size());
   for (const auto& arg : args) seeds.push_back(arg->initValue_);
   EmitBindings(carries, seeds);
   emitter_.EmitLine(header);

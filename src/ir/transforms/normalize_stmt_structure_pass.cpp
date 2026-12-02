@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -56,8 +55,7 @@ class NoRedundantBlocksVerifier : public IRVisitor {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, rule_name_, 0,
                                 "SeqStmts with single child should be unwrapped", op->span_);
     }
-    for (size_t i = 0; i < op->stmts_.size(); ++i) {
-      const auto& stmt = op->stmts_[i];
+    for (const auto& stmt : op->stmts_) {
       if (As<SeqStmts>(stmt)) {
         diagnostics_.emplace_back(DiagnosticSeverity::Error, rule_name_, 0,
                                   "SeqStmts contains nested SeqStmts", stmt->span_);

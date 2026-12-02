@@ -2133,15 +2133,82 @@ class TestSpmdCoreNumSubstitution:
 
 
 class TestScopeTransparentToSSA:
-    """RuntimeScopeStmt is transparent to SSA: a for/if body wrapped in a
-    ``with pl.scope()`` keeps its carry-yield *inside* the scope, and
-    ConvertToSSA / SSAVerify must look through the scope to associate it."""
+    """SSA conversion and verification look through runtime scopes in control-flow bodies."""
 
     @staticmethod
     def _verify_ssa(program):
         ps = passes.IRPropertySet()
         ps.insert(passes.IRProperty.SSAForm)
         passes.run_verifier(ps)(program)  # raises on violation
+
+    def test_branch_yield_keeps_loop_result_live_through_runtime_scope(self):
+        """A yield on the branch body keeps the trailing scope's inner loop result live."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    with pl.scope():
+                        prefix = n + 1
+                        for j in pl.range(n):
+                            last = prefix + j
+                        result = pl.yield_(last)
+                else:
+                    result = pl.yield_(n)
+                return result
+
+        after = passes.convert_to_ssa()(Before)
+        function = after.get_function("main")
+        assert function is not None and isinstance(function.body, ir.SeqStmts)
+        branch, _ = function.body.stmts
+        assert isinstance(branch, ir.IfStmt)
+        (scope,) = branch.then_body.stmts.stmts
+        assert isinstance(scope, ir.RuntimeScopeStmt)
+        assert isinstance(scope.body, ir.SeqStmts)
+        prefix, loop = scope.body.stmts
+        assert isinstance(prefix, ir.AssignStmt)
+        assert isinstance(loop, ir.ForStmt)
+        assert len(loop.iter_args) == 1
+        (loop_result,) = loop.return_vars
+        (branch_value,) = branch.then_body.yield_values
+        assert branch_value.same_as(loop_result)
+        self._verify_ssa(after)
+
+    def test_use_after_if_keeps_arm_loop_results_live_for_phi(self):
+        """Both arms must produce loop results when a later use needs an implicit phi."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    for j in pl.range(n):
+                        last = n + j
+                else:
+                    for k in pl.range(1):
+                        last = n - k
+                return last
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    for j, (incoming,) in pl.range(n, init_values=(n,)):
+                        updated = n + j
+                        then_result = pl.yield_(updated)
+                    result = pl.yield_(then_result)
+                else:
+                    for k, (incoming,) in pl.range(1, init_values=(n,)):
+                        updated = n - k
+                        else_result = pl.yield_(updated)
+                    result = pl.yield_(else_result)
+                return result
+
+        after = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(after, Expected)
+        self._verify_ssa(after)
 
     def test_loop_carried_yield_inside_scope_converts_and_verifies(self):
         from pypto import backend  # noqa: PLC0415

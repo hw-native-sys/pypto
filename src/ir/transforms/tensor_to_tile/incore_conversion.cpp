@@ -895,7 +895,7 @@ class TensorConversionAnalysis : public IRVisitor {
   }
 
   void AddYieldFlows(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& targets) {
-    auto yield = body;
+    const auto& yield = body;
     if (!yield) return;
     for (size_t i = 0; i < targets.size() && i < yield->yield_values_.size(); ++i) {
       AddFlow(yield->yield_values_[i], targets[i]);

@@ -73,7 +73,7 @@ program_flat = flatten_pass(program)
 
 - Before AssignStmt/EvalStmt: Insert directly before
 - Before IfStmt/ForStmt: Insert as sibling statements in the enclosing `SeqStmts`
-- Extract calls from return values before the ReturnStmt. Append temporaries for yielded expressions to the statement list of the owning branch or loop.
+- Extract calls from return values before the ReturnStmt. Append temporaries for yielded expressions to the owning branch or loop. When it ends with a runtime or split-AIV scope, append them inside that scope so they can use variables declared there.
 - Inside ScopeStmt (`pl.at()`): Temporaries are always inserted **inside** the scope body, preserving execution-context boundaries
 
 **Why ReturnStmt and ControlFlowBody::yield_values_ matter.** Downstream passes and codegen rewrite operations by walking top-level `AssignStmt` / `EvalStmt`. A Call left directly in a `return` or `pl.yield_` is invisible to them: a `return call(...)` used to be silently dropped from orchestration codegen, and a `pl.yield_(pl.add(acc, row))` used to keep its `tensor.add` unconverted while `ConvertTensorToTileOps` lowered the surrounding operands to Tiles — surfacing much later as a tensor-level operator rejecting a `TileType` argument.

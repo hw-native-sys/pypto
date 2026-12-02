@@ -744,8 +744,6 @@ void TypeChecker::ValidateTypeValidShape(const TypePtr& type, const std::string&
   }
 }
 
-
-
 void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, const std::string& context,
                                     const std::string& desc1, const std::string& desc2, const Span& span) {
   if (!type1 || !type2) return;

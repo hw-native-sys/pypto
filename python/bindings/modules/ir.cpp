@@ -1848,18 +1848,18 @@ void BindIR(nb::module_& m) {
   auto body_class = nb::class_<ControlFlowBody, IRNode>(ir, "ControlFlowBody",
                                                         "Branch or loop statements and result operands");
   body_class
-      .def(nb::init<SeqStmtsPtr, std::vector<ExprPtr>, Span, Span>(), nb::arg("stmts"),
+      .def(nb::init<const SeqStmtsPtr&, std::vector<ExprPtr>, Span, Span>(), nb::arg("stmts"),
            nb::arg("yield_values"), nb::arg("span"), nb::arg("yield_span") = Span::unknown(),
            "Create a flat statement sequence with positional yield operands")
-      .def(nb::init<std::vector<StmtPtr>, std::vector<ExprPtr>, Span, Span>(), nb::arg("stmts"),
+      .def(nb::init<std::vector<StmtPtr>, std::vector<ExprPtr>, const Span&, Span>(), nb::arg("stmts"),
            nb::arg("yield_values"), nb::arg("span"), nb::arg("yield_span") = Span::unknown(),
            "Create a flat statement sequence with positional yield operands")
-      .def(nb::init<Span>(), nb::arg("span"), "Create an empty branch or loop body")
+      .def(nb::init<const Span&>(), nb::arg("span"), "Create an empty branch or loop body")
       .def("is_empty", &ControlFlowBody::IsEmpty, "Whether the body has no statements or yield operands")
       .def("append_stmt", &ControlFlowBody::AppendStmt, nb::arg("stmt"),
            "Append a statement before the yield operands")
       .def("prepend_stmt", &ControlFlowBody::PrependStmt, nb::arg("stmt"), "Prepend a statement to the body")
-      .def("with_stmts", nb::overload_cast<SeqStmtsPtr>(&ControlFlowBody::WithStmts, nb::const_),
+      .def("with_stmts", nb::overload_cast<const SeqStmtsPtr&>(&ControlFlowBody::WithStmts, nb::const_),
            nb::arg("stmts"), "Replace the statement sequence, preserving the yield operands and their span")
       .def("with_stmts", nb::overload_cast<std::vector<StmtPtr>>(&ControlFlowBody::WithStmts, nb::const_),
            nb::arg("stmts"), "Replace the statement sequence, preserving the yield operands and their span")

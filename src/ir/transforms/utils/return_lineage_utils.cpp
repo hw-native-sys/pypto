@@ -173,7 +173,7 @@ class BodyIndexCollector : public IRVisitor {
  private:
   void RecordCarries(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
                      const ControlFlowBodyPtr& body) {
-    auto yield = body;
+    const auto& yield = body;
     for (size_t i = 0; i < iter_args.size(); ++i) {
       if (!yield || i >= yield->yield_values_.size()) continue;
       const auto& carry = iter_args[i];

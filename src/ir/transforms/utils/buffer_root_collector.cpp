@@ -145,7 +145,7 @@ void BufferRootCollector::RecordLoopReturnRoots(const ControlFlowBodyPtr& body,
                                                 bool guaranteed_to_run) {
   // Resolve after visiting the body so fresh-rebind assignments already have
   // roots. An in-place yield of the IterArg still resolves to its init root.
-  auto yield = body;
+  const auto& yield = body;
   if (!yield) return;
 
   for (size_t i = 0; i < return_vars.size() && i < yield->yield_values_.size(); ++i) {

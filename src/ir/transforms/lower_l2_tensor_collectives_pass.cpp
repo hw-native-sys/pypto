@@ -97,7 +97,6 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/lower_l2/ccu_collectives.h"
 
@@ -303,7 +302,7 @@ class ValueSourceIndex : public IRVisitor {
   template <typename VarPtrT>
   void AddYields(const std::vector<VarPtrT>& vars, const ControlFlowBodyPtr& body) {
     if (vars.empty()) return;
-    auto yield = body;
+    const auto& yield = body;
     INTERNAL_CHECK(yield && yield->yield_values_.size() == vars.size())
         << "Internal error: a control-flow body binding " << vars.size()
         << " values must end in a matching yield";

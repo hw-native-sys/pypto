@@ -568,7 +568,7 @@ class IRBuilder {
   [[nodiscard]] std::vector<TypePtr> GetFunctionReturnTypes(const GlobalVarPtr& gvar) const;
 
  private:
-  BodyYield* EnclosingYield() const;
+  [[nodiscard]] BodyYield* EnclosingYield() const;
   void CheckBeforeStatement(const Span& span) const;
   std::vector<std::unique_ptr<BuildContext>> context_stack_;
 
@@ -693,7 +693,7 @@ struct BodyYield {
   std::optional<Span> yield_span_;
   bool has_yield_ = false;  // Includes an explicitly empty yield.
 
-  ControlFlowBodyPtr Build(const std::vector<StmtPtr>& stmts, const Span& span) const {
+  [[nodiscard]] ControlFlowBodyPtr Build(const std::vector<StmtPtr>& stmts, const Span& span) const {
     return std::make_shared<ControlFlowBody>(stmts, yield_values_, span,
                                              yield_span_.value_or(Span::unknown()));
   }

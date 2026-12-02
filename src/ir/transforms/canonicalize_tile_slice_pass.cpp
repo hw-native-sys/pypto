@@ -184,7 +184,6 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -751,7 +750,7 @@ class SliceCollector : public IRVisitor {
   /// acyclic and the sweep stays O(N).
   void ResolveLoopEdges(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                         const std::vector<VarPtr>& return_vars, bool back_edge_taken) {
-    auto yield = body;
+    const auto& yield = body;
     if (!yield || yield->yield_values_.size() != iter_args.size()) return;
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
@@ -1096,7 +1095,7 @@ class SliceStorageAnalysis : public IRVisitor {
       Union(iter_arg, iter_arg->initValue_);
       if (i < return_vars.size()) Union(return_vars[i], iter_arg);
     }
-    auto yield = body;
+    const auto& yield = body;
     if (!yield) return;
     for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
       if (i < iter_args.size() && iter_args[i]) Union(iter_args[i], yield->yield_values_[i]);
@@ -1104,7 +1103,7 @@ class SliceStorageAnalysis : public IRVisitor {
   }
 
   void RecordMergeEdges(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
-    auto yield = body;
+    const auto& yield = body;
     if (!yield) return;
     for (size_t i = 0; i < yield->yield_values_.size() && i < return_vars.size(); ++i) {
       Union(return_vars[i], yield->yield_values_[i]);

@@ -22,7 +22,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 
 namespace pypto {
 namespace ir {

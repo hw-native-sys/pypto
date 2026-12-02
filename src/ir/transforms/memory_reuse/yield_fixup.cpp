@@ -909,7 +909,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   ControlFlowBodyPtr FixupCanonicalBoundary(const ControlFlowBodyPtr& body,
                                             const std::vector<VarPtr>& targets, const Span& span) {
-    auto yield = body;
+    const auto& yield = body;
     std::vector<ExprPtr> values = yield ? yield->yield_values_ : std::vector<ExprPtr>{};
     std::vector<MemRefPtr> destinations(targets.size());
     std::vector<CarryCopy> copies;

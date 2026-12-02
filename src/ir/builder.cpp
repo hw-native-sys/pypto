@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -588,9 +587,9 @@ BodyYield* IRBuilder::EnclosingYield() const {
         return branch->InElseBranch() ? &branch->else_yield_ : &branch->then_yield_;
       }
       case BuildContext::Type::FOR_LOOP:
-        return &static_cast<ForLoopContext*>(context)->yield_;
+        return &(static_cast<ForLoopContext*>(context)->yield_);
       case BuildContext::Type::WHILE_LOOP:
-        return &static_cast<WhileLoopContext*>(context)->yield_;
+        return &(static_cast<WhileLoopContext*>(context)->yield_);
       case BuildContext::Type::SCOPE: {
         auto scope = static_cast<ScopeContext*>(context)->GetScopeKind();
         if (scope == ScopeKind::Runtime || scope == ScopeKind::SplitAiv) continue;

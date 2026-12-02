@@ -2089,7 +2089,7 @@ void ValidateCarryBackedge(const ControlFlowBodyPtr& new_body, const std::vector
                            const std::unordered_map<const Var*, VarPtr>& var_replacements, const Span& span,
                            const ExprPtr& lane_stride, const std::vector<IterArgPtr>& lane_args) {
   if (new_iter_args.empty()) return;
-  auto yield = new_body;
+  const auto& yield = new_body;
   // A loop that carries state ends in a Yield feeding every slot; anything else
   // is malformed IR the SSA verifier rejects, so there is nothing to compare.
   if (!yield || yield->yield_values_.size() != new_iter_args.size()) return;
