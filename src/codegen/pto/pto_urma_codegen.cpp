@@ -22,6 +22,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::codegen {
 namespace {
@@ -56,7 +57,8 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto* op_name = is_put ? "pld.tile.put_async" : "pld.tile.get_async";
   const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
   CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
-  INTERNAL_CHECK_SPAN(dst && src, op->span_) << kind << " endpoints must be materialized tensor variables";
+  INTERNAL_CHECK_SPAN(dst && src, op->span_)
+      << "Internal error: " << kind << " endpoints must be materialized tensor variables";
   // The first tuple element borrows the submitted destination's view and storage.
   // The result var must be bound: an unbound transfer lowers to an EvalStmt, where
   // GetCurrentResultVar() is null, and a null key here is matched by any later
@@ -64,7 +66,7 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // destination.
   const auto result = GetCurrentResultVar();
   INTERNAL_CHECK_SPAN(result, op->span_)
-      << kind << " must bind its result tuple before the destination alias is recorded";
+      << "Internal error: " << kind << " must bind its result tuple before the destination alias is recorded";
   fs_.urma_transfer_destinations[result.get()] = dst;
   const auto type = ir::AsTensorTypeLike(dst->GetType());
   const auto bits = type->dtype_.GetBit();
@@ -118,13 +120,13 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // is a compiler bug rather than bad input - notably a third transfer op left out
   // of that pass's matches lambda.
   INTERNAL_CHECK_SPAN(scratch != params.end(), op->span_)
-      << "URMA " << kind << " requires materialized GM descriptor scratch";
+      << "Internal error: URMA " << kind << " requires materialized GM descriptor scratch";
   const auto buffer = ir::AsTensorTypeLike((*scratch)->GetType());
   const auto extent =
       buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
   INTERNAL_CHECK_SPAN(
       extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
-      << "URMA descriptor scratch must cover every physical sender";
+      << "Internal error: URMA descriptor scratch must cover every physical sender";
   // PUT writes into the remote window through dst; GET reads the remote window
   // through src. Use the CommContext of the remote window.
   const auto* remote = is_put ? dst.get() : src.get();
@@ -132,7 +134,7 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // Interpolating an empty context would emit a call with a missing operand and
   // fail downstream in PTOAS as an unrelated parse error.
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
-      << kind << " has no CommContext bound to its window endpoint";
+      << "Internal error: " << kind << " has no CommContext bound to its window endpoint";
   if (is_put && !ir::IsA<ir::DistributedTensorType>(src->GetType())) {
     // InsertCommFence publishes stores into windows. An ordinary source may
     // have been written in this kernel, so publish local GM before URMA reads it.
