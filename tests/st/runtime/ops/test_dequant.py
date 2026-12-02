@@ -264,8 +264,43 @@ def _dequant_loop_case():
     )
 
 
+def _tensor_dequant_case(src_dtype, torch_dtype, rows):
+    @pl.jit
+    def program(
+        src: pl.Tensor[[rows, 64], src_dtype],
+        scale: pl.Tensor[[rows, 1], pl.FP32],
+        offset: pl.Tensor[[rows, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[rows, 64], pl.FP32]],
+    ) -> pl.Tensor[[rows, 64], pl.FP32]:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out = pl.assemble(out, pl.dequant(src, scale, offset), [0, 0])
+        return out
+
+    bounds = torch.iinfo(torch_dtype)
+    codes = torch.tensor([bounds.min, -1, 0, 1, bounds.max], dtype=torch_dtype)
+    row = torch.arange(rows, dtype=torch.float32).reshape(rows, 1)
+    return st.case(
+        program,
+        codes[torch.arange(rows * 64) % codes.numel()].reshape(rows, 64),
+        (row - 2.0) * 0.5,
+        row + 1.5,
+        torch.empty((rows, 64), dtype=torch.float32),
+        name=f"tensor_{src_dtype}_{rows}_rows",
+        golden=lambda t: (t["src"].float() - t["offset"]) * t["scale"],
+        rtol=0,
+        atol=0,
+    )
+
+
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5")
-@st.cases(*_dequant_cases(), *_dequant_transpose_cases(), *_dequant_vector_view_cases(), _dequant_loop_case())
+@st.cases(
+    *_dequant_cases(),
+    *_dequant_transpose_cases(),
+    *_dequant_vector_view_cases(),
+    _dequant_loop_case(),
+    _tensor_dequant_case(pl.INT8, torch.int8, 1),
+    _tensor_dequant_case(pl.INT16, torch.int16, 16),
+)
 def test_dequantization(case_run):
     case_run.assert_passed()
 
