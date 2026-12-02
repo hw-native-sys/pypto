@@ -24,7 +24,8 @@ import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-from pypto import ir, passes
+from pypto import codegen, ir, passes
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
 # ---------------------------------------------------------------------------
 # Shared helpers: program builders and pass invocation
@@ -124,25 +125,22 @@ def test_cube_store_seeds_vector_output_loop(column, nested, distributed):
 
         before = Local
 
-    if column < 32:
-        with pytest.raises(ValueError, match="disjoint.*output loop"):
-            _expand_raw(before)
-        return
-
+    set_ready = "pl.system.set_intra_block(10, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)"
+    wait_ready = "pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)"
     output = "pld.DistributedTensor[[32, 64], pl.BF16]" if distributed else "pl.Tensor[[32, 64], pl.BF16]"
     params = f"x: pl.Tensor[[32, 64], pl.BF16], w: pl.Tensor[[64, 64], pl.BF16], y: pl.Out[{output}]"
     if nested:
-        writes = """
+        writes = f"""
             for quarter, (inner,) in pl.range(2, init_values=(outer,)):
                 row = half * 16 + quarter * 8
                 chunk = pl.tile.slice(data, [8, 32], [row, 0])
-                stored = pl.store(chunk, [row, 32], inner)
+                stored = pl.store(chunk, [row, {column}], inner)
                 block = pl.yield_(stored)
             updated = block"""
     else:
-        writes = """
+        writes = f"""
             chunk = pl.tile.slice(data, [16, 32], [half * 16, 0])
-            stored = pl.store(chunk, [half * 16, 32], outer)
+            stored = pl.store(chunk, [half * 16, {column}], outer)
             updated = stored"""
 
     expected = pl.parse_program(f"""
@@ -160,6 +158,7 @@ class Expected:
         acc = pl.matmul(lhs, rhs)
         prefix = pl.set_validshape(acc, 32, 32)
         written = pl.store(prefix, [0, 0], y)
+        {set_ready if column < 32 else ""}
         tail = pl.tile.slice(acc, [32, 32], [0, 32])
         pl.tpush_to_aiv(tail, split=0)
 
@@ -167,6 +166,7 @@ class Expected:
     def main_aiv(self, {params}) -> {output}:
         buf = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=8192, base=-1)
         pl.system.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=4096, slot_num=2)
+        {wait_ready if column < 32 else ""}
         data: pl.Tile[[32, 32], pl.FP32, pl.Mem.Vec,
                       pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)] = (
             pl.tpop_from_aic(split=0)
@@ -186,23 +186,21 @@ class Expected:
 
 
 @pytest.mark.parametrize(
-    ("earlier_tile", "earlier_column", "cube_dest", "loop_seed", "supported"),
+    ("earlier_tile", "earlier_column", "cube_dest", "loop_seed"),
     [
-        ("vec", 32, "y", "written", True),
-        ("vec", 0, "y", "written", False),
+        ("vec", 32, "y", "written"),
+        ("vec", 0, "y", "written"),
         # Two tensor copies preserve the handle returned by the Cube store.
-        ("vec", 32, "y", "alias", True),
-        ("vec", 0, "y", "alias", False),
-        ("vec", 32, "prior", "written", False),
-        ("cube", 32, "y", "written", False),
+        ("vec", 32, "y", "alias"),
+        ("vec", 0, "y", "alias"),
+        ("vec", 32, "prior", "written"),
+        ("cube", 32, "y", "written"),
         # Same allocation, different SSA seed. The loop already uses the parameter.
-        ("cube", 32, "y", "y", True),
-        ("cube", 32, "y", "original_copy", True),
+        ("cube", 32, "y", "y"),
+        ("cube", 32, "y", "original_copy"),
     ],
 )
-def test_output_loop_seed_after_an_earlier_store(
-    earlier_tile, earlier_column, cube_dest, loop_seed, supported
-):
+def test_output_loop_seed_after_an_earlier_store(earlier_tile, earlier_column, cube_dest, loop_seed):
     """An earlier write must neither hide the Cube seed nor be replayed on the other core."""
     before = pl.parse_program(f"""
 @pl.program
@@ -225,15 +223,15 @@ class Before:
             {loop_seed} = pl.store(chunk, [half * 16, 64], {loop_seed})
         return {loop_seed}
 """)
-    if not supported:
-        with pytest.raises(ValueError, match="disjoint.*output loop"):
-            _expand_raw(before)
-        return
-
     output = "pl.Tensor[[32, 96], pl.BF16]"
     params = f"x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[{output}]"
     prior_cube = "prior = pl.store(cube, [0, 32], y)" if earlier_tile == "cube" else ""
-    prior_vec = "prior = pl.store(vec, [0, 32], y)" if earlier_tile == "vec" else ""
+    prior_vec = f"prior = pl.store(vec, [0, {earlier_column}], y)" if earlier_tile == "vec" else ""
+    overlaps = earlier_tile == "vec" and earlier_column == 0
+    wait_done = "pl.system.wait_intra_block(11, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)"
+    set_done = "pl.system.set_intra_block(11, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)"
+    set_ready = "pl.system.set_intra_block(10, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)"
+    wait_ready = "pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)"
     aliases = {"alias": "copied = y\n        alias = copied", "original_copy": "original_copy = y"}
     seed = loop_seed if loop_seed in aliases else "y"
     expected = pl.parse_program(f"""
@@ -246,12 +244,16 @@ class Expected:
         rhs = pl.move(mat, target_memory=pl.Mem.Right)
         cube = pl.matmul(lhs, rhs)
         {prior_cube}
+        {wait_done if overlaps else ""}
         written = pl.store(cube, [0, 0], y)
+        {set_ready if overlaps else ""}
 
     @pl.function(type=pl.FunctionType.AIV)
     def main_aiv(self, {params}) -> {output}:
         vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
         {prior_vec}
+        {set_done if overlaps else ""}
+        {wait_ready if overlaps else ""}
         {aliases.get(loop_seed, "")}
         for half, (carry,) in pl.range(2, init_values=({seed},)):
             chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
@@ -300,8 +302,10 @@ def test_cube_store_seed_passes_through_loop_result(column):
             return passed
 
     if column < 32:
-        with pytest.raises(ValueError, match="disjoint.*output loop"):
-            _expand_raw(Before)
+        after = _expand_raw(Before)
+        text = ir.python_print(after)
+        assert text.count("pl.system.set_intra_block(") == text.count("pl.system.wait_intra_block(") == 1
+        assert text.count("pl.tile.store(") == 2
         return
 
     @pl.program
@@ -379,20 +383,20 @@ def test_cube_read_of_inout_before_vector_output_loop():
                 y = pl.store(chunk, [half * 16, 32], y)
             return y
 
-    with pytest.raises(ValueError, match="Cube read.*output loop"):
+    with pytest.raises(ValueError, match="Cube read.*AIV output write"):
         _expand_raw(Before)
 
 
 @pytest.mark.parametrize("column", [32, 16])
 def test_cube_store_in_tuple_loop_initializer(column):
-    """An unproven output handle must not pull a missing Cube store back into AIV."""
+    """Both tuple entries name y, so the loop may carry the shared output on AIV."""
 
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def main(
-            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]
-        ) -> pl.Tensor[[32, 64], pl.BF16]:
+            self, x: pl.Tensor[[32, 32], pl.BF16], y: pl.Out[pl.Tensor[[32, 64], pl.FP32]]
+        ) -> pl.Tensor[[32, 64], pl.FP32]:
             mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(mat, target_memory=pl.Mem.Left)
             rhs = pl.move(mat, target_memory=pl.Mem.Right)
@@ -401,12 +405,429 @@ def test_cube_store_in_tuple_loop_initializer(column):
             vec = pl.move(product, target_memory=pl.Mem.Vec)
             for half, (dest,) in pl.range(2, init_values=((written, y)[0],)):
                 chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
-                stored = pl.store(chunk, [half * 16, column], dest)
+                stored = pl.store(chunk, [half * 16, column], (dest, y)[0])
                 result = pl.yield_(stored)
             return result
 
-    with pytest.raises(ValueError, match="Cube store.*AIV loop initializer"):
+    after = _expand_raw(Before)
+    aic = after.get_function("main_aic")
+    aiv = after.get_function("main_aiv")
+    assert aic is not None and aiv is not None
+    cube = ir.python_print(aic)
+    vec = ir.python_print(aiv)
+    assert cube.count("pl.tile.store(") == vec.count("pl.tile.store(") == 1
+    assert "pl.tile.matmul(" not in vec
+    assert "pl.tile.tpush_to_aiv(" in cube and "pl.tile.tpop_from_aic(" in vec
+    assert ("set_intra_block(pipe=pl.PipeType.FIX, event_id=10," in cube) == (column == 16)
+    assert ("wait_intra_block(pipe=pl.PipeType.MTE3, event_id=10," in vec) == (column == 16)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_loop_gm_slot_orders_each_generation(dual):
+    marker = 'pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})' if dual else ""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], count: pl.Scalar[pl.INDEX]
+             ) -> pl.Tensor[[16, 16], pl.FP32]:
+        {marker}
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        for i in pl.range(count):
+            if i < 3:
+                slot = pl.store(acc, [0, 0], slot)
+                value = pl.load(slot, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+                out = pl.store(value, [0, 0], out)
+        return out
+""")
+    after = _expand_raw(before)
+    aic_func = after.get_function("main_aic")
+    aiv_func = after.get_function("main_aiv")
+    assert aic_func is not None and aiv_func is not None
+    aic = ir.python_print(aic_func)
+    aiv = ir.python_print(aiv_func)
+    # Both ends must execute under the same loop and predicate. AIC waits for
+    # credit before reusing the slot; AIV grants it after the previous MTE2 read.
+    assert aic.index("for ") < aic.index("if ") < aic.index("pl.system.wait_intra_block(")
+    assert aic.rindex("pl.system.wait_intra_block(") < aic.index("pl.tile.store(")
+    assert aic.index("pl.tile.store(") < aic.index("pl.system.set_intra_block(")
+    assert aiv.index("for ") < aiv.index("if ") < aiv.index("pl.system.set_intra_block(")
+    assert (
+        aiv.index("pl.system.set_intra_block(")
+        < aiv.index("pl.system.wait_intra_block(")
+        < aiv.index("pl.tile.load(")
+    )
+    assert aic.count("pl.system.set_intra_block(") == aic.count("pl.system.wait_intra_block(") == 1 + dual
+    assert aiv.count("pl.system.set_intra_block(") == aiv.count("pl.system.wait_intra_block(") == 1
+    assert "wait_intra_block(pipe=pl.PipeType.FIX, event_id=9," in aic
+    assert "set_intra_block(pipe=pl.PipeType.FIX, event_id=8," in aic
+    assert "set_intra_block(pipe=pl.PipeType.MTE2, event_id=9," in aiv
+    assert "wait_intra_block(pipe=pl.PipeType.MTE2, event_id=8," in aiv
+    if dual:
+        assert "wait_intra_block(pipe=pl.PipeType.FIX, event_id=25," in aic
+        assert "set_intra_block(pipe=pl.PipeType.FIX, event_id=24," in aic
+
+
+def test_gm_fence_rejects_lane_dependent_producer():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            slot: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            if pl.tile.get_subblock_idx() == 0:
+                slot = pl.store(acc, [0, 0], slot)
+            value = pl.load(slot, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            return pl.store(value, [0, 0], out)
+
+    with pytest.raises(ValueError, match="common control"):
         _expand_raw(Before)
+
+
+def test_two_gm_outputs_reusing_one_ready_flag_consume_each_signal():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            a: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
+            b: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            a = pl.store(acc, [0, 0], a)
+            b = pl.store(acc, [0, 16], b)
+            va = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            vb = pl.load(b, [0, 16], [16, 16], target_memory=pl.Mem.Vec)
+            return pl.store(pl.add(va, vb), [0, 0], out)
+
+    after = _expand_raw(Before)
+    for core, endpoints in (("aic", ["wait", "set"]), ("aiv", ["set", "wait"])):
+        func = after.get_function(f"main_{core}")
+        assert func is not None
+        ops = [_get_stmt_op_name(stmt) for stmt in _flatten_top_level_stmts(func.body)]
+        assert [op for op in ops if op and op.endswith("_intra_block")] == [
+            f"system.{endpoint}_intra_block" for endpoint in endpoints * 2
+        ]
+
+
+def test_gm_dependency_through_simt_launch_result():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def touch(self, dst: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]):
+            pl.simt.store(dst, (0, 0), pl.const(3.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            slot: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            pl.store(acc, [0, 0], slot)
+            updated = pl.simt.launch(self.touch, slot, block_dims=(32, 1, 1), result_param_indices=(0,))
+            value = pl.load(updated, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            result = pl.store(value, [0, 0], out)
+            return result
+
+    with pytest.raises(ValueError, match="Cannot establish a shared GM parameter"):
+        _expand_raw(Before)
+
+
+@pytest.mark.parametrize("peer_needs_handle", [False, True])
+def test_gm_store_refines_valid_shape_on_producing_lane(peer_needs_handle):
+    destination = "written" if peer_needs_handle else "y"
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16],
+             y: pl.Out[pl.Tensor[[16, 32], pl.FP32, pl.TensorView(valid_shape=[16, 16])]]
+             ) -> pl.Tensor[[16, 32], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        vec = pl.move(acc, target_memory=pl.Mem.Vec)
+        written = pl.store(acc, [0, 16], y)
+        result = pl.store(vec, [0, 0], {destination})
+        return result
+""")
+    if peer_needs_handle:
+        with pytest.raises(ValueError, match="Cannot bind GM store result to a different view"):
+            _expand_raw(before)
+    else:
+        text = ir.python_print(_expand_raw(before))
+        assert text.count("pl.tile.store(") == 2
+        assert "_intra_block(" not in text
+
+
+@pytest.mark.parametrize(
+    ("cube_column", "vector_column", "last_column", "overlap"),
+    [(16, 32, 48, False), (32, 16, 48, False), (16, 32, 0, True), (32, 16, 40, True)],
+    ids=["contiguous", "interleaved", "overlap", "interleaved_partial_overlap"],
+)
+def test_multiple_store_sites_after_a_fifo(cube_column, vector_column, last_column, overlap):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP16], y: pl.Out[pl.Tensor[[16, 64], pl.FP32]]
+        ) -> pl.Tensor[[16, 64], pl.FP32]:
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            left = pl.move(mat, target_memory=pl.Mem.Left)
+            right = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            vec = pl.move(acc, target_memory=pl.Mem.Vec)
+            pl.store(acc, [0, 0], y)
+            pl.store(acc, [0, cube_column], y)
+            pl.store(vec, [0, vector_column], y)
+            result = pl.store(vec, [0, last_column], y)
+            return result
+
+    if overlap:
+        with pytest.raises(ValueError, match="existing cross-core protocol"):
+            _expand_raw(Before)
+        return
+    text = ir.python_print(_expand_raw(Before))
+    assert text.count("pl.tile.store(") == 4
+    assert "pl.tile.tpop_from_aic(" in text
+    assert "_intra_block(" not in text
+
+
+def test_gm_read_when_the_full_vec_snapshot_exceeds_capacity():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[128, 16], pl.FP16],
+            w: pl.Tensor[[16, 128], pl.FP16],
+            scratch: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
+            out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        ) -> pl.Tensor[[16, 128], pl.FP32]:
+            xm = pl.load(x, [0, 0], [128, 16], target_memory=pl.Mem.Mat)
+            wm = pl.load(w, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
+            left = pl.move(xm, target_memory=pl.Mem.Left)
+            right = pl.move(wm, target_memory=pl.Mem.Right)
+            acc = pl.matmul(left, right)
+            scratch = pl.store(acc, [0, 0], scratch)
+            scratch = pl.store(acc, [128, 0], scratch)
+            scratch = pl.store(acc, [256, 0], scratch)
+            scratch = pl.store(acc, [384, 0], scratch)
+            value = pl.load(scratch, [384, 0], [16, 128], target_memory=pl.Mem.Vec)
+            return pl.store(value, [0, 0], out)
+
+    _assert_gm_publication(_expand_raw(Before), 4)
+
+
+def _gm_handle_program(binding, operand="slot", columns=16):
+    return pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, {columns}], pl.FP32]],
+             other: pl.Tensor[[16, {columns}], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+             choose: pl.Scalar[pl.BOOL]) -> pl.Tensor[[16, 16], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(left, right)
+        written = pl.store(acc, [0, 0], slot)
+        {binding}
+        value = pl.load({operand}, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        result = pl.store(value, [0, 0], out)
+        return result
+""")
+
+
+@pytest.mark.parametrize(
+    ("binding", "operand"),
+    [
+        ("if choose:\n            source = written\n        else:\n            source = other", "source"),
+        ("", "(written, other)[0]"),
+        ("pair = (written, other)", "pair[0]"),
+        ("_pair = (written, other)", "other"),
+        ("pair = (written, other)\n        alias = pair\n        source = alias[0]", "source"),
+        ("pair = (written, pl.create_tensor([16, 16], pl.FP32))", "pair[1]"),
+        ("", "(written, pl.tensor.read(other, [0, 0]))[0]"),
+        (
+            "if choose:\n            source = pl.yield_((written, other)[0])"
+            "\n        else:\n            source = pl.yield_(other)",
+            "source",
+        ),
+        (
+            "for i, (carry,) in pl.range(1, init_values=((written, other)[0],)):"
+            "\n            source = pl.yield_(carry)",
+            "source",
+        ),
+        (
+            "for i, (carry,) in pl.range(1, init_values=(other,)):"
+            "\n            source = pl.yield_((written, other)[0])",
+            "source",
+        ),
+        (
+            "for i, (carry,) in pl.range(2, init_values=(slot,)):"
+            "\n            _read = pl.load((carry, carry)[0], [0, 0], [16, 16], target_memory=pl.Mem.Vec)"
+            "\n            source = pl.yield_(other)",
+            "source",
+        ),
+    ],
+    ids=[
+        "conditional",
+        "inline_projection",
+        "bound_tuple",
+        "independent_parameter",
+        "tuple_alias",
+        "fresh_tuple_element",
+        "inline_scalar_call",
+        "branch_yield",
+        "loop_init",
+        "loop_yield",
+        "changing_carry",
+    ],
+)
+def test_gm_fence_tracks_consumer_address(binding, operand):
+    before = _gm_handle_program(binding, operand)
+    if operand == "other":
+        assert "_intra_block(" not in ir.python_print(_expand_raw(before))
+        return
+    with pytest.raises(ValueError, match="shared GM parameter"):
+        _expand_raw(before)
+
+
+@pytest.mark.parametrize(
+    ("binding", "operand"),
+    [
+        ("_pair = (written, other)", "slot"),
+        ("pair = (written, other)\n        _projected = pair[0]", "slot"),
+        ("_pair = (written, pl.tensor.read(other, [0, 0]))", "slot"),
+        (
+            "if choose:\n            _pair = pl.yield_((written, other))"
+            "\n        else:\n            _pair = pl.yield_((other, written))",
+            "slot",
+        ),
+        ("pair = (written, slot)", "pair[0]"),
+        ("", "(written, slot)[1]"),
+        ("pair = (written, slot)\n        nested = (choose, pair)\n        alias = nested[1][0]", "alias"),
+        (
+            "if choose:\n            pair = pl.yield_((written, slot))"
+            "\n        else:\n            pair = pl.yield_((slot, written))",
+            "pair[0]",
+        ),
+    ],
+    ids=[
+        "unused_pack",
+        "unused_projection",
+        "other_operand_read",
+        "unused_branch_result",
+        "same_buffer",
+        "same_buffer_inline",
+        "same_buffer_nested",
+        "same_buffer_branch",
+    ],
+)
+@pytest.mark.parametrize("columns", [16, 32], ids=["direct", "gm"])
+def test_gm_packing_preserves_parameter_load(binding, operand, columns):
+    after = _expand_raw(_gm_handle_program(binding, operand, columns))
+    if columns == 32:
+        _assert_gm_publication(after, 1)
+        aiv = after.get_function("main_aiv")
+        assert aiv is not None
+        assert "pl.tile.load(slot" in ir.python_print(aiv)
+    else:
+        text = ir.python_print(after)
+        assert text.count("pl.tile.tpush_to_aiv(") == text.count("pl.tile.tpop_from_aic(") == 1
+        assert "_intra_block(" not in text
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "_pair = (other, pl.tensor.read(written, [0, 0]))",
+        "pair = (written, other)\n        nested = (pair, other)\n        contained = nested[0]"
+        "\n        pl.system.cacheinvalid(contained[0], [1, 1], [0, 0])",
+        "pair = (written, slot)\n        pl.system.cacheinvalid(pair[0], [1, 1], [0, 0])",
+        "pair = (written, other)\n        if choose:"
+        "\n            _scalar = pl.yield_(pl.tensor.read(pair[0], [0, 0]))"
+        "\n        else:\n            _scalar = pl.yield_(pl.const(0.0, pl.FP32))",
+    ],
+    ids=["nested_call_operand", "opaque_use_of_packed_handle", "opaque_use_of_same_buffer", "scalar_yield"],
+)
+def test_gm_packed_operand_escapes_at_call(binding):
+    with pytest.raises(ValueError, match="shared GM parameter"):
+        _expand_raw(_gm_handle_program(binding))
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        """for i, (carry,) in pl.range(count, init_values=(pair[0],)):
+            value = pl.load(carry, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pl.store(value, [0, 0], out)
+            result = pl.yield_(carry)
+        return result""",
+        """for carry, i in pl.while_(init_values=(pair[1], 0)):
+            pl.cond(i < count)
+            value = pl.load(carry, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+            pl.store(value, [0, 0], out)
+            result, _step = pl.yield_(carry, i + 1)
+        return result""",
+        """value = pl.load(slot, [0, 0], [16, 16], target_memory=pl.Mem.Vec)
+        pl.store(value, [0, 0], out)
+        return pair[0]""",
+    ],
+    ids=["for_initializer", "while_initializer", "return_projection"],
+)
+def test_same_gm_projection_in_live_control_flow_reaches_pto_codegen(consumer):
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 16], pl.FP16], slot: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
+             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], choose: pl.Scalar[pl.BOOL],
+             count: pl.Scalar[pl.INDEX]) -> pl.Tensor[[16, 32], pl.FP32]:
+        mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        left = pl.move(mat, target_memory=pl.Mem.Left)
+        right = pl.move(mat, target_memory=pl.Mem.Right)
+        written = pl.store(pl.matmul(left, right), [0, 0], slot)
+        if choose:
+            pair = pl.yield_((written, slot))
+        else:
+            pair = pl.yield_((slot, written))
+        {consumer}
+""")
+    after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
+    text = ir.python_print(after)
+    assert "set_intra_block(pipe=pl.PipeType.FIX, event_id=8," in text
+    assert "wait_intra_block(pipe=pl.PipeType.MTE2, event_id=8," in text
+    kernels = [
+        func
+        for func in after.functions.values()
+        if func.func_type in (ir.FunctionType.AIC, ir.FunctionType.AIV)
+    ]
+    pto = codegen.PTOCodegen().generate(ir.Program(kernels, after.name, after.span))
+    assert "pto.tload" in pto and "pto.tstore" in pto
 
 
 def test_explicit_nz_gather_keeps_the_producer_tile():
@@ -4575,6 +4996,7 @@ class TestDCERegression:
                     z_tile = pl.matmul(x_left, y_right)
                     out_0_new = pl.store(z_tile, [0, 0], out_0_iter)
                     _ = pl.yield_(out_0_new)
+                pl.system.set_intra_block(10, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
 
         @pl.program
         class ExpAIV:
@@ -4585,6 +5007,7 @@ class TestDCERegression:
                 y: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
+                pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
                 x_tile = pl.load(x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Vec)
                 x_fp32 = pl.tile.cast(x_tile, target_type=pl.FP32, mode="round")
                 out_0_store = pl.store(x_fp32, [0, 0], out_0)
@@ -6439,6 +6862,41 @@ class Before:
         ir.assert_structural_equal(passes.expand_mixed_kernel()(Once), Once)
 
 
+def _assert_gm_publication(after, store_count, aiv_lanes=1):
+    cube = ir.python_print(after.get_function("main_aic"))
+    vec = ir.python_print(after.get_function("main_aiv"))
+    assert cube.count("pl.tile.store(") == store_count
+    assert cube.rindex("pl.tile.store(") < cube.index("pl.system.set_intra_block(")
+    assert cube.count("pl.system.set_intra_block(") == aiv_lanes
+    for lane in range(aiv_lanes):
+        assert f"set_intra_block(pipe=pl.PipeType.FIX, event_id={8 + 16 * lane}," in cube
+    assert vec.count("pl.system.wait_intra_block(") == 1
+    assert "wait_intra_block(pipe=pl.PipeType.MTE2, event_id=8," in vec
+    assert vec.index("pl.system.wait_intra_block(") < vec.index("pl.tile.load(")
+    assert "pl.tile.tpop_from_aic(" not in vec
+
+
+def _check_unpromoted_partition(before, invalid, events_at, store_count):
+    if events_at or invalid in (
+        "events",
+        "named_set",
+        "named_wait",
+        "named_events",
+        "shared_events",
+        "reg_event",
+    ):
+        with pytest.raises(ValueError, match="authored cross-core events"):
+            _expand_raw(before)
+        return
+    if invalid in ("reverse_pipe", "boundary_alias", "boundary_yield"):
+        with pytest.raises(ValueError, match="existing cross-core protocol"):
+            _expand_raw(before)
+        return
+    # An incomplete or value-changing store must go through GM. Publish
+    # once after the final FIX store, even when the consumer load is in a loop.
+    _assert_gm_publication(_expand_raw(before), store_count, 2 if invalid == "split_marker" else 1)
+
+
 @pytest.mark.parametrize(
     ("partitions", "invalid"),
     [
@@ -6452,6 +6910,7 @@ class Before:
         (4, "named_set"),
         (4, "named_wait"),
         (4, "named_events"),
+        (4, "reg_event"),
         (4, "shared_events"),
         (4, "reverse_pipe"),
         (4, "boundary_alias"),
@@ -6472,8 +6931,7 @@ def test_direct_c2v_partition_snapshot(partitions, invalid, events_at):
     elif invalid == "overlap":
         offsets[-1] = 0
     store_kwargs = ", pre_relu=True" if invalid == "relu" else ""
-    # Ignored results produce EvalStmt stores; their producer memory effects
-    # must still reach the unsupported-exchange diagnostic.
+    # Ignored results produce EvalStmt stores whose GM writeback still needs ordering.
     store_binding = "" if invalid == "bare_store" else "scratch = "
     stores = "\n".join(
         f"        {store_binding}pl.store(acc, [{offset}, 0], scratch{store_kwargs})" for offset in offsets
@@ -6522,6 +6980,8 @@ class Before:
         "named_set": named_set,
         "named_wait": named_wait,
         "named_events": named_set + named_wait,
+        "reg_event": "\n        with pl.reg_scope():\n            "
+        "pl.system.wait_intra_block(8, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)\n",
     }.get(invalid, "")
     if invalid == "shared_events":
         # The pre-store shared set may satisfy the later typed wait; matching
@@ -6601,10 +7061,7 @@ class Before:
             suffix = suffix.replace("        return out", events + "        return out")
     before = pl.parse_program(prefix + stores + suffix)
     if invalid or events_at:
-        # Incomplete or value-changing GM writes cannot be replaced by their
-        # raw Acc payload. A partial snapshot would silently change results.
-        with pytest.raises(ValueError, match="Direct C2V promotion"):
-            _expand_raw(before)
+        _check_unpromoted_partition(before, invalid, events_at, len(offsets))
         return
     expected_prefix = prefix.replace("class Before:", "class Expected:")
     expected_suffix = suffix.replace(

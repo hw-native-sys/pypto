@@ -232,39 +232,45 @@ independent storage and the original load layout, including column-major `[N, 1]
 consumers, when tiles are modified in place. For a padded tail, only
 the positive static valid extent is sliced and inserted into a fresh tile with
 the original physical shape; valid-shape metadata keeps the padding invalid.
-Dynamic or empty consumer valid extents require explicit tile moves. Producer GM stores are
-retained to preserve caller-visible tensor writes; consumer data comes entirely
-from C2V rather than those GM stores. The pass inserts no pipeline barriers or
-set/wait flags.
+Producer stores still update GM. Direct promotion requires an unsplit consumer and
+top-level, full-width stores covering the static ND FP32/FP16/BF16 tensor without
+overlap. If the full snapshot exceeds one AIV's Vec capacity, the consumer
+loads its requested tiles from GM. Load/store coordinates narrower than 64 bits
+are widened to INDEX for on-chip slicing.
 
-Automatic promotion requires unsplit consumers and top-level, nonoverlapping, full-width row stores
-covering the complete static ND FP32/FP16/BF16 tensor, followed by vector reads.
-Atomic, quantized, activated, and clamped transfers are not promoted. Partially
-initialized, interleaved, dynamically partitioned, or otherwise unsupported
-recognized exchanges are diagnosed; use explicit tile moves or separate tasks.
-Bare stores with ignored results are still recorded as producer effects and
-diagnosed when they participate in a cross-core exchange.
-The Vec snapshot must fit the backend's ordinary memory-planning limits.
-Automatic promotion rejects existing C2V/V2C endpoints and boundary moves,
-including values retained through yields or in-place aliases; it does not prove
-those FIFO lifetimes or add tokens to their protocols. The unsplit restriction
-also checks the function's `split_aiv` marker after region flattening. Stable
-loop/branch tensor origins are traced so escaped producer phases cannot evade
-diagnosis through a returned alias. Use explicit tile moves for these cases.
-Narrow integer load/store coordinates are widened to INDEX for the stricter
-on-chip slice/assemble contract; existing INT64, UINT64 and INDEX widths remain.
-A recognized cube-write/vector-read exchange containing authored cross-core
-events is rejected even when its write phase is otherwise unsupported: shared or reused event IDs do not prove GM visibility, and adding a
-FIFO can introduce a cycle through those waits. Use explicit tile moves or
-explicit AIC/AIV kernels for such mixed protocols. Events before the stores or
-after the loads do not exempt an exchange from diagnosis; this promotion does
-not prove authored event coverage.
+When the two cores use the same GM parameter, the pass also supports these cases:
+
+| GM access | A5 lowering |
+| --------- | ----------- |
+| Disjoint stores to a canonical 2-D output | Preserve the stores when each peer store is disjoint from a single site on the other core, or when the cores' write intervals on one axis do not overlap. This includes alternating stripes. Rebind a store-result handle only if the peer uses it and its view matches the shared parameter. |
+| Possibly overlapping stores, including runtime offsets | Signal on FIX after Cube writeback and wait on MTE3 before the vector store. Order an earlier vector store before a Cube overwrite as well. |
+| Cube write followed by a vector GM read that cannot use a direct tile transfer | Keep the original store and load, including their conversion and valid-shape semantics. Signal on FIX and wait on MTE2. A contiguous producer phase at top level needs only one publication. |
+| Interleaved reads or writes to one slot across loop iterations | Before each Cube write, AIV grants credit on the accessing MTE pipe and AIC waits on FIX. From the second generation onward, credit acknowledges completion of the previous GM access. |
+
+When a producer loop or branch finishes before the first vector access, both
+peers synchronize once after that statement, including for a zero-trip loop.
+When accesses interleave, both endpoints follow the Cube store's loop bounds
+and predicates. Skipping that store skips both endpoints, and a nested vector
+consumer may run zero or more times. For two dispatched AIVs, Cube addresses
+each bank separately.
+MTE2 uses local ready/credit IDs 8/9 and MTE3 uses 10/11. A downstream automatic
+C2V FIFO can use its own flags. An unproven address or control-flow match, an
+authored cross-core protocol, or a possible cycle with an earlier FIFO transfer
+requires explicit peers. Packing a store result into a tuple leaves a later
+load through the original parameter eligible for direct transfer or GM synchronization.
+A load through a pure tuple projection is also eligible when every tensor in
+the tuple refers to that parameter and the projected view matches. Both arms
+of a branch may yield such a tuple. A loop can use the projected parameter as
+its initial value, and the kernel can return the handle.
+The pass follows tuple bindings and loop or branch yields when a projection is
+accessed or passed to an opaque operation. It diagnoses a cross-core access
+when the shared allocation or the effects of that operation cannot be established.
+See [intra-block synchronization](../ir/12-intra-block-sync.md).
 
 A2/A3 retains its existing GM-backed pipe behavior: a single producer store and
 a later vector load in the same or a nested body receive a FIFO handshake. The
 nested consumer wait is hoisted before its enclosing loop/branch, so it executes
-once per producer. This A5 change does not add multi-store GM notification
-support or new restrictions to A2/A3.
+once per producer.
 
 When split kernels contain cross-core `tpush`/`tpop`, the pass also prepends the required frontend pipe setup automatically:
 
@@ -483,7 +489,8 @@ Phase 2 — Expand each InCore function F:
   2. Detect CV boundary moves: tile.move ops crossing cube↔vector memory spaces
      (recorded in a separate boundary_moves map, not as a distinct affinity)
   2a. On A5, promote supported store/load phases to C2V payload transfers and
-      Vec snapshots before boundary collection. On A2/A3, retain the existing
+      Vec snapshots, or insert matched GM events before boundary collection.
+      On A2/A3, retain the existing
       single-store GM dependency handshake (CollectGmCrossLaneSyncs).
   3. If not mixed (no CUBE ops or no VECTOR ops, and no boundary moves):
      convert FunctionType to AIC (pure Cube) or AIV (pure Vector / shared-only)
@@ -734,9 +741,10 @@ result variables. Branch-local bindings never become visible to sibling branches
 On A5, a vector loop can carry the result of a Cube store to a shared output.
 When the store and the loop write disjoint regions of the same two-dimensional
 output view, the AIV loop starts from the output parameter. The Cube computation
-and its store execute once on AIC. An overlapping or unprovable write in this
-pattern requires explicit ordering. A Cube read of that output also requires
-explicit ordering because it can overlap a vector write. If an initializer expression
+and its store execute once on AIC. When the writes may overlap, the pass orders
+them on FIX and MTE3 if it can establish their shared address and match the
+events. A Cube read of that output that may overlap a vector write still
+requires explicit ordering. If an initializer expression
 would require replaying a Cube store on AIV, expansion emits a diagnostic. Carry the
 output handle directly to make its defining store visible to the analysis.
 

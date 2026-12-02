@@ -233,15 +233,16 @@ push，依然会把它自己 tile 中的内容发出去。因此从 `mode=NONE` 
 
 编译器不会检查上述任何一点。
 
-**GM 上的数据流不在此规则覆盖范围内。** 上述规则针对的是跨区域边界的 *tile* 值。GM
-tensor 不属于任何一条 lane，因此没有任何边界算子能表达经由它的跨越 —— `pld.tensor.put`
-的签名本身就收 GM tensor。AIC 与 AIV 异步运行，所以为 cube lane 的写与 vector lane 对同一
-块 GM 缓冲区的读定序，仍然由你负责。`ExpandMixedKernel` 只会自动处理一种窄特例：唯一的 cube
-`tile.store` producer 与同 origin 的 vector `tile.load` 位于同一 body 或嵌套 body。其余 GM 交接——包括
-V->C、通信算子和 sibling body——都需要你处理。`syncall` 本身只对齐到达：在 barrier 前发布 producer
-的 cache line 并执行 GM fence，然后在 consumer 读之前使其 cache 失效。对于可能跨多条 cache line
-的 buffer，请使用保守的全 GM `pl.system.cacheinvalid()` 形式；tensor-region overload 当前只覆盖
-view 基地址所在的那一条 cache line。
+**通过 GM 交接时，直接使用共享张量。** 在 A5 上，按程序顺序写出 Cube 的 store 和依赖它的
+Vector load 或 store。编译器能够确定两核访问同一个 GM 参数，并能匹配两端的控制流时，会直接
+传递 tile 或插入配对的块内事件。例如，Cube 的循环或条件分支先结束，Vector 随后才首次访问
+该参数，两核只需在循环或分支结束后同步一次，即使循环执行零次也是如此。这类交接由编译器处理，
+额外插入 `pl.system.syncall` 可能导致编译失败。详见 [ExpandMixedKernel 的 GM 访问规则](../../dev/passes/26-expand_mixed_kernel.md)。
+
+在 A2/A3 上，自动握手支持单个 Cube store，后续 Vector load 须在同一语句体或其嵌套语句体中
+读取同一 GM 张量。Cube 读取 Vector 写入的数据，或 `pld.tensor.put` 等通信算子读取该缓冲区时，
+需要显式交接。如果 A5 无法确定共享地址或匹配两端的事件序列，请将 AIC 和 AIV 写成独立的
+kernel，并配对发送和等待事件。
 
 ### 把跨 rank 通信算子写进区域
 
@@ -420,10 +421,10 @@ pl.system.barrier(pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)     # 仅 vec
 `KernelType.MIX` 会被拒绝 —— 它表示参与者集合，对 `syncall` 有意义，对单核的流水排空没有意义；
 要让 barrier 覆盖两个 lane，省略该关键字即可。
 
-AIC 与 AIV **异步**运行。边界算子只为它所搬运的那一个值定序 —— 这正是这次传输的含义 ——
-但没有任何东西能为 cube lane 的写与 vector lane 对同一块 **GM 缓冲区**的读定序。先发布 producer
-的 cache line 并执行 GM fence，再在阶段之间放置跨核 barrier，最后在 consumer 读之前使其 cache
-失效；barrier 本身只同步到达。区域只决定工作放在哪条 lane 上，并不为两条 lane 之间定序。
+AIC 与 AIV **异步**运行。例如，Cube 写入 GM 缓冲区后，Vector 上的 `pld.tensor.put` 要读取
+该缓冲区，就需要显式交接。使用 `syncall` 定序时，生产者先发布缓存行，并在屏障前完成 GM fence，
+消费者越过屏障后先使缓存失效，再读取数据。`pl.system.cacheinvalid` 的张量区域重载只覆盖
+视图基地址所在的缓存行。
 
 下面的保守序列使用全 GM cache 维护和 soft barrier，因此对跨多条 cache line 的 buffer 与部分占用都
 安全。`sync_ws` 是独占且已清零的 16 元素 `INT32` GM tensor；`participant_count` 是参与同步的 AIC 与

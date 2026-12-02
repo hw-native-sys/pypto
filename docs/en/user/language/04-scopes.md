@@ -257,17 +257,19 @@ route it through GM and order it yourself, or use a data-parallel (`UP_DOWN` /
 
 The compiler does not check any of this.
 
-**GM traffic is not covered by any of this.** These rules are about *tile* values crossing
-a region edge. A GM tensor belongs to no lane, so no boundary op can express a crossing
-through one — `pld.tensor.put` takes a GM tensor by signature. AIC and AIV run
-asynchronously. `ExpandMixedKernel` handles one narrow C->V case automatically: a unique
-cube `tile.store` producer whose same-origin vector `tile.load` is in the same body or a
-nested body. Every other GM handoff — including V->C, communication ops, and sibling bodies
-— stays yours. `syncall` alone only aligns arrival: publish the producer's cache lines and
-issue a GM fence before the barrier, then invalidate the consumer's cache before it reads.
-For a buffer that may span multiple cache lines, use the conservative whole-GM
-`pl.system.cacheinvalid()` form; the tensor-region overload currently covers only the cache
-line containing the view's base address.
+**For a GM handoff, use the shared tensor directly.** On A5, write the Cube store and
+the dependent Vector load or store in program order. When the compiler can match the
+shared GM parameter and control flow, it forwards the tile or inserts matching intra-block
+events. For example, if a Cube loop or branch finishes before the first Vector access,
+the cores synchronize once after the loop or branch, even when the loop runs zero times.
+Leave this handoff to the compiler. Adding `pl.system.syncall` can make it reject the
+kernel. See the [A5 GM access rules](../../dev/passes/26-expand_mixed_kernel.md#storeload-cross-lane-dependencies).
+
+On A2/A3, the automatic handshake covers a single Cube store followed by a Vector load
+of the same GM tensor in the same body or a nested body. A Cube read of data written by
+Vector, or a communication op such as `pld.tensor.put` reading the buffer, needs an
+explicit handoff. If A5 cannot match the shared address or the event sequence, use
+separate AIC and AIV kernels with matching signals and waits.
 
 ### Put cross-rank comm ops in a region
 
@@ -479,12 +481,11 @@ land in, so there is nothing to disambiguate. `KernelType.MIX` is rejected — i
 participant set, which is meaningful for `syncall` but not for a single-core pipe drain;
 omitting the keyword is how a barrier reaches both lanes.
 
-AIC and AIV run **asynchronously**. A boundary op orders the one value it carries — that
-is what the transfer is — but nothing orders a cube-lane write against a vector-lane read
-of the same **GM buffer**. Publish the producer's cache lines and issue a GM fence, place a
-cross-core barrier between the phases, then invalidate the consumer's cache before it
-reads. The barrier by itself synchronizes arrival only. A region places work on a lane; it
-does not sequence the two lanes against each other.
+AIC and AIV run **asynchronously**. An explicit handoff is needed, for example, when
+Cube writes a GM buffer that `pld.tensor.put` reads on the Vector lane. To order that
+handoff with `syncall`, publish the producer's cache lines and complete a GM fence before
+the barrier, then invalidate the consumer's cache before it reads. The tensor-region
+form of `pl.system.cacheinvalid` covers only the line containing the view's base address.
 
 The conservative sequence below uses whole-GM cache maintenance and the soft barrier, so
 it is safe for multi-cache-line buffers and partial occupancy. `sync_ws` is an exclusive,

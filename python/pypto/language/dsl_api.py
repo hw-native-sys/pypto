@@ -1335,16 +1335,17 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
     single statement in the AIV body, differing only in whether ``aiv_id``
     reaches the call's arguments.
 
-    **GM traffic is outside all of this.** The crossing rules above govern *tile*
-    values. A GM tensor belongs to no lane — ``pld.tensor.put`` takes one by
-    signature — so no boundary op can express a crossing through it, and AIC and
-    AIV run asynchronously. ``ExpandMixedKernel`` fences one narrow shape by
-    itself: a cube ``tile.store`` whose GM tensor a vector ``tile.load`` reads
-    back, when the two share an origin and the load is in or under the store's
-    body. Everything else — a comm op reading the buffer, a consumer in a
-    sibling body — needs explicit producer-side cache publication and a GM
-    fence, a cross-core ``pl.system.syncall``, and consumer-side invalidation.
-    That sequence remains the author's responsibility.
+    **For a GM handoff, use the shared tensor directly.** On A5, write the Cube
+    store and dependent Vector load or store in program order. When the compiler
+    can match the shared GM parameter and control flow, it forwards the tile or
+    inserts matching intra-block events. This includes a Cube loop or branch
+    that finishes before the first Vector access in a later body. Adding
+    ``pl.system.syncall`` to this automatic handoff can make compilation fail.
+    On A2/A3, a single Cube store and a later Vector load of the same GM tensor
+    get an automatic handshake in the same body or a nested body. A Cube read
+    of Vector-produced data or a communication op such as ``pld.tensor.put``
+    reading the buffer needs explicit ordering. If A5 cannot match the address
+    or event sequence, use separate AIC and AIV kernels with matching events.
 
     The region survives parse -> SSA -> ResolveBackendOpLayouts as a structural
     node (printer emits ``for aiv_id in pl.split_aiv(...):`` so parse->print->parse
