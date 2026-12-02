@@ -12,7 +12,6 @@
 import pypto.language as pl
 import pytest
 import torch
-from buffer_pipeline_utils import buffer_recipe_pipeline
 from pypto import DataType, ir, passes
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
@@ -21,7 +20,11 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen
 from pypto.pypto_core import ir as core_ir
 
-from .buffer_test_utils import statements
+# Direct execution delegates to pytest, which imports this file in its test package.
+if __name__ != "__main__":
+    from buffer_pipeline_utils import buffer_recipe_pipeline
+
+    from .buffer_test_utils import statements
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 SPAN = ir.Span.unknown()
@@ -276,6 +279,46 @@ def test_default_pipeline_emits_and_executes_rotating_slots(tmp_path, planner):
     assert cpp.is_file()
 
 
+@pytest.mark.parametrize("ordinary_first", [False, True], ids=["ring-first", "ordinary-first"])
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+def test_equal_size_temporary_preserves_slot_allocation(planner, ordinary_first):
+    # Each allocation needs 384 bytes. Both orders give the packer disjoint
+    # lifetimes and equal sizes, but the declared slot family owns its root.
+    ordinary = """        temp = pl.load(source, [0, 0], [3, 32])
+        out = pl.store(temp, [6, 0], out)"""
+    program = pl.parse(f"""
+@pl.program
+class EqualSize:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[6, 32], pl.FP32],
+               out: pl.Out[pl.Tensor[[9, 32], pl.FP32]]) -> pl.Tensor[[9, 32], pl.FP32]:
+{ordinary if ordinary_first else ""}
+        for i in pl.range(6):
+            tile: pl.Tile[[1, 32], pl.FP32, pl.MemRef("ring", slots=3)[i % 3], pl.Mem.Vec] = pl.load(
+                source, [i, 0], [1, 32])
+            out = pl.store(tile, [i, 0], out)
+{ordinary if not ordinary_first else ""}
+        return out
+""")
+    assert isinstance(program, ir.Program)
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    kernel = lowered.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+    native = codegen.PTOCodegen().generate(lowered, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+    assert native.count(" = pto.alloc_multi_tile") == 1
+    assert native.count(" = pto.alloc_tile") == 1
+
+    source = torch.arange(192, dtype=torch.float32).reshape(6, 32)
+    output = torch.full((9, 32), -1.0)
+    namespace = {}
+    exec(torch_codegen(lowered), namespace)  # noqa: S102
+    namespace["kernel"](source, output)
+    torch.testing.assert_close(output, torch.cat([source, source[:3]]))
+
+
 @pl.program
 class TwoLiveSlots:
     @pl.function(type=pl.FunctionType.InCore)
@@ -383,3 +426,7 @@ def test_resolved_singleton_selection_needs_the_same_index_proof_as_emission(
     assert selected_function.attrs["buffer_ir_selected"] is (
         proved_zero and template_count == 1 and template_offset == 0
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
