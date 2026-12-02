@@ -482,7 +482,7 @@ acc = pl.tile.set_validshape(acc_raw, 1, N)  # 随后 gemv_acc(..., init_cond=(k
 
 ### 累加器阶段（Accumulator phases，A2/A3 和 A5）
 
-`tile.matmul`、`tile.matmul_acc`、GEMV 以及 MX GEMM/GEMV tile 算子的
+`tile.matmul`、`tile.matmul_acc`、`tile.matmul_bias`、GEMV 以及 MX GEMM/GEMV tile 算子的
 `acc_phase` 可设为 `pl.AccPhase.Unspecified`（默认值）、
 `pl.AccPhase.Partial` 或 `pl.AccPhase.Final`。`Unspecified` 保持现有行为；
 后续仍有 K 分块时使用 `Partial`，最后一个分块使用 `Final`。Matmul DSL

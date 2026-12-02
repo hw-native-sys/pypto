@@ -374,13 +374,33 @@ def _matmul_acc_program(*, producer_phase=pl.AccPhase.Final, store_phase=pl.STPh
     return Prog
 
 
-@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program])
+def _matmul_bias_program(*, producer_phase=pl.AccPhase.Final, store_phase=pl.STPhase.Final):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[32, 64], pl.INT8],
+            b: pl.Tensor[[64, 64], pl.INT8],
+            bias: pl.Tensor[[1, 64], pl.INT32],
+            out: pl.Out[pl.Tensor[[32, 64], pl.INT32]],
+        ):
+            lhs = pl.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            row = pl.load(bias, [0, 0], [1, 64], target_memory=pl.Mem.Mat)
+            product = pl.tile.matmul_bias(lhs, rhs, row, acc_phase=producer_phase)
+            out = pl.store(product, [0, 0], out, st_phase=store_phase)
+
+    return Prog
+
+
+@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program, _matmul_bias_program])
 def test_matmul_final_pair_and_partial_plain_store_are_accepted(make_program):
     assert _verify(make_program()) == []
     assert _verify(make_program(producer_phase=pl.AccPhase.Partial, store_phase=pl.STPhase.Unspecified)) == []
 
 
-@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program])
+@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program, _matmul_bias_program])
 @pytest.mark.parametrize("producer_phase", [pl.AccPhase.Unspecified, pl.AccPhase.Partial])
 def test_matmul_final_store_requires_final_producer(make_program, producer_phase):
     diagnostics = _verify(make_program(producer_phase=producer_phase))
@@ -388,7 +408,7 @@ def test_matmul_final_store_requires_final_producer(make_program, producer_phase
     assert "unit flag that was never set" in diagnostics[0].message
 
 
-@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program])
+@pytest.mark.parametrize("make_program", [_matmul_program, _matmul_acc_program, _matmul_bias_program])
 def test_matmul_final_producer_requires_final_store(make_program):
     diagnostics = _verify(make_program(store_phase=pl.STPhase.Unspecified))
     assert len(diagnostics) == 1

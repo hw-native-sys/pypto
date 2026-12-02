@@ -606,7 +606,7 @@ RewriteResult BuildKLoopRewrite(const KLoopRewrite& r) {
       if (init_cond) mm_args.push_back(init_cond);
       call = reg.Create("tile.matmul_acc", mm_args, block_kwargs, sp);
     } else if (bias_operand) {
-      call = reg.Create("tile.matmul_bias", {sa->var_, sb->var_, bias_operand}, kwargs, sp);
+      call = reg.Create("tile.matmul_bias", {sa->var_, sb->var_, bias_operand}, block_kwargs, sp);
     } else {
       call = reg.Create("tile.matmul", {sa->var_, sb->var_}, block_kwargs, sp);
     }

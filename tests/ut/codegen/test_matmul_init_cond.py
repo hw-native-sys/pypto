@@ -330,6 +330,38 @@ class PhasedRounding:
         assert any("#pto<acc_phase partial>" in line for line in matmuls), mlir
 
 
+@pytest.mark.parametrize("k", [64, 4096])
+def test_fp8_matmul_bias_final_phase(k):
+    """Apply bias once, mark only the last MAD final, then drain its result."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class Biased:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[32, k], pl.FP8E4M3FN],
+            b: pl.Tensor[[k, 64], pl.FP8E5M2],
+            bias: pl.Tensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
+        ) -> pl.Tensor[[32, 64], pl.FP32]:
+            lhs = pl.load(a, [0, 0], [32, k], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [k, 64], target_memory=pl.Mem.Mat)
+            row = pl.load(bias, [0, 0], [1, 64], target_memory=pl.Mem.Mat)
+            product = pl.tile.matmul_bias(lhs, rhs, row, acc_phase=pl.AccPhase.Final)
+            return pl.store(product, [0, 0], out, st_phase=pl.STPhase.Final)
+
+    mlir = _generate_default_mlir(Biased)
+    mads = [line for line in mlir.splitlines() if "pto.tmatmul" in line]
+    assert "pto.tmatmul.bias" in mads[0]
+    assert sum("pto.tmatmul.bias" in line for line in mads) == 1
+    assert all("#pto<acc_phase partial>" in line for line in mads[:-1])
+    assert "#pto<acc_phase final>" in mads[-1]
+    assert ("pto.tmatmul.acc" in mads[-1]) == (k > 64)
+    assert any("pto.tstore " in line and "#pto<st_phase final>" in line for line in mlir.splitlines())
+
+
 def test_non_boolean_init_cond_is_rejected():
     with pytest.raises(InvalidOperationError, match="init_cond to have dtype BOOL"):
 
@@ -688,7 +720,7 @@ def test_hf32_tile_matmul_preserves_rounding(mode, form):
                     acc = pl.matmul_acc(acc, av, bv, init_cond=(k == 0), tf32_mode=mode)
                 elif is_bias:
                     biasv = pl.tile.load(bias, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
-                    acc = pl.tile.matmul_bias(av, bv, biasv, tf32_mode=mode)
+                    acc = pl.tile.matmul_bias(av, bv, biasv, tf32_mode=mode, acc_phase=pl.AccPhase.Partial)
                 else:
                     acc = pl.matmul(av, bv, tf32_mode=mode)
             return pl.tile.store(acc, [0, 0], out)
@@ -700,7 +732,8 @@ def test_hf32_tile_matmul_preserves_rounding(mode, form):
     if form == "matmul_acc":
         assert "pto.tmatmul.acc" in mlir and "pto.tmatmul " in mlir, mlir
     if form == "matmul_bias":
-        assert "pto.tmatmul.bias" in mlir, mlir
+        assert all("pto.tmatmul.bias" in line and "#pto<acc_phase partial>" in line for line in instructions)
+        assert all(line.count("{") == 1 for line in instructions)
 
 
 @pytest.mark.parametrize("shape", [(32, 512, 32), (256, 64, 256)])

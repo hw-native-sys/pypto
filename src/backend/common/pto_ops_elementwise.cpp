@@ -195,8 +195,6 @@ static const std::unordered_set<std::string_view>& LayoutAwareOps() {
       // Padding writes the tile's physical edge.
       "tile.fillpad",
       // Fractal / window / index addressed.
-      "tile.matmul",
-      "tile.matmul_bias",
       "tile.concat",
       "tile.move_fp",
       "tile.gather",
@@ -226,10 +224,6 @@ static bool RequiresRowMajorLayout(std::string_view op_name) {
 }
 
 // Helper function for N-ary operations (unary, binary, ternary, etc.)
-// Defined below, next to the matmul codegen it guards.
-static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t rhs_index,
-                                   codegen::PTOCodegen& codegen);
-
 static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t arity, const CallPtr& op,
                                       codegen::CodegenBase& codegen_base,
                                       std::optional<size_t> i32_operand_idx = std::nullopt) {
@@ -294,14 +288,7 @@ static std::string MakeNaryCodegenPTO(const std::string& pto_op_name, size_t ari
       return "";
     }
   }
-  if (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_bias")) {
-    CheckMatmulOperandArch(op, /*lhs_index=*/0, /*rhs_index=*/1, codegen);
-  }
-  const auto tf32_attr =
-      (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_bias"))
-          ? codegen::FormatMatmulTf32Attr(op, codegen.GetBackendHandler()->GetPtoTargetArch())
-          : "";
-  codegen.Emit(pto_op_name + " " + GenerateInsOutsClause(op, codegen) + tf32_attr);
+  codegen.Emit(pto_op_name + " " + GenerateInsOutsClause(op, codegen));
   return "";
 }
 
@@ -316,9 +303,10 @@ static std::string AccPhaseAttr(const CallPtr& op) {
 }
 
 static std::string MatmulAttrs(const CallPtr& op, codegen::PTOCodegen& codegen) {
-  auto attrs = (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_acc"))
-                   ? codegen::FormatMatmulTf32Attr(op, codegen.GetBackendHandler()->GetPtoTargetArch())
-                   : "";
+  auto attrs =
+      (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_acc") || ir::IsOp(op, "tile.matmul_bias"))
+          ? codegen::FormatMatmulTf32Attr(op, codegen.GetBackendHandler()->GetPtoTargetArch())
+          : "";
   auto phase = AccPhaseAttr(op);
   if (attrs.empty()) return phase;
   if (phase.empty()) return attrs;
@@ -1114,10 +1102,6 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.dequant",         "pto.tdequant",        3},
     // Padding operations
     {"tile.fillpad",         "pto.tfillpad",         1},
-    // Matrix multiplication operations (PipeType::M → CUBE/AIC core)
-    // Phase-aware matrix operations use custom codegen below.
-    {"tile.matmul_bias",     "pto.tmatmul.bias",     3},
-    // tile.gemv_acc has custom codegen (in-place accumulation)
     // Data movement/layout operations
     {"tile.concat",          "pto.tconcat",          2},
     // tile.move has custom codegen (PTOAS same-handle elision and baked-address validation)
@@ -1692,6 +1676,9 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
     return MakePhasedMatmulCodegenPTO("pto.tmatmul", 2, op, codegen);
   });
   reg("tile.matmul_acc", make_acc_codegen("pto.tmatmul.acc", "pto.tmatmul"));
+  reg("tile.matmul_bias", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakePhasedMatmulCodegenPTO("pto.tmatmul.bias", 3, op, codegen);
+  });
   reg("tile.gemv", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakePhasedMatmulCodegenPTO("pto.tgemv", 2, op, codegen);
   });

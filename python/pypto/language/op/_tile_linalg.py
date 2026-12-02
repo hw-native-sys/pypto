@@ -316,7 +316,14 @@ def batch_matmul_acc(acc: Tile, lhs: Tile, rhs: Tile, init_cond: BoolLike | None
     return Tile(expr=call_expr)
 
 
-def matmul_bias(lhs: Tile, rhs: Tile, bias: Tile, *, tf32_mode: str | None = None) -> Tile:
+def matmul_bias(
+    lhs: Tile,
+    rhs: Tile,
+    bias: Tile,
+    *,
+    tf32_mode: str | None = None,
+    acc_phase: AccPhase = AccPhase.Unspecified,
+) -> Tile:
     """Matrix multiplication with bias add: C = lhs @ rhs + bias.
 
     Args:
@@ -326,11 +333,15 @@ def matmul_bias(lhs: Tile, rhs: Tile, bias: Tile, *, tf32_mode: str | None = Non
             floating-point matrix operands, INT32 for integer matrix operands)
         tf32_mode: Optional HF32 input rounding: "round_even" or "round_away".
             Requires 2D FP32 operands, Ascend950, and PTOAS 0.77+. None preserves FP32.
+        acc_phase: Producer-side unit-flag phase. Pair a final product with an
+            output store using ``STPhase.Final``.
 
     Returns:
         Tile wrapping the matmul_bias operation
     """
-    call_expr = _ir_ops.matmul_bias(lhs.unwrap(), rhs.unwrap(), bias.unwrap(), tf32_mode=tf32_mode)
+    call_expr = _ir_ops.matmul_bias(
+        lhs.unwrap(), rhs.unwrap(), bias.unwrap(), tf32_mode=tf32_mode, acc_phase=acc_phase
+    )
     return Tile(expr=call_expr)
 
 
