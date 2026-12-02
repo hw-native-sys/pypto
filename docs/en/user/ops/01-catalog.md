@@ -197,7 +197,9 @@ The mixed-kernel surface — AIC and AIV cooperating inside one InCore function.
 
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Push a tile to the peer core |
+| [`talloc_to_aiv`][pypto.language.system.talloc_to_aiv] [`talloc_to_aic`][pypto.language.system.talloc_to_aic] | `pl.` | Acquire a writable tensor view into a caller-owned GM FIFO |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | Push a tile or publish a filled GM FIFO entry to the peer core |
+| [`tpop_entry_from_aic`][pypto.language.system.tpop_entry_from_aic] [`tpop_entry_from_aiv`][pypto.language.system.tpop_entry_from_aiv] | `pl.` | Receive the peer's GM FIFO entry as a readable tensor view |
 | [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | Pop a tile pushed by the peer |
 | [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | Release a popped slot back to the producer |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | Set up the cross-core pipe |

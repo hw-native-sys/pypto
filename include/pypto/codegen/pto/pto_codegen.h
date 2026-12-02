@@ -372,8 +372,18 @@ class PTOCodegen : public CodegenBase {
    */
   void RegisterTensorView(const ir::VarPtr& var, const std::string& tensor_view_name);
 
+  // FIFO entries have static shape/stride in PTOAS. Function-parameter views
+  // have dynamic MLIR extents even when their PyPTO TensorType is static.
+  void RegisterFifoEntry(const ir::VarPtr& var, const std::string& ssa, int pipe_id, int split,
+                         bool producer);
+  void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
+  void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init);
+  [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const;
   /// Record the base pointer SSA for a tensor var (keyed by Var, like tensor_to_view).
   void RegisterBasePtr(const ir::VarPtr& var, const std::string& ptr_name, bool window_origin = false);
+
+  /// Propagate a storage alias. GM FIFO entries carry a view with no raw pointer SSA.
+  void InheritTensorBasePtr(const ir::VarPtr& result, const ir::VarPtr& source);
 
   /// Base pointer SSA for a tensor var; lets element-wise pl.read/pl.write recover
   /// the underlying !pto.ptr even after a slice-assign rebound the var to a view,
@@ -393,7 +403,7 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Get tensor_view type string for a TensorType (e.g., "!pto.tensor_view<?x?xf32>")
    */
-  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
+  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type, const std::string& view = "") const;
 
   /**
    * @brief Get tile_buf type string for a MemRef (e.g., "!pto.tile_buf<loc=vec, dtype=f32, ...>")

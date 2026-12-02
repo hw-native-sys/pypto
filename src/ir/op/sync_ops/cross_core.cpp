@@ -27,8 +27,10 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
+#include "pypto/ir/reinterpret_view_semantics.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -51,6 +53,35 @@ TypePtr DeduceI32ScalarType(const std::vector<ExprPtr>& args,
 
 TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  // One Tensor binds a caller-owned GM ring. The Tile form instead binds two
+  // consumer SRAM handles and may have a compiler-generated GM workspace.
+  if (args.size() == 1) {
+    const auto slots = AsTensorTypeLike(args.front()->GetType());
+    CHECK_SPAN(slots, args.front()->span_) << "gm_slot_tensor must be a GM Tensor";
+    const auto dir = GetIntKwarg(kwargs, "dir_mask", 0);
+    CHECK_SPAN(dir == 1 || dir == 2, args.front()->span_)
+        << "gm_slot_tensor requires a unidirectional pipe (dir_mask=1 or 2)";
+    const int size = GetIntKwarg(kwargs, "slot_size", 0);
+    const int depth = GetIntKwarg(kwargs, "slot_num", 8);
+    CHECK_SPAN(size > 0 && depth > 0, args.front()->span_)
+        << "GM FIFO slot_size and slot_num must be positive";
+    for (const auto& [key, value] : kwargs) {
+      CHECK_SPAN(
+          key != "local_slot_num" && key != "c2v_dtype" && key != "acc_push_epilogue" && key != "pre_relu",
+          args.front()->span_)
+          << key << " is incompatible with gm_slot_tensor";
+    }
+    const auto count = reinterpret_view_semantics::detail::StaticElementCount(
+        slots->shape_, "shape", "gm_slot_tensor", args.front()->span_);
+    const int64_t bits = slots->dtype_.GetBit();
+    const int64_t bytes = static_cast<int64_t>(size) * depth;
+    CHECK_SPAN(bits >= 8 && bits % 8 == 0, args.front()->span_)
+        << "gm_slot_tensor requires byte-addressable elements";
+    CHECK_SPAN(count && *count >= (bytes + bits / 8 - 1) / (bits / 8), args.front()->span_)
+        << "gm_slot_tensor requires static storage for at least " << bytes << " bytes";
+    CHECK_SPAN(tensor_view_semantics::IsStaticContiguousTensor(*slots), args.front()->span_)
+        << "gm_slot_tensor requires contiguous ND storage";
+  }
   bool structured = false, shorthand = false;
   std::optional<bool> nosplit;
   for (const auto& [key, value] : kwargs) {
@@ -278,6 +309,24 @@ REGISTER_OP("system.tfree_to_aiv")
     .add_argument("tile", "Tile buffer obtained from tpop to release")
     .set_attr<int>("split")
     .set_attr<int>("id")
+    .f_deduce_type(DeduceUnknownType);
+
+REGISTER_OP("system.talloc_to_aic")
+    .set_description("Acquire a producer-owned GM FIFO entry")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
+    .no_argument()
+    .set_attr<int>("id")
+    .set_attr<int>("split")
+    .f_deduce_type(DeduceUnknownType);
+
+REGISTER_OP("system.talloc_to_aiv")
+    .set_description("Acquire a producer-owned GM FIFO entry")
+    .set_op_category("CrossCoreOp")
+    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .no_argument()
+    .set_attr<int>("id")
+    .set_attr<int>("split")
     .f_deduce_type(DeduceUnknownType);
 
 // Initialize pipe on AIC side

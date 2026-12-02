@@ -765,7 +765,7 @@ static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // correct on either arch; tests/st/runtime/ops/test_gather_row_dynamic_valid_shape.py
   // is the on-device sentinel guarding it.
   std::string dtype_str = codegen.GetTypeString(src_tensor_type->dtype_);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get());
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get(), src_view);
   std::string partition_type = MakePartitionTensorViewType(GetDimStrings(xfer_elems), dtype_str);
   const auto& soff_elems = src_off->elements_;
 
