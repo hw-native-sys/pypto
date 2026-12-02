@@ -33,6 +33,11 @@
 namespace pypto {
 namespace ir {
 
+namespace pass {
+/// Finish tensor row-quant conversions once the coefficient view definitions are available.
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body);
+}  // namespace pass
+
 /**
  * @brief Result of an op conversion rule
  *

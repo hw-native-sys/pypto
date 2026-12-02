@@ -178,6 +178,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/op_conversion_registry.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -528,8 +529,12 @@ void CheckAccumulatorSliceContiguous(const ExprPtr& value,
   CheckAccWindowContiguous(call, As<TileType>(acc->GetType()), window->second);
 }
 
+bool IsBridgedTensorRowQuant(const CallPtr& call) {
+  return (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) && As<TileType>(call->GetType());
+}
+
 bool UsesRowWiseCoefficients(const CallPtr& call) {
-  return IsOp(call, "tile.quant") || IsOp(call, "tile.dequant");
+  return IsOp(call, "tile.quant") || IsOp(call, "tile.dequant") || IsBridgedTensorRowQuant(call);
 }
 
 /// Phase 1 — collect every canonical `tile.slice` definition in the function,
@@ -1148,9 +1153,13 @@ class RowWiseCoefficientMutator : public IRMutator {
     if (!UsesRowWiseCoefficients(call)) return base;
     std::vector<StmtPtr> copies;
     std::vector<ExprPtr> args = call->args_;
-    if (!NormalizeCoefficients(As<Call>(op->value_), copies, args)) return base;
+    const bool tensor = IsBridgedTensorRowQuant(call);
+    const bool normalized = NormalizeCoefficients(As<Call>(op->value_), copies, args, tensor);
+    if (!tensor && !normalized) return base;
     auto result = MutableCopy(assign);
-    result->value_ = OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+    auto name = call->op_->name_;
+    if (tensor) name = IsOp(call, "tensor.quant") ? "tile.quant" : "tile.dequant";
+    result->value_ = OpRegistry::GetInstance().Create(name, args, call->kwargs_, call->span_);
     copies.push_back(result);
     return SeqStmts::Flatten(std::move(copies), assign->span_);
   }
@@ -1163,7 +1172,8 @@ class RowWiseCoefficientMutator : public IRMutator {
   /// valid-shape template. Copy the scale and optional offset into aligned column tiles so
   /// TQUANT and TDEQUANT receive one native coefficient type. Scalar copies read only valid
   /// values at the original window offsets, including unaligned/narrow windows.
-  bool NormalizeCoefficients(const CallPtr& call, std::vector<StmtPtr>& stmts, std::vector<ExprPtr>& args) {
+  bool NormalizeCoefficients(const CallPtr& call, std::vector<StmtPtr>& stmts, std::vector<ExprPtr>& args,
+                             bool tensor) {
     // In asymmetric mode both descriptors must match, so normalize the entire
     // coefficient group when even one operand is a metadata view.
     bool needs_copy = false;
@@ -1171,6 +1181,16 @@ class RowWiseCoefficientMutator : public IRMutator {
       auto operand = AsVarLike(call->args_[i]);
       if (!operand || !AsVarLike(args[i])) return false;
       needs_copy |= windows_.count(operand.get()) || coefficient_views_.count(operand.get());
+      if (tensor) {
+        const auto coefficient = As<TileType>(args[i]->GetType());
+        const auto view = tile_view_semantics::GetEffectiveTileView(*coefficient);
+        const auto rows = As<ConstInt>(coefficient->shape_[0]);
+        needs_copy |= !tile_view_semantics::ShapeExprListsEquivalent(
+                          coefficient->shape_, As<TileType>(args[1]->GetType())->shape_) ||
+                      !rows || rows->value_ % 8 != 0 || view.blayout != TileLayout::col_major ||
+                      view.slayout != TileLayout::none_box || view.pad != PadValue::null ||
+                      view.compact != CompactMode::null || view.fractal != TileView{}.fractal;
+      }
     }
     if (!needs_copy) return false;
 
@@ -1278,6 +1298,7 @@ class RowWiseCoefficientMutator : public IRMutator {
         {std::make_shared<AssignStmt>(value, read, span), std::make_shared<EvalStmt>(write, span)}, span);
     stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
                                               std::vector<VarPtr>{}, span));
+    if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
     auto set_valid = registry.Create("tile.set_validshape", {dest, valid[0], one}, span);
     auto normalized = std::make_shared<Var>(operand->name_hint_ + "_coeff_valid", set_valid->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(normalized, set_valid, span));
@@ -1951,6 +1972,14 @@ StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
 }
 
 }  // namespace
+
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body) {
+  SliceCollector collector;
+  collector.VisitStmt(body);
+  auto normalized = RowWiseCoefficientMutator(collector).VisitStmt(body);
+  auto views = collector.CoefficientViewChain();
+  return DropDeadViews(normalized, collector, &views);
+}
 
 Pass CanonicalizeTileSlice() {
   auto pass_func = [](const FunctionPtr& func) -> FunctionPtr {

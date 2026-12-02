@@ -392,6 +392,16 @@ bool NeedsPackedFp4DnCastLoad(const CallPtr& call, size_t index) {
          source->tensor_view_.has_value() && source->tensor_view_->layout == TensorLayout::DN;
 }
 
+/// A native row coefficient occupies whole 32-byte blocks of eight FP32 values.
+std::optional<int64_t> PaddedCoefficientRows(const CallPtr& call, size_t index) {
+  if (index == 0 || !(IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant"))) return std::nullopt;
+  auto tensor = AsTensorTypeLike(call->args_[index]->GetType());
+  if (!tensor) return std::nullopt;
+  auto rows = As<ConstInt>(tensor->shape_[0]);
+  if (!rows || rows->value_ <= 0 || rows->value_ % 8 == 0) return std::nullopt;
+  return (rows->value_ + 7) / 8 * 8;
+}
+
 /**
  * @brief Visitor that collects tensor-typed variables used directly by converted ops.
  *
@@ -456,7 +466,10 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
       // Other args (e.g. matmul_acc's acc, which has no input_req) still need Phase-1 loads
       // so they reach the converter as TileType.
       for (size_t i = 0; i < call->args_.size(); ++i) {
-        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i)) continue;
+        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i) ||
+            PaddedCoefficientRows(call, i)) {
+          continue;
+        }
         const auto& arg = call->args_[i];
         // ``AsTensorTypeLike`` also collects ``DistributedTensorType`` params: inside
         // an InCore scope a window is this rank's local GM, so an op with no
@@ -881,6 +894,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
         tile_values_(tile_values),
         cache_policies_(std::move(cache_policies)) {}
 
+  bool HasRowQuant() const { return has_row_quant_; }
+
   /// A cached load is a compute operand, never an SSA replacement for its GM
   /// source. Only parameters proven unwritten throughout the function enter
   /// this map; all other GM operands load at the consuming statement.
@@ -1075,7 +1090,13 @@ class TensorToTileMutator : public TypePropagatingMutator {
       stmts.push_back(VisitStmt(prologue_stmt));
     }
     auto new_result = VisitExpr(conv_result.result);
-    stmts.push_back(std::make_shared<EvalStmt>(new_result, op->span_));
+    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
+      // The native destinations and coefficient normalization both use an SSA definition.
+      auto discarded = std::make_shared<Var>("discarded", new_result->GetType(), op->span_);
+      stmts.push_back(std::make_shared<AssignStmt>(discarded, new_result, op->span_));
+    } else {
+      stmts.push_back(std::make_shared<EvalStmt>(new_result, op->span_));
+    }
     return SeqStmts::Flatten(std::move(stmts), op->span_);
   }
 
@@ -1413,6 +1434,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
       bool preserve_packed_fp4_dn) {
     auto args = call->args_;
     std::vector<StmtPtr> stmts;
+    const bool row_quant = IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant");
+    has_row_quant_ |= row_quant;
     // Preserve the tensor call's layout intent from before VisitExpr remapped
     // its producer. The rewritten operand may already be a row-major TileType,
     // which the tensor-only GM bridge below cannot recognize as a DN cast.
@@ -1451,6 +1474,21 @@ class TensorToTileMutator : public TypePropagatingMutator {
           auto column_tile = std::make_shared<Var>("fp4_dn_values", transpose->GetType(), call->span_);
           stmts.push_back(std::make_shared<AssignStmt>(column_tile, transpose, call->span_));
           args[i] = std::move(column_tile);
+          continue;
+        }
+        if (const auto padded_rows = PaddedCoefficientRows(call, i)) {
+          const auto tensor = AsTensorTypeLike(args[i]->GetType());
+          const auto padded = std::make_shared<ConstInt>(*padded_rows, DataType::INDEX, call->span_);
+          auto shape = MakeShapeTuple({padded, tensor->shape_[1]}, call->span_);
+          std::vector<std::pair<std::string, std::any>> kwargs{{"target_memory", MemorySpace::Vec}};
+          AppendCachePolicyKwarg(args[i], cache_policies_, &kwargs);
+          auto load = op_registry_.Create("tile.load",
+                                          {args[i], MakeZeroOffsets(2, call->span_), shape,
+                                           MakeShapeTuple(GetValidShape(tensor), call->span_)},
+                                          kwargs, call->span_);
+          auto coeff = std::make_shared<Var>("row_coefficient", load->GetType(), call->span_);
+          stmts.push_back(std::make_shared<AssignStmt>(coeff, load, call->span_));
+          args[i] = std::move(coeff);
           continue;
         }
         auto [it, inserted] = loaded_args.try_emplace(args[i].get());
@@ -1582,6 +1620,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
   const ConsumerSpaceCollector& consumer_collector_;
   const TensorConversionAnalysis& tile_values_;
   std::unordered_map<const Expr*, ExprPtr> preloaded_tiles_;
+  bool has_row_quant_ = false;
   ConversionContext conversion_context_;
   std::vector<bool> yield_tile_targets_;
   /// Declared GM cache policies of this function's params (empty when the
@@ -1999,6 +2038,10 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
     }
   } tile_roots;
   auto indexed_body = SeqStmts::Flatten(new_stmts, span);
+  if (mutator.HasRowQuant()) {
+    indexed_body = pass::LowerTensorRowQuantCoefficients(indexed_body);
+    new_stmts = FlattenToStmts(indexed_body);
+  }
   tile_roots.VisitStmt(indexed_body);
   std::vector<VarPtr> storage_roots = new_params;
   storage_roots.insert(storage_roots.end(), tile_roots.vars.begin(), tile_roots.vars.end());
