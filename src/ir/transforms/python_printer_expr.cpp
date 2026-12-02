@@ -470,12 +470,15 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // event_id attributes, so use the lossless dump to preserve this operand.
   const bool folded_flag = (IsOp(op, "system.set_flag") || IsOp(op, "system.wait_flag")) &&
                            op->args_.size() == 1 && As<ConstInt>(op->args_[0]);
+  // The public pre_quant keyword turns a floating literal into an attribute.
+  // A folded FP32 operand still occupies a slot in the recorded native call.
+  const bool folded_fixpipe_scale = As<ConstFloat>(GetFixpipeScalarOperand(op)) != nullptr;
   // Inlining can retain dimension reads in orchestration expressions, including
   // nested arithmetic. Its authoring parser folds those reads, so preserve the
   // recorded Call. Type expressions use a separate printer and keep their DSL
   // spelling, as do Inline/InCore functions whose parser does not fold reads.
   const bool dimension_call = orchestration_function_ && IsOp(op, "tensor.dim");
-  if (!storage_call && !folded_flag && !dimension_call &&
+  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;
