@@ -510,6 +510,53 @@ class Before:
         diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
         assert not [d for d in diagnostics if d.rule_name == "GraphBoundaryLegalized"]
 
+    def test_hoisted_uses_of_launch_cap_aliases_resolve_in_caller(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                view: pl.Tensor[[16, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                offset: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                value = pl.load(view, [0, 0], [1, 128])
+                c = pl.store(value, [offset, 0], c)
+                return c
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                w: pl.Tensor[[64, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                idx: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                cap = 4
+                alias = cap
+                alias2 = alias
+                offset = alias2 + idx
+                view = pl.tensor.slice(w, [16, 128], [alias, 0])
+                with pl.manual_scope():
+                    c, done = pl.spmd_submit(
+                        self.kernel, view, c, offset, core_num=pl.min(cap, pl.system.available_aiv_count())
+                    )
+                return c
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                w: pl.Tensor[[64, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                idx: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                c = self.layer(w, c, idx)
+                return c
+
+        caller = python_print(_graph_func(_legalize_outlined(Before), "main"))
+        assert "__FREE_VAR" not in caller, caller
+        assert "4 + idx" in caller, caller
+        assert "[16, 128], [4, 0]" in caller, caller
+
     @pytest.mark.parametrize("spmd_scope", [False, True])
     def test_flatten_inline_resource_width(self, spmd_scope):
         before = self._resource_spmd_program(

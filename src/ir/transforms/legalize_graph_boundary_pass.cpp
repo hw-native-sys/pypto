@@ -795,26 +795,18 @@ class HoistedValueRewriter : public IRMutator {
 /// knows how to rebuild every one of them from its reflected fields.
 class ExprSubstituter : public IRMutator {
  public:
-  explicit ExprSubstituter(const std::unordered_map<const Var*, ExprPtr>& binding,
-                           const std::unordered_map<const Var*, ExprPtr>* constants = nullptr)
-      : binding_(binding), constants_(constants) {}
+  explicit ExprSubstituter(const std::unordered_map<const Var*, ExprPtr>& binding) : binding_(binding) {}
 
  protected:
   ExprPtr VisitExpr_(const VarPtr& op) override {
     if (auto it = binding_.find(op.get()); it != binding_.end()) {
       return it->second;
     }
-    if (constants_) {
-      if (auto it = constants_->find(op.get()); it != constants_->end()) {
-        return it->second;
-      }
-    }
     return IRMutator::VisitExpr_(op);
   }
 
  private:
   const std::unordered_map<const Var*, ExprPtr>& binding_;
-  const std::unordered_map<const Var*, ExprPtr>* constants_;
 };
 
 bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr& value) {
@@ -1599,7 +1591,8 @@ class CallSiteExtender : public IRMutator {
     auto callee = program_->GetFunction(gvar->name_);
     INTERNAL_CHECK(callee) << "Internal error: planned Graph '" << plan.name << "' not found in program";
 
-    std::unordered_map<const Var*, ExprPtr> binding;  // extended per hoist below
+    // Hoists and their intervening aliases can both depend on Graph-local constants.
+    auto binding = plan.constant_scalars;
     const size_t bound = std::min(old_args.size(), callee->params_.size());
     for (size_t i = 0; i < bound; ++i) binding[callee->params_[i].get()] = old_args[i];
 
@@ -1623,7 +1616,7 @@ class CallSiteExtender : public IRMutator {
     // scalars, and the argument append below walks that list, not this one.
     std::unordered_map<const Var*, ExprPtr> local_for;
     auto bind = [&](const HoistedValue& h) {
-      ExprSubstituter substitute(binding, &plan.constant_scalars);
+      ExprSubstituter substitute(binding);
       auto value = substitute.VisitExpr(h.value);
       // The new local belongs to the caller. Its value carries the instantiated
       // type; the Graph parameter's MemRef may name a callee-local allocation
