@@ -61,8 +61,9 @@ inline std::string ValidateAccPushEpilogue(const AccPushEpilogue& e) {
   if (e.at("layout") != "nz2nd" && e.at("layout") != "nz2dn" && e.at("layout") != "nz2nz") {
     return "acc_push_epilogue.layout must be nz2nd, nz2dn or nz2nz";
   }
-  if (!AccPushQuantModes().count(e.at("quant")))
+  if (!AccPushQuantModes().count(e.at("quant"))) {
     return "unsupported acc_push_epilogue.quant: " + e.at("quant");
+  }
   if (e.at("relu") != "no_relu" && e.at("relu") != "normal_relu") {
     return "acc_push_epilogue.relu must be no_relu or normal_relu";
   }
