@@ -223,7 +223,7 @@ Host 代码生成向 Simpler 请求 `AddressSpace.HOST`。Host 与 Device buffer
 运行时 API 能力在 worker 初始化加载入口时检查一次，需要初始化时也检查 `initializer`
 参数；每次派发不再重复反射函数签名。平台和运行时组合由 Simpler 校验，当前 runtime
 子模块包含 Simpler #3146：未申请工作区引擎时，A5 Host 域会映射本地及 peer 窗口，
-支持 `tensormap_and_ringbuffer`、`host_build_graph` 和 `percounter` 的同步 MTE 读取。
+支持 `tensormap_and_ringbuffer` 和 `host_build_graph` 的同步 MTE 读取。
 同时包含 #3174，为 Host URMA 域保留本地窗口基地址。
 
 引擎冲突由本 Pass 在创建通信域前拒绝。独立 buffer 分别使用 MTE 和 URMA 时，即使

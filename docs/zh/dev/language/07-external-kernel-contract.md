@@ -115,7 +115,7 @@ DSL 扩展头文件副本。Manifest 保留描述符布局、view 约束、状�
 每次准备都重新导出；由于尚未建立完整的 Python 闭包/输入快照，身份明确标记为不完整。
 因此该 provider 尚未注册到仅支持 capture 的 registry，也不声明 preparation 缓存复用。
 
-A5 bridge 支持下述单 block AIC/AIV/MIX 子集的 TMR 直接执行，以及 TMR 和 A5 默认 HBG（`percounter`）上的普通 JIT 自动发现。
+A5 bridge 支持下述单 block AIC/AIV/MIX 子集的 TMR 直接执行，以及 TMR 和 A5 默认 HBG（`host_build_graph`）上的普通 JIT 自动发现。
 完整输入捕获、持久复用及性能验收仍单独跟踪。准备和原生二进制编译不使用缓存。
 
 ### 普通 JIT 自动发现
@@ -150,7 +150,7 @@ PyPTO 不遍历原生函数体，导入 PyPTO 也不会导入 CANNBotDSL。
 包含一个 AIC 和双 lane AIV 成员的 Group。调用前后可以使用普通 PyPTO 生产者与消费者。
 
 使用 `compile(..., config=RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD))` 或携带相同配置的普通 JIT 执行，
-运行时可选择 TMR 或 A5 默认 HBG（`percounter`）。绑定暂不支持 `specialize()`/`lower()`；可查看编译后的程序。首版要求正的静态
+运行时可选择 TMR 或 A5 默认 HBG（`host_build_graph`）。绑定暂不支持 `specialize()`/`lower()`；可查看编译后的程序。首版要求正的静态
 ND shape、连续紧凑 strides、首元素地址 64 字节对齐，且整个视图占据完整的 64 字节缓存行。
 每次提交前均检查 shape/stride/alignment/存储边界，包括已加载程序的复用；签名不是实际
 存储的证明。启动检查要求单 block 且无同步启动。动态 shape、非连续或非对齐视图会明确失败。
@@ -177,8 +177,8 @@ A5 系统测试在三种拓扑的真实 matmul/vec kernel 前后加入普通 JIT
 
 ### A5 AIC/AIV/MIX runtime 路径
 
-`pypto.backend.cannbotdsl_runtime.lower(prepared, target)` 在 `a5/ccec` 的 TMR 或 `percounter` v1 上支持
-`cannbotdsl.device_callable` v1（`TMRBridge.lower` 仅转发 TMR 目标并拒绝 `percounter`）。支持单 AIC、单 AIV，或一个硬件配对的 AIC + 两个
+`pypto.backend.cannbotdsl_runtime.lower(prepared, target)` 在 `a5/ccec` 的 TMR 或 `host_build_graph` v1 上支持
+`cannbotdsl.device_callable` v1（`TMRBridge.lower` 仅转发 TMR 目标并拒绝 `host_build_graph`）。支持单 AIC、单 AIV，或一个硬件配对的 AIC + 两个
 AIV 组（MIX）。要求无隐式 workspace，以及与导出器完全一致的资源、状态、加载和完成声明。
 支持 AIV UB 和 AIC L1/L0A/L0B/L0C 中静态且互不重叠的分配。Bridge 校验整数大小与偏移、
 空间和核的归属、对齐（UB 为 32 字节，Cube 空间为 512 字节）、容量和每个空间的精确最高使用地址。
@@ -511,9 +511,12 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源�
 存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
 
 可变二进制缓存 context 使用 schema 3：旧 stamp 会使原始代码缓存和 ELF sidecar 均失效，
-即使文件摘要匹配也不能复用。已发布的 `BINARY_READY` manifest 使用 schema 2，包含分布式
-父级和子级 manifest。旧 prebuilt manifest 会在构造 callable 前被拒绝，需要从源码重新
-构建这些产物。仅凭原始代码字节无法证明原 ELF 的入口位置。新生成且通过校验的缓存仍可复用。
+即使文件摘要匹配也不能复用。已发布的 `BINARY_READY` manifest 同样使用 schema 3，包含
+分布式父级和子级 manifest（Simpler #3262 使 A5 HBG manifest 记录的运行时名在已废弃/
+改名的实现之间产生歧义后，从 schema 2 升级而来；详见
+`docs/zh/dev/codegen/02-kernel_wrapper.md`）。旧 prebuilt manifest 会在构造 callable
+前被拒绝，需要从源码重新构建这些产物。仅凭原始代码字节无法证明原 ELF 的入口位置。
+新生成且通过校验的缓存仍可复用。
 
 ## 版本与缓存身份
 

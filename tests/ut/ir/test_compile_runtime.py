@@ -142,16 +142,21 @@ def test_context_runtime_reaches_kernel_config(tmp_path, runtime, stub_ptoas):
 
 
 @pytest.mark.parametrize(
-    ("runtime", "implementation"),
+    ("runtime", "subdir", "implementation"),
     [
-        (passes.RuntimeKind.HOST_BUILD_GRAPH, "percounter"),
-        (passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, "host_build_graph"),
-        (passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, "tensormap_and_ringbuffer"),
+        # Before Simpler #3262, HOST_BUILD_GRAPH on A5 named a distinct physical
+        # implementation ("percounter") from HOST_BUILD_GRAPH_EXPERIMENTAL
+        # ("host_build_graph", "the original A5 host graph scheduler"). That PR
+        # retired the original implementation and renamed percounter's directory
+        # to host_build_graph, so both kinds now record the same implementation.
+        (passes.RuntimeKind.HOST_BUILD_GRAPH, "hbg", "host_build_graph"),
+        (passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, "hbg_experimental", "host_build_graph"),
+        (passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, "tmrb", "tensormap_and_ringbuffer"),
     ],
 )
-def test_a5_compile_records_scheduler_implementation(tmp_path, runtime, implementation, stub_ptoas):
+def test_a5_compile_records_scheduler_implementation(tmp_path, runtime, subdir, implementation, stub_ptoas):
     with passes.PassContext([], runtime=runtime):
-        config = _compile_and_read_config(tmp_path / implementation, platform="a5")
+        config = _compile_and_read_config(tmp_path / subdir, platform="a5")
     assert f'"runtime": "{implementation}"' in config
 
 

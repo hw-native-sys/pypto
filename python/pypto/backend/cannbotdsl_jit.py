@@ -42,11 +42,10 @@ class CANNBotDSLBinding:
     def prepare(
         self, context: SpecializeContext, platform: str, runtime: passes.RuntimeKind, output_dir: str
     ) -> None:
-        if platform != "a5" or runtime not in (
-            passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
-            passes.RuntimeKind.HOST_BUILD_GRAPH,
+        if platform != "a5" or not (
+            runtime == passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER or passes.is_host_build_graph(runtime)
         ):
-            raise ContractError("CANNBotDSL JIT requires platform a5 and the TMR or percounter runtime")
+            raise ContractError("CANNBotDSL JIT requires platform a5 and the TMR or host_build_graph runtime")
         request = request_from_context(context, CompileTarget("a5", "ccec", "consumer-selected"))
         parameters: list[ParameterSpec] = []
         for parameter in request.parameters:
@@ -66,9 +65,9 @@ class CANNBotDSLBinding:
         prepared = self.provider.prepare(self.kernel, request)
         if prepared.request != request:
             raise ContractError("CANNBotDSL JIT provider returned a different request")
-        host_graph = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
+        host_graph = passes.is_host_build_graph(runtime)
         target = RuntimeTarget(
-            "percounter" if host_graph else "tmr",
+            "host_build_graph" if host_graph else "tmr",
             "1",
             request.target,
             frozenset({("cannbotdsl.device_callable", 1)}),
@@ -85,7 +84,7 @@ class CANNBotDSLBinding:
         context.external_dual_aiv_dispatch = execution.aiv_lanes == 2
         context.external_include_dirs = native.include_dirs
         context.external_contract = prepared.contract
-        context.external_runtime = "percounter" if host_graph else "tensormap_and_ringbuffer"
+        context.external_runtime = "host_build_graph" if host_graph else "tensormap_and_ringbuffer"
         symbol = f"{task.preflight_symbol}_jit"
         context.external_preflight_source = (
             task.preflight_source.removeprefix("#pragma once\n")

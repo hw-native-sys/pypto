@@ -273,7 +273,7 @@ worker setup, including `initializer` support when needed; dispatch does not rep
 signature inspection. Simpler validates the platform and runtime combination. The
 current runtime submodule includes Simpler #3146: with no workspace engines,
 A5 Host domains map local and peer windows for synchronous MTE reads on
-`tensormap_and_ringbuffer`, `host_build_graph`, and `percounter`. It also includes
+`tensormap_and_ringbuffer` and `host_build_graph`. It also includes
 Simpler #3174, which preserves the local window base for Host URMA domains.
 
 Engine conflicts are rejected by this pass before domains are created. Separate
