@@ -168,7 +168,9 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     steps = {step.get("id"): step for step in job["steps"]}
     prepare = steps["workspace"]["run"]
     remove = job["steps"][-1]["run"]
-    assert "run_gemini_review.py review --model gemini-4-neon-high --effort high" in steps["model"]["run"]
+    model = "gemini-4-hydrogen-medium"
+    effort = "medium"
+    assert f"run_gemini_review.py review --model {model} --effort {effort}" in steps["model"]["run"]
     remote = tmp_path / "owner/repo.git"
     remote.parent.mkdir()
     git(tmp_path, "clone", "--bare", str(origin), str(remote))
@@ -255,7 +257,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
         if turn == "write_error":
             capsys.readouterr()
             with pytest.raises(subprocess.CalledProcessError) as failure:
-                driver.review(workdir, "gemini-4-neon-high", "high")
+                driver.review(workdir, model, effort)
             log = capsys.readouterr().err
             assert failure.value.returncode == 1
             assert "host launcher exited status=0" in log and "checkpoint write failed status=1" in log
@@ -265,23 +267,23 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
                 json.dumps(dict(native, conversation_id="aaaaaaaa-1234-1234-1234-123456789abc"))
             )
             with pytest.raises(ValueError, match="requested conversation"):
-                driver.review(workdir, "gemini-4-neon-high", "high")
+                driver.review(workdir, model, effort)
             assert not (workdir / "response.txt").exists()
         elif turn == "failed_result":
             record.write_text(json.dumps(dict(native, status="ERROR")))
             with pytest.raises(ValueError, match="did not complete"):
-                driver.review(workdir, "gemini-4-neon-high", "high")
+                driver.review(workdir, model, effort)
             assert not (workdir / "response.txt").exists()
         else:
-            assert driver.review(workdir, "gemini-4-neon-high", "high")
+            assert driver.review(workdir, model, effort)
             assert json.loads((workdir / "response.txt").read_text()) == valid
         args = args_file.read_text().splitlines()
         assert args[:7] == [
             "review-session",
             "--model",
-            "gemini-4-neon-high",
+            model,
             "--effort",
-            "high",
+            effort,
             "--session-volume",
             "pypto-gemini-sessions-42-12",
         ]
@@ -299,6 +301,8 @@ def test_gemini_reports_lock_and_process_phases_while_the_launcher_is_running(tm
     scripts = Path(__file__).resolve().parents[3] / ".github/scripts"
     state = tmp_path / ".local/state/pypto-gemini-review"
     (state / "diagnostics/42/111/2/call-1").mkdir(parents=True)
+    pr_locks = state / "pr-locks"
+    pr_locks.mkdir(mode=0o700)
     launcher = tmp_path / ".local/share/pypto-gemini-review/run"
     launcher.parent.mkdir(parents=True)
     launcher.write_text(
@@ -322,7 +326,9 @@ exit 3
     entry = """
 import subprocess, sys
 import run_gemini_review as driver
-driver.review = lambda *args: driver.launch(["review-session"], attempt=1)
+def review(*args, session_lock_fd):
+    driver.launch(["review-session"], attempt=1, session_lock_fd=session_lock_fd)
+driver.review = review
 try:
     driver.main()
 except subprocess.CalledProcessError as error:
@@ -331,12 +337,14 @@ except subprocess.CalledProcessError as error:
     env = os.environ | {
         "HOME": str(tmp_path),
         "PYTHONPATH": str(scripts),
+        "REPOSITORY_ID": "42",
+        "PR_NUMBER": "12",
         "GITHUB_REPOSITORY_ID": "42",
         "GITHUB_RUN_ID": "111",
         "GITHUB_RUN_ATTEMPT": "2",
     }
     with (
-        (state / "ci.lock").open("w") as lock,
+        (pr_locks / "42-12.lock").open("w") as lock,
         os.fdopen(os.open(gate, os.O_RDWR), "w", buffering=1) as release,
     ):
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -355,9 +363,9 @@ except subprocess.CalledProcessError as error:
                 assert expected in stream.readline().decode()
 
             try:
-                next_phase("review waiting for ci.lock")
+                next_phase("review waiting for PR session lock")
                 fcntl.flock(lock, fcntl.LOCK_UN)
-                next_phase("review acquired ci.lock")
+                next_phase("review acquired transaction lock")
                 next_phase("call 1 starting host launcher")
                 next_phase("call 1 agy_started_at=2026-11-30T08:00:01Z")
                 assert process.poll() is None
@@ -380,6 +388,63 @@ def test_gemini_does_not_launch_when_the_first_call_will_not_fit(tmp_path, monke
     with pytest.raises(driver.ReviewResultError, match="Insufficient Gemini job time for the first call"):
         driver.run_review_turn(tmp_path, ["review-session"], "")
     assert not (tmp_path / "attempt-1").exists()
+
+
+@pytest.mark.parametrize(
+    ("fields", "detail"),
+    [
+        ({}, "field=$ reason=missing_field expected=structured_output object actual=missing"),
+        ({"structured_output": None}, "field=$ reason=wrong_type expected=object actual=null"),
+        (
+            {"structured_output": "private model text"},
+            "field=$ reason=wrong_type expected=object actual=string",
+        ),
+        (
+            {"structured_output": {"verdict": "pass", "summary": " \t", "findings": []}},
+            "field=$.summary reason=blank_string expected=non-blank string actual=string",
+        ),
+        (
+            {"structured_output": {"verdict": "findings", "summary": "private", "findings": []}},
+            "field=$.findings reason=verdict_mismatch "
+            "expected=non-empty array for findings actual=array(length=0)",
+        ),
+        (
+            {"structured_output": {"verdict": "private model text", "summary": "private", "findings": []}},
+            "field=$.verdict reason=invalid_verdict expected=pass, findings or incomplete actual=string",
+        ),
+        (
+            {
+                "structured_output": {
+                    "verdict": "pass",
+                    "summary": "private",
+                    "findings": [],
+                    "private field": 1,
+                }
+            },
+            "field=$ reason=unexpected_field expected=only verdict, summary, findings actual=object",
+        ),
+        (
+            {
+                "structured_output": {
+                    "verdict": "findings",
+                    "summary": "private",
+                    "findings": [{"title": "private", "body": "private"}, {"title": "private", "body": True}],
+                }
+            },
+            "field=$.findings[1].body reason=wrong_type expected=string actual=boolean",
+        ),
+    ],
+)
+def test_gemini_reports_the_first_format_error_without_model_content(tmp_path, monkeypatch, fields, detail):
+    scripts = Path(__file__).resolve().parents[3] / ".github/scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    driver = importlib.import_module("run_gemini_review")
+    path = tmp_path / "result.json"
+    session = "12345678-1234-1234-1234-123456789abc"
+    path.write_text(json.dumps({"status": "SUCCESS", "conversation_id": session, **fields}))
+    with pytest.raises(driver.ReviewResultError) as failure:
+        driver.extract_result(path, session)
+    assert str(failure.value) == f"Gemini structured output failed review validation: {detail}"
 
 
 @pytest.mark.parametrize(
@@ -423,10 +488,11 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
     session = "12345678-1234-1234-1234-123456789abc"
     valid = {"verdict": "pass", "summary": "Reviewed.", "findings": []}
 
-    def launch(args, *, attempt):
+    def launch(args, *, attempt, session_lock_fd):
         output = Path(args[-1])
         calls.append(output.name)
         assert attempt == len(calls)
+        assert session_lock_fd == held_fd
         if len(calls) == 2 and scenario != "persistent":
             (output / "result.json").write_text(
                 json.dumps({"status": "SUCCESS", "conversation_id": session, "structured_output": valid})
@@ -465,14 +531,18 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
         (output / "result.json").write_text(json.dumps(result))
 
     monkeypatch.setattr(driver, "launch", launch)
-    if scenario == "transient":
-        saved, text = driver.run_review_turn(tmp_path, ["review-session"], "")
-        assert saved == session and json.loads(text) == valid
-    else:
-        with pytest.raises((subprocess.CalledProcessError, driver.ReviewResultError)) as failure:
-            driver.run_review_turn(tmp_path, ["review-session"], "")
-        if exit_code:
-            assert failure.value.returncode == exit_code
+    with driver.review_lock(tmp_path, "pypto-gemini-sessions-42-12") as held_fd:
+        if scenario == "transient":
+            saved, text = driver.run_review_turn(tmp_path, ["review-session"], "", session_lock_fd=held_fd)
+            assert saved == session and json.loads(text) == valid
+        else:
+            with pytest.raises((subprocess.CalledProcessError, driver.ReviewResultError)) as failure:
+                driver.run_review_turn(tmp_path, ["review-session"], "", session_lock_fd=held_fd)
+            if exit_code:
+                assert failure.value.returncode == exit_code
+            if scenario == "invalid_output":
+                assert "field=$.verdict reason=missing_field" in str(failure.value)
+                assert "private diagnostic" not in str(failure.value)
     assert len(calls) == expected_calls
     assert sleeps == ([10] if expected_calls == 2 or scenario == "late_wakeup" else [])
     log = capsys.readouterr().err

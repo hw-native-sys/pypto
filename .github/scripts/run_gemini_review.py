@@ -20,14 +20,15 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cleanup_ai_review_resources import reconcile
+from gemini_review_locks import file_lock, review_lock
 from manage_ai_review_session import manage_session
-from publish_ai_review import GEMINI_MARKER, MAX_BYTES, parse_review, unique_object
+from publish_ai_review import GEMINI_MARKER, MAX_BYTES, ReviewFormatError, parse_review, unique_object
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 POLICY = Path(__file__).resolve().parents[1]
@@ -180,7 +181,13 @@ def report_agy_timing(attempt: int, reported: dict[str, datetime]) -> None:
         return  # Timing is optional and never determines the review result.
 
 
-def launch(arguments: list[str], *, cwd: str | None = None, attempt: int | None = None) -> None:
+def launch(
+    arguments: list[str],
+    *,
+    cwd: str | None = None,
+    attempt: int | None = None,
+    session_lock_fd: int | None = None,
+) -> None:
     """Keep Actions credentials and runner command files out of the host adapter."""
     allowed = (
         "HOME",
@@ -198,6 +205,17 @@ def launch(arguments: list[str], *, cwd: str | None = None, attempt: int | None 
         # Resource ownership labels only, never the Actions command files or credentials.
         for key in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
             env[key] = os.environ[key]
+    pass_fds = ()
+    if session_lock_fd is not None:
+        if arguments[0] != "review-session":
+            raise ValueError("Only review-session accepts an inherited PR lock")
+        arguments = [
+            arguments[0],
+            "--session-lock-fd",
+            str(session_lock_fd),
+            *arguments[1:],
+        ]
+        pass_fds = (session_lock_fd,)
     command = [str(Path.home() / ".local/share/pypto-gemini-review/run"), *arguments]
     started = time.monotonic()
     if attempt is not None:
@@ -205,6 +223,7 @@ def launch(arguments: list[str], *, cwd: str | None = None, attempt: int | None 
     try:
         process = subprocess.Popen(
             command,
+            pass_fds=pass_fds,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -335,13 +354,23 @@ def extract_result(path: Path, previous: str) -> tuple[str, str]:
     if size > MAX_BYTES:
         raise ReviewResultError("Gemini review exceeds the publication limit")
     try:
+        if "structured_output" not in result:
+            raise ReviewFormatError("$", "missing_field", "structured_output object")
         parse_review(text)
+    except ReviewFormatError as error:
+        raise ReviewResultError(f"Gemini structured output failed review validation: {error}") from None
     except (ValueError, TypeError, KeyError, RecursionError):
         raise ReviewResultError("Gemini structured output failed review validation") from None
     return session_id, text
 
 
-def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple[str, str]:
+def run_review_turn(
+    workdir: Path,
+    arguments: list[str],
+    previous: str,
+    *,
+    session_lock_fd: int | None = None,
+) -> tuple[str, str]:
     try:
         latest_start = int(os.environ["GEMINI_JOB_DEADLINE"]) - MIN_CALL_MINUTES * 60
     except (KeyError, ValueError):
@@ -355,7 +384,11 @@ def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple
         results = workdir / f"attempt-{attempt}"
         results.mkdir(mode=0o700)
         try:
-            launch([*arguments, str(workdir / "input"), str(results)], attempt=attempt)
+            launch(
+                [*arguments, str(workdir / "input"), str(results)],
+                attempt=attempt,
+                session_lock_fd=session_lock_fd,
+            )
             return extract_result(results / "result.json", previous)
         except (subprocess.CalledProcessError, ReviewResultError) as error:
             code = error.returncode if isinstance(error, subprocess.CalledProcessError) else 0
@@ -365,7 +398,8 @@ def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple
                 raise
             if time.time() + RETRY_DELAY_SECONDS <= latest_start:
                 print(
-                    f"Retrying a transient Gemini failure in {RETRY_DELAY_SECONDS} seconds", file=sys.stderr
+                    f"Retrying a transient Gemini failure in {RETRY_DELAY_SECONDS} seconds",
+                    file=sys.stderr,
                 )
                 time.sleep(RETRY_DELAY_SECONDS)
                 if time.time() <= latest_start:
@@ -378,7 +412,7 @@ def run_review_turn(workdir: Path, arguments: list[str], previous: str) -> tuple
             raise
 
 
-def review(workdir: Path, model: str, effort: str) -> bool:
+def review(workdir: Path, model: str, effort: str, *, session_lock_fd: int | None = None) -> bool:
     """Resume only this PR and record its ID after a complete schema-valid CLI turn."""
     repo, number, repo_id = (os.environ[k] for k in ("GH_REPO", "PR_NUMBER", "REPOSITORY_ID"))
     base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
@@ -412,7 +446,7 @@ def review(workdir: Path, model: str, effort: str) -> bool:
     ]
     if previous:
         arguments += ["--conversation", previous]
-    session_id, text = run_review_turn(workdir, arguments, previous)
+    session_id, text = run_review_turn(workdir, arguments, previous, session_lock_fd=session_lock_fd)
     (workdir / "response.txt").write_text(text, encoding="utf-8")
     with host_phase("checkpoint write"):
         checkpoint(volume + "-index", session_id)
@@ -431,15 +465,20 @@ def main() -> None:
     args = parser.parse_args()
     os.umask(0o077)
     state = Path.home() / ".local/state/pypto-gemini-review"
-    # Closing/reopening a PR and a review must observe the same volume generation.
-    # The host launcher uses its own OAuth lock for login and credential refresh.
+    # Keep a shared legacy lock so old drivers still exclude these transactions.
+    # New drivers serialize only a single PR, including cleanup and checkpoint writes.
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(state / "ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "r+") as lock:
+    with ExitStack() as locks:
         waiting = time.monotonic()
-        log_phase(f"{args.command} waiting for ci.lock")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        log_phase(f"{args.command} acquired ci.lock after {time.monotonic() - waiting:.1f}s")
+        session_lock_fd = None
+        if args.command == "auth-maintenance":
+            log_phase("auth-maintenance waiting for legacy compatibility lock")
+            locks.enter_context(file_lock(state / "ci.lock", fcntl.LOCK_SH))
+        else:
+            volume = f"pypto-gemini-sessions-{os.environ['REPOSITORY_ID']}-{os.environ['PR_NUMBER']}"
+            log_phase(f"{args.command} waiting for PR session lock")
+            session_lock_fd = locks.enter_context(review_lock(state, volume))
+        log_phase(f"{args.command} acquired transaction lock after {time.monotonic() - waiting:.1f}s")
         if args.command == "cleanup":
             reconcile(os.environ["GH_REPO"], os.environ["REPOSITORY_ID"], provider="gemini")
             print(
@@ -454,7 +493,7 @@ def main() -> None:
         elif args.command == "auth-maintenance":
             with TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP"), prefix="gemini-auth-") as empty:
                 launch(["auth-maintenance", "--model", args.model], cwd=empty)
-        elif review(args.workdir, args.model, args.effort):
+        elif review(args.workdir, args.model, args.effort, session_lock_fd=session_lock_fd):
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
                 outputs.write(f"artifact={args.workdir / 'response.txt'}\ncompleted=true\n")
 

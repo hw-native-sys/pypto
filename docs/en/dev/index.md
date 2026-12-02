@@ -434,7 +434,10 @@ discussion. If the runner loses the volumes, both reviewers can start fresh usin
 When a PR closes, `AI Review Cleanup` deletes each reviewer's
 `pypto-<provider>-sessions-<repository-id>-<pr-number>` volume and its `-index` companion,
 whether merged or unmerged, including draft or
-bot-authored PRs and when reviews are disabled. Cleanup, review and credential maintenance share a separate runner lock for each provider. Before creating or resuming volumes, a trusted host query checks
+bot-authored PRs and when reviews are disabled. Codex uses one runner lock for review, cleanup and
+credential maintenance. Gemini review and cleanup share an exclusive lock per repository ID and PR
+number through the checkpoint update or volume removal. Different PRs can run concurrently.
+Before creating or resuming volumes, a trusted host query checks
 the live PR state/head and its latest close event. Volume labels record that
 close event, so a reopened PR starts fresh and delayed cleanup preserves its
 new session while removing older volumes. A queued review of a closed, draft,
@@ -448,7 +451,7 @@ snapshots, including when the review is cancelled. Session volumes and the share
 egress network/relay are preserved.
 
 Before starting another review, trusted host code reconciles leftover resources
-under the same runner lock. It queries GitHub with **Actions: read** permission
+under the review lock. It queries GitHub with **Actions: read** permission
 and removes resources only when their exact owning attempt is `completed` and
 its repository and workflow identity match. Discovery uses ownership labels only;
 legacy resources without complete labels require a one-time manual cleanup.
@@ -477,11 +480,12 @@ The trusted Gemini driver calls the installed launcher at `~/.local/share/pypto-
 Deploy these commands on the review runner before enabling the workflow:
 
 ```text
-run review-session --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session [--session-lock-fd FD] --model MODEL --effort medium --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
-The workflow selects `gemini-4-neon-high` and high reasoning effort. The launcher runs the pinned
+The review workflow selects `gemini-4-hydrogen-medium` with medium reasoning effort.
+Account maintenance uses the same model ID. The launcher runs the pinned
 image `localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e`
 as the existing non-root account with its Google OAuth snapshot and proxy. It mounts
 `INPUT_DIR/workspace`, `discussion.json`, `schema.json` and `pr.diff` read-only at `/workspace`,
@@ -499,10 +503,18 @@ and opt out of repository-provided instructions, skills and commands. For a save
 the exact UUID. Save native stdout to `RESULTS_DIR/result.json` and keep stderr private. Propagate
 the CLI exit status. The driver validates `SUCCESS`, the conversation ID and `structured_output`
 before uploading the review as `response.txt`.
+If a review field fails validation, the Actions log shows its path within `structured_output`,
+the reason, what the validator expected and the JSON type it received. The diagnostic keeps model
+text and unrecognized field names private.
 The original `run review` remains available for standalone diff reviews. The native response format is described in the [Antigravity CLI headless reference](https://antigravity.google/docs/cli/headless/).
 
+For each call, CI passes the open PR lock to the host launcher using `--session-lock-fd`.
+The launcher verifies the descriptor against the PR's lock file and keeps it on the host.
+The driver also holds `ci.lock` in shared mode for compatibility with older drivers that lock it
+exclusively. The launcher takes its separate OAuth lock while copying credentials for a review.
+
 CI passes `--print-timeout 20m`. The host allows 21 minutes for that call and the job allows
-50 minutes including checkout and the wait for the shared lock. On failure, the driver reads
+50 minutes including checkout and lock acquisition. On failure, the driver reads
 `~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
 and logs the exit status, timeout flag and recognized error codes with their retry flags.
 Each call requires at least 31 minutes left in the job, including 21 minutes for the host and
@@ -510,7 +522,7 @@ Each call requires at least 31 minutes left in the job, including 21 minutes for
 failure, the driver checks the budget before and after a 10-second wait and retries at most once.
 A print timeout ends the review for this run.
 
-The Actions log records when the driver waits for and acquires `ci.lock`, and when each
+The Actions log records when the driver waits for and acquires the PR session lock, and when each
 host launcher call starts and exits. The exit line includes the status and elapsed time.
 The driver also labels resource reconciliation, PR session preparation, checkpoint reads and
 checkpoint writes. A host command failure shows the stage and exit code even if no call directory exists.

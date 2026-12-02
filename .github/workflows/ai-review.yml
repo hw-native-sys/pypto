@@ -611,7 +611,7 @@ jobs:
           BASE_SHA: ${{ needs.prepare.outputs.base }}
           HEAD_SHA: ${{ needs.prepare.outputs.head }}
           REVIEW_DIR: ${{ steps.workspace.outputs.path }}
-        run: python .github/scripts/run_gemini_review.py review --model gemini-4-neon-high --effort high "$REVIEW_DIR"
+        run: python .github/scripts/run_gemini_review.py review --model gemini-4-hydrogen-medium --effort medium "$REVIEW_DIR"
 
       - *upload_first
       - *upload_wait
