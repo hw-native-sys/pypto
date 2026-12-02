@@ -463,7 +463,6 @@ def test_explicit_dbc_yielded_accumulator_remains_defined(planner, trips, stages
     assert "FREE_VAR" not in mlir
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("m,n", [(16, 64), (128, 128)])
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 def test_explicit_dbc_accumulators_remain_separate_in_native_ptoas(tmp_path, m, n, backend_type):
@@ -962,7 +961,6 @@ class TestFixedAddressMultiBuffer:
         assert not _lines(mlir, "pto.alloc_multi_tile"), mlir
         assert _lines(mlir, "pto.alloc_tile"), mlir
 
-    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("software", [False, True], ids=["default", "software"])
     def test_fallback_slot_allocation_keeps_mutable_valid_shape(self, software, tmp_path):
         """A rejected region retains the mutable descriptor of an ordinary allocation."""
@@ -1042,7 +1040,6 @@ class TestFixedAddressMultiBuffer:
         assert "arith.remui" not in reused
         assert "arith.select" in reused
 
-    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("narrowed", ["numerator", "divisor"])
     def test_non_index_slot_arithmetic_keeps_the_ordinary_addressed_path(self, narrowed, tmp_path):
         """An INDEX result does not prove that its operand arithmetic cannot narrow."""
@@ -1353,7 +1350,6 @@ class TestPipelineLowersToARegion:
         assert sum(op.startswith("div") or op == "floordivsi" for op in ops) == (0 if step == 1 else 1), ops
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("program", [RotatingSlot, PipelinedLoad], ids=["declared", "pipeline"])
 def test_corrected_slot_preserves_native_dynamic_events(tmp_path, program):
     """The native consumer retains dynamic addresses and per-slot sync."""
@@ -1411,7 +1407,6 @@ def test_corrected_slot_preserves_native_dynamic_events(tmp_path, program):
         )
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dbc", [False, True], ids=["single-C", "dbC-enabled"])
 @pytest.mark.parametrize("M,N,K", [(48, 416, 96), (512, 32, 96), (48, 416, 160)])
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
@@ -1458,7 +1453,6 @@ def test_int8_auto_tile_k_matches_native_operand_boxing(M, N, K, dbc, backend_ty
     assert output.is_file()
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     "planner,dbc",
     [

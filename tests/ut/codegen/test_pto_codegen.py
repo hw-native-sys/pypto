@@ -1058,7 +1058,6 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     assert "!pto.ptr<f32>" in store_scalar
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
 def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     """Tensor scalar accesses emit the explicit PTOAS pointer offset type."""
@@ -4444,7 +4443,6 @@ def test_pto_codegen_tensor_dim_in_parameter_shape(extent_kind, axis):
     assert len(wrapper_args) == (2 if extent_kind == "constant" else 3)
 
 
-@pytest.mark.ptoas_compile
 def test_tensor_dim_unsigned_constant_extent_ptoas(tmp_path):
     """Unsigned constant extents must become INDEX without an invalid cast."""
     span = ir.Span.unknown()

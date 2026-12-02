@@ -71,11 +71,11 @@ This also applies to short pipelines containing only preload and drain phases.
 
 The PTOAS contracts in `tests/ut/codegen/test_software_pipeline_codegen.py` use
 the existing CPU compilation-regression step:
-`pytest tests/ut/ --require-ptoas -m ptoas_compile`.
+`pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile`.
 This step uses the pinned assembler without requiring a device runtime, CANN or
-an NPU. Ordinary CI excludes these marked contracts using `-m "not ptoas_compile"`;
-unfiltered local unit runs can still skip them when PTOAS is unavailable.
-`--require-ptoas` makes a missing or incompatible assembler fail CI.
+an NPU. Ordinary CI excludes these marked Codegen contracts with
+`--exclude-codegen-ptoas`; unfiltered local unit runs may skip them when PTOAS is
+unavailable. `--require-ptoas` makes a missing or incompatible assembler fail CI.
 
 For a single local stream with `S` slots, the prefetch distance is `P = S - 1`:
 

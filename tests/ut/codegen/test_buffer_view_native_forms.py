@@ -52,7 +52,6 @@ def _view_program(arch: str, addressed: bool, dtype: str, byte_offset: int) -> s
 """
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("arch", ["a2", "a5"])
 @pytest.mark.parametrize("addressed", [False, True], ids=["level2", "level3"])
 @pytest.mark.parametrize("dtype", ["f16", "bf16", "f32", "i32", "i16"])

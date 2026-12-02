@@ -75,7 +75,6 @@ def _program(addressed: bool, byte_offset: int) -> ir.Program:
     return ir.Program([function], "BufferViews", _SPAN)
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("addressed", [False, True])
 @pytest.mark.parametrize("byte_offset", [0, 64])
@@ -113,7 +112,6 @@ def test_buffer_views_round_trip_and_emit_one_native_operation_per_call(
     assert "TMOV(" not in cpp and "TEXTRACT(" not in cpp
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_narrowed_static_subview_emits_native_valid_extents(tmp_path: Path, ascend_backend: BackendType):
     root_type = ir.BufferType([8, 32], DataType.FP32, ir.MemorySpace.Vec)

@@ -23,7 +23,7 @@ from pypto.pypto_core import codegen
 
 pytestmark = pytest.mark.usefixtures("ascend_backend")
 _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
-_NATIVE_PLANNER_GROUPS = (
+_PLANNER_GROUPS = (
     pytest.param((passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP), id="addressed"),
     pytest.param((passes.MemoryPlanner.PTOAS,), id="ptoas"),
 )
@@ -52,23 +52,6 @@ def _roundtrip(lowered):
     return restored
 
 
-@pytest.fixture(scope="module")
-def compute_mlir_cache():
-    """Reuse only immutable MLIR for matching pure and native cases in one worker."""
-    return {}
-
-
-def _cached_emit(cache, key, planner, lower):
-    if key not in cache:
-        cache[key] = _emit(lower(), planner)
-    return cache[key]
-
-
-def _require_native():
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-
-
 def _assemble_distinct(tmp_path, artifacts, *, arch="a2"):
     """Assemble each distinct source and flag set, not each planner name.
 
@@ -76,6 +59,8 @@ def _assemble_distinct(tmp_path, artifacts, *, arch="a2"):
     Lower under *both* planners; if their bytes differ, exercise both assembler
     paths. PTOAS-managed allocation has a distinct compilation level.
     """
+    if find_ptoas_binary() is None:
+        return
     outputs = {}
     for index, (planner, enabled, text) in enumerate(artifacts):
         level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
@@ -109,62 +94,46 @@ class RowCompute:
 """)
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _PLANNER_GROUPS)
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 @pytest.mark.parametrize("reduction,broadcast", _ROWS)
-def test_default_row_compute_matches_tile_and_buffer(
-    planner, valid, reduction, broadcast, compute_mlir_cache
-):
-    source = torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02 + 0.99
-    rows, cols = valid
-    active = source[:rows, :cols]
-    column = {"min": torch.amin, "prod": torch.prod, "sum": torch.sum, "max": torch.amax}[reduction](
-        active, dim=-1, keepdim=True
-    )
-    expected = torch.full((32, 64), -777.0)
-    expected[:rows, :cols] = {"add": torch.add, "mul": torch.mul, "max": torch.maximum, "min": torch.minimum}[
-        broadcast
-    ](active, column)
-    expected[16 : 16 + rows, :cols] = active
-    for enabled in (False, True):
-        lowered = _lower(_row_program(reduction, broadcast, valid), planner, enabled)
-        kernel = lowered.get_function("kernel")
-        assert kernel is not None
-        assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
-        restored = _roundtrip(lowered)
-        # Legacy Torch arithmetic drops Tile valid metadata and reduces padded
-        # cells. Partial Tile behavior is checked by native/device tests; Buffer
-        # replay carries explicit valid descriptors and must preserve sentinels.
-        if enabled or valid == (16, 64):
-            namespace = {}
-            exec(torch_codegen(restored), namespace)  # noqa: S102
-            output = torch.full_like(expected, -777.0)
-            namespace["kernel"](source, output)
-            torch.testing.assert_close(output, expected)
-        # The second store observes the old input after scratch and destination
-        # writes, while sentinel cells expose any enlarged valid rectangle.
-        key = ("row", planner, valid, reduction, broadcast, enabled)
-        text = _cached_emit(compute_mlir_cache, key, planner, lambda: restored)
-        assert text.count(f"pto.trow{reduction} ins(") == 1
-        assert text.count(f"pto.trowexpand{broadcast} ins(") == 1
-
-
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
-@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
-@pytest.mark.parametrize("reduction,broadcast", _ROWS)
-def test_native_row_compute(tmp_path, planners, valid, reduction, broadcast, compute_mlir_cache):
-    _require_native()
+def test_default_row_compute_matches_tile_and_buffer(tmp_path, planners, valid, reduction, broadcast):
     artifacts = []
     for planner in planners:
+        source = torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02 + 0.99
+        rows, cols = valid
+        active = source[:rows, :cols]
+        column = {"min": torch.amin, "prod": torch.prod, "sum": torch.sum, "max": torch.amax}[reduction](
+            active, dim=-1, keepdim=True
+        )
+        expected = torch.full((32, 64), -777.0)
+        expected[:rows, :cols] = {
+            "add": torch.add,
+            "mul": torch.mul,
+            "max": torch.maximum,
+            "min": torch.minimum,
+        }[broadcast](active, column)
+        expected[16 : 16 + rows, :cols] = active
         for enabled in (False, True):
-            key = ("row", planner, valid, reduction, broadcast, enabled)
-            text = _cached_emit(
-                compute_mlir_cache,
-                key,
-                planner,
-                lambda: _roundtrip(_lower(_row_program(reduction, broadcast, valid), planner, enabled)),
-            )
+            lowered = _lower(_row_program(reduction, broadcast, valid), planner, enabled)
+            kernel = lowered.get_function("kernel")
+            assert kernel is not None
+            assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
+            restored = _roundtrip(lowered)
+            # Legacy Torch arithmetic drops Tile valid metadata and reduces padded
+            # cells. Partial Tile behavior is checked by native/device tests; Buffer
+            # replay carries explicit valid descriptors and must preserve sentinels.
+            if enabled or valid == (16, 64):
+                namespace = {}
+                exec(torch_codegen(restored), namespace)  # noqa: S102
+                output = torch.full_like(expected, -777.0)
+                namespace["kernel"](source, output)
+                torch.testing.assert_close(output, expected)
+            # The second store observes the old input after scratch and destination
+            # writes, while sentinel cells expose any enlarged valid rectangle.
+            text = _emit(restored, planner)
+            assert text.count(f"pto.trow{reduction} ins(") == 1
+            assert text.count(f"pto.trowexpand{broadcast} ins(") == 1
             artifacts.append((planner, enabled, text))
     _assemble_distinct(tmp_path, artifacts)
 
@@ -212,69 +181,50 @@ class ColumnCompute:
 """)
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _PLANNER_GROUPS)
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
 @pytest.mark.parametrize("reduction,broadcast", _COLUMNS)
 @pytest.mark.parametrize("preserve", [False, True])
 def test_default_column_compute_matches_tile_and_buffer(
-    planner, valid, reduction, broadcast, preserve, compute_mlir_cache
+    tmp_path, planners, valid, reduction, broadcast, preserve
 ):
-    source = torch.rand((16, 64), generator=torch.Generator().manual_seed(29)) * 0.02 + 0.99
-    rows, cols = valid
-    active = source[:rows, :cols]
-    row = {"min": torch.amin, "prod": torch.prod, "sum": torch.sum, "max": torch.amax}[reduction](
-        active, dim=0, keepdim=True
-    )
-    expected = torch.full((32, 64), -777.0)
-    expected[:rows, :cols] = {
-        "add": torch.add,
-        "sub": torch.sub,
-        "mul": torch.mul,
-        "div": torch.div,
-        "max": torch.maximum,
-        "min": torch.minimum,
-    }[broadcast](active, row)
-    if preserve:
-        expected[16 : 16 + rows, :cols] = active
-    for enabled in (False, True):
-        lowered = _lower(_column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled)
-        kernel = lowered.get_function("kernel")
-        assert kernel is not None and (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
-        restored = _roundtrip(lowered)
-        # Buffer replay tracks valid rectangles. Legacy Tile replay does not;
-        # partial Tile inputs are checked through native compilation and devices.
-        if enabled or valid == (16, 64):
-            namespace = {}
-            exec(torch_codegen(restored), namespace)  # noqa: S102
-            output = torch.full_like(expected, -777.0)
-            namespace["kernel"](source, output)
-            torch.testing.assert_close(output, expected)
-        key = ("column", planner, valid, reduction, broadcast, preserve, enabled)
-        text = _cached_emit(compute_mlir_cache, key, planner, lambda: restored)
-        assert text.count(f"pto.tcol{reduction} ins(") == 1
-        assert text.count(f"pto.tcolexpand{broadcast} ins(") == 1
-
-
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
-@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
-@pytest.mark.parametrize("reduction,broadcast", _COLUMNS)
-@pytest.mark.parametrize("preserve", [False, True])
-def test_native_column_compute(tmp_path, planners, valid, reduction, broadcast, preserve, compute_mlir_cache):
-    """Native placement differs when the isolated source is live or dead."""
-    _require_native()
     artifacts = []
     for planner in planners:
+        source = torch.rand((16, 64), generator=torch.Generator().manual_seed(29)) * 0.02 + 0.99
+        rows, cols = valid
+        active = source[:rows, :cols]
+        row = {"min": torch.amin, "prod": torch.prod, "sum": torch.sum, "max": torch.amax}[reduction](
+            active, dim=0, keepdim=True
+        )
+        expected = torch.full((32, 64), -777.0)
+        expected[:rows, :cols] = {
+            "add": torch.add,
+            "sub": torch.sub,
+            "mul": torch.mul,
+            "div": torch.div,
+            "max": torch.maximum,
+            "min": torch.minimum,
+        }[broadcast](active, row)
+        if preserve:
+            expected[16 : 16 + rows, :cols] = active
         for enabled in (False, True):
-            key = ("column", planner, valid, reduction, broadcast, preserve, enabled)
-            text = _cached_emit(
-                compute_mlir_cache,
-                key,
-                planner,
-                lambda: _roundtrip(
-                    _lower(_column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled)
-                ),
+            lowered = _lower(
+                _column_program(reduction, broadcast, valid, preserve=preserve), planner, enabled
             )
+            kernel = lowered.get_function("kernel")
+            assert kernel is not None and (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
+            restored = _roundtrip(lowered)
+            # Buffer replay tracks valid rectangles. Legacy Tile replay does not;
+            # partial Tile inputs are checked through native compilation and devices.
+            if enabled or valid == (16, 64):
+                namespace = {}
+                exec(torch_codegen(restored), namespace)  # noqa: S102
+                output = torch.full_like(expected, -777.0)
+                namespace["kernel"](source, output)
+                torch.testing.assert_close(output, expected)
+            text = _emit(restored, planner)
+            assert text.count(f"pto.tcol{reduction} ins(") == 1
+            assert text.count(f"pto.tcolexpand{broadcast} ins(") == 1
             artifacts.append((planner, enabled, text))
     _assemble_distinct(tmp_path, artifacts)
 
@@ -311,46 +261,30 @@ class TransposeCompute:
 """)
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _PLANNER_GROUPS)
 @pytest.mark.parametrize("shape", [(16, 32), (32, 64), (24, 40)])
-def test_default_transpose_reuses_planned_scratch_and_preserves_input(planner, shape, compute_mlir_cache):
-    source = torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape)
-    for enabled in (False, True):
-        lowered = _lower(_transpose_program(shape), planner, enabled)
-        kernel = lowered.get_function("kernel")
-        assert kernel is not None
-        assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
-        restored = _roundtrip(lowered)
-        namespace = {}
-        exec(torch_codegen(restored), namespace)  # noqa: S102
-        output, old = torch.zeros_like(source.T), torch.zeros_like(source)
-        namespace["kernel"](source, output, old)
-        torch.testing.assert_close(output, source.T)
-        torch.testing.assert_close(old, source)
-        key = ("transpose", planner, shape, enabled)
-        text = _cached_emit(compute_mlir_cache, key, planner, lambda: restored)
-        assert text.count("pto.ttrans ins(") == 1
-        if enabled:
-            printed = ir.python_print(restored)
-            assert "buffer.transpose(" in printed
-            assert "tile.transpose(" not in printed
-
-
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
-@pytest.mark.parametrize("shape", [(16, 32), (32, 64), (24, 40)])
-def test_native_transpose_compute(tmp_path, planners, shape, compute_mlir_cache):
-    _require_native()
+def test_default_transpose_reuses_planned_scratch_and_preserves_input(tmp_path, planners, shape):
     artifacts = []
     for planner in planners:
+        source = torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape)
         for enabled in (False, True):
-            key = ("transpose", planner, shape, enabled)
-            text = _cached_emit(
-                compute_mlir_cache,
-                key,
-                planner,
-                lambda: _roundtrip(_lower(_transpose_program(shape), planner, enabled)),
-            )
+            lowered = _lower(_transpose_program(shape), planner, enabled)
+            kernel = lowered.get_function("kernel")
+            assert kernel is not None
+            assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == enabled
+            restored = _roundtrip(lowered)
+            namespace = {}
+            exec(torch_codegen(restored), namespace)  # noqa: S102
+            output, old = torch.zeros_like(source.T), torch.zeros_like(source)
+            namespace["kernel"](source, output, old)
+            torch.testing.assert_close(output, source.T)
+            torch.testing.assert_close(old, source)
+            text = _emit(restored, planner)
+            assert text.count("pto.ttrans ins(") == 1
+            if enabled:
+                printed = ir.python_print(restored)
+                assert "buffer.transpose(" in printed
+                assert "tile.transpose(" not in printed
             artifacts.append((planner, enabled, text))
     _assemble_distinct(tmp_path, artifacts)
 
@@ -382,47 +316,28 @@ def _explicit_buffer(program, planner):
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _PLANNER_GROUPS)
 @pytest.mark.parametrize("kind,operation", _A5_COMPUTE)
-def test_explicit_a5_compute_keeps_default_boundary(
-    ascend_backend, planner, kind, operation, compute_mlir_cache
-):
-    assert ascend_backend == BackendType.Ascend950
-    program = _a5_compute_program(kind, operation)
-    kernel = _lower(program, planner, True).get_function("kernel")
-    assert kernel is not None and kernel.ir_stage != ir.FunctionIRStage.Buffer
-    # Explicit recipes are available without enabling default A5 selection
-    # before that platform's device rollout is complete.
-    lowered = _explicit_buffer(program, planner)
-    kernel = lowered.get_function("kernel")
-    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
-    key = ("a5", kind, operation, planner)
-    text = _cached_emit(compute_mlir_cache, key, planner, lambda: lowered)
-    if kind == "transpose":
-        assert text.count("pto.ttrans ins(") == 1
-    else:
-        reduction, broadcast = operation
-        prefix = "row" if kind == "row" else "col"
-        assert text.count(f"pto.t{prefix}{reduction} ins(") == 1
-        assert text.count(f"pto.t{prefix}expand{broadcast} ins(") == 1
-
-
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-@pytest.mark.parametrize("kind,operation", _A5_COMPUTE)
-@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
-def test_native_explicit_a5_compute(tmp_path, ascend_backend, kind, operation, planners, compute_mlir_cache):
-    _require_native()
-    assert ascend_backend == BackendType.Ascend950
+def test_explicit_a5_compute_keeps_default_boundary(tmp_path, ascend_backend, planners, kind, operation):
     artifacts = []
     for planner in planners:
-        key = ("a5", kind, operation, planner)
-        text = _cached_emit(
-            compute_mlir_cache,
-            key,
-            planner,
-            lambda: _explicit_buffer(_a5_compute_program(kind, operation), planner),
-        )
+        assert ascend_backend == BackendType.Ascend950
+        program = _a5_compute_program(kind, operation)
+        kernel = _lower(program, planner, True).get_function("kernel")
+        assert kernel is not None and kernel.ir_stage != ir.FunctionIRStage.Buffer
+        # Explicit recipes are available without enabling default A5 selection
+        # before that platform's device rollout is complete.
+        lowered = _explicit_buffer(program, planner)
+        kernel = lowered.get_function("kernel")
+        assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+        text = _emit(lowered, planner)
+        if kind == "transpose":
+            assert text.count("pto.ttrans ins(") == 1
+        else:
+            reduction, broadcast = operation
+            prefix = "row" if kind == "row" else "col"
+            assert text.count(f"pto.t{prefix}{reduction} ins(") == 1
+            assert text.count(f"pto.t{prefix}expand{broadcast} ins(") == 1
         artifacts.append((planner, True, text))
     _assemble_distinct(tmp_path, artifacts, arch="a5")
 
@@ -441,49 +356,30 @@ class ColumnReduction:
 """)
 
 
-@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("planners", _PLANNER_GROUPS)
 @pytest.mark.parametrize("reduction", ["sum", "max", "min", "prod"])
 @pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
-def test_column_reduction_dead_source_uses_disjoint_destination(
-    planner, reduction, valid, compute_mlir_cache
-):
+def test_column_reduction_dead_source_uses_disjoint_destination(tmp_path, planners, reduction, valid):
     # With no later source use, an unconstrained planner could reuse a prefix of
     # its allocation. Buffer requires disjoint reduction storage before lowering.
-    lowered = _lower(_column_reduction_program(reduction, valid), planner, True)
-    kernel = lowered.get_function("kernel")
-    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
-    rows, cols = valid
-    source = torch.rand((16, 64), generator=torch.Generator().manual_seed(30)) * 0.02 + 0.99
-    output = torch.full((1, 64), -777.0)
-    expected = output.clone()
-    expected[:, :cols] = {"sum": torch.sum, "max": torch.amax, "min": torch.amin, "prod": torch.prod}[
-        reduction
-    ](source[:rows, :cols], dim=0, keepdim=True)
-    namespace = {}
-    exec(torch_codegen(lowered), namespace)  # noqa: S102
-    namespace["kernel"](source, output)
-    torch.testing.assert_close(output, expected)
-    key = ("dead-source", reduction, valid, planner)
-    text = _cached_emit(compute_mlir_cache, key, planner, lambda: lowered)
-    assert text.count(f"pto.tcol{reduction} ins(") == 1
-
-
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planners", _NATIVE_PLANNER_GROUPS)
-@pytest.mark.parametrize("reduction", ["sum", "max", "min", "prod"])
-@pytest.mark.parametrize("valid", [(16, 64), (13, 57)])
-def test_native_column_reduction_dead_source(tmp_path, reduction, valid, planners, compute_mlir_cache):
-    """Cover the reduction-only allocation path not exercised by the live-source ST."""
-    _require_native()
     artifacts = []
     for planner in planners:
-        key = ("dead-source", reduction, valid, planner)
-        text = _cached_emit(
-            compute_mlir_cache,
-            key,
-            planner,
-            lambda: _lower(_column_reduction_program(reduction, valid), planner, True),
-        )
+        lowered = _lower(_column_reduction_program(reduction, valid), planner, True)
+        kernel = lowered.get_function("kernel")
+        assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
+        rows, cols = valid
+        source = torch.rand((16, 64), generator=torch.Generator().manual_seed(30)) * 0.02 + 0.99
+        output = torch.full((1, 64), -777.0)
+        expected = output.clone()
+        expected[:, :cols] = {"sum": torch.sum, "max": torch.amax, "min": torch.amin, "prod": torch.prod}[
+            reduction
+        ](source[:rows, :cols], dim=0, keepdim=True)
+        namespace = {}
+        exec(torch_codegen(lowered), namespace)  # noqa: S102
+        namespace["kernel"](source, output)
+        torch.testing.assert_close(output, expected)
+        text = _emit(lowered, planner)
+        assert text.count(f"pto.tcol{reduction} ins(") == 1
         artifacts.append((planner, True, text))
     _assemble_distinct(tmp_path, artifacts)
 

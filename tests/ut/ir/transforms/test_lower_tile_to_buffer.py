@@ -16,6 +16,7 @@ import pytest
 from buffer_pipeline_utils import buffer_recipe_pipeline
 from pypto import DataType, ir, passes
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.instruments import make_roundtrip_instrument
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -112,18 +113,12 @@ def _assert_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(resu
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(
-    tmp_path, planner, native_ptoas
-):
-    original = ir.serialize(StraightLine) if not native_ptoas else None
+def test_lowered_public_program_emits_native_ops_without_codegen_storage_recovery(tmp_path, planner):
+    original = ir.serialize(StraightLine)
     result, names = _lower(planner)
-    if not native_ptoas:
-        assert original is not None
-        immutable = ir.serialize(result)
-        _assert_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(
-            result, names, planner, original
-        )
-        assert ir.serialize(result) == immutable
+    immutable = ir.serialize(result)
+    _assert_all_planners_end_in_buffer_ir_with_explicit_allocation_operands(result, names, planner, original)
+    assert ir.serialize(result) == immutable
     calls = _BufferCalls(result)
     text = codegen.PTOCodegen().generate(result, emit_tile_addr=False, emit_source_loc=False)
     assert text.count(" = pto.alloc_tile ") == len(calls.allocations)
@@ -132,7 +127,7 @@ def test_lowered_public_program_emits_native_ops_without_codegen_storage_recover
     assert text.count("pto.tadd ins(") == 1
     assert text.count("pto.tmul ins(") == 1
     assert (" addr = " in text) == (planner != passes.MemoryPlanner.PTOAS)
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source = tmp_path / "lowered.pto"
         output = tmp_path / "lowered.cpp"
         source.write_text(text)
@@ -277,18 +272,14 @@ def _assert_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("program", [MixedBranch, NestedBranch], ids=["mixed", "nested"])
-def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(
-    tmp_path, planner, program, native_ptoas
-):
-    before = ir.serialize(program) if not native_ptoas else None
+def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(tmp_path, planner, program):
+    before = ir.serialize(program)
     result, _ = _lower(planner, program=program)
-    if not native_ptoas:
-        assert before is not None
-        immutable = ir.serialize(result)
-        _assert_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(
-            result, planner, program, before
-        )
-        assert ir.serialize(result) == immutable
+    immutable = ir.serialize(result)
+    _assert_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(
+        result, planner, program, before
+    )
+    assert ir.serialize(result) == immutable
     calls = _BufferCalls(result)
     counts = Counter(call.op.name for call in calls.calls)
     text = codegen.PTOCodegen().generate(result, emit_source_loc=False)
@@ -296,7 +287,7 @@ def test_public_branch_program_compiles_with_one_native_op_per_buffer_write(
     assert text.count(" = pto.alloc_tile ") == len(calls.allocations)
     assert text.count("pto.tmov ins(") == counts[ir.get_op("buffer.copy").name]
     assert text.count("pto.tstore ins(") == counts[ir.get_op("buffer.store").name]
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source, output = tmp_path / "branches.pto", tmp_path / "branches.cpp"
         source.write_text(text)
         level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
@@ -429,7 +420,7 @@ class _Loops:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("kind", ["for", "while", "nested"])
-def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, planner, kind, native_ptoas):
+def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, planner, kind):
     program = NestedLoops if kind == "nested" else _loop_program(kind == "while")
     original = ir.serialize(program)
     result, _ = _lower(planner, program=program)
@@ -462,7 +453,7 @@ def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, plann
         # Both scalar results are consumed as store offsets after the loop.
         assert counts[ir.get_op("buffer.store").name] == 3
         assert counts[ir.get_op("buffer.copy").name] >= 2
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source, output = tmp_path / "loops.pto", tmp_path / "loops.cpp"
         source.write_text(text)
         level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
@@ -539,7 +530,7 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     + [("BF16", "bf16", "transfer")],
 )
 def test_typed_transfers_and_arithmetic_keep_physical_storage(
-    tmp_path, ascend_backend, planner, dtype_name, mlir_type, operation, native_ptoas
+    tmp_path, ascend_backend, planner, dtype_name, mlir_type, operation
 ):
     valid = [13, 24] if operation == "transfer" else [16, 32]
     computation = "result = lhs" if operation == "transfer" else f"result = pl.{operation}(lhs, lhs)"
@@ -595,7 +586,7 @@ class TypedTransfers:
     if operation != "transfer":
         assert text.count(f"pto.t{operation} ins(") == 1
     assert (" addr = " in text) == (planner != passes.MemoryPlanner.PTOAS)
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source, output = tmp_path / "typed.pto", tmp_path / "typed.cpp"
         source.write_text(text)
         arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
@@ -724,9 +715,7 @@ def test_selected_kernel_failure_is_not_retried_as_tile():
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_default_rollout_selects_expected_stage_on_each_backend(
-    tmp_path, ascend_backend, planner, native_ptoas
-):
+def test_default_rollout_selects_expected_stage_on_each_backend(tmp_path, ascend_backend, planner):
     with passes.PassContext([], memory_planner=planner):
         result = PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
     function = result.get_function("kernel")
@@ -737,7 +726,7 @@ def test_default_rollout_selects_expected_stage_on_each_backend(
     )
     assert function is not None and function.ir_stage == expected
     assert function.attrs["buffer_ir_selected"] == (ascend_backend == BackendType.Ascend910)
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source, output = tmp_path / "default.pto", tmp_path / "default.cpp"
         source.write_text(
             codegen.PTOCodegen().generate(result, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
@@ -862,7 +851,7 @@ def test_call_attributes_outside_lowering_contract_keep_whole_kernel_on_tile(pla
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
-def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner, native_ptoas):
+def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
     @pl.program
     class AssembleOutput:
         @pl.function(type=pl.FunctionType.InCore)
@@ -900,7 +889,7 @@ def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner, n
     single = ir.Program([function], "Compute", function.span)
     text = codegen.PTOCodegen().generate(single, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
     assert "pto.tload" in text and "pto.tstore" in text
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         source, output = tmp_path / "assemble.pto", tmp_path / "assemble.cpp"
         source.write_text(text)
         level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"

@@ -454,7 +454,6 @@ def test_signed_vf_adapter_compiles_with_ptoas(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("bins", [128, 256])
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("reverse_captures", [False, True])
