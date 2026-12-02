@@ -3965,6 +3965,42 @@ class TestFixpipeEpilogueCodegen:
             assert "pre_quant %arg0 : i64" in mlir
         assert ("arith.ori" in mlir) == (dtype == "FP32")
 
+    @pytest.mark.parametrize(
+        ("width", "offset", "accepted"),
+        [
+            (65568, "65536", False),
+            (65568, "col", False),
+            (65568, "65504", True),
+            (65568, "pl.const(65504, pl.UINT64)", True),
+            (65568, "(col % 2048) * 32", True),
+            (65536, "col", True),
+        ],
+    )
+    def test_scaled_assemble_offset_fits_native_tinsert(self, width, offset, accepted):
+        # A single-row NZ Mat can fit in L1 even when its column coordinate
+        # exceeds uint16. Prior EmitC truncated 65536 to zero on the device.
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[1, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               col: pl.Scalar[pl.INDEX]):
+        lhs = pl.tile.load(a, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(lhs, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
+        target: pl.Tile[[1, {width}], pl.INT8, pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)
+                        ] = pl.tile.create([1, {width}], pl.INT8, target_memory=pl.Mem.Mat)
+        target = pl.tile.assemble(target, acc, [0, {offset}], pre_quant=1.0)
+""")
+        if accepted:
+            assert "pto.tinsert" in self._generate_mlir_all_incore(
+                program, backend_type=BackendType.Ascend950
+            )
+        else:
+            with pytest.raises(ValueError, match="TINSERT offset 1 to fit uint16"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+
     def test_scaled_assemble_rejects_an_unaligned_nz_window(self):
         @pl.program
         class Prog:

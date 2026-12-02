@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -71,6 +72,21 @@ using pto_ops_detail::InferSubviewTileTypeComponents;
 using pto_ops_detail::MakePartitionTensorViewType;
 using pto_ops_detail::mask_patterns;
 using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
+
+static bool FitsFixpipeInsertOffset(const ExprPtr& offset, const ExprPtr& target_extent,
+                                    const ExprPtr& source_extent) {
+  constexpr int64_t kMaxOffset = std::numeric_limits<uint16_t>::max();
+  if (const auto value = As<ir::ConstInt>(offset)) {
+    return value->value_ >= 0 && value->value_ <= kMaxOffset;
+  }
+  // Usually every in-bounds window fits the native field, even for a runtime
+  // offset. A single-row NZ Mat can be wide enough to require a separate proof.
+  const auto target = As<ir::ConstInt>(target_extent);
+  const auto source = As<ir::ConstInt>(source_extent);
+  if (target && source && target->value_ - source->value_ <= kMaxOffset) return true;
+  const auto limit = std::make_shared<ir::ConstInt>(kMaxOffset, ir::GetScalarDtype(offset), offset->span_);
+  return ir::ProveValidExtentLessEqual(offset, limit) == ir::ProofResult::kTrue;
+}
 
 // Helper function for tile.assemble → pto.tinsert or pto.subview + pto.tmov.
 // Writes source tile into target tile at a given row/col offset.  Lowering:
@@ -294,6 +310,14 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
         << "tile.assemble with pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
+    // PTOAS narrows both offsets to uint16_t in EmitC.
+    for (size_t axis = 0; axis < 2; ++axis) {
+      CHECK_SPAN(FitsFixpipeInsertOffset(offset_tuple->elements_[axis], target_tile_type->shape_[axis],
+                                         source_tile_type->shape_[axis]),
+                 op->span_)
+          << "tile.assemble with pre_quant requires TINSERT offset " << axis
+          << " to fit uint16 (at most 65535); bound the offset or use a smaller Mat window";
+    }
     const int64_t block_cols = result_tile_type->dtype_.GetBit() == 8 ? 32 : 16;
     const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     CHECK_SPAN(ir::AreExprsEqual(source_tile_type->shape_[0], source_view.valid_shape[0]) && valid_cols &&

@@ -349,6 +349,8 @@ def assemble(
             accumulators can also write BF16. Use a noncompact 512-byte NZ Mat
             target and fully valid Acc rows. The valid source width and destination
             column offset must span whole 32-byte blocks of the destination dtype.
+            Both coordinates must fit uint16. For a large Mat whose legal insertion
+            windows can exceed 65535, the compiler must prove the offset bound.
 
             An FP32 scalar supplies a runtime multiplier. An INT64 or UINT64
             scalar supplies the packed FIXPIPE word, including its sign flag.

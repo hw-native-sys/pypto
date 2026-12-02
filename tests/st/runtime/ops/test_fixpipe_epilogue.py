@@ -602,5 +602,64 @@ def test_constant_scaled_assemble(case_run):
     case_run.assert_passed()
 
 
+@pl.jit
+def _wide_mat_assemble(
+    x: pl.Tensor[[1, 512], pl.INT8],
+    right: pl.Tensor[[512, 32], pl.INT8],
+    eye: pl.Tensor[[32, 32], pl.INT8],
+    blank: pl.Tensor[[2064, 32], pl.INT8],
+    out: pl.Out[pl.Tensor[[16, 32], pl.INT32]],
+    raw: pl.Out[pl.Tensor[[1, 32], pl.INT32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [1, 512], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(right, [0, 0], [512, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+        pl.tile.store(acc, [0, 0], raw)
+        panel = pl.tile.load(blank, [0, 0], [2064, 32], target_memory=pl.Mem.Mat)
+        mat: pl.Tile[
+            [1, 66048],
+            pl.INT8,
+            pl.Mem.Mat,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+        ] = pl.tile.reshape(panel, [1, 66048])
+        mat = pl.tile.assemble(mat, acc, [0, 65504], pre_quant=0.125)
+        # One C0 block per row gives the reshaped NZ descriptor the same byte order.
+        # Its row 2047 starts at byte 65504. Extract its last 16-row cube block.
+        matrix = pl.tile.reshape(mat, [2064, 32])
+        block = pl.tile.extract(matrix, 2032, 0, [16, 32], target_memory=pl.Mem.Left)
+        eye_mat = pl.tile.load(eye, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        observed = pl.tile.matmul(block, pl.tile.move(eye_mat, pl.Mem.Right))
+        pl.tile.store(observed, [0, 0], out)
+    return out, raw
+
+
+def _wide_insert_golden(inputs):
+    raw = inputs["x"].int() @ inputs["right"].int()
+    panel = inputs["blank"][2032:2048].int().clone()
+    panel[-1] = raw[0] // 8
+    return {"out": panel, "raw": raw}
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(
+    st.case(
+        _wide_mat_assemble,
+        torch.ones(1, 512, dtype=torch.int8),
+        (torch.arange(32) < 16).to(torch.int8).repeat(512, 1),
+        torch.eye(32).to(torch.int8),
+        torch.ones(2064, 32, dtype=torch.int8),
+        torch.zeros(16, 32, dtype=torch.int32),
+        torch.zeros(1, 32, dtype=torch.int32),
+        name="last_uint16_nz_byte_block",
+        golden=_wide_insert_golden,
+        atol=0,
+        rtol=0,
+    ),
+)
+def test_assemble_last_uint16_nz_byte_block(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
