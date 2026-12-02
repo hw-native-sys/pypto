@@ -111,8 +111,9 @@ PropertyVerifierPtr CreateAccToGmStoreValidPropertyVerifier();
  * @brief Factory for the Acc->Mat FIXPIPE-epilogue property verifier
  *
  * Checks that every ``tile.assemble`` carrying ``pre_quant`` / ``pre_relu`` is
- * an Acc-to-Mat writeback whose dtype pair the backend's fix-pipe supports. The
- * Acc->GM half of the same contract is ``AccToGmStoreValid``.
+ * an Acc-to-Mat writeback whose dtype pair the backend's fix-pipe supports, and
+ * that a per-column ``tile.move`` has Scaling memory on the target. The Acc->GM
+ * half of the same contract is ``AccToGmStoreValid``.
  *
  * @return Shared pointer to FixpipeEpilogueValid PropertyVerifier
  */

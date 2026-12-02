@@ -64,6 +64,18 @@ def _validate_reference_type(typ: _ir.Type) -> None:
         _validate_reference_type(typ.element_type)
 
 
+def _validate_reference_call(op: _ir.Call) -> None:
+    _validate_reference_type(op.type)
+    op_name = op.op.name
+    args = op.args
+    # A vector FIXPIPE epilogue uses packed control words. Ordinary move
+    # and store handlers would silently discard the per-channel conversion.
+    if (len(args) == 2 and op_name == _ir.get_op("tile.move").name) or (
+        len(args) == 4 and op_name == _ir.get_op("tile.store").name and isinstance(args[3].type, _ir.TileType)
+    ):
+        raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
+
+
 # ---------------------------------------------------------------------------
 # Comparison type int -> Python operator
 # ---------------------------------------------------------------------------
@@ -2030,7 +2042,7 @@ class TorchCodegen(_ir.IRVisitor):
         return f"({rows}, {cols})"
 
     def visit_call(self, op: _ir.Call) -> None:
-        _validate_reference_type(op.type)
+        _validate_reference_call(op)
         op_name = op.op.name
         handler = _OP_MAP.get(op_name)
 

@@ -318,9 +318,10 @@ def store(
             destination clamp, which is what lets an INT32 accumulator reach an
             FP16 or INT8 tensor without a vector round-trip. ``None`` (default)
             emits no scale at all — distinct from ``1.0``, which still selects
-            the quantizing instruction form.
-        pre_relu: Apply ReLU inside the same writeback, *after* ``pre_quant`` and
-            the clamp — it reproduces ``maximum(tile * pre_quant, 0)``.
+            the quantizing instruction form. On A5 a packed INT64/UINT64 scale
+            tile in ``MemorySpace.Scaling`` supplies per-column parameters for
+            a rank-2 ND destination.
+        pre_relu: Apply ReLU to the accumulator before quantization and clamping.
 
         cache: Optional semantic ``CachePolicy`` encoding.
 
@@ -329,10 +330,17 @@ def store(
     """
     actual_span = _get_span_or_capture(span)
     offsets_tuple = _to_make_tuple(offsets, actual_span)
-    if shapes is not None:
-        args: list[Expr] = [tile, offsets_tuple, output_tensor, _to_make_tuple(shapes, actual_span)]
-    else:
-        args = [tile, offsets_tuple, output_tensor]
+    args: list[Expr] = [tile, offsets_tuple, output_tensor]
+    if isinstance(pre_quant, Expr) and isinstance(pre_quant.type, _ir_core.TileType):
+        if shapes is not None:
+            raise ValueError(
+                "tile.store: per-column pre_quant requires a 2D store without ND partition shapes"
+            )
+        # The parameter tile is an SSA read. Only a scalar scale is encoded as an attribute.
+        args.append(pre_quant)
+        pre_quant = None
+    elif shapes is not None:
+        args.append(_to_make_tuple(shapes, actual_span))
 
     kwargs: dict[str, Any] = {"atomic": atomic} if atomic else {}
     if cache is not None:
@@ -475,6 +483,10 @@ def move(
     blayout: TileLayout | None = None,
     slayout: TileLayout | None = None,
     span: Span | None = None,
+    *,
+    dtype: DataType | None = None,
+    pre_quant: Expr | None = None,
+    pre_relu: bool | Expr = False,
 ) -> Call:
     """Move tile between memory levels.
 
@@ -487,6 +499,10 @@ def move(
         blayout: Optional block layout for the destination tile
         slayout: Optional scatter layout for the destination tile
         span: Optional source span for debugging (auto-captured if not provided)
+        dtype: Destination element type for per-column Acc-to-Mat writeback.
+        pre_quant: Packed INT64/UINT64 FIXPIPE scale tile in ``MemorySpace.Scaling``
+            for per-column Acc-to-Mat conversion on A5.
+        pre_relu: Apply ReLU to the accumulator before per-column conversion.
 
     Returns:
         Call expression that returns a TileType in the target memory space
@@ -500,7 +516,15 @@ def move(
     if slayout is not None:
         kwargs["slayout"] = slayout
 
-    return _ir_core.create_op_call("tile.move", [tile], kwargs, actual_span)
+    args = [tile]
+    if pre_quant is not None:
+        if not isinstance(getattr(pre_quant, "type", None), _ir_core.TileType):
+            raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
+        args.append(pre_quant)
+    if dtype is not None:
+        kwargs["dtype"] = dtype
+    kwargs.update(_fixpipe_epilogue_kwargs("tile.move", None, pre_relu))
+    return _ir_core.create_op_call("tile.move", args, kwargs, actual_span)
 
 
 def full(

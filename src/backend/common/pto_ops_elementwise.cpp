@@ -44,6 +44,8 @@
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/common/pto_ops_internal.h"
@@ -1263,8 +1265,25 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
   // in-place same-address instruction.
   reg("tile.move", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
+    if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
+      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+      const auto dst = codegen.GetCurrentResultTileType();
+      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
+          << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
+      const auto& acc = op->args_[0];
+      // The scaled TMOV overload types each input individually in PTO assembly.
+      std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
+                         codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) + " : " +
+                         codegen.GetExprTypeAnnotation(scale) + ") outs(" + codegen.GetCurrentResultTarget() +
+                         " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
+      if (op->GetKwarg<bool>("pre_relu", false)) line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+      codegen.Emit(line);
+      return std::string("");
+    }
     INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-        << "tile.move requires 1 argument, got " << op->args_.size();
+        << "tile.move expects a tile and an optional FIXPIPE scale tile";
+    CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
+        << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
 
     // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
     // and the reuse-packer's not_inplace_safe gate are both skipped). A

@@ -38,8 +38,8 @@ namespace ir {
 
 namespace {
 
-/// Flags every `tile.assemble` whose FIXPIPE epilogue (`pre_quant` / `pre_relu`)
-/// the backend cannot actually perform.
+/// Checks that per-column moves have Scaling memory, and flags every
+/// `tile.assemble` whose FIXPIPE epilogue the backend cannot perform.
 ///
 /// The epilogue only exists on the cube's Acc->Mat writeback (`pto.tinsert`,
 /// pto-isa `mte_l0c_l1`), so two things have to hold: the assemble must *be*
@@ -65,7 +65,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       : diagnostics_(diagnostics), func_name_(std::move(func_name)), handler_(handler) {}
 
   void VisitExpr_(const CallPtr& op) override {
-    CheckAssemble(op);
+    CheckEpilogue(op);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -73,7 +73,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   // cannot carry one today. Routing it through the Call view keeps this correct
   // if that ever changes, at the cost of one null-safe IsOp.
   void VisitExpr_(const SubmitPtr& op) override {
-    if (op) CheckAssemble(SubmitToCallView(op));
+    if (op) CheckEpilogue(SubmitToCallView(op));
     IRVisitor::VisitExpr_(op);
   }
 
@@ -83,7 +83,13 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   static constexpr size_t kTargetArg = 0;
   static constexpr size_t kSourceArg = 1;
 
-  void CheckAssemble(const CallPtr& call) {
+  void CheckEpilogue(const CallPtr& call) {
+    if (IsOp(call, "tile.move") && GetFixpipeScaleOperand(call) &&
+        handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                "tile.move with a FIXPIPE scale tile requires A5 Scaling memory",
+                                call->span_);
+    }
     if (!IsOp(call, "tile.assemble")) return;
 
     const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");

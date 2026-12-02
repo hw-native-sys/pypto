@@ -63,6 +63,7 @@
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
 
 namespace pypto {
@@ -1084,6 +1085,8 @@ class TileToBufferMutator : public IRMutator {
   }
 
   StmtPtr LowerCall(const CallPtr& call, const VarPtr& result) {
+    CHECK_SPAN(!GetFixpipeScaleOperand(call), call->span_)
+        << "LowerTileToBuffer: packed FIXPIPE scales require a Buffer transfer recipe";
     INTERNAL_CHECK_SPAN(call->op_, call->span_) << "Internal error: device call has no operator";
     // Pipeline membership only constrains storage planning, whose result is
     // already fixed in the MemRefs (AllocateMemoryAddr strips it; PTOAS keeps

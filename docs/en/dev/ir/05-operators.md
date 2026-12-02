@@ -646,7 +646,7 @@ UINT32 + INT32 → INT32 (signed precedence)
 ## Tensor and Tile Operators
 
 See [Tensor and Tile Operators](05-tensor-tile-ops.md) for data-operator APIs,
-flat gather, valid-region semantics, tile layouts, and mask patterns.
+[per-column FIXPIPE writeback](05-tensor-tile-ops.md#per-column-fixpipe-writeback), flat gather, valid-region semantics, tile layouts, and mask patterns.
 
 ## SyncOp: Synchronization Operations
 
