@@ -475,9 +475,10 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const HierarchyScopeStmtPtr& op) {
 }
 
 StmtPtr FlattenCallExprMutator::VisitStmt_(const SpmdScopeStmtPtr& op) {
+  auto new_core_num = VisitExpr(op->core_num_);
   auto new_body = FlattenScopeBody(op->body_);
-  if (new_body.get() == op->body_.get()) return op;
-  return std::make_shared<const SpmdScopeStmt>(op->core_num_, op->sync_start_, op->name_hint_,
+  if (new_core_num == op->core_num_ && new_body == op->body_) return op;
+  return std::make_shared<const SpmdScopeStmt>(std::move(new_core_num), op->sync_start_, op->name_hint_,
                                                std::move(new_body), op->span_, op->leading_comments_,
                                                op->attrs_);
 }
@@ -563,9 +564,11 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const SubmitPtr& op) {
     new_args.push_back(std::move(value));
   }
 
+  auto core_num = op->core_num_;
+  if (core_num && *core_num) core_num = VisitExpr(*core_num);
   std::vector<std::pair<std::string, std::any>> new_attrs;
   const bool attrs_changed = FlattenCalendarHashAttr(op->attrs_, &new_attrs);
-  if (changed || attrs_changed) {
+  if (changed || core_num != op->core_num_ || attrs_changed) {
     std::vector<std::pair<std::string, std::any>> attrs_to_use;
     if (attrs_changed) {
       attrs_to_use = std::move(new_attrs);
@@ -574,7 +577,7 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const SubmitPtr& op) {
     }
     // deps_ are TaskId Vars/Arrays, never nested calls — pass through unchanged.
     return std::make_shared<Submit>(op->op_, new_args, op->deps_, op->kwargs_, std::move(attrs_to_use),
-                                    op->GetType(), op->span_, op->core_num_, op->sync_start_,
+                                    op->GetType(), op->span_, std::move(core_num), op->sync_start_,
                                     op->allow_early_resolve_, op->predicate_);
   }
   return op;

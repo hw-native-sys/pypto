@@ -211,11 +211,9 @@ class GMPipeConsumerIndex {
       auto core = EffectiveCoreNum(call, callee);
       // Reconstruct the query at the caller's allocation site. A Graph-local
       // alias cannot escape its function even though its value is run-stable.
-      auto query = resource_counts_.Resolve(core, graph_, callee);
-      auto width = query ? query : core;
-      auto literal = width ? transform_utils::EvalConstInt(width) : std::optional<int64_t>(1);
+      auto width = resource_counts_.Resolve(core, graph_, callee);
       auto& consumer = found->second;
-      if (!concrete || (literal ? *literal <= 0 : !query)) {
+      if (!concrete || (core && !graph_replay::IsSafePositiveLaunchWidth(width))) {
         consumer.ambiguous = true;
         return;
       }

@@ -788,27 +788,50 @@ class TestHardSyncallOccupancy:
         with pytest.raises(pypto.Error, match="sync_start=True"):
             _run(_cluster_spmd_program_no_sync(48))
 
-    def test_capped_resource_width_does_not_prove_full_occupancy(self):
-        @pl.program
-        class Capped:
-            @pl.function(type=pl.FunctionType.AIV)
-            def barrier(self, out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
-                pl.system.syncall(core_type=pl.KernelType.AIV)
-                return out
+    @pytest.mark.parametrize("kind", ["Graph", "Orchestration"])
+    @pytest.mark.parametrize(
+        ("width", "accepted"),
+        [
+            ("pl.cast(pl.system.available_aiv_count(), pl.INT32)", True),
+            ("pl.cast(pl.system.available_aiv_count(), pl.INT64)", True),
+            ("pl.min(20, pl.system.available_aiv_count())", False),
+        ],
+    )
+    def test_resource_widths_require_full_hard_syncall_occupancy(self, kind, width, accepted):
+        program = pl.parse(f"""
+import pypto.language as pl
 
-            @pl.function(type=pl.FunctionType.Graph)
-            def layer(self, out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
-                with pl.manual_scope():
-                    blocks = pl.min(20, pl.system.available_aiv_count())
-                    out, _ = pl.spmd_submit(self.barrier, out, core_num=blocks, sync_start=True)
-                return out
+@pl.program
+class Cohort:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, x: pl.Tensor[[8192, 128], pl.FP32], out: pl.InOut[pl.Tensor[[8192, 128], pl.FP32]],
+    ) -> pl.Tensor[[8192, 128], pl.FP32]:
+        row = pl.tile.get_block_idx() * 128
+        t = pl.load(x, [row, 0], [128, 128])
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        return pl.store(t, [row, 0], out)
 
-        backend.reset_for_testing()
-        backend.set_backend_type(backend.BackendType.Ascend910)
-        props = passes.IRPropertySet()
-        props.insert(passes.IRProperty.HardSyncallOccupancyValid)
-        diagnostics = passes.PropertyVerifierRegistry.verify(props, Capped)
-        assert any("full occupancy" in d.message for d in diagnostics)
+    @pl.function(type=pl.FunctionType.{kind})
+    def launch(
+        self, x: pl.Tensor[[8192, 128], pl.FP32], out: pl.InOut[pl.Tensor[[8192, 128], pl.FP32]],
+    ) -> pl.Tensor[[8192, 128], pl.FP32]:
+        with pl.manual_scope():
+            out, _done = pl.spmd_submit(self.kernel, x, out, core_num={width}, sync_start=True)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[8192, 128], pl.FP32], out: pl.InOut[pl.Tensor[[8192, 128], pl.FP32]],
+    ) -> pl.Tensor[[8192, 128], pl.FP32]:
+        return self.launch(x, out)
+""")
+        with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+            if accepted:
+                _run(program)
+            else:
+                with pytest.raises(pypto.Error, match="does not guarantee full occupancy"):
+                    _run(program)
 
     def test_aiv_query_width_accepted(self):
         """A launch sized by available_aiv_count() fills the AIVs by construction."""

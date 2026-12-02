@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -1086,7 +1087,15 @@ class P:
         (False, "literal"),
         *[
             (True, kind)
-            for kind in ("literal", "cluster", "cluster-alias", "aiv", "aiv-alias", "aiv-capped-alias")
+            for kind in (
+                "literal",
+                "cluster",
+                "cluster-alias",
+                "aiv",
+                "aiv-alias",
+                "aiv-capped-alias",
+                "guarded-divisor",
+            )
         ],
     ],
 )
@@ -1115,14 +1124,33 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
     )
     resource = ""
     runtime_query = ""
-    if width_kind != "literal":
+    if width_kind == "guarded-divisor":
+        resource = "        cohort = pl.system.available_cluster_count()\n"
+        launches = (
+            """        with pl.manual_scope():
+            first_out, first = pl.spmd_submit(self.small_group, out, core_num=1)
+            if cohort > 1:
+                blocks = 20 // (cohort - 1)
+                _updated, _last = pl.spmd_submit(self.large_group, first_out, core_num=blocks, deps=[first])
+"""
+            if manual
+            else """        with pl.spmd(1):
+            first_out = self.small_group(out)
+        if cohort > 1:
+            blocks = 20 // (cohort - 1)
+            with pl.spmd(blocks):
+                _updated = self.large_group(first_out)
+"""
+        )
+    elif width_kind != "literal":
         query = "available_cluster_count" if width_kind.startswith("cluster") else "available_aiv_count"
         width = f"pl.system.{query}()"
         runtime_query = f"rt_{query}()"
         if width_kind == "aiv-capped-alias":
-            width = f"pl.min(20, {width})"
+            resource = "        cap = 20\n"
+            width = f"pl.min(cap, {width})"
         if width_kind.endswith("-alias"):
-            resource = f"        width = {width}\n        alias = width\n"
+            resource += f"        width = {width}\n        alias = width\n"
             width = "alias"
         launches = launches.replace("core_num=8", f"core_num={width}")
         launches = launches.replace("core_num=2", f"core_num={width}")
@@ -1181,9 +1209,15 @@ class PipeCapacities:
         out = self.layer(out)
         return out
 """)
+    expected = (
+        pytest.raises(ValueError, match="core_num cannot be proven safe and strictly positive")
+        if width_kind == "guarded-divisor"
+        else nullcontext()
+    )
     with (
         mock.patch("pypto.backend.pto_backend._compile_pto_module", lambda *_a, **_kw: _STUB_PTOAS_OUTPUT),
         passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        expected,
     ):
         ir_compile(
             program,
@@ -1192,6 +1226,8 @@ class PipeCapacities:
             output_dir=str(tmp_path),
             dump_passes=False,
         )
+    if width_kind == "guarded-divisor":
+        return
     source = tmp_path / "orchestration/main.cpp"
     orch = source.read_text()
     entry = _entry_body(orch)

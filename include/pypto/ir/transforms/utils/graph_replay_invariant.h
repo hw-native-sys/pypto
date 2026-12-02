@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_GRAPH_REPLAY_INVARIANT_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_GRAPH_REPLAY_INVARIANT_H_
 
+#include <cstddef>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +41,10 @@ namespace graph_replay {
 /// Resource-cohort queries read fixed orchestration state throughout one run.
 /// Each later run records its own Graph Definition and queries its own cohort.
 [[nodiscard]] bool IsResourceCountQuery(const CallPtr& call);
+
+/// Verify that a closed width can be evaluated outside any Graph branch and
+/// yields a positive block count for all supported run-local resource counts.
+[[nodiscard]] bool IsSafePositiveLaunchWidth(const ExprPtr& width);
 
 /// The values inside one Graph function that are the same on every replay.
 ///
@@ -143,12 +148,23 @@ class ReplayInvariantSet {
 /// The result can be emitted at another allocation site. Index SSA bindings once per function.
 class ResourceCountResolver {
  public:
-  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller,
-                                const FunctionPtr& callee) const;
+  /// Set @p too_large when the width is closed but its expanded size exceeds the limit.
+  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller, const FunctionPtr& callee,
+                                bool* too_large = nullptr) const;
 
  private:
-  [[nodiscard]] ExprPtr ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
-  mutable std::unordered_map<const Function*, std::unordered_map<const Var*, ExprPtr>> queries_;
+  struct WidthBinding {
+    ExprPtr expr;
+    size_t expanded_nodes = 0;  ///< Zero means unresolved; oversized widths have no expression.
+  };
+  using WidthBindings = std::unordered_map<const Var*, WidthBinding>;
+
+  [[nodiscard]] static bool CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
+                                                 std::unordered_map<const Var*, ExprPtr>& used,
+                                                 size_t& nodes);
+  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings);
+  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
+  mutable std::unordered_map<const Function*, WidthBindings> widths_;
 };
 
 }  // namespace graph_replay

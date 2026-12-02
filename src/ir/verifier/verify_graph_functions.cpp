@@ -585,7 +585,21 @@ class GraphBodyChecker : public IRVisitor {
   /// `core_num` reading a boundary scalar replays the first call's block count
   /// and silently leaves the rest of the work unscheduled.
   void CheckLaunchSpec(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) {
-    if (!core_num || IsLiteralScalarExpr(core_num) || resource_counts_.Resolve(core_num, func_, callee)) {
+    if (!core_num) return;
+    bool too_large = false;
+    auto width = resource_counts_.Resolve(core_num, func_, callee, &too_large);
+    if (!width && IsLiteralScalarExpr(core_num)) width = core_num;
+    if (width) {
+      if (!graph_replay::IsSafePositiveLaunchWidth(width)) {
+        Report(
+            "launches a task whose core_num cannot be proven safe and strictly positive for every "
+            "available resource count.",
+            span);
+      }
+      return;
+    }
+    if (too_large) {
+      Report("has a resource-width expression that is too large after expanding local bindings.", span);
       return;
     }
     Report(

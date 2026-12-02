@@ -47,7 +47,8 @@
 //     on any run whose device reports a different usable count — too few blocks
 //     when more cores are available, too many when fewer are (which the runtime
 //     rejects outright);
-//   - anything else (a host scalar, arithmetic) — not classifiable, not checked.
+//   - a closed resource expression — full occupancy must be proven for a hard barrier;
+//   - anything else (for example, an opaque host scalar) — not classifiable, not checked.
 //
 // Given a launch site's width and its direct callee kernel K:
 //   - K standalone AIV  + aiv_only  -> #VECTOR cores, queried by available_aiv_count
@@ -77,6 +78,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -89,7 +91,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/spmd_launch_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -128,6 +130,25 @@ LaunchWidthKind QueryKindOf(const CallPtr& call) {
   if (IsOp(call, "system.available_cluster_count")) return LaunchWidthKind::ClusterCount;
   if (IsOp(call, "system.available_aiv_count")) return LaunchWidthKind::AivCount;
   return LaunchWidthKind::Unknown;
+}
+
+// Integer casts that preserve every input value preserve the cohort query.
+LaunchWidthKind QueryKindOfWidth(ExprPtr width) {
+  while (auto cast = As<Cast>(width)) {
+    const auto source = As<ScalarType>(cast->operand_->GetType());
+    const auto target = As<ScalarType>(cast->GetType());
+    if (!source || !target) return LaunchWidthKind::Unknown;
+    const auto from = source->dtype_;
+    const auto to = target->dtype_;
+    const bool from_int = from.IsInt() || from == DataType::INDEX;
+    const bool to_int = to.IsInt() || to == DataType::INDEX;
+    if (!from_int || !to_int || to.GetBit() < from.GetBit()) return LaunchWidthKind::Unknown;
+    if (from.IsUnsignedInt() != to.IsUnsignedInt() && (to.IsUnsignedInt() || to.GetBit() == from.GetBit())) {
+      return LaunchWidthKind::Unknown;
+    }
+    width = cast->operand_;
+  }
+  return QueryKindOf(As<Call>(width));
 }
 
 // Program-wide map from an SSA Var to the launch-shape query that defines it.
@@ -262,14 +283,15 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
     SyncallCache syncall_cache;
     ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
       auto width = ClassifyWidth(site.core_num, query_defs);
-      // Graph recording also accepts computed cohort widths. Freezing a width does
-      // not prove that a hard barrier has all participants on this device.
-      if (width.kind == LaunchWidthKind::Unknown && site.caller->func_type_ == FunctionType::Graph) {
-        auto closed = widths.Resolve(site.core_num, site.caller, site.launch_wrapper);
-        if (closed) {
-          width.kind = QueryKindOf(As<Call>(closed));
+      // Replay invariance alone does not prove that a hard barrier has all
+      // participants. Apply the same occupancy proof to ordinary launches.
+      if (width.kind == LaunchWidthKind::Unknown) {
+        bool too_large = false;
+        auto closed = widths.Resolve(site.core_num, site.caller, site.launch_wrapper, &too_large);
+        if (closed || too_large) {
+          width.kind = QueryKindOfWidth(closed);
           if (width.kind == LaunchWidthKind::Unknown) {
-            auto constant = transform_utils::EvalConstInt(closed);
+            auto constant = closed ? arith::TryEvaluateIntConstant(closed) : std::nullopt;
             width = constant ? LaunchWidth{LaunchWidthKind::Const, *constant}
                              : LaunchWidth{LaunchWidthKind::ResourceExpression, 0};
           }
