@@ -163,34 +163,26 @@ def test_quant_assembles_a5(asymmetric, dst_dtype, mode, scale_rows, scale_cols,
         assert "pto.textract" not in mlir
 
 
-@pytest.mark.parametrize(
-    ("mode", "source_dtype", "result_dtype", "instruction"),
-    [
-        ("symmetric", pl.FP32, pl.INT8, "quant_type = #pto<quant_type INT8_SYM>"),
-        ("asymmetric", pl.FP32, pl.UINT8, "quant_type = #pto<quant_type INT8_ASYM>"),
-        ("dequant", pl.INT16, pl.FP32, "pto.tdequant ins("),
-    ],
-)
-def test_tensor_row_quant_lowers_to_existing_instruction(mode, source_dtype, result_dtype, instruction):
-    symmetric = mode == "symmetric"
-    asymmetric = mode == "asymmetric"
-
+def test_tensor_row_quant_lowers_to_existing_instructions():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
-            src: pl.Tensor[[16, 64], source_dtype, pl.TensorView(valid_shape=[16, 47])],
+            src: pl.Tensor[[16, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[16, 47])],
+            ints: pl.Tensor[[16, 64], pl.INT16],
             scale: pl.Tensor[[16, 1], pl.FP32],
             offset: pl.Tensor[[16, 1], pl.FP32],
-        ) -> pl.Tensor[[16, 64], result_dtype, pl.TensorView(valid_shape=[16, 47])]:
-            if symmetric:
-                result = pl.quant(src, scale)
-            elif asymmetric:
-                result = pl.tensor.quant(src, scale, offset)
-            else:
-                result = pl.dequant(src, scale, offset)
-            return result
+            sym_out: pl.Out[pl.Tensor[[16, 64], pl.INT8]],
+            asym_out: pl.Out[pl.Tensor[[16, 64], pl.UINT8]],
+            deq_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+        ):
+            sym = pl.quant(src, scale)
+            asym = pl.tensor.quant(src, scale, offset)
+            deq = pl.dequant(ints, scale, offset)
+            pl.assemble(sym_out, sym, [0, 0])
+            pl.assemble(asym_out, asym, [0, 0])
+            pl.assemble(deq_out, deq, [0, 0])
 
     reparsed = pl.parse_program(str(Program))
     ir.assert_structural_equal(reparsed, Program)
@@ -198,9 +190,14 @@ def test_tensor_row_quant_lowers_to_existing_instruction(mode, source_dtype, res
     backend.set_backend_type(backend.BackendType.Ascend950)
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
     mlir = codegen.PTOCodegen().generate(optimized)
-    assert instruction in mlir
-    assert "pto.tstore" in mlir
-    assert "v_col=47" in mlir
+    assert "quant_type = #pto<quant_type INT8_SYM>" in mlir
+    assert "quant_type = #pto<quant_type INT8_ASYM>" in mlir
+    assert "pto.tdequant ins(" in mlir
+    assert mlir.count("pto.tstore ") == 3
+    # GM loads and stores must use the valid 47 columns of the 64-column tile.
+    assert "!pto.partition_tensor_view<16x47xf32>" in mlir
+    assert "!pto.partition_tensor_view<16x47xi8>" in mlir
+    assert "!pto.partition_tensor_view<16x47xui8>" in mlir
 
 
 def test_tensor_row_quant_preserves_valid_region_and_checks_parameters():
