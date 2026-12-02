@@ -140,7 +140,7 @@ def rls_buf(buf_id: IntLike, *, pipe: PipeType, span: Span | None = None) -> Cal
 
 
 def set_quant_scalar(scale: Scalar | Expr | float, *, id: int = 0, span: Span | None = None) -> Call:
-    """Set the pipe's FP32 quant scale in the same block before TPUSH."""
+    """Set the FP32 multiplier for a scalar FIXPIPE epilogue in the same block before TPUSH."""
     if isinstance(scale, float):
         scale = ConstFloat(scale, DataType.FP32, _get_span_or_capture(span, frame_offset=1))
     elif isinstance(scale, int):
@@ -149,7 +149,7 @@ def set_quant_scalar(scale: Scalar | Expr | float, *, id: int = 0, span: Span | 
 
 
 def set_quant_vector(controls: Tile | Expr, *, id: int = 0, span: Span | None = None) -> Call:
-    """Set packed INT64/UINT64 Scaling controls for a ``deqf16_vec`` pipe before TPUSH."""
+    """Set packed INT64/UINT64 Scaling controls for a per-column FIXPIPE epilogue before TPUSH."""
     return _ir_ops.set_quant_vector(
         controls.unwrap() if isinstance(controls, Tile) else controls, id=id, span=span
     )

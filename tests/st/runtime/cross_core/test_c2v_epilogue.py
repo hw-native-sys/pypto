@@ -201,5 +201,123 @@ def test_explicit_c2v_epilogue(case_run):
     case_run.assert_passed()
 
 
+def _quantized_fifo_case(quant, input_dtype, payload):
+    slot_bytes = 32 * 32 * payload.get_bit() // 8
+    buffer_bytes = 2 * slot_bytes
+    vector = quant.endswith("_vec")
+    byte_output = payload in (pl.INT8, pl.UINT8)
+    output_dtype = payload if byte_output else pl.FP32
+
+    def shared(
+        a: pl.Tensor[[32, 32], input_dtype],
+        eye: pl.Tensor[[32, 32], input_dtype],
+        words: pl.Tensor[[1, 32], pl.INT64],
+        out: pl.Out[pl.Tensor[[32, 32], output_dtype]],
+        cube_role: pl.constexpr,
+    ):
+        if cube_role:
+            peer = pl.import_peer_buffer(name="scaled_fifo", peer_func="consumer")
+            pl.aic_initialize_pipe(
+                peer,
+                dir_mask=1,
+                slot_size=slot_bytes,
+                slot_num=2,
+                acc_push_epilogue={"layout": "nz2nd", "quant": quant, "relu": "no_relu"},
+            )
+            lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(eye, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(pl.tile.move(lhs, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
+            if vector:
+                controls = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                pl.set_quant_vector(pl.tile.move(controls, pl.Mem.Scaling))
+            else:
+                pl.set_quant_scalar(2.0)
+            pl.tpush_to_aiv(acc, split=0)
+        else:
+            buf = pl.reserve_buffer(name="scaled_fifo", size=buffer_bytes)
+            pl.aiv_initialize_pipe(
+                buf,
+                dir_mask=1,
+                slot_size=slot_bytes,
+                slot_num=2,
+                acc_push_epilogue={"layout": "nz2nd", "quant": quant, "relu": "no_relu"},
+            )
+            value = pl.tpop_from_aic(shape=[32, 32], dtype=payload, split=0)
+            if byte_output:
+                out = pl.tile.store(value, [0, 0], out)
+            else:
+                out = pl.tile.store(pl.tile.cast(value, pl.FP32), [0, 0], out)
+            pl.tfree_to_aic(value)
+        return out
+
+    producer = pl.jit.incore(level=pl.Level.AIC)(shared)
+    consumer = pl.jit.incore(level=pl.Level.AIV)(shared)
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def group(
+        a: pl.Tensor[[32, 32], input_dtype],
+        eye: pl.Tensor[[32, 32], input_dtype],
+        words: pl.Tensor[[1, 32], pl.INT64],
+        out: pl.Out[pl.Tensor[[32, 32], output_dtype]],
+    ):
+        produced = producer(a, eye, words, out, True)
+        return consumer(a, eye, words, produced, False)
+
+    @pl.jit
+    def main(
+        a: pl.Tensor[[32, 32], input_dtype],
+        eye: pl.Tensor[[32, 32], input_dtype],
+        words: pl.Tensor[[1, 32], pl.INT64],
+        out: pl.Out[pl.Tensor[[32, 32], output_dtype]],
+    ):
+        with pl.spmd(1, sync_start=True):
+            group(a, eye, words, out)
+        return out
+
+    src = torch.int8 if input_dtype == pl.INT8 else torch.float16
+    # Byte payloads exercise saturation and sign. The other payloads use exact powers of two.
+    samples = [-100, -2, 0, 2, 100] if byte_output else [-2, -1, 0, 1, 2]
+    values = torch.tensor(samples, dtype=src)[torch.arange(1024) % len(samples)].reshape(32, 32)
+    factors = (1 + torch.arange(32) % 2).float().reshape(1, 32)
+    packed = factors.view(torch.int32).long()
+    if payload == pl.INT8:
+        packed |= 1 << 46
+    expected = values.float() * (factors if vector else 2.0)
+    if byte_output:
+        if payload == pl.INT8:
+            expected = expected.clamp(-128, 127).to(torch.int8)
+        else:
+            expected = expected.clamp(0, 255).to(torch.uint8)
+    return st.case(
+        main,
+        values,
+        torch.eye(32).to(src),
+        packed,
+        torch.zeros_like(expected),
+        name=f"{quant}_{payload}",
+        golden=lambda _: {"out": expected},
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _quantized_fifo_case("req8_scalar", pl.INT8, pl.INT8),
+    _quantized_fifo_case("req8_scalar", pl.INT8, pl.UINT8),
+    _quantized_fifo_case("req8_vec", pl.INT8, pl.INT8),
+    _quantized_fifo_case("qf322b8_pre_scalar", pl.FP16, pl.INT8),
+    _quantized_fifo_case("qf322b8_pre_scalar", pl.FP16, pl.UINT8),
+    _quantized_fifo_case("qf322b8_pre_vec", pl.FP16, pl.INT8),
+    _quantized_fifo_case("qs322bf16_pre_scalar", pl.INT8, pl.BF16),
+    _quantized_fifo_case("qs322bf16_pre_vec", pl.INT8, pl.BF16),
+    _quantized_fifo_case("qf322bf16_pre_scalar", pl.FP16, pl.BF16),
+    _quantized_fifo_case("qf322hif8_pre_scalar", pl.FP16, pl.HF8),
+    _quantized_fifo_case("qf322fp8_pre_scalar", pl.FP16, pl.FP8E4M3FN),
+)
+def test_quantized_fifo_epilogue(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
