@@ -38,7 +38,11 @@ from ._pad_value import normalize_pad_value
 
 
 def _fixpipe_epilogue_kwargs(
-    op_name: str, pre_quant: float | Expr | None, pre_relu: bool | Expr
+    op_name: str,
+    pre_quant: float | Expr | None,
+    pre_relu: bool | Expr,
+    *,
+    args: list[Expr] | None = None,
 ) -> dict[str, Any]:
     """Build the FIXPIPE ``pre_quant`` / ``pre_relu`` op kwargs, or none at all.
 
@@ -49,6 +53,21 @@ def _fixpipe_epilogue_kwargs(
     ``float`` is always stored (the op declares ``set_attr<double>``, which an
     ``int`` would fail to cast).
     """
+    if (
+        args is not None
+        and isinstance(pre_quant, Expr)
+        and not isinstance(pre_quant, (_ir_core.ConstInt, _ir_core.ConstFloat))
+    ):
+        value_type = pre_quant.type
+        if not isinstance(value_type, _ir_core.TileType) and not (
+            isinstance(value_type, _ir_core.ScalarType)
+            and value_type.dtype in (DataType.FP32, DataType.INT64, DataType.UINT64)
+        ):
+            raise TypeError(
+                f"{op_name}: expected an FP32 multiplier, INT64/UINT64 control word or Scaling tile"
+            )
+        args.append(pre_quant)
+        pre_quant = None
     scale, relu = resolve_fixpipe_epilogue(op_name, pre_quant, pre_relu)
     kwargs: dict[str, Any] = {}
     if scale is not None:

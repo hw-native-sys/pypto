@@ -491,8 +491,8 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
   // (both verified against ptoas v0.61).
   const auto pre_quant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
   if (pre_quant.has_value()) {
-    const int64_t word = codegen::EncodeFixpipePreQuant(*pre_quant, tensor_type->dtype_);
-    tstore_line << ", " << codegen.GetOrEmitConstant(word, DataType::INT64) << " : i64";
+    tstore_line << ", " << pto_ops_detail::EmitFixpipeScalarWord(codegen, tensor_type->dtype_, pre_quant)
+                << " : i64";
   } else if (scale) {
     tstore_line << " fp " << codegen.GetExprAsCode(scale) << " : " << codegen.GetExprTypeAnnotation(scale);
   }

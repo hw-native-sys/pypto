@@ -136,6 +136,36 @@ void CheckArity(const CallPtr& op, std::string_view pto_op_name, size_t arity) {
       << ", but got " << op->args_.size();
 }
 
+std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dtype,
+                                  std::optional<double> constant, const ir::ExprPtr& operand) {
+  INTERNAL_CHECK(constant.has_value() != static_cast<bool>(operand)) << "Expected one FIXPIPE scalar source";
+  if (constant) {
+    return codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(*constant, dst_dtype), DataType::INT64);
+  }
+  const auto type = ir::As<ir::ScalarType>(operand->GetType());
+  CHECK_SPAN(type && (type->dtype_ == DataType::FP32 || type->dtype_ == DataType::INT64 ||
+                      type->dtype_ == DataType::UINT64),
+             operand->span_)
+      << "FIXPIPE scalar operand must be an FP32 multiplier or an INT64/UINT64 control word";
+  const auto value = codegen.GetExprAsCode(operand);
+  if (type->dtype_ == DataType::INT64) return value;
+  if (type->dtype_ == DataType::UINT64) {
+    const auto word = codegen.NewTemp();
+    codegen.Emit(word + " = builtin.unrealized_conversion_cast " + value + " : ui64 to i64");
+    return word;
+  }
+  const auto bits = codegen.NewTemp();
+  codegen.Emit(bits + " = arith.bitcast " + value + " : f32 to i32");
+  const auto wide = codegen.NewTemp();
+  codegen.Emit(wide + " = arith.extui " + bits + " : i32 to i64");
+  if (dst_dtype != DataType::INT8) return wide;
+  const auto sign =
+      codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(0.0, dst_dtype), DataType::INT64);
+  const auto word = codegen.NewTemp();
+  codegen.Emit(word + " = arith.ori " + wide + ", " + sign + " : i64");
+  return word;
+}
+
 // The registry checks the operand geometry, layout, and conversion even for
 // direct codegen of hand-built IR. Both baked-address planners bound the
 // Scaling allocation, whereas PTOAS cannot enforce the 4 KiB hardware limit.

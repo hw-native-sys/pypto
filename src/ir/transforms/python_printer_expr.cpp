@@ -953,7 +953,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   const bool aiv_lane = (IsOp(op, "tile.tpush_to_aic") && op->args_.size() == 2) ||
                         (IsOp(op, "tile.tpop_from_aic") && op->args_.size() == 1);
 
-  const bool has_channel_scale = GetFixpipeScaleOperand(op) != nullptr;
+  const bool has_fixpipe_operand = GetFixpipeScaleOperand(op) || GetFixpipeScalarOperand(op);
 
   // Print positional arguments
   for (size_t i = 0; i < op->args_.size(); ++i) {
@@ -968,9 +968,9 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (gather_kw_index && i == 1) continue;
     if (i > 0) stream_ << ", ";
 
-    // A channel scale is an SSA operand, but pre_quant is keyword-only in the DSL.
+    // Runtime and per-column scales are SSA operands; pre_quant is keyword-only in the DSL.
     // The same store slot can instead hold the positional ND partition shape.
-    if (has_channel_scale && i + 1 == op->args_.size()) {
+    if (has_fixpipe_operand && i + 1 == op->args_.size()) {
       stream_ << "pre_quant=";
     }
     if (window_view && i >= 2) {

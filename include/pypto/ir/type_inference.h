@@ -378,6 +378,9 @@ void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_op
 /// partition tuple occupies the same store slot and is not a scale.
 [[nodiscard]] ExprPtr GetFixpipeScaleOperand(const CallPtr& call);
 
+/// Return the optional FP32 multiplier or packed INT64/UINT64 scalar input of a FIXPIPE transfer.
+[[nodiscard]] ExprPtr GetFixpipeScalarOperand(const CallPtr& call);
+
 /**
  * @brief Does an Acc -> Mat writeback of this shape go through the fix-pipe?
  *
