@@ -22,12 +22,16 @@ lowering/compiler plumbing 使用的额外内部 op 未纳入，也不列 VPTO�
 
 ## 内存规划视图编译看护（Planner View Compilation Guard）
 
-`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，在安装设备运行时之前运行
+`system-tests-a5sim` CI 作业使用固定版本的 PTOAS，运行
 `fillpad_inplace` 的内存规划和视图回归测试：
 
 ```bash
 python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -v
 ```
+
+普通 `unit-tests` 作业使用 `--exclude-codegen-ptoas` 精确排除上述带标记的 Codegen 用例。
+`tests/ut/codegen/` 之外带标记的测试仍在普通单测中收集，保留原有的可选编译行为；
+专门的 CI 步骤不保证执行这些目录外用例的 native 编译验证。
 
 当 PTOAS 缺失、无法运行或版本低于支持范围时，`--require-ptoas` 会在测试初始化阶段失败，
 避免因编译器缺失而静默跳过原生编译。测试覆盖两个后端的 PTOAS 内存规划路径，以及

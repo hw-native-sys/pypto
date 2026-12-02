@@ -753,6 +753,28 @@ def test_remote_load_emits_inline_offset_arithmetic_with_addptr_at_call_site():
         f"addptr must be followed shortly by make_tensor_view, but next lines were:\n{following}"
     )
 
+    layout = ir.comm_layout
+    rank_idx_unit = layout.RANK_ID_OFFSET // layout.WINDOW_SLOT_STRIDE  # 16 / 8 = 2
+    win_idx_unit = layout.WINDOWS_IN_OFFSET // layout.WINDOW_SLOT_STRIDE  # 32 / 8 = 4
+
+    # The inline scaffolding references the rank-slot offset and the
+    # windowsIn-array base in *u64-units*, derived from comm_layout constants.
+    #
+    # Pin each constant to its ROLE, not merely its presence in the function:
+    # the inline arithmetic emits constants through GetOrEmitConstant, which
+    # hoists and dedups them into the function's shared constants section, so a
+    # bare `arith.constant 2 : index` may equally be an unrelated shape or
+    # stride. Matching the *uses* keeps the comm_layout pin load-bearing.
+    rank_slot_reads = [
+        line for line in kernel.splitlines() if "pto.load " in line and f"[%c{rank_idx_unit}_index]" in line
+    ]
+    assert rank_slot_reads, kernel
+    assert f"arith.addi %c{win_idx_unit}_index," in kernel, kernel
+    # Element-size for FP16 is 2 bytes; the byte-delta is divided by 2 to
+    # reach a pto.addptr-compatible element offset.
+    divsi_lines = [line for line in kernel.splitlines() if "arith.divsi" in line]
+    assert any("%c2_i64" in line for line in divsi_lines), kernel
+
 
 def test_remote_store_emits_tstore_with_partition_view_pattern():
     """remote_store lowers to inline peer-offset arithmetic + addptr +
@@ -785,6 +807,7 @@ def test_remote_store_emits_tstore_with_partition_view_pattern():
     assert kernel.count("pto.load ") >= 3, kernel
     assert "pto.addptr" in kernel, kernel
     assert "pto.make_tensor_view" in kernel, kernel
+    assert "atomicType" not in kernel, kernel
 
 
 def test_remote_store_materializes_unaligned_slice_source():
@@ -861,25 +884,6 @@ def test_remote_store_emits_atomic_add_attr():
     kernel = _split_module(_generate_mlir(P))["kernel"]
     assert "pto.tstore" in kernel, kernel
     assert "{atomicType = #pto<atomic_type atomic_add>}" in kernel, kernel
-
-
-def test_remote_store_omits_atomic_attr_for_plain_store():
-    """A plain push emits no atomicType attr — non-atomic codegen is unchanged."""
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            data: pld.DistributedTensor[[16, 64], pl.FP16],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            tile = pld.tile.remote_load(data, peer=peer, offsets=[0, 0], shape=[16, 32])
-            pld.tile.remote_store(tile, target=data, peer=peer, offsets=[0, 0])
-
-    kernel = _split_module(_generate_mlir(P))["kernel"]
-    assert "pto.tstore" in kernel, kernel
-    assert "atomicType" not in kernel, kernel
 
 
 def test_tensor_remote_store_of_computed_value_emits_tstore_without_tput():
@@ -982,48 +986,6 @@ def test_inline_offset_arithmetic_emits_one_element_size_per_dtype():
     assert "arith.constant 4 : i64" in kernel, kernel
     # Two remote ops → two independent inline offset computations.
     assert kernel.count("arith.divsi") == 2, kernel
-
-
-def test_remote_load_uses_comm_layout_constants():
-    """Inline peer-offset literal offsets equal the comm_layout::k* values."""
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            data: pld.DistributedTensor[[16, 64], pl.FP16],
-            out: pl.Tensor[[16, 32], pl.FP16],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            t = pld.tile.remote_load(data, peer=peer, offsets=[0, 0], shape=[16, 32])
-            pl.store(t, [0, 0], out)
-
-    mlir = _generate_mlir(P)
-    funcs = _split_module(mlir)
-    kernel = funcs["kernel"]
-
-    layout = ir.comm_layout
-    rank_idx_unit = layout.RANK_ID_OFFSET // layout.WINDOW_SLOT_STRIDE  # 16 / 8 = 2
-    win_idx_unit = layout.WINDOWS_IN_OFFSET // layout.WINDOW_SLOT_STRIDE  # 32 / 8 = 4
-
-    # The inline scaffolding references the rank-slot offset and the
-    # windowsIn-array base in *u64-units*, derived from comm_layout constants.
-    #
-    # Pin each constant to its ROLE, not merely its presence in the function:
-    # the inline arithmetic emits constants through GetOrEmitConstant, which
-    # hoists and dedups them into the function's shared constants section, so a
-    # bare `arith.constant 2 : index` may equally be an unrelated shape or
-    # stride. Matching the *uses* keeps the comm_layout pin load-bearing.
-    rank_slot_reads = [
-        line for line in kernel.splitlines() if "pto.load " in line and f"[%c{rank_idx_unit}_index]" in line
-    ]
-    assert rank_slot_reads, kernel
-    assert f"arith.addi %c{win_idx_unit}_index," in kernel, kernel
-    # Element-size for FP16 is 2 bytes; the byte-delta is divided by 2 to
-    # reach a pto.addptr-compatible element offset.
-    divsi_lines = [line for line in kernel.splitlines() if "arith.divsi" in line]
-    assert any("%c2_i64" in line for line in divsi_lines), kernel
 
 
 def test_remote_load_peer_view_preserves_explicit_tensor_view_layout_and_strides():
@@ -1187,6 +1149,9 @@ def test_notify_emits_comm_tnotify_with_attr():
     assert not lines[notify_idx - 1].lstrip().startswith("pto.barrier"), (
         f"expected NO pto.barrier immediately before tnotify, got: {lines[notify_idx - 1]}"
     )
+    # Notify's signal element type annotation must survive the lowering.
+    assert "!pto.partition_tensor_view<1x1xi32>" in lines[notify_idx]
+
     # AtomicAdd variant should also lower correctly.
 
     @pl.program
@@ -1272,32 +1237,6 @@ def test_wait_emits_comm_twait_with_attr():
 
     mlir_ge = _generate_mlir(PGe)
     assert "#pto<wait_cmp ge>" in mlir_ge
-
-
-def test_notify_value_type_matches_value_ir_dtype():
-    """Notify value's MLIR type annotation is sourced from the value IR ScalarType, not the signal's dtype.
-
-    The PTOAS contract requires the value's MLIR type to match the signal
-    element type — this assertion documents that pypto preserves the value's
-    declared scalar type so any mismatch surfaces as a PTOAS verifier error
-    rather than silent DMA garbling.
-    """
-
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            signal: pld.DistributedTensor[[16, 16], pl.INT32],
-            peer: pl.Scalar[pl.INT32],
-        ):
-            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
-
-    mlir = _generate_mlir(P)
-    tnotify_line = next(line for line in mlir.splitlines() if "pto.comm.tnotify(" in line)
-    # The element type tag inside the partition_tensor_view is the signal dtype
-    # (i32) — confirm it survived the lowering.
-    assert "!pto.partition_tensor_view<1x1xi32>" in tnotify_line
 
 
 def test_wait_casts_loop_induction_expected_to_i32():

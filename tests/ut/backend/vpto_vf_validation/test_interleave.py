@@ -11,6 +11,7 @@
 
 import re
 import subprocess
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -59,15 +60,28 @@ def _compile(source, tmp_path, llvm=False):
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("op", ["vintlv", "vdintlv"])
 @pytest.mark.parametrize("element", ELEMENTS)
-@pytest.mark.parametrize("lanes", [8, 64, 128, 256])
-@pytest.mark.parametrize("mask", ["empty", "partial", "full"])
-def test_native_interleave_compiles(op, element, lanes, mask, tmp_path):
+def test_native_interleave_compiles(op, element, tmp_path):
     # Include #1659's VL8: its compilation success must never be confused with
     # correct placement of active lanes. The separate A5 suite checks the bits.
-    source = _source(op, element, lanes, mask)
-    assert "pto.vmi.vsel" not in source
-    llvm = _compile(source, tmp_path, llvm=True)
-    assert "define void @interleave" in llvm
+    # Each lane/mask combination remains an independent function in the same
+    # module. Amortize PTOAS startup without changing its function bodies.
+    prefix = None
+    functions = {}
+    for lanes, mask in product((8, 64, 128, 256), ("empty", "partial", "full")):
+        source = _source(op, element, lanes, mask)
+        assert "pto.vmi.vsel" not in source
+        header, body = source.split("  func.func @interleave(", 1)
+        body, suffix = body.rsplit("\n}", 1)
+        assert not suffix.strip()
+        if prefix is None:
+            prefix = header
+        assert prefix == header
+        name = f"interleave_vl{lanes}_{mask}"
+        functions[name] = f"  func.func @{name}({body}\n"
+    assert prefix is not None
+    llvm = _compile(prefix + "".join(functions.values()) + "}\n", tmp_path, llvm=True)
+    for name in functions:
+        assert f"define void @{name}(" in llvm, f"Missing @{name}:\n{llvm}"
 
 
 @pytest.mark.ptoas_compile

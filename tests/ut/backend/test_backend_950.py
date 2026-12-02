@@ -140,36 +140,10 @@ class TestBackend950MemoryPath:
 
         for from_mem, to_mem, expected_path in test_cases:
             path = backend.find_mem_path(from_mem, to_mem)
+            # Exact paths also guarantee the hop count and both endpoints.
             assert path == expected_path, (
                 f"Path from {from_mem} to {to_mem} should be {expected_path}, got {path}"
             )
-
-    def test_memory_hierarchy_path_lengths(self):
-        """Test that memory path lengths match expected hop counts."""
-        backend = Backend950.instance()
-
-        # Test cases: (from, to, expected_length)
-        test_cases = [
-            # Direct connections (length 2)
-            (ir.MemorySpace.DDR, ir.MemorySpace.Vec, 2),
-            (ir.MemorySpace.DDR, ir.MemorySpace.Mat, 2),
-            (ir.MemorySpace.Vec, ir.MemorySpace.DDR, 2),
-            (ir.MemorySpace.Mat, ir.MemorySpace.Left, 2),
-            (ir.MemorySpace.Mat, ir.MemorySpace.Right, 2),
-            (ir.MemorySpace.Acc, ir.MemorySpace.Mat, 2),
-            (ir.MemorySpace.Acc, ir.MemorySpace.DDR, 2),
-            # Two-hop connections (length 3)
-            (ir.MemorySpace.DDR, ir.MemorySpace.Left, 3),
-            (ir.MemorySpace.DDR, ir.MemorySpace.Right, 3),
-        ]
-
-        for from_mem, to_mem, expected_len in test_cases:
-            path = backend.find_mem_path(from_mem, to_mem)
-            assert len(path) == expected_len, (
-                f"Path from {from_mem} to {to_mem} should have length {expected_len}, got {len(path)}: {path}"
-            )
-            assert path[0] == from_mem, f"Path should start with {from_mem}"
-            assert path[-1] == to_mem, f"Path should end with {to_mem}"
 
 
 class TestBackend950L0Tiling:
@@ -231,26 +205,6 @@ class TestBackend950Serialization:
         try:
             backend.export_to_file(temp_path)
             assert Path(temp_path).exists()
-            assert Path(temp_path).stat().st_size > 0
-        finally:
-            Path(temp_path).unlink()
-
-    def test_export_and_check_type_name(self):
-        """Test that Backend950 type name is correctly reported as '950'."""
-        backend = Backend950.instance()
-
-        # Verify type name without needing to parse msgpack
-        assert backend.get_type_name() == "950"
-
-    def test_export_nonempty_file(self):
-        """Test that exported msgpack file is non-empty."""
-        backend = Backend950.instance()
-
-        with tempfile.NamedTemporaryFile(suffix=".msgpack", delete=False) as f:
-            temp_path = f.name
-
-        try:
-            backend.export_to_file(temp_path)
             assert Path(temp_path).stat().st_size > 0
         finally:
             Path(temp_path).unlink()

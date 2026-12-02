@@ -12,32 +12,50 @@
 import pytest
 
 
+@pytest.mark.parametrize("route", ["statement", "dynamic"])
+@pytest.mark.parametrize("optimize", ["0", "1", "2"])
+def test_optional_runtime_guard_records_all_caught_imports(
+    run_without_optional_runtime, monkeypatch, optimize, route
+):
+    """The guard must record every blocked root even when ImportError is swallowed."""
+    modules = ["torch_npu", "simpler", "simpler_setup", "_task_interface", "pypto._torch_npu"]
+    monkeypatch.setenv("PYTHONOPTIMIZE", optimize)
+    # Exercise the complete blocked-root list independently through each import
+    # API and optimization mode. A non-fatal import must still be recorded, so
+    # catching an ImportError allows us to check every root in one interpreter.
+    import_source = "exec(f'import {module}')" if route == "statement" else "importlib.import_module(module)"
+    result = run_without_optional_runtime(f"""
+import importlib
+for module in {modules!r}:
+    try:
+        {import_source}
+    except ImportError:
+        pass
+""")
+    assert result.returncode != 0
+    assert f"Optional runtime imports attempted: {modules!r}" in result.stderr
+
+
+@pytest.mark.parametrize("route", ["statement", "dynamic"])
+@pytest.mark.parametrize("optimize", ["0", "1", "2"])
 @pytest.mark.parametrize(
     "module", ["torch_npu", "simpler", "simpler_setup", "_task_interface", "pypto._torch_npu"]
 )
-@pytest.mark.parametrize("optimize", ["0", "1", "2"])
-@pytest.mark.parametrize("route", ["statement", "dynamic", "caught_dynamic"])
 def test_optional_runtime_import_attempt_is_detected(
     run_without_optional_runtime, monkeypatch, module, route, optimize
 ):
-    """Both import APIs must fail the guard, even when the caller catches ImportError."""
+    """Every blocked module fails through both uncaught Python import APIs."""
+    # Unlike the caught-import batch, each of these exercises a fresh
+    # interpreter's uncaught-exception finalizer for the specific module.
     monkeypatch.setenv("PYTHONOPTIMIZE", optimize)
-    if route == "statement":
-        source = f"import {module}"
-    elif route == "dynamic":
-        source = f"import importlib; importlib.import_module({module!r})"
-    else:
-        source = f"""
-import importlib
-try:
-    importlib.import_module({module!r})
-except ImportError:
-    pass
-"""
+    source = (
+        f"import {module}"
+        if route == "statement"
+        else f"import importlib; importlib.import_module({module!r})"
+    )
     result = run_without_optional_runtime(source)
     assert result.returncode != 0
-    assert "Optional runtime imports attempted:" in result.stderr
-    assert module in result.stderr
+    assert f"Optional runtime imports attempted: {[module]!r}" in result.stderr
 
 
 def test_optional_runtime_guard_allows_program_configuration(run_without_optional_runtime):

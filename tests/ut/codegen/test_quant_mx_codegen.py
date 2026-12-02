@@ -160,16 +160,26 @@ class TestQuantMxCodegen:
         assert len(stores) == 1
         assert "dtype=!pto.f4E2M1x2, rows=64, cols=32" in stores[0]
 
-    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
         ("case", "slot_num", "planner"),
         [
-            pytest.param("direct", 4, passes.MemoryPlanner.PYPTO, id="direct-4"),
+            pytest.param(
+                "direct", 4, passes.MemoryPlanner.PYPTO, marks=pytest.mark.ptoas_compile, id="direct-4"
+            ),
             # Quantizing the RHS and passing its scale to the cube uses both
             # orientations of a boxed Vec scale with no preassigned address.
-            pytest.param("direct", 4, passes.MemoryPlanner.PTOAS, id="direct-4-ptoas"),
-            pytest.param("none", 4, passes.MemoryPlanner.PYPTO, id="none-4"),
-            pytest.param("split", 4, passes.MemoryPlanner.PYPTO, id="split-4"),
+            pytest.param(
+                "direct",
+                4,
+                passes.MemoryPlanner.PTOAS,
+                marks=pytest.mark.ptoas_compile,
+                id="direct-4-ptoas",
+            ),
+            pytest.param("none", 4, passes.MemoryPlanner.PYPTO, marks=pytest.mark.ptoas_compile, id="none-4"),
+            pytest.param(
+                "split", 4, passes.MemoryPlanner.PYPTO, marks=pytest.mark.ptoas_compile, id="split-4"
+            ),
+            # This case fails in lowering before reaching PTOAS.
             pytest.param("none", 2, passes.MemoryPlanner.PYPTO, id="none-2"),
         ],
     )

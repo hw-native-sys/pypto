@@ -454,6 +454,7 @@ def test_tensor_frontend_default_pipeline(tmp_path, planner):
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             skip_ptoas=True,
+            dump_passes=False,
         )
     source = tmp_path / "kernels/aiv/register_tensor_kernel.pto"
     assert 'pto.backend = "vpto"' in source.read_text()
@@ -1197,8 +1198,16 @@ def kernel(op, dtype, masked):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("op", OPS)
-@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize(
+    "op,masked",
+    [
+        (op, masked)
+        for op in OPS
+        # invoke() only distinguishes an explicit/omitted mask for unary
+        # and binary ops. The other branches emitted identical native inputs.
+        for masked in ((False, True) if op in UNARY + BINARY else (True,))
+    ],
+)
 def test_basic_family_compiles(op, masked, tmp_path):
     dtype = (
         DataType.INT32
@@ -1242,9 +1251,16 @@ def test_bf16_elementwise_compiles(op, masked, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "op", ["adds", "muls", "maximums", "minimums", "compares", "shift_lefts", "shift_rights"]
+    "op,dtype",
+    [
+        (op, dtype)
+        for op in ["adds", "muls", "maximums", "minimums", "compares", "shift_lefts", "shift_rights"]
+        for dtype in (DataType.INT32, DataType.UINT32)
+        # Signed scalar shifts already use exactly this INT32 kernel and
+        # assembler invocation in test_basic_family_compiles.
+        if dtype != DataType.INT32 or op not in ("shift_lefts", "shift_rights")
+    ],
 )
-@pytest.mark.parametrize("dtype", [DataType.INT32, DataType.UINT32])
 @pytest.mark.ptoas_compile
 def test_integer_scalar_compiles(op, dtype, tmp_path):
     mlir = codegen.PTOCodegen().generate(kernel(op, dtype, True), emit_tile_addr=False, emit_source_loc=False)

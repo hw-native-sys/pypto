@@ -517,7 +517,7 @@ class SpmdQuery:
     assert f"arith.index_cast {parameter} : i32 to index" in text
     assert f"pto.{suffix}" not in text
     if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+        return  # The IR assertions above do not require PTOAS.
     source, output = tmp_path / "query.pto", tmp_path / "query.cpp"
     source.write_text(text)
     level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"

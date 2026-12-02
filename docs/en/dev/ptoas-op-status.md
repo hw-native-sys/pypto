@@ -32,11 +32,16 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 ## Planner View Compilation Guard
 
 The `system-tests-a5sim` CI job runs the `fillpad_inplace` planner/view regressions
-with its pinned PTOAS installation, before installing the device runtime:
+with its pinned PTOAS installation:
 
 ```bash
 python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -v
 ```
+
+The ordinary `unit-tests` job uses `--exclude-codegen-ptoas` to exclude exactly
+the marked Codegen cases selected above. Marked tests outside `tests/ut/codegen/`
+remain in ordinary collection with their existing optional compiler behavior;
+the dedicated CI step does not guarantee their native execution.
 
 `--require-ptoas` fails test setup when PTOAS is missing, cannot run, or is older
 than the supported version, so native compilation cannot silently skip for a

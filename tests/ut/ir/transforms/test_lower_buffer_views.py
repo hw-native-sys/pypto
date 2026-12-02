@@ -190,7 +190,11 @@ class ReshapedLoad:
     [(False, dtype) for dtype in ("FP16", "BF16", "FP32", "INT32")] + [(True, "FP32")],
 )
 def test_automatic_views_compile_without_new_allocations_or_data_copies(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, planned: bool, dtype_name: str
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+    planned: bool,
+    dtype_name: str,
 ) -> None:
     addressed = planner != passes.MemoryPlanner.PTOAS
     if planned:
@@ -206,15 +210,16 @@ def test_automatic_views_compile_without_new_allocations_or_data_copies(
     assert text.count("pto.subview") == (1 if planned else 0)
     assert text.count("pto.treshape") == (3 if planned else 2)
     assert "pto.tmov" not in text and "pto.textract" not in text
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "lowered_views.pto", tmp_path / "lowered_views.cpp"
-    source.write_text(text)
-    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
-    )
-    assert "TRESHAPE(" in output.read_text()
+    if find_ptoas_binary() is not None:
+        source, output = tmp_path / "lowered_views.pto", tmp_path / "lowered_views.cpp"
+        source.write_text(text)
+        arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
+        _run_ptoas(
+            str(source),
+            str(output),
+            [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"],
+        )
+        assert "TRESHAPE(" in output.read_text()
 
 
 _WINDOW_PROGRAMS = """
@@ -284,14 +289,15 @@ def _lower_default(program: ir.Program, planner: passes.MemoryPlanner) -> ir.Pro
 
 def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addressed: bool) -> str:
     text = codegen.PTOCodegen().generate(program, emit_tile_addr=False, emit_source_loc=False)
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "window.pto", tmp_path / "window.cpp"
-    source.write_text(text)
-    arch = "a2" if backend == BackendType.Ascend910 else "a5"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
-    )
+    if find_ptoas_binary() is not None:
+        source, output = tmp_path / "window.pto", tmp_path / "window.cpp"
+        source.write_text(text)
+        arch = "a2" if backend == BackendType.Ascend910 else "a5"
+        _run_ptoas(
+            str(source),
+            str(output),
+            [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"],
+        )
     return text
 
 
@@ -333,6 +339,8 @@ def test_runtime_window_destination_is_separated_from_parent(
 ) -> None:
     # Low-level pipelines also constrain the whole parent's allocation when
     # the window offset is unknown. Default selection still excludes this form.
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
     lowered = _lower_default(_window_program("RuntimeWindow"), planner)
     _compile(tmp_path, lowered, ascend_backend, addressed=True)
 
@@ -343,7 +351,11 @@ def test_runtime_window_destination_is_separated_from_parent(
 # set_validshape narrows them, then the sum states its own.
 @pytest.mark.parametrize("name,updates", [("RuntimeValid", 2), ("NarrowedValid", 3)])
 def test_runtime_valid_extents_update_the_handle_metadata(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, name: str, updates: int
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+    name: str,
+    updates: int,
 ) -> None:
     lowered = _lower_default(_window_program(name), planner)
     assert len(_calls(lowered, "buffer.set_validshape")) == updates
@@ -447,12 +459,19 @@ def test_assemble_preserves_a_partially_valid_target(
     assert copies
     for copy in copies:
         ir.assert_structural_equal(copy.args[0].type, copy.args[1].type)
-    text = _compile(tmp_path, lowered, ascend_backend, addressed=planner != passes.MemoryPlanner.PTOAS)
+    text = _compile(
+        tmp_path,
+        lowered,
+        ascend_backend,
+        addressed=planner != passes.MemoryPlanner.PTOAS,
+    )
     assert "pto.tmov ins(" in text
 
 
+# Explicit True is identical to the default PassContext setting; the mixed
+# rollout test in test_lower_tile_to_buffer.py covers both spellings.
 @pytest.mark.parametrize("planner", _PLANNERS)
-@pytest.mark.parametrize("enabled", [None, True, False])
+@pytest.mark.parametrize("enabled", [None, False], ids=["default", "off"])
 @pytest.mark.parametrize("dtype_name", ["FP16", "BF16", "FP32", "INT32"])
 def test_default_reshape_preserves_bytes_in_debug(planner, enabled, dtype_name):
     options = {} if enabled is None else {"enable_buffer_ir": enabled}

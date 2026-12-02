@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -48,6 +49,30 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         help="Fail before running tests if a supported PTOAS compiler is unavailable.",
     )
+    parser.addoption(
+        "--exclude-codegen-ptoas",
+        action="store_true",
+        help="Exclude marked codegen tests already selected by the dedicated PTOAS CI step.",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep the ordinary CI selector complementary to the existing codegen guard."""
+    if not config.getoption("--exclude-codegen-ptoas"):
+        return
+    codegen_dir = Path(__file__).resolve().parent / "codegen"
+    selected: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for item in items:
+        # Outside codegen the original optional PTOAS cases remain in ordinary
+        # UT collection; the dedicated step does not cover that directory tree.
+        if item.path.is_relative_to(codegen_dir) and item.get_closest_marker("ptoas_compile"):
+            deselected.append(item)
+        else:
+            selected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 def pytest_configure(config: pytest.Config) -> None:

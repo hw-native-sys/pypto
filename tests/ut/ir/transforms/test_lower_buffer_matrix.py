@@ -64,21 +64,21 @@ def _allocations(program: ir.Program) -> list[tuple[ir.BufferType, ir.Call]]:
     return result
 
 
-def _compile_native(tmp_path: Path, program: ir.Program, backend: BackendType, addressed: bool) -> str:
+def _matrix_mlir(program: ir.Program) -> str:
     # PTOCodegen accepts device functions only; pl.at outlining leaves an orchestration parent.
     device = [function for function in program.functions.values() if ir.is_incore_type(function.func_type)]
     program = ir.Program(device, program.name, program.span)
     text = codegen.PTOCodegen().generate(program, emit_tile_addr=False, emit_source_loc=False)
-    text = text if isinstance(text, str) else "".join(text.values())
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    return text if isinstance(text, str) else "".join(text.values())
+
+
+def _assemble_matrix(tmp_path: Path, text: str, backend: BackendType, addressed: bool) -> None:
     source, output = tmp_path / "matrix.pto", tmp_path / "matrix.cpp"
     source.write_text(text)
     arch = "a2" if backend == BackendType.Ascend910 else "a5"
     _run_ptoas(
         str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
     )
-    return text
 
 
 def _explicit_matmul(operand: str, accumulator: str) -> ir.Program:
@@ -144,7 +144,10 @@ class SingleCGrid:
                         assert isinstance(destination, ir.Var)
                         assert destination.name_hint in local_accumulators
         assert any(d.memory_space == ir.MemorySpace.Acc for d, _ in _allocations(lowered))
-    _compile_native(tmp_path, lowered, BackendType.Ascend910, addressed=False)
+    text = _matrix_mlir(lowered)
+    assert "pto.tmatmul" in text
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, BackendType.Ascend910, addressed=False)
 
 
 @pytest.mark.parametrize(
@@ -166,6 +169,9 @@ class SingleCGrid:
 def test_ptoas_chained_matmul_retains_native_compilation(
     tmp_path: Path, ascend_backend: BackendType, enable_buffer_ir: bool
 ) -> None:
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
     # This is the original system-test geometry, not an allocator workaround.
     # Forcing PTOAS to single-C made its native greedy allocator request 96 KiB
     # of Left storage against 64 KiB on A2/A3. Preserve its pre-policy chooser
@@ -196,7 +202,7 @@ def test_ptoas_chained_matmul_retains_native_compilation(
             [], memory_planner=passes.MemoryPlanner.PTOAS, enable_buffer_ir=enable_buffer_ir
         ):
             lowered = PassManager(OptimizationStrategy.Default).run_passes(Before)
-        _compile_native(tmp_path, lowered, ascend_backend, addressed=False)
+        _assemble_matrix(tmp_path, _matrix_mlir(lowered), ascend_backend, addressed=False)
     except RuntimeError as error:
         if ascend_backend == BackendType.Ascend950:
             # Only this diagnosed native overflow is an expected failure; a
@@ -211,7 +217,11 @@ def test_ptoas_chained_matmul_retains_native_compilation(
     "operand,accumulator", [("FP16", "FP32"), ("BF16", "FP32"), ("FP32", "FP32"), ("INT8", "INT32")]
 )
 def test_cube_pipeline_lowers_to_explicit_matrix_storage_and_writes(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, operand: str, accumulator: str
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+    operand: str,
+    accumulator: str,
 ) -> None:
     lowered = _lower(_explicit_matmul(operand, accumulator), planner)
     names = _call_names(lowered)
@@ -224,9 +234,11 @@ def test_cube_pipeline_lowers_to_explicit_matrix_storage_and_writes(
     )
     addressed = planner != passes.MemoryPlanner.PTOAS
     assert all((len(call.args) == 2) == addressed for _, call in _allocations(lowered))
-    text = _compile_native(tmp_path, lowered, ascend_backend, addressed)
+    text = _matrix_mlir(lowered)
     assert text.count("pto.tmatmul ins(") == 1 and text.count("pto.tmatmul.acc ins(") == 1
     assert text.count("pto.tmov ins(") == 2 and "loc=acc" in text and "fractal=1024" in text
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, ascend_backend, addressed)
 
 
 def _conditional_accumulation(init_cond: str) -> ir.Program:
@@ -281,8 +293,10 @@ def test_init_cond_selects_explicit_initializing_and_accumulating_writes(
     assert len(conditionals) == branches
     for branch in conditionals:
         assert branch.else_body is not None and not branch.return_vars
-    text = _compile_native(tmp_path, lowered, BackendType.Ascend910, planner != passes.MemoryPlanner.PTOAS)
+    text = _matrix_mlir(lowered)
     assert text.count("scf.if") == branches
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, BackendType.Ascend910, planner != passes.MemoryPlanner.PTOAS)
 
 
 def _wider_accumulator(init_cond: str, valid_columns: int = 24) -> ir.Program:
@@ -338,12 +352,14 @@ def test_wider_accumulator_is_written_through_a_product_shaped_view(
     if addressed:
         assert len({str(call.args[1]) for _, call in accumulators}) == 1
     assert names["buffer.reshape"] == (0 if addressed else 1)
-    text = _compile_native(tmp_path, lowered, ascend_backend, addressed)
+    text = _matrix_mlir(lowered)
     for line in text.splitlines():
         if "pto.tmatmul" in line:
             inputs, output = line.split("outs(", 1)
             # Every native destination matches its product: rhs is the last input.
             assert re.findall(r"v_col=(\d+)", inputs)[-1] == re.findall(r"v_col=(\d+)", output)[0], line
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, ascend_backend, addressed)
 
 
 @pl.program
@@ -363,13 +379,17 @@ class AutoTiledMatmul:
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_auto_tiled_matmul_extracts_l0_windows_from_mat(
-    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
 ) -> None:
     lowered = _lower(AutoTiledMatmul, planner)
     names = _call_names(lowered)
     assert names["buffer.extract"] >= 2 and names["buffer.matmul"] + names["buffer.matmul_acc"] >= 2
-    text = _compile_native(tmp_path, lowered, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
+    text = _matrix_mlir(lowered)
     assert "pto.textract ins(" in text
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
 
 
 @pl.program
@@ -404,8 +424,10 @@ def test_transposed_operand_relabels_its_mat_window_without_a_copy(
         assert len(addresses) == 2
     else:
         assert len(mats) == 2 and names["buffer.reshape"] == 1
-    text = _compile_native(tmp_path, lowered, BackendType.Ascend910, addressed)
+    text = _matrix_mlir(lowered)
     assert text.count("pto.treshape") == (0 if addressed else 1)
+    if find_ptoas_binary() is not None:
+        _assemble_matrix(tmp_path, text, BackendType.Ascend910, addressed)
 
 
 def test_fixpipe_quantized_store_is_rejected_until_its_transfer_recipe_exists():
@@ -652,8 +674,10 @@ def _matrix_data(rows, cols, dtype, modulus=7):
     return values.to(dtype) if dtype == torch.int8 else values.to(dtype) / 4
 
 
+# Explicit True is identical to the default PassContext setting; the mixed
+# rollout test in test_lower_tile_to_buffer.py covers both spellings.
 @pytest.mark.parametrize("planner", _PLANNERS)
-@pytest.mark.parametrize("enabled", [None, True, False])
+@pytest.mark.parametrize("enabled", [None, False], ids=["default", "off"])
 @pytest.mark.parametrize(
     "operand,dtype",
     [("FP16", torch.float16), ("BF16", torch.bfloat16), ("FP32", torch.float32), ("INT8", torch.int8)],

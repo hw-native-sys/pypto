@@ -6,14 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""
-910 PTO Backend: Block-level Operations Codegen Test.
-
-This test validates code generation for all supported tile-level operations
-(Tile-Tile and Tile-Scalar) in the 910 PTO backend. It creates kernels for
-each operation type, compiles them through the PassManager and PTOCodegen,
-and verifies the generated orchestration code.
-"""
+"""PTO backend code-generation regressions and tile-level instruction contracts."""
 
 import re
 import subprocess
@@ -145,7 +138,7 @@ def validate_kernel_codegen(kernel_name: str, mlir_code: str) -> None:
     expected_api = get_expected_pto_api(kernel_name)
 
     # Validate expected PTO API is present
-    assert expected_api in mlir_code, f"Kernel {kernel_name} should generate {expected_api} call"
+    assert f"{expected_api} " in mlir_code, f"Kernel {kernel_name} should generate {expected_api} call"
 
     # Validate memory operations are present
     assert "pto.tload" in mlir_code, f"Kernel {kernel_name} should contain pto.tload operation"
@@ -153,6 +146,9 @@ def validate_kernel_codegen(kernel_name: str, mlir_code: str) -> None:
     assert "pto.partition_view" in mlir_code, (
         f"Kernel {kernel_name} should contain pto.partition_view operation"
     )
+
+    if kernel_name == "kernel_matmul_acc":
+        assert "pto.tmatmul " in mlir_code, mlir_code
 
     # Category-specific validations
     if category == "binary_tile_tile":
@@ -176,11 +172,11 @@ def validate_kernel_codegen(kernel_name: str, mlir_code: str) -> None:
             f"Tile-scalar op {kernel_name} should have at least 1 tload operation, got {tload_count}"
         )
 
-    elif category == "comparison":
+    elif category in ("comparison", "matmul"):
         # Comparison ops should load two tiles
         tload_count = mlir_code.count("pto.tload")
         assert tload_count >= 2, (
-            f"Comparison op {kernel_name} should have at least 2 tload operations, got {tload_count}"
+            f"{category} op {kernel_name} should have at least 2 tload operations, got {tload_count}"
         )
 
 
@@ -2053,7 +2049,6 @@ class TestRemainderFamilyCodegen:
         with pytest.raises(ValueError, match="tmp not to overlap source operand 1"):
             self._generate_mlir(Program, BackendType.Ascend910)
 
-    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
         "op_name,dtype,width,high_precision,required_cols",
         [
@@ -2068,7 +2063,7 @@ class TestRemainderFamilyCodegen:
             ("rem", pl.FP32, 576, True, 6880),  # Nine vectors share an eight-vector compensation batch.
         ],
     )
-    @pytest.mark.parametrize("shortfall", [0, 1])
+    @pytest.mark.parametrize("shortfall", [pytest.param(0, marks=pytest.mark.ptoas_compile), 1])
     def test_a2a3_remainder_scratch_workspace(
         self, tmp_path, capfd, op_name, dtype, width, high_precision, required_cols, shortfall
     ):
@@ -3564,7 +3559,7 @@ class TestTileAssembleCodegen:
         mlir = self._generate_mlir(Prog)
         assert "pto.tinsert" not in mlir
         if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
+            return  # The MLIR check above is independent of PTOAS.
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert "TMOV(" in cpp
 
@@ -4788,27 +4783,6 @@ class TestLevel3StaticViewCodegen:
         assert "%tcvt_tmp_view" in tcvt_line and "%tcvt_dst_view" in tcvt_line, tcvt_line
         assert "v_row=?" not in tcvt_line and "v_col=?" not in tcvt_line, tcvt_line
 
-    def test_tcolsum_binary_emits_static_view_for_tmp(self):
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def main(
-                self,
-                input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
-                tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
-                tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
-                    [16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
-                )
-                result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
-                return pl.store(result, [0, 0], output)
-
-        mlir = self._generate_mlir(Prog)
-        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
-        assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
-        assert "isBinary = true" in tcolsum_line, tcolsum_line
-
 
 class TestColReductionCodegen:
     """Tests for column-wise reduction operations codegen (Issue #881)."""
@@ -4862,7 +4836,7 @@ class TestColReductionCodegen:
         assert ("isBinary = true" in mlir) == is_binary
 
     def test_col_sum_codegen_binary(self):
-        """tile.col_sum with tmp_tile emits isBinary = true."""
+        """tile.col_sum with tmp_tile emits isBinary and static scratch/result views."""
 
         @pl.program
         class Prog:
@@ -4882,6 +4856,9 @@ class TestColReductionCodegen:
         mlir = self._generate_mlir(Prog)
         assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
         assert "isBinary = true" in mlir, f"Expected isBinary = true in codegen output:\n{mlir}"
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
+        assert "isBinary = true" in tcolsum_line, tcolsum_line
 
     def test_col_max_codegen(self):
         """tile.col_max emits pto.tcolmax."""
@@ -4986,19 +4963,14 @@ class TestTileMoveAccAddressInvariant:
     rejects any same-address move instead of masking an upstream mismatch.
     """
 
-    def _generate_mlir(self, program_cls) -> str:
-        """Generate MLIR for all InCore functions, joined by blank lines.
+    def _generate_mlir(self, optimized: ir.Program) -> str:
+        """Generate MLIR for all lowered InCore functions, joined by blank lines.
 
         Programs that lower to split AIC/AIV kernels (e.g. ``split=UP_DOWN``)
         produce multiple InCore functions; the bad acc→acc ``pto.tmov`` may
         appear on the AIC side only.  Codegen each InCore function and
         concatenate their MLIR so regression assertions cover every variant.
         """
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
-
-        pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
         funcs = list(optimized.functions.values())
         assert funcs, "Program has no functions"
@@ -5058,7 +5030,10 @@ class TestTileMoveAccAddressInvariant:
                 vec = pl.move(acc2, target_memory=pl.MemorySpace.Vec)
                 return pl.store(vec, [0, 0], dst)
 
-        mlir = self._generate_mlir(Prog)
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910)
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
+        mlir = self._generate_mlir(optimized)
         assert not self._has_acc_to_acc_tmov(mlir), (
             f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1310):\n{mlir}"
         )
@@ -5158,7 +5133,8 @@ class TestTileMoveAccAddressInvariant:
             f"got {len(incore)} InCore function(s)"
         )
 
-        mlir = self._generate_mlir(PipelineGateUpProg)
+        mlir = self._generate_mlir(optimized)
+        assert "pto.tmatmul.acc " in mlir, mlir
         assert not self._has_acc_to_acc_tmov(mlir), (
             f"Generated MLIR contains invalid pto.tmov acc→acc (regression #1352):\n{mlir}"
         )
@@ -7226,12 +7202,16 @@ class TestA5MixedFp8MatmulCodegen:
 
         return Bias
 
+    _FORMS = [
+        ("base", "pto.tmatmul ", "TMATMUL("),
+        ("acc", "pto.tmatmul.acc", "TMATMUL_ACC("),
+        ("bias", "pto.tmatmul.bias", "TMATMUL_BIAS("),
+    ]
+
     @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
-    @pytest.mark.parametrize(
-        "form,pto_op", [("base", "pto.tmatmul "), ("acc", "pto.tmatmul.acc"), ("bias", "pto.tmatmul.bias")]
-    )
+    @pytest.mark.parametrize("form,pto_op,isa_macro", _FORMS)
     def test_mixed_fp8_operand_dtypes_reach_the_instruction(
-        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
     ):
         mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
@@ -7240,21 +7220,11 @@ class TestA5MixedFp8MatmulCodegen:
         assert f"loc=left, dtype={lhs_text}" in line
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
-
-    @pytest.mark.parametrize("lhs_dtype,rhs_dtype,lhs_text,rhs_text", _A5_PAIRS)
-    @pytest.mark.parametrize(
-        "form,isa_macro",
-        [("base", "TMATMUL("), ("acc", "TMATMUL_ACC("), ("bias", "TMATMUL_BIAS(")],
-    )
-    def test_mixed_fp8_matmul_compiles_with_native_ptoas(
-        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, isa_macro
-    ):
-        """The real assembler, not just our own expectation of it, accepts the pair."""
-        mlir = self._generate_mlir(self._matmul_program(lhs_dtype, rhs_dtype, form))
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
-        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-        assert isa_macro in cpp
+        # Reuse exactly the same artifact for the optional native mnemonic check.
+        # The dtype assertions also run when PTOAS is not installed.
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert isa_macro in cpp
 
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_mixed_fp8_matmul_is_rejected_on_a2a3(self, form):
@@ -7389,27 +7359,17 @@ class TestA5GemvCodegen:
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
     @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
     def test_fp8_operand_dtypes_reach_the_instruction(
-        self, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
+        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
     ):
         mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
         line = next(line for line in mlir.splitlines() if pto_op in line)
-        # Each operand keeps its own dtype: the lhs row vector in left, the rhs
-        # matrix in right, and dst is the f32 Acc tile GEMV always produces.
+        # Each operand keeps its own dtype; dst is the f32 Acc tile.
         assert f"loc=left, dtype={lhs_text}" in line
         assert f"loc=right, dtype={rhs_text}" in line
         assert "loc=acc, dtype=f32" in line
-
-    @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype", "lhs_text", "rhs_text"), _FP8_PAIRS)
-    @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
-    def test_fp8_gemv_compiles_with_native_ptoas(
-        self, tmp_path, lhs_dtype, rhs_dtype, lhs_text, rhs_text, form, pto_op, isa_macro
-    ):
-        """The real assembler, not just our own expectation of it, accepts the pair."""
-        mlir = self._generate_mlir(self._gemv_program(lhs_dtype, rhs_dtype, form))
-        if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
-        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-        assert isa_macro in cpp
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert isa_macro in cpp
 
     @pytest.mark.parametrize(("dtype", "out_dtype", "dtype_text"), _WIDE_PAIRS)
     @pytest.mark.parametrize(("form", "pto_op", "isa_macro"), _FORMS)
@@ -7428,7 +7388,7 @@ class TestA5GemvCodegen:
         assert f"loc=left, dtype={dtype_text}" in line
         assert f"loc=right, dtype={dtype_text}" in line
         if find_ptoas_binary() is None:
-            pytest.skip("PTOAS is not available")
+            return  # The dtype assertions above do not require PTOAS.
         cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
         assert isa_macro in cpp
 

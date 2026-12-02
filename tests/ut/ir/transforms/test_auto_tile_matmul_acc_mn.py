@@ -13,11 +13,12 @@ The canonical form has two source spellings and both must reach the same
 loop-level M/N tiling: the peeled ``if k0 == 0: matmul else: matmul_acc`` and
 the predicated single ``matmul_acc(acc, lhs, rhs, init_cond=(k0 == 0))``. Each
 peeled kernel below therefore has a predicated twin, and
-``test_peeled_and_predicated_retile_to_structurally_equal_output`` pins that the
+``test_canonical_split_k_tiles_both_m_and_n_with_boundaries`` pins that the
 two retiled programs differ only in that reduction statement.
 """
 
 import re
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -449,26 +450,20 @@ class _PeelToPredicate(ir.IRMutator):
         return ir.SeqStmts([*prefixes[0], ir.AssignStmt(phi, predicated, stmt.span)], stmt.span)
 
 
-def test_issue_2232_canonical_input_shape():
-    """Pin the real loop/if/matmul_acc shape seen by AutoTileMatmulL0."""
-    before = _lower_to_auto_tile_input(_jit_program(issue_2232_repro))
+def _assert_canonical_input_shape(before, predicated):
+    """Pin the real loop/matmul_acc shape seen by AutoTileMatmulL0."""
     printed = ir.python_print(before)
+    assert "pl.pipeline(" in printed
     assert "pl.tile.matmul_acc(" in printed
-    assert "pl.pipeline(" in printed
-    assert "if " in printed
-
-
-def test_predicated_canonical_input_shape():
-    """The predicated twin reaches AutoTile as one 4-operand MAD, no branch."""
-    before = _lower_to_auto_tile_input(_jit_program(issue_2232_repro_predicated))
-    printed = ir.python_print(before)
-    assert "pl.pipeline(" in printed
-    assert "if " not in printed
-    # acc, lhs, rhs, init_cond -- the predicate is the fourth operand.
-    match = re.search(r"pl\.tile\.matmul_acc\(([^)]*)\)", printed)
-    assert match, printed
-    assert len(match.group(1).split(", ")) == 4, printed
-    assert "== 0)" in printed
+    if not predicated:
+        assert "if " in printed
+    else:
+        assert "if " not in printed
+        # acc, lhs, rhs, init_cond -- the predicate is the fourth operand.
+        match = re.search(r"pl\.tile\.matmul_acc\(([^)]*)\)", printed)
+        assert match, printed
+        assert len(match.group(1).split(", ")) == 4, printed
+        assert "== 0)" in printed
 
 
 def _assert_int8_l0_k_alignment(program):
@@ -497,185 +492,87 @@ def _assert_int8_l0_k_alignment(program):
     assert operands.count > 0
 
 
+def _retile(before):
+    with passes.PassContext([ir.make_roundtrip_instrument()]):
+        return passes.auto_tile_matmul_l0()(before)
+
+
+def _assert_matching_output_grids(peeled, predicated):
+    """Every store carries its Acc shape, valid shape, offsets and output link."""
+    peeled_stores = _collect_store_calls(peeled)
+    predicated_stores = _collect_store_calls(predicated)
+    assert len(peeled_stores) >= 2
+    assert len(peeled_stores) == len(predicated_stores)
+    for peeled_store, predicated_store in zip(peeled_stores, predicated_stores):
+        ir.assert_structural_equal(peeled_store, predicated_store, True)
+
+
 def test_issue_2232_loop_level_mn_tiling():
-    """The full [16, 1152] accumulator disappears. AutoTile clones the source
-    split-K loop once per output-N tile, narrows the GM loads, completes all
-    eight K blocks, and only then stores that output tile."""
-    before = _lower_to_auto_tile_input(_jit_program(issue_2232_repro))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
+    """Both spellings narrow loads and finish all eight K blocks before storing.
 
-    printed = ir.python_print(after)
-    assert "pl.Tile[[16, 1152], pl.INT32" not in printed
-    assert "[128, 1152], [128, 1152]" not in printed
+    Use the same retiled program for the per-spelling shape and grid parity
+    checks rather than repeating the full lowering prefix and AutoTile.
+    """
     choice = _canonical_choice(M, N, K_TILE, K_TOTAL // K_TILE, int8=True)
     count = _canonical_grid_size(M, N, choice)
-    assert printed.count("in pl.pipeline(8, stage=2") == count
-    assert printed.count("pl.tile.store(") == count
-    assert "n0__ssa_v0 + " in printed
-    # The enclosing-loop fold emits the selected inner-K blocking directly.
-    assert "target_memory=pl.Mem.Right" in printed
-    assert "pl.tile.matmul_acc(" in printed
-    _assert_int8_l0_k_alignment(after)
-
-
-def test_predicated_issue_2232_loop_level_mn_tiling():
-    """The predicated spelling is not a tiling cliff: same grid, same loads,
-    same stores as the peeled spelling, and no branch in the result."""
-    before = _lower_to_auto_tile_input(_jit_program(issue_2232_repro_predicated))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
-
-    printed = ir.python_print(after)
-    assert "pl.Tile[[16, 1152], pl.INT32" not in printed
-    assert "[128, 1152], [128, 1152]" not in printed
-    choice = _canonical_choice(M, N, K_TILE, K_TOTAL // K_TILE, int8=True)
-    count = _canonical_grid_size(M, N, choice)
-    assert printed.count("in pl.pipeline(8, stage=2") == count
-    assert printed.count("pl.tile.store(") == count
-    assert "n0__ssa_v0 + " in printed
-    assert "target_memory=pl.Mem.Right" in printed
-    assert "pl.tile.matmul_acc(" in printed
-    assert "if " not in printed
-    _assert_int8_l0_k_alignment(after)
+    outputs = []
+    for kernel, predicated in ((issue_2232_repro, False), (issue_2232_repro_predicated, True)):
+        before = _lower_to_auto_tile_input(_jit_program(kernel))
+        _assert_canonical_input_shape(before, predicated)
+        after = _retile(before)
+        outputs.append(after)
+        printed = ir.python_print(after)
+        assert "pl.Tile[[16, 1152], pl.INT32" not in printed
+        assert "[128, 1152], [128, 1152]" not in printed
+        assert printed.count("in pl.pipeline(8, stage=2") == count
+        assert printed.count("pl.tile.store(") == count
+        assert "n0__ssa_v0 + " in printed
+        # The enclosing-loop fold emits the selected inner-K blocking directly.
+        assert "target_memory=pl.Mem.Right" in printed
+        assert "pl.tile.matmul_acc(" in printed
+        if predicated:
+            assert "if " not in printed
+        _assert_int8_l0_k_alignment(after)
+    _assert_matching_output_grids(*outputs)
 
 
 def test_canonical_split_k_tiles_both_m_and_n_with_boundaries():
-    """The enclosing-loop rewrite is a general 2D output grid, not an N-only
-    special case for issue #2232. Every generated output tile reruns both source
-    K blocks; no full-shape Acc or operand load survives."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_mn))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
-
-    printed = ir.python_print(after)
-    assert "pl.Tile[[272, 144], pl.INT32, pl.Mem.Acc]" not in printed
-    assert "[272, 128], [272, 128]" not in printed
-    assert "[128, 144], [128, 144]" not in printed
-    source_k_loops = printed.count("in pl.pipeline(2, stage=2")
-    output_stores = printed.count("pl.tile.store(")
-    assert source_k_loops >= 4
-    assert output_stores == source_k_loops
-    assert "[144, 0]" in printed  # M boundary tile
-    assert "[0, 128]" in printed  # N boundary tile
-    # The logical 16-column N tail occupies a legal 32-column INT8 Mat box;
-    # that same physical/logical split propagates through the Acc chain.
-    assert "[128, 32], [128, 16], target_memory=pl.Mem.Mat" in printed
-    assert "pl.Tile[[128, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[128, 16])]" in printed
-    # Stores keep the logical output offsets and rely on valid_shape to avoid
-    # transferring padded columns.
-    assert "pl.tile.store(acc__rv_v2_mn3, [144, 128]" in printed
-
-
-def test_predicated_canonical_split_k_tiles_both_m_and_n_with_boundaries():
-    """The 2D output grid, the box-padded N tail and the store offsets are the
-    same for the predicated spelling."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_mn_predicated))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
-
-    printed = ir.python_print(after)
-    assert "pl.Tile[[272, 144], pl.INT32, pl.Mem.Acc]" not in printed
-    assert "[272, 128], [272, 128]" not in printed
-    assert "[128, 144], [128, 144]" not in printed
-    source_k_loops = printed.count("in pl.pipeline(2, stage=2")
-    assert source_k_loops >= 4
-    assert printed.count("pl.tile.store(") == source_k_loops
-    assert "[144, 0]" in printed  # M boundary tile
-    assert "[0, 128]" in printed  # N boundary tile
-    assert "[128, 32], [128, 16], target_memory=pl.Mem.Mat" in printed
-    assert "pl.Tile[[128, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[128, 16])]" in printed
-    assert "pl.tile.store(acc__rv_v2_mn3, [144, 128]" in printed
-    assert "if " not in printed
-
-
-def test_padded_n_boundary_retains_valid_shape_through_inner_k_rewrite():
-    """A box-padded 16-column output tail remains logically 16 columns when
-    the selected K schedule is emitted. In particular, the inner loop's Acc
-    initializer must not widen its valid N extent back to the physical 32."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_n_boundary_retiles_k))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
-
-    printed = ir.python_print(after)
-    choice = _canonical_choice(WIDE_M, WIDE_N, COMPOSE_K_TILE, 2, int8=True)
-    count = _canonical_grid_size(WIDE_M, WIDE_N, choice)
-    assert printed.count("in pl.pipeline(2, stage=2") == count
-    assert printed.count("pl.tile.store(") == count
-    assert "[384, 32], [384, 16], target_memory=pl.Mem.Mat" in printed
-    assert (
-        f"[{choice.k}, 32], pl.INT8, pl.Mem.Right, pl.TileView(valid_shape=[{choice.k}, 16], "
-        "compact=pl.CompactMode.normal)"
-    ) in printed
-    tail_m = WIDE_M % choice.m or choice.m
-    assert (
-        f"pl.Tile[[{tail_m}, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[{tail_m}, 16])]" in printed
-    )
-    assert "pl.tile.set_validshape(" in printed
-    assert "pl.tile.store(acc__rv_v2_mn2, [0, 128]" in printed
-
-
-def test_predicated_padded_n_boundary_retains_valid_shape_through_inner_k_rewrite():
-    """Emitting the selected K schedule in the predicated fold keeps the
-    16-column logical tail, exactly as the peeled spelling does."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_n_boundary_retiles_k_predicated))
-    with passes.PassContext([ir.make_roundtrip_instrument()]):
-        after = passes.auto_tile_matmul_l0()(before)
-
-    printed = ir.python_print(after)
-    choice = _canonical_choice(WIDE_M, WIDE_N, COMPOSE_K_TILE, 2, int8=True)
-    count = _canonical_grid_size(WIDE_M, WIDE_N, choice)
-    assert printed.count("in pl.pipeline(2, stage=2") == count
-    assert printed.count("pl.tile.store(") == count
-    assert "[384, 32], [384, 16], target_memory=pl.Mem.Mat" in printed
-    assert (
-        f"[{choice.k}, 32], pl.INT8, pl.Mem.Right, pl.TileView(valid_shape=[{choice.k}, 16], "
-        "compact=pl.CompactMode.normal)"
-    ) in printed
-    tail_m = WIDE_M % choice.m or choice.m
-    assert (
-        f"pl.Tile[[{tail_m}, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[{tail_m}, 16])]" in printed
-    )
-    assert "pl.tile.set_validshape(" in printed
-    assert "pl.tile.store(acc__rv_v2_mn2, [0, 128]" in printed
-
-
-def test_peeled_and_predicated_retile_to_structurally_equal_output():
-    """The two spellings differ only in the reduction statement they carry.
-
-    The retiler clones whichever body it matched, so the peeled output keeps its
-    ``if`` / phi and the predicated output keeps its single 4-operand MAD -- that
-    difference is expected and is asserted below. Everything the fold actually
-    decides (the output grid, each narrowed load's offsets / shape /
-    ``valid_shape``, every Acc initializer, the loop trip counts, the store
-    chain) must be identical, which is what collapsing the peel back into the
-    predicated form and comparing structurally proves.
-
-    ``canonical_split_k_mn`` is the kernel where the comparison can be made
-    whole-body: its selected per-tile K fits one L0 block, so the identical
-    operand extracts in both branches can be hoisted for normalization.
-    Where an inner K pipeline is needed the spellings stop being collapsible
-    -- the peel becomes *two* inner K-loops behind a branch while the predicate
-    becomes one -- and
-    ``test_peeled_and_predicated_emit_the_same_output_grid`` covers the grid
-    parity for those instead.
-    """
+    """Both spellings emit the same M/N grid, including the box-padded N tail."""
     outputs = []
-    for kernel in (canonical_split_k_mn, canonical_split_k_mn_predicated):
+    for kernel, predicated in ((canonical_split_k_mn, False), (canonical_split_k_mn_predicated, True)):
         before = _lower_to_auto_tile_input(_jit_program(kernel))
-        with passes.PassContext([ir.make_roundtrip_instrument()]):
-            outputs.append(passes.auto_tile_matmul_l0()(before))
+        if not predicated:
+            _assert_split_k_preserves_store_attrs_on_every_output_tile(before)
+        after = _retile(before)
+        outputs.append(after)
+        printed = ir.python_print(after)
+        assert "pl.Tile[[272, 144], pl.INT32, pl.Mem.Acc]" not in printed
+        assert "[272, 128], [272, 128]" not in printed
+        assert "[128, 144], [128, 144]" not in printed
+        source_k_loops = printed.count("in pl.pipeline(2, stage=2")
+        assert source_k_loops >= 4
+        assert printed.count("pl.tile.store(") == source_k_loops
+        assert "[144, 0]" in printed  # M boundary tile
+        assert "[0, 128]" in printed  # N boundary tile
+        # The logical 16-column N tail occupies a legal 32-column INT8 Mat box;
+        # that physical/logical split propagates through the Acc chain.
+        assert "[128, 32], [128, 16], target_memory=pl.Mem.Mat" in printed
+        assert "pl.Tile[[128, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[128, 16])]" in printed
+        assert "pl.tile.store(acc__rv_v2_mn3, [144, 128]" in printed
+        assert ("if " in printed) is (not predicated)
+
     after_peeled, after_predicated = outputs
+    _assert_matching_output_grids(after_peeled, after_predicated)
 
-    assert "if " in ir.python_print(after_peeled)
-    assert "if " not in ir.python_print(after_predicated)
-
+    # The retiler clones whichever body it matched. This shape's per-tile K fits
+    # one L0 block, so folding the peel into a predicated MAD proves that every
+    # other decision (loads, valid shapes, Acc initializers and loop counts) is
+    # structurally equal. Inner-K schedules with distinct branch shapes instead
+    # use only the store-sequence comparison.
     normalized = _PeelToPredicate().visit_program(after_peeled)
     assert "if " not in ir.python_print(normalized)
-    # AutoTile only rewrites the InCore body; the enclosing SPMD / orchestration
-    # wrappers differ solely in the callee name the two kernels were declared
-    # with. Compare bodies and let auto-mapping pair up the (necessarily
-    # distinct) Var objects.
+    # The enclosing SPMD / orchestration wrappers differ only by callee name;
+    # compare InCore bodies and use auto-mapping for distinct Var objects.
     peeled_bodies = _incore_bodies(normalized)
     predicated_bodies = _incore_bodies(after_predicated)
     assert len(peeled_bodies) == 1
@@ -683,35 +580,29 @@ def test_peeled_and_predicated_retile_to_structurally_equal_output():
     ir.assert_structural_equal(peeled_bodies[0], predicated_bodies[0], True)
 
 
-@pytest.mark.parametrize(
-    ("peeled", "predicated"),
-    [
-        (issue_2232_repro, issue_2232_repro_predicated),
-        (canonical_split_k_mn, canonical_split_k_mn_predicated),
-        (canonical_split_k_n_boundary_retiles_k, canonical_split_k_n_boundary_retiles_k_predicated),
-    ],
-)
-def test_peeled_and_predicated_emit_the_same_output_grid(peeled, predicated):
-    """Neither spelling is a tiling cliff: same grid, tile by tile.
-
-    Every ``tile.store`` the fold emits carries the whole per-tile decision --
-    which Acc tile is drained (its physical shape and ``valid_shape`` come from
-    the compared Var's type), at which output offset, and onto which link of the
-    output chain. Comparing the store sequences structurally therefore pins that
-    both spellings picked the same output grid, without requiring the reduction
-    bodies to be collapsible onto each other.
-    """
-    grids = []
-    for kernel in (peeled, predicated):
-        before = _lower_to_auto_tile_input(_jit_program(kernel))
-        with passes.PassContext([ir.make_roundtrip_instrument()]):
-            grids.append(_collect_store_calls(passes.auto_tile_matmul_l0()(before)))
-    peeled_stores, predicated_stores = grids
-
-    assert len(peeled_stores) >= 2
-    assert len(peeled_stores) == len(predicated_stores)
-    for peeled_store, predicated_store in zip(peeled_stores, predicated_stores):
-        ir.assert_structural_equal(peeled_store, predicated_store, True)
+def test_padded_n_boundary_retains_valid_shape_through_inner_k_rewrite():
+    """Both selected inner-K schedules must retain a padded output's logical N=16."""
+    choice = _canonical_choice(WIDE_M, WIDE_N, COMPOSE_K_TILE, 2, int8=True)
+    count = _canonical_grid_size(WIDE_M, WIDE_N, choice)
+    tail_m = WIDE_M % choice.m or choice.m
+    outputs = []
+    for kernel in (canonical_split_k_n_boundary_retiles_k, canonical_split_k_n_boundary_retiles_k_predicated):
+        after = _retile(_lower_to_auto_tile_input(_jit_program(kernel)))
+        outputs.append(after)
+        printed = ir.python_print(after)
+        assert printed.count("in pl.pipeline(2, stage=2") == count
+        assert printed.count("pl.tile.store(") == count
+        assert "[384, 32], [384, 16], target_memory=pl.Mem.Mat" in printed
+        assert (
+            f"[{choice.k}, 32], pl.INT8, pl.Mem.Right, pl.TileView(valid_shape=[{choice.k}, 16], "
+            "compact=pl.CompactMode.normal)"
+        ) in printed
+        assert (
+            f"pl.Tile[[{tail_m}, 32], pl.INT32, pl.Mem.Acc, pl.TileView(valid_shape=[{tail_m}, 16])]"
+        ) in printed
+        assert "pl.tile.set_validshape(" in printed
+        assert "pl.tile.store(acc__rv_v2_mn2, [0, 128]" in printed
+    _assert_matching_output_grids(*outputs)
 
 
 def test_padding_only_output_columns_are_not_grid_work():
@@ -1166,10 +1057,10 @@ def test_symbolic_padded_output_localizes_valid_shape_across_mn_grid():
     assert "valid_n - pl.cast(256, pl.UINT64)" not in printed
 
 
-def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
+def _assert_split_k_preserves_store_attrs_on_every_output_tile(before):
     """The one source store becomes one store per output tile without losing
     compiler metadata carried in ``Call.attrs``."""
-    before = _lower_to_auto_tile_input(_jit_program(canonical_split_k_mn))
+    original = ir.serialize(before)
     stamped = _StampStoreAttrs().visit_program(before)
     after = passes.auto_tile_matmul_l0()(stamped)
 
@@ -1177,6 +1068,8 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     collector.visit_program(after)
     assert len(collector.attrs) >= 4
     assert all(attrs.get("test_store_marker") == 2232 for attrs in collector.attrs)
+    # The unstamped prefix is reused by the original tiling assertions.
+    assert ir.serialize(before) == original
 
 
 @pytest.mark.parametrize(
@@ -1185,19 +1078,14 @@ def test_canonical_split_k_preserves_store_attrs_on_every_output_tile():
     ids=["issue-2232-wide-n", "general-mn-grid"],
 )
 def test_issue_2232_full_default_pipeline_allocates(kernel):
-    """After loop-level M/N tiling, each peeled split-K pattern reaches
-    concrete allocation in the complete Default pipeline.
+    """Verify the peeled JIT kernels at every stage of the unit-test pipeline.
 
-    Keep these as separate cases: the wide-N reproducer and general two-axis
-    grid exercise different physical accumulator windows, and a failure in one
-    must not prevent the other from reaching MemoryReuse.
+    The corresponding system tests assemble and execute these kernels, while
+    the UT's roundtrip instrument verifies the intermediate compiler IR.
     """
-    from pypto.ir.pass_manager import OptimizationStrategy, PassManager  # noqa: PLC0415
-
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
-    pass_manager = PassManager.get_strategy(OptimizationStrategy.Default)
-    result = pass_manager.run_passes(_jit_program(kernel))
+    result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_jit_program(kernel))
     assert result is not None
 
 
@@ -1463,37 +1351,34 @@ class _CanonicalMadOperands(ir.IRVisitor):
         super().visit_call(op)
 
 
-@pytest.mark.parametrize(
-    "planner,dbc",
-    [
-        (passes.MemoryPlanner.PYPTO, False),
-        (passes.MemoryPlanner.PYPTO, True),
-        (passes.MemoryPlanner.DSA_RP, False),
-    ],
+# The stored legacy dbC switch no longer drives AutoTile's automatic pipeline
+# recognizer. Its on/off contract is tested separately in test_auto_tile_matmul_l0.
+# Every shape is checked through the full pipeline and native assembler under
+# both in-tree planners, since their physical addresses differ. The peeled
+# on-device counterparts do not replace these predicated IR programs.
+_CANONICAL_SELECTED_K_CASES = (
+    pytest.param(128, 256, 128, 8, False, id="k-only"),
+    # The old recursive call discarded selected K=16.
+    pytest.param(64, 384, 96, 3, False, id="recursive-k"),
+    pytest.param(80, 288, 80, 3, False, id="boxed-n-full-k"),
+    pytest.param(128, 256, 80, 3, False, id="k-tail"),
+    pytest.param(272, 384, 176, 3, False, id="m-and-k-tail"),
+    # #2232: INT32 accumulator has 32 physical rows.
+    pytest.param(16, 1152, 128, 8, True, id="int8-wide-n"),
+    # INT8 boundary: physical N=32, valid N=16.
+    pytest.param(272, 144, 384, 2, True, id="int8-boxed-n"),
 )
-@pytest.mark.parametrize(
-    "M,N,K,R,int8",
-    [
-        (128, 256, 128, 8, False),  # K-only rewrite: source output already fits L0C.
-        (64, 384, 96, 3, False),  # Old recursive call discarded selected k=16.
-        (80, 288, 80, 3, False),  # A boxed N boundary with full-K blocks.
-        (128, 256, 80, 3, False),  # Selected k=32 with a 16-wide K tail.
-        (272, 384, 176, 3, False),  # M boundary plus separately allocated K-tail operands.
-        (16, 1152, 128, 8, True),  # #2232: INT32 accumulator has 32 physical rows.
-        (272, 144, 384, 2, True),  # INT8 boundary: physical N=32, valid N=16.
-    ],
-)
-def test_canonical_selected_k_survives_boundaries_and_native_codegen(
-    M, N, K, R, int8, planner, dbc, tmp_path
-):
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("M,N,K,R,int8", _CANONICAL_SELECTED_K_CASES)
+def test_canonical_selected_k_survives_boundaries_and_codegen(M, N, K, R, int8, planner, tmp_path):
     """Preserve selected K with PyPTO-owned placement, not PTOAS-managed allocation."""
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
     expected = _canonical_choice(M, N, K, R, int8=int8)
     before = _canonical_selected_k_input(M, N, K, R, int8=int8)
-    with passes.PassContext(
-        [ir.make_roundtrip_instrument()], memory_planner=planner, enable_pypto_l0c_double_buffer=dbc
-    ):
+    with passes.PassContext([ir.make_roundtrip_instrument()], memory_planner=planner):
         after = passes.auto_tile_matmul_l0()(before)
         operands = _CanonicalMadOperands()
         operands.visit_program(after)
@@ -1509,12 +1394,15 @@ def test_canonical_selected_k_survives_boundaries_and_native_codegen(
     assert "pto.tmatmul" in mlir
     native_ks = {int(k) for k in re.findall(r"!pto.tile_buf<loc=left,[^>]*cols=(\d+)", mlir)}
     assert native_ks == expected_ks
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    if find_ptoas_binary() is not None:
+        _assemble_canonical_mlir(mlir, tmp_path, level="level3")
+
+
+def _assemble_canonical_mlir(mlir: str, tmp_path: Path, *, level: str) -> None:
     source = tmp_path / "canonical_selected_k.pto"
     output = tmp_path / "canonical_selected_k.cpp"
     source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
+    _run_ptoas(str(source), str(output), ["--pto-arch=a2", f"--pto-level={level}", "--enable-insert-sync"])
     assert output.is_file()
 
 
@@ -1624,19 +1512,16 @@ def test_k_only_canonical_fold_preserves_declared_operand_slots(planner, operand
 
 
 def test_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(tmp_path):
-    """Retain PTOAS's working schedule instead of its known 76-KiB Left overflow."""
+    """The legacy PTOAS planner's boundary schedule reaches codegen."""
     _backend.reset_for_testing()
     _backend.set_backend_type(BackendType.Ascend910)
     before = _canonical_selected_k_input(272, 384, 176, 3)
     with passes.PassContext([ir.make_roundtrip_instrument()], memory_planner=passes.MemoryPlanner.PTOAS):
         allocated = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
     mlir = codegen.PTOCodegen().generate(allocated, emit_tile_addr=False)
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source, output = tmp_path / "compatible.pto", tmp_path / "compatible.cpp"
-    source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level2", "--enable-insert-sync"])
-    assert output.is_file()
+    assert "pto.tmatmul" in mlir
+    if find_ptoas_binary() is not None:
+        _assemble_canonical_mlir(mlir, tmp_path, level="level2")
 
 
 def test_unknown_canonical_trip_count_keeps_selected_k_without_assuming_repetition(capfd):

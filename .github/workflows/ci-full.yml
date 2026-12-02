@@ -832,7 +832,9 @@ jobs:
 
     - name: Test unit tests
       if: needs.changes.outputs.docs_only != 'true'
-      run: pytest tests/ut -n auto --maxprocesses 8 -v
+      # The dedicated compiler step covers marked tests in codegen only.
+      # Preserve ordinary collection for optional native tests elsewhere.
+      run: pytest tests/ut -n auto --maxprocesses 8 --exclude-codegen-ptoas -v
 
     - name: Skipped (documentation-only change)
       if: needs.changes.outputs.docs_only == 'true'

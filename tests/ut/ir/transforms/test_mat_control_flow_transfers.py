@@ -10,14 +10,13 @@
 """Compile issue #3049 without copying either live If input."""
 
 import re
-import subprocess
 
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
-from pypto.backend.pto_backend import _get_ptoas_flags
+from pypto.backend.pto_backend import _get_ptoas_flags, _run_ptoas
 from pypto.runtime import ExecutionMode
 
 
@@ -64,10 +63,10 @@ def mat_phi(
 def test_if_selection_does_not_copy_live_inputs(
     tmp_path, ascend_backend, pass_verification_instruments, planner, enable_buffer_ir
 ):
-    """Keep the public producer/consumer order and compile the resulting PTO."""
-    binary = find_ptoas_binary()
-    if binary is None:
-        pytest.skip("PTOAS is unavailable")
+    """Keep both live inputs distinct in emitted PTO, independent of PTOAS."""
+    # The exact kernel is assembled and run with all three planners in the
+    # default mode by test_live_mat_storage_selection.py. Keep native checks
+    # for the explicitly disabled (legacy Tile) route, too.
     with passes.PassContext(
         pass_verification_instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir
     ):
@@ -76,7 +75,6 @@ def test_if_selection_does_not_copy_live_inputs(
             output_dir=str(tmp_path),
             backend_type=BackendType.Ascend910,
             execution_mode=ExecutionMode.ONBOARD,
-            dump_passes=True,
             skip_ptoas=True,
         )
     kernels = list(tmp_path.rglob("*.pto"))
@@ -86,11 +84,7 @@ def test_if_selection_does_not_copy_live_inputs(
             if "pto.tmov" in line:
                 spaces = re.findall(r"\bloc\s*=\s*(\w+)", line)
                 assert len(spaces) == 2 and spaces[0] != spaces[1], line
-        result = subprocess.run(
-            [binary, str(kernel), "-o", str(kernel.with_suffix(".checked.cpp")), *_get_ptoas_flags(planner)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        assert result.returncode == 0, result.stderr
+        if not enable_buffer_ir and find_ptoas_binary() is not None:
+            output = kernel.with_suffix(".checked.cpp")
+            _run_ptoas(str(kernel), str(output), _get_ptoas_flags(planner))
+            assert output.is_file()

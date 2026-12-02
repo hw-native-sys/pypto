@@ -267,37 +267,14 @@ class TestAutoTileMatmulL0KOnly:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Expected)
 
-    def test_plain_matmul_k_loop_keeps_one_acc_buffer(self):
-        """The generated fresh K-loop reaches memory planning on ONE L0C buffer.
-
-        This is the property the predicated body buys.  ``tile.matmul_acc``
-        declares ``set_output_reuses_input(0)``, so the ``tile.create`` seed,
-        the per-iteration result, the yield and the loop's ``return_var`` are
-        one Acc allocation by construction — no coalescing repair, and no
-        Acc->Acc ``tile.move`` (which no supported target can even emit).
-
-        Checked on both planners: PYPTO runs MemoryReuse, DSA_RP skips it and
-        leaves MaterializeSemanticAliases as the only aliasing step.
-        """
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat: pl.Tile[[16, 2048], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat
-                )
-                rhs_mat: pl.Tile[[2048, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat
-                )
-                c: pl.Tile[[16, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
+        # This same skinny GEMM also pins idempotence and the single Acc
+        # allocation through both memory planners; reuse its already-tiled IR.
+        with pytest.raises(ValueError, match="Structural mismatch"):
+            ir.assert_structural_equal(After, Before)
+        original = ir.serialize(After)
+        twice = passes.auto_tile_matmul_l0()(After)
+        ir.assert_structural_equal(twice, After)
+        assert ir.serialize(After) == original
 
         def assert_single_acc_buffer(after: ir.Program, planner: str) -> None:
             printed = ir.python_print(after)
@@ -313,7 +290,7 @@ class TestAutoTileMatmulL0KOnly:
                 f"Acc->Acc copy is not realizable:\n{printed}"
             )
 
-        tiled = passes.auto_tile_matmul_l0()(Before)
+        tiled = After
 
         with passes.PassContext([], passes.VerificationLevel.BASIC):
             pypto_after = passes.memory_reuse()(
@@ -683,42 +660,6 @@ class TestAutoTileMatmulL0KOnly:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Before)
 
-    def test_pass_idempotent(self):
-        """Running the pass twice produces the same result as running it once.
-
-        After the first rewrite, the only ``tile.matmul`` is inside the
-        K-loop's then-branch over slices of shape [16, 256] / [256, 64] which
-        are already L0-sized, so the second run sees a no-op.  We also assert
-        the first run *did* change the IR so a regression where the pass
-        becomes a no-op overall still fails the test."""
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat: pl.Tile[[16, 2048], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat
-                )
-                rhs_mat: pl.Tile[[2048, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
-                    rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat
-                )
-                c: pl.Tile[[16, 64], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
-
-        once = passes.auto_tile_matmul_l0()(Before)
-        # First run must have rewritten — otherwise the idempotency check is
-        # vacuously true.
-        with pytest.raises(ValueError, match="Structural mismatch"):
-            ir.assert_structural_equal(once, Before)
-        twice = passes.auto_tile_matmul_l0()(once)
-        ir.assert_structural_equal(twice, once)
-
     def test_non_aligned_K_left_untouched(self):
         """Non-16-aligned K has no valid L0 K-tiling: any peeled tail or whole-K block
         would have non-16-aligned (non-fractal) tile cols that ptoas rejects, so the
@@ -795,35 +736,10 @@ class TestAutoTileMatmulL0KOnly:
         # covers the *remaining* full blocks, so K is still covered exactly once.
         assert printed.index("pl.tile.matmul_bias(") < printed.index("pl.pipeline("), printed
         assert "pl.pipeline(256, 2048, 256" in printed, printed
+        # The pinned A2/A3 ISA supports this FP32 Mat-to-Bias move.
         assert printed.count("pl.tile.move(bias_mat, target_memory=pl.Mem.Bias)") == 1
         assert "pl.tile.extract(bias_mat" not in printed
         _assert_ssa_valid(After, "test_matmul_bias_k_split_applies_bias_once")
-
-    def test_matmul_bias_a2a3_float_mat_bias_is_supported(self):
-        """The pinned A2/A3 ISA supports an FP32 Mat-to-Bias move."""
-        _backend.reset_for_testing()
-        _backend.set_backend_type(BackendType.Ascend910)
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.BF16],
-                rhs: pl.Tensor[[2048, 64], pl.BF16],
-                bias: pl.Tensor[[1, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                lhs_mat = pl.tile.load(lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat)
-                rhs_mat = pl.tile.load(rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat)
-                bias_mat = pl.tile.load(bias, [0, 0], [1, 64], target_memory=pl.Mem.Mat)
-                c = pl.tile.matmul_bias(lhs_mat, rhs_mat, bias_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
-
-        printed = ir.python_print(passes.auto_tile_matmul_l0()(Before))
-        assert "pl.tile.matmul_acc(" in printed
-        assert "pl.tile.move(bias_mat, target_memory=pl.Mem.Bias)" in printed
 
     def test_matmul_bias_a2a3_int_k_split_is_supported(self):
         """A2/A3 supports the INT32 Mat-to-Bias path used by INT8 matmul."""
@@ -4011,11 +3927,10 @@ class TestAutoTileMatmulL0FitsL0cCastFold:
 class TestAutoTileMatmulL0OperandKAlignment:
     """The chooser's K grid comes from the emitted L0 operand layouts."""
 
-    @pytest.mark.parametrize("dbc", [False, True])
     @pytest.mark.parametrize(
         "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
     )
-    def test_int8_padded_n_problem_keeps_legal_k(self, planner, dbc):
+    def test_int8_padded_n_problem_keeps_legal_k(self, planner):
         """The sweep's logical N=400 case formerly selected illegal k=48.
 
         This pass-only assertion isolates K alignment; correctness of the padded
@@ -4038,7 +3953,9 @@ class TestAutoTileMatmulL0OperandKAlignment:
                 acc = pl.tile.matmul(at, bt)
                 return pl.store(acc, [0, 0], out)
 
-        with passes.PassContext([], memory_planner=planner, enable_pypto_l0c_double_buffer=dbc):
+        # The legacy dbC flag is computationally disabled; dedicated tests
+        # below pin its on/off contract. The K-alignment test varies planner.
+        with passes.PassContext([], memory_planner=planner):
             after = passes.auto_tile_matmul_l0()(Before)
 
         class Matmuls(ir.IRVisitor):
@@ -4756,11 +4673,8 @@ def _assert_finalized_cast_scratch(program, *, narrowed):
     return lhs.type
 
 
-def _native_cast_fold(program, planner, backend_type, tmp_path):
-    """Run the complete pipeline and pinned native assembler, without a device."""
-
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+def _storage_codegen(program, planner):
+    """Run allocation and emit MLIR independently of the native assembler."""
     with passes.PassContext([], memory_planner=planner):
         after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
     functions = [
@@ -4771,6 +4685,14 @@ def _native_cast_fold(program, planner, backend_type, tmp_path):
     assert functions
     fixed = planner != passes.MemoryPlanner.PTOAS
     mlir = codegen.PTOCodegen().generate(ir.Program(functions, "review", after.span), emit_tile_addr=fixed)
+    return after, mlir
+
+
+def _assemble_storage(mlir, planner, backend_type, tmp_path):
+    """Optionally assemble the already checked MLIR when PTOAS is installed."""
+    if find_ptoas_binary() is None:
+        return
+    fixed = planner != passes.MemoryPlanner.PTOAS
     source = tmp_path / "review.pto"
     output = tmp_path / "review.cpp"
     source.write_text(mlir)
@@ -4780,7 +4702,16 @@ def _native_cast_fold(program, planner, backend_type, tmp_path):
         str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}", "--enable-insert-sync"]
     )
     assert output.is_file()
-    return mlir
+
+
+def _native_storage(program, planner, backend_type, tmp_path):
+    if find_ptoas_binary() is None:
+        return
+    _, mlir = _storage_codegen(program, planner)
+    _assemble_storage(mlir, planner, backend_type, tmp_path)
+
+
+_STORAGE_PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)
 
 
 @pytest.mark.parametrize(
@@ -4889,10 +4820,8 @@ def test_chained_cast_preserves_declared_slot(planner, m, n):
     assert result_type.memref.slot_index_.value == 0
 
 
-@pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
-)
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("planner", _STORAGE_PLANNERS)
 @pytest.mark.parametrize(
     "valid_m,valid_n", [(7, 32), (16, 17), (16, 32)], ids=["partial-M", "partial-N", "full-control"]
 )
@@ -4930,7 +4859,7 @@ def test_fits_cast_preserves_partial_valid_shape(planner, backend_type, valid_m,
         isinstance(dim, ir.ConstInt) and dim.value == extent
         for dim, extent in zip(shape, (valid_m, valid_n), strict=True)
     )
-    _native_cast_fold(Before, planner, backend_type, tmp_path)
+    _native_storage(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -4969,7 +4898,7 @@ def test_fits_cast_preserves_symbolic_rows(planner, backend_type, tmp_path):
     func = next(iter(after.functions.values()))
     assert tile.tile_view is not None and tile.tile_view.valid_shape
     assert tile.tile_view.valid_shape[0].same_as(func.params[-1])
-    _native_cast_fold(Before, planner, backend_type, tmp_path)
+    _native_storage(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize("capture_is_operand", [False, True])
@@ -5258,33 +5187,6 @@ def _storage_verify_source(program):
     passes.verify_properties(props, program, "storage input before AutoTile")
 
 
-def _storage_native(program, planner, backend_type, tmp_path):
-    """Run the complete pipeline and pinned native assembler, without a device."""
-
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    with passes.PassContext([], memory_planner=planner):
-        after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
-    functions = [
-        func
-        for func in after.functions.values()
-        if func.func_type in (ir.FunctionType.InCore, ir.FunctionType.AIC, ir.FunctionType.AIV)
-    ]
-    assert functions
-    fixed = planner != passes.MemoryPlanner.PTOAS
-    mlir = codegen.PTOCodegen().generate(ir.Program(functions, "review", after.span), emit_tile_addr=fixed)
-    source = tmp_path / "review.pto"
-    output = tmp_path / "review.cpp"
-    source.write_text(mlir)
-    arch = "a2" if backend_type == BackendType.Ascend910 else "a5"
-    level = "level3" if fixed else "level2"
-    _run_ptoas(
-        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}", "--enable-insert-sync"]
-    )
-    assert output.is_file()
-    return after
-
-
 @pytest.mark.parametrize(
     "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
 )
@@ -5357,9 +5259,9 @@ def test_storage_k_tiling_preserves_declared_result_slots(
         # Preserving the declaration exposes the existing unsupported slotted
         # loop-phi composition instead of silently coalescing both slots.
         with pytest.raises(ValueError, match="slots=2.*carried out of an if or a loop as a phi"):
-            _storage_native(Before, planner, backend_type, tmp_path)
+            _storage_codegen(Before, planner)
     else:
-        allocated = _storage_native(Before, planner, backend_type, tmp_path)
+        allocated, mlir = _storage_codegen(Before, planner)
         allocated_stores = [
             stmt.value
             for stmt in _storage_assignments(allocated)
@@ -5374,6 +5276,17 @@ def test_storage_k_tiling_preserves_declared_result_slots(
             assert binding is not None and isinstance(binding.slot_index_, ir.ConstInt)
             indices.append(binding.slot_index_.value)
         assert indices == [0, 1]
+        _assemble_storage(mlir, planner, backend_type, tmp_path)
+
+
+def _snapshot_must_reject(variant, m):
+    return m == 256 and variant not in (
+        "different-slot-control",
+        "early-store-control",
+        "no-access-control",
+        "atomic-store-control",
+        "output-alias-safe-control",
+    )
 
 
 @pytest.mark.parametrize(
@@ -5480,14 +5393,7 @@ class Before:
 """
     before = passes.convert_to_ssa()(pl.parse_program(source))
     _storage_verify_source(before)
-    unsafe = M == 256 and variant not in (
-        "different-slot-control",
-        "early-store-control",
-        "no-access-control",
-        "atomic-store-control",
-        "output-alias-safe-control",
-    )
-    if unsafe:
+    if _snapshot_must_reject(variant, M):
         with (
             passes.PassContext([], memory_planner=planner),
             pytest.raises(ValueError, match="input snapshot.*no full-output K-only plan fits"),
@@ -5511,9 +5417,9 @@ class Before:
         # slot liveness validation conservatively rejects even this unused
         # tile.create sharing the live slot; that contract is outside this fix.
         return
-    _storage_native(before, planner, BackendType.Ascend910, tmp_path)
     if variant in ("same-slot-delayed", "output-alias-delayed", "early-store-control"):
         assert first_read < overwrite, "AutoTile reads the old slot only after it was overwritten"
+    _native_storage(before, planner, BackendType.Ascend910, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -5589,9 +5495,9 @@ def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_p
     assert owners[0].type.memref.is_pinned_
     if planner == passes.MemoryPlanner.PTOAS:
         with pytest.raises(ValueError, match="single-slot declared allocation.*not supported"):
-            _storage_native(Before, planner, backend_type, tmp_path)
+            _storage_codegen(Before, planner)
         return
-    allocated = _storage_native(Before, planner, backend_type, tmp_path)
+    allocated, mlir = _storage_codegen(Before, planner)
     stores = [
         stmt.value
         for stmt in _storage_assignments(allocated)
@@ -5601,6 +5507,7 @@ def test_storage_bias_head_keeps_pinned_accumulator(planner, backend_type, tmp_p
     tile = stores[0].args[0].type
     assert isinstance(tile, ir.TileType) and tile.memref is not None
     assert "bias_acc" in tile.memref.base_.name_hint
+    _assemble_storage(mlir, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -5783,11 +5690,9 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-@pytest.mark.parametrize(
-    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
-)
-@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("planner", _STORAGE_PLANNERS)
 @pytest.mark.parametrize("M", [1, 16])
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
 def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tmp_path):
     """An explicit result slot does not mandate an aligned M/N tiling grid."""
     _backend.reset_for_testing()
@@ -5813,7 +5718,7 @@ def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tm
     with passes.PassContext([], memory_planner=planner):
         after = passes.auto_tile_matmul_l0()(Before)
     ir.assert_structural_equal(after, Before)
-    _storage_native(Before, planner, backend_type, tmp_path)
+    _native_storage(Before, planner, backend_type, tmp_path)
 
 
 @pytest.mark.parametrize(

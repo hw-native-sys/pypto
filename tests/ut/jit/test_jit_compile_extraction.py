@@ -83,55 +83,33 @@ class TestCompileReturnsCompiledProgram:
         compiled = copy_with_padding.compile(torch.zeros(16, 32), torch.empty(16, 32))
         assert isinstance(compiled, CompiledProgram)
 
-    def test_compile_returns_compiled_program_instance(self):
+    def test_compile_cache_lifecycle(self, monkeypatch):
+        """compile() consumes config, reuses the artifact across dispatch, and splits on shape."""
         torch = pytest.importorskip("torch")
+        args32 = tuple(torch.empty(32, 32, dtype=torch.float32) for _ in range(3))
+        args48 = tuple(torch.empty(48, 48, dtype=torch.float32) for _ in range(3))
+        monkeypatch.setattr(add_kernel, "_cache", {})
 
-        a = torch.zeros(128, 128, dtype=torch.float32)
-        b = torch.zeros(128, 128, dtype=torch.float32)
-        c = torch.empty(128, 128, dtype=torch.float32)
-
-        compiled = add_kernel.compile(a, b, c)
-        assert isinstance(compiled, CompiledProgram)
-
-    def test_compile_cache_hit_returns_same_instance(self):
-        """Two compile() calls with the same specialisation must reuse the cache."""
-        torch = pytest.importorskip("torch")
-
-        a = torch.zeros(64, 64, dtype=torch.float32)
-        b = torch.zeros(64, 64, dtype=torch.float32)
-        c = torch.empty(64, 64, dtype=torch.float32)
-
-        first = add_kernel.compile(a, b, c)
-        second = add_kernel.compile(a, b, c)
-        assert first is second
-
-    def test_program_dispatch_then_compile_returns_cached_instance(self, monkeypatch):
-        """Explicit program dispatch preserves the compile() cache after the JIT mode switch."""
-        torch = pytest.importorskip("torch")
-
-        a = torch.zeros(96, 96, dtype=torch.float32)
-        b = torch.zeros(96, 96, dtype=torch.float32)
-        c = torch.empty(96, 96, dtype=torch.float32)
-
-        compiled = add_kernel.compile(a, b, c)
+        # Legacy and explicit target configs must be consumed by JIT, not
+        # forwarded to the kernel, and share the real compiled artifact.
+        with pytest.warns(DeprecationWarning, match=r"RunConfig\(platform="):
+            config = RunConfig(platform="a2a3sim")
+        first = add_kernel.compile(*args32, config=config)
+        assert isinstance(first, CompiledProgram)
+        assert list(add_kernel._cache.values()) == [first]
+        explicit_config = RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.SIM)
+        assert add_kernel.compile(*args32, config=explicit_config) is first
+        assert add_kernel.compile(*args32) is first
+        assert len(add_kernel._cache) == 1
+        # Explicit program dispatch must not clear the compile() cache.
         monkeypatch.setattr(CompiledProgram, "__call__", lambda self, *_args, **_kwargs: "called")
-        assert compiled(a, b, c) == "called"
-        assert add_kernel.compile(a, b, c) is compiled
-
-    def test_compile_cache_miss_on_different_shape(self):
-        """Different shape causes a new compilation (distinct CompiledProgram)."""
-        torch = pytest.importorskip("torch")
-
-        a_a = torch.zeros(32, 32, dtype=torch.float32)
-        b_a = torch.zeros(32, 32, dtype=torch.float32)
-        c_a = torch.empty(32, 32, dtype=torch.float32)
-        a_b = torch.zeros(48, 48, dtype=torch.float32)
-        b_b = torch.zeros(48, 48, dtype=torch.float32)
-        c_b = torch.empty(48, 48, dtype=torch.float32)
-
-        compiled_a = add_kernel.compile(a_a, b_a, c_a)
-        compiled_b = add_kernel.compile(a_b, b_b, c_b)
-        assert compiled_a is not compiled_b
+        assert first(*args32) == "called"
+        assert add_kernel.compile(*args32) is first
+        assert len(add_kernel._cache) == 1
+        second = add_kernel.compile(*args48)
+        assert isinstance(second, CompiledProgram)
+        assert second is not first
+        assert len(add_kernel._cache) == 2
 
     def test_compile_keeps_outer_report_instrument(self, tmp_path):
         torch = pytest.importorskip("torch")
@@ -279,24 +257,6 @@ class TestLowerReturnsProgram:
         assert "c_v1" not in str(exc_info.value)
 
 
-class TestCompileForwardsRunConfig:
-    """``compile()`` consumes ``config=`` like ``__call__`` so the compiled
-    artefact honours the same compile-side knobs (strategy, dump_passes, …)."""
-
-    def test_compile_extracts_config_kwarg(self):
-        """``config=`` must be consumed by JIT and not forwarded to the kernel."""
-        torch = pytest.importorskip("torch")
-
-        a = torch.zeros(16, 16, dtype=torch.float32)
-        b = torch.zeros(16, 16, dtype=torch.float32)
-        c = torch.empty(16, 16, dtype=torch.float32)
-
-        # Passing config= should not raise a "unexpected keyword 'config'"
-        # signature error from the decorated kernel.
-        compiled = add_kernel.compile(a, b, c, config=RunConfig(platform="a2a3sim"))
-        assert isinstance(compiled, CompiledProgram)
-
-
 class TestCompileExposesExtractionSurface:
     """The returned CompiledProgram exposes the full extraction surface added
     in PR #1496 — the public runtime handles (chip_callable / runtime_name /
@@ -311,16 +271,8 @@ class TestCompileExposesExtractionSurface:
     """
 
     def test_compiled_program_has_extraction_attributes(self):
-        torch = pytest.importorskip("torch")
-
-        a = torch.zeros(8, 8, dtype=torch.float32)
-        b = torch.zeros(8, 8, dtype=torch.float32)
-        c = torch.empty(8, 8, dtype=torch.float32)
-
-        compiled = add_kernel.compile(a, b, c)
-        cls = type(compiled)
         # The properties + methods that ChipWorker.run / register rely on.
-        # Checking ``cls`` instead of ``compiled`` avoids invoking lazy
+        # Checking the class instead of an instance avoids invoking lazy
         # property getters (chip_callable etc.) which call _compile_and_assemble.
         for name in (
             "chip_callable",
@@ -332,7 +284,7 @@ class TestCompileExposesExtractionSurface:
             "platform",
             "output_indices",
         ):
-            assert hasattr(cls, name), f"CompiledProgram missing {name!r}"
+            assert hasattr(CompiledProgram, name), f"CompiledProgram missing {name!r}"
 
 
 # Fully-annotated kernels for signature-mode compile() (issue #1996).
@@ -392,17 +344,13 @@ class TestCompileFromSignature:
     straight from the kernel's own annotations — no throwaway ``torch.empty``
     dummies (issue #1996). Requires fully-annotated tensor params."""
 
-    def test_compile_from_signature_returns_compiled_program(self):
-        # No torch tensors involved — pure metadata + compile pipeline.
-        compiled = sig_kernel.compile()
-        assert isinstance(compiled, CompiledProgram)
-
     def test_signature_and_tensor_share_cache(self):
         """``compile()`` (signature) and ``compile(sample_tensors)`` produce the
         same cached artifact — dynamic dims collapse to None in the cache key."""
-        torch = pytest.importorskip("torch")
-
+        # No sample tensors involved — pure metadata + compile pipeline.
         from_sig = sig_kernel.compile()
+        assert isinstance(from_sig, CompiledProgram)
+        torch = pytest.importorskip("torch")
         t = torch.zeros(256, 128, dtype=torch.float32)
         from_tensor = sig_kernel.compile(t, t)
         assert from_tensor is from_sig

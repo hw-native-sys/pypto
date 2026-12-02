@@ -1465,13 +1465,14 @@ def test_conflict_checker_rejects_unknown_cache_line_policy(compiler, isolation,
         build_conflict_checker(*pair)
 
 
-def _run_ordered_submitter(artifact, tmp_path, body, *, prefix="", direct=False):
+def _run_ordered_submitter(artifact, tmp_path, body, *, prefix="", direct=False, scenarios=()):
     invoke = f"{artifact.symbol}(bindings" + (")" if direct else ", submit)")
+    main_parameters = "int argc, char** argv" if scenarios else ""
     main = f"""
 {prefix}
 #include <cstring>
 [[noreturn]] void assert_impl(const char* condition, const char*, int) {{ throw condition; }}
-int main() {{
+int main({main_parameters}) {{
     simpler::tmr::Tensor x[3]{{}}, out[3]{{}};
     CoreTaskArgs args[3];
     std::array<CoreTaskArgs*, 3> bindings{{&args[0], &args[1], &args[2]}};
@@ -1500,17 +1501,35 @@ int main() {{
 """
     result, binary = _compile_call(artifact, tmp_path, main, orchestration=True)
     assert result.returncode == 0, result.stderr
-    result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, f"ordered submitter exited {result.returncode}: {result.stderr}"
+    # Reuse the executable, not its runtime state: each scenario starts in a
+    # fresh process with new bindings and dispatch counters.
+    for scenario in scenarios or (None,):
+        args = [str(binary)] if scenario is None else [str(binary), scenario]
+        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, (
+            f"ordered submitter scenario {scenario!r} exited {result.returncode}: {result.stderr}"
+        )
 
 
-@pytest.mark.parametrize("scenario", ["nonadjacent", "chain", "all", "read_only", "empty", "offset"])
-def test_ordered_submitter_builds_complete_dependency_graph(compiler, tmp_path, scenario):
-    if scenario == "read_only":
+def _run_ordered_submitter_scenarios(artifact, tmp_path, scenarios: dict[str, str]):
+    """Compile one generated submitter; run each independent binding scenario."""
+    branches = [
+        f"if (std::strcmp(argv[1], {json.dumps(name)}) == 0) {{\n{body}\n}}"
+        for name, body in scenarios.items()
+    ]
+    main = "if (argc != 2) return 90;\n" + "\n".join(branches) + "\nreturn 91;"
+    _run_ordered_submitter(artifact, tmp_path, main, scenarios=tuple(scenarios))
+
+
+@pytest.mark.parametrize("read_only", [False, True], ids=["read-write", "read-only"])
+def test_ordered_submitter_builds_complete_dependency_graph(compiler, tmp_path, read_only):
+    # The access policy changes the generated artifact. The other five cases
+    # vary only runtime tensor bindings and can share a compiled submitter.
+    if read_only:
         compiler.manifest["parameters"][1]["access"] = "read"
     prepared = _prepare_binding(compiler, TensorSpec(("rows", 1), DataType.FP32, strides=("pitch", 1)))
     artifact = build_ordered_submitter((prepared,) * 3)
-    setup, edges = {
+    cases = {
         "nonadjacent": ("", [(0, 2)]),
         "chain": (
             "x[1].buffer.addr = 0x2004; x[2].buffer.addr = 0x3004; out[2].buffer.addr = 0x4000;",
@@ -1520,20 +1539,24 @@ def test_ordered_submitter_builds_complete_dependency_graph(compiler, tmp_path, 
         "read_only": ("", []),
         "empty": ("x[0].shapes[0] = out[0].shapes[0] = 0;", []),
         "offset": ("out[2].start_offset = 15;", []),
-    }[scenario]
-    expected = []
-    for i in range(3):
-        preds = [j for j, target in edges if target == i]
-        expected.append(f"if (observed[{i}].size() != {len(preds)}) return 10;")
-        for d, j in enumerate(preds):
-            expected.append(f"if (observed[{i}][{d}] != ids[{j}] || flags[{i}][{d}] != DEP_WAIT) return 11;")
-    _run_ordered_submitter(
-        artifact,
-        tmp_path,
-        setup
-        + "\nauto ids = run();\n"
-        + "\n".join(expected)
-        + """
+    }
+    scenarios = {}
+    for scenario, (setup, edges) in cases.items():
+        if (scenario == "read_only") != read_only:
+            continue
+        expected = []
+        for i in range(3):
+            preds = [j for j, target in edges if target == i]
+            expected.append(f"if (observed[{i}].size() != {len(preds)}) return 10;")
+            for d, j in enumerate(preds):
+                expected.append(
+                    f"if (observed[{i}][{d}] != ids[{j}] || flags[{i}][{d}] != DEP_WAIT) return 11;"
+                )
+        scenarios[scenario] = (
+            setup
+            + "\nauto ids = run();\n"
+            + "\n".join(expected)
+            + """
     if (calls != 3) return 12;
     for (auto& arg : args)
         if (arg.explicit_dep_count() != 0 || !arg.allow_early_resolve()) return 13;
@@ -1544,25 +1567,24 @@ def test_ordered_submitter_builds_complete_dependency_graph(compiler, tmp_path, 
     run();
     for (auto& deps : observed) if (!deps.empty()) return 14;
     return 0;
-""",
-    )
+"""
+        )
+    _run_ordered_submitter_scenarios(artifact, tmp_path, scenarios)
 
 
-@pytest.mark.parametrize("explicit_kinds", [False, True])
-def test_ordered_submitter_preserves_and_merges_existing_dependencies(compiler, tmp_path, explicit_kinds):
+def test_ordered_submitter_preserves_and_merges_existing_dependencies(compiler, tmp_path):
     prepared = _prepare_binding(compiler, TensorSpec(("rows", 1), DataType.FP32, strides=("pitch", 1)))
     artifact = build_ordered_submitter((prepared,) * 3)
-    binding = (
-        "args[2].set_dependencies_with_kinds(original, original_kinds, 2);"
-        if explicit_kinds
-        else "args[2].set_dependencies(original, 2);"
-    )
     # A retain-only edge to the first task must gain WAIT rather than losing
     # RETAIN or consuming a second slot. Plain dependencies default to both.
-    _run_ordered_submitter(
-        artifact,
-        tmp_path,
-        f"""
+    scenarios = {}
+    for explicit_kinds in (False, True):
+        binding = (
+            "args[2].set_dependencies_with_kinds(original, original_kinds, 2);"
+            if explicit_kinds
+            else "args[2].set_dependencies(original, 2);"
+        )
+        scenarios["explicit" if explicit_kinds else "default"] = f"""
     TaskId original[] = {{TaskId::make(0, 9), TaskId::make(0, 100)}};
     DepFlags original_kinds[] = {{DEP_WAIT, DEP_RETAIN}};
     {binding}
@@ -1574,27 +1596,22 @@ def test_ordered_submitter_preserves_and_merges_existing_dependencies(compiler, 
     if (args[2].explicit_dep_kinds_data() != {"original_kinds" if explicit_kinds else "nullptr"}) return 5;
     if (!args[2].allow_early_resolve()) return 6;
     return 0;
-""",
-    )
+"""
+    _run_ordered_submitter_scenarios(artifact, tmp_path, scenarios)
 
 
-@pytest.mark.parametrize(
-    "invalid,diagnostic",
-    [
+def test_ordered_submitter_validates_entire_batch_before_submit(compiler, tmp_path):
+    prepared = _prepare_binding(compiler, TensorSpec(("rows", 1), DataType.FP32, strides=("pitch", 1)))
+    artifact = build_ordered_submitter((prepared,) * 3)
+    scenarios = {}
+    for invalid, diagnostic in (
         ("out[2].dtype = DataType::INT32;", "dtype"),
         ("bindings[2] = nullptr;", "null arguments"),
         ('args[2].set_error("invalid test binding");', "invalid arguments"),
         ("args[2].set_dependencies(bad, 1);", "invalid dependency"),
         ("args[2].set_dependencies_with_kinds(good, unknown, 1);", "unknown dependency flags"),
-    ],
-)
-def test_ordered_submitter_validates_entire_batch_before_submit(compiler, tmp_path, invalid, diagnostic):
-    prepared = _prepare_binding(compiler, TensorSpec(("rows", 1), DataType.FP32, strides=("pitch", 1)))
-    artifact = build_ordered_submitter((prepared,) * 3)
-    _run_ordered_submitter(
-        artifact,
-        tmp_path,
-        f"""
+    ):
+        scenarios[diagnostic] = f"""
     TaskId bad[] = {{TaskId::invalid()}}, good[] = {{TaskId::make(0, 9)}};
     DepFlags unknown[] = {{static_cast<DepFlags>(4)}};
     {invalid}
@@ -1603,23 +1620,20 @@ def test_ordered_submitter_validates_entire_batch_before_submit(compiler, tmp_pa
     }}
     if (calls != 0 || args[0].explicit_dep_count() != 0 || !args[0].allow_early_resolve()) return 3;
     return 0;
-""",
-    )
+"""
+    _run_ordered_submitter_scenarios(artifact, tmp_path, scenarios)
 
 
-@pytest.mark.parametrize("failure", ["invalid_id", "throw", "reused_id"])
-def test_ordered_submitter_stops_and_restores_after_submit_failure(compiler, tmp_path, failure):
+def test_ordered_submitter_stops_and_restores_after_submit_failure(compiler, tmp_path):
     prepared = _prepare_binding(compiler, TensorSpec(("rows", 1), DataType.FP32, strides=("pitch", 1)))
     artifact = build_ordered_submitter((prepared,) * 3)
-    failed = {
+    scenarios = {}
+    for failure, failed in {
         "invalid_id": "return TaskId::invalid();",
         "throw": 'throw "callback failed";',
         "reused_id": "return TaskId::make(0, 100);",
-    }[failure]
-    _run_ordered_submitter(
-        artifact,
-        tmp_path,
-        f"""
+    }.items():
+        scenarios[failure] = f"""
     TaskId original[] = {{TaskId::make(0, 9)}};
     args[1].set_dependencies(original, 1);
     auto fail = [&](size_t i, CoreTaskArgs& arg) -> TaskId {{
@@ -1631,8 +1645,8 @@ def test_ordered_submitter_stops_and_restores_after_submit_failure(compiler, tmp
     if (calls != 2 || args[1].explicit_deps_data() != original || args[1].explicit_dep_count() != 1) return 2;
     if (!args[1].allow_early_resolve() || args[2].explicit_dep_count() != 0) return 3;
     return 0;
-""",
-    )
+"""
+    _run_ordered_submitter_scenarios(artifact, tmp_path, scenarios)
 
 
 def test_real_export_ordered_submitter_accepts_group_isolation(tmp_path):
@@ -2141,11 +2155,8 @@ int main() {
 
 
 @pytest.mark.parametrize("core_type", ["aic", "aiv", "mixed"])
-@pytest.mark.parametrize("bad_launch", ["none", "blocks", "sync", "null"])
 @pytest.mark.parametrize("reuse_ids", [False, True])
-def test_submitter_calls_tmr_with_checked_single_block_bindings(
-    compiler, tmp_path, bad_launch, core_type, reuse_ids
-):
+def test_submitter_calls_tmr_with_checked_single_block_bindings(compiler, tmp_path, core_type, reuse_ids):
     from pypto.backend.cannbotdsl_runtime import build_submitter  # noqa: PLC0415
 
     _aiv_runtime_manifest(compiler, core_type)
@@ -2166,12 +2177,9 @@ def test_submitter_calls_tmr_with_checked_single_block_bindings(
         else "-1"
     )
     expected_aiv1 = expected_aiv if core_type == "mixed" else "-1"
-    invalid_launch = {
-        "none": "",
-        "blocks": "bindings[2]->launch_spec.set_block_num(2);",
-        "sync": "bindings[2]->launch_spec.set_require_sync_start(true);",
-        "null": "bindings[2] = nullptr;",
-    }[bad_launch]
+    # The launch requests differ only in runtime arguments, not the generated
+    # native submitter. Compile once, then use a fresh process per request so
+    # each rejection and the valid dispatch are tested from the initial state.
     body = f"""
     static unsigned dispatches = 0;
     RuntimeOps ops{{}};
@@ -2189,8 +2197,12 @@ def test_submitter_calls_tmr_with_checked_single_block_bindings(
     }};
     RuntimeContext runtime{{&ops, ScopeMode::AUTO}};
     test_runtime = &runtime;
-    if ({str(bad_launch != "none").lower()}) {{
-        {invalid_launch}
+    if (argc != 2) return 5;
+    if (std::strcmp(argv[1], "none") != 0) {{
+        if (std::strcmp(argv[1], "blocks") == 0) bindings[2]->launch_spec.set_block_num(2);
+        else if (std::strcmp(argv[1], "sync") == 0) bindings[2]->launch_spec.set_require_sync_start(true);
+        else if (std::strcmp(argv[1], "null") == 0) bindings[2] = nullptr;
+        else return 6;
         try {{ {artifact.symbol}(bindings); return 1; }} catch (const char*) {{}}
         return dispatches == 0 ? 0 : 2;
     }}
@@ -2202,6 +2214,7 @@ def test_submitter_calls_tmr_with_checked_single_block_bindings(
         tmp_path,
         body,
         direct=True,
+        scenarios=("none", "blocks", "sync", "null"),
         prefix="""
 #include "orchestration_api.h"
 RuntimeContext* test_runtime = nullptr;
