@@ -345,7 +345,9 @@ Ascend910 accepts FP32 → INT8 and INT32 → INT8/UINT8/FP16. Ascend950 also
 accepts FP32 → UINT8/FP16/BF16/HF8/FP8E4M3FN and INT32 → BF16. The scale
 uses the same packed register word as `tile.store`. Row and column offsets
 locate the converted window in a noncompact 512-byte NZ Mat tile. Use fully valid Acc rows and
-align both the valid width and the column offset to 32 destination bytes.
+align both the valid width and the column offset to 32 destination bytes. For scalar and per-column scales,
+updates to the Acc descriptor through any alias must preserve the physical rows, the column alignment, and the
+verified insertion window. A full-tile overwrite into a separate Mat allocation must keep the full width.
 The A5 device applies FP32 → HF8 and FP32 → FP8E4M3FN scales. The pinned
 CPU simulator omits these two FIXPIPE conversions and returns an unscaled value.
 

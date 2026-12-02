@@ -582,11 +582,18 @@ class PTOCodegen : public CodegenBase {
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);
   bool IsMutableTileName(const std::string& ssa_name) const;
-  /// Require all live valid-column updates of this BF16 NZ insert source to
-  /// remain multiples of 16. Checked after the whole function is emitted so
-  /// aliases, branches, and loop backedges cannot evade the requirement.
-  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
-  void RecordTileValidColumnUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_cols);
+  /// NZ Vec inserts only require a column block. Scaled Acc inserts also write
+  /// the physical rows and must stay inside the verified insertion/scale window.
+  struct NZInsertShape {
+    ir::Span span;
+    int64_t column_block;
+    ir::ExprPtr physical_rows = nullptr;
+    std::optional<int64_t> verified_width = std::nullopt;
+    bool requires_full_width = false;
+  };
+  void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
+  void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
+                                  const ir::ExprPtr& cols);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
@@ -1279,8 +1286,8 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    std::map<std::string, ir::Span> nz_insert_sources;
-    std::set<std::string> unaligned_valid_column_updates;
+    std::map<std::string, std::vector<NZInsertShape>> nz_insert_sources;
+    std::map<std::string, std::vector<std::pair<ir::ExprPtr, ir::ExprPtr>>> tile_valid_shape_updates;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
     struct C2VView {
@@ -1434,7 +1441,7 @@ class PTOCodegen : public CodegenBase {
       tile_view_names.clear();
       mutable_tile_names.clear();
       nz_insert_sources.clear();
-      unaligned_valid_column_updates.clear();
+      tile_valid_shape_updates.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
       vec_reservations.clear();

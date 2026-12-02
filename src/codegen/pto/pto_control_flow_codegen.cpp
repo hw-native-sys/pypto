@@ -386,7 +386,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // The PTOAS planner can reuse an existing allocation for this phi.
           // Its validity reset must participate in NZ insertion alignment too.
           const auto valid_shape = ir::tile_view_semantics::GetEffectiveTileView(*tile_type).valid_shape;
-          RecordTileValidColumnUpdate(ret_name, valid_shape.back());
+          RecordTileValidShapeUpdate(ret_name, valid_shape.front(), valid_shape.back());
           deferred_tile_valid_shapes.emplace_back(ret_name, std::move(logical_fields));
         }
       } else if (ir::AsTensorTypeLike(return_var->GetType()) || As<ir::ArrayType>(return_var->GetType())) {

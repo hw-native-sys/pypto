@@ -193,7 +193,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                op->span_)
         << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires a compile-time valid column count "
            "and column offset that are each a multiple of 16";
-    codegen.RequireNZInsertSourceAlignment(src, op->span_);
+    codegen.RequireNZInsertShape(src, {op->span_, 16});
   }
 
   if (source_tile_type->dtype_.IsPackedFp4()) {
@@ -304,6 +304,8 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
         << block_cols << " elements";
     full_window_acc_to_mat =
         full_window_acc_to_mat && ir::AreExprsEqual(source_tile_type->shape_[1], source_view.valid_shape[1]);
+    codegen.RequireNZInsertShape(src, {op->span_, block_cols, source_tile_type->shape_[0], valid_cols->value_,
+                                       target != dst && full_window_acc_to_mat});
   }
   if (target != dst && !full_window_acc_to_mat) {
     // A partial, non-merged insert needs target's out-of-window data copied into
@@ -2160,7 +2162,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     codegen.SetCurrentResultBuf(tile_buf);
     // Every alias observes this descriptor mutation. Record it by emitted SSA,
     // since an earlier alias's TileType retains its old compile-time validity.
-    codegen.RecordTileValidColumnUpdate(tile_buf, valid_dims[1]);
+    codegen.RecordTileValidShapeUpdate(tile_buf, valid_dims[0], valid_dims[1]);
     codegen.Emit("pto.set_validshape " + tile_buf + ", " + vr + ", " + vc + " : " + tile_buf_type);
     return std::string("");
   });

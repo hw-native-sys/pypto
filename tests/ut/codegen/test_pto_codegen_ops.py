@@ -3938,6 +3938,77 @@ class TestFixpipeEpilogueCodegen:
         with pytest.raises(ValueError, match="column offset aligned to 32 elements"):
             self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
 
+    @pytest.mark.parametrize(
+        ("destination", "scale", "valid_rows", "valid_cols", "expected"),
+        [
+            ("INT8", "0.5", 32, 16, "every valid column update.*multiple of 32"),
+            ("FP16", "fp", 32, 17, "every valid column update.*multiple of 16"),
+            ("FP16", "0.5", 16, 32, "every valid row update.*physical Acc rows"),
+            ("FP16", "fp", 32, 16, None),
+        ],
+    )
+    def test_scaled_assemble_checks_live_acc_valid_shape(
+        self, destination, scale, valid_rows, valid_cols, expected
+    ):
+        # The discarded set_validshape result and the original Acc share the
+        # descriptor observed by TINSERT, even though their IR types differ.
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], scales: pl.Tensor[[1, 32], pl.UINT64]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        acc = pl.tile.matmul(left, pl.tile.move(panel, pl.Mem.Right))\n"
+            "        scale_mat = pl.tile.load(scales, [0, 0], [1, 32], target_memory=pl.Mem.Mat)\n"
+            "        fp = pl.tile.move(scale_mat, pl.Mem.Scaling)\n"
+            f"        pl.tile.set_validshape(acc, {valid_rows}, {valid_cols})\n"
+            f"        mat = pl.tile.create([32, 64], pl.{destination}, target_memory=pl.Mem.Mat)\n"
+            f"        mat = pl.tile.assemble(mat, acc, [0, 32], pre_quant={scale})\n"
+        )
+        if expected:
+            with pytest.raises(ValueError, match=expected):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.set_validshape" in mlir and re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+
+    def test_scaled_assemble_rejects_growing_past_the_verified_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                prefix = pl.tile.set_validshape(acc, 32, 16)
+                pl.tile.set_validshape(acc, 32, 32)
+                mat = pl.tile.create([32, 64], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.tile.assemble(mat, prefix, [0, 16], pre_quant=0.5)
+
+        with pytest.raises(ValueError, match="fit the verified insertion window"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    def test_scaled_assemble_separate_destination_requires_full_live_acc(self):
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self):
+                acc: pl.Tile[[32, 32], pl.INT32, pl.MemRef("acc", 0, 4096), pl.Mem.Acc] = pl.tile.create(
+                    [32, 32], pl.INT32, target_memory=pl.Mem.Acc
+                )
+                mat: pl.Tile[[32, 32], pl.FP16, pl.MemRef("first", 0, 2048), pl.Mem.Mat] = pl.tile.create(
+                    [32, 32], pl.FP16, target_memory=pl.Mem.Mat
+                )
+                pl.tile.set_validshape(acc, 32, 16)
+                _result: pl.Tile[[32, 32], pl.FP16, pl.MemRef("second", 0, 2048), pl.Mem.Mat] = (
+                    pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)
+                )
+
+        with pytest.raises(ValueError, match="requires a full-width Acc"):
+            codegen.PTOCodegen().generate(Prog)
+
     def test_acc_to_gm_store_emits_pre_quant_operand_and_relu_attr(self):
         """The same epilogue on the direct-to-GM path, where the packed scale is a
         second ``ins(...)`` operand rather than a trailing clause."""

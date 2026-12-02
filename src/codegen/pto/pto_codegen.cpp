@@ -2035,12 +2035,31 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
 
   // A later textual update may execute before an insertion on a loop backedge.
-  // Conservatively require every update to a consumed descriptor to be aligned;
-  // an aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& [source, span] : fs_.nz_insert_sources) {
-    CHECK_SPAN(fs_.unaligned_valid_column_updates.count(source) == 0, span)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires every valid column update to its "
-           "source handle (including aliases) to be a compile-time multiple of 16";
+  // Check every update against each destination's block and window requirements.
+  for (const auto& [source, requirements] : fs_.nz_insert_sources) {
+    const auto updates = fs_.tile_valid_shape_updates.find(source);
+    if (updates == fs_.tile_valid_shape_updates.end()) continue;
+    for (const auto& req : requirements) {
+      for (const auto& [rows, cols] : updates->second) {
+        const auto width = As<ir::ConstInt>(cols);
+        CHECK_SPAN(width && width->value_ % req.column_block == 0, req.span)
+            << "tile.assemble: NZ insertion requires every valid column update to its source handle "
+               "(including aliases) to be a compile-time multiple of "
+            << req.column_block;
+        if (req.physical_rows) {
+          CHECK_SPAN(ir::AreExprsEqual(rows, req.physical_rows), req.span)
+              << "tile.assemble with pre_quant requires every valid row update to preserve the physical Acc "
+                 "rows";
+        }
+        if (req.verified_width) {
+          CHECK_SPAN(width->value_ <= *req.verified_width, req.span)
+              << "tile.assemble with pre_quant requires valid column updates to fit the verified insertion "
+                 "window";
+          CHECK_SPAN(!req.requires_full_width || width->value_ == *req.verified_width, req.span)
+              << "tile.assemble with pre_quant requires a full-width Acc when the Mat target is not reused";
+        }
+      }
+    }
   }
 
   CHECK_SPAN(fs_.vf_received_tiles.empty() || !fs_.has_explicit_pipe_flags, func->span_)
@@ -3002,13 +3021,13 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
   return fs_.tile_view_names.count(ssa_name) > 0;
 }
 
-void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span) {
-  fs_.nz_insert_sources.emplace(ssa_name, span);
+void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
+  fs_.nz_insert_sources[ssa_name].push_back(std::move(requirement));
 }
 
-void PTOCodegen::RecordTileValidColumnUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_cols) {
-  const auto cols = As<ir::ConstInt>(valid_cols);
-  if (!cols || cols->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
+void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
+                                            const ir::ExprPtr& cols) {
+  fs_.tile_valid_shape_updates[ssa_name].emplace_back(rows, cols);
 }
 
 void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
