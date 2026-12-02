@@ -224,6 +224,28 @@ inline TileLayout InferImplicitTileLayoutFromShape(const std::vector<ExprPtr>& s
   return (cols_const->value_ == 1 && rows_const->value_ > 1) ? TileLayout::col_major : TileLayout::row_major;
 }
 
+/// Physical pitch of a contiguous, one-dimensional Vec allocation. The stride
+/// of its singleton axis records the backing extent without changing the
+/// logical tensor shape seen by arithmetic, reshapes and control flow.
+inline std::optional<int64_t> DenseVectorPitch(const TileType& tile) {
+  if (!tile.tile_view_ || tile.tile_view_->stride.size() != 2 || tile.shape_.size() != 2) return std::nullopt;
+  const auto& view = *tile.tile_view_;
+  if (tile.GetMemorySpace() != MemorySpace::Vec || view.slayout != TileLayout::none_box ||
+      view.start_offset || view.compact != CompactMode::null) {
+    return std::nullopt;
+  }
+  const size_t axis = view.blayout == TileLayout::col_major ? 0 : 1;
+  const auto length = As<ConstInt>(tile.shape_[axis]);
+  const auto singleton = As<ConstInt>(tile.shape_[1 - axis]);
+  const auto step = As<ConstInt>(view.stride[axis]);
+  const auto pitch = As<ConstInt>(view.stride[1 - axis]);
+  if (!length || !singleton || singleton->value_ != 1 || !step || step->value_ != 1 || !pitch ||
+      pitch->value_ <= length->value_) {
+    return std::nullopt;
+  }
+  return pitch->value_;
+}
+
 /// Boxing granularity implied by a memory space. Unlike blayout/slayout it does
 /// not depend on the shape, so a caller that only needs the fractal (e.g. an op
 /// deducing a result that lands in `memory_space`) can skip building a whole

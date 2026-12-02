@@ -276,6 +276,26 @@ def test_pointwise_scale_load_preserves_gm_extent_and_pads_tile_capacity():
     backend.set_backend_type(backend.BackendType.Ascend950)
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
     mlir = codegen.PTOCodegen().generate(optimized)
+    factors = []
+
+    class FactorLoads(ir.IRVisitor):
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+            if (
+                isinstance(op.value, ir.Call)
+                and op.value.op.name == "tile.load"
+                and op.var.name_hint.startswith("factor")
+            ):
+                factors.append(op.var.type)
+            super().visit_assign_stmt(op)
+
+    FactorLoads().visit_program(optimized)
+    assert len(factors) == 1
+    factor_type = factors[0]
+    assert isinstance(factor_type, ir.TileType)
+    assert [_const_value(dim) for dim in factor_type.shape] == [5, 1]
+    assert factor_type.memref is not None and factor_type.memref.size_ >= 32
+    assert factor_type.tile_view is not None
+    assert [_const_value(dim) for dim in factor_type.tile_view.stride] == [1, 8]
     load = next(line for line in mlir.splitlines() if "pto.tload " in line and "factor" in line)
     assert "partition_tensor_view<5x1xf32>" in load
     assert "rows=8, cols=1," in load and "blayout=col_major" in load

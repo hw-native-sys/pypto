@@ -559,6 +559,7 @@ class SliceCollector : public IRVisitor {
   // template from an allocation even when its logical geometry is identical.
   std::unordered_set<const Var*> coefficient_views;
   bool HasCoefficientOperands() const { return !coefficient_roots_.empty(); }
+  void AddCoefficientRoot(const VarPtr& source) { coefficient_roots_.insert(source.get()); }
   /// Slice definitions considered for rewriting, in source-before-use order.
   std::vector<VarPtr> slice_order;
   /// Pure metadata view definitions considered for coefficient cleanup.
@@ -1186,8 +1187,10 @@ VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const E
 /// while the coefficient values belong to the original view's coordinates.
 class RowWiseCoefficientMutator : public IRMutator {
  public:
-  explicit RowWiseCoefficientMutator(const SliceCollector& collector)
-      : windows_(collector.windows),
+  explicit RowWiseCoefficientMutator(const SliceCollector& collector,
+                                     const std::unordered_map<const Var*, VarPtr>* column_copies = nullptr)
+      : column_copies_(column_copies),
+        windows_(collector.windows),
         coefficient_views_(collector.coefficient_views),
         coefficient_chain_(collector.CoefficientViewChain()) {}
 
@@ -1216,6 +1219,19 @@ class RowWiseCoefficientMutator : public IRMutator {
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
+    if (column_copies_) {
+      const auto copy = column_copies_->find(op->var_.get());
+      if (copy != column_copies_->end()) {
+        const auto& span = op->span_;
+        const auto shape =
+            tile_conversion_utils::MakeShapeTuple(As<TileType>(op->var_->GetType())->shape_, span);
+        std::vector<StmtPtr> stmts;
+        const auto packed =
+            CopyCoefficient(copy->second, AsVarLike(VisitExpr(copy->second)), shape, stmts, span);
+        stmts.push_back(std::make_shared<AssignStmt>(op->var_, packed, span));
+        return SeqStmts::Flatten(std::move(stmts), span);
+      }
+    }
     auto base = IRMutator::VisitStmt_(op);
     auto assign = As<AssignStmt>(base);
     auto call = assign ? As<Call>(assign->value_) : nullptr;
@@ -1336,6 +1352,7 @@ class RowWiseCoefficientMutator : public IRMutator {
                                  force_vec);
   }
 
+  const std::unordered_map<const Var*, VarPtr>* column_copies_;
   const std::unordered_map<const Var*, SliceInfo>& windows_;
   const std::unordered_set<const Var*>& coefficient_views_;
   const std::unordered_set<const Var*> coefficient_chain_;
@@ -2006,39 +2023,54 @@ StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
 
 }  // namespace
 
-ConversionResult MaterializeTensorCoefficientLoad(const CallPtr& load) {
-  const auto source = AsTensorTypeLike(load->args_[0]->GetType());
-  const auto tile = As<TileType>(load->GetType());
-  const auto capacity = tile_conversion_utils::Fp32ColumnCapacity(tile->shape_, tile->dtype_);
-  if (!capacity || !source || source->shape_.size() != 2) return ConversionResult{load};
-  const auto& span = load->span_;
-  const auto layout = source->tensor_view_ ? source->tensor_view_->layout : TensorLayout::ND;
-  const bool strided = layout == TensorLayout::ND && !IsConstValue(source->shape_[1], 1);
-  if (!strided && IsConstValue(tile->shape_[0], *capacity)) return ConversionResult{load};
-
-  const auto padded_rows = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
-  const auto shape = tile_conversion_utils::MakeShapeTuple({padded_rows, tile->shape_[1]}, span);
-  auto args = load->args_;
-  args[2] = shape;
-  if (strided) {
-    // TLOAD keeps the ND row pitch. Pack column zero of that local tile so
-    // arithmetic and quantization can both consume the same native column.
-    const auto pitch = std::make_shared<ConstInt>(8, DataType::INDEX, span);
-    args[2] = tile_conversion_utils::MakeShapeTuple({tile->shape_[0], pitch}, span);
+ConversionResult MaterializeTensorCoefficientLoad(ConversionResult lowered) {
+  auto load = As<Call>(lowered.result);
+  if (IsOp(load, "tile.reshape") && lowered.prologue.size() == 1) {
+    const auto binding = As<AssignStmt>(lowered.prologue[0]);
+    if (binding && binding->var_ == load->args_[0]) load = As<Call>(binding->value_);
   }
-  auto transfer = OpRegistry::GetInstance().Create("tile.load", args, load->kwargs_, span);
-  if (!strided) return ConversionResult{transfer};
+  if (!IsOp(load, "tile.load")) return lowered;
+  const auto source = AsTensorTypeLike(load->args_[0]->GetType());
+  const auto tile = As<TileType>(lowered.result->GetType());
+  const auto window = As<MakeTuple>(load->args_[2]);
+  if (!source || !tile || !window || source->shape_.size() < 2 ||
+      !IsConstValue(window->elements_.back(), 1)) {
+    return lowered;
+  }
+  const auto layout = source->tensor_view_ ? source->tensor_view_->layout : TensorLayout::ND;
+  if (layout != TensorLayout::ND || IsConstValue(source->shape_.back(), 1)) return lowered;
+  const auto& span = load->span_;
+  const auto shape = tile_conversion_utils::MakeShapeTuple(tile->shape_, span);
+  auto args = load->args_;
+  // An ND TLOAD retains GM pitch, including the stride between batches of a
+  // rank-reduced slice. Only its valid column is transferred.
+  const auto pitch = std::make_shared<ConstInt>(8, DataType::INDEX, span);
+  auto wide = window->elements_;
+  wide.back() = pitch;
+  args[2] = tile_conversion_utils::MakeShapeTuple(wide, span);
+  auto& registry = OpRegistry::GetInstance();
+  auto transfer = registry.Create("tile.load", args, load->kwargs_, span);
   auto base = std::make_shared<Var>("coefficient_window", transfer->GetType(), span);
   std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(base, transfer, span)};
+  if (wide.size() > 2) {
+    // Dropped axes are singleton, so row-packing the local transfer keeps the
+    // selected row at [row, 0] and the original GM offsets stay on the TLOAD.
+    const auto local_shape = tile_conversion_utils::MakeShapeTuple({tile->shape_[0], pitch}, span);
+    const auto reshape = registry.Create("tile.reshape", {base, local_shape}, span);
+    base = std::make_shared<Var>("coefficient_rows", reshape->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(base, reshape, span));
+  }
   const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
   auto packed = CopyCoefficientColumn(base, base, zero, zero, false, shape, stmts, span, true);
   return ConversionResult{std::move(stmts), packed};
 }
 
-StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body, std::vector<ExprPtr>& returned_values) {
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body, std::vector<ExprPtr>& returned_values,
+                                        const std::unordered_map<const Var*, VarPtr>& column_copies) {
   SliceCollector collector;
   collector.VisitStmt(body);
-  RowWiseCoefficientMutator mutator(collector);
+  for (const auto& [target, source] : column_copies) collector.AddCoefficientRoot(source);
+  RowWiseCoefficientMutator mutator(collector, &column_copies);
   auto normalized = mutator.VisitStmt(body);
   normalized = mutator.PrepareReturns(normalized, returned_values);
   auto views = collector.CoefficientViewChain();

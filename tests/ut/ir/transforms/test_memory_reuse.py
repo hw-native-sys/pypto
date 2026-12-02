@@ -2660,6 +2660,29 @@ class TestYieldFixup:
         # it the two slots would just overwrite each other in whichever order ran.
         assert _count_tile_moves_in_loops(After) == 3, "expected a spill plus both carry writebacks"
 
+    def test_while_column_swap_writes_back_distinct_slots(self):
+        """Each FP32 column has a fixed slot. Swapping the carries needs one spill."""
+        slots = pl.MemRef(slots=2)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[8, 2], pl.FP32],
+                n: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[8, 1], pl.FP32]],
+            ):
+                left: pl.Tile[[8, 1], pl.FP32, slots[0], pl.Mem.Vec] = pl.load(src, [0, 0], [8, 1])
+                right: pl.Tile[[8, 1], pl.FP32, slots[1], pl.Mem.Vec] = pl.load(src, [0, 1], [8, 1])
+                for i, cur, prev in pl.while_(init_values=(0, left, right)):
+                    pl.cond(i < n)
+                    _last, final, _other = pl.yield_(i + 1, prev, cur)
+                return pl.store(final, [0, 0], out)
+
+        after = _run_pipeline(Before)
+        assert _count_carry_spill_buffers(after) == 1
+
     def test_nested_loop_carry_seeded_from_an_outer_iter_arg_is_written_back(self):
         """An inner loop seeded from the enclosing loop's carry still needs its copy.
 

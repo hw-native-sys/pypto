@@ -130,6 +130,111 @@ def _quant_and_mul_padded_column(
     return codes, product
 
 
+@pl.jit
+def boxed_matmul_row_scale(
+    lhs: pl.Tensor[[5, 32], pl.FP16],
+    rhs: pl.Tensor[[32, 64], pl.FP16],
+    values: pl.Tensor[[5, 64], pl.FP32],
+    factor: pl.Tensor[[5, 1], pl.FP32],
+    codes: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+    ordinary: pl.Out[pl.Tensor[[5, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scores = pl.matmul(lhs, rhs, out_dtype=pl.FP32)
+        peaks = pl.row_max(scores)
+        scales = pl.mul(peaks, factor)
+        codes = pl.assemble(codes, pl.quant(values, scales), [0, 0])
+        ordinary = pl.assemble(ordinary, pl.mul(values, peaks), [0, 0])
+    return codes, ordinary
+
+
+def _boxed_matmul_row_scale_case():
+    lhs = torch.zeros(5, 32, dtype=torch.float16)
+    rows = torch.arange(5)
+    lhs[rows, rows] = torch.tensor([1, 2, 3, 5, 7], dtype=torch.float16)
+    rhs = ((torch.arange(32 * 64).reshape(32, 64) % 13) - 6).half() / 4
+    values = (((torch.arange(5 * 64).reshape(5, 64) % 61) - 30) / 2).float()
+    factor = torch.tensor([[0.5], [-0.25], [1.5], [1.0], [-2.0]])
+
+    def golden(t):
+        peaks = (t["lhs"].float() @ t["rhs"].float()).amax(dim=1, keepdim=True)
+        products = t["values"] * peaks
+        return {
+            "ordinary": products,
+            "codes": (products * t["factor"]).round().clamp(-128, 127).to(torch.int8),
+        }
+
+    return st.case(
+        boxed_matmul_row_scale,
+        lhs,
+        rhs,
+        values,
+        factor,
+        torch.empty_like(values, dtype=torch.int8),
+        torch.empty_like(values),
+        name="five_valid_matmul_rows_feed_row_quant_and_mul",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pl.jit
+def _cast_and_reshape_column(
+    values: pl.Tensor[[5, 64], pl.FP32],
+    factor: pl.Tensor[[5, 1], pl.FP32],
+    half: pl.Tensor[[5, 1], pl.FP16],
+    codes: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+    row: pl.Out[pl.Tensor[[1, 5], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scale = pl.add(pl.cast(half, pl.FP32), factor)
+        codes = pl.assemble(codes, pl.quant(values, scale), [0, 0])
+        row = pl.assemble(row, pl.reshape(factor, [1, 5]), [0, 0])
+    return codes, row
+
+
+def _rank_reduced_scale_case(strided):
+    batches, cols = (2, 8) if strided else (1, 1)
+    batch, col = (1, 2) if strided else (0, 0)
+
+    @pl.jit
+    def kernel(
+        values: pl.Tensor[[5, 64], pl.FP32],
+        table: pl.Tensor[[batches, 5, cols], pl.FP32],
+        factor: pl.Tensor[[5, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            column = pl.slice(table, [1, 5, 1], [batch, 0, col], drop_dims=[0])
+            storage = pl.tensor.create([5, 1], dtype=pl.FP32)
+            initialized = pl.assemble(storage, column, [0, 0])
+            scales = pl.mul(initialized, factor)
+            out = pl.assemble(out, pl.quant(values, scales), [0, 0])
+        return out
+
+    values = ((torch.arange(5 * 64).reshape(5, 64) % 65) - 32).float() / 2
+    table = (47 + torch.arange(batches * 5 * cols)).float().reshape(batches, 5, cols)
+    table[batch, :, col] = torch.tensor([1.0, -0.5, 3.0, -2.0, 0.25])
+    factors = torch.tensor([[0.5], [-4.0], [2.0], [1.5], [-8.0]])
+
+    def golden(t):
+        scales = t["table"][batch, :, col : col + 1] * t["factor"]
+        return (t["values"] * scales).round().clamp(-128, 127).to(torch.int8)
+
+    return st.case(
+        kernel,
+        values,
+        table,
+        factors,
+        torch.empty_like(values, dtype=torch.int8),
+        name="strided_gm_coefficients_drop_dims" if strided else "dense_gm_coefficients_drop_dims",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
 def _quant_with_pointwise_scale(mode):
     @pl.jit
     def kernel(
@@ -140,7 +245,13 @@ def _quant_with_pointwise_scale(mode):
         ordinary: pl.Out[pl.Tensor[[5, 1], pl.FP32]],
     ):
         with pl.at(level=pl.Level.CORE_GROUP):
-            raw = pl.slice(table, [5, 1], [0, 1])
+            if mode == "onchip":
+                raw = pl.slice(pl.mul(table, 2.0), [5, 1], [0, 1])
+            elif mode == "nested":
+                window = pl.slice(pl.mul(table, 2.0), [5, 4], [0, 1])
+                raw = pl.slice(window, [5, 1], [0, 1])
+            else:
+                raw = pl.slice(table, [5, 1], [0, 1])
             if mode == "full":
                 second = pl.full([5, 1], dtype=pl.FP32, value=2.0)
             elif mode == "reduction":
@@ -371,10 +482,36 @@ def _quant_cases():
         rtol=0,
         atol=0,
     )
-    for mode in ("lhs", "rhs", "side", "full", "reduction"):
+    yield _boxed_matmul_row_scale_case()
+    yield _rank_reduced_scale_case(False)
+    yield _rank_reduced_scale_case(True)
+    yield st.case(
+        _cast_and_reshape_column,
+        src[:5].clone(),
+        scale[:5].clone(),
+        torch.tensor([[1.0], [-0.5], [0.25], [-2.0], [0.5]], dtype=torch.float16),
+        torch.empty_like(src[:5], dtype=torch.int8),
+        torch.empty((1, 5)),
+        name="cast_and_reshape_shared_column",
+        golden=lambda t: {
+            "codes": (t["values"] * (t["half"].float() + t["factor"]))
+            .round()
+            .clamp(-128, 127)
+            .to(torch.int8),
+            "row": t["factor"].reshape(1, 5),
+        },
+        rtol=0,
+        atol=0,
+    )
+    padded[:, 2:3] = -0.75 * scale
+    for mode in ("lhs", "rhs", "side", "full", "reduction", "onchip", "nested"):
 
         def pointwise_golden(t, mode=mode):
             raw = t["table"][:, 1:2]
+            if mode == "onchip":
+                raw = 2.0 * raw
+            elif mode == "nested":
+                raw = 2.0 * t["table"][:, 2:3]
             if mode == "full":
                 second = torch.full_like(raw, 2.0)
             elif mode == "reduction":

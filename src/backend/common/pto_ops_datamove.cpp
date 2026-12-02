@@ -446,7 +446,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   std::string dst_view = codegen.NewNamedTemp("assemble_view");
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
-     << rows_const->value_ << ", " << cols_const->value_ << "]";
+     << view_type_info.rows << ", " << view_type_info.cols << "]";
   sv << " valid [" << valid_rows << ", " << valid_cols << "]";
   if (!dst_type.empty() && !view_type.empty()) {
     sv << " : " << dst_type << " -> " << view_type;

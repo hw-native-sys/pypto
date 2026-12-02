@@ -401,6 +401,9 @@ TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type, const std:
   c.v_row_dynamic = true;
   c.v_col_dynamic = true;
 
+  if (const auto pitch = ir::tile_view_semantics::DenseVectorPitch(tile_type)) {
+    (view.blayout == ir::TileLayout::col_major ? c.rows : c.cols) = *pitch;
+  }
   c.blayout = view.blayout;
   c.slayout = view.slayout;
   c.fractal = view.fractal;
