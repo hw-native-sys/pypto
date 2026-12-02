@@ -1984,7 +1984,7 @@ def test_tile_extract_scaled_reference(runtime):
     source = ir.Var("src", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
     scalar = ir.Var("scale", ir.ScalarType(DataType.FP32), _span())
     scale_args = [scalar] if runtime else []
-    kwargs = {"target_memory": ir.MemorySpace.Mat, "dtype": DataType.INT8, "pre_relu": True}
+    kwargs: dict[str, Any] = {"target_memory": ir.MemorySpace.Mat, "dtype": DataType.INT8, "pre_relu": True}
     if not runtime:
         kwargs["pre_quant"] = -0.5
     call = _op_call(
