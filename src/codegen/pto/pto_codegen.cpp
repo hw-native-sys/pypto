@@ -3125,13 +3125,13 @@ void PTOCodegen::RegisterBasePtr(const VarPtr& var, const std::string& ptr_name,
 }
 
 void PTOCodegen::InheritTensorBasePtr(const VarPtr& result, const VarPtr& source) {
-  if (!fs_->cross_core.fifo_entries.count(TryGetTensorView(source))) RegisterBasePtr(result, GetTensorBasePtr(source));
+  if (!IsFifoEntry(source)) RegisterBasePtr(result, GetTensorBasePtr(source));
 }
 
 std::string PTOCodegen::GetTensorBasePtr(const VarPtr& tensor) const {
-  CHECK_SPAN(!fs_->cross_core.fifo_entries.count(TryGetTensorView(tensor)), tensor->span_)
+  CHECK_SPAN(!IsFifoEntry(tensor), tensor->span_)
       << "This operation requires a raw GM pointer. Access a GM FIFO entry through tile.load, "
-         "tile.store, or tile.gather_row";
+         "tile.store, or tile.gather_row with transpose=False";
   auto it = fs_->views.tensor_to_base_ptr.find(GetVarKey(tensor));
   if (it != fs_->views.tensor_to_base_ptr.end()) return it->second;
   // For IterArg, follow initValue_ to the original tensor parameter (mirrors GetOrCreateTensorView).
@@ -3172,6 +3172,10 @@ std::string PTOCodegen::GetOrCreateTensorView(const VarPtr& tensor_var) {
   INTERNAL_CHECK_SPAN(!view.empty(), tensor_var->span_)
       << "Tensor view not found for parameter: " << tensor_var->name_hint_;
   return view;
+}
+
+bool PTOCodegen::IsFifoEntry(const VarPtr& var) const {
+  return fs_->cross_core.fifo_entries.count(TryGetTensorView(var)) != 0;
 }
 
 void PTOCodegen::RegisterGlobalEntryPipe(int id, const ir::CallPtr& init) {

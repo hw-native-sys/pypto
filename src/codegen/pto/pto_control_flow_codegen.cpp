@@ -115,7 +115,9 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
           // this shared view can also restore the base ptr (else
           // GetTensorBasePtr would fall back to the view SSA). Both branches
           // yield the same backing, so the recorded base ptr is consistent.
-          fs_->views.view_ssa_to_base_ptr[view] = GetTensorBasePtr(tensor_var);
+          if (!fs_->cross_core.fifo_entries.count(view)) {
+            fs_->views.view_ssa_to_base_ptr[view] = GetTensorBasePtr(tensor_var);
+          }
           if (As<ir::DistributedTensorType>(expr->GetType())) {
             INTERNAL_CHECK_SPAN(!GetCommCtxSSAFor(tensor_var.get()).empty(), op->span_)
                 << "Internal error: yielded DistributedTensor '" << tensor_var->name_hint_
@@ -138,9 +140,16 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
 // tensor yields; otherwise the next iteration would silently use the old origin.
 void PTOCodegen::CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args,
                                        const ir::Span& span) const {
-  if (fs_->views.window_origins.empty()) return;
+  if (fs_->views.window_origins.empty() && fs_->cross_core.fifo_entries.empty()) return;
   for (size_t i = 0; i < iter_args.size() && i < fs_->core.yield_buffer.size(); ++i) {
     if (!ir::AsTensorTypeLike(iter_args[i]->GetType())) continue;
+    const auto init_view = TryGetTensorView(iter_args[i]);
+    if (fs_->cross_core.fifo_entries.count(init_view) ||
+        fs_->cross_core.fifo_entries.count(fs_->core.yield_buffer[i])) {
+      CHECK_SPAN(init_view == fs_->core.yield_buffer[i], span)
+          << "An InCore loop-carried GM FIFO entry must keep its acquired descriptor";
+      continue;
+    }
     const auto yielded = fs_->views.view_ssa_to_base_ptr.find(fs_->core.yield_buffer[i]);
     if (yielded != fs_->views.view_ssa_to_base_ptr.end()) {
       const auto init = GetTensorBasePtr(iter_args[i]);
@@ -832,9 +841,8 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     if (tensor_type) {
       BindTensorView(iter_arg, init_mlir_name);
       BindTensorView(return_var, init_mlir_name);
-      const auto base_ptr = GetTensorBasePtr(init_var);
-      RegisterBasePtr(iter_arg, base_ptr);
-      RegisterBasePtr(return_var, base_ptr);
+      InheritTensorBasePtr(iter_arg, init_var);
+      InheritTensorBasePtr(return_var, init_var);
       const auto comm_ctx = GetCommCtxSSAFor(init_var.get());
       if (As<ir::DistributedTensorType>(iter_arg->GetType())) {
         INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
@@ -984,9 +992,8 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     if (tensor_type) {
       BindTensorView(iter_arg, init_mlir_name);
       BindTensorView(return_var, init_mlir_name);
-      const auto base_ptr = GetTensorBasePtr(init_var);
-      RegisterBasePtr(iter_arg, base_ptr);
-      RegisterBasePtr(return_var, base_ptr);
+      InheritTensorBasePtr(iter_arg, init_var);
+      InheritTensorBasePtr(return_var, init_var);
       const auto comm_ctx = GetCommCtxSSAFor(init_var.get());
       if (As<ir::DistributedTensorType>(iter_arg->GetType())) {
         INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)

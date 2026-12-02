@@ -377,6 +377,7 @@ class PTOCodegen : public CodegenBase {
   void RegisterFifoEntry(const ir::VarPtr& var, const std::string& ssa, int pipe_id, int split,
                          bool producer);
   void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
+  [[nodiscard]] bool IsFifoEntry(const ir::VarPtr& var) const;
   void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init);
   [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const;
   /// Record the base pointer SSA for a tensor var (keyed by Var, like tensor_to_view).
