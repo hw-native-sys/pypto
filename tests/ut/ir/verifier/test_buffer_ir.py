@@ -77,6 +77,26 @@ def test_explicit_allocation_defines_a_buffer():
     assert _verify(_program(ir.AssignStmt(destination, allocation, SPAN))) == []
 
 
+def _receive_setup(
+    reserve, *, pipe=1, slots=2, local_slots: int | None = 2, slot_size=2048, cube=False
+) -> list[ir.Stmt]:
+    address = _var(f"address_{pipe}", ir.ScalarType(DataType.INT32))
+    addr = _call("buffer.peer_reserve_addr", [reserve], address.type)
+    zero = ir.ConstInt(0, DataType.INT32, SPAN)
+    init = _call(
+        "system.aic_initialize_pipe" if cube else "system.aiv_initialize_pipe",
+        [zero, address] if cube else [address, zero],
+        kwargs={
+            "dir_mask": 2 if cube else 1,
+            "slot_size": slot_size,
+            "slot_num": slots,
+            **({"local_slot_num": local_slots} if local_slots is not None else {}),
+            "id": pipe,
+        },
+    )
+    return [ir.AssignStmt(address, addr, SPAN), ir.EvalStmt(init, SPAN)]
+
+
 @pytest.mark.parametrize(
     "case,diagnostic",
     [
@@ -99,12 +119,6 @@ def test_peer_fifo_borrow_lifetime(case, diagnostic):
     first, second, view = _var("first"), _var("second"), _var("view")
     extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
 
-    def pop(value):
-        return ir.AssignStmt(value, _call("buffer.peer_pop", [reserve, extents], value.type, {"id": 1}), SPAN)
-
-    def release(value, pipe=1):
-        return ir.EvalStmt(_call("buffer.peer_free", [value], kwargs={"id": pipe, "split": 0}), SPAN)
-
     def use(value):
         return ir.EvalStmt(_call("buffer.peer_push", [value, extents], kwargs={"id": 2}), SPAN)
 
@@ -112,34 +126,180 @@ def test_peer_fifo_borrow_lifetime(case, diagnostic):
     statements: list[ir.Stmt] = (
         [ir.AssignStmt(reserve, declaration, SPAN)] if case != "foreign_reserve" else []
     )
-    statements.append(pop(first))
+    if case != "foreign_reserve":
+        statements.extend(_receive_setup(reserve))
+    statements.append(_peer_pop(first, reserve))
     if case in {"alias_before_release", "alias_after_release", "release_view"}:
         statements.append(ir.AssignStmt(view, _call("buffer.reshape", [first], view.type), SPAN))
     if case == "use_reserve_as_payload":
         statements.append(ir.EvalStmt(_call("buffer.copy", [reserve, reserve]), SPAN))
     if case in {"balanced", "reverse_release"}:
-        statements.append(pop(second))
+        statements.append(_peer_pop(second, reserve))
     if case == "alias_before_release":
         statements.append(use(view))
     if case == "reverse_release":
-        statements.append(release(second))
+        statements.append(_peer_free(second))
     if case != "missing_release":
         statements.append(
-            release(view if case == "release_view" else first, 0 if case == "wrong_pipe" else 1)
+            _peer_free(view if case == "release_view" else first, 0 if case == "wrong_pipe" else 1)
         )
     if case == "balanced":
-        statements.append(release(second))
+        statements.append(_peer_free(second))
     if case == "alias_after_release":
         statements.append(use(view))
     if case == "direct_after_release":
         statements.append(use(first))
     if case == "double_release":
-        statements.append(release(first))
+        statements.append(_peer_free(first))
     program = _program(ir.SeqStmts(statements, SPAN), [reserve] if case == "foreign_reserve" else [])
     if diagnostic:
         _assert_error(program, diagnostic)
     else:
         assert _verify(program) == []
+
+
+def _peer_reserve(name="rx", size=4096, base=0, space=ir.MemorySpace.Vec):
+    desc = ir.BufferType([size], DataType.UINT8, space, fractal=1)
+    var = _var(name, desc)
+    call = _call("buffer.peer_reserve", [], desc, {"name": name, "size": size, "base": base})
+    return var, ir.AssignStmt(var, call, SPAN)
+
+
+def _peer_pop(var, reserve, pipe=1):
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    call = _call("buffer.peer_pop", [reserve, extents], var.type, {"id": pipe})
+    return ir.AssignStmt(var, call, SPAN)
+
+
+def _peer_free(var, pipe=1):
+    return ir.EvalStmt(_call("buffer.peer_free", [var], kwargs={"id": pipe, "split": 0}), SPAN)
+
+
+@pytest.mark.parametrize("depth,free_first,valid", [(1, False, False), (1, True, True), (2, False, True)])
+def test_peer_fifo_live_slots(depth, free_first, valid):
+    reserve, declaration = _peer_reserve(size=2048 * depth)
+    first, second = _var("first"), _var("second")
+    stmts: list[ir.Stmt] = [
+        declaration,
+        *_receive_setup(reserve, local_slots=depth),
+        _peer_pop(first, reserve),
+    ]
+    if free_first:
+        stmts.extend([_peer_free(first), _peer_pop(second, reserve)])
+    else:
+        stmts.extend([_peer_pop(second, reserve), _peer_free(first)])
+    stmts.append(_peer_free(second))
+    program = _program(ir.SeqStmts(stmts, SPAN))
+    if valid:
+        assert _verify(program) == []
+    else:
+        _assert_error(program, "overwrite an outstanding borrow")
+
+
+@pytest.mark.parametrize(
+    "size,slot_bytes,diagnostic",
+    [
+        (2048, 2048, "enough local reserve storage"),
+        (4096, 1024, "initialized slot size"),
+    ],
+)
+def test_peer_fifo_geometry_must_fit(size, slot_bytes, diagnostic):
+    reserve, declaration = _peer_reserve(size=size)
+    payload = _var("payload")
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve, slot_size=slot_bytes),
+            _peer_pop(payload, reserve),
+            _peer_free(payload),
+        ],
+        SPAN,
+    )
+    _assert_error(_program(stmts), diagnostic)
+
+
+@pytest.mark.parametrize("setup_kind", ["missing", "conditional", "wrong_reserve"])
+def test_peer_fifo_pop_requires_dominating_reserve_binding(setup_kind):
+    reserve, declaration = _peer_reserve()
+    other, declare_other = _peer_reserve("other", base=4096)
+    payload = _var("payload")
+    stmts: list[ir.Stmt] = [declaration, declare_other]
+    if setup_kind == "conditional":
+        stmts.append(
+            ir.IfStmt(
+                ir.ConstBool(True, SPAN),
+                ir.ControlFlowBody(_receive_setup(reserve), [], SPAN),
+                ir.ControlFlowBody(SPAN),
+                [],
+                SPAN,
+            )
+        )
+    elif setup_kind == "wrong_reserve":
+        stmts.extend(_receive_setup(other))
+    stmts.extend([_peer_pop(payload, reserve), _peer_free(payload)])
+    _assert_error(_program(ir.SeqStmts(stmts, SPAN)), "dominating receive initializer")
+
+
+@pytest.mark.parametrize(
+    "first_base,base,disjoint", [(0, 1024, False), (0, 4096, True), (-1, -1, True), (-1, 4096, False)]
+)
+def test_peer_fifo_concurrent_pipe_storage(first_base, base, disjoint):
+    reserve, declaration = _peer_reserve(base=first_base)
+    other, declare_other = _peer_reserve("other", base=base)
+    first, second = _var("first"), _var("second")
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            declare_other,
+            *_receive_setup(reserve),
+            *_receive_setup(other, pipe=2),
+            _peer_pop(first, reserve),
+            _peer_pop(second, other, 2),
+            _peer_free(second, 2),
+            _peer_free(first),
+        ],
+        SPAN,
+    )
+    if disjoint:
+        assert _verify(_program(stmts)) == []
+    else:
+        _assert_error(_program(stmts), "overlaps another pipe")
+
+
+def test_peer_fifo_cube_receive_uses_second_operand_and_implicit_local_depth():
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat)
+    desc = ir.BufferType([16, 32], DataType.FP32, ir.MemorySpace.Mat)
+    first, second = _var("first", desc), _var("second", desc)
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve, local_slots=None, cube=True),
+            _peer_pop(first, reserve),
+            _peer_pop(second, reserve),
+            _peer_free(first),
+            _peer_free(second),
+        ],
+        SPAN,
+    )
+    assert _verify(_program(stmts, func_type=ir.FunctionType.AIC)) == []
+
+
+def test_peer_fifo_borrow_spans_nested_statement_sequence():
+    reserve, declaration = _peer_reserve()
+    payload = _var("payload")
+    extents = ir.MakeTuple([_int(16), _int(32)], SPAN)
+    use = ir.EvalStmt(_call("buffer.peer_push", [payload, extents], kwargs={"id": 2}), SPAN)
+    stmts = ir.SeqStmts(
+        [
+            declaration,
+            *_receive_setup(reserve),
+            _peer_pop(payload, reserve),
+            ir.SeqStmts([use], SPAN),
+            _peer_free(payload),
+        ],
+        SPAN,
+    )
+    assert _verify(_program(stmts)) == []
 
 
 def test_peer_fifo_effects_identify_the_borrowed_storage():
@@ -172,7 +332,11 @@ def test_peer_fifo_branches_cannot_release_each_others_borrows():
         SPAN,
     )
     _assert_error(
-        _program(ir.SeqStmts([ir.AssignStmt(reserve, declaration, SPAN), branch], SPAN)),
+        _program(
+            ir.SeqStmts(
+                [ir.AssignStmt(reserve, declaration, SPAN), *_receive_setup(reserve, pipe=0), branch], SPAN
+            )
+        ),
         "borrow escapes the then body",
     )
 

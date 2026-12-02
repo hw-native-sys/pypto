@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,6 +43,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -89,13 +92,10 @@ class BufferIRVisitor : public IRVisitor {
     if (boundary && !pending_.empty()) {
       Error("Peer FIFO borrow crosses a control-flow boundary", stmt->span_);
     }
+    const size_t saved = ring_ids_.size();
     IRVisitor::VisitStmt(stmt);
+    if (boundary) ForgetLocalRings(saved);
     if (boundary && !pending_.empty()) Error("Peer FIFO borrow escapes a control-flow body", stmt->span_);
-  }
-
-  void VisitStmt_(const SeqStmtsPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    if (!pending_.empty()) Error("Peer FIFO borrow must be released in its defining body", op->span_);
   }
 
   void VisitExpr(const ExprPtr& expr) override {
@@ -187,18 +187,14 @@ class BufferIRVisitor : public IRVisitor {
       const int base = call->GetKwarg<int>("base", -1);
       allocations_[op->var_.get()] = Allocation{
           base < 0, base < 0 ? nullptr : std::make_shared<ConstInt>(base, DataType::INDEX, op->span_)};
-    } else if (IsOp(call, "buffer.peer_pop") && valid_calls_.count(call.get())) {
-      const auto reserve = AsVarLike(call->args_[0]);
-      if (reserves_.count(reserve.get()) && structural_equal(op->var_->GetType(), call->GetType())) {
-        RegisterWindow(op->var_, reserve.get(), 0);
-        auto& window = windows_.at(op->var_.get());
-        window.known_offset = false;
-        window.bytes = static_cast<uint64_t>(As<BufferType>(reserve->GetType())->shape_[0]);
-        window.borrow = op->var_.get();
-        pending_[call->GetKwarg<int>("id", 0)].push_back(op->var_.get());
+    } else if (IsOp(call, "buffer.peer_reserve_addr") && valid_calls_.count(call.get())) {
+      if (structural_equal(op->var_->GetType(), call->GetType())) {
+        reserve_addresses_[op->var_.get()] = AsVarLike(call->args_[0]).get();
       } else {
-        Error("Peer FIFO pop requires its declared reserve and original result descriptor", op->span_);
+        Error("Peer FIFO reserve address destination must retain its scalar type", op->span_);
       }
+    } else if (IsOp(call, "buffer.peer_pop") && valid_calls_.count(call.get())) {
+      RegisterPeerPop(op, call);
     } else if (call && valid_calls_.count(call.get()) &&
                (IsOp(call, "buffer.subview") || IsOp(call, "buffer.reshape"))) {
       const auto source = AsVarLike(call->args_[0]);
@@ -221,7 +217,13 @@ class BufferIRVisitor : public IRVisitor {
     IRVisitor::VisitStmt_(op);
     statement_call_ = nullptr;
     const auto call = As<Call>(op->expr_);
-    if (IsOp(call, "buffer.peer_free") && valid_calls_.count(call.get())) {
+    if (IsOp(call, "system.aiv_initialize_pipe") || IsOp(call, "system.aic_initialize_pipe")) {
+      try {
+        BindReceiveRing(call);
+      } catch (const pypto::Error& error) {
+        Error("Invalid peer FIFO initializer: " + std::string(error.what()), call->span_);
+      }
+    } else if (IsOp(call, "buffer.peer_free") && valid_calls_.count(call.get())) {
       const auto it = pending_.find(call->GetKwarg<int>("id", 0));
       const auto borrow = AsVarLike(call->args_[0]);
       if (it == pending_.end() || it->second.front() != borrow.get()) {
@@ -229,7 +231,12 @@ class BufferIRVisitor : public IRVisitor {
       } else {
         released_.insert(borrow.get());
         it->second.pop_front();
-        if (it->second.empty()) pending_.erase(it);
+        if (it->second.empty()) {
+          const auto* reserve = windows_.at(borrow.get()).root;
+          auto& storage = active_storage_.at(As<BufferType>(reserve->GetType())->memory_space_);
+          storage.Release(reserve, allocations_.at(reserve).address);
+          pending_.erase(it);
+        }
       }
     }
   }
@@ -375,7 +382,9 @@ class BufferIRVisitor : public IRVisitor {
     CheckNoBufferValues(op->return_vars_, "If return_vars");
     CheckNoBufferValue(op->condition_, "If condition");
     VisitExpr(op->condition_);
+    const size_t saved = ring_ids_.size();
     VisitControlFlowBody(op->then_body_);
+    ForgetLocalRings(saved);
     if (!pending_.empty()) Error("Peer FIFO borrow escapes the then body", op->span_);
     VisitControlFlowBody(op->else_body_);
     VisitValues(op->return_vars_);
@@ -448,6 +457,106 @@ class BufferIRVisitor : public IRVisitor {
     }
     constants_[expr.get()] = result;
     return result;
+  }
+
+  void ForgetLocalRings(size_t saved) {
+    while (ring_ids_.size() > saved) {
+      receive_rings_.erase(ring_ids_.back());
+      ring_ids_.pop_back();
+    }
+  }
+
+  void BindReceiveRing(const CallPtr& call) {
+    if (receive_rings_.count(call->GetKwarg<int>("id", 0))) {
+      Error("Peer FIFO pipe already has a dominating receive initializer", call->span_);
+      return;
+    }
+    const auto ring = cross_core_pipe::GetReceiveRing(call);
+    if (!ring) {
+      for (const auto& operand : call->args_) {
+        if (reserve_addresses_.count(AsVarLike(operand).get())) {
+          Error("Peer FIFO reserve address requires a valid receive initializer", call->span_);
+          break;
+        }
+      }
+      return;
+    }
+    const auto addr = reserve_addresses_.find(ring->address);
+    if (addr == reserve_addresses_.end() || !reserves_.count(addr->second)) return;
+    const auto type = As<BufferType>(addr->second->GetType());
+    const auto space = IsOp(call, "system.aiv_initialize_pipe") ? MemorySpace::Vec : MemorySpace::Mat;
+    if (type->memory_space_ != space || ring->StorageBytes() > type->shape_[0]) {
+      Error("Peer FIFO initializer needs enough local reserve storage in its consumer memory space",
+            call->span_);
+      return;
+    }
+    receive_rings_.emplace(ring->pipe_id, *ring);
+    ring_ids_.push_back(ring->pipe_id);
+  }
+
+  // Per memory space, distinct addressless roots are fresh, and placed
+  // roots need disjoint intervals. Mixed placement does not prove disjointness.
+  struct ActiveRingStorage {
+    std::unordered_set<const Var*> unplaced;
+    std::map<int64_t, int64_t> placed;
+
+    bool Acquire(const Var* reserve, const ConstIntPtr& base, int64_t bytes) {
+      if (!base) return placed.empty() && unplaced.insert(reserve).second;
+      if (!unplaced.empty()) return false;
+      const int64_t start = base->value_;
+      const int64_t end = start + bytes;
+      auto next = placed.lower_bound(start);
+      if (next != placed.end() && next->first < end) return false;
+      if (next != placed.begin() && std::prev(next)->second > start) return false;
+      placed.emplace_hint(next, start, end);
+      return true;
+    }
+
+    void Release(const Var* reserve, const ConstIntPtr& base) {
+      if (base) {
+        placed.erase(base->value_);
+      } else {
+        unplaced.erase(reserve);
+      }
+    }
+  };
+
+  void RegisterPeerPop(const AssignStmtPtr& assign, const CallPtr& call) {
+    const auto reserve = AsVarLike(call->args_[0]);
+    if (!reserves_.count(reserve.get()) || !structural_equal(assign->var_->GetType(), call->GetType())) {
+      Error("Peer FIFO pop requires its declared reserve and original result descriptor", assign->span_);
+      return;
+    }
+    const int id = call->GetKwarg<int>("id", 0);
+    const auto it = receive_rings_.find(id);
+    if (it == receive_rings_.end() || reserve_addresses_.at(it->second.address) != reserve.get()) {
+      Error("Peer FIFO pop must use the reserve bound by its dominating receive initializer", assign->span_);
+      return;
+    }
+    const auto& ring = it->second;
+    const auto bytes = PhysicalBytes(As<BufferType>(call->GetType()));
+    if (!bytes || *bytes > static_cast<uint64_t>(ring.slot_bytes)) {
+      Error("Peer FIFO payload exceeds the initialized slot size", assign->span_);
+      return;
+    }
+    const auto outstanding = pending_.find(id);
+    if (outstanding != pending_.end() &&
+        outstanding->second.size() >= static_cast<size_t>(ring.local_slots)) {
+      Error("Peer FIFO pop would overwrite an outstanding borrow", assign->span_);
+      return;
+    }
+    auto& storage = active_storage_[As<BufferType>(reserve->GetType())->memory_space_];
+    if (outstanding == pending_.end() &&
+        !storage.Acquire(reserve.get(), allocations_.at(reserve.get()).address, ring.StorageBytes())) {
+      Error("Peer FIFO pop overlaps another pipe's outstanding borrow", assign->span_);
+      return;
+    }
+    RegisterWindow(assign->var_, reserve.get(), 0);
+    auto& window = windows_.at(assign->var_.get());
+    window.known_offset = false;
+    window.bytes = static_cast<uint64_t>(ring.StorageBytes());
+    window.borrow = assign->var_.get();
+    pending_[id].push_back(assign->var_.get());
   }
 
   struct Window {
@@ -716,6 +825,10 @@ class BufferIRVisitor : public IRVisitor {
   std::unordered_map<const Var*, Window> windows_;
   std::unordered_set<const Var*> view_handles_;
   std::unordered_set<const Var*> reserves_;
+  std::unordered_map<const Var*, const Var*> reserve_addresses_;
+  std::unordered_map<int, cross_core_pipe::ReceiveRing> receive_rings_;
+  std::vector<int> ring_ids_;
+  std::map<MemorySpace, ActiveRingStorage> active_storage_;
   std::unordered_set<const Var*> released_;
   std::unordered_map<int, std::deque<const Var*>> pending_;
   std::unordered_map<const Expr*, ConstIntPtr> constants_;

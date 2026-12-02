@@ -33,8 +33,20 @@ namespace pypto {
 namespace ir {
 namespace cross_core_pipe {
 
+/// The consumer address and physical local slot layout from a pipe initializer.
+struct ReceiveRing {
+  const Var* address = nullptr;
+  int pipe_id = 0;
+  int local_slots = 1;
+  int slot_bytes = 0;
+
+  [[nodiscard]] int64_t StorageBytes() const { return int64_t{local_slots} * slot_bytes; }
+};
+
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer);
+
 /// A2/A3 local FIFO overwrites whose prior readers require a native drain.
-std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const StmtPtr& body);
+std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const StmtPtr& body, bool emit_tile_addr);
 
 struct PipeDirectionMetadata {
   bool has_ops = false;

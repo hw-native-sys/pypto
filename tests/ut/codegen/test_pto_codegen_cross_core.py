@@ -52,25 +52,57 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
 
 @pytest.mark.ptoas_compile
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize("local_depth", [1, 2, 3])
-def test_c2v_receive_orders_reads_before_slot_wrap(tmp_path, local_depth):
+@pytest.mark.parametrize(
+    "depth,messages,planner,base,event,expected",
+    [
+        (1, 3, None, 4096, None, [True, True]),
+        (2, 4, None, 4096, None, [False, True, False]),
+        (2, 3, None, 4096, "pl.tile.get_block_idx() % 8", [False, True]),
+        (2, 3, None, 4096, "3", [False, False]),
+        (3, 3, passes.MemoryPlanner.PTOAS, None, None, [False, False]),
+        (3, 3, passes.MemoryPlanner.PTOAS, 4096, None, [False, False]),
+        (2, 4, passes.MemoryPlanner.PTOAS, None, None, [False, True, False]),
+    ],
+)
+def test_c2v_receive_orders_reads_before_slot_wrap(
+    tmp_path, pass_verification_instruments, depth, messages, planner, base, event, expected
+):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
-    program = make_c2v_receive_wrap(local_depth)
+    program = make_c2v_receive_wrap(depth, messages=messages, base=base, event=event)
     cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
-    ir.compile(program, **cfg.compile_kwargs())
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=planner or passes.MemoryPlanner.PYPTO
+    ):
+        ir.compile(program, **cfg.compile_kwargs())
     native = (tmp_path / "ptoas" / "paired.cpp").read_text()
-    # The active lane reads all three payloads. The replay lane only returns credits.
+    # The active lane reads each payload. The replay lane only returns credits.
     pops = list(re.finditer(r"\bTPOP<", native))
-    assert len(pops) == 6
-    for i in range(1, 3):
+    assert len(pops) == 2 * messages
+    for i, fence in enumerate(expected, start=1):
         between = native[pops[i - 1].end() : pops[i].start()]
         assert "TADD(" in between
-        if i >= local_depth:
+        if fence:
             assert between.index("TADD(") < between.index("pipe_barrier(PIPE_ALL);")
         else:
             assert "pipe_barrier(PIPE_ALL);" not in between
-    assert "pipe_barrier(PIPE_ALL);" not in native[pops[3].end() : pops[-1].start()]
+    assert "pipe_barrier(PIPE_ALL);" not in native[pops[messages].end() : pops[-1].start()]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+def test_c2v_receive_drains_again_for_a_late_reader(tmp_path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    ir.compile(make_c2v_receive_wrap(2, messages=4, late_read=True), **cfg.compile_kwargs())
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    pops = list(re.finditer(r"\bTPOP<", native))
+    assert len(pops) == 8
+    assert "pipe_barrier(PIPE_ALL);" in native[pops[1].end() : pops[2].start()]
+    after_drain = native[pops[2].end() : pops[3].start()]
+    assert after_drain.count("TADD(") == 2
+    assert after_drain.rindex("TADD(") < after_drain.index("pipe_barrier(PIPE_ALL);")
 
 
 # ============================================================================

@@ -330,8 +330,12 @@ def c2v_nosplit(
 class C2VReceiveWrap(PTOTestCase):
     __test__ = False
 
+    def __init__(self, dynamic_wait: bool):
+        super().__init__()
+        self.dynamic_wait = dynamic_wait
+
     def get_name(self) -> str:
-        return "cross_core_c2v_receive_wrap"
+        return f"cross_core_c2v_receive_wrap_{'dynamic' if self.dynamic_wait else 'plain'}"
 
     def define_tensors(self) -> list[TensorSpec]:
         return [
@@ -340,7 +344,9 @@ class C2VReceiveWrap(PTOTestCase):
         ]
 
     def get_program(self):
-        return make_c2v_receive_wrap(local_depth=2)
+        return make_c2v_receive_wrap(
+            local_depth=2, event="pl.tile.get_block_idx() % 8" if self.dynamic_wait else None
+        )
 
     def compute_expected(self, tensors, params=None) -> None:
         x = tensors["x"].float()
@@ -348,8 +354,9 @@ class C2VReceiveWrap(PTOTestCase):
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
-def test_c2v_receive_wrap(test_runner):
-    result = test_runner.run(C2VReceiveWrap())
+@pytest.mark.parametrize("dynamic_wait", [False, True], ids=["plain", "dynamic-wait"])
+def test_c2v_receive_wrap(test_runner, dynamic_wait):
+    result = test_runner.run(C2VReceiveWrap(dynamic_wait))
     assert result.passed, result.error
 
 

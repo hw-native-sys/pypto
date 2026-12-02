@@ -1328,7 +1328,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
   if (IsAIVFunction() && GetBackendHandler()->SupportsLocalPipeDepth()) {
-    fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func->body_);
+    fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func->body_, emit_tile_addr_);
   }
 
   // Resolve MX consumer pairs before emitting the scale writes.

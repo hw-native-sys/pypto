@@ -256,7 +256,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         # Tile fallback also changed: native compare gather needs its full scratch
         # backing, even when Buffer IR is disabled. Invalidate pre-contract kernels.
         ("gather_compare_scratch_version", 2),
-        ("c2v_receive_reuse_version", 1),
+        ("c2v_receive_reuse_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
     )

@@ -180,7 +180,7 @@ class TestMakeCacheKey:
             ("enable_buffer_ir", False),
             ("buffer_ir_version", 0),
             ("gather_compare_scratch_version", 2),
-            ("c2v_receive_reuse_version", 1),
+            ("c2v_receive_reuse_version", 2),
             ("enable_software_pipeline", False),
             ("allow_reg_spill", True),
         )
