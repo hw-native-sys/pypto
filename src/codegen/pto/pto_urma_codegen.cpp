@@ -122,8 +122,8 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto buffer = ir::AsTensorTypeLike((*scratch)->GetType());
   const auto extent =
       buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
-  CHECK_SPAN(extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
-             op->span_)
+  INTERNAL_CHECK_SPAN(
+      extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
       << "URMA descriptor scratch must cover every physical sender";
   // PUT writes into the remote window through dst; GET reads the remote window
   // through src. Use the CommContext of the remote window.

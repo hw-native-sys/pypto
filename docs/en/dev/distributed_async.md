@@ -38,6 +38,8 @@ The local `dst` may be ordinary device GM or a window in another domain.
 
 `pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a window in the destination domain. For an ordinary GM source, the compiler emits GM cache maintenance and a fence before submitting the transfer.
 
+Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. For dynamic extents and view offsets, the caller must ensure at execution time that the byte count stays within the limit and both endpoint ranges remain valid; the adapter does not perform runtime capacity or bounds checks.
+
 ## Supported tensor async transfers
 
 | Dimension | Current support | Not yet supported |
