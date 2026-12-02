@@ -444,8 +444,7 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   std::optional<AccPushEpilogue> epilogue;
   const auto& layouts = combined.c2v.acc_push_layouts;
   if (explicit_c2v_layout && combined.c2v.has_acc_push &&
-      PassContext::Current()
-          ->GetBackend()
+      PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendCrossCoreSpec>()
           .supports_c2v_fixpipe_epilogue) {
     CHECK_SPAN(layouts.size() == 1 && !layouts.count("unsupported"), span)
@@ -477,8 +476,7 @@ AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const s
   if (local_slot_num_override.has_value()) {
     // Keep allocation and both peer initializers in agreement. Merely shrinking
     // reserve_buffer would leave PTOAS indexing at the full transport depth.
-    CHECK_SPAN(PassContext::Current()
-                   ->GetBackend()
+    CHECK_SPAN(PassContext::CurrentBackend()
                    ->RequireExtension<backend::AscendCrossCoreSpec>()
                    .supports_local_pipe_depth,
                span)

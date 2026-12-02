@@ -24,7 +24,8 @@
 
 The common `Backend` owns the registered op rules and exposes an architecture
 family identifier and typed extension lookup. Passes get the configured target
-through `PassContext::GetBackend()`. Use `PassContext::TryGetBackend()` when
+through `PassContext::CurrentBackend()` when they can also run standalone.
+Use `PassContext::TryGetBackend()` when
 target selection is optional.
 
 The architecture-specific layer owns extension types and registers immutable
@@ -38,7 +39,7 @@ Keep using the legacy accessor at established call sites and put new behavior
 in registered op rules or in an architecture-specific extension.
 
 ```cpp
-const auto* handler = ir::PassContext::Current()->GetBackendHandler();
+const auto* handler = ir::PassContext::CurrentBackendHandler();
 if (handler->RequiresGMPipeBuffer()) { ... }
 ```
 

@@ -878,6 +878,9 @@ class FunctionType(enum.Enum):
     VF = ...
     """Synchronous register helper borrowing Tile storage; may return Tile aliases."""
 
+    CCU = ...
+    """Domain-registered native communication builtin declaration."""
+
 class SimtParamAccess:
     reads: bool
     writes: bool
@@ -1096,6 +1099,13 @@ class WindowBufferType(Type):
     def get() -> WindowBufferType:
         """Get the shared singleton WindowBufferType instance."""
         ...
+
+class CcuRegistrationType(Type):
+    """HOST-only local registration owned by one device in a live communication domain."""
+
+    def __init__(self) -> None: ...
+    @staticmethod
+    def get() -> CcuRegistrationType: ...
 
 class CommCtxType(Type):
     """Singleton marker type for ``pld.system.get_comm_ctx`` outputs.
@@ -2394,14 +2404,16 @@ class AtomicType(enum.IntEnum):
     """Atomically add the source data into the destination."""
 
 class CommEngine(enum.IntEnum):
-    """Async communication engine for ``pld.tensor.put_async`` / ``get_async``.
+    """Communication engine selected by distributed ops."""
 
-    Stored as ``int`` in the op's ``engine`` kwarg. V1 accepts ``URMA`` only;
-    the value matches PTOAS's ``DmaEngine::URMA``.
-    """
+    Default = 0
+    """Use the default allgather lowering."""
 
     URMA = 1
     """A5 URMA remote transfer."""
+
+    CCU = 2
+    """A5 CCU allgather."""
 
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.

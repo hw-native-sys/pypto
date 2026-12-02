@@ -381,6 +381,13 @@ void PassContext::RunAfterPipeline(const ProgramPtr& program) {
 
 PassContext* PassContext::Current() { return current_; }
 
+const backend::Backend* PassContext::CurrentBackend() {
+  const auto* ctx = Current();
+  return ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
+}
+
+const backend::BackendHandler* PassContext::CurrentBackendHandler() { return CurrentBackend()->GetHandler(); }
+
 const backend::Backend* PassContext::GetBackend() const { return backend::BackendConfig::GetBackend(); }
 
 const backend::Backend* PassContext::TryGetBackend() const {

@@ -563,7 +563,7 @@ Pass InjectGMPipeBuffer() {
     for (const auto& [gvar, func] : program->functions_) {
       functions.push_back(func);
     }
-    const auto* backend = PassContext::Current()->GetBackend();
+    const auto* backend = PassContext::CurrentBackend();
     const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
     const auto* urma = backend->GetExtension<backend::AscendUrmaSpec>();
     bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);

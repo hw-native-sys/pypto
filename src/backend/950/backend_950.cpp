@@ -41,6 +41,8 @@ Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950RegSpec());
   RegisterExtension(&GetAscend950UrmaSpec());
   RegisterExtension(&GetAscend950MxSpec());
+  static const CcuCollectiveSupport ccu;
+  RegisterExtension(&ccu);
   // Operators are registered via REGISTER_BACKEND_OP macro
   // in backend_950_ops.cpp during static initialization
 }

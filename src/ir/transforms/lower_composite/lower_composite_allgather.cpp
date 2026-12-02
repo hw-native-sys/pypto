@@ -23,6 +23,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_common.h"
@@ -66,6 +67,8 @@ namespace lower_composite {
 
 ExprPtr LowerTensorAllGatherRule(const CallPtr& call, const std::vector<ExprPtr>& args, LoweringBuilder& b) {
   const Span& span = call->span_;
+  CHECK_SPAN(!IsCcuAllGather(call), span)
+      << "pld.tensor.allgather engine=pld.CommEngine.CCU is supported only in CHIP orchestration";
   INTERNAL_CHECK_SPAN(args.size() == 3, span)
       << "pld.tensor.allgather rule expects 3 args (local_data, target, signal), got " << args.size();
   const auto& local_data = args[0];

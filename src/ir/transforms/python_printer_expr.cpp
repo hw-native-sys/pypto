@@ -462,7 +462,8 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // Type deduction may propagate an operand's allocation into the result,
   // while the recorded call retains an allocation-free value type. Preserve
   // the recorded type using the existing lossless dump form.
-  const bool storage_call = std::exchange(force_recorded_call_, false) || HasStorageType(op->GetType()) ||
+  const bool storage_call = std::exchange(force_recorded_call_, false) ||
+                            IsOp(op, "pld.system.register_ccu") || HasStorageType(op->GetType()) ||
                             std::any_of(op->args_.begin(), op->args_.end(),
                                         [&](const ExprPtr& arg) { return HasStorageType(arg->GetType()); });
   // Simplify can fold a dynamic flag operand to ConstInt without changing the
@@ -1117,9 +1118,6 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         // and round-trippable through the parser (pl.AtomicType is exposed).
         stream_ << prefix_ << ".AtomicType." << AtomicTypeToString(static_cast<AtomicType>(int_val));
       } else if (key == "engine") {
-        // Stored as int (the DSL casts CommEngine -> int before stashing it on
-        // kwargs_). `engine` only exists on the pld async-transfer ops, whose
-        // names print in the bare `pld.` namespace, so restore the enum there.
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
       } else if (key == "acc_phase") {
         stream_ << prefix_ << ".AccPhase." << AccPhaseToString(static_cast<AccPhase>(int_val));

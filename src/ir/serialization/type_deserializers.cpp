@@ -26,12 +26,14 @@
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/serialization/type_registry.h"
@@ -507,6 +509,30 @@ static IRNodePtr DeserializeConstBool(const msgpack::object& fields_obj, msgpack
   return std::make_shared<ConstBool>(value, span);
 }
 
+// Earlier .pir files encoded allgather's local engine selector as either a
+// string or an integer (0 = default, 1 = CCU). Only allgather needs migration:
+// 1 on an async transfer has always meant URMA.
+static void UpgradeAllGatherEngine(const OpPtr& op, std::vector<std::pair<std::string, std::any>>& kwargs,
+                                   const Span& span) {
+  if (kwargs.empty() || std::dynamic_pointer_cast<const GlobalVar>(op) || !IsOp(op, "pld.tensor.allgather")) {
+    return;
+  }
+  for (auto it = kwargs.begin(); it != kwargs.end(); ++it) {
+    if (it->first != "engine") continue;
+    if (const auto* old = std::any_cast<std::string>(&it->second)) {
+      if (*old == "default") {
+        kwargs.erase(it);
+      } else {
+        CHECK_SPAN(*old == "ccu", span) << "Unknown legacy allgather engine: " << *old;
+        it->second = static_cast<int>(CommEngine::kCCU);
+      }
+    } else if (const auto* tag = std::any_cast<int>(&it->second); tag && *tag == 1) {
+      it->second = static_cast<int>(CommEngine::kCCU);
+    }
+    return;
+  }
+}
+
 // Deserialize Call
 static IRNodePtr DeserializeCall(const msgpack::object& fields_obj, msgpack::zone& zone,
                                  DeserializerContext& ctx) {
@@ -559,6 +585,7 @@ static IRNodePtr DeserializeCall(const msgpack::object& fields_obj, msgpack::zon
   // Deserialize kwargs (preserve order using vector)
   auto kwargs_obj = GET_FIELD_OBJ("kwargs");
   std::vector<std::pair<std::string, std::any>> kwargs = DeserializeKwargs(kwargs_obj, "kwargs", ctx, zone);
+  UpgradeAllGatherEngine(op, kwargs, span);
 
   // Normalize the legacy literal "device" key only after resolving Expr refs.
   // Reuse the node-table pointers so arguments and placement share Var identity.
@@ -642,6 +669,7 @@ static IRNodePtr DeserializeSubmit(const msgpack::object& fields_obj, msgpack::z
 
   auto kwargs_obj = GET_FIELD_OBJ("kwargs");
   std::vector<std::pair<std::string, std::any>> kwargs = DeserializeKwargs(kwargs_obj, "kwargs", ctx, zone);
+  UpgradeAllGatherEngine(op, kwargs, span);
 
   // Normalize the legacy literal "device" key only after resolving Expr refs.
   // Reuse the node-table pointers so arguments and placement share Var identity.

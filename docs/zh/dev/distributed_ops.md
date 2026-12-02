@@ -136,16 +136,15 @@ pld.system.defer_wait_event(second, session)
 
 ## ABI 枚举（`include/pypto/ir/comm.h`）
 
-五个枚举是**仅追加（append-only）的 ABI**。它们的底层 `int` 值被序列化为算子的
-kwarg 负载（notify 的 `op`、wait/defer_wait 的 `cmp`、put 的 `atomic`、异步传输的 `engine`）,并在 codegen 时转
-回枚举。新变体只能加在**末尾**,以保证已有 IR 和缓存程序的语义不变。
+枚举值属于只可追加的 ABI，IR 用算子 kwarg 保存它们的整数值。
+异步传输和 allgather 的 `engine` 共用 `CommEngine` 枚举。
 
 ```cpp
 enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
 enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / defer_wait
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put、remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
-enum class CommEngine : int { kURMA = 1 };  // pld.tensor.put_async / get_async
+enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU = 2 };
 ```
 
 | 枚举 | 变体 | 含义 |
@@ -161,10 +160,9 @@ enum class CommEngine : int { kURMA = 1 };  // pld.tensor.put_async / get_async
 | `ReduceOp` | `kMin` | 对所有参与 rank 的窗口切片做最小值规约 |
 | `ReduceOp` | `kProd` | 对所有参与 rank 的窗口切片做乘法规约 |
 | `CommEngine` | `kURMA` | URMA 异步传输引擎 |
+| `CommEngine` | `kDefault`、`kCCU` | 默认集合通信 lowering 或 CCU 实现 |
 
-每个枚举跨三层保持一致（C++ `enum class` → bindings 中的 `nb::enum_` → `.pyi`
-存根）,并以 `pld.NotifyOp` / `pld.WaitCmp` / `pld.AtomicType` / `pld.ReduceOp` / `pld.CommEngine` 暴露给 DSL。
-deducer 会校验打包的 `int` 落在枚举范围内,使 codegen 无需二次保护即可转回。
+DSL 在 `pld` 下提供这五种枚举。C++ 类型推导器会校验 IR 中保存的整数值。
 
 ## 屏障-信号协议
 
@@ -661,8 +659,14 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 
 ### `pld.tensor.allgather`
 
+`engine=pld.CommEngine.CCU` 支持 Ascend950 CHIP BF16 allgather 的域内注册代码生成：输入窗口
+`[1, N]`、目标 `[NR, N]`、INT32 signal `[NR, 1]`，完整连续 ND 静态正尺寸，
+2–64 个 rank，直线调用序列。所有窗口必须属于同一通信域，输入和目标不得别名。
+单次调用的窗口必须同域，CHIP 可使用多个域；运行时执行等待 simpler 域绑定 ABI v2。
+默认参数保留 HOST/InCore 实现。详见 [CCU lowering 与源码 ABI](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
+
 ```text
-pld.tensor.allgather(local_data, target, signal) -> DistributedTensorType(target)
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
 ```
 
 从每个 rank 收集一个 `[1, SIZE]` 本地分块到窗口绑定的 `target` 并返回它——即**窗口即结果**

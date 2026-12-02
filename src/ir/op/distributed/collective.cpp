@@ -343,7 +343,11 @@ void CheckDimAgreesIfStatic(const ExprPtr& lhs, const ExprPtr& rhs, const std::s
 
 TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  (void)kwargs;
+  const auto engine =
+      static_cast<CommEngine>(GetKwargOr<int>(kwargs, "engine", static_cast<int>(CommEngine::kDefault)));
+  CHECK(engine == CommEngine::kDefault || engine == CommEngine::kCCU)
+      << "pld.tensor.allgather engine must be CommEngine.Default or CommEngine.CCU, got "
+      << static_cast<int>(engine);
   CHECK(args.size() == 3) << "pld.tensor.allgather requires exactly 3 args (input, target, signal), but got "
                           << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
@@ -435,6 +439,7 @@ REGISTER_OP("pld.tensor.allgather")
                   "window (HOST) (Input)")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] — gathered result in-place (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
+    .set_attr<int>("engine")
     .no_memory_spec()
     // notify+wait.
     // Composite collective — the data destination is overwritten, not updated:

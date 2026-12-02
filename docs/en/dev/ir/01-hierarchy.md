@@ -672,6 +672,7 @@ Consequences:
 | `Graph` | Callable orchestration fragment, recorded and replayed by `host_build_graph` or inlined for `tensormap_and_ringbuffer` |
 | `SIMT` | Void device helper invoked only by `SimtLaunchStmt`; no runtime task metadata |
 | `VF` | Synchronous register device helper; Tile/Scalar parameters and Tile alias returns; no runtime task metadata |
+| `CCU` | Domain-registered native communication builtin declaration; referenced by AIV requests, not an AIC/AIV task |
 
 `IsInCoreType(type)` / `ir.is_incore_type(type)` returns `True` for `InCore`, `AIC`, and `AIV`.
 

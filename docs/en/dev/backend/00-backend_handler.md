@@ -87,8 +87,14 @@ read the runtime lane.
 
 ## Legacy handler interface
 
+Passes use `PassContext::CurrentBackend()` for typed extensions and
+`PassContext::CurrentBackendHandler()` for handler methods. Both use the active
+context when present and the configured backend when a pass runs standalone.
+A lookup without a configured backend raises `ValueError`.
+
 | Method | Purpose | `Backend910` | `Backend950` |
 | ------ | ------- | ------------ | ------------ |
+| `SupportCcu()` | Queries the `CcuCollectiveSupport` backend extension | `false` | `true` |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | Immutable [synchronization resource facts](01-sync_resources.md) owned by this backend | A2/A3 pools | A5 pools |
 | `GetLaunchSpecCoreCountMethod()` | runtime API name for the logical block count on `launch_spec` | `"set_block_num"` | `"set_block_num"` |

@@ -281,3 +281,18 @@ worker 创建时固定来源映射与文件列表，修改原来的字典或列�
 `persistent=True` 保留分配，`reset_persistent_windows` 控制复用前是否清零（默认开启）。
 清零后不会重新执行初始化。若要保留已加载的 Engram 表，设置 `reset_persistent_windows=False`；
 这也会关闭 Device scratch/signal buffer 的重置，其状态须由调用者管理。通信域仍由 Simpler 负责释放。
+
+### CCU 引擎需求
+
+完成 URMA/MTE 分组后，本 Pass 将每次实际分派的 CHIP allgather 的输入、目标和信号
+追踪到同一个通信域，在物化绑定时为该域添加 `ccu` 工作区引擎。未调用的 CHIP 函数和
+无关域不会申请 CCU 工作区。多次请求只产生一个引擎条目。
+详见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
+
+### 显式 CCU 绑定
+
+建域后，CCU 使用通过现有 allocation slot 解析。pass 插入
+`pld.system.register_ccu(allocation, callee=..., chip_callee=...)`，并在 HOST dispatch 上附加
+`ccu_bindings` SSA 引用。同一 worker 上，使用相同域、CHIP callable 和原生 CCU 模块的调用复用注册句柄。
+注册携带 dispatch 的 device，返回本地 handle。注册先于首次任务提交。保留的 rank 循环在提交处选择
+对应 worker 的 handle。来源分析、调用方负责的跨 rank 一致性以及运行时支持范围见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。

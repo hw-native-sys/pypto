@@ -12,12 +12,8 @@
 
 The pass turns a managed collective written in a CHIP/L2 orchestration body
 into a call to a synthesized AIV kernel whose implementation is the builtin
-template source. There is no ``Expected`` ``@pl.program`` to compare against:
-the synthesized function has no DSL surface (its identity lives in the
-``builtin_template_dir`` / ``builtin_template_vars`` attrs, which the decorator
-cannot spell), so these tests pin the lowered shape directly — the callee, its
-signature and directions, the argument order, and the absence of any residual
-public collective.
+template source. The CCU cases specify the generated native and wrapper
+functions and their caller in an independent expected program.
 """
 
 import pypto.language as pl
@@ -26,6 +22,7 @@ import pytest
 from pypto._function_attrs import REQUIRE_CONTIGUOUS_OPERANDS_ATTR
 from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.pypto_core import ir, passes
+from pypto.pypto_core.backend import BackendType
 
 SIZE = 64
 NR = 2
@@ -181,6 +178,7 @@ def test_synthesized_kernel_returns_its_target_parameter():
     assert kernel is not None
     assert isinstance(kernel.body, ir.ReturnStmt)
     assert len(kernel.body.value) == 1
+    assert isinstance(kernel.body, ir.ReturnStmt)
     assert kernel.body.value[0] is kernel.params[1]
 
 
@@ -949,6 +947,223 @@ def test_indexed_strided_index_is_rejected():
 
     with pytest.raises(ValueError, match=_NOT_ROW_MAJOR.format(role="index", op="tensor.slice")):
         passes.lower_l2_tensor_collectives()(StridedIndex)
+
+
+def _require_ccu_func(program: ir.Program, name: str) -> ir.Function:
+    func = _get_func(program, name)
+    assert func is not None
+    return func
+
+
+def _ccu_allgather_program(dtype="BF16", size="64", ranks=2, input_kind="pld.DistributedTensor", body=None):
+    body = body or "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)"
+    dynamic = "n: pl.Scalar[pl.INDEX], " if size == "n" else ""
+    return pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, {dynamic}
+             data: {input_kind}[[1, {size}], pl.{dtype}],
+             target: pl.InOut[pld.DistributedTensor[[{ranks}, {size}], pl.{dtype}]],
+             signal: pl.InOut[pld.DistributedTensor[[{ranks}, 1], pl.INT32]]
+    ) -> pld.DistributedTensor[[{ranks}, {size}], pl.{dtype}]:
+        {body}
+        return target
+""")
+
+
+def _expected_ccu_allgather(ranks, *, calls=1, pitch=None):
+    """Spell out the generated functions, token lifetime and argument forwarding."""
+    native = f"__ccu_allgather_bf16_p{ranks}_{ranks}_64"
+    wrapper = f"__builtin_allgather_ccu__bf16_p{ranks}_{ranks}_64"
+    row = "pld.DistributedTensor[[1, 64], pl.BF16]"
+    target = f"pld.DistributedTensor[[{ranks}, 64], pl.BF16]"
+    signal = f"pld.DistributedTensor[[{ranks}, 1], pl.INT32]"
+    if pitch is None:
+        params = f"data: {row}, target: pl.InOut[{target}], signal: pl.InOut[{signal}]"
+        result = f" -> {target}"
+        slice_stmt = ""
+    else:
+        params = (
+            f"n: pl.Scalar[pl.INDEX], data: {row}, "
+            f"backing: pl.InOut[pld.DistributedTensor[[{ranks}, {pitch}], pl.BF16]], "
+            f"signal: pl.InOut[{signal}]"
+        )
+        result = ""
+        slice_stmt = f"        target = pl.slice(backing, [{ranks}, 64], [0, 0])\n"
+    invoke = (
+        f"        target = self.{wrapper}(data, target, signal, order, "
+        'attrs={"core_num": pl.const(1, pl.INDEX)})\n'
+    )
+    return pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.CCU)
+    def {native}(self, data: {row}, target: pl.InOut[{target}]) -> {target}:
+        pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
+                      "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp={ranks}"}})
+        return target
+
+    @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+    def {wrapper}(self, data: {row}, target: pl.InOut[{target}], signal: pl.InOut[{signal}],
+                  order: pl.InOut[pl.Tensor[[1], pl.UINT8]]) -> {target}:
+        pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
+                      "buffer_ir_selected": False}})
+        self.{native}(data, target)
+        return target
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, {params}){result}:
+        order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
+{slice_stmt}{invoke * calls}        return target
+""")
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("ranks", [2, 3, 4, 8, 17, 64])
+def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
+    before = _ccu_allgather_program(
+        ranks=ranks,
+        body=(
+            "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)\n"
+            "        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)"
+        ),
+    )
+    ir.assert_structural_equal(before, pl.parse_program(ir.python_print(before)))
+    after = passes.lower_l2_tensor_collectives()(before)
+    ir.assert_structural_equal(after, _expected_ccu_allgather(ranks, calls=2))
+    ir.assert_structural_equal(after, ir.deserialize(ir.serialize(after)))
+    ir.assert_structural_equal(after, passes.lower_l2_tensor_collectives()(after))
+    kernels = [
+        f
+        for f in after.functions.values()
+        if f.func_type == ir.FunctionType.AIV
+        and f.attrs.get("builtin_template_dir") == ":pypto.runtime.builtins.ccu.allgather"
+    ]
+    assert len(kernels) == 1
+    kernel = kernels[0]
+    definition = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.CCU)
+    assert f"nranks_cpp={ranks}" in definition.attrs["builtin_template_vars"]
+    assert kernel.param_directions == [ir.ParamDirection.In] + [ir.ParamDirection.InOut] * 3
+    assert all(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params[:3])
+    assert isinstance(definition.body, ir.ReturnStmt)
+    assert definition.body.value[0] is definition.params[1]
+    request = next(c for c in _collect_calls(kernel.body) if c.op.name == definition.name)
+    assert "ccu_slot" not in request.attrs
+    assert len(kernel.params) == 4
+    calls = [c for c in _collect_calls(_require_ccu_func(after, "chip").body) if c.op.name == kernel.name]
+    assert len(calls) == 2
+    assert calls[0].args[3] is calls[1].args[3]
+    assert all(len(c.args) == 4 for c in calls)
+    assert calls[0].attrs["core_num"].value == 1
+    after = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(after))
+    kernel = _require_ccu_func(after, kernel.name)
+    assert len(kernel.params) == 7
+    assert all(isinstance(p.type, ir.CommCtxType) for p in kernel.params[4:])
+    calls = [c for c in _collect_calls(_require_ccu_func(after, "chip").body) if c.op.name == kernel.name]
+    assert all(len(c.args) == 7 for c in calls)
+    assert (
+        list(calls[0].arg_directions)
+        == [ir.ArgDirection.Input] + [ir.ArgDirection.InOut] * 3 + [ir.ArgDirection.Scalar] * 3
+    )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"dtype": "FP32"}, "only BF16"),
+        ({"input_kind": "pl.Tensor"}, "DistributedTensor window"),
+        ({"ranks": 1}, "2..64 ranks"),
+        ({"ranks": 65}, "2..64 ranks"),
+        ({"size": "0"}, "static positive"),
+        ({"size": "n"}, "static positive"),
+        (
+            {
+                "body": "for i in pl.range(2):\n"
+                "            target = pld.tensor.allgather(data, target, signal, "
+                "engine=pld.CommEngine.CCU)"
+            },
+            "straight-line",
+        ),
+    ],
+)
+def test_ccu_allgather_capability_diagnostics(ascend_backend, options, message):
+    with pytest.raises(ValueError, match=message):
+        passes.lower_l2_tensor_collectives()(_ccu_allgather_program(**options))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("pitch", ["64", "128", "n"])
+def test_ccu_slice_checks_only_known_row_stride(ascend_backend, pitch):
+    program = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, n: pl.Scalar[pl.INDEX], data: pld.DistributedTensor[[1, 64], pl.BF16],
+             backing: pl.InOut[pld.DistributedTensor[[2, {pitch}], pl.BF16]],
+             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
+        target = pl.slice(backing, [2, 64], [0, 0])
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+        return target
+""")
+    if pitch == "128":
+        with pytest.raises(ValueError, match="contiguous ND strides"):
+            passes.lower_l2_tensor_collectives()(program)
+    else:
+        after = passes.lower_l2_tensor_collectives()(program)
+        ir.assert_structural_equal(after, _expected_ccu_allgather(2, pitch=pitch))
+
+
+class TestStandaloneCcuLowering:
+    @pytest.fixture(autouse=True)
+    def pass_verification_context(self):
+        """Exercise the public standalone pass entry point outside the usual test context."""
+        yield
+
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+    def test_uses_configured_backend(self, ascend_backend):
+        assert passes.PassContext.current() is None
+        handler = passes.PassContext.current_backend_handler()
+        backend = passes.PassContext.current_backend()
+        assert backend.get_handler() is handler
+        with passes.PassContext([]) as ctx:
+            assert passes.PassContext.current_backend() is ctx.get_backend() is backend
+            assert passes.PassContext.current_backend_handler() is ctx.get_backend().get_handler()
+            assert passes.PassContext.current_backend_handler() is handler
+
+        assert passes.PassContext.current() is None
+        program = _ccu_allgather_program()
+        lower = passes.lower_l2_tensor_collectives()
+        if ascend_backend == BackendType.Ascend910:
+            with pytest.raises(ValueError, match="unsupported by this backend"):
+                lower(program)
+        else:
+            ir.assert_structural_equal(lower(program), _expected_ccu_allgather(2))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910], indirect=True)
+def test_ccu_allgather_unsupported_backend(ascend_backend):
+    with pytest.raises(ValueError, match="unsupported by this backend"):
+        passes.lower_l2_tensor_collectives()(_ccu_allgather_program())
+
+
+@pytest.mark.parametrize("location", ["InCore", "HOST"])
+def test_ccu_allgather_rejects_other_rails(location):
+    source = ir.python_print(_ccu_allgather_program())
+    if location == "InCore":
+        source = source.replace("pl.FunctionType.Orchestration", "pl.FunctionType.InCore")
+        source = source.replace("pl.Level.CHIP", "pl.Level.CHIP_DIE").replace(
+            "pl.Role.Orchestrator", "pl.Role.SubWorker"
+        )
+        transform = passes.lower_composite_ops()
+    else:
+        source = source.replace("pl.Level.CHIP", "pl.Level.HOST").replace(
+            "pl.FunctionType.Orchestration", "pl.FunctionType.Opaque"
+        )
+        transform = passes.lower_host_tensor_collectives()
+    with pytest.raises(ValueError, match="supported only in CHIP"):
+        transform(pl.parse_program(source))
 
 
 if __name__ == "__main__":

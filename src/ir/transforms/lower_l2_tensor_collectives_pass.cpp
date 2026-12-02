@@ -93,11 +93,13 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/lower_l2/ccu_collectives.h"
 
 namespace pypto {
 namespace ir {
@@ -673,6 +675,7 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     if (IsOp(call->op_, "tensor.slice")) {
       return SliceKeepsRowMajor(call) ? std::optional<ExprPtr>(call->args_[0]) : std::nullopt;
     }
+    if (IsCcuAllGather(call)) return call->args_[1];
     if (IsManagedCollective(call)) return call->args_[1];  // returns its target
     return ReturnedArgument(call->op_, call->args_, result_index);
   }
@@ -791,8 +794,9 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
     if (new_func.get() != func.get()) modified = true;
   }
   if (!modified) {
-    CheckNoResidualCollective(program);
-    return program;
+    auto result = LowerCcuCollectives(program);
+    CheckNoResidualCollective(result);
+    return result;
   }
 
   for (auto& [name, kernel] : kernels) {
@@ -803,7 +807,8 @@ ProgramPtr TransformProgram(const ProgramPtr& program) {
     new_functions[gvar] = kernel;
   }
 
-  auto result = std::make_shared<Program>(std::move(new_functions), program->name_, program->span_);
+  auto result = LowerCcuCollectives(
+      std::make_shared<Program>(std::move(new_functions), program->name_, program->span_));
   CheckNoResidualCollective(result);
   return result;
 }

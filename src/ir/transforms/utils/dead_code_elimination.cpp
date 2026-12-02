@@ -83,6 +83,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
         validated("tile.mark_remote_written"), validated("system.tfree_to_aic"),
         validated("system.tfree_to_aiv"), validated("system.reserve_buffer"),
         validated("system.import_peer_buffer"),
+        // Registering a module creates a worker-local runtime resource.
+        validated("pld.system.register_ccu"),
         // TPUSH reads quantization state outside the SSA use graph.
         validated("system.set_quant_scalar"), validated("system.set_quant_vector"),
         validated("system.aic_initialize_pipe"), validated("system.aiv_initialize_pipe"),

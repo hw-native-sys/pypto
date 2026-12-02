@@ -628,8 +628,7 @@ CallPtr RebuildCallWithSplit(const CallPtr& call, int split_code) {
   }
   // Standalone split lowering has already assigned the matching AIV's box bands.
   if (split_code == kSplitUpDown && IsOp(call, "tile.tpush_to_aiv") && !call->HasKwarg("lane_stride") &&
-      PassContext::Current()
-          ->GetBackend()
+      PassContext::CurrentBackend()
           ->RequireExtension<backend::AscendCrossCoreSpec>()
           .splits_cube_to_vector_transport_in_hardware) {
     if (auto stride = cross_core_pipe::GetA5C2VRowTailBoxStride(call->args_[0]->GetType())) {
