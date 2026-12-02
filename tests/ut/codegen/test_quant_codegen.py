@@ -282,7 +282,7 @@ def test_pointwise_scale_load_preserves_gm_extent_and_pads_tile_capacity():
         def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
             if (
                 isinstance(op.value, ir.Call)
-                and op.value.op.name == "tile.load"
+                and op.value.op.name == ir.get_op("tile.load").name
                 and op.var.name_hint.startswith("factor")
             ):
                 factors.append(op.var.type)
