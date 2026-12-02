@@ -165,7 +165,11 @@ See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
-writes a converted NZ Mat tile for reuse by Cube. Both accept
+writes a converted NZ Mat tile for reuse by Cube. Use
+`pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)` to insert the converted
+window in an existing noncompact NZ Mat tile. The source must be fully valid
+and the constant column offset must be aligned to 32 bytes. The first scale
+word applies to the first source column. All three operations accept
 `pre_relu=True` to apply ReLU to the accumulator before conversion.
 
 Load a row of packed INT64 or UINT64 channel parameter words into Mat and move
@@ -173,7 +177,7 @@ it to `pl.Mem.Scaling` to obtain `scale`. The packed tile width must be a multip
 of 16 with at least one valid word per valid Acc column. The 4 KiB FIXPIPE buffer
 is separate from the MX scale buffers and uses the PyPTO memory planner.
 
-A numeric `pre_quant` on `tile.store` selects one scale for all columns.
+A numeric `pre_quant` on `tile.store` or `tile.assemble` selects one scale for all columns.
 The per-column store uses an ordinary overwrite with default store phase and cache policy.
 INT32 Acc converts to FP16, BF16, INT8 or UINT8. FP32 Acc additionally supports
 FP8E4M3FN and HF8, and can write FP32 when storing to GM.

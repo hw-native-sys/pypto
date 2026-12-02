@@ -127,13 +127,11 @@ class Ascend910Handler : public BackendHandler {
   // is a shift count, not a scale. Notably there is NO scaled f32 -> f16/bf16
   // here -- that narrowing exists only in the *unscaled* writeback.
   //
-  // PTOAS 0.65 emits typed scale and index operands for `pto.tinsert`, fixing
-  // the overload ambiguity tracked by PTOAS#1570. Enable the device-supported
-  // DEQF16 path used by the Cube score-reduction chain; keep the Mat contract
-  // narrow until the other dtype pairs have matching compiler/device coverage.
+  // The A2/A3 Acc-to-Mat TINSERT overload requires signed INT8 for an FP32
+  // source. TSTORE also accepts UINT8 for that accumulator.
   [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
                                              FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
+    if (dest == FixpipeDest::kMat && src == DataType::FP32) return dst == DataType::INT8;
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
     if (src == DataType::INT32) return dst_is_byte || dst == DataType::FP16;
     if (src == DataType::FP32) return dst_is_byte;

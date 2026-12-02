@@ -485,8 +485,10 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
       << " to " << dtype.ToString();
 }
 
-TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
-                              const Span& span, const std::string& op_name) {
+}  // namespace
+
+void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                                 const Span& span, const std::string& op_name) {
   const auto scale = As<TileType>(scale_operand->GetType());
   ValidateFixpipeVectorWriteback(acc, scale, dtype, /*to_gm=*/false, span, op_name);
   const auto rows = As<ConstInt>(acc->shape_[0]);
@@ -508,6 +510,12 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
   CHECK_SPAN(acc_view.compact == CompactMode::null || AreExprsEqual(acc_view.valid_shape[0], acc->shape_[0]),
              span)
       << op_name << " requires a noncompact Acc or fully valid Acc rows for an NZ Mat result";
+}
+
+namespace {
+TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                              const Span& span, const std::string& op_name) {
+  ValidateFixpipeMatWriteback(acc, scale_operand, dtype, span, op_name);
   auto view = tile_view_semantics::GetImplicitTileView(acc->shape_, MemorySpace::Mat);
   view.valid_shape = GetValidShape(acc);
   return std::make_shared<TileType>(acc->shape_, dtype, std::nullopt, view, MemorySpace::Mat);

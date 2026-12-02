@@ -2073,7 +2073,7 @@ def assemble(
     offset: Sequence[IntLike],
     *,
     atomic: Literal[AtomicType.None_] = ...,
-    pre_quant: float | None = ...,
+    pre_quant: float | Tile | None = ...,
     pre_relu: bool = ...,
 ) -> Tile: ...
 def assemble(
@@ -2081,7 +2081,7 @@ def assemble(
     source: object,
     offset: Sequence[IntLike],
     atomic: AtomicType = AtomicType.None_,
-    pre_quant: float | _ir_core.Expr | None = None,
+    pre_quant: float | Tile | _ir_core.Expr | None = None,
     pre_relu: bool | _ir_core.Expr = False,
 ) -> Tensor | Tile:
     """Write ``source`` into ``target`` at ``offset``, dispatched by target type.
@@ -2100,7 +2100,13 @@ def assemble(
     # folded these literals into IR nodes, and a folded ``pre_relu=False`` is
     # truthy as an object -- the Tensor guard below would then reject an explicit
     # default. The Tile path re-resolves in the op builder, which is idempotent.
-    scale, relu = resolve_fixpipe_epilogue("assemble", pre_quant, pre_relu)
+    if isinstance(pre_quant, _ir_core.Expr) and isinstance(pre_quant.type, _ir_core.TileType):
+        pre_quant = Tile(expr=pre_quant)
+    if isinstance(pre_quant, Tile):
+        scale = pre_quant
+        _, relu = resolve_fixpipe_epilogue("assemble", None, pre_relu)
+    else:
+        scale, relu = resolve_fixpipe_epilogue("assemble", pre_quant, pre_relu)
     if isinstance(target, Tensor) and isinstance(source, Tensor):
         _reject_unsupported(
             "assemble",

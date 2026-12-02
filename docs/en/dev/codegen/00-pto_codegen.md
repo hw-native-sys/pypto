@@ -340,12 +340,14 @@ both pinned with their provenance at the emission sites. See
 `codegen::EncodeFixpipePreQuant` for the register layout, `99-verifier.md` for
 the per-backend dtype tables.
 
-PTOAS 0.65 resolves the scaled `pto.tinsert` overload ambiguity tracked by
-[PTOAS#1570](https://github.com/hw-native-sys/PTOAS/issues/1570) by emitting a
-`uint64_t` scale and `uint16_t` row/column operands. Both A2/A3 and A5 therefore
-allow the validated `INT32 Acc → FP16 Mat` (`DEQF16`) form. Other scaled
-Acc-to-Mat dtype pairs remain rejected by `FixpipeEpilogueValid`; the wider
-per-backend tables continue to govern Acc-to-GM stores independently.
+For scalar-scaled `tile.assemble`, the `pto.tinsert` instruction drains Acc to Mat.
+Ascend910 accepts FP32 → INT8 and INT32 → INT8/UINT8/FP16. Ascend950 also
+accepts FP32 → UINT8/FP16/BF16/HF8/FP8E4M3FN and INT32 → BF16. The scale
+uses the same packed register word as `tile.store`. Row and column offsets
+locate the converted window in a noncompact 512-byte NZ Mat tile. Use fully valid Acc rows and
+align both the valid width and the column offset to 32 destination bytes.
+The A5 device applies FP32 → HF8 and FP32 → FP8E4M3FN scales. The pinned
+CPU simulator omits these two FIXPIPE conversions and returns an unscaled value.
 
 **`tile.set_validshape` lowering.** PyPTO restricts user-facing validity mutation to supported mutable handles. Arbitrary slice/reshape views remain rejected, including runtime-valid slices; view identity is tracked independently of the rendered dimensions. Use `valid_shape=` on a slice or narrow its source first. Compiler-created dynamic descriptors can be initialized separately. Non-FP4 statically empty slices bind an address-only, full-window subview and initialize a dynamic reshape with the actual empty extent; this avoids static zero masks without allocating or copying payload data. Packed FP4 uses initialized addressed descriptors under the [FP4 slice restrictions](../fp4.md).
 

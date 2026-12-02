@@ -82,8 +82,8 @@ using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
 // Arguments: args[0] = target (destination base), args[1] = source, args[2] = offset MakeTuple
 static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
-  INTERNAL_CHECK_SPAN(op->args_.size() == 3, op->span_)
-      << "tile.assemble requires 3 arguments (target, source, offset), got " << op->args_.size();
+  INTERNAL_CHECK_SPAN(op->args_.size() == 3 || op->args_.size() == 4, op->span_)
+      << "tile.assemble requires target, source, offset and an optional scale, got " << op->args_.size();
 
   auto target_tile_type = ir::As<ir::TileType>(op->args_[0]->GetType());
   auto source_tile_type = ir::As<ir::TileType>(op->args_[1]->GetType());
@@ -156,10 +156,13 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   // runs and returns unscaled numbers.
   const auto pre_quant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
   const bool pre_relu = op->GetKwarg<bool>("pre_relu", false);
-  const bool has_epilogue = pre_quant.has_value() || pre_relu;
-  const bool fixpipe_insert = cross_space_acc_to_mat &&
-                              ir::CubeMatWritebackUsesFixpipe(
-                                  source_tile_type->dtype_, result_tile_type->dtype_, pre_quant.has_value());
+  const auto scale_tile = ir::GetFixpipeScaleOperand(op);
+  if (scale_tile) pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale_tile, codegen);
+  const bool has_scale = pre_quant.has_value() || scale_tile;
+  const bool has_epilogue = has_scale || pre_relu;
+  const bool fixpipe_insert =
+      cross_space_acc_to_mat &&
+      ir::CubeMatWritebackUsesFixpipe(source_tile_type->dtype_, result_tile_type->dtype_, has_scale);
   INTERNAL_CHECK_SPAN(fixpipe_insert || !has_epilogue, op->span_)
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
@@ -280,6 +283,28 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     auto r = ir::As<ir::ConstInt>(result_tile_type->shape_[i]);
     full_window_acc_to_mat = s && r && s->value_ == r->value_;
   }
+  if (fixpipe_insert && pre_quant.has_value()) {
+    // Both architectures write the physical Acc rows and a whole number of
+    // 32-byte NZ channel blocks. A partial block could overwrite neighboring
+    // values in the destination even when the logical window fits.
+    CHECK_SPAN(target_view.blayout == ir::TileLayout::col_major &&
+                   target_view.slayout == ir::TileLayout::row_major &&
+                   target_view.fractal == ir::tile_view_semantics::GetImplicitFractal(ir::MemorySpace::Mat) &&
+                   target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
+               op->span_)
+        << "tile.assemble with scalar pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
+    const auto block_cols = 32 / result_tile_type->dtype_.GetByte();
+    const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
+    CHECK_SPAN(ir::AreExprsEqual(source_tile_type->shape_[0], source_view.valid_shape[0]) && valid_cols &&
+                   valid_cols->value_ % block_cols == 0 &&
+                   (!off_col_c || off_col_c->value_ % block_cols == 0),
+               op->span_)
+        << "tile.assemble with scalar pre_quant requires fully valid Acc rows and a valid width and column "
+           "offset aligned to "
+        << block_cols << " elements";
+    full_window_acc_to_mat =
+        full_window_acc_to_mat && ir::AreExprsEqual(source_tile_type->shape_[1], source_view.valid_shape[1]);
+  }
   if (target != dst && !full_window_acc_to_mat) {
     // A partial, non-merged insert needs target's out-of-window data copied into
     // dst. For a cross-space Acc->Mat assemble that copy is an unsupported Mat->Mat
@@ -359,7 +384,10 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     // clause *inside* `ins(...)`, after the type list (verified against ptoas
     // v0.61 by round-tripping the op through `--emit-pto-ir`). `pto.tstore`
     // spells the same operand differently — see MakeTileStoreCodegenPTO.
-    if (pre_quant.has_value()) {
+    if (scale_tile) {
+      tins << " fp " << codegen.GetExprAsCode(scale_tile) << " : "
+           << codegen.GetExprTypeAnnotation(scale_tile);
+    } else if (pre_quant.has_value()) {
       const int64_t word = codegen::EncodeFixpipePreQuant(*pre_quant, result_tile_type->dtype_);
       tins << " pre_quant " << codegen.GetOrEmitConstant(word, DataType::INT64) << " : i64";
     }

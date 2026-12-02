@@ -10020,6 +10020,20 @@ def test_move_to_fixpipe_scaling_requires_one_aligned_i64_row():
             ir.op.tile.move(src, ir.MemorySpace.Scaling)
 
 
+def test_fixpipe_assemble_requires_an_aligned_window_and_scale_coverage():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
+    mat = ir.Var("mat", ir.TileType([32, 64], DataType.FP16, memory_space=ir.MemorySpace.Mat), span)
+    scale = ir.Var("scale", ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    short = ir.Var("short", ir.TileType([1, 16], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    result = ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=scale)
+    assert result.args[-1] is scale
+    with pytest.raises(ValueError, match="column offset aligned to 16"):
+        ir.op.tile.assemble(mat, acc, [0, 1], pre_quant=scale)
+    with pytest.raises(ValueError, match="valid scale word"):
+        ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=short)
+
+
 def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
     acc = ir.Var(
         "acc",

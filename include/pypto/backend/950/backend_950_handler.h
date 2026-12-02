@@ -136,13 +136,9 @@ class Ascend950Handler : public BackendHandler {
   // entry and returns `QuantMode_t::NoQuant` for it -- silently dropping the
   // scale on device. Keep this in step with pto-isa, not with ptoas.
   //
-  // PTOAS 0.65 also emits the typed scaled `TINSERT` call on A5, fixing the
-  // arch-independent overload ambiguity tracked by PTOAS#1570. Enable only the
-  // INT32 -> FP16 Mat path validated for this feature; the wider A5 table below
-  // remains available to Acc->GM without claiming untested Mat combinations.
+  // TINSERT and TSTORE share the scale-bearing GetScalarPreQuantMode table on A5.
   [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
+                                             FixpipeDest /*dest*/) const override {
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
     if (src == DataType::FP32) {
       return dst_is_byte || dst == DataType::HF8 || dst == DataType::FP16 || dst == DataType::BF16 ||

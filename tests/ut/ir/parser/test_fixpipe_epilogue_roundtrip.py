@@ -176,10 +176,12 @@ def test_channel_scale_roundtrip_as_keyword_operand():
         ):
             local = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)
             out = pl.tile.store(acc, [0, 0], out, pre_quant=scale, pre_relu=True)
-            return out, local
+            panel = pl.tile.create([64, 64], pl.FP16, target_memory=pl.Mem.Mat)
+            panel = pl.tile.assemble(panel, acc, [32, 0], pre_quant=scale)
+            return out, local, panel
 
     text = ir.python_print(Prog, format=False)
-    assert text.count("pre_quant=scale") == 2
+    assert text.count("pre_quant=scale") == 3
     ir.assert_structural_equal(Prog, _reparse(Prog))
 
 

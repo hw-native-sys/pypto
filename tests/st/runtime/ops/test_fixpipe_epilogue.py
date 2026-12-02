@@ -338,8 +338,10 @@ def vector_scale_writebacks(
     rhs: pl.Tensor[[64, 32], pl.INT8],
     channel_words: pl.Tensor[[1, 32], pl.INT64],
     identity: pl.Tensor[[32, 32], pl.FP16],
+    parent: pl.Tensor[[64, 32], pl.FP16],
     gm_out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
     mat_out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+    inserted: pl.Out[pl.Tensor[[64, 32], pl.FP32]],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
         lhs_mat = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
@@ -352,7 +354,13 @@ def vector_scale_writebacks(
         eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         copied = pl.tile.matmul(pl.tile.move(local, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
         pl.tile.store(copied, [0, 0], mat_out)
-    return gm_out, mat_out
+        # Preserve the first panel; the second panel receives per-channel
+        # dequantization with ReLU at a nonzero destination row.
+        panel = pl.tile.load(parent, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        panel = pl.tile.assemble(panel, acc, [32, 0], pre_quant=scale, pre_relu=True)
+        readback = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+        pl.tile.store(readback, [0, 0], inserted)
+    return gm_out, mat_out, inserted
 
 
 def _vector_scale_case():
@@ -363,25 +371,133 @@ def _vector_scale_case():
     words = factors.view(torch.int32).to(torch.int64)
     expected = ((lhs.int() @ rhs.int()).float() * factors).half()
 
+    parent = torch.full((64, 32), -7.0, dtype=torch.float16)
+    inserted = torch.cat((parent[:32], expected.relu()))
     return st.case(
         vector_scale_writebacks,
         lhs,
         rhs,
         words,
         torch.eye(32, dtype=torch.float16),
+        parent,
         torch.zeros(32, 32, dtype=torch.float16),
         torch.zeros(32, 32, dtype=torch.float32),
+        torch.zeros(64, 32, dtype=torch.float32),
         name="vector_scale_writebacks",
-        golden=lambda _: {"gm_out": expected, "mat_out": expected.float()},
+        golden=lambda _: {"gm_out": expected, "mat_out": expected.float(), "inserted": inserted.float()},
         atol=0,
         rtol=0,
     )
 
 
-@pytest.mark.platforms("a5")
+@pytest.mark.platforms("a5", "a5sim")
 @st.cases(_vector_scale_case())
 def test_vector_scale_fixpipe(case_run):
-    """Each channel has a distinct DEQF16 multiplier on both output paths."""
+    """Each channel has a distinct DEQF16 multiplier through store, move, and assemble."""
+    case_run.assert_passed()
+
+
+@pl.jit
+def assemble_scaled_window(
+    a: pl.Tensor,
+    ident: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    dst_dtype: pl.constexpr,
+    read_dtype: pl.constexpr,
+    unsigned: pl.constexpr,
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a_mat = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        b_mat = pl.tile.load(ident, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        ident_left = pl.tile.move(b_mat, pl.Mem.Left)
+        ident_right = pl.tile.move(b_mat, pl.Mem.Right)
+        acc = pl.tile.matmul(pl.tile.move(a_mat, pl.Mem.Left), ident_right)
+        if unsigned:
+            # Cube consumes signed bytes. Bind a second descriptor to the same
+            # L1 storage to observe the exact UINT8 bits through the identity.
+            dst: pl.Tile[[32, 32], pl.UINT8, pl.MemRef("bytes"), pl.Mem.Mat] = pl.tile.create(
+                [32, 32], pl.UINT8, target_memory=pl.Mem.Mat
+            )
+            dst: pl.Tile[[32, 32], pl.UINT8, pl.MemRef("bytes"), pl.Mem.Mat] = pl.tile.assemble(
+                dst, acc, [0, 0], pre_quant=2.0
+            )
+            converted: pl.Tile[[32, 32], pl.INT8, pl.MemRef("bytes"), pl.Mem.Mat] = pl.tile.create(
+                [32, 32], pl.INT8, target_memory=pl.Mem.Mat
+            )
+        else:
+            dst = pl.tile.create([32, 32], dst_dtype, target_memory=pl.Mem.Mat)
+            converted = pl.tile.assemble(dst, acc, [0, 0], pre_quant=2.0)
+        # Generate the readback identity at its native dtype on-chip. This
+        # also covers HiFloat8, which has no PyTorch host tensor dtype.
+        unit = pl.tile.matmul(ident_left, ident_right)
+        rhs = pl.tile.create([32, 32], read_dtype, target_memory=pl.Mem.Mat)
+        rhs = pl.tile.assemble(rhs, unit, [0, 0], pre_quant=1.0)
+        observed = pl.tile.matmul(pl.tile.move(converted, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
+        pl.tile.store(observed, [0, 0], out)
+    return out
+
+
+def _scaled_window_case(src_dtype, dst_dtype, torch_dst):
+    # The positive/negative values catch saturation for signed bytes. The
+    # HiFloat8 inputs give exactly representable scaled values (+/-0.5, zero).
+    samples = [-120, -2, 0, 2, 120] if dst_dtype != pl.HF8 else [-0.25, 0, 0.25]
+    a = torch.tensor(samples, dtype=src_dtype)[torch.arange(1024) % len(samples)].reshape(32, 32)
+    ident = torch.eye(32).to(src_dtype)
+    out = torch.empty((32, 32), dtype=torch.int32 if dst_dtype in (pl.INT8, pl.UINT8) else torch.float32)
+
+    def golden(tensors):
+        scaled = tensors["a"].float() * 2
+        if dst_dtype == pl.HF8:
+            return scaled
+        if dst_dtype in (pl.INT8, pl.UINT8):
+            limits = torch.iinfo(torch_dst)
+            return scaled.round().clamp(limits.min, limits.max).to(torch_dst).view(torch.int8).int()
+        return scaled.to(torch_dst).float()
+
+    return st.case(
+        assemble_scaled_window,
+        a,
+        ident,
+        out,
+        dst_dtype,
+        pl.INT8 if dst_dtype == pl.UINT8 else dst_dtype,
+        dst_dtype == pl.UINT8,
+        name=f"{src_dtype}_input_to_{dst_dtype}",
+        golden=golden,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(
+    _scaled_window_case(torch.float16, pl.INT8, torch.int8),
+    _scaled_window_case(torch.int8, pl.INT8, torch.int8),
+    _scaled_window_case(torch.int8, pl.UINT8, torch.uint8),
+)
+def test_assemble_scaled_integer(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a5", "a5sim")
+@st.cases(
+    _scaled_window_case(torch.float16, pl.UINT8, torch.uint8),
+    _scaled_window_case(torch.float16, pl.FP16, torch.float16),
+    _scaled_window_case(torch.float16, pl.BF16, torch.bfloat16),
+    _scaled_window_case(torch.int8, pl.BF16, torch.bfloat16),
+)
+def test_a5_assemble_scaled(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms(
+    "a5", reason="The pinned CPU FIXPIPE table omits the scaled FP32-to-float8 conversions."
+)
+@st.cases(
+    _scaled_window_case(torch.float16, pl.HF8, None),
+    _scaled_window_case(torch.float16, pl.FP8E4M3FN, torch.float8_e4m3fn),
+)
+def test_a5_assemble_scaled_float8(case_run):
     case_run.assert_passed()
 
 

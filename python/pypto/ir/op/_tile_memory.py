@@ -382,8 +382,12 @@ def assemble(
     actual_span = _get_span_or_capture(span)
     offset_tuple = _to_make_tuple(offset, actual_span)
 
+    args: list[Expr] = [target, source, offset_tuple]
+    if isinstance(pre_quant, Expr) and isinstance(pre_quant.type, _ir_core.TileType):
+        args.append(pre_quant)
+        pre_quant = None
     kwargs = _fixpipe_epilogue_kwargs("tile.assemble", pre_quant, pre_relu)
-    return _ir_core.create_op_call("tile.assemble", [target, source, offset_tuple], kwargs, actual_span)
+    return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:

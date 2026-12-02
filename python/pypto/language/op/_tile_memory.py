@@ -325,7 +325,7 @@ def assemble(
     source: Tile,
     offset: Sequence[IntLike],
     *,
-    pre_quant: float | None = None,
+    pre_quant: float | Tile | None = None,
     pre_relu: bool = False,
 ) -> Tile:
     """Write source tile data into target tile at specified offset.
@@ -343,13 +343,17 @@ def assemble(
             on-chip. ``None`` (default) emits no scale; ``1.0`` is a real
             identity scale and still selects the quantizing form.
 
-            **Currently rejected on every backend** (PTOAS#1570). ptoas assembles the scale
-            onto ``pto.tinsert`` but emits a pto-isa call that binds it to the
-            row index instead, silently dropping it, so PyPTO refuses the whole
-            destination rather than emit a kernel that computes the wrong thing.
-            Use the Acc -> GM form — ``tile.store(acc, ..., pre_quant=s)``, which
-            is device-verified — or scale in the vector unit. ``pre_relu`` alone
-            is unaffected here.
+            On Ascend910, FP32 accumulators can write INT8. INT32 accumulators
+            can write INT8, UINT8, or FP16. On Ascend950, FP32 accumulators can
+            also write UINT8, FP16, BF16, HF8, or FP8E4M3FN, and INT32
+            accumulators can also write BF16. Use a noncompact 512-byte NZ Mat
+            target and fully valid Acc rows. The valid source width and destination
+            column offset must span whole 32-byte blocks of the destination dtype.
+
+            A full-valid A5 Acc tile can take packed INT64/UINT64 per-column
+            controls in ``Mem.Scaling``. Channel zero applies to the first
+            source column at the insertion offset. The destination is an NZ Mat
+            tile and its column offset must start on a 32-byte channel block.
         pre_relu: Apply ReLU in the same writeback. It runs on the *accumulator*,
             **before** ``pre_quant`` — pto-isa spells it ``ReluPreMode`` — with
             the destination clamp last, so the pair reproduces
@@ -369,7 +373,7 @@ def assemble(
         target.unwrap(),
         source.unwrap(),
         _normalize_intlike(offset),
-        pre_quant=pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, Tile) else pre_quant,
         pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)

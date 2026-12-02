@@ -84,11 +84,13 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   static constexpr size_t kSourceArg = 1;
 
   void CheckEpilogue(const CallPtr& call) {
-    if (IsOp(call, "tile.move") && GetFixpipeScaleOperand(call) &&
-        handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
-      diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
-                                "tile.move with a FIXPIPE scale tile requires A5 Scaling memory",
-                                call->span_);
+    if ((IsOp(call, "tile.move") || IsOp(call, "tile.assemble")) && GetFixpipeScaleOperand(call)) {
+      if (handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                  call->op_->name_ + " with a FIXPIPE scale tile requires A5 Scaling memory",
+                                  call->span_);
+      }
+      return;  // The dtype pair was checked by the vector-scale deducer.
     }
     if (!IsOp(call, "tile.assemble")) return;
 

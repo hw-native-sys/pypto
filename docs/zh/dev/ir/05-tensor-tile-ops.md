@@ -151,14 +151,16 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
 Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
-NZ Mat tile，供后续 Cube 运算消费。两个操作均可通过 `pre_relu=True` 在转换前
+NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)`
+可将转换后的窗口写入已有的非紧凑 NZ Mat tile。源 tile 必须完全有效，列偏移必须是按 32 字节对齐的常量。
+第一个缩放参数对应源窗口的第一列。这三个操作均可通过 `pre_relu=True` 在转换前
 对累加器应用 ReLU。
 
 先将一行打包的 INT64 或 UINT64 量化参数加载到 Mat，再移动到
 `pl.Mem.Scaling` 得到 `scale`。参数 tile 的物理列数必须是 16 的倍数，且每个有效 Acc 列至少需要一个有效的
 参数字。4 KiB 的 FIXPIPE 缓冲区独立于 MX scale 缓冲区，由 PyPTO 内存规划器分配。
 
-向 `tile.store` 的 `pre_quant` 传数值表示所有列共用一个 scale。按列量化的 store
+向 `tile.store` 或 `tile.assemble` 的 `pre_quant` 传数值表示所有列共用一个 scale。按列量化的 store
 执行普通覆盖写，使用默认的写回阶段和缓存策略。INT32 Acc 可转换为 FP16、BF16、INT8 或 UINT8。
 FP32 Acc 还支持 FP8E4M3FN 和 HF8，写回 GM 时也可输出 FP32。
 

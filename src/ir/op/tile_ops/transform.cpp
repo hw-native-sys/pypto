@@ -657,8 +657,9 @@ REGISTER_OP("tile.transpose_view")
 
 TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
                                const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  CHECK(args.size() == 3) << "tile.assemble requires exactly 3 arguments (target, source, offset), but got "
-                          << args.size();
+  CHECK(args.size() == 3 || args.size() == 4)
+      << "tile.assemble requires target, source, offset and an optional FIXPIPE scale tile, got "
+      << args.size();
 
   auto target_type = As<TileType>(args[0]->GetType());
   CHECK(target_type) << "tile.assemble requires first argument (target) to be a TileType, but got "
@@ -694,7 +695,33 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
   // ``FixpipeEpilogueValid`` verifier (after InferTileMemorySpace) keeps this
   // deducer free of backend knowledge and keeps the error message able to name
   // the memory spaces involved.
-  const bool has_pre_quant = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  const bool vector_scale = args.size() == 4;
+  if (vector_scale) {
+    const auto& span = args[3]->span_;
+    CHECK_SPAN(!scalar_scale, span) << "tile.assemble requires a scalar or a per-column scale";
+    ValidateFixpipeMatWriteback(source_type, args[3], target_type->dtype_, span, "tile.assemble");
+    const auto view = tile_view_semantics::GetEffectiveTileView(*target_type);
+    CHECK_SPAN(target_type->GetMemorySpace() == MemorySpace::Mat && target_type->shape_.size() == 2 &&
+                   view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
+                   view.fractal == tile_view_semantics::GetImplicitFractal(MemorySpace::Mat) &&
+                   view.compact == CompactMode::null,
+               span)
+        << "tile.assemble with a scale tile requires a noncompact, 512-byte NZ Mat target";
+    // TINSERT writes the physical Acc rows and rounds its valid columns to an
+    // entire NZ channel block. Preserve data outside the logical window.
+    CHECK_SPAN(tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(source_type), source_type->shape_),
+               span)
+        << "tile.assemble with a scale tile requires fully valid Acc rows and columns";
+    auto offsets = As<MakeTuple>(args[2]);
+    CHECK_SPAN(offsets->elements_.size() == 2, span)
+        << "tile.assemble with a scale tile requires two offsets";
+    auto col = As<ConstInt>(offsets->elements_[1]);
+    const int64_t channels = 32 / target_type->dtype_.GetByte();
+    CHECK_SPAN(col && col->value_ % channels == 0, span)
+        << "tile.assemble with a scale tile requires a constant column offset aligned to " << channels;
+  }
+  const bool has_pre_quant = scalar_scale || vector_scale;
   CHECK(target_type->dtype_ == source_type->dtype_ || fixpipe_downcast || has_pre_quant)
       << "tile.assemble requires target and source to have the same dtype (or an "
          "Acc->Mat FIXPIPE downcast to bf16/f16, or an explicit pre_quant scale), but got "
@@ -772,10 +799,10 @@ REGISTER_OP("tile.assemble")
     .add_argument("target", "Target tile (TileType)")
     .add_argument("source", "Source tile to write (TileType)")
     .add_argument("offset", "Offset dimensions (TupleType of ScalarType(INT64/UINT64/INDEX))")
-    // FIXPIPE pre-ops on an Acc->Mat writeback (`pto.tinsert`): `pre_quant` is an
-    // FP32 scale the accumulator is multiplied by on the way out, `pre_relu` an
-    // activation applied after that multiply and the destination clamp. Both are
-    // absent on an ordinary same-space assemble.
+    .add_argument("scale", "Optional packed per-column FIXPIPE control tile")
+    .set_input_memory(3, MemorySpace::Scaling)
+    // Acc-to-Mat TINSERT applies pre_relu to the accumulator, then applies
+    // either the scalar pre_quant or the per-column controls from Scaling.
     .set_attr<double>("pre_quant")
     .set_attr<bool>("pre_relu")
     // Rewrites the offset sub-region of `target` and passes the rest through to

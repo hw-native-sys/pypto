@@ -3799,6 +3799,7 @@ class TestFixpipeEpilogueCodegen:
                 identity: pl.Tensor[[32, 32], pl.FP16],
                 gm: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
                 out_mat: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+                out_insert: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ):
                 fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
                 fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
@@ -3810,7 +3811,11 @@ class TestFixpipeEpilogueCodegen:
                 eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
                 copied = pl.tile.matmul(pl.tile.move(c_mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
                 out_mat = pl.tile.store(copied, [0, 0], out_mat)
-                return gm, out_mat
+                mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.assemble(mat, c, [0, 0], pre_quant=fp, pre_relu=True)
+                product = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+                out_insert = pl.tile.store(product, [0, 0], out_insert)
+                return gm, out_mat, out_insert
 
         return Prog
 
@@ -3841,6 +3846,7 @@ class TestFixpipeEpilogueCodegen:
         subprocess.run([ptoas, "--pto-arch=a5", "--pto-level=level3", str(src), "-o", str(dst)], check=True)
         cpp = dst.read_text()
         assert "TSTORE_FP" in cpp
+        assert "TINSERT_FP" in cpp
         assert "TMOV_FP" in cpp
         assert "TileType::Scaling" in cpp
 
@@ -3918,6 +3924,19 @@ class TestFixpipeEpilogueCodegen:
         assert "loc=acc, dtype=i32" in line and "loc=mat, dtype=f16" in line, (
             f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
         )
+
+    def test_scaled_assemble_rejects_an_unaligned_nz_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 64], pl.INT8, target_memory=pl.Mem.Mat)
+                target = pl.tile.assemble(target, acc, [0, 1], pre_quant=1.0)
+
+        with pytest.raises(ValueError, match="column offset aligned to 32 elements"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
 
     def test_acc_to_gm_store_emits_pre_quant_operand_and_relu_attr(self):
         """The same epilogue on the direct-to-GM path, where the packed scale is a
