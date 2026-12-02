@@ -104,11 +104,14 @@ The positional slots after the callee are the kernel's own arguments; everything
 optional keyword. The callee **must** be written `self.<kernel>` — any other expression is a
 parse error.
 
+Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
+`pl.create_tensor(...)`. Omitting trailing `Out` parameters is deprecated and triggers `SubmitOmittedOut`.
+
 The unpacking shapes that work:
 
 ```python
-a, tid = pl.submit(self.k1, x)          # result and TaskId
-res    = pl.submit(self.k1, x)          # whole flat tuple in one name
+a, tid = pl.submit(self.k1, x, out)          # result and TaskId
+res    = pl.submit(self.k1, x, out)          # whole flat tuple in one name
 ```
 
 A TaskId reached by indexing that flat tuple cannot feed `deps=` — the dependency must be a
@@ -121,8 +124,10 @@ blocks, each kernel reading its own index via `pl.tile.get_block_idx()`. It stil
 single producer TaskId, so the whole fan-out is named as one dependency.
 
 ```python
-a, tid = pl.spmd_submit(self.k1, x, core_num=8)
+a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
+
+The same explicit-output rule and `SubmitOmittedOut` warning apply to `pl.spmd_submit`.
 
 `core_num` is a **required keyword** — the positional slots belong to the kernel.
 `sync_start` (default `False`) requires all blocks to launch atomically. `deps=`,

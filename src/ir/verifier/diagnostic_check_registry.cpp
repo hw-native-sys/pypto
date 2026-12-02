@@ -41,6 +41,12 @@ std::string DiagnosticCheckToString(DiagnosticCheck check) {
       return "ScalarWriteLineShared";
     case DiagnosticCheck::InParamWritten:
       return "InParamWritten";
+    case DiagnosticCheck::ParamDirectionOrder:
+      return "ParamDirectionOrder";
+    case DiagnosticCheck::ReturnWritableContract:
+      return "ReturnWritableContract";
+    case DiagnosticCheck::SubmitOmittedOut:
+      return "SubmitOmittedOut";
     default:
       return "Unknown";
   }
@@ -96,6 +102,12 @@ DiagnosticCheckRegistry::DiagnosticCheckRegistry() {
   // versioning and before ConvertTensorToTileOps rewrites the surrounding ops.
   Register(DiagnosticCheck::ScalarWriteLineShared, DiagnosticSeverity::Warning, DiagnosticPhase::PrePipeline,
            /*hint_code=*/"", CreateScalarWriteLineSharedWarningVerifier);
+  Register(DiagnosticCheck::ParamDirectionOrder, DiagnosticSeverity::Warning, DiagnosticPhase::PrePipeline,
+           /*hint_code=*/"", CreateParamDirectionOrderWarningVerifier);
+  Register(DiagnosticCheck::ReturnWritableContract, DiagnosticSeverity::Warning, DiagnosticPhase::PrePipeline,
+           /*hint_code=*/"", CreateReturnWritableContractWarningVerifier);
+  Register(DiagnosticCheck::SubmitOmittedOut, DiagnosticSeverity::Warning, DiagnosticPhase::PrePipeline,
+           /*hint_code=*/"", CreateSubmitOmittedOutWarningVerifier);
   // Runs on the finished program, not after any one pass: a wrapper's signature
   // legitimately lags its inner kernel's until DeriveCallDirections materialises
   // the effective directions, so the invariant only holds once the pipeline is

@@ -16,9 +16,10 @@ from pypto.ir import builder
 
 
 def _run_unused_var_check(program: ir.Program) -> list[passes.Diagnostic]:
-    """Run the UnusedVariable warning check and return all warnings."""
-    all_checks = passes.DiagnosticCheckRegistry.get_warning_checks()
-    return passes.DiagnosticCheckRegistry.run_checks(all_checks, passes.DiagnosticPhase.PRE_PIPELINE, program)
+    """Run only UnusedVariable so scalar return signatures can exercise use tracking."""
+    checks = passes.DiagnosticCheckSet()
+    checks.insert(passes.DiagnosticCheck.UnusedVariable)
+    return passes.DiagnosticCheckRegistry.run_checks(checks, passes.DiagnosticPhase.PRE_PIPELINE, program)
 
 
 def _warnings(diagnostics: list[passes.Diagnostic]) -> list[passes.Diagnostic]:

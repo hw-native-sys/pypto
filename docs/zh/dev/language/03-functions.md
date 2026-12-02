@@ -326,7 +326,7 @@ def kernel(
     output: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],      # InOut
     result: pl.Out[pl.Tensor[[16, 128], pl.FP32]],        # Out
     scale: pl.Scalar[pl.FP32],                             # In (default)
-) -> pl.Tensor[[16, 128], pl.FP32]:
+) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32]]:
     ...
 ```
 
@@ -391,6 +391,34 @@ data = pld.tensor.allreduce(staged, signal, ...)   # `staged` 就是 `data`; 不
 ```python
 disabled = passes.DiagnosticCheckSet()
 disabled.insert(passes.DiagnosticCheck.OutParamWriteDropped)
+ir.compile(program, disabled_diagnostics=disabled)
+```
+
+#### 函数签名、返回值与任务提交约定
+
+这些规则适用于普通函数和分布式函数，包括 HOST/CHIP 函数和仅有声明的外部 kernel。
+`Inline`、`SIMT`、`VF` 的签名豁免。检查在 `PrePipeline` 阶段发出告警，已有程序保持原有的编译行为。
+
+1. **参数顺序（`ParamDirectionOrder`）。** 普通张量和分布式张量按 `In -> InOut -> Out` 排列。
+   标量可以出现在任意位置。`CommCtx` 等其他类型不参与排序。
+2. **返回签名（`ReturnWritableContract`）。** 此约定允许空返回（`-> None`）。非空返回须先列出所有
+   `InOut` 张量，再列出所有 `Out` 张量，各组内保持声明顺序。单个元组注解按其顶层元素划分返回槽位。
+   每个槽位须与对应参数具有相同的张量种类、dtype 和秩，且每一维的大小都能证明相等。此检查只比较签名中的类型。
+3. **任务实参（`SubmitOmittedOut`）。** 调用 `pl.submit` 或 `pl.spmd_submit` 时传入全部形参对应的实参。
+   需要临时输出时显式分配。在分布式 IR 中，省略的输出位于编译器补入的尾部 `CommCtx` 实参之前。
+
+```python
+# kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
+out = pl.create_tensor([16, 128], dtype=pl.FP32)
+(state, out), tid = pl.submit(self.kernel, x, state, out)
+# Deprecated: (state, out), tid = pl.submit(self.kernel, x, state)
+```
+
+把 `out` 放在 `x` 前会触发顺序告警，返回签名只声明 `out` 会触发数量告警。下例在一次编译中单独关闭提交告警。
+
+```python
+disabled = passes.DiagnosticCheckSet()
+disabled.insert(passes.DiagnosticCheck.SubmitOmittedOut)
 ir.compile(program, disabled_diagnostics=disabled)
 ```
 

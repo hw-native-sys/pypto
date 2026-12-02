@@ -47,6 +47,9 @@ enum class DiagnosticCheck : uint32_t {
   /// A parameter declared `In` that its own function body writes (see
   /// CreateInParamWrittenWarningVerifier).
   InParamWritten = 5,
+  ParamDirectionOrder = 6,
+  ReturnWritableContract = 7,
+  SubmitOmittedOut = 8,
   kCount
 };
 
@@ -160,6 +163,10 @@ PropertyVerifierPtr CreateOutParamWriteDroppedWarningVerifier();
 
 /// `pl.write` from concurrent task instances that may share a 64-byte cache line.
 PropertyVerifierPtr CreateScalarWriteLineSharedWarningVerifier();
+
+PropertyVerifierPtr CreateParamDirectionOrderWarningVerifier();
+PropertyVerifierPtr CreateReturnWritableContractWarningVerifier();
+PropertyVerifierPtr CreateSubmitOmittedOutWarningVerifier();
 
 }  // namespace ir
 }  // namespace pypto

@@ -274,7 +274,13 @@ void BindPass(nb::module_& m) {
              "pl.write from concurrent task instances may share a 64-byte cache line")
       .value("InParamWritten", DiagnosticCheck::InParamWritten,
              "A parameter declared In that its own function body writes. The write is invisible to "
-             "dependency analysis, so nothing is ordered against it");
+             "dependency analysis, so nothing is ordered against it")
+      .value("ParamDirectionOrder", DiagnosticCheck::ParamDirectionOrder,
+             "Tensor parameters are out of In, InOut, Out order")
+      .value("ReturnWritableContract", DiagnosticCheck::ReturnWritableContract,
+             "Return slots do not match writable tensor parameters")
+      .value("SubmitOmittedOut", DiagnosticCheck::SubmitOmittedOut,
+             "A task submission omits a callee parameter");
 
   // Bind DiagnosticCheckSet
   auto diagnostic_check_set =
