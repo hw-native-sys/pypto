@@ -336,7 +336,8 @@ class RotatingAccumulator:
 """)
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PTOAS, enable_buffer_ir=True):
         lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
-    assert lowered.get_function("kernel").ir_stage == ir.FunctionIRStage.Buffer
+    kernel = lowered.get_function("kernel")
+    assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
     native = codegen.PTOCodegen().generate(lowered, emit_tile_addr=False, emit_source_loc=False)
     assert native.count(" = pto.alloc_multi_tile") == 1
     assert (
