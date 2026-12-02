@@ -2327,8 +2327,9 @@ class TestTileBroadcastOps:
                 tile.row_expand_mul(main, col)
             return
         result = tile.row_expand_mul(main, col).type
-        assert [dim.value for dim in result.shape] == [5, 64]
-        assert [dim.value for dim in result.get_effective_tile_view().valid_shape] == [5, 64]
+        assert isinstance(result, ir.TileType)
+        assert _shape_ints(result.shape) == [5, 64]
+        assert _shape_ints(result.get_effective_tile_view().valid_shape) == [5, 64]
 
     def test_tile_row_expand_mul_preserves_input_valid_shape(self):
         """tile.row_expand_mul must propagate the main tile's valid_shape (issue #1450)."""
