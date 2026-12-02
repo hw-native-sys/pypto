@@ -357,7 +357,7 @@ class BufferKernelSupport : public IRVisitor {
     } else if (IsOp(call, "tile.store")) {
       has_store = true;
       // The Buffer store recipe accepts only the three-operand form. Keep
-      // explicit partition shapes on Tile IR before any storage is rewritten.
+      // explicit partition shapes and packed FIXPIPE scales on Tile IR.
       supported &= call->args_.size() == 3;
       CheckTransferParameter(call, 2, false);
       CheckTransferTypes(call, false);

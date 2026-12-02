@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -35,6 +36,8 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
@@ -131,6 +134,36 @@ void CheckArity(const CallPtr& op, std::string_view pto_op_name, size_t arity) {
   INTERNAL_CHECK_SPAN(op->args_.size() == arity, op->span_)
       << "Operation:[" << pto_op_name << "] requires " << arity << " argument" << (arity != 1 ? "s" : "")
       << ", but got " << op->args_.size();
+}
+
+// The registry checks the operand geometry, layout, and conversion even for
+// direct codegen of hand-built IR. Both baked-address planners bound the
+// Scaling allocation, whereas PTOAS cannot enforce the 4 KiB hardware limit.
+ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
+                                         codegen::PTOCodegen& codegen) {
+  const auto capacity = codegen.GetBackendHandler()->GetCapacityBytes(ir::MemorySpace::Scaling);
+  CHECK_SPAN(capacity != 0, op->span_) << op->op_->name_ << " with a FIXPIPE scale tile requires A5";
+  CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
+      << op->op_->name_ << " requires a PyPTO memory planner to enforce the 4 KiB FIXPIPE limit";
+  const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
+  const auto result = entry.GetDeduceType()(op->args_, op->kwargs_);
+  const auto tile = As<ir::TileType>(scale->GetType());
+  if (tile && tile->memref_ && *tile->memref_) {
+    const auto& memref = *tile->memref_;
+    // Explicit addresses may bypass the planner. The FPC instruction addresses
+    // the packed row in 128-byte increments. Symbolic slot offsets stay under
+    // the planner's allocation bound.
+    if (const auto offset = As<ir::ConstInt>(memref->byte_offset_)) {
+      const auto cols = As<ir::ConstInt>(tile->shape_[1]);
+      INTERNAL_CHECK_SPAN(cols, op->span_) << "Internal error: FIXPIPE scale width must be static";
+      const uint64_t bytes = static_cast<uint64_t>(cols->value_) * sizeof(uint64_t);
+      CHECK_SPAN(offset->value_ >= 0 && offset->value_ % 128 == 0 && bytes <= capacity &&
+                     static_cast<uint64_t>(offset->value_) <= capacity - bytes && bytes <= memref->size_,
+                 op->span_)
+          << op->op_->name_ << " requires a 128-byte aligned scale row inside the 4 KiB FIXPIPE buffer";
+    }
+  }
+  return result;
 }
 
 const std::vector<std::string> cmp_modes = {"eq", "ne", "lt", "le", "gt", "ge"};

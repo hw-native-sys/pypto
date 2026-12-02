@@ -629,7 +629,7 @@ UINT32 + INT32 → INT32 (signed precedence)
 
 ## Tensor 与 Tile 算子
 
-数据算子 API、扁平 gather、有效区域语义、Tile 布局与掩码模式，参见
+[按列 FIXPIPE 写回](05-tensor-tile-ops.md#per-column-fixpipe-writeback)、数据算子 API、扁平 gather、有效区域语义、Tile 布局与掩码模式，参见
 [Tensor 与 Tile 算子](05-tensor-tile-ops.md)。
 
 ## SyncOp：同步操作

@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/vec_nz_store.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/backend/common/pto_ops_internal.h"
 
 namespace pypto {
@@ -280,6 +281,15 @@ static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBas
 // tile.store: emit pto.partition_view + pto.tstore
 static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
+  INTERNAL_CHECK_SPAN(op->args_.size() == 3 || op->args_.size() == 4, op->span_)
+      << "tile.store expects a tile, offsets, destination and optional partition shape or FIXPIPE scale tile";
+  const auto scale = ir::GetFixpipeScaleOperand(op);
+  if (scale) {
+    pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+  } else if (op->args_.size() == 4) {
+    INTERNAL_CHECK_SPAN(As<ir::MakeTuple>(op->args_[3]), op->span_)
+        << "tile.store fourth argument must be a partition shape or FIXPIPE scale tile";
+  }
   auto tile = AsVarLike(op->args_[0]);
   INTERNAL_CHECK_SPAN(tile, op->span_) << "tile.store first argument must be a Var or IterArg";
 
@@ -483,6 +493,8 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
   if (pre_quant.has_value()) {
     const int64_t word = codegen::EncodeFixpipePreQuant(*pre_quant, tensor_type->dtype_);
     tstore_line << ", " << codegen.GetOrEmitConstant(word, DataType::INT64) << " : i64";
+  } else if (scale) {
+    tstore_line << " fp " << codegen.GetExprAsCode(scale) << " : " << codegen.GetExprTypeAnnotation(scale);
   }
   tstore_line << ") outs(" << partition_view << " : " << partition_type << ")";
 
@@ -1307,7 +1319,9 @@ void RegisterMemoryOps(Backend& backend, const std::unordered_set<std::string>& 
     auto& codegen = AsPto(codegen_base);
     // No-arg form: invalidate the whole GM address space.
     if (op->args_.empty()) {
-      codegen.Emit("pto.cmo.cacheinvalid all #pto.address_space<gm>");
+      std::string cmo = "pto.cmo.cacheinvalid all #pto.address_space<gm>";
+      if (op->GetKwarg<bool>("comm_acquire", false)) cmo += " {pto.comm_acquire}";
+      codegen.Emit(cmo);
       return std::string("");
     }
     INTERNAL_CHECK_SPAN(op->args_.size() == 3, op->span_)

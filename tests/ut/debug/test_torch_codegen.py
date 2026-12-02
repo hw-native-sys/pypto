@@ -391,22 +391,26 @@ def test_tensor_row_reduction():
 # ---------------------------------------------------------------------------
 
 
-def test_tile_load_store():
+@pytest.mark.parametrize("explicit_shape", [False, True])
+def test_tile_load_store(explicit_shape):
     """tile.load and tile.store should emit _tile_load/_tile_store helpers."""
     tensor = _tensor_var("t", [256, 256])
     offsets = _make_tuple(_int(0), _int(0))
     shapes = _make_tuple(_int(64), _int(64))
     valid_shape = _make_tuple(_int(64), _int(64))
     tile = _tile_var("tile", [64, 64])
-    output = _tensor_var("out", [256, 256])
-    off2 = _make_tuple(_int(64), _int(0))
+    output = _tensor_var("out", [1, 256, 256] if explicit_shape else [256, 256])
+    off2 = _make_tuple(_int(0), _int(64), _int(0)) if explicit_shape else _make_tuple(_int(64), _int(0))
 
     load_call = _op_call(
         "tile.load",
         [tensor, offsets, shapes, valid_shape],
         {"target_memory": ir.MemorySpace.Vec},
     )
-    store_call = _op_call("tile.store", [tile, off2, output])
+    store_args: list[ir.Expr] = [tile, off2, output]
+    if explicit_shape:
+        store_args.append(_make_tuple(_int(1), _int(64), _int(64)))
+    store_call = _op_call("tile.store", store_args)
 
     body = ir.SeqStmts(
         [
@@ -419,6 +423,24 @@ def test_tile_load_store():
     code = torch_codegen(func)
     assert "_tile_load" in code
     assert "_tile_store" in code
+
+
+@pytest.mark.parametrize("op", ["tile.move", "tile.store"])
+def test_vector_fixpipe_rejected_by_torch_codegen(op):
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = ir.Var(
+        "scale", ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), _span()
+    )
+    params = [acc, scale]
+    if op == "tile.move":
+        call = ir.op.tile.move(acc, ir.MemorySpace.Mat, pre_quant=scale, dtype=DataType.FP16)
+    else:
+        out = _tensor_var("out", [16, 32], DataType.FP16)
+        params.append(out)
+        call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
+    func = _simple_function("per_channel", params, ir.EvalStmt(call, _span()))
+    with pytest.raises(ValueError, match=f"does not implement per-channel FIXPIPE conversion for {op}"):
+        torch_codegen(func)
 
 
 def test_tile_transpose_view():
