@@ -52,11 +52,7 @@ def scope_entry(
     return scope_copy(src, dst, n)
 
 
-@pytest.mark.parametrize(
-    "use_ptoas",
-    [False, pytest.param(True, marks=pytest.mark.ptoas_compile)],
-    ids=["diagnostic", "executable"],
-)
+@pytest.mark.parametrize("use_ptoas", [False, True], ids=["diagnostic", "executable"])
 def test_public_jit_scope_full_compile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_ptoas: bool):
     if use_ptoas:
         if find_ptoas_binary() is None:

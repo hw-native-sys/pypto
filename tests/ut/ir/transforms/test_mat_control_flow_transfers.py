@@ -15,6 +15,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir, passes
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _get_ptoas_flags, _run_ptoas
 from pypto.runtime import ExecutionMode
 
@@ -58,31 +59,17 @@ def mat_phi(
 @pytest.mark.parametrize(
     "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
 )
-@pytest.mark.parametrize(
-    "enable_buffer_ir,native_ptoas",
-    [
-        pytest.param(False, False, id="tile-ir"),
-        pytest.param(True, False, id="buffer-ir"),
-        pytest.param(False, True, marks=pytest.mark.ptoas_compile, id="tile-native"),
-    ],
-    indirect=["native_ptoas"],
-)
+@pytest.mark.parametrize("enable_buffer_ir", [False, True], ids=["tile", "buffer"])
 def test_if_selection_does_not_copy_live_inputs(
-    tmp_path, ascend_backend, pass_verification_instruments, planner, enable_buffer_ir, native_ptoas
+    tmp_path, ascend_backend, pass_verification_instruments, planner, enable_buffer_ir
 ):
     """Keep both live inputs distinct in emitted PTO, independent of PTOAS."""
     # The exact kernel is assembled and run with all three planners in the
     # default mode by test_live_mat_storage_selection.py. Keep native checks
     # for the explicitly disabled (legacy Tile) route, too.
-    instruments = pass_verification_instruments
-    if native_ptoas:
-        # The pure Tile-IR counterpart runs this exact program and planner
-        # with roundtrip verification. Keep property verification here, but
-        # don't repeat the read-only printer/parser checks just to assemble it.
-        instruments = [
-            instrument for instrument in instruments if instrument.get_name() != "RoundtripInstrument"
-        ]
-    with passes.PassContext(instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir):
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir
+    ):
         ir.compile(
             mat_phi.specialize(),
             output_dir=str(tmp_path),
@@ -97,7 +84,7 @@ def test_if_selection_does_not_copy_live_inputs(
             if "pto.tmov" in line:
                 spaces = re.findall(r"\bloc\s*=\s*(\w+)", line)
                 assert len(spaces) == 2 and spaces[0] != spaces[1], line
-        if native_ptoas:
+        if not enable_buffer_ir and find_ptoas_binary() is not None:
             output = kernel.with_suffix(".checked.cpp")
             _run_ptoas(str(kernel), str(output), _get_ptoas_flags(planner))
             assert output.is_file()

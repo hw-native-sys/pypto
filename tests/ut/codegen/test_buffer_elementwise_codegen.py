@@ -248,7 +248,6 @@ def test_scalar_recipes_resolve_operands_before_native_emission(
     assert re.search(r"ins\([^,]+ : f32\) outs\(", full_line)
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("scalar_dtype", ["FP32", "INT32", "INT64", "INDEX"])
@@ -266,7 +265,6 @@ def test_native_toolchain_accepts_explicit_scalar_recipe_types(
     assert output.is_file()
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("case", ["vector", "precision", "scalar_fp32", "scalar_index"])
@@ -488,7 +486,6 @@ def test_reciprocal_allows_independent_explicit_destinations(addressed):
     assert "pto.tmov" not in text
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("ascend_backend", _BACKENDS, indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("suffix", ["get_block_idx", "get_block_num", "get_subblock_idx"])

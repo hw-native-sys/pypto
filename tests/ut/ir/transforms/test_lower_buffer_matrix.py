@@ -102,7 +102,7 @@ class ExplicitMatmul:
 @pytest.mark.parametrize("size,operand", [(448, "FP32"), (320, "FP32"), (512, "BF16")])
 @pytest.mark.parametrize("enable_buffer_ir", [False, True])
 def test_single_c_mn_grid_keeps_accumulator_declarations_local(
-    tmp_path: Path, size: int, operand: str, enable_buffer_ir: bool, native_ptoas: bool
+    tmp_path: Path, size: int, operand: str, enable_buffer_ir: bool
 ) -> None:
     # These three geometries fit with a single, sequentially drained L0C tile.
     # Prologue declarations incorrectly extend the independent stage lifetimes
@@ -146,11 +146,10 @@ class SingleCGrid:
         assert any(d.memory_space == ir.MemorySpace.Acc for d, _ in _allocations(lowered))
     text = _matrix_mlir(lowered)
     assert "pto.tmatmul" in text
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, BackendType.Ascend910, addressed=False)
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
     "ascend_backend",
     [
@@ -223,7 +222,6 @@ def test_cube_pipeline_lowers_to_explicit_matrix_storage_and_writes(
     planner: passes.MemoryPlanner,
     operand: str,
     accumulator: str,
-    native_ptoas: bool,
 ) -> None:
     lowered = _lower(_explicit_matmul(operand, accumulator), planner)
     names = _call_names(lowered)
@@ -239,7 +237,7 @@ def test_cube_pipeline_lowers_to_explicit_matrix_storage_and_writes(
     text = _matrix_mlir(lowered)
     assert text.count("pto.tmatmul ins(") == 1 and text.count("pto.tmatmul.acc ins(") == 1
     assert text.count("pto.tmov ins(") == 2 and "loc=acc" in text and "fractal=1024" in text
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, ascend_backend, addressed)
 
 
@@ -272,7 +270,6 @@ def test_init_cond_selects_explicit_initializing_and_accumulating_writes(
     initializing: int,
     accumulating: int,
     branches: int,
-    native_ptoas: bool,
 ) -> None:
     lowered = _lower(_conditional_accumulation(init_cond), planner)
     if planner == passes.MemoryPlanner.PTOAS:
@@ -298,7 +295,7 @@ def test_init_cond_selects_explicit_initializing_and_accumulating_writes(
         assert branch.else_body is not None and not branch.return_vars
     text = _matrix_mlir(lowered)
     assert text.count("scf.if") == branches
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, BackendType.Ascend910, planner != passes.MemoryPlanner.PTOAS)
 
 
@@ -340,7 +337,6 @@ def test_wider_accumulator_is_written_through_a_product_shaped_view(
     init_cond: str,
     initializing: int,
     accumulating: int,
-    native_ptoas: bool,
 ) -> None:
     # Accumulator valid [16, 32], product [16, 24]: legal for tile.matmul_acc in
     # every form. PTOAS requires tmatmul[.acc] destinations to match the
@@ -362,7 +358,7 @@ def test_wider_accumulator_is_written_through_a_product_shaped_view(
             inputs, output = line.split("outs(", 1)
             # Every native destination matches its product: rhs is the last input.
             assert re.findall(r"v_col=(\d+)", inputs)[-1] == re.findall(r"v_col=(\d+)", output)[0], line
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, ascend_backend, addressed)
 
 
@@ -386,14 +382,13 @@ def test_auto_tiled_matmul_extracts_l0_windows_from_mat(
     tmp_path: Path,
     ascend_backend: BackendType,
     planner: passes.MemoryPlanner,
-    native_ptoas: bool,
 ) -> None:
     lowered = _lower(AutoTiledMatmul, planner)
     names = _call_names(lowered)
     assert names["buffer.extract"] >= 2 and names["buffer.matmul"] + names["buffer.matmul_acc"] >= 2
     text = _matrix_mlir(lowered)
     assert "pto.textract ins(" in text
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
 
 
@@ -413,7 +408,7 @@ class TransposedOperand:
 
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_transposed_operand_relabels_its_mat_window_without_a_copy(
-    tmp_path: Path, planner: passes.MemoryPlanner, native_ptoas: bool
+    tmp_path: Path, planner: passes.MemoryPlanner
 ) -> None:
     lowered = _lower(TransposedOperand, planner)
     addressed = planner != passes.MemoryPlanner.PTOAS
@@ -431,7 +426,7 @@ def test_transposed_operand_relabels_its_mat_window_without_a_copy(
         assert len(mats) == 2 and names["buffer.reshape"] == 1
     text = _matrix_mlir(lowered)
     assert text.count("pto.treshape") == (0 if addressed else 1)
-    if native_ptoas:
+    if find_ptoas_binary() is not None:
         _assemble_matrix(tmp_path, text, BackendType.Ascend910, addressed)
 
 

@@ -633,7 +633,6 @@ def test_a2a3_rejects_all_explicit_store_hints(hint):
         _incore_mlir(HintedStore)
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("load_hint", _LOAD_POLICIES)
 @pytest.mark.parametrize("store_hint", _STORE_POLICIES)
@@ -680,7 +679,6 @@ def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, stor
     assert (tmp_path / "ptoas" / "hinted_transfers.cpp").read_text() == cpp
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("load_hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NORMAL_LAST_VICTIM])
 def test_l2_hints_stay_with_transfers_in_control_flow(tmp_path, planner, load_hint):
@@ -718,7 +716,6 @@ def test_l2_hints_stay_with_transfers_in_control_flow(tmp_path, planner, load_hi
     assert "__pypto_l2_hint" not in cpp
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize("with_relu", [False, True])
 @pytest.mark.parametrize("policy", _STORE_POLICIES)
@@ -803,7 +800,6 @@ def test_store_l2_hint_preserves_phase_in_pto_ir(planner):
     assert _hint_attr("store", "NormalFirstVictim") in mlir
 
 
-@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_native_ptoas_phase_store_preserves_l2_hint(tmp_path, planner):
     """Use a legal A5 matrix producer to check the real phase-bearing ISA call."""

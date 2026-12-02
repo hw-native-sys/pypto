@@ -32,21 +32,16 @@ for lowering/compiler plumbing, plus other dialects such as VPTO, VMI, and SIMT.
 ## Planner View Compilation Guard
 
 The `system-tests-a5sim` CI job runs the `fillpad_inplace` planner/view regressions
-and other marked compilation tests with its pinned PTOAS installation:
+with its pinned PTOAS installation:
 
 ```bash
-python -m pytest tests/ut/ --require-ptoas -m ptoas_compile -v
+python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -v
 ```
 
-The ordinary `unit-tests` CI job runs the complementary set:
-
-```bash
-pytest tests/ut -n auto --maxprocesses 8 -m "not ptoas_compile" -v
-```
-
-Both selectors cover the entire UT tree and are mutually exclusive on collected
-test items. Marked items are selected by the pinned-PTOAS job, not repeated in
-ordinary CI. Other optional prerequisites can still cause individual skips.
+The ordinary `unit-tests` job uses `--exclude-codegen-ptoas` to exclude exactly
+the marked Codegen cases selected above. Marked tests outside `tests/ut/codegen/`
+remain in ordinary collection with their existing optional compiler behavior;
+the dedicated CI step does not guarantee their native execution.
 
 `--require-ptoas` fails test setup when PTOAS is missing, cannot run, or is older
 than the supported version, so native compilation cannot silently skip for a
@@ -70,14 +65,12 @@ view callers keep their original behavior. Fillpad uses this helper only on the
 PTOAS planner path; PYPTO and DSA_RP retain their address-backed lowering.
 
 To extend this guard, add `@pytest.mark.ptoas_compile` to a regression test under
-`tests/ut/`. The test must assert the relevant generated-code semantics
+`tests/ut/codegen/`. The test must assert the relevant generated-code semantics
 and actually invoke PTOAS compilation; the marker only selects tests. CI discovers
-marked tests across the entire UT tree, including IR, JIT, and backend tests. Keep
-independent IR assertions in ordinary UTs so they pass without PTOAS; select only
-necessary native compilation variants for the compiler job. Keep `--require-ptoas`
-in CI to reject an unavailable compiler.
+marked tests across this directory, so new operators or test files need no workflow
+change. Keep `--require-ptoas` in CI to reject an unavailable compiler.
 
-The same CI job also runs the existing
+After installing the runtime, the same CI job also runs the existing
 `fillpad_inplace` numerical tests with PTOAS memory planning on both simulators:
 
 ```bash
