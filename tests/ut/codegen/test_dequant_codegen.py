@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Check the A5 integer dequantization type and native PTO lowering."""
+"""Check the integer dequantization type and native PTO lowering."""
 
 from pathlib import Path
 
@@ -101,7 +101,10 @@ def test_dequant_rejects_incomplete_source_vectors(src_dtype, src_cols, valid_co
         (pl.INT8, "i8", 64, 1, 1, 16),
     ],
 )
-def test_dequant_assembles_a5(src_dtype, pto_dtype, width, offset_rows, coeff_cols, valid_rows, tmp_path):
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+def test_dequant_assembles(
+    src_dtype, pto_dtype, width, offset_rows, coeff_cols, valid_rows, backend_type, tmp_path
+):
     physical_width = (width + 63) // 64 * 64
     offset_cols = 16 if offset_rows == 1 else coeff_cols
 
@@ -146,7 +149,7 @@ def test_dequant_assembles_a5(src_dtype, pto_dtype, width, offset_rows, coeff_co
 
     compiled = dequant_program.compile(
         config=RunConfig(
-            backend_type=BackendType.Ascend950,
+            backend_type=backend_type,
             execution_mode=ExecutionMode.ONBOARD,
             save_kernels_dir=str(tmp_path),
         )

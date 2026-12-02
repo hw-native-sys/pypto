@@ -27,7 +27,7 @@ so an FP32 column slice at `[:, 1:2]` starts only 4 bytes past an aligned alloca
 
 Both Vec materializations place the `tile.extract` **at the slice's definition** whenever that is provably equivalent, so the copy stays where the author wrote the slice — in particular inside the same `pl.split_aiv` region — and a slice with several consumers is copied once. A slice is a view that reads its source when consumed, so a copy taken at the definition is equivalent only when nothing writes that storage in between; when a write may reach it, the extract is placed before each consumer instead (see [Where a Vec extract goes](#where-a-vec-extract-goes)).
 
-For A5 `tile.dequant`, the native instruction requires a single tile type for both coefficient operands.
+For `tile.dequant`, the native instruction requires a single tile type for both coefficient operands.
 When either coefficient refers to a slice or other metadata view, both are copied at the consumer into matching
 aligned FP32 column tiles.
 Scalar reads and writes preserve each view's source pitch, offset, and valid rows, including explicitly narrowed
