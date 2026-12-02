@@ -485,7 +485,7 @@ def _scaled_extract_case():
     return st.case(score_dequant_relu_extract_window, k, q, w, out, golden=golden, rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.platforms("a2a3", "a5")
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(_scaled_extract_case())
 def test_scaled_extract_window(case_run):
     case_run.assert_passed()
