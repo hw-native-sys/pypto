@@ -363,8 +363,9 @@ single engine entry. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-al
 After domain construction, CCU uses are resolved against the existing allocation
 slots. Calls on the same worker reuse a registration for the same domain, CHIP callable and native CCU module.
 The pass inserts `pld.system.register_ccu(allocation, callee=..., chip_callee=...)` and
-HOST dispatch `ccu_bindings` SSA references. Each registration carries the
+HOST dispatch references to registration handles. A fixed worker uses `ccu_bindings`.
+A rank loop uses `ccu_bindings_by_worker` for a dispatch with multiple reachable workers. Each registration carries the
 dispatch device and returns a local handle. All registrations precede the first
 task submission; rank loops retain their bodies and select handles at dispatch.
 Bindings must match the consumer device. It does not merge overlapping member sets. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather) for
-provenance, caller responsibilities and the codegen-only runtime boundary.
+provenance, caller responsibilities and runtime registration and submission.

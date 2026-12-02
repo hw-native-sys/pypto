@@ -128,6 +128,15 @@ def _assert_local_bindings(source):
             return expr.value
         if isinstance(expr, ast.Name):
             return env.get(expr.id, ast.dump(expr))
+        if isinstance(expr, ast.List):
+            return [value(item, env) for item in expr.elts]
+        if isinstance(expr, ast.Dict):
+            return {value(k, env): value(v, env) for k, v in zip(expr.keys, expr.values, strict=True)}
+        if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name):
+            if expr.value.id == "callables":
+                return value(expr.slice, env)
+            if expr.value.id in env:
+                return env[expr.value.id][value(expr.slice, env)]
         return ast.dump(expr)
 
     def check_call(call, env):
@@ -136,12 +145,12 @@ def _assert_local_bindings(source):
         ):
             return
         bindings = next(kw.value for kw in call.keywords if kw.arg == "ccu_bindings")
-        assert isinstance(bindings, ast.List)
-        for handle in bindings.elts:
-            assert isinstance(handle, ast.Name)
-            registration = env[handle.id]
-            assert registration == (value(call.args[4], env), value(call.args[1], env))
-        submitted.append(call)
+        registrations = value(bindings, env)
+        assert isinstance(registrations, list) and registrations
+        worker, callee = value(call.args[4], env), value(call.args[1], env)
+        for rank, chip, _domain in registrations:
+            assert (rank, chip) == (worker, callee)
+        submitted.append((worker, callee, [domain for _, _, domain in registrations]))
 
     def execute(stmts, env):
         for stmt in stmts:
@@ -186,8 +195,13 @@ def _assert_local_bindings(source):
                     and expr.func.attr == "get_or_register_ccu"
                 ):
                     worker = next(kw.value for kw in expr.keywords if kw.arg == "worker")
-                    env[stmt.targets[0].id] = (value(worker, env), value(expr.args[0], env))
-                elif isinstance(expr, (ast.Name, ast.Constant)):
+                    assert isinstance(expr.func.value, ast.Name)
+                    env[stmt.targets[0].id] = (
+                        value(worker, env),
+                        value(expr.args[0], env),
+                        expr.func.value.id,
+                    )
+                elif isinstance(expr, (ast.Name, ast.Constant, ast.Dict)):
                     env[stmt.targets[0].id] = value(expr, env)
                 check_call(expr, env)
             elif isinstance(stmt, ast.Expr):
@@ -195,6 +209,7 @@ def _assert_local_bindings(source):
 
     execute(ast.parse(source).body, {})
     assert submitted
+    return submitted
 
 
 @pytest.mark.parametrize("submit", [False, True])
@@ -218,7 +233,7 @@ def test_overlapping_domains_codegen(tmp_path, submit):
         assert len(modules) == 2
         config = (root / "kernel_config.py").read_text()
         assert "CCU_DOMAIN_ABI_VERSION = 2" in config
-        assert "CCU_RUNTIME_SUPPORTED = False" in config
+        assert "CCU_RUNTIME_SUPPORTED = True" in config
         for wrapper in (root / "kernels/aiv").glob("*.cpp"):
             source = wrapper.read_text()
             assert "CommContext *>(args[4])" in source
@@ -228,8 +243,8 @@ def test_overlapping_domains_codegen(tmp_path, submit):
             assert "PeerRank" not in source
 
 
-def test_same_callable_binds_different_domains(tmp_path):
-    program = pl.parse_program("""
+def _overlapping_rank_loops():
+    return pl.parse_program("""
 @pl.program
 class Shared:
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -258,13 +273,71 @@ class Shared:
             b_sig = pld.window(b_sig_buf, [2, 1], dtype=pl.INT32)
             self.chip(b_src, b_dst, b_sig, device=r)
 """)
-    _compile(program, tmp_path)
+
+
+def test_same_callable_binds_different_domains(tmp_path):
+    _compile(_overlapping_rank_loops(), tmp_path)
     host = (tmp_path / "orchestration/host_orch.py").read_text()
     assert host.count('.get_or_register_ccu(callables["chip"], ccu_id=0, worker=') == 4
-    _assert_local_bindings(host)
-    assert host.count("ccu_bindings=[") == 2
+    submissions = _assert_local_bindings(host)
+    # Rank 1 occurs in both domains. Its second dispatch needs the registration
+    # from the second domain even though its logical worker and callable match.
+    assert [rank for rank, _, _ in submissions] == [0, 1, 1, 2]
+    domains = [handles for _, _, handles in submissions]
+    assert domains[0] == domains[1] != domains[2] == domains[3]
     assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
     assert len(list((tmp_path / "next_levels/chip/ccu").glob("module_*.cpp"))) == 1
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "invalid,reason",
+    [
+        ("missing_worker", "match the required callable"),
+        ("extra_worker", "worker not reached"),
+        ("wrong_domain", "match the required callable"),
+        ("mixed", "cannot mix direct and worker-indexed"),
+    ],
+)
+def test_reject_invalid_worker_binding_table(ascend_backend, invalid, reason):
+    materialize = passes.materialize_comm_domain_scopes()
+    normalized = passes.normalize_return_order()(passes.convert_to_ssa()(_overlapping_rank_loops()))
+    program = materialize(passes.lower_l2_tensor_collectives()(normalized))
+
+    class InvalidTable(ir.IRMutator):
+        def __init__(self):
+            super().__init__()
+            self.registrations = {}
+            self.edited = False
+
+        def visit_assign_stmt(self, op):
+            call = op.value
+            if isinstance(call, ir.Call) and call.op.name == ir.get_op("pld.system.register_ccu").name:
+                worker = call.attrs["worker"].value
+                self.registrations.setdefault(worker, []).append(op.var)
+            return super().visit_assign_stmt(op)
+
+        def visit_call(self, op):
+            if "ccu_bindings_by_worker" not in op.attrs or self.edited:
+                return super().visit_call(op)
+            self.edited = True
+            attrs = dict(op.attrs)
+            rows = list(attrs["ccu_bindings_by_worker"])
+            if invalid == "missing_worker":
+                rows.pop()
+            elif invalid == "extra_worker":
+                rows.extend(self.registrations[2])
+            elif invalid == "wrong_domain":
+                # Both domains registered logical worker 1 for the same chip.
+                # The second registration belongs only to the second loop.
+                rows[1] = self.registrations[1][1]
+            else:
+                attrs["ccu_bindings"] = rows[:1]
+            attrs["ccu_bindings_by_worker"] = rows
+            return ir.Call(op.op, op.args, op.kwargs, attrs, op.type, op.span)
+
+    with pytest.raises((ValueError, RuntimeError, Error), match=reason):
+        materialize(InvalidTable().visit_program(program))
 
 
 def test_ccu_operands_require_one_domain(tmp_path):
@@ -459,12 +532,24 @@ def test_binding_sequence_has_no_positional_identity(ascend_backend):
     ir.assert_structural_equal(reordered, passes.materialize_comm_domain_scopes()(reordered))
 
 
-def _rank_loop_program(*, submit=False, two_callables=False, repeat_callable=False, fixed_workers=False):
+def _rank_loop_program(
+    *, submit=False, two_callables=False, repeat_callable=False, fixed_workers=False, conditional=False
+):
     dispatch = (
         "(dst, sig), task = pl.submit(self.chip, src, dst, sig, device=r)"
         if submit
         else "dst, sig = self.chip(src, dst, sig, device=r)"
     )
+    if conditional:
+        dispatch = (
+            "if r == 1:\n"
+            "                self.chip(src, dst, sig, device=r)\n"
+            "            else:\n"
+            "                self.other(src, dst, sig, device=r)\n"
+            "            dst = pld.window(dst_buf, [2, 64], dtype=pl.BF16)\n"
+            "            sig = pld.window(sig_buf, [2, 1], dtype=pl.INT32)\n"
+            "            self.chip(src, dst, sig, device=r)"
+        )
     other = (
         "\n            sig = pld.window(sig_buf, [2, 1], dtype=pl.INT32)"
         "\n            dst = pld.window(dst_buf, [2, 64], dtype=pl.BF16)"
@@ -517,10 +602,46 @@ def test_rank_loop_is_preserved_and_registrations_precede_tasks(tmp_path, submit
     _compile(_rank_loop_program(submit=submit), tmp_path)
     source = (tmp_path / "orchestration/host_orch.py").read_text()
     tree = ast.parse(source)
-    assert sum(isinstance(node, ast.For) for node in ast.walk(tree)) == 1
-    assert source.count(".get_or_register_ccu(") == 2
-    assert source.rindex(".get_or_register_ccu(") < source.index("for r")
-    _assert_local_bindings(source)
+    (loop,) = [node for node in ast.walk(tree) if isinstance(node, ast.For)]
+    (table,) = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+    ]
+    assert isinstance(table.targets[0], ast.Name)
+    assert isinstance(table.value, ast.Dict)
+    assert [k.value for k in table.value.keys if isinstance(k, ast.Constant)] == [0, 1]
+    assert not any(isinstance(node, (ast.If, ast.IfExp)) for node in ast.walk(loop))
+    (lookup,) = [
+        node.value for node in ast.walk(loop) if isinstance(node, ast.keyword) and node.arg == "ccu_bindings"
+    ]
+    assert isinstance(lookup, ast.Subscript) and isinstance(lookup.value, ast.Name)
+    assert lookup.value.id == table.targets[0].id
+    assert isinstance(lookup.slice, ast.Name) and isinstance(loop.target, ast.Name)
+    assert lookup.slice.id == loop.target.id
+    registrations = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get_or_register_ccu"
+    ]
+    assert len(registrations) == 2
+    assert max(node.lineno for node in registrations) < table.lineno < loop.lineno
+    assert [rank for rank, _, _ in _assert_local_bindings(source)] == [0, 1]
+
+
+def test_rank_loop_keeps_user_conditional_dispatch(tmp_path):
+    _compile(_rank_loop_program(conditional=True), tmp_path)
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    # The rank predicate chooses a different callable in each branch. The third
+    # call always runs and must select a local handle for either logical worker.
+    (branch,) = [node for node in ast.walk(ast.parse(host)) if isinstance(node, ast.If)]
+    assert branch.orelse
+    assert [(rank, chip) for rank, chip, _ in _assert_local_bindings(host)] == [
+        (0, "other"),
+        (0, "chip"),
+        (1, "chip"),
+        (1, "chip"),
+    ]
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
@@ -643,9 +764,11 @@ def test_registration_is_reused_only_for_the_same_callable(tmp_path, same_callab
     _compile(_rank_loop_program(two_callables=True, repeat_callable=same_callable), tmp_path)
     source = (tmp_path / "orchestration/host_orch.py").read_text()
     assert source.count(".get_or_register_ccu(") == (2 if same_callable else 4)
-    assert source.count("ccu_bindings=[") == 2
+    submissions = _assert_local_bindings(source)
+    assert [(rank, chip) for rank, chip, _ in submissions] == [
+        (rank, chip) for rank in range(2) for chip in ("chip", "chip" if same_callable else "other")
+    ]
     assert source.rindex(".get_or_register_ccu(") < source.index("_submit_chip(")
-    _assert_local_bindings(source)
     for chip in ("chip",) if same_callable else ("chip", "other"):
         wrapper = next((tmp_path / "next_levels" / chip / "kernels/aiv").glob("*bf16_p2*.cpp"))
         assert "constexpr uint32_t ccu_id = 0;" in wrapper.read_text()
@@ -662,6 +785,8 @@ def test_loop_revisiting_a_constant_worker_uses_one_handle(tmp_path):
     ]
     assert len(calls) == 2
     assert all(isinstance(kw.value, ast.List) and len(kw.value.elts) == 1 for kw in calls)
+    assert not any(isinstance(node, (ast.Dict, ast.If)) for node in ast.walk(ast.parse(host)))
+    assert [rank for rank, _, _ in _assert_local_bindings(host)] == [0, 0, 1, 1]
 
 
 @pytest.mark.parametrize("element", [0, 1])

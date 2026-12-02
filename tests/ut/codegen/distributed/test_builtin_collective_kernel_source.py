@@ -1120,7 +1120,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
     assert f"'parameter_size': {8 * (9 + 3 * ranks)}" in config
     assert "'parameter_alignment': 64" in config
     assert "request_count" not in config
-    assert "CCU_RUNTIME_SUPPORTED = False" in config
+    assert "CCU_RUNTIME_SUPPORTED = True" in config
     root = config_paths[0].parent
     wrapper = _sole_file(root / "kernels" / "aiv", "*allgather*.cpp").read_text()
     assert "get_async_ctx(args)" in wrapper
@@ -1152,7 +1152,7 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index("_submit_chip(")
         for rank in range(ranks):
             assert f"ccu_id=0, worker={rank})" in host_source
-        assert host_source.count("ccu_bindings=[") == 1
+        assert host_source.count("ccu_bindings=") == 1
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index("for r")
 
 
