@@ -68,7 +68,7 @@ the collective becomes:
 
 ```python
 data = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv)
-# INT8 (RFC #2521 A1 canonical payload) synthesizes __builtin_all_to_all_v__int8
+# INT8 synthesizes __builtin_all_to_all_v__int8
 # with builtin_template_vars = "dtype_cpp=int8_t"
 ```
 
@@ -147,9 +147,8 @@ contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.
 ## Launch width
 
 `core_num` is the requested block limit `L`, and the admitted block count is
-`B = CalAllToAllVBlocks(P, L)`: `L` while `L < P`, otherwise the largest multiple of `P` not exceeding `L`
-(RFC #2521 frozen item #3 — a pure function of `(P, L)`, with no payload input). Where `B` is computed
-depends on whether `L` is known at compile time.
+`B = CalAllToAllVBlocks(P, L)`: `L` while `L < P`, otherwise the largest multiple of `P` not exceeding `L`.
+Where `B` is computed depends on whether `L` is known at compile time.
 
 **Compile-time `L`.** The pass folds `B` itself, with `P` taken from the static `NR` of the `[NR, S]` signal.
 
@@ -185,7 +184,7 @@ arithmetic — and accepts the same compile-time or runtime form.
 
 In both cases the launch spec rides the call's attrs, which are not kernel parameters, so the five-operand
 ABI above is unchanged and one binary serves any runtime `L`. The HOST rail computes the same `B` in its
-generated entry; all sites are pinned to RFC #2521's worked-example table.
+generated entry.
 
 ## Constraints and diagnostics
 
@@ -193,7 +192,7 @@ generated entry; all sites are pinned to RFC #2521's worked-example table.
 | --------- | ---------- |
 | compile-time `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
 | compile-time `signal` stride `S < B` | rejected — `B` is the folded block count (see *Launch width*), not the raw `core_num` |
-| runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility (RFC #2521 frozen item #10); the runtime still rejects an over-capacity sync-start launch at submit |
+| runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility; the runtime still rejects an over-capacity sync-start launch at submit |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
 
@@ -216,12 +215,11 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 ## Current limitations
 
-- **Runtime `core_num` validation is deferred.** A dynamic `L`, a non-positive `L`, `NR != P`, and
-  `S < B` are not diagnosed at compile time, and no runtime guard is emitted in this change. RFC #2521
-  §12.3 asks for those checks; representing them in IR (a side-effecting runtime assertion lowered by
-  common codegen) is a follow-up. Until then the caller owns dynamic parameter validity, and a one-sided
-  failure is per-rank: its peers block in the kernel's exchange barrier, whose wait has no timeout, so a
-  malformed request hangs until the watchdog fires (frozen item #10 accepts this).
+- **Runtime `core_num` validation is deferred.** A non-positive `L`, `NR != P`, and `S < B` are not
+  diagnosed at compile time, and no runtime guard is emitted in this change. Representing those checks
+  in IR (a side-effecting runtime assertion lowered by common codegen) is a follow-up. Until then the
+  caller owns dynamic validity; a one-sided failure is per-rank — its peers block in the kernel's
+  exchange barrier, whose wait has no timeout, so a malformed request hangs until the watchdog fires.
 - **Operand validation is static apart from contiguity, and aliasing is only partly covered.** The
   `pld.tensor.all_to_all_v` type deducer rejects what the operand types alone
   prove: a non-ND layout, a stride vector that is not the packed one, a
