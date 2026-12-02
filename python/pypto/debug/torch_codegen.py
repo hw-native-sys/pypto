@@ -749,12 +749,16 @@ def _hf32_round(value, mode):
 def _hf32_matmul(lhs, rhs, mode):
     return torch.matmul(_hf32_round(lhs, mode), _hf32_round(rhs, mode))
 
-def _cube_matmul(lhs, rhs):
+def _cube_matmul(lhs, rhs, *, accumulator=False):
+    # Widen before multiplying: torch.matmul on INT8 returns an INT8 product,
+    # so casting its result would already have lost high accumulator bits.
+    if lhs.dtype == torch.int8 and rhs.dtype == torch.int8:
+        return torch.matmul(lhs.int(), rhs.int())
     # The A5 Cube multiplies 1-byte float operands (FP8 E4M3FN / E5M2, HF8) and
     # the mixed FP8 orders, always accumulating in FP32. Torch has no matmul
     # kernel for those dtypes and refuses a mixed float pair outright, so widen
     # both operands to FP32 first -- that is what the hardware computes anyway.
-    # Equal wide dtypes (FP16 / BF16 / FP32 / INT8) keep their native kernel so
+    # Equal wide float dtypes (FP16 / BF16 / FP32) keep their native kernel so
     # the reference preserves their rounding behaviour.
     # Width comes from Tensor.element_size(), not torch.dtype.itemsize: the
     # latter only exists from torch 2.1, while the package declares torch>=2.0.0
@@ -762,7 +766,8 @@ def _cube_matmul(lhs, rhs):
     both_float = lhs.dtype.is_floating_point and rhs.dtype.is_floating_point
     if both_float and (lhs.dtype != rhs.dtype or lhs.element_size() == 1):
         return torch.matmul(lhs.float(), rhs.float())
-    return torch.matmul(lhs, rhs)
+    product = torch.matmul(lhs, rhs)
+    return product.float() if accumulator else product
 
 def _buffer_matmul(lhs, rhs, destination, accumulate, tf32_mode=None):
     left = _buffer_active(lhs)
@@ -919,12 +924,13 @@ def _noop(comment: str = "") -> OpHandler:
     return lambda _a, _kw: f"None  # {comment}" if comment else "None"
 
 
-def _matmul_expr(lhs: str, rhs: str, kw: dict[str, Any]) -> str:
+def _matmul_expr(lhs: str, rhs: str, kw: dict[str, Any], *, accumulator: bool = False) -> str:
     """Round only the multiplicands when an operation requests HF32."""
     mode = kw.get("tf32_mode")
     if mode is not None:
         return f"_hf32_matmul({lhs}, {rhs}, {mode!r})"
-    return f"_cube_matmul({lhs}, {rhs})"
+    option = ", accumulator=True" if accumulator else ""
+    return f"_cube_matmul({lhs}, {rhs}{option})"
 
 
 def _handle_tensor_matmul(a: list[str], kw: dict[str, Any]) -> str:
@@ -987,8 +993,8 @@ def _handle_tensor_matmul_acc(a: list[str], kw: dict[str, Any]) -> str:
 
 
 def _tile_matmul_acc(a: list[str], kw: dict[str, Any]) -> str:
-    """Accumulating tile matmul; `.float()` matches hardware FP32 accumulation."""
-    return _acc_expr(a[0], f"{_matmul_expr(a[1], a[2], kw)}.float()", _init_cond_arg(a, 3))
+    """Combine the native accumulator product with the incoming tile."""
+    return _acc_expr(a[0], _matmul_expr(a[1], a[2], kw, accumulator=True), _init_cond_arg(a, 3))
 
 
 def _torch_buffer_dtype(dtype: DataType) -> str:
@@ -1434,21 +1440,13 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.cmp"] = _handle_cmp
     m["tile.cmps"] = _handle_cmp
 
-    # tile matmul variants — .float() to match hardware FP32 accumulation output
-    m["tile.matmul"] = lambda a, kw: f"{_matmul_expr(a[0], a[1], kw)}.float()"
-    # batch_matmul carries no tf32_mode, but shares tile.matmul's operand-pair
-    # contract, so it needs the same widening of 1-byte / mixed float operands.
-    m["tile.batch_matmul"] = lambda a, _kw: f"_cube_matmul({a[0]}, {a[1]}).float()"
-    m["tile.matmul_acc"] = _tile_matmul_acc
-    m["tile.batch_matmul_acc"] = _tile_matmul_acc
-    m["tile.matmul_bias"] = lambda a, kw: f"({_matmul_expr(a[0], a[1], kw)}.float() + {a[2]})"
-    # The GEMV family is the M==1 Cube matmul and shares its operand-pair table,
-    # so it needs the same widening of 1-byte / mixed float operands. gemv_acc
-    # reaches it through `_tile_matmul_acc` -> `_matmul_expr`; neither gemv form
-    # carries tf32_mode (an FP32-operand feature the ops do not expose).
-    m["tile.gemv"] = lambda a, _kw: f"_cube_matmul({a[0]}, {a[1]}).float()"
-    m["tile.gemv_acc"] = _tile_matmul_acc
-    m["tile.gemv_bias"] = lambda a, _kw: f"(_cube_matmul({a[0]}, {a[1]}).float() + {a[2]})"
+    # GEMV is the M==1 Cube form. All tile forms yield the accumulator
+    # dtype (INT32 for INT8 operands, FP32 for floating-point operands).
+    for op in ("matmul", "gemv", "batch_matmul"):
+        m[f"tile.{op}"] = lambda a, kw: _matmul_expr(a[0], a[1], kw, accumulator=True)
+        m[f"tile.{op}_acc"] = _tile_matmul_acc
+    for op in ("matmul_bias", "gemv_bias"):
+        m[f"tile.{op}"] = lambda a, kw: f"({_matmul_expr(a[0], a[1], kw, accumulator=True)} + {a[2]})"
 
     # tile ternary ops (third arg is workspace/tmp, ignore it)
     m["tile.prelu"] = lambda a, _kw: f"torch.where({a[0]} > 0, {a[0]}, {a[0]} * {a[1]})"

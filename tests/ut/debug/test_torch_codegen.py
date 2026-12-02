@@ -263,6 +263,22 @@ def test_tensor_matmul_respects_out_dtype():
     assert "_cube_matmul(a, b).to(torch.float32)" in code
 
 
+@pytest.mark.parametrize("op_name", ["tensor.matmul", "tile.matmul"])
+def test_int8_matmul_reference_accumulates_in_int32(op_name):
+    var = _tensor_var if op_name == "tensor.matmul" else _tile_var
+    lhs, rhs = var("a", [16, 32], DataType.INT8), var("b", [32, 16], DataType.INT8)
+    call = _op_call(op_name, [lhs, rhs])
+    func = _simple_function("product", [lhs, rhs], ir.ReturnStmt([call], _span()), [call.type])
+    namespace = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+
+    # Even one 100 * 2 term exceeds INT8. The native accumulator retains every term.
+    actual = namespace["product"](
+        torch.full((16, 32), 100, dtype=torch.int8), torch.full((32, 16), 2, dtype=torch.int8)
+    )
+    torch.testing.assert_close(actual, torch.full((16, 16), 6400, dtype=torch.int32))
+
+
 @pytest.mark.parametrize("mode", ["round_even", "round_away"])
 @pytest.mark.parametrize(
     "op_name", ["tensor.matmul", "tensor.matmul_acc", "tile.matmul", "tile.matmul_acc", "tile.matmul_bias"]
@@ -601,7 +617,7 @@ def test_tile_matmul_acc():
     assign = ir.AssignStmt(out, call, _span())
     func = _simple_function("f", [acc, a, b], assign)
     code = torch_codegen(func)
-    assert "acc + _cube_matmul(a, b).float()" in code
+    assert "acc + _cube_matmul(a, b, accumulator=True)" in code
 
 
 def test_tile_matmul_acc_runtime_init_cond_overwrites():
@@ -639,7 +655,7 @@ def test_tile_matmul_acc_runtime_init_cond_overwrites():
             return pl.store(acc_tile, [0, 0], output)
 
     code = torch_codegen(SplitKFromNonZeroAcc)
-    assert "_acc_init(acc_tile, _cube_matmul(a, b).float(), (k0 == 0))" in code
+    assert "_acc_init(acc_tile, _cube_matmul(a, b, accumulator=True), (k0 == 0))" in code
 
     ns: dict = {}
     exec(code, ns)  # noqa: S102
@@ -690,9 +706,9 @@ def test_tile_matmul_acc_literal_init_cond_folds():
             return pl.store(out_tile, [0, 0], output)
 
     # True selects the overwrite arm outright -- the accumulator drops out.
-    assert "out_tile = _cube_matmul(a, b).float()" in torch_codegen(MatmulAccInitTrue)
+    assert "out_tile = _cube_matmul(a, b, accumulator=True)" in torch_codegen(MatmulAccInitTrue)
     # False selects the accumulating arm, identical to carrying no predicate.
-    assert "out_tile = (acc + _cube_matmul(a, b).float())" in torch_codegen(MatmulAccInitFalse)
+    assert "out_tile = (acc + _cube_matmul(a, b, accumulator=True))" in torch_codegen(MatmulAccInitFalse)
 
 
 def test_tile_gemv_acc_runtime_init_cond_overwrites():
@@ -727,7 +743,7 @@ def test_tile_gemv_acc_runtime_init_cond_overwrites():
             return pl.store(acc_tile, [0, 0], output)
 
     code = torch_codegen(GemvSplitKFromNonZeroAcc)
-    assert "_acc_init(acc_tile, _cube_matmul(a, b).float(), (k0 == 0))" in code
+    assert "_acc_init(acc_tile, _cube_matmul(a, b, accumulator=True), (k0 == 0))" in code
 
     ns: dict = {}
     exec(code, ns)  # noqa: S102
