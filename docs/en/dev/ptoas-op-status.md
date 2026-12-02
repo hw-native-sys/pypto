@@ -295,10 +295,10 @@ output elements outside the valid rectangle.
 | **MX Quantization (6)** |  |  |  |  |  |  |  |  |
 | pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen; Mat→scale `tmov` emitted in source order, PTOAS `PTOA5NormalizeTMovPass` reorders bind-before-fill; see [operators MX constraints](ir/05-operators.md#mx--ascend950-ptoas-constraints) |
 | pto.tmov.fp | TMOV_FP | tile | ✅ | ❌ | ❌ | ❌ | — | backend hook exists; IR/Python frontend and ST are missing |
-| pto.tquant | TQUANT | tile | ✅ | ✅ | ❌ | ✅ | — | Ascend950 symmetric INT8 and asymmetric UINT8 through `pl.tile.quant` |
+| pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ❌ | ❌ | ❌ | — | the current backend emits `pto.tstore.fp` |
-| pto.tdequant | TDEQUANT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 numerical ST covers signed INT8 and INT16 with per-row scale and offset. |
+| pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.dequant` converts signed INT8 or INT16 to FP32 using per-row scales and offsets. |
 | **Synchronization (8)** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.barrier_sync | barrier lowering | internal | ✅ | — | — | — | — | internal synchronization/scheduling primitive; no standalone ST |
