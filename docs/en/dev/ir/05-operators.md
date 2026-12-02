@@ -491,7 +491,7 @@ mints a correctly typed accumulator, at the cost of a phi between the branches.
 
 ### Accumulator phases (A2/A3 and A5)
 
-The `tile.matmul`, `tile.matmul_acc`, GEMV, and MX GEMM/GEMV tile operations
+The `tile.matmul`, `tile.matmul_acc`, `tile.matmul_bias`, GEMV, and MX GEMM/GEMV tile operations
 accept `acc_phase` as `pl.AccPhase.Unspecified` (the default),
 `pl.AccPhase.Partial`, or `pl.AccPhase.Final`. `Unspecified` preserves the
 existing behavior. Use `Partial` while more K chunks remain and `Final` for

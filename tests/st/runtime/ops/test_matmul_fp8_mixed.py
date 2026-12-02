@@ -150,8 +150,8 @@ def _make_tile_entry(lhs_dtype: DataType, rhs_dtype: DataType):
         # acc seeds from the FP32 product, so the expected result is exactly 2x base.
         accumulated = pl.tile.matmul_acc(base, lhs, rhs)
         out_acc = pl.store(accumulated, [0, 0], out_acc)
-        biased = pl.tile.matmul_bias(lhs, rhs, bias_tile)
-        out_bias = pl.store(biased, [0, 0], out_bias)
+        biased = pl.tile.matmul_bias(lhs, rhs, bias_tile, acc_phase=pl.AccPhase.Final)
+        out_bias = pl.store(biased, [0, 0], out_bias, st_phase=pl.STPhase.Final)
         return out_base, out_acc, out_bias
 
     @pl.jit
