@@ -350,6 +350,11 @@ PTOAS 支持本地分配、TPOP 派生及连续 Subview 派生的描述符
 
 ### 跨核操作到 PTO 指令
 
+在 A2/A3 上，`TFREE` 返还 FIFO 信用时，向量流水线可能仍在读取原槽位。
+对于 Cube 到 Vector 的接收，代码生成器根据本地槽位深度和预留区识别可能覆盖同一槽位的不同 pop 位置。
+如果 PTOAS 无法通过同一条重复执行的 pop 指令识别依赖，代码生成器会在覆盖前发射 `PIPE_ALL` 屏障。
+显式 wait 指令仍控制原有交接顺序。无切分且有效行数为零的接收只推进游标，不写入数据。
+
 | PyPTO 操作 | 生成的 PTO-ISA | 描述 |
 | ---------- | -------------- | ---- |
 | `tile.tpush_to_aiv(tile, split=N[, id=I])` | `pto.tpush_to_aiv ins(%tile : type) {[id = I, ]split = N}` | Cube → Vector 推送 |

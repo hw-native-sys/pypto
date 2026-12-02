@@ -33,6 +33,8 @@ from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.pypto_core.passes import MemoryPlanner
 
+from tests.fifo_receive_cases import make_c2v_receive_wrap
+
 M = 32
 K = 64
 N = 512
@@ -323,6 +325,32 @@ def c2v_nosplit(
                 c_next = pl.add(c_prev, pl.matmul(a, b_chunk))
                 c = pl.assemble(c, c_next, [0, n0])
     return c
+
+
+class C2VReceiveWrap(PTOTestCase):
+    __test__ = False
+
+    def get_name(self) -> str:
+        return "cross_core_c2v_receive_wrap"
+
+    def define_tensors(self) -> list[TensorSpec]:
+        return [
+            TensorSpec("x", [48, 16], DataType.FP16, init_value=torch.randn),
+            TensorSpec("out", [48, 16], DataType.FP32, is_output=True),
+        ]
+
+    def get_program(self):
+        return make_c2v_receive_wrap(local_depth=2)
+
+    def compute_expected(self, tensors, params=None) -> None:
+        x = tensors["x"].float()
+        tensors["out"][:] = 2 * (x @ x[:16])
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+def test_c2v_receive_wrap(test_runner):
+    result = test_runner.run(C2VReceiveWrap())
+    assert result.passed, result.error
 
 
 class C2VNoSplitTest(PTOTestCase):

@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,9 @@
 namespace pypto {
 namespace ir {
 namespace cross_core_pipe {
+
+/// A2/A3 local FIFO overwrites whose prior readers require a native drain.
+std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const StmtPtr& body);
 
 struct PipeDirectionMetadata {
   bool has_ops = false;

@@ -12,6 +12,7 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -76,17 +77,45 @@ class BufferIRVisitor : public IRVisitor {
     VisitValues(function->params_);
     CheckAttrs(function->attrs_, "Function attribute");
     if (function->body_) VisitStmt(function->body_);
+    if (!pending_.empty()) Error("Peer FIFO borrow is missing its release", function->span_);
   }
 
   void VisitStmt(const StmtPtr& stmt) override {
     if (auto scope = As<ScopeStmt>(stmt)) CheckAttrs(scope->attrs_, "Scope attribute");
     if (auto spmd = As<SpmdScopeStmt>(stmt)) CheckNoBufferValue(spmd->core_num_, "SPMD core count");
+    // The first Buffer FIFO form closes each borrow in one straight-line body.
+    // A conditional release cannot establish the lifetime on the untaken path.
+    const bool boundary = !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<SeqStmts>(stmt);
+    if (boundary && !pending_.empty()) {
+      Error("Peer FIFO borrow crosses a control-flow boundary", stmt->span_);
+    }
     IRVisitor::VisitStmt(stmt);
+    if (boundary && !pending_.empty()) Error("Peer FIFO borrow escapes a control-flow body", stmt->span_);
+  }
+
+  void VisitStmt_(const SeqStmtsPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    if (!pending_.empty()) Error("Peer FIFO borrow must be released in its defining body", op->span_);
   }
 
   void VisitExpr(const ExprPtr& expr) override {
     if (!expr) return;
     CheckType(expr->GetType(), expr->span_);
+    if (const auto var = AsVarLike(expr)) {
+      const auto window = windows_.find(var.get());
+      if (window != windows_.end() && released_.count(window->second.borrow)) {
+        Error("Peer FIFO borrow is used after release", expr->span_);
+      }
+    }
+    if (const auto tuple = As<MakeTuple>(expr)) {
+      for (const auto& field : tuple->elements_) {
+        const auto var = AsVarLike(field);
+        const auto window = windows_.find(var.get());
+        if (reserves_.count(var.get()) || (window != windows_.end() && window->second.borrow)) {
+          Error("Peer FIFO storage cannot escape through a tuple", tuple->span_);
+        }
+      }
+    }
     if (!attribute_context_.empty()) CheckNoBufferValue(expr, attribute_context_);
     if (ContainsBuffer(expr->GetType()) && !AsVarLike(expr) && !As<Call>(expr) &&
         !As<TupleGetItemExpr>(expr)) {
@@ -149,6 +178,27 @@ class BufferIRVisitor : public IRVisitor {
           window.bytes = *bytes * static_cast<uint64_t>(multi->slot_count_);
         }
       }
+    } else if (IsOp(call, "buffer.peer_reserve") && valid_calls_.count(call.get())) {
+      if (!structural_equal(op->var_->GetType(), call->GetType())) {
+        Error("Peer FIFO reserve destination must retain its byte descriptor", op->span_);
+        return;
+      }
+      reserves_.insert(op->var_.get());
+      const int base = call->GetKwarg<int>("base", -1);
+      allocations_[op->var_.get()] = Allocation{
+          base < 0, base < 0 ? nullptr : std::make_shared<ConstInt>(base, DataType::INDEX, op->span_)};
+    } else if (IsOp(call, "buffer.peer_pop") && valid_calls_.count(call.get())) {
+      const auto reserve = AsVarLike(call->args_[0]);
+      if (reserves_.count(reserve.get()) && structural_equal(op->var_->GetType(), call->GetType())) {
+        RegisterWindow(op->var_, reserve.get(), 0);
+        auto& window = windows_.at(op->var_.get());
+        window.known_offset = false;
+        window.bytes = static_cast<uint64_t>(As<BufferType>(reserve->GetType())->shape_[0]);
+        window.borrow = op->var_.get();
+        pending_[call->GetKwarg<int>("id", 0)].push_back(op->var_.get());
+      } else {
+        Error("Peer FIFO pop requires its declared reserve and original result descriptor", op->span_);
+      }
     } else if (call && valid_calls_.count(call.get()) &&
                (IsOp(call, "buffer.subview") || IsOp(call, "buffer.reshape"))) {
       const auto source = AsVarLike(call->args_[0]);
@@ -170,6 +220,18 @@ class BufferIRVisitor : public IRVisitor {
     statement_assigns_result_ = false;
     IRVisitor::VisitStmt_(op);
     statement_call_ = nullptr;
+    const auto call = As<Call>(op->expr_);
+    if (IsOp(call, "buffer.peer_free") && valid_calls_.count(call.get())) {
+      const auto it = pending_.find(call->GetKwarg<int>("id", 0));
+      const auto borrow = AsVarLike(call->args_[0]);
+      if (it == pending_.end() || it->second.front() != borrow.get()) {
+        Error("Peer FIFO release requires the oldest outstanding pop result on this pipe", op->span_);
+      } else {
+        released_.insert(borrow.get());
+        it->second.pop_front();
+        if (it->second.empty()) pending_.erase(it);
+      }
+    }
   }
 
   void VisitExpr_(const CallPtr& op) override {
@@ -199,6 +261,13 @@ class BufferIRVisitor : public IRVisitor {
         // recreating it would hide malformed result types from the verifier.
         registry.ValidateBufferCall(op);
         valid_calls_.insert(op.get());
+        for (size_t i = 0; i < op->args_.size(); ++i) {
+          const bool needs_reserve =
+              i == 0 && (IsOp(op, "buffer.peer_pop") || IsOp(op, "buffer.peer_reserve_addr"));
+          if (needs_reserve != (reserves_.count(AsVarLike(op->args_[i]).get()) != 0)) {
+            Error("Peer FIFO reserve may only supply an initializer address or a receive borrow", op->span_);
+          }
+        }
         if (const auto* recipe = backend::FindBufferElementwiseRecipe(name)) CheckRecipeWindows(op, *recipe);
         if (const auto* indexed = backend::FindBufferIndexedRecipe(name)) {
           // Flattened indexing requires dense physical rows. A subview may
@@ -305,7 +374,11 @@ class BufferIRVisitor : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     CheckNoBufferValues(op->return_vars_, "If return_vars");
     CheckNoBufferValue(op->condition_, "If condition");
-    IRVisitor::VisitStmt_(op);
+    VisitExpr(op->condition_);
+    VisitControlFlowBody(op->then_body_);
+    if (!pending_.empty()) Error("Peer FIFO borrow escapes the then body", op->span_);
+    VisitControlFlowBody(op->else_body_);
+    VisitValues(op->return_vars_);
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
@@ -383,6 +456,7 @@ class BufferIRVisitor : public IRVisitor {
     uint64_t bytes;
     uint64_t row_pitch;
     bool known_offset;
+    const Var* borrow = nullptr;
   };
 
   std::optional<uint64_t> PhysicalBytes(const BufferTypePtr& type) {
@@ -412,7 +486,9 @@ class BufferIRVisitor : public IRVisitor {
         source_window.offset + static_cast<uint64_t>(row->value_) * pitch +
             static_cast<uint64_t>(col->value_) * element,
         static_cast<uint64_t>(view->shape_[0] - 1) * pitch + static_cast<uint64_t>(view->shape_[1]) * element,
-        pitch, true};
+        pitch,
+        true,
+        source_window.borrow};
   }
 
   void RegisterWindow(const VarPtr& variable, const Var* root, uint64_t offset,
@@ -426,7 +502,8 @@ class BufferIRVisitor : public IRVisitor {
       // runtime-offset view. Keep its conservative bounds through relabels.
       const bool known_offset = !source_window || source_window->known_offset;
       const auto extent = known_offset ? *bytes : source_window->bytes;
-      windows_[variable.get()] = Window{root, offset, extent, pitch, known_offset};
+      windows_[variable.get()] =
+          Window{root, offset, extent, pitch, known_offset, source_window ? source_window->borrow : nullptr};
     }
   }
 
@@ -638,6 +715,9 @@ class BufferIRVisitor : public IRVisitor {
   std::unordered_map<const Var*, Allocation> allocations_;
   std::unordered_map<const Var*, Window> windows_;
   std::unordered_set<const Var*> view_handles_;
+  std::unordered_set<const Var*> reserves_;
+  std::unordered_set<const Var*> released_;
+  std::unordered_map<int, std::deque<const Var*>> pending_;
   std::unordered_map<const Expr*, ConstIntPtr> constants_;
   std::unordered_map<const BufferType*, std::optional<uint64_t>> byte_sizes_;
   std::unordered_set<const Call*> valid_calls_;

@@ -113,6 +113,14 @@ Buffer 类型 dump 使用原生 `pypto.ir.BufferType(...)` 构造表达式，
 
 #### Buffer 算子契约
 
+对于无切分的跨核 FIFO，`buffer.peer_reserve` 声明底层存储字节，
+`buffer.peer_reserve_addr` 提供初始化所需的标量地址。`buffer.peer_pop`
+将数据写入预留区并返回借用句柄，`buffer.peer_push` 读取发送数据。
+`buffer.peer_free` 按各管道的接收顺序释放最早尚未释放的句柄。
+子视图和 reshape 继承借用的生命周期。验证器要求在同一直线控制流内配对借用和释放，
+并报告释放后通过原句柄或视图进行的读取。这些内部契约适用于显式 Buffer IR 的验证。
+默认编译仍通过 Tile 路径发射 FIFO kernel。
+
 算子注册默认为 `OpIRStage::Functional`。内部 buffer 算子显式选择
 `OpIRStage::Buffer` 并调用 `set_internal_only()`。结果数量必须声明：
 零结果要求 `VoidType`，单结果使用原生类型，多结果使用数量匹配的

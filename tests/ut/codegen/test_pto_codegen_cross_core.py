@@ -32,8 +32,11 @@ import pypto.language as pl
 import pytest
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _build_group_mapping
 from pypto.runtime import RunConfig
+
+from tests.fifo_receive_cases import make_c2v_receive_wrap
 
 
 def _extract_func_section(mlir_code: str, func_name: str) -> str:
@@ -45,6 +48,29 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     if next_start == -1:
         return mlir_code[start:]
     return mlir_code[start:next_start]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("local_depth", [1, 2, 3])
+def test_c2v_receive_orders_reads_before_slot_wrap(tmp_path, local_depth):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    program = make_c2v_receive_wrap(local_depth)
+    cfg = RunConfig(arch=BackendType.Ascend910, codegen_only=True, save_kernels_dir=str(tmp_path))
+    ir.compile(program, **cfg.compile_kwargs())
+    native = (tmp_path / "ptoas" / "paired.cpp").read_text()
+    # The active lane reads all three payloads. The replay lane only returns credits.
+    pops = list(re.finditer(r"\bTPOP<", native))
+    assert len(pops) == 6
+    for i in range(1, 3):
+        between = native[pops[i - 1].end() : pops[i].start()]
+        assert "TADD(" in between
+        if i >= local_depth:
+            assert between.index("TADD(") < between.index("pipe_barrier(PIPE_ALL);")
+        else:
+            assert "pipe_barrier(PIPE_ALL);" not in between
+    assert "pipe_barrier(PIPE_ALL);" not in native[pops[3].end() : pops[-1].start()]
 
 
 # ============================================================================
