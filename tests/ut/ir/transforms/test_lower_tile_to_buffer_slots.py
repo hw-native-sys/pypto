@@ -319,6 +319,31 @@ class EqualSize:
     torch.testing.assert_close(output, torch.cat([source, source[:3]]))
 
 
+def test_addressless_accumulator_ring_is_allocated_before_loop():
+    program = pl.parse_program("""
+@pl.program
+class RotatingAccumulator:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.FP32], b: pl.Tensor[[32, 96], pl.FP32],
+               out: pl.Out[pl.Tensor[[32, 96], pl.FP32]]) -> pl.Tensor[[32, 96], pl.FP32]:
+        left = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        for i in pl.range(3):
+            right = pl.load(b, [0, i * 32], [32, 32], target_memory=pl.Mem.Mat)
+            acc: pl.Tile[[32, 32], pl.FP32, pl.MemRef("acc", slots=2)[i % 2], pl.Mem.Acc] = pl.tile.matmul(
+                left, right)
+            out = pl.store(acc, [0, i * 32], out)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PTOAS, enable_buffer_ir=True):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    assert lowered.get_function("kernel").ir_stage == ir.FunctionIRStage.Buffer
+    native = codegen.PTOCodegen().generate(lowered, emit_tile_addr=False, emit_source_loc=False)
+    assert native.count(" = pto.alloc_multi_tile") == 1
+    assert (
+        native.index(" = pto.alloc_multi_tile") < native.index("scf.for") < native.index("pto.multi_tile_get")
+    )
+
+
 @pl.program
 class TwoLiveSlots:
     @pl.function(type=pl.FunctionType.InCore)

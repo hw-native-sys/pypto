@@ -553,9 +553,11 @@ class StorageIndex : public IRVisitor {
       const auto index = member.memory->slot_index_.value_or(nullptr);
       CHECK_SPAN(member.tile && index && member.memory->slot_count_ == count &&
                      member.memory->size_ == *bytes && structural_equal(member.descriptor, descriptor) &&
-                     !window_sources_.count(member.tile.get()),
+                     !window_sources_.count(member.tile.get()) &&
+                     !gather_workspaces_.count(member.tile.get()),
                  member.span)
-          << "LowerTileToBuffer: slots require identical whole-slot descriptors and no partial write views";
+          << "LowerTileToBuffer: slots require identical whole-slot descriptors without partial write views "
+             "or gather workspaces";
       CHECK_SPAN(FixedMultiBufferBase(member.memory) == origin, member.span)
           << "LowerTileToBuffer: slot offset must equal allocation base plus index times slot stride";
       slots.emplace(member.tile.get(), SlotSelection{storage.handle, index});
@@ -698,7 +700,8 @@ class LocalAccumulatorIndex : public IRVisitor {
     auto tile = As<TileType>(var->GetType());
     if (!tile || tile->GetMemorySpace() != MemorySpace::Acc) return;
     auto memory = GetDefinedMemRef(tile);
-    if (!memory || !memory->base_) return;
+    // The ring spans iterations even when all of its selections are inside the loop.
+    if (!memory || !memory->base_ || memory->slot_count_ > 1 || memory->slot_index_) return;
     auto [entry, inserted] = uses_.try_emplace(memory->base_.get(), Use{region_, statement_});
     if (!inserted && entry->second.region != region_) entry->second.region = nullptr;
   }

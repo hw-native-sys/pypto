@@ -60,6 +60,12 @@ namespace pypto {
 namespace ir {
 namespace {
 
+bool HasSlotStorage(const ExprPtr& expr) {
+  const auto tile = As<TileType>(expr->GetType());
+  const auto memory = tile ? tile->memref_.value_or(nullptr) : nullptr;
+  return memory && (memory->slot_count_ > 1 || memory->slot_index_);
+}
+
 // Capability is decided before any Buffer-specific storage mutation. This is
 // deliberately narrower than the explicit low-level lowering API. No exception
 // is interpreted as an unsupported capability: malformed selected IR must fail.
@@ -418,15 +424,9 @@ class BufferKernelSupport : public IRVisitor {
     const bool view_operation = IsOp(call, "tile.slice") || IsOp(call, "tile.assemble") ||
                                 IsOp(call, "tile.reshape") || IsOp(call, "tile.reinterpret_view") ||
                                 IsOp(call, "tile.transpose_view") || IsOp(call, "tile.set_validshape");
-    if (view_operation) {
-      for (const auto& arg : call->args_) {
-        const auto tile = As<TileType>(arg->GetType());
-        const auto memory = tile ? tile->memref_.value_or(nullptr) : nullptr;
-        if (memory && (memory->slot_count_ > 1 || memory->slot_index_)) {
-          supported = false;
-          return;
-        }
-      }
+    if (view_operation && std::any_of(call->args_.begin(), call->args_.end(), HasSlotStorage)) {
+      supported = false;
+      return;
     }
     // Storage membership and diagnostic origins do not affect Buffer IR eligibility.
     // Selection must reject other metadata that the final lowering cannot carry.
@@ -486,7 +486,8 @@ class BufferKernelSupport : public IRVisitor {
       supported &= call->args_.empty() && call->kwargs_.empty();
     } else if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       supported &= backend::SupportsLogicalBufferIndexed(*indexed, call) &&
-                   (!indexed->scatter || indexed_.HasExclusiveZeroBase(call));
+                   (!indexed->scatter || indexed_.HasExclusiveZeroBase(call)) &&
+                   (!indexed->compare || !HasSlotStorage(call->args_[2]));
       for (const auto& arg : call->args_) supported &= !views_.IsWindow(arg);
     } else if (const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
       supported &= backend::SupportsLogicalBufferConversion(*conversion, call);

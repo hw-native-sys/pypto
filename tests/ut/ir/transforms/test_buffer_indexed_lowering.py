@@ -285,6 +285,41 @@ class CompareGather:
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
+def test_compare_gather_rotating_workspace(tmp_path, planner):
+    program = pl.parse_program("""
+@pl.program
+class RotatingScratch:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[24, 128], pl.FP32],
+               out: pl.Out[pl.Tensor[[24, 128], pl.INT32]],
+               counts_out: pl.Out[pl.Tensor[[3, 8], pl.INT32]]):
+        for i in pl.range(3):
+            source = pl.load(a, [i * 8, 0], [8, 128])
+            scratch: pl.Tile[[1, 8192], pl.UINT8, pl.MemRef("scratch", slots=2)[i % 2], pl.Mem.Vec] = (
+                pl.create_tile([1, 8192], dtype=pl.UINT8))
+            indices, counts = pl.tile.gather_compare(source, pl.const(1.0, pl.FP32), scratch,
+                                                     cmp_mode="gt", out_cols=128)
+            pl.store(indices, [i * 8, 0], out)
+            pl.store(counts, [i, 0], counts_out)
+""")
+    lowered = _lower(program, planner)
+    # PTOAS materializes private scratch before selection. The addressed
+    # planners keep the rotating workspace and its mask view on Tile IR.
+    expected = (
+        ir.FunctionIRStage.Buffer if planner == passes.MemoryPlanner.PTOAS else ir.FunctionIRStage.Functional
+    )
+    assert _kernel(lowered).ir_stage == expected
+    if planner == passes.MemoryPlanner.PTOAS:
+        assert "pto.tgather" in _native(lowered, tmp_path, planner)
+    else:
+        generator = codegen.PTOCodegen()
+        tile = _lower(program, planner, enabled=False)
+        assert generator.generate(lowered, emit_tile_addr=True, emit_source_loc=False) == generator.generate(
+            tile, emit_tile_addr=True, emit_source_loc=False
+        )
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("dtype,mode", [("FP32", "gt"), ("FP16", "eq"), ("INT32", "eq")])
 def test_compare_gather_default_two_results_and_complete_workspace(tmp_path, planner, dtype, mode):
     program = _lower(_compare_program(dtype, mode, scratch_bytes=8192), planner)
