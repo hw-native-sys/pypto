@@ -161,6 +161,23 @@ rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
+### Per-column FIXPIPE writeback (Ascend950) {#per-column-fixpipe-writeback}
+
+`pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
+store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
+writes a converted NZ Mat tile for reuse by Cube. Both accept
+`pre_relu=True` to apply ReLU to the accumulator before conversion.
+
+Load a row of packed INT64 or UINT64 channel parameter words into Mat and move
+it to `pl.Mem.Scaling` to obtain `scale`. The packed tile width must be a multiple
+of 16 with at least one valid word per valid Acc column. The 4 KiB FIXPIPE buffer
+is separate from the MX scale buffers and uses the PyPTO memory planner.
+
+A numeric `pre_quant` on `tile.store` selects one scale for all columns.
+The per-column store uses an ordinary overwrite with default store phase and cache policy.
+INT32 Acc converts to FP16, BF16, INT8 or UINT8. FP32 Acc additionally supports
+FP8E4M3FN and HF8, and can write FP32 when storing to GM.
+
 ### Row-wise integer dequantization (Ascend910 and Ascend950)
 
 | Operation | Inputs | Result |

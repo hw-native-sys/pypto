@@ -162,5 +162,26 @@ def test_absent_epilogue_emits_no_kwargs():
     _reparse(Prog)
 
 
+def test_channel_scale_roundtrip_as_keyword_operand():
+    """The scale is an SSA operand. Store's fourth positional slot belongs to shapes."""
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc],
+            scale: pl.Tile[[1, 64], pl.UINT64, pl.Mem.Scaling],
+            out: pl.Out[pl.Tensor[[32, 64], pl.FP16]],
+        ):
+            local = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)
+            out = pl.tile.store(acc, [0, 0], out, pre_quant=scale, pre_relu=True)
+            return out, local
+
+    text = ir.python_print(Prog, format=False)
+    assert text.count("pre_quant=scale") == 2
+    ir.assert_structural_equal(Prog, _reparse(Prog))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -370,6 +370,10 @@ void CheckMatmulTf32Mode(const std::vector<std::pair<std::string, std::any>>& kw
  */
 bool CubeWritebackSupportsDataType(DataType accumulator, DataType out);
 
+/// Return the packed scale operand of a vector FIXPIPE store/move. An ND
+/// partition tuple occupies the same store slot and is not a scale.
+[[nodiscard]] ExprPtr GetFixpipeScaleOperand(const CallPtr& call);
+
 /**
  * @brief Does an Acc -> Mat writeback of this shape go through the fix-pipe?
  *

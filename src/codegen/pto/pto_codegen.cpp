@@ -175,7 +175,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
       // YieldFixup may insert tile.move into the canonical branch storage;
       // it is not proof of an independent dense allocation. The other ops
       // update input 0 and keep that destination's physical pitch.
-      if (ir::IsOp(call, "tile.move") || ir::IsOp(call, "tile.set_validshape") ||
+      if ((ir::IsOp(call, "tile.move") && call->args_.size() == 1) || ir::IsOp(call, "tile.set_validshape") ||
           ir::IsOp(call, "tile.assemble")) {
         AddEdge(call->args_[0], op->var_);
         return;

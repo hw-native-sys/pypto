@@ -237,7 +237,7 @@ def store(
     *,
     atomic: AtomicType = AtomicType.None_,
     st_phase: STPhase = STPhase.Unspecified,
-    pre_quant: float | None = None,
+    pre_quant: float | Tile | None = None,
     pre_relu: bool = False,
     cache: CachePolicy | None = None,
 ) -> _TensorT:
@@ -274,7 +274,9 @@ def store(
             can do. Legal source/destination dtype pairs are backend-specific
             and rejected here rather than in the assembler. ``None`` (default)
             emits no scale; ``1.0`` is a real identity scale and still selects
-            the quantizing form.
+            the quantizing form. On A5, passing a contiguous ``[1, N]``
+            INT64/UINT64 tile in ``pl.Mem.Scaling`` selects packed per-column
+            parameters for a rank-2 ND store.
         pre_relu: Apply ReLU in the same writeback. It runs on the *accumulator*,
             **before** ``pre_quant`` — pto-isa spells it ``ReluPreMode`` — with
             the destination clamp last, so the pair reproduces
@@ -311,7 +313,7 @@ def store(
         normalized_shapes,
         atomic=int(atomic),
         st_phase=st_phase,
-        pre_quant=pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, Tile) else pre_quant,
         pre_relu=pre_relu,
         cache=None if cache is None else int(cache),
     )
@@ -513,6 +515,10 @@ def move(
     target_memory: MemorySpace,
     blayout: TileLayout | None = None,
     slayout: TileLayout | None = None,
+    *,
+    dtype: DataType | None = None,
+    pre_quant: Tile | None = None,
+    pre_relu: bool = False,
 ) -> Tile:
     """Move tile between memory levels.
 
@@ -524,15 +530,25 @@ def move(
             N is a positive multiple of 16. Both layouts are unboxed row-major with packed strides.
         blayout: Optional block layout for the destination tile
         slayout: Optional scatter layout for the destination tile
+        dtype: Destination element type for A5 per-column Acc-to-Mat writeback.
+        pre_quant: Packed INT64/UINT64 scale tile in ``pl.Mem.Scaling``. One
+            parameter word per column controls conversion to the NZ Mat result.
+        pre_relu: Apply ReLU to the accumulator before per-column conversion.
 
     Returns:
         Tile wrapping the move operation
     """
+    # DSL calls are validated at runtime as well as by the Python type checker.
+    if pre_quant is not None and not isinstance(pre_quant, Tile):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
     call_expr = _ir_ops.move(
         tile.unwrap(),
         target_memory,
         blayout=blayout,
         slayout=slayout,
+        dtype=dtype,
+        pre_quant=None if pre_quant is None else pre_quant.unwrap(),
+        pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)
 
