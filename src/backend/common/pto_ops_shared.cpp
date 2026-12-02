@@ -143,9 +143,9 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
     return codegen.GetOrEmitConstant(codegen::EncodeFixpipePreQuant(*constant, dst_dtype), DataType::INT64);
   }
   const auto type = ir::As<ir::ScalarType>(operand->GetType());
-  CHECK_SPAN(type && (type->dtype_ == DataType::FP32 || type->dtype_ == DataType::INT64 ||
-                      type->dtype_ == DataType::UINT64),
-             operand->span_)
+  INTERNAL_CHECK_SPAN(type && (type->dtype_ == DataType::FP32 || type->dtype_ == DataType::INT64 ||
+                               type->dtype_ == DataType::UINT64),
+                      operand->span_)
       << "FIXPIPE scalar operand must be an FP32 multiplier or an INT64/UINT64 control word";
   auto value = codegen.GetExprAsCode(operand);
   if (type->dtype_ == DataType::INT64) return value;
