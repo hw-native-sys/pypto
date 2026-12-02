@@ -12,6 +12,7 @@
 from pathlib import Path
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import backend, codegen, ir
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -198,6 +199,28 @@ def test_tensor_row_quant_lowers_to_existing_instructions():
     assert "!pto.partition_tensor_view<16x47xf32>" in mlir
     assert "!pto.partition_tensor_view<16x47xi8>" in mlir
     assert "!pto.partition_tensor_view<16x47xui8>" in mlir
+
+
+def test_tensor_row_quant_lowers_distributed_window_operands():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            src: pld.DistributedTensor[[5, 64], pl.FP32],
+            scale: pld.DistributedTensor[[5, 1], pl.FP32],
+            offset: pld.DistributedTensor[[5, 1], pl.FP32],
+        ) -> pl.Tensor[[5, 64], pl.FP32]:
+            codes = pl.quant(src, scale)
+            return pl.dequant(codes, scale, offset)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    assert "pto.tquant ins(" in mlir
+    assert "pto.tdequant ins(" in mlir
+    assert "!pto.partition_tensor_view<5x1xf32>" in mlir
 
 
 def test_tensor_row_quant_preserves_valid_region_and_checks_parameters():
