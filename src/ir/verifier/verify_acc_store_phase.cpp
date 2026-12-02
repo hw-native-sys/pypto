@@ -155,9 +155,9 @@ class AccStorePhaseVisitor : public IRVisitor {
     if (!op) return;
     ScanExpr(op->condition_);
     BreakRegion("before entering an if statement");
-    AnalyzeIsolatedRegion(op->then_body_->stmts_, "before leaving an if branch");
+    AnalyzeIsolatedRegion(op->then_body_, "before leaving an if branch");
     if (op->HasElse()) {
-      AnalyzeIsolatedRegion(op->else_body_->stmts_, "before leaving an else branch");
+      AnalyzeIsolatedRegion(op->else_body_, "before leaving an else branch");
     }
     for (const auto& var : op->return_vars_) {
       if (var) var_tokens_.erase(var.get());
@@ -173,7 +173,7 @@ class AccStorePhaseVisitor : public IRVisitor {
       if (iter_arg) ScanExpr(iter_arg->initValue_);
     }
     BreakRegion("before entering a loop");
-    AnalyzeIsolatedRegion(op->body_->stmts_, "before completing a loop iteration");
+    AnalyzeIsolatedRegion(op->body_, "before completing a loop iteration");
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) var_tokens_.erase(iter_arg.get());
     }
@@ -189,7 +189,7 @@ class AccStorePhaseVisitor : public IRVisitor {
       if (iter_arg) ScanExpr(iter_arg->initValue_);
     }
     BreakRegion("before entering a while loop");
-    AnalyzeIsolatedRegion(op->body_->stmts_, "before completing a while-loop iteration");
+    AnalyzeIsolatedRegion(op->body_, "before completing a while-loop iteration");
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) var_tokens_.erase(iter_arg.get());
     }
@@ -210,11 +210,11 @@ class AccStorePhaseVisitor : public IRVisitor {
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override { AnalyzeScope(op); }
 
   void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    if (!op) return;
     VisitStmt(op->stmts_);
     if (op->yield_values_.empty()) return;
-    if (op) {
-      for (const auto& value : op->yield_values_) ScanExpr(value);
-    }
+    // Yield operands execute in the current region and may consume its final producer.
+    for (const auto& value : op->yield_values_) ScanExpr(value);
     FlushPending("before yielding from a control-flow region");
   }
 
@@ -430,11 +430,24 @@ class AccStorePhaseVisitor : public IRVisitor {
   }
 
   void AnalyzeIsolatedRegion(const StmtPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitStmt(body);
+    });
+  }
+
+  void AnalyzeIsolatedRegion(const ControlFlowBodyPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitControlFlowBody(body);
+    });
+  }
+
+  template <typename VisitBody>
+  void WithIsolatedPending(const std::string& exit_description, const VisitBody& visit_body) {
     auto outer_pending = std::move(pending_);
     auto outer_storage = std::move(pending_storage_);
     pending_.clear();
     pending_storage_.clear();
-    if (body) VisitStmt(body);
+    visit_body();
     FlushPending(exit_description);
     pending_ = std::move(outer_pending);
     pending_storage_ = std::move(outer_storage);

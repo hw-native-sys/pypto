@@ -184,6 +184,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -1543,10 +1544,8 @@ class CanonicalizeMutator : public IRMutator {
     }
     if (extracts.empty()) return yield;
 
-    auto stmts = yield->stmts_->stmts_;
-    stmts.insert(stmts.end(), extracts.begin(), extracts.end());
-    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(new_values), yield->span_,
-                                             yield->yield_span_);
+    // A deferred Vec copy feeding a yield still belongs to the trailing split region.
+    return transform_utils::AppendInTrailingScope(yield->WithYieldValues(std::move(new_values)), extracts);
   }
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override { return MaterializeLoopInitsAndVisit(op); }

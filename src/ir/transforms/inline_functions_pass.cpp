@@ -989,10 +989,9 @@ class InlineCallsMutator : public IRMutator {
     auto values = body->yield_values_;
     for (auto& value : values) value = hoister.Hoist(value);
     if (pending.empty()) return IRMutator::VisitControlFlowBody(body);
-    auto stmts = body->stmts_->stmts_;
-    stmts.insert(stmts.end(), pending.begin(), pending.end());
+    // Hoisted calls can reference scope-local arguments or expand into split-AIV work.
     return IRMutator::VisitControlFlowBody(
-        body->WithStmts(std::move(stmts))->WithYieldValues(std::move(values)));
+        transform_utils::AppendInTrailingScope(body->WithYieldValues(std::move(values)), pending));
   }
 
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {

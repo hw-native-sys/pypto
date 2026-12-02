@@ -3058,6 +3058,70 @@ class TestInlineFunctionsNestedCallSites:
     the parser produces from ordinary DSL.
     """
 
+    def test_yield_call_stays_inside_runtime_scope(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def bump(self, idx: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                bumped = idx + 2
+                return bumped
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        result = pl.yield_(self.bump(idx))
+                else:
+                    result = pl.yield_(n)
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        bumped = idx + 2
+                        t_arg = bumped
+                        result = pl.yield_(t_arg)
+                else:
+                    result = pl.yield_(n)
+                return result
+
+        # The inlined addition reads idx, which is local to the runtime scope.
+        ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
+
+    def test_yield_call_stays_inside_split_aiv_scope(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Inline)
+            def scale(
+                self, a: pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec]
+            ) -> pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec]:
+                scaled = pl.tile.muls(a, 2.0)
+                return scaled
+
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self, a: pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec], cond: pl.Scalar[pl.BOOL]
+            ) -> pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec]:
+                pl.func_attr({"split_aiv": True})
+                if cond:
+                    for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        local = pl.tile.muls(a, 3.0)
+                    result = pl.yield_(self.scale(local))
+                else:
+                    result = pl.yield_(a)
+                return result
+
+        # AivSplitValid rejects the expanded vector op if it escapes the region.
+        after = passes.inline_functions()(Before)
+        props = core_passes.IRPropertySet()
+        props.insert(core_passes.IRProperty.AivSplitValid)
+        assert [d.message for d in core_passes.PropertyVerifierRegistry.verify(props, after)] == []
+
     def test_nested_in_call_argument(self):
         """`arr[i] = helper(x)` desugars to `array.update_element(arr, i, helper(x))`."""
 
