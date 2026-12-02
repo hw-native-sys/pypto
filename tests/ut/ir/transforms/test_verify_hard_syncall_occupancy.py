@@ -21,7 +21,7 @@ Either gap deadlocks on device (507018). The ``HardSyncallOccupancy`` verifier
 (produced by ``ExpandMixedKernel``, in ``GetVerifiedProperties()``) rejects both
 at compile time.
 
-Tests drive the full Default pipeline on Ascend910 (48 VECTOR / 24 CUBE cores).
+Tests drive the Default pipeline on Ascend910 (48 VECTOR / 24 CUBE) and Ascend950 (72 VECTOR / 36 CUBE).
 """
 
 import pypto
@@ -34,10 +34,10 @@ from pypto.pypto_core import passes
 TR = TC = 128
 
 
-def _run(program_cls) -> None:
-    """Compile a program through the Default pipeline on Ascend910."""
+def _run(program_cls, backend_type=backend.BackendType.Ascend910) -> None:
+    """Compile a program through the target backend's Default pipeline."""
     backend.reset_for_testing()
-    backend.set_backend_type(backend.BackendType.Ascend910)
+    backend.set_backend_type(backend_type)
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     pm.run_passes(program_cls)
 
@@ -578,86 +578,45 @@ def _aiv_wrong_query_program():
     return Prog
 
 
-def _mixed_query_program():
-    """Mixed kernel sized by available_cluster_count() — one block per core-group."""
-    M = K = NN = 64
+def _mixed_query_program(width: str, *, barrier: str = "MIX"):
+    """One mixed-kernel block occupies a cluster, including its AIV participants."""
+    return pl.parse(f"""
+import pypto.language as pl
 
-    @pl.program
-    class Prog:
-        @pl.function(type=pl.FunctionType.InCore)
-        def mixed(
-            self,
-            a: pl.Tensor[[M, K], pl.FP16],
-            b: pl.Tensor[[K, NN], pl.FP16],
-            bias: pl.Tensor[[M, NN], pl.FP32],
-            out: pl.Out[pl.Tensor[[M, NN], pl.FP32]],
-        ) -> pl.Tensor[[M, NN], pl.FP32]:
-            ta = pl.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)
-            tb = pl.load(b, [0, 0], [K, NN], target_memory=pl.Mem.Mat)
-            tal = pl.move(ta, target_memory=pl.Mem.Left)
-            tbl = pl.move(tb, target_memory=pl.Mem.Right)
-            tc = pl.matmul(tal, tbl)
-            tcv = pl.move(tc, target_memory=pl.Mem.Vec)
-            tbias = pl.load(bias, [0, 0], [M, NN])
-            tsum = pl.add(tcv, tbias)
-            pl.system.syncall(core_type=pl.KernelType.MIX)  # HARD mix barrier
-            out = pl.store(tsum, [0, 0], out)
-            return out
+@pl.program
+class Prog:
+    @pl.function(type=pl.FunctionType.InCore)
+    def mixed(
+        self,
+        a: pl.Tensor[[64, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        bias: pl.Tensor[[64, 64], pl.FP32],
+        out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        ta = pl.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        tb = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        tal = pl.move(ta, target_memory=pl.Mem.Left)
+        tbl = pl.move(tb, target_memory=pl.Mem.Right)
+        tc = pl.matmul(tal, tbl)
+        tcv = pl.move(tc, target_memory=pl.Mem.Vec)
+        tbias = pl.load(bias, [0, 0], [64, 64])
+        tsum = pl.add(tcv, tbias)
+        pl.system.syncall(core_type=pl.KernelType.{barrier})
+        out = pl.store(tsum, [0, 0], out)
+        return out
 
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def orchestrator(
-            self,
-            a: pl.Tensor[[M, K], pl.FP16],
-            b: pl.Tensor[[K, NN], pl.FP16],
-            bias: pl.Tensor[[M, NN], pl.FP32],
-            out: pl.Out[pl.Tensor[[M, NN], pl.FP32]],
-        ) -> pl.Tensor[[M, NN], pl.FP32]:
-            with pl.spmd(pl.system.available_cluster_count(), sync_start=True):
-                out = self.mixed(a, b, bias, out)
-            return out
-
-    return Prog
-
-
-def _mixed_wrong_query_program():
-    """Mixed kernel sized by the AIV count — fills AIVs, not the 24 core-groups."""
-    M = K = NN = 64
-
-    @pl.program
-    class Prog:
-        @pl.function(type=pl.FunctionType.InCore)
-        def mixed(
-            self,
-            a: pl.Tensor[[M, K], pl.FP16],
-            b: pl.Tensor[[K, NN], pl.FP16],
-            bias: pl.Tensor[[M, NN], pl.FP32],
-            out: pl.Out[pl.Tensor[[M, NN], pl.FP32]],
-        ) -> pl.Tensor[[M, NN], pl.FP32]:
-            ta = pl.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)
-            tb = pl.load(b, [0, 0], [K, NN], target_memory=pl.Mem.Mat)
-            tal = pl.move(ta, target_memory=pl.Mem.Left)
-            tbl = pl.move(tb, target_memory=pl.Mem.Right)
-            tc = pl.matmul(tal, tbl)
-            tcv = pl.move(tc, target_memory=pl.Mem.Vec)
-            tbias = pl.load(bias, [0, 0], [M, NN])
-            tsum = pl.add(tcv, tbias)
-            pl.system.syncall(core_type=pl.KernelType.MIX)  # HARD mix barrier
-            out = pl.store(tsum, [0, 0], out)
-            return out
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def orchestrator(
-            self,
-            a: pl.Tensor[[M, K], pl.FP16],
-            b: pl.Tensor[[K, NN], pl.FP16],
-            bias: pl.Tensor[[M, NN], pl.FP32],
-            out: pl.Out[pl.Tensor[[M, NN], pl.FP32]],
-        ) -> pl.Tensor[[M, NN], pl.FP32]:
-            with pl.spmd(pl.system.available_aiv_count(), sync_start=True):
-                out = self.mixed(a, b, bias, out)
-            return out
-
-    return Prog
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(
+        self,
+        a: pl.Tensor[[64, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        bias: pl.Tensor[[64, 64], pl.FP32],
+        out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        with pl.spmd({width}, sync_start=True):
+            out = self.mixed(a, b, bias, out)
+        return out
+""")
 
 
 def _legacy_function_attr_program(dispatch_spec: str):
@@ -794,6 +753,7 @@ class TestHardSyncallOccupancy:
         [
             ("pl.cast(pl.system.available_aiv_count(), pl.INT32)", True),
             ("pl.cast(pl.system.available_aiv_count(), pl.INT64)", True),
+            ("pl.min(48, pl.system.available_aiv_count())", True),
             ("pl.min(20, pl.system.available_aiv_count())", False),
         ],
     )
@@ -849,12 +809,42 @@ class Cohort:
 
     def test_mixed_query_width_accepted(self):
         """A mixed launch sized by available_cluster_count() fills every core-group."""
-        _run(_mixed_query_program())
+        _run(_mixed_query_program("pl.system.available_cluster_count()"))
 
     def test_mixed_launch_with_aiv_query_rejected(self):
         """available_aiv_count() sizes a mixed launch to the AIV count — rejected."""
         with pytest.raises(pypto.Error, match=r"available_aiv_count\(\).*available_cluster_count\(\)"):
-            _run(_mixed_wrong_query_program())
+            _run(_mixed_query_program("pl.system.available_aiv_count()"))
+
+    @pytest.mark.parametrize(
+        "width",
+        [
+            "pl.system.available_cluster_count()",
+            "pl.min(36, pl.system.available_cluster_count())",
+            "pl.max(1, pl.system.available_cluster_count())",
+        ],
+    )
+    def test_a5_mixed_aiv_barrier_accepts_full_cluster_width(self, width):
+        _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
+
+    def test_a5_mixed_aiv_barrier_rejects_cluster_cap_below_target_maximum(self):
+        width = "pl.min(32, pl.system.available_cluster_count())"
+        with pytest.raises(pypto.Error, match=r"capped at 32.*target supports up to 36 clusters"):
+            _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
+
+    def test_a5_mixed_aiv_barrier_rejects_lower_bound_above_one(self):
+        width = "pl.max(32, pl.system.available_cluster_count())"
+        with pytest.raises(pypto.Error, match="does not guarantee full occupancy"):
+            _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
+
+    def test_ascend910_mixed_aiv_barrier_accepts_cap_above_target_maximum(self):
+        width = "pl.min(32, pl.system.available_cluster_count())"
+        _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend910)
+
+    def test_a5_mixed_aiv_barrier_rejects_width_equal_to_aiv_count(self):
+        width = "pl.min(72, pl.system.available_aiv_count())"
+        with pytest.raises(pypto.Error, match=r"available_aiv_count\(\).*available_cluster_count\(\)"):
+            _run(_mixed_query_program(width, barrier="AIV"), backend.BackendType.Ascend950)
 
     def test_legacy_function_attr_is_used_when_dispatch_has_no_spec(self):
         """A Function-level core_num still governs a dispatch that carries none."""

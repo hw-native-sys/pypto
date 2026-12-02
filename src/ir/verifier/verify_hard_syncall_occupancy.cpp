@@ -91,7 +91,6 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/spmd_launch_utils.h"
-#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -112,7 +111,8 @@ enum class LaunchWidthKind { Const, ClusterCount, AivCount, ResourceExpression, 
 
 struct LaunchWidth {
   LaunchWidthKind kind = LaunchWidthKind::Unknown;
-  int64_t value = 0;  ///< Block count; only meaningful when kind == Const.
+  int64_t value = 0;                                  ///< Block count; only meaningful when kind == Const.
+  std::optional<int64_t> upper_bound = std::nullopt;  ///< For a computed width.
 };
 
 // The query op that resolves to a core type's own count, as DSL spelling.
@@ -130,25 +130,6 @@ LaunchWidthKind QueryKindOf(const CallPtr& call) {
   if (IsOp(call, "system.available_cluster_count")) return LaunchWidthKind::ClusterCount;
   if (IsOp(call, "system.available_aiv_count")) return LaunchWidthKind::AivCount;
   return LaunchWidthKind::Unknown;
-}
-
-// Integer casts that preserve every input value preserve the cohort query.
-LaunchWidthKind QueryKindOfWidth(ExprPtr width) {
-  while (auto cast = As<Cast>(width)) {
-    const auto source = As<ScalarType>(cast->operand_->GetType());
-    const auto target = As<ScalarType>(cast->GetType());
-    if (!source || !target) return LaunchWidthKind::Unknown;
-    const auto from = source->dtype_;
-    const auto to = target->dtype_;
-    const bool from_int = from.IsInt() || from == DataType::INDEX;
-    const bool to_int = to.IsInt() || to == DataType::INDEX;
-    if (!from_int || !to_int || to.GetBit() < from.GetBit()) return LaunchWidthKind::Unknown;
-    if (from.IsUnsignedInt() != to.IsUnsignedInt() && (to.IsUnsignedInt() || to.GetBit() == from.GetBit())) {
-      return LaunchWidthKind::Unknown;
-    }
-    width = cast->operand_;
-  }
-  return QueryKindOf(As<Call>(width));
 }
 
 // Program-wide map from an SSA Var to the launch-shape query that defines it.
@@ -224,9 +205,16 @@ std::optional<std::string> OccupancyGateMessage(const LaunchWidth& width, Launch
                                                 int64_t required, bool sync_start, const std::string& detail,
                                                 const std::string& requirement) {
   if (width.kind == LaunchWidthKind::ResourceExpression) {
-    return "hard pl.system.syncall" + detail + " requires the SPMD launch to " + requirement +
-           "; a computed resource width does not guarantee full occupancy. Use " + QueryName(matching_query) +
-           " or a soft barrier.";
+    const std::string units = matching_query == LaunchWidthKind::AivCount ? "AIV cores" : "clusters";
+    std::string message = "hard pl.system.syncall" + detail + " requires all available " + units + ". ";
+    if (width.upper_bound && *width.upper_bound < required) {
+      message += "The launch is capped at " + std::to_string(*width.upper_bound) + ", but the target";
+    } else {
+      message += "The target";
+    }
+    return message + " supports up to " + std::to_string(required) + " " + units +
+           "; this computed launch width does not guarantee full occupancy. Use " +
+           QueryName(matching_query) + " or a soft barrier.";
   }
   if (width.kind == LaunchWidthKind::Const) {
     if (width.value != required) return OccupancyMessage(detail, width.value, requirement);
@@ -289,11 +277,15 @@ class HardSyncallOccupancyVerifierImpl : public PropertyVerifier {
         bool too_large = false;
         auto closed = widths.Resolve(site.core_num, site.caller, site.launch_wrapper, &too_large);
         if (closed || too_large) {
-          width.kind = QueryKindOfWidth(closed);
-          if (width.kind == LaunchWidthKind::Unknown) {
-            auto constant = closed ? arith::TryEvaluateIntConstant(closed) : std::nullopt;
-            width = constant ? LaunchWidth{LaunchWidthKind::Const, *constant}
-                             : LaunchWidth{LaunchWidthKind::ResourceExpression, 0};
+          const auto range = graph_replay::GetSafeWidthRange(closed);
+          if (range && range->full_count) {
+            width.kind = *range->full_count == CoreType::VECTOR ? LaunchWidthKind::AivCount
+                                                                : LaunchWidthKind::ClusterCount;
+          } else if (const auto constant = closed ? arith::TryEvaluateIntConstant(closed) : std::nullopt) {
+            width = {LaunchWidthKind::Const, *constant};
+          } else {
+            width.kind = LaunchWidthKind::ResourceExpression;
+            if (range) width.upper_bound = range->max;
           }
         }
       }

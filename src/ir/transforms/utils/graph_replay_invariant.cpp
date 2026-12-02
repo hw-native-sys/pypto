@@ -110,11 +110,6 @@ namespace {
 constexpr size_t kMaxExpandedWidthNodes = 4096;
 constexpr size_t kOversizedWidth = kMaxExpandedWidthNodes + 1;
 
-struct WidthRange {
-  int64_t min;
-  int64_t max;
-};
-
 template <typename Evaluate>
 std::optional<WidthRange> RangeFromCorners(WidthRange a, WidthRange b, Evaluate evaluate) {
   WidthRange result{std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
@@ -132,9 +127,17 @@ std::optional<WidthRange> RangeFromCorners(WidthRange a, WidthRange b, Evaluate 
 std::optional<WidthRange> GetBinaryWidthRange(ObjectKind kind, WidthRange a, WidthRange b) {
   switch (kind) {
     case ObjectKind::Min:
-      return WidthRange{std::min(a.min, b.min), std::min(a.max, b.max)};
-    case ObjectKind::Max:
+    case ObjectKind::Max: {
+      const bool is_min = kind == ObjectKind::Min;
+      // Non-overlapping intervals prove which operand is selected on every run.
+      // Equal query identities also prove the result when their intervals overlap.
+      if (a.full_count && (a.full_count == b.full_count || (is_min ? a.max <= b.min : a.min >= b.max))) {
+        return a;
+      }
+      if (b.full_count && (is_min ? b.max <= a.min : b.min >= a.max)) return b;
+      if (is_min) return WidthRange{std::min(a.min, b.min), std::min(a.max, b.max)};
       return WidthRange{std::max(a.min, b.min), std::max(a.max, b.max)};
+    }
     case ObjectKind::Add:
       if (arith::AddWouldOverflow(a.min, b.min) || arith::AddWouldOverflow(a.max, b.max)) return std::nullopt;
       return WidthRange{a.min + b.min, a.max + b.max};
@@ -159,7 +162,10 @@ std::optional<WidthRange> GetBinaryWidthRange(ObjectKind kind, WidthRange a, Wid
   }
 }
 
+}  // namespace
+
 std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+  if (!expr) return std::nullopt;
   const auto scalar = As<ScalarType>(expr->GetType());
   if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return std::nullopt;
   std::optional<WidthRange> range;
@@ -167,16 +173,25 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     range = WidthRange{value->value_, value->value_};
   } else if (auto query = As<Call>(expr); IsResourceCountQuery(query)) {
     int64_t max = std::numeric_limits<int32_t>::max();
+    const auto core = IsOp(query, "system.available_aiv_count") ? CoreType::VECTOR : CoreType::CUBE;
     if (backend::BackendConfig::IsConfigured()) {
-      const auto core = IsOp(query, "system.available_aiv_count") ? CoreType::VECTOR : CoreType::CUBE;
       const auto count = backend::GetBackend()->GetCoreCount(core);
       if (count > 0) max = count;
     }
-    range = WidthRange{1, max};
+    range = WidthRange{1, max, core};
   } else if (auto binary = As<BinaryExpr>(expr)) {
     auto left = GetSafeWidthRange(binary->left_);
     auto right = GetSafeWidthRange(binary->right_);
-    if (left && right) range = GetBinaryWidthRange(expr->GetKind(), *left, *right);
+    if (!left || !right) return std::nullopt;
+    // Host codegen emits std::min<T>/std::max<T>, converting both operands to T
+    // before comparing. A conversion that changes either operand invalidates the proof.
+    if (As<Min>(expr) || As<Max>(expr)) {
+      if (!arith::detail::ConstIntFitsDtype(std::min(left->min, right->min), scalar->dtype_) ||
+          !arith::detail::ConstIntFitsDtype(std::max(left->max, right->max), scalar->dtype_)) {
+        return std::nullopt;
+      }
+    }
+    range = GetBinaryWidthRange(expr->GetKind(), *left, *right);
   } else if (auto cast = As<Cast>(expr)) {
     range = GetSafeWidthRange(cast->operand_);
   } else if (auto neg = As<Neg>(expr)) {
@@ -192,10 +207,7 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
   return range;
 }
 
-}  // namespace
-
 bool IsSafePositiveLaunchWidth(const ExprPtr& width) {
-  if (!width) return false;
   auto range = GetSafeWidthRange(width);
   return range && range->min > 0 && range->max <= std::numeric_limits<int32_t>::max();
 }

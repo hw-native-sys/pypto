@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_UTILS_GRAPH_REPLAY_INVARIANT_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +21,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/type.h"
@@ -41,6 +43,16 @@ namespace graph_replay {
 /// Resource-cohort queries read fixed orchestration state throughout one run.
 /// Each later run records its own Graph Definition and queries its own cohort.
 [[nodiscard]] bool IsResourceCountQuery(const CallPtr& call);
+
+/// Bounds for a closed width that can be evaluated without trapping or overflow.
+struct WidthRange {
+  int64_t min;
+  int64_t max;
+  /// When proven, the expression equals this core type's available count on every run.
+  std::optional<CoreType> full_count = std::nullopt;
+};
+
+[[nodiscard]] std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr);
 
 /// Verify that a closed width can be evaluated outside any Graph branch and
 /// yields a positive block count for all supported run-local resource counts.
