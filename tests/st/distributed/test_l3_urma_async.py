@@ -1870,10 +1870,12 @@ class TestL3UrmaAsyncChunking:
             )
 
 
-def _build_local_async(is_put: bool, *, scatter: bool = False):
-    """Use ordinary endpoints for contiguous transfers and two rows of one window for Scatter."""
-    window_rows = 2 if scatter else 1
-    readback_row = 1 if scatter else 0
+def _build_local_async(case: str):
+    """Exchange peer data using ordinary GM or a second row of the registered window."""
+    registered_dst = case == "scatter_get_registered_dst"
+    scatter_into_scratch = case == "scatter_get_plain_dst"
+    window_rows = 2 if registered_dst else 1
+    readback_row = window_rows - 1
 
     @pl.jit.incore
     def fill(
@@ -1910,16 +1912,22 @@ def _build_local_async(is_put: bool, *, scatter: bool = False):
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-        peer = 1 - pld.rank(pld.get_comm_ctx(data))
-        # scratch is a normal device allocation, never a communication-window view.
-        return pld.tensor.get_async(scratch, peer, data)
+        ctx = pld.get_comm_ctx(data)
+        peer = 1 - pld.rank(ctx)
+        if scatter_into_scratch:
+            session = pld.system.make_session(ctx)
+            after, event = pld.tile.get_async(scratch, peer, data, session)
+            pld.system.defer_wait_event(event, session)
+            return after
+        else:
+            return pld.tensor.get_async(scratch, peer, data)
 
     @pl.jit.incore
     def scatter_get_local(
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
-        # The ISA checks both payload ranges against this session's domain.
+        # Read the peer's first row into the local window's second row.
         ctx = pld.get_comm_ctx(data)
         session = pld.system.make_session(ctx)
         src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
@@ -1981,7 +1989,7 @@ def _build_local_async(is_put: bool, *, scatter: bool = False):
         done_signal = rendezvous(transferred, done)
         return readback(transferred, done_signal, out)
 
-    chip_orch = chip_scatter_get if scatter else (chip_put if is_put else chip_get)
+    chip_orch = chip_scatter_get if registered_dst else (chip_put if case == "put_plain_src" else chip_get)
 
     @pl.jit.host
     def host_orch(
@@ -2004,18 +2012,16 @@ def _build_local_async(is_put: bool, *, scatter: bool = False):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 @pytest.mark.parametrize(
-    ("is_put", "scatter"),
-    [(True, False), (False, False), (False, True)],
-    ids=["put_plain_src", "get_plain_dst", "scatter_get_registered_dst"],
+    "case", ["put_plain_src", "get_plain_dst", "scatter_get_registered_dst", "scatter_get_plain_dst"]
 )
-def test_plain_local_async_endpoint(test_config, device_ids, is_put, scatter):
+def test_plain_local_async_endpoint(test_config, device_ids, case):
     """The consumer reads the peer data after the transfer task completes."""
     if len(device_ids) < 2:
         pytest.skip("Async transfer needs two devices")
     inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
     scratch = torch.full_like(inputs, -17)
     outputs = torch.zeros_like(inputs)
-    compiled = _build_local_async(is_put, scatter=scatter).compile(
+    compiled = _build_local_async(case).compile(
         inputs,
         scratch,
         outputs,
@@ -2030,7 +2036,7 @@ def test_plain_local_async_endpoint(test_config, device_ids, is_put, scatter):
         outputs.zero_()
         compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
         assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: local endpoint mismatch"
-        if not is_put and not scatter:
+        if case in ("get_plain_dst", "scatter_get_plain_dst"):
             assert torch.equal(scratch, inputs.flip(0)), f"round {round_index}: GET destination mismatch"
 
 
