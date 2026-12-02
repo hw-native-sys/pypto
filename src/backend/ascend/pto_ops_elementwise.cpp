@@ -530,10 +530,15 @@ bool SupportsAscendOrderingCompare(AscendPtoTarget target, const DataType& dtype
 }
 
 static OpSupportResult CheckCompareSupport(AscendPtoTarget target, const CallPtr& call) {
-  const int mode = call->GetKwarg<int>("cmp_type", 0);
-  const auto src =
-      !call->args_.empty() && call->args_[0] ? As<ir::TileType>(call->args_[0]->GetType()) : nullptr;
+  if (!call->HasKwarg("cmp_type")) {
+    return {OpSupportStatus::Unknown, "comparison requires cmp_type"};
+  }
+  if (call->args_.empty() || !call->args_[0]) {
+    return {OpSupportStatus::Unknown, "comparison requires a source tile"};
+  }
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
   if (!src) return {OpSupportStatus::Unknown, "comparison requires a source tile"};
+  const int mode = call->GetKwarg<int>("cmp_type");
   if (mode >= 2 && mode <= 5 && !SupportsAscendOrderingCompare(target, src->dtype_)) {
     const std::string name = ir::IsOp(call, "tile.cmp") ? "pto.tcmp" : "pto.tcmps";
     return {OpSupportStatus::Unsupported,

@@ -1854,11 +1854,16 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             return {OpSupportStatus::Unsupported,
                     "tile.move with a FIXPIPE scale tile requires A5 Scaling memory"};
           }
-          const auto src =
-              !call->args_.empty() && call->args_[0] ? As<ir::TileType>(call->args_[0]->GetType()) : nullptr;
+          if (call->args_.empty() || !call->args_[0]) {
+            return {OpSupportStatus::Unknown, "tile.move requires source and result tile types"};
+          }
+          const auto src = As<ir::TileType>(call->args_[0]->GetType());
           const auto dst = As<ir::TileType>(call->GetType());
           if (!src || !dst) {
             return {OpSupportStatus::Unknown, "tile.move requires source and result tile types"};
+          }
+          if (!src->GetMemorySpace() || !dst->GetMemorySpace()) {
+            return {OpSupportStatus::Unknown, "tile.move requires resolved tile memory spaces"};
           }
           if (src->GetMemorySpace() == ir::MemorySpace::Mat &&
               dst->GetMemorySpace() == ir::MemorySpace::Bias &&

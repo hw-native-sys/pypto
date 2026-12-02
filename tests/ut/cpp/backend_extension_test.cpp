@@ -345,6 +345,16 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
     assert(l0.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
     assert(handler.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
   }
+  const auto unresolved_src = std::make_shared<ir::Var>(
+      "src", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::BF16),
+      ir::Span::unknown());
+  const auto unresolved_dst = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::FP32);
+  const auto unresolved_move =
+      backend.CheckOpSupport(Call("tile.move", {unresolved_src}, {}, unresolved_dst));
+  assert(unresolved_move.status == b::OpSupportStatus::Unknown && !unresolved_move.reason.empty());
+  const auto unresolved_src_only = backend.CheckOpSupport(
+      Call("tile.move", {unresolved_src}, {}, Tile(DataType::FP32, MemorySpace::Bias)->GetType()));
+  assert(unresolved_src_only.status == b::OpSupportStatus::Unknown && !unresolved_src_only.reason.empty());
 }
 
 void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
@@ -375,6 +385,10 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
     ExpectSupport(backend, Call("tile.cmp", {src, src}, {{"cmp_type", mode}}), mode < 2 || !is_910);
     ExpectSupport(backend, Call("tile.cmps", {src, scalar}, {{"cmp_type", mode}}), mode < 2 || !is_910);
   }
+  const auto missing_cmp_type = backend.CheckOpSupport(Call("tile.cmp", {src, src}));
+  assert(missing_cmp_type.status == b::OpSupportStatus::Unknown && !missing_cmp_type.reason.empty());
+  const auto missing_cmps_type = backend.CheckOpSupport(Call("tile.cmps", {src, scalar}));
+  assert(missing_cmps_type.status == b::OpSupportStatus::Unknown && !missing_cmps_type.reason.empty());
   assert(handler.SupportsOrderingCompareDataType(DataType::INT32) == !is_910);
   auto prelu = backend.GetOpAliasRule(Call("tile.prelu", {src, src, src}));
   if (is_910) {

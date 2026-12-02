@@ -1464,9 +1464,10 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
           if (call->GetKwarg<int>("atomic", 0) != static_cast<int>(ir::AtomicType::kAdd)) {
             return {OpSupportStatus::Supported, ""};
           }
-          const auto dst = call->args_.size() > 1 && call->args_[1]
-                               ? ir::AsTensorTypeLike(call->args_[1]->GetType())
-                               : nullptr;
+          if (call->args_.size() <= 1 || !call->args_[1]) {
+            return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
+          }
+          const auto dst = ir::AsTensorTypeLike(call->args_[1]->GetType());
           if (!dst) return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
           if (dst->dtype_ == DataType::BF16 && !SupportsAscendBf16AtomicAdd(target)) {
             return {OpSupportStatus::Unsupported,

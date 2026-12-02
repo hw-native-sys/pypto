@@ -83,6 +83,18 @@ def test_name_and_call_support(target_type):
     assert not unknown.supported
     assert unknown.reason
 
+    missing_cmp_type = target.check_op_support(ir.Call(ir.get_op("tile.cmp"), [src, src], {}, src.type, span))
+    assert missing_cmp_type.status == status.Unknown
+    assert not missing_cmp_type.supported
+    assert missing_cmp_type.reason
+
+    bf16_src = ir.Var("bf16_src", ir.TileType([16, 32], DataType.BF16), span)
+    fp32_dst = ir.TileType([16, 32], DataType.FP32)
+    unresolved_move = target.check_op_support(ir.Call(ir.get_op("tile.move"), [bf16_src], {}, fp32_dst, span))
+    assert unresolved_move.status == status.Unknown
+    assert not unresolved_move.supported
+    assert unresolved_move.reason
+
 
 @pytest.mark.parametrize("block_op", ["tile.get_block_idx", "buffer.get_block_num"])
 @pytest.mark.parametrize("lane_op", ["tile.get_subblock_idx", "buffer.get_subblock_idx"])
