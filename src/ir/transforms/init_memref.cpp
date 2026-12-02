@@ -33,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -698,10 +699,11 @@ class DeclaredAllocCollector : public IRVisitor {
 // Mutator to initialize MemRef for variables
 class InitMemRefMutator : public IRMutator {
  public:
-  InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::BackendHandler* handler,
+  InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::Backend* target,
                     FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
       : declared_allocs_(declared_allocs),
-        handler_(handler),
+        handler_(target ? target->GetHandler() : nullptr),
+        cross_core_spec_(target ? target->GetExtension<backend::AscendCrossCoreSpec>() : nullptr),
         func_type_(func_type),
         program_(std::move(program)),
         align_vectors_(align_vectors) {}
@@ -1104,6 +1106,15 @@ class InitMemRefMutator : public IRMutator {
     auto new_value = VisitExpr(op->value_);
 
     if (auto call = As<Call>(new_value)) {
+      if (IsOp(call, "tile.assemble") && cross_core_spec_ &&
+          cross_core_spec_->rejects_l1_fifo_tile_assemble &&
+          ResolveTileMemorySpace(call->args_[0]->GetType()) == MemorySpace::Mat &&
+          ResolveTileMemorySpace(call->args_[1]->GetType()) == MemorySpace::Mat) {
+        const auto* source = borrowed_.Find(call->args_[1]);
+        CHECK_SPAN(!source || source == borrowed_.Find(call->args_[0]), call->span_)
+            << "A2/A3 cannot assemble an L1 Tile FIFO result into another L1 tile. Initialize the pipe "
+               "with gm_slot_tensor, pop a GM entry with tpop_entry_from_aiv, and use tile.gather_row";
+      }
       auto helper = ResolveVFCall(call, program_);
       auto aliases = helper ? VFReturnedArguments(helper, call) : TupleResultAliasOperands(call);
       if (helper || !aliases.empty()) {
@@ -1132,6 +1143,15 @@ class InitMemRefMutator : public IRMutator {
       return std::make_shared<AssignStmt>(var, new_value, op->span_, op->leading_comments_);
     }
     if (auto storage = tuple_results_.Project(new_value)) return BindAliasedResult(*storage, op, new_value);
+
+    if (const auto call = As<Call>(new_value);
+        call && AsTensorTypeLike(op->var_->GetType()) &&
+        (op_predicates::IsTPop(call) || IsOp(call, "system.talloc_to_aic") ||
+         IsOp(call, "system.talloc_to_aiv"))) {
+      // The GM descriptor acquires its address at runtime. No DDR allocation or
+      // tile-memory plan may give it an independent backing allocation.
+      return MakeMemRefLessAssign(op, new_value, op->var_.get());
+    }
 
     // FIFO storage is provided by the pipe. Follow physical aliases before
     // allocating a Tile, including writebacks with a fresh SSA result.
@@ -1399,6 +1419,7 @@ class InitMemRefMutator : public IRMutator {
   std::set<MemRefPtr> non_dense_view_memrefs_;
   const DeclaredAllocMap& declared_allocs_;
   const backend::BackendHandler* handler_ = nullptr;
+  const backend::AscendCrossCoreSpec* cross_core_spec_ = nullptr;
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
   const VectorCastAlignment& align_vectors_;
@@ -1483,7 +1504,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     }
   }
 
-  InitMemRefMutator mutator(declared_allocs, handler, normalized_func->func_type_, program, align_vectors);
+  InitMemRefMutator mutator(declared_allocs, target, normalized_func->func_type_, program, align_vectors);
 
   std::vector<VarPtr> new_params;
   new_params.reserve(normalized_func->params_.size());

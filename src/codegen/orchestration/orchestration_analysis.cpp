@@ -88,7 +88,7 @@ int64_t ComputeGMPipeWorkspaceElements(const ProgramPtr& program, const Function
       } else if (auto eval = As<EvalStmt>(stmt)) {
         call = transform_utils::AsCallOrSubmitView(eval->expr_);
       }
-      if (op_predicates::IsInitializePipe(call)) {
+      if (op_predicates::IsTilePipeInitializer(call)) {
         const int pipe_id = call->GetKwarg<int>("id", 0);
         const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
         const int slot_size = call->GetKwarg<int>("slot_size", 0);

@@ -1689,25 +1689,6 @@ bool IsMgatherElementDtype(const DataType& dtype) {
          dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 || dtype == DataType::HF8;
 }
 
-bool IsStaticContiguousTensor(const TensorType& type) {
-  if (!type.tensor_view_.has_value()) return true;
-  const TensorView& view = *type.tensor_view_;
-  if (view.layout != TensorLayout::ND) return false;
-  if (view.stride.empty()) return true;
-  if (view.stride.size() != type.shape_.size()) return false;
-
-  int64_t expected_stride = 1;
-  for (size_t offset = 0; offset < type.shape_.size(); ++offset) {
-    const size_t dim_index = type.shape_.size() - 1 - offset;
-    auto stride = As<ConstInt>(view.stride[dim_index]);
-    auto dim = As<ConstInt>(type.shape_[dim_index]);
-    if (!stride || !dim) return false;
-    if (dim->value_ != 1 && stride->value_ != expected_stride) return false;
-    expected_stride *= dim->value_;
-  }
-  return true;
-}
-
 bool IsNdTensor(const TensorType& type) {
   return !type.tensor_view_.has_value() || type.tensor_view_->layout == TensorLayout::ND;
 }
@@ -1831,7 +1812,7 @@ TypePtr DeduceTileMgatherType(const std::vector<ExprPtr>& args,
       CHECK(scratch_type) << "The operator " << op_name << " Mat elem scratch must be a GM tensor";
       CHECK(scratch_type->dtype_ == mem_type->dtype_)
           << "The operator " << op_name << " Mat elem scratch dtype must match mem dtype";
-      CHECK(IsStaticContiguousTensor(*scratch_type))
+      CHECK(tensor_view_semantics::IsStaticContiguousTensor(*scratch_type))
           << "The operator " << op_name << " Mat elem scratch must be a contiguous ND tensor";
       output_shape = idx_type->shape_;
       int64_t output_elements = 1;

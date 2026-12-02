@@ -649,6 +649,17 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // Operations are stored with internal names like "tensor.adds" or "tile.matmul"
   // and are printed in parseable format like "pl.tensor.adds"
   std::string op_name = op->op_->name_;
+  // The GM receive shares a transfer opcode with Tile receive, but carries
+  // its static descriptor type in the DSL call rather than in SRAM layout.
+  const auto entry_type = AsTensorTypeLike(op->GetType());
+  const bool global_receive =
+      entry_type && (IsOp(op, "tile.tpop_from_aic") || IsOp(op, "tile.tpop_from_aiv"));
+  const bool global_allocate = IsOp(op, "system.talloc_to_aic") || IsOp(op, "system.talloc_to_aiv");
+  if (global_receive) {
+    op_name = IsOp(op, "tile.tpop_from_aic") ? "system.tpop_entry_from_aic" : "system.tpop_entry_from_aiv";
+  }
+  const bool gm_init = op->args_.size() == 1 && AsTensorTypeLike(op->args_.front()->GetType()) &&
+                       (IsOp(op, "system.aic_initialize_pipe") || IsOp(op, "system.aiv_initialize_pipe"));
   // Keep the direct mailbox transfer behind the same public tpush entry
   // point as the FIFO form. The extra operands are public keyword arguments;
   // printing the internal spelling would not round-trip through the DSL.
@@ -972,6 +983,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (gather_kw_index && i == 1) continue;
     if (i > 0) stream_ << ", ";
 
+    if (gm_init) stream_ << "gm_slot_tensor=";
+
     // Runtime and per-column scales are SSA operands; pre_quant is keyword-only in the DSL.
     // The same store slot can instead hold the positional ND partition shape.
     if (has_fixpipe_operand && i + 1 == op->args_.size()) {
@@ -1002,6 +1015,13 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
 
   // Print kwargs as keyword arguments
   bool need_comma = op->args_.size() > (aiv_lane ? 1U : 0U);
+  if ((global_allocate || global_receive) && entry_type) {
+    std::ostringstream shape;
+    PrintShapeDims(shape, entry_type->shape_);
+    stream_ << "shape=[" << shape.str() << "], dtype=" << prefix_ << "."
+            << DataTypeToString(entry_type->dtype_);
+    need_comma = true;
+  }
   if (aiv_lane) {
     stream_ << (need_comma ? ", " : "") << "aiv_subblockid=";
     VisitExpr(op->args_.back());

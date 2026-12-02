@@ -185,7 +185,9 @@ Matmul 的 `acc_phase` 仅接受关键字传参；`matmul_acc` 保留现有 `ini
 
 | 算子 | 可达 | 作用 |
 | ---- | ---- | ---- |
-| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | 把一块 tile 推给对端核 |
+| [`talloc_to_aiv`][pypto.language.system.talloc_to_aiv] [`talloc_to_aic`][pypto.language.system.talloc_to_aic] | `pl.` | 在调用方提供的 GM FIFO 中取得可写的 Tensor 视图 |
+| [`tpush_to_aiv`][pypto.language.system.tpush_to_aiv] [`tpush_to_aic`][pypto.language.system.tpush_to_aic] | `pl.` | 向对端核推送一块 tile 或发布已写入的 GM FIFO 条目 |
+| [`tpop_entry_from_aic`][pypto.language.system.tpop_entry_from_aic] [`tpop_entry_from_aiv`][pypto.language.system.tpop_entry_from_aiv] | `pl.` | 取得对端发布的 GM FIFO 条目，返回可读的 Tensor 视图 |
 | [`tpop_from_aic`][pypto.language.system.tpop_from_aic] [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] | `pl.` | 弹出对端推来的 tile |
 | [`tfree_to_aic`][pypto.language.system.tfree_to_aic] [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv] | `pl.` | 把弹出的 slot 释放回生产者 |
 | [`aic_initialize_pipe`][pypto.language.system.aic_initialize_pipe] [`aiv_initialize_pipe`][pypto.language.system.aiv_initialize_pipe] | `pl.` | 建立跨核管道 |

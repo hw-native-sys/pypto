@@ -766,8 +766,13 @@ def _build_pipe_init_args(
     c2v_consumer_buf: PipeBufOperand,
     v2c_consumer_buf: PipeBufOperand,
     span: Span,
+    gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
 ) -> list[Expr]:
-    """Positional args (c2v_consumer_buf, v2c_consumer_buf) for aic/aiv_initialize_pipe."""
+    """A global-entry initializer binds a single GM descriptor instead of SRAM handles."""
+    if gm_slot_tensor is not None:
+        if not all(isinstance(buf, int) and buf == 0 for buf in (c2v_consumer_buf, v2c_consumer_buf)):
+            raise ValueError("gm_slot_tensor is mutually exclusive with consumer buffers")
+        return [gm_slot_tensor if isinstance(gm_slot_tensor, Expr) else gm_slot_tensor.unwrap()]
     return [
         _consumer_buf_operand(c2v_consumer_buf, span),
         _consumer_buf_operand(v2c_consumer_buf, span),
@@ -835,6 +840,7 @@ def aic_initialize_pipe(  # noqa: PLR0913
     c2v_consumer_buf: PipeBufOperand = 0,
     v2c_consumer_buf: PipeBufOperand = 0,
     *,
+    gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
     slot_size: int,
     slot_num: int | None = None,
@@ -853,6 +859,7 @@ def aic_initialize_pipe(  # noqa: PLR0913
     Args:
         c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
         v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
+        gm_slot_tensor: Contiguous caller-owned GM storage covering every slot.
         dir_mask: Direction mask for pipe
         slot_size: Size of each pipe slot
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its
@@ -890,7 +897,7 @@ def aic_initialize_pipe(  # noqa: PLR0913
         ptoas_buffer_id_sync,
         (nosplit, acc_push_epilogue),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span)
+    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
     return _ir_core.create_op_call("system.aic_initialize_pipe", args, kwargs, actual_span)
 
 
@@ -898,6 +905,7 @@ def aiv_initialize_pipe(  # noqa: PLR0913
     c2v_consumer_buf: PipeBufOperand = 0,
     v2c_consumer_buf: PipeBufOperand = 0,
     *,
+    gm_slot_tensor: Expr | _UnwrapsToExpr | None = None,
     dir_mask: int,
     slot_size: int,
     slot_num: int | None = None,
@@ -916,6 +924,7 @@ def aiv_initialize_pipe(  # noqa: PLR0913
     Args:
         c2v_consumer_buf: C2V consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
         v2c_consumer_buf: V2C consumer buffer base (Expr, int, or DSL ``Scalar``; default 0)
+        gm_slot_tensor: Contiguous caller-owned GM storage covering every slot.
         dir_mask: Direction mask for pipe
         slot_size: Size of each pipe slot
         slot_num: Optional ring-buffer slot count. Omit to let PTOAS pick its
@@ -951,8 +960,58 @@ def aiv_initialize_pipe(  # noqa: PLR0913
         ptoas_buffer_id_sync,
         (nosplit, acc_push_epilogue),
     )
-    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span)
+    args = _build_pipe_init_args(c2v_consumer_buf, v2c_consumer_buf, actual_span, gm_slot_tensor)
     return _ir_core.create_op_call("system.aiv_initialize_pipe", args, kwargs, actual_span)
+
+
+def _global_entry(
+    op: str, shape: Sequence[int], dtype: DataType, split: int, pipe_id: int | None, span: Span | None
+) -> Call:
+    # PTO-ISA computes each lane's byte offset from the static GlobalTensor extents.
+    if len(shape) != 2 or any(type(dim) is not int or dim <= 0 for dim in shape):
+        raise ValueError("GM FIFO entry shape must contain two positive static dimensions")
+    if split not in (0, 1):
+        raise ValueError("GM FIFO entry supports split=0 or row split=1")
+    attrs = {"split": split}
+    if pipe_id is not None:
+        if pipe_id < 0:
+            raise ValueError("GM FIFO pipe id must be non-negative")
+        attrs["id"] = pipe_id
+    return _ir_core.Call(
+        _ir_core.get_op(op),
+        [],
+        attrs,
+        _ir_core.TensorType(shape, dtype),
+        _get_span_or_capture(span, frame_offset=2),
+    )
+
+
+def talloc_to_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Acquire a writable GM slot in the AIC peer FIFO."""
+    return _global_entry("system.talloc_to_aic", shape, dtype, split, id, span)
+
+
+def talloc_to_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Acquire a writable GM slot in the AIV peer FIFO."""
+    return _global_entry("system.talloc_to_aiv", shape, dtype, split, id, span)
+
+
+def tpop_entry_from_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Wait for a readable GM slot in the AIC peer FIFO."""
+    return _global_entry("tile.tpop_from_aic", shape, dtype, split, id, span)
+
+
+def tpop_entry_from_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Call:
+    """Wait for a readable GM slot in the AIV peer FIFO."""
+    return _global_entry("tile.tpop_from_aiv", shape, dtype, split, id, span)
 
 
 def set_quant_scalar(scale: Expr, *, id: int = 0, span: Span | None = None) -> Call:
@@ -1016,9 +1075,9 @@ def tfree_to_aic(
     Called by AIV consumer after finishing with data from tpop_from_aic.
 
     Args:
-        tile: Tile expression obtained from tpop_from_aic to release
+        tile: Tile or GM entry obtained from the matching AIC pop.
         split: Split mode, copied from the originating tpop by StampTfreeSplit.
-        id: Optional frontend pipe id. Omit to use PTOAS default id 0.
+        id: Pipe ID, inherited from the originating pop when omitted.
         span: Optional source span
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
@@ -1038,9 +1097,9 @@ def tfree_to_aiv(
     Called by AIC consumer after finishing with data from tpop_from_aiv.
 
     Args:
-        tile: Tile expression obtained from tpop_from_aiv to release
+        tile: Tile or GM entry obtained from the matching AIV pop.
         split: Split mode, copied from the originating tpop by StampTfreeSplit.
-        id: Optional frontend pipe id. Omit to use PTOAS default id 0.
+        id: Pipe ID, inherited from the originating pop when omitted.
         span: Optional source span
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)

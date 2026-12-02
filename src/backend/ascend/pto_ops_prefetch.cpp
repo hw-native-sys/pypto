@@ -116,7 +116,7 @@ std::pair<std::string, std::string> EmitWholeTensorPartitionView(const ir::CallP
       << "prefetch.async_prefetch src must have TensorType, got " << src->GetType()->TypeName();
 
   const std::string tensor_view = codegen.GetOrCreateTensorView(src);
-  const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
   const std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
 
   const std::vector<std::string> dims = GetDimStrings(tensor_type->shape_);

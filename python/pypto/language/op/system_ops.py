@@ -62,6 +62,10 @@ __all__ = [
     "syncall",
     "tpush_to_aiv",
     "tpush_to_aic",
+    "talloc_to_aic",
+    "talloc_to_aiv",
+    "tpop_entry_from_aic",
+    "tpop_entry_from_aiv",
     "tpop_from_aic",
     "tpop_from_aiv",
     "aic_initialize_pipe",
@@ -418,7 +422,7 @@ def cacheinvalid(
 
 
 def tpush_to_aiv(
-    tile: Tile,
+    tile: Tile | Tensor,
     *,
     split: int,
     lane_stride: int | None = None,
@@ -429,11 +433,10 @@ def tpush_to_aiv(
     st_phase: STPhase = STPhase.Unspecified,
     span: Span | None = None,
 ) -> Call:
-    """Push tile data from AIC to AIV.
+    """Send a Tile or publish a written GM entry from AIC to AIV.
 
-    Without ``dst``, the existing cross-core FIFO mode is unchanged: the
-    Vector side receives it with [`tpop_from_aic`][pypto.language.system.tpop_from_aic]
-    and releases the slot with [`tfree_to_aic`][pypto.language.system.tfree_to_aic].
+    The Vector peer receives a Tile with ``tpop_from_aic`` or a GM entry with
+    ``tpop_entry_from_aic``, then releases the slot with ``tfree_to_aic``.
     ``split`` and ``id`` must match across all three.
 
     For a hand-written A5 C2V pipe without dtype conversion, ``split=1`` divides
@@ -453,8 +456,7 @@ def tpush_to_aiv(
     the received view before register reads. Offsets must be in bounds at runtime.
 
     Args:
-        tile: Tile to send. In FIFO mode its Cube-side buffer stays live
-            until the consumer frees the slot.
+        tile: Tile to send or GM entry previously acquired with ``talloc_to_aiv``.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
             axes over an odd extent). Direct mode supports 1 for FP32 and
             0 for single-lane BF16.
@@ -483,21 +485,21 @@ def tpush_to_aiv(
 
 
 def tpush_to_aic(
-    tile: Tile,
+    tile: Tile | Tensor,
     *,
     split: int,
     id: int | None = None,
     aiv_subblockid: IntLike | None = None,
     span: Span | None = None,
 ) -> Call:
-    """Push tile data from AIV to AIC via cross-core pipe.
+    """Send a Tile or publish a written GM entry from AIV to AIC.
 
-    The Cube side receives it with [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] and releases the
-    slot with [`tfree_to_aiv`][pypto.language.system.tfree_to_aiv]; ``split`` and ``id`` must match across all
-    three.
+    The Cube peer receives a Tile with ``tpop_from_aiv`` or a GM entry with
+    ``tpop_entry_from_aiv``, then releases the slot with ``tfree_to_aiv``.
+    Both peers must use the same ``split`` and ``id``.
 
     Args:
-        tile: Tile to send. Its Vector-side buffer stays live until the consumer frees the slot.
+        tile: Tile to send or GM entry previously acquired with ``talloc_to_aic``.
         split: Split mode (0=none, 1=up-down, 2=left-right). Selects the axis along
             which the two AIV lanes divide the tile; 0 sends it whole.
         id: Optional frontend pipe id. Omit to use PTOAS default id 0.
@@ -512,15 +514,15 @@ def tpush_to_aic(
 
 
 def tfree_to_aic(
-    tile: Tile, span: Span | None = None, *, split: int | None = None, id: int | None = None
+    tile: Tile | Tensor, span: Span | None = None, *, split: int | None = None, id: int | None = None
 ) -> Call:
     """Release ring buffer slot back to AIC producer.
 
-    Call this once the tile from [`tpop_from_aic`][pypto.language.system.tpop_from_aic] has been consumed.
+    Call this after the final access to a Tile or GM entry received from the AIC.
     Until it runs, the slot stays occupied and the producer blocks once the ring fills.
 
     Args:
-        tile: The tile returned by the matching [`tpop_from_aic`][pypto.language.system.tpop_from_aic].
+        tile: The value returned by ``tpop_from_aic`` or ``tpop_entry_from_aic``.
         span: Optional source span
         split: Leave ``None``. The ``StampTfreeSplit`` pass always takes this from
             the originating ``tpop``, so a value passed here cannot override it.
@@ -531,15 +533,15 @@ def tfree_to_aic(
 
 
 def tfree_to_aiv(
-    tile: Tile, span: Span | None = None, *, split: int | None = None, id: int | None = None
+    tile: Tile | Tensor, span: Span | None = None, *, split: int | None = None, id: int | None = None
 ) -> Call:
     """Release ring buffer slot back to AIV producer.
 
-    Call this once the tile from [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv] has been consumed.
+    Call this after the final access to a Tile or GM entry received from the AIV.
     Until it runs, the slot stays occupied and the producer blocks once the ring fills.
 
     Args:
-        tile: The tile returned by the matching [`tpop_from_aiv`][pypto.language.system.tpop_from_aiv].
+        tile: The value returned by ``tpop_from_aiv`` or ``tpop_entry_from_aiv``.
         span: Optional source span
         split: Leave ``None``. The ``StampTfreeSplit`` pass always takes this from
             the originating ``tpop``, so a value passed here cannot override it.
@@ -547,6 +549,34 @@ def tfree_to_aiv(
             omitted. Supplying one that disagrees with the ``tpop`` is rejected.
     """
     return _ir_ops.tfree_to_aiv(tile.unwrap(), split=split, id=id, span=span)
+
+
+def talloc_to_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Acquire a writable GM slot with this core's local shape before storing and pushing."""
+    return Tensor(expr=_ir_ops.talloc_to_aic(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def talloc_to_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Acquire a writable GM slot with this core's local shape before storing and pushing."""
+    return Tensor(expr=_ir_ops.talloc_to_aiv(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def tpop_entry_from_aic(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Wait for a GM entry to load before releasing it. Shape denotes this core's local rows and columns."""
+    return Tensor(expr=_ir_ops.tpop_entry_from_aic(shape=shape, dtype=dtype, split=split, id=id, span=span))
+
+
+def tpop_entry_from_aiv(
+    *, shape: Sequence[int], dtype: DataType, split: int = 0, id: int | None = None, span: Span | None = None
+) -> Tensor:
+    """Wait for a GM entry to load before releasing it. Shape denotes this core's local rows and columns."""
+    return Tensor(expr=_ir_ops.tpop_entry_from_aiv(shape=shape, dtype=dtype, split=split, id=id, span=span))
 
 
 def tpop_from_aic(

@@ -85,7 +85,7 @@ struct ScratchSpec {
   bool prepend = false;
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
-                               op_predicates::IsInitializePipe};
+                               op_predicates::IsTilePipeInitializer};
 
 class ScratchUseFinder : public IRVisitor {
  public:

@@ -6,6 +6,47 @@
 
 See [Cluster Architecture](00-cluster_architecture.md) for hardware background.
 
+## A5 support and evidence
+
+Baseline 2026-12-02, PyPTO `524185fea`, [PTOAS v0.79](https://github.com/hw-native-sys/PTOAS/tree/v0.79) and [PTO-ISA `d5008d76`](https://github.com/hw-native-sys/pto-isa/tree/d5008d76c67d180e2a8a184001576b68d81d6c3e). The GM entry API and the M/FIX device regression below are additions to that baseline. A CPU simulator run and an NPU run are recorded separately. An empty evidence cell (—) means no result is cited for that combination.
+
+| Transport or operation | DSL | IR / lowering | PTOAS compilation | CPU simulator | A5 device |
+| --- | --- | --- | --- | --- | --- |
+| SRAM Tile, L0C → UB and UB → L1, split 1/2 | Push, pop, free, pipe ID | Consumer ring, V2C layout adaptation | Both directions | [Split cases][sim] | [Split cases][device] |
+| SRAM Tile, split 0 | Both directions | No-split protocol | Both directions | [Cases][sim] | V2C covered. Generic C2V and bidirectional no-split cases exclude A5 after 507018 |
+| GM-backed **Tile**, C2V odd row/column split 3/4 | C2V split | GM workspace **and** consumer buffer | Requires GM. SRAM odd split and V2C odd split rejected | — | — |
+| C2V Fixpipe layout, quantization and ReLU | C2V initializer, split 0 | Typed accumulator and payload | Supported combinations in [Fixpipe tests][fix] | — | [54 numerical cases][fix] |
+| FIFO logical lane | AIV push 1/2 and pop 1/2, GM C2V pop 3/4 | Optional i64 lane. A5 SRAM C2V pop reads the executing AIV's own UB | A3 and A5 | Explicit FIFO lane overload unavailable | [Static and dynamic lanes, 12 frames / 4 slots][lane] |
+| Direct Fixpipe mailbox | AIC push with `dst` | FP32 split 1, or BF16 split 0 to one static lane | A5 | — | [FP32 fragments][fragment], [BF16 lanes][mailbox] |
+| L1 → UB DMA | `tile.move(Mat, Vec)` takes a Tile FIFO route that rejects a Mat producer | [Draft DMA lowering][dma] | Raw `pto.mte_l1_ub` lowers in VPTO. Level-3 EmitC with automatic synchronization rejects that op | — | — |
+| GM-only Tensor, V2C/C2V | `gm_slot_tensor`, `talloc_to_*`, `tpop_entry_from_*` | Producer stores through the acquired view. Consumer loads before TFREE. No consumer SRAM reservation | [PyPTO row-split kernels on A3 and A5][gm-ut], [PTOAS fixture][gm] | — | [All 65,536 BF16 values staged into L1 and a six-frame, two-ID round trip][gm-st] |
+| Explicit intra-block event | `set_intra_block`, `wait_intra_block` | Cube uses event `e` or `e+16`, AIV uses local `e` | Named operations | — | [AIV0/AIV1 handshakes with payload reuse][events] |
+| Explicit Buffer-ID | `get_buf`, `rls_buf` on AIC | Mode 0 on M/FIX, static ID 0–31 or dynamic INDEX | Static and dynamic intrinsics | — | [Twelve exact results for one fixed L0C window and for two alternating windows][token-st] |
+| Automatic Buffer-ID | `ptoas_buffer_id_sync=True` on both mixed-kernel initializers | Selects `--enable-bufid_sync` for those peers. Authors own manual IDs | [Option tests][opts] | — | — |
+
+`local_slot_num` configures A2/A3 Tile storage. A5 rejects it. Split and no-split protocols must agree across peers. A row-narrowed compact accumulator requires compatible physical and valid row pitches for split C2V. See [pipe restrictions][restrictions].
+
+For manual Buffer-ID synchronization, pair each acquire and release in `pl.range` and keep dynamic IDs in [0, 31]. Each ID protects the same physical storage on M and FIX. For automatic synchronization, the compiler passes `--enable-insert-sync` by default. Opting in on both peers selects `--enable-bufid_sync` for the module. The manual API reserves no IDs in that allocator. Further acquire/release modes and ID allocation policy are tracked in [manual synchronization][manual] and [synchronization policy][auto].
+
+The GM hardware cases use row split 1. The CPU headers at this PTO-ISA revision have no `TALLOC_IMPL`. The original 910B DeepSeek sparse-decode run is tracked separately in [#2286](https://github.com/hw-native-sys/pypto/issues/2286).
+
+[sim]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142550355758
+[device]: https://github.com/hw-native-sys/pypto/actions/runs/46617288663/job/142541298110
+[fix]: https://github.com/hw-native-sys/pypto/pull/3433
+[lane]: https://github.com/hw-native-sys/pypto/pull/3434
+[fragment]: https://github.com/hw-native-sys/pypto/pull/3578
+[mailbox]: https://github.com/hw-native-sys/pypto/pull/3611
+[dma]: https://github.com/hw-native-sys/pypto/pull/3543
+[events]: https://github.com/hw-native-sys/pypto/pull/3432
+[opts]: https://github.com/hw-native-sys/pypto/blob/524185fea358e3c1489094c12a1b786356b7eb91/tests/ut/backend/test_ptoas_mixed_options.py
+[restrictions]: https://github.com/hw-native-sys/pypto/pull/3523
+[manual]: https://github.com/hw-native-sys/pypto/pull/3436
+[auto]: https://github.com/hw-native-sys/pypto/pull/3437
+[gm]: https://github.com/hw-native-sys/PTOAS/blob/v0.79/test/lit/pto/tpush_tpop_globaltensor_frontend_a5.pto
+[gm-ut]: ../../../../tests/ut/codegen/test_global_fifo_entries.py
+[gm-st]: ../../../../tests/st/runtime/cross_core/test_global_fifo_entries.py
+[token-st]: ../../../../tests/st/runtime/ops/test_a5_buffer_tokens.py
+
 ## Motivation
 
 When a mixed InCore function is decomposed into co-scheduled kernels (e.g., data-movement on Vector, compute on Cube), these kernels need an efficient, synchronized data channel. TPUSH/TPOP with ring buffer flow control provides this.
@@ -186,8 +227,8 @@ function tpop_*(TILE, SPLIT):
     else:  // PLATFORM_A5
         TILE.data = ring_buf + target_tag * SLOT_SIZE   // zero-copy
 
-    // 3. Signal producer: slot is free for reuse
-    SET flag_free[dir]: target_tag
+    // 3. Keep the slot live until the consumer finishes reading it.
+    // The matching TFREE publishes the free credit.
 
     // 4. Advance to next slot
     target_tag = (target_tag + 1) % SLOT_NUM
@@ -267,5 +308,5 @@ Flag usage (per AIV peer):
 | `aiv_initialize_pipe(...)` | Vector | Setup | Bind ring buffer, init tags, pre-signal free slots for C2V |
 | `tpush_to_aiv(TILE, SPLIT)` | Cube | Producer | Wait free → DMA tile → signal ready |
 | `tpush_to_aic(TILE, SPLIT)` | Vector | Producer | Wait free → DMA tile → signal ready |
-| `tpop_from_aic(TILE, SPLIT)` | Vector | Consumer | Wait ready → load tile → signal free |
-| `tpop_from_aiv(TILE, SPLIT)` | Cube | Consumer | Wait ready → load tile → signal free |
+| `tpop_from_aic(TILE, SPLIT)` | Vector | Consumer | Wait ready → obtain tile, retain until TFREE |
+| `tpop_from_aiv(TILE, SPLIT)` | Cube | Consumer | Wait ready → obtain tile, retain until TFREE |

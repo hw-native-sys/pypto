@@ -34,6 +34,24 @@
 
 namespace pypto::ir::tensor_view_semantics {
 
+/// Check whether the physical ND view spans consecutive elements in row-major order.
+inline bool IsStaticContiguousTensor(const TensorType& type) {
+  if (!type.tensor_view_) return true;
+  const auto& view = *type.tensor_view_;
+  if (view.layout != TensorLayout::ND) return false;
+  if (view.stride.empty()) return true;
+  if (view.stride.size() != type.shape_.size()) return false;
+
+  int64_t expected = 1;
+  for (size_t i = type.shape_.size(); i > 0; --i) {
+    const auto dim = As<ConstInt>(type.shape_[i - 1]);
+    const auto stride = As<ConstInt>(view.stride[i - 1]);
+    if (!dim || !stride || (dim->value_ != 1 && stride->value_ != expected)) return false;
+    if (__builtin_mul_overflow(expected, dim->value_, &expected)) return false;
+  }
+  return true;
+}
+
 /// Compute the product of static shape dimensions; returns -1 if any dim is dynamic.
 inline int64_t ComputeShapeProduct(const std::vector<ExprPtr>& shape) {
   int64_t product = 1;

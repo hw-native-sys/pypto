@@ -237,7 +237,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::vector<std::string> offset_codes = GetIndexOffsetCodes(offsets_tuple->elements_, codegen);
   std::vector<std::string> size_codes = GetSizeCodes(valid_shape_tuple->elements_, codegen);
   std::string tensor_view = codegen.GetOrCreateTensorView(tensor);
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
   const auto rows =
       shapes_tuple->elements_.size() == 2 ? As<ir::ConstInt>(shapes_tuple->elements_[0]) : nullptr;
   if (pto_layout == "mx_a_nd" && tensor_type->tensor_view_.has_value() && rows && rows->value_ == 1) {
@@ -458,14 +458,14 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   std::string tensor_view = codegen.GetOrCreateTensorView(output_tensor);
   std::string tile_buf = codegen.GetVarName(tile);
 
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
   std::string tile_buf_type = codegen.GetExprTypeAnnotation(op->args_[0]);
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
     codegen.RegisterTensorView(result_var, tensor_view);
     codegen.RegisterVarToMlir(result_var, tensor_view);
-    codegen.RegisterBasePtr(result_var, codegen.GetTensorBasePtr(output_tensor));
+    codegen.InheritTensorBasePtr(result_var, output_tensor);
     // SSA-capture form ``data = pl.store(local, [0, 0], data)`` rebinds the
     // DistributedTensor LHS to a fresh Var; mirror the base-ptr alias so
     // ``pld.tile.remote_load`` etc. on the rebound name resolve the same
@@ -624,7 +624,7 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
 
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tensor_view = codegen.GetOrCreateTensorView(output_tensor);
-  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+  std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
 
   // Build pto.partition_view covering the entire tensor (mscatter uses per-element
   // indices, so the partition is the whole tensor — offsets all zero, sizes = shape).
@@ -671,7 +671,7 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
   if (result_var != nullptr) {
     codegen.RegisterTensorView(result_var, tensor_view);
     codegen.RegisterVarToMlir(result_var, tensor_view);
-    codegen.RegisterBasePtr(result_var, codegen.GetTensorBasePtr(output_tensor));
+    codegen.InheritTensorBasePtr(result_var, output_tensor);
     codegen.RegisterCommCtxFor(result_var, codegen.GetCommCtxSSAFor(output_tensor.get()));
   }
 
@@ -744,7 +744,7 @@ static std::string MakeTileMgatherCodegenPTO(AscendPtoTarget pto_target, const C
     INTERNAL_CHECK(type) << "tile.mgather GM operand must be tensor-like";
     const std::string dtype = codegen.GetTypeString(type->dtype_);
     const std::string tensor_view = codegen.GetOrCreateTensorView(tensor);
-    const std::string tensor_view_type = codegen.GetTensorViewTypeString(type.get());
+    const std::string tensor_view_type = codegen.GetTensorViewTypeString(type.get(), tensor_view);
     std::vector<std::string> dims;
     std::vector<std::string> offsets;
     std::vector<std::string> sizes;
@@ -1503,7 +1503,7 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     // operand is rejected outright, at parse without a type annotation and by
     // the lowering pass with one.
     const std::string tensor_view = codegen.GetOrCreateTensorView(tensor_var);
-    const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get());
+    const std::string tensor_view_type = codegen.GetTensorViewTypeString(tensor_type.get(), tensor_view);
     const std::string partition_type =
         MakePartitionTensorViewType(GetDimStrings(shapes_tuple->elements_), dtype_str);
     const std::string payload_view =

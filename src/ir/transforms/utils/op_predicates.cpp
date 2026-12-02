@@ -66,6 +66,11 @@ bool IsTPush(const CallPtr& call) { return HasRole(call, CrossCoreRole::TPush); 
 bool IsTFree(const CallPtr& call) { return HasRole(call, CrossCoreRole::TFree); }
 bool IsInitializePipe(const CallPtr& call) { return HasRole(call, CrossCoreRole::InitializePipe); }
 
+bool IsTilePipeInitializer(const CallPtr& call) {
+  return IsInitializePipe(call) &&
+         !(call->args_.size() == 1 && AsTensorTypeLike(call->args_.front()->GetType()));
+}
+
 bool IsBufferAliasingViewOp(const std::string& op_name) {
   auto& registry = OpRegistry::GetInstance();
   if (!registry.IsRegistered(op_name)) return false;

@@ -119,8 +119,8 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.subview | — | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.set_validshape | .SetValidShape | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Buffer-ID（2）** |  |  |  |  |  |  |  |  |
-| pto.get_buf | get_buf | internal | ✅ | — | — | — | — | A5 M/FIX 显式 `pl.system.get_buf`（mode 0），含动态 INDEX ID；CPU codegen/BiSheng 验证，尚无设备 ST |
-| pto.rls_buf | rls_buf | internal | ✅ | — | — | — | — | A5 M/FIX 显式 `pl.system.rls_buf`（mode 0），含动态 INDEX ID；CPU codegen/BiSheng 验证，尚无设备 ST |
+| pto.get_buf | get_buf | internal | ✅ | — | — | ✅ | — | A5 M/FIX mode 0 的显式 `pl.system.get_buf`。[静态、动态 ID 配合物理 L0C 复用](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) |
+| pto.rls_buf | rls_buf | internal | ✅ | — | — | ✅ | — | A5 M/FIX mode 0 的显式 `pl.system.rls_buf`。[静态、动态 ID 配合物理 L0C 复用](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) |
 | **DMA 数据搬运（10）** |  |  |  |  |  |  |  |  |
 | pto.tload | TLOAD | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tprefetch | TPREFETCH | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING：缺完整前端/codegen/ST 链路 |
@@ -285,16 +285,16 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | **Frontend Pipe（15）** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
-| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile 句柄或通过 `gm_slot_tensor` 传入调用方的环形缓冲 |
+| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_to_aiv` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | `pl.system.talloc_to_aic` 获取可写的 GM 条目。[A5 真机用例](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
-| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
+| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aic` 释放已消费的 Tile 或 GM 条目 |
+| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | `pl.system.tfree_to_aiv` 释放已消费的 Tile 或 GM 条目 |
 | pto.tpush | TPUSH | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |
 | pto.tpop | TPOP | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |
 | pto.tfree | TFREE | internal | ✅ | — | — | — | — | legacy；由带方向接口替代 |

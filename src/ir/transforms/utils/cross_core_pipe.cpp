@@ -38,6 +38,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -340,6 +341,13 @@ void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePi
       call = std::dynamic_pointer_cast<const Call>(eval->expr_);
     }
     auto op = call ? std::dynamic_pointer_cast<const Op>(call->op_) : nullptr;
+    // A GM descriptor does not carry a Tile requiring reserve/import storage.
+    // Only Tile transfers participate in automatic consumer-buffer sizing.
+    if (call && ((op_predicates::IsTPop(call) && AsTensorTypeLike(call->GetType())) ||
+                 (op_predicates::IsTPush(call) && !call->args_.empty() &&
+                  AsTensorTypeLike(call->args_[0]->GetType())))) {
+      continue;
+    }
     if (op) {
       if (IsOp(op, "system.reserve_buffer")) {
         metadata.has_reserve_buffer = true;

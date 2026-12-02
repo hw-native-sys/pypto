@@ -683,7 +683,8 @@ static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const Cal
   // correct on either arch; tests/st/runtime/ops/test_gather_row_dynamic_valid_shape.py
   // is the on-device sentinel guarding it.
   std::string dtype_str = codegen.GetTypeString(src_tensor_type->dtype_);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get());
+  std::string src_view = codegen.GetOrCreateTensorView(src);
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tensor_type.get(), src_view);
   std::string partition_type = MakePartitionTensorViewType(GetDimStrings(xfer_elems), dtype_str);
   const auto& soff_elems = src_off->elements_;
 
@@ -722,7 +723,6 @@ static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const Cal
     src_pview = EmitPartitionViewPTO(src->name_hint_, dn_view, src_view_type, partition_type,
                                      GetIndexOffsetCodes(tr_off, codegen), xfer_codes, codegen);
   } else {
-    std::string src_view = codegen.GetOrCreateTensorView(src);
     src_pview = EmitPartitionViewPTO(src->name_hint_, src_view, src_view_type, partition_type,
                                      GetIndexOffsetCodes(soff_elems, codegen), xfer_codes, codegen);
   }

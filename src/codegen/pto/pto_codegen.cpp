@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -1223,7 +1224,7 @@ void PTOCodegen::PrepareGMSlotBufferLayout(const ProgramPtr& program) {
   scan_stmts = [&](const std::vector<StmtPtr>& stmts) {
     for (const auto& stmt : stmts) {
       auto call = transform_utils::GetCallFromStmt(stmt);
-      if (ir::op_predicates::IsInitializePipe(call)) {
+      if (ir::op_predicates::IsTilePipeInitializer(call)) {
         const int pipe_id = call->GetKwarg<int>("id", 0);
         const int dir_mask = call->GetKwarg<int>("dir_mask", 0);
         const int slot_size = call->GetKwarg<int>("slot_size", 0);
@@ -3513,7 +3514,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       if (!view.empty()) {
         BindTensorView(op->var_, view);
         BindVarToMlir(op->var_, view);  // view name == SSA name, as in ForStmt
-        RegisterBasePtr(op->var_, GetTensorBasePtr(rhs_var));
+        InheritTensorBasePtr(op->var_, rhs_var);
         const std::string comm_ctx = GetCommCtxSSAFor(rhs_var.get());
         if (As<ir::DistributedTensorType>(op->var_->GetType())) {
           INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
@@ -3863,7 +3864,14 @@ void PTOCodegen::RegisterBasePtr(const VarPtr& var, const std::string& ptr_name,
   if (var && !ptr_name.empty()) fs_.tensor_to_base_ptr[GetVarKey(var)] = ptr_name;
 }
 
+void PTOCodegen::InheritTensorBasePtr(const VarPtr& result, const VarPtr& source) {
+  if (!fs_.fifo_entries.count(TryGetTensorView(source))) RegisterBasePtr(result, GetTensorBasePtr(source));
+}
+
 std::string PTOCodegen::GetTensorBasePtr(const VarPtr& tensor) const {
+  CHECK_SPAN(!fs_.fifo_entries.count(TryGetTensorView(tensor)), tensor->span_)
+      << "This operation requires a raw GM pointer. Access a GM FIFO entry through tile.load, "
+         "tile.store, or tile.gather_row";
   auto it = fs_.tensor_to_base_ptr.find(GetVarKey(tensor));
   if (it != fs_.tensor_to_base_ptr.end()) return it->second;
   // For IterArg, follow initValue_ to the original tensor parameter (mirrors GetOrCreateTensorView).
@@ -3899,12 +3907,39 @@ std::string PTOCodegen::GetOrCreateTensorView(const VarPtr& tensor_var) {
   return view;
 }
 
-std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_type) const {
+void PTOCodegen::RegisterFifoEntry(const VarPtr& var, const std::string& ssa, int id, int split,
+                                   bool producer) {
+  const auto* spec = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+  const bool v2c = producer ? IsAIVFunction() : IsAICFunction();
+  // PTO-ISA d5008d76's A5 V2C TALLOC applies a column offset to lane 1 for NOSPLIT.
+  CHECK_SPAN(!(v2c && split == 0 && spec && spec->requires_row_split_v2c_gm_entry), var->span_)
+      << "A5 V2C GM FIFO requires row split=1: the pinned TALLOC offsets lane 1 for split=0";
+  BindTensorView(var, ssa);
+  fs_.fifo_entries.emplace(ssa, FunctionState::FifoEntry{id, split, producer});
+}
+
+void PTOCodegen::CheckFifoEntry(const CallPtr& op, const std::string& ssa, bool producer) const {
+  const auto entry = fs_.fifo_entries.find(ssa);
+  CHECK_SPAN(entry != fs_.fifo_entries.end() && entry->second.producer == producer, op->span_)
+      << op->op_->name_ << " requires a GM descriptor from the matching " << (producer ? "TALLOC" : "TPOP");
+  CHECK_SPAN(entry->second.pipe_id == op->GetKwarg<int>("id", 0) &&
+                 entry->second.split == op->GetKwarg<int>("split", 0),
+             op->span_)
+      << op->op_->name_ << " must use the same pipe id and split as its GM FIFO entry";
+}
+
+std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_type,
+                                                const std::string& view) const {
   std::ostringstream oss;
   oss << "!pto.tensor_view<";
+  const bool is_entry = fs_.fifo_entries.count(view) != 0;
   for (size_t i = 0; i < tensor_type->shape_.size(); i++) {
     if (i > 0) oss << "x";
-    oss << "?";
+    if (is_entry) {
+      oss << GetConstIntValue(tensor_type->shape_[i]);
+    } else {
+      oss << "?";
+    }
   }
   oss << "x" << GetTypeString(tensor_type->dtype_) << ">";
   return oss.str();

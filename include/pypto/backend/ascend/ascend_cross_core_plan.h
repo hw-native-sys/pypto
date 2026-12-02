@@ -34,6 +34,10 @@ struct AscendCrossCoreSpec {
   bool requires_split_load_tpop_workaround = false;
   /// Mixed-kernel expansion cannot distribute a BF16 NZ Vec-to-Mat insert.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
+  /// A V2C GM FIFO entry needs a row split for the AIV lanes to address their bands.
+  bool requires_row_split_v2c_gm_entry = false;
+  /// A popped L1 tile cannot be assembled into a different L1 allocation.
+  bool rejects_l1_fifo_tile_assemble = false;
 };
 
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend910CrossCoreSpec();

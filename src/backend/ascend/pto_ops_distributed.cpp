@@ -576,7 +576,7 @@ static std::string MakeWaitCodegenPTO(const CallPtr& op, codegen::CodegenBase& c
   // uses (tile.load, etc.) reference the same view. Mirrors tile.load at
   // line 1192 above.
   std::string local_view = codegen.GetOrCreateTensorView(signal_var);
-  std::string local_view_type = codegen.GetTensorViewTypeString(dist_type.get());
+  std::string local_view_type = codegen.GetTensorViewTypeString(dist_type.get(), local_view);
   const std::string dtype_str = codegen.GetTypeString(dist_type->dtype_);
   const size_t rank = dist_type->shape_.size();
 
@@ -915,7 +915,7 @@ static std::string MakePutCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
   // and every other tensor-view op in this file); a hand-rolled static-shape
   // string would mismatch that SSA's type.
   std::string src_local_view = codegen.GetOrCreateTensorView(src_var);
-  std::string src_view_type = codegen.GetTensorViewTypeString(src_tt.get());
+  std::string src_view_type = codegen.GetTensorViewTypeString(src_tt.get(), src_local_view);
   std::string src_pview = EmitPartitionViewPTO(src_var->name_hint_ + "_local", src_local_view, src_view_type,
                                                partition_type, src_offsets, size_ssa, codegen);
 
@@ -1022,7 +1022,7 @@ static std::string MakeGetCodegenPTO(const CallPtr& op, codegen::CodegenBase& co
 
   // dst: local tensor_view + full-slice partition_view.
   std::string dst_local_view = codegen.GetOrCreateTensorView(dst_var);
-  std::string dst_view_type = codegen.GetTensorViewTypeString(dst_tt.get());
+  std::string dst_view_type = codegen.GetTensorViewTypeString(dst_tt.get(), dst_local_view);
   std::string dst_pview = EmitPartitionViewPTO(dst_var->name_hint_ + "_local", dst_local_view, dst_view_type,
                                                partition_type, dst_offsets, size_ssa, codegen);
 

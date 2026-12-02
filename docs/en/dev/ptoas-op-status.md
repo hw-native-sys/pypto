@@ -148,8 +148,8 @@ output elements outside the valid rectangle.
 | pto.subview | — | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.set_validshape | .SetValidShape | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Buffer IDs (2)** |  |  |  |  |  |  |  |  |
-| pto.get_buf | get_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.get_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
-| pto.rls_buf | rls_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.rls_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
+| pto.get_buf | get_buf | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.get_buf` on A5 M/FIX in mode 0. [Static and dynamic IDs with physical L0C reuse](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) |
+| pto.rls_buf | rls_buf | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.rls_buf` on A5 M/FIX in mode 0. [Static and dynamic IDs with physical L0C reuse](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) |
 | **DMA Data Movement (10)** |  |  |  |  |  |  |  |  |
 | pto.tload | TLOAD | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tprefetch | TPREFETCH | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
@@ -314,16 +314,16 @@ output elements outside the valid rectangle.
 | **Frontend Pipe (15)** |  |  |  |  |  |  |  |  |
 | pto.reserve_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.import_reserved_buffer | — | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
+| pto.aic_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
+| pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | Tile handles or a caller-owned ring via `gm_slot_tensor` |
+| pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_to_aiv` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
+| pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | ✅ | — | Public `pl.system.talloc_to_aic` acquires a writable GM entry. [A5 device ST](../../../tests/st/runtime/cross_core/test_global_fifo_entries.py) |
 | pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
-| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
-| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
+| pto.tfree_from_aic | TFREE | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.tfree_to_aic` releases the consumed slot for Tile and GM entries |
+| pto.tfree_from_aiv | TFREE | internal | ✅ | — | — | ✅ | — | Explicit `pl.system.tfree_to_aiv` releases the consumed slot for Tile and GM entries |
 | pto.tpush | TPUSH | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tpop | TPOP | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |
 | pto.tfree | TFREE | internal | ✅ | — | — | — | — | legacy; superseded by direction-specific interfaces |

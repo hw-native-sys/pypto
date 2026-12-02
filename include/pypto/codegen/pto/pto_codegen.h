@@ -362,8 +362,21 @@ class PTOCodegen : public CodegenBase {
    */
   void RegisterTensorView(const ir::VarPtr& var, const std::string& tensor_view_name);
 
+  // FIFO entries have static shape/stride in PTOAS. Function-parameter views
+  // have dynamic MLIR extents even when their PyPTO TensorType is static.
+  void RegisterFifoEntry(const ir::VarPtr& var, const std::string& ssa, int pipe_id, int split,
+                         bool producer);
+  void CheckFifoEntry(const ir::CallPtr& op, const std::string& ssa, bool producer) const;
+  void RegisterGlobalEntryPipe(int id, const ir::CallPtr& init) { fs_.global_entry_pipes[id] = init; }
+  [[nodiscard]] ir::CallPtr GetGlobalEntryPipe(int id) const {
+    const auto it = fs_.global_entry_pipes.find(id);
+    return it == fs_.global_entry_pipes.end() ? nullptr : it->second;
+  }
   /// Record the base pointer SSA for a tensor var (keyed by Var, like tensor_to_view).
   void RegisterBasePtr(const ir::VarPtr& var, const std::string& ptr_name, bool window_origin = false);
+
+  /// Propagate a storage alias. GM FIFO entries carry a view with no raw pointer SSA.
+  void InheritTensorBasePtr(const ir::VarPtr& result, const ir::VarPtr& source);
 
   /// Base pointer SSA for a tensor var; lets element-wise pl.read/pl.write recover
   /// the underlying !pto.ptr even after a slice-assign rebound the var to a view,
@@ -386,7 +399,7 @@ class PTOCodegen : public CodegenBase {
   /**
    * @brief Get tensor_view type string for a TensorType (e.g., "!pto.tensor_view<?x?xf32>")
    */
-  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type) const;
+  std::string GetTensorViewTypeString(const ir::TensorType* tensor_type, const std::string& view = "") const;
 
   /**
    * @brief Get tile_buf type string for a MemRef (e.g., "!pto.tile_buf<loc=vec, dtype=f32, ...>")
@@ -1238,6 +1251,13 @@ class PTOCodegen : public CodegenBase {
     /// path to name the parameter the unbindable symbol came from.
     std::map<const ir::Var*, std::string> valid_shape_symbol_origin;
     std::map<const ir::Var*, std::string> tensor_to_view;
+    struct FifoEntry {
+      int pipe_id;
+      int split;
+      bool producer;
+    };
+    std::map<std::string, FifoEntry> fifo_entries;
+    std::map<int, ir::CallPtr> global_entry_pipes;
     std::set<std::string> window_origins;  ///< Adjusted GM pointer SSAs for sampled tensor views
     std::map<const ir::Var*, std::string> tensor_to_base_ptr;  ///< tensor var → base ptr SSA
     std::map<std::string, std::string>
@@ -1417,6 +1437,8 @@ class PTOCodegen : public CodegenBase {
       var_to_mlir.clear();
       valid_shape_symbol_origin.clear();
       tensor_to_view.clear();
+      fifo_entries.clear();
+      global_entry_pipes.clear();
       window_origins.clear();
       tensor_to_base_ptr.clear();
       view_ssa_to_base_ptr.clear();
