@@ -3944,6 +3944,21 @@ class TestFixpipeEpilogueCodegen:
             f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
         )
 
+    def test_folded_fp32_assemble_operand_roundtrips(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+                scale: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
+                target = pl.tile.assemble(target, acc, [0, 0], pre_quant=scale)
+
+        folded = passes.simplify()(Program)
+        replayed = pl.parse_program(folded.as_python())
+        ir.assert_structural_equal(folded, replayed)
+
     @pytest.mark.parametrize(
         ("dtype", "packing"),
         [("FP32", "arith.bitcast"), ("INT64", None), ("UINT64", "ui64 to i64")],
