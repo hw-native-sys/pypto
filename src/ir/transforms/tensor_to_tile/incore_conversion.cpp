@@ -397,9 +397,8 @@ std::optional<int64_t> PaddedCoefficientRows(const CallPtr& call, size_t index) 
   if (index == 0 || !(IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant"))) return std::nullopt;
   auto tensor = AsTensorTypeLike(call->args_[index]->GetType());
   if (!tensor) return std::nullopt;
-  auto rows = As<ConstInt>(tensor->shape_[0]);
-  if (!rows || rows->value_ <= 0 || rows->value_ % 8 == 0) return std::nullopt;
-  return (rows->value_ + 7) / 8 * 8;
+  auto capacity = tile_conversion_utils::Fp32ColumnCapacity(tensor->shape_, tensor->dtype_);
+  return capacity && !IsConstValue(tensor->shape_[0], *capacity) ? capacity : std::nullopt;
 }
 
 /**

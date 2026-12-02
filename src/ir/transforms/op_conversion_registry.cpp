@@ -52,6 +52,7 @@
 namespace pypto {
 namespace ir {
 
+using tile_conversion_utils::Fp32ColumnCapacity;
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
 
@@ -496,24 +497,23 @@ void OpConversionRegistry::RegisterBroadcastAndTransformOps() {
   RegisterCustom("tensor.full", [](const auto& args, const auto& kwargs, const Span& span) {
     auto& reg = OpRegistry::GetInstance();
     const auto shape = As<MakeTuple>(args[0]);
-    if (shape && shape->elements_.size() == 2 && IsConstOne(shape->elements_[1]) &&
-        GetKwargOr<DataType>(kwargs, "dtype", DataType::FP32) == DataType::FP32) {
-      const auto rows = As<ConstInt>(shape->elements_[0]);
-      if (rows && rows->value_ > 0) {
-        // TEXPANDS writes row-major tiles. Fill a contiguous, 32-byte-aligned
-        // row and transpose its descriptor to expose the original column.
-        const auto padded = std::make_shared<ConstInt>((rows->value_ + 7) / 8 * 8, DataType::INDEX, span);
-        auto dims = MakeShapeTuple({shape->elements_[1], padded}, span);
-        auto full = reg.Create("tile.full", {dims, args[1]}, kwargs, span);
-        auto row = std::make_shared<Var>("full_row", full->GetType(), span);
-        std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(row, full, span)};
-        auto transpose = reg.Create("tile.transpose_view", {row}, span);
-        if (rows->value_ == padded->value_) return ConversionResult{std::move(stmts), transpose};
-        auto column = std::make_shared<Var>("full_column", transpose->GetType(), span);
-        stmts.push_back(std::make_shared<AssignStmt>(column, transpose, span));
-        return ConversionResult{std::move(stmts),
-                                reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span)}, span)};
-      }
+    const auto capacity =
+        shape ? Fp32ColumnCapacity(shape->elements_, GetKwargOr<DataType>(kwargs, "dtype", DataType::FP32))
+              : std::nullopt;
+    if (capacity) {
+      // TEXPANDS writes row-major tiles. Fill a contiguous, 32-byte-aligned
+      // row and transpose its descriptor to expose the original column.
+      const auto padded = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
+      auto dims = MakeShapeTuple({shape->elements_[1], padded}, span);
+      auto full = reg.Create("tile.full", {dims, args[1]}, kwargs, span);
+      auto row = std::make_shared<Var>("full_row", full->GetType(), span);
+      std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(row, full, span)};
+      auto transpose = reg.Create("tile.transpose_view", {row}, span);
+      if (IsConstValue(shape->elements_[0], *capacity)) return ConversionResult{std::move(stmts), transpose};
+      auto column = std::make_shared<Var>("full_column", transpose->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(column, transpose, span));
+      return ConversionResult{std::move(stmts),
+                              reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span)}, span)};
     }
     return ConversionResult{reg.Create("tile.full", args, kwargs, span)};
   });
@@ -727,6 +727,28 @@ void OpConversionRegistry::RegisterMemoryOps() {
                                              GetKwargOr<bool>(kwargs, "clamp", false), span),
               span);
           std::vector<std::pair<std::string, std::any>> load_kwargs = {{"target_memory", MemorySpace::Vec}};
+          auto capacity = Fp32ColumnCapacity(full_shape, tensor_type->dtype_);
+          if (drop_dims.empty() && capacity && tensor_type->shape_.size() == 2) {
+            // TLOAD needs the same major axis in GM and Vec. A column of an ND matrix
+            // therefore lands in a row-pitched tile. A contiguous GM column instead
+            // needs whole 32-byte blocks along its row axis.
+            const auto layout =
+                tensor_type->tensor_view_ ? tensor_type->tensor_view_->layout : TensorLayout::ND;
+            const bool strided = layout == TensorLayout::ND && !IsConstOne(tensor_type->shape_[1]);
+            if (strided || !IsConstValue(full_shape[0], *capacity)) {
+              constexpr int64_t kFloatBlockWidth = 8;
+              const auto aligned =
+                  std::make_shared<ConstInt>(strided ? kFloatBlockWidth : *capacity, DataType::INDEX, span);
+              const auto storage = strided ? MakeShapeTuple({full_shape[0], aligned}, span)
+                                           : MakeShapeTuple({aligned, full_shape[1]}, span);
+              auto load =
+                  op_reg.Create("tile.load", {input, offset, storage, valid_shape}, load_kwargs, span);
+              auto column = std::make_shared<Var>("slice_column", load->GetType(), span);
+              return ConversionResult{
+                  {std::make_shared<AssignStmt>(column, load, span)},
+                  op_reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span), valid_shape}, span)};
+            }
+          }
           auto load_call = op_reg.Create("tile.load", {input, offset, shape, valid_shape}, load_kwargs, span);
           return apply_drop_dims(load_call);
         }
@@ -1026,8 +1048,14 @@ void OpConversionRegistry::RegisterMemoryOps() {
 
         if (auto tile = As<TileType>(input->GetType())) {
           const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-          if (tile->dtype_ == DataType::FP32 && tile->shape_.size() == 2 && IsConstOne(tile->shape_[1]) &&
-              view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) {
+          const auto capacity = Fp32ColumnCapacity(tile->shape_, tile->dtype_);
+          // A fully valid sub-block slice has no padding to fill and no standalone
+          // native descriptor. Keep reading the view backed by its aligned parent.
+          if (capacity && !IsConstValue(tile->shape_[0], *capacity) &&
+              tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, GetValidShape(tile))) {
+            return ConversionResult{input};
+          }
+          if (capacity && view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) {
             // TFILLPAD uses physical columns as its vector row stride. A contiguous column
             // has the same bytes as one row, which keeps every vector address block-aligned.
             auto transpose = op_reg.Create("tile.transpose_view", {input}, span);

@@ -86,6 +86,32 @@ def _single_row_tensor_quant_dequant(
 
 
 @pl.jit
+def _single_coefficient_window(
+    src: pl.Tensor[[1, 64], pl.FP32],
+    table: pl.Tensor[[16, 1], pl.FP32],
+    out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scale = pl.slice(table, [1, 1], [2, 0])
+        offset = pl.fillpad(pl.full([1, 1], dtype=pl.FP32, value=7.0), pad_value=pl.PadValue.zero)
+        quantized = pl.quant(src, scale)
+        out = pl.assemble(out, pl.dequant(quantized, scale, offset), [0, 0])
+    return out
+
+
+@pl.jit
+def _quant_strided_gm_column(
+    src: pl.Tensor[[16, 64], pl.FP32],
+    table: pl.Tensor[[16, 8], pl.FP32],
+    out: pl.Out[pl.Tensor[[16, 64], pl.INT8]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        scale = pl.slice(table, [16, 1], [0, 1])
+        out = pl.assemble(out, pl.quant(src, scale), [0, 0])
+    return out
+
+
+@pl.jit
 def _computed_row_coefficients(
     src: pl.Tensor[[16, 64], pl.FP32],
     padded: pl.Tensor[[16, 8], pl.FP32],
@@ -190,8 +216,29 @@ def _quant_cases():
         rtol=0,
         atol=0,
     )
+    yield st.case(
+        _single_coefficient_window,
+        src[:1].clone(),
+        scale,
+        torch.empty_like(src[:1]),
+        name="single_coefficient_window",
+        golden=lambda t: ((t["src"] * t["table"][2, 0]).round().clamp(-128, 127) - 7.0) * t["table"][2, 0],
+        rtol=0,
+        atol=0,
+    )
     padded = torch.full((16, 8), 17.0)
     padded[:, :1] = scale * 0.5
+    padded[:, 1:2] = scale
+    yield st.case(
+        _quant_strided_gm_column,
+        src,
+        padded,
+        torch.empty_like(src, dtype=torch.int8),
+        name="quant_strided_gm_column",
+        golden=lambda t: (t["src"] * t["table"][:, 1:2]).round().clamp(-128, 127).to(torch.int8),
+        rtol=0,
+        atol=0,
+    )
     yield st.case(
         _computed_row_coefficients,
         src,
