@@ -28,7 +28,8 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 `pld.tile.get_async(dst, peer, src, session)` 提交一个连续区间，支持 1 字节到 256 MiB（含边界）。helper 在 task 的 GM 临时缓冲中填入一个 ScatterSegment 和一个 ScatterSource，再调用 Simpler 组合接口完成提交和登记。每个物理 AIV 独占一条描述符缓存行。session 属于发起请求的 AIV，从源窗口所属通信域获取 URMA workspace。事件配对要求见[分布式算子文档](distributed_ops.md)。
 
-受当前 ISA 约束，`dst` 和 `src` 的存储必须位于 session 所属的同一通信域。`dst` 的完整字节区间须落在本地注册内存区（MR）内，`src` 的完整字节区间须落在该域为 `peer` 注册的 MR 内。满足此条件的普通 `Tensor` 也可作为 `dst`。[PTO-ISA #457](https://github.com/hw-native-sys/pto-isa/issues/457)
+`src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
+本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
 ## 支持的 tensor 异步传输
 

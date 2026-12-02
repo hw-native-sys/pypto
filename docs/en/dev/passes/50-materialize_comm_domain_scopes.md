@@ -32,7 +32,7 @@ its context, even when the session issues no transfers. For external HOST window
 codegen traces the materialized context parameter back to its paired window. An
 external window that also needs MTE is rejected even if HOST allocates other windows.
 
-Tensor `put_async`/`get_async` require URMA on their remote operand. A5 Scatter `pld.tile.get_async` also requires URMA on its local `DistributedTensor` destination so compatible source and destination windows share a registered memory region on each rank. `remote_load`/
+Tensor `put_async`/`get_async` and A5 Scatter `pld.tile.get_async` require URMA only on their remote operand. `remote_load`/
 `remote_store` and `put`/`get` require MTE on their remote operand, including
 lowered tile forms. An allocation requiring both is rejected, regardless of
 peer rank; two views of one allocation cannot be separated into different domains.
