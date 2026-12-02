@@ -25,8 +25,27 @@ import math
 import pypto.language as pl
 import pytest
 from pypto import ir
+from pypto.ir.op._tile_memory import _fixpipe_epilogue_kwargs
 
 M, N, K = 128, 128, 64
+
+
+@pytest.mark.parametrize("value", [2, -2])
+def test_ordinary_integer_multiplier_matches_parser_folded_literal(value):
+    for literal in (value, ir.ConstInt(value, pl.INDEX, ir.Span.unknown())):
+        args = []
+        kwargs = _fixpipe_epilogue_kwargs("tile.store", literal, False, args=args)
+        assert kwargs == {"pre_quant": float(value)}
+        assert not args
+
+
+@pytest.mark.parametrize("dtype", [pl.INT64, pl.UINT64])
+def test_explicit_64bit_constant_remains_a_packed_word(dtype):
+    # Above the exact integer range of double, with a significant low bit.
+    word = ir.ConstInt((1 << 54) | 0x3E800001, dtype, ir.Span.unknown())
+    args = []
+    assert _fixpipe_epilogue_kwargs("tile.store", word, False, args=args) == {}
+    assert args == [word]
 
 
 def _reparse(prog):
