@@ -146,7 +146,7 @@ Tensor `pl.col_sum(x, is_binary=True)` selects binary-tree reduction with compil
 | [`matmul_bias`][pypto.language.tile.matmul_bias] | `pl.` (t) | Multiply with a bias operand. Same operand pairs as `matmul`; the bias matches the accumulator dtype |
 | [`batch_matmul`][pypto.language.batch_matmul] | `pl.` (t) | Batched multiply, **tile operands only**. For tensors call `pl.matmul` — rank > 2 dispatches to `tile.batch_matmul` during lowering |
 | [`gemv`][pypto.language.tile.gemv] [`gemv_acc`][pypto.language.tile.gemv_acc] [`gemv_bias`][pypto.language.tile.gemv_bias] | `pl.` (t) | Matrix-vector forms, `M == 1`. Same operand pairs as `matmul` (including the FP8 / HF8 pairs on Ascend950); the result, accumulator and bias are FP32 / INT32 |
-| [`matmul_mx`][pypto.language.matmul_mx] [`matmul_mx_acc`][pypto.language.tile.matmul_mx_acc] [`matmul_mx_bias`][pypto.language.tile.matmul_mx_bias] | `pl.` (T/t) | A5 MX block-scale multiply. Tensor `matmul_mx` uses oriented 2D data/scale tensors and returns FP32. Tensor accepts FP8E4M3FN pairs and packed FP4 pairs (E2M1/E1M2, including mixed formats). Packed ND/DN tensor shapes count byte carriers, while scales and output use logical dimensions. The Tile API supports all four FP8E4M3FN/FP8E5M2 pairs and packed FP4 pairs, including the Tile-only `_acc` and `_bias` forms |
+| [`matmul_mx`][pypto.language.matmul_mx] [`matmul_mx_acc`][pypto.language.tile.matmul_mx_acc] [`matmul_mx_bias`][pypto.language.tile.matmul_mx_bias] | `pl.` (T/t) | A5 MX block-scale multiply. Tensor `matmul_mx` uses oriented 2D data/scale tensors and returns FP32. Tensor accepts all four FP8E4M3FN/FP8E5M2 pairs and packed FP4 pairs (E2M1/E1M2, including mixed formats). Packed ND/DN tensor shapes count byte carriers, while scales and output use logical dimensions. The Tile API supports all four FP8E4M3FN/FP8E5M2 pairs and packed FP4 pairs, including the Tile-only `_acc` and `_bias` forms |
 | [`gemv_mx`][pypto.language.tile.gemv_mx] [`gemv_mx_acc`][pypto.language.tile.gemv_mx_acc] [`gemv_mx_bias`][pypto.language.tile.gemv_mx_bias] | `pl.` (t) | A5 one-row MX block-scale multiply with FP8 pairs or packed FP4 pairs. Use `MX_A_ND` scales for the left vector, a 512-byte-aligned physical vector width, and full valid K/N for native FP4. The FP32 accumulator has 16 physical rows and one valid row. The GEMV and GEMM MX tile variants accept `acc_phase=pl.AccPhase.Partial` or `Final`; consume a Final result with `pl.store(..., st_phase=pl.STPhase.Final)` |
 
 `pl.tile.matmul`, `pl.tile.matmul_acc`, and the GEMV family accept producer
@@ -239,19 +239,22 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 
 | Operation | API | Modes | ReduceOp | Atomic | Supported dtypes | Notes |
 | --------- | --- | ----- | -------- | ------ | ---------------- | ----- |
-| AllReduce | `pld.tensor.allreduce` | `mesh` (InCore + HOST), `ring` (InCore + HOST) | `Sum`, `Max`, `Min`, `Prod` (mesh); `Sum` only (HOST ring) | — | FP16, FP32 (mesh; hard compile-time check); HOST ring: FP32 only (4-byte) | Mesh: O(N) remote traffic per step. Ring: O(N/P) remote traffic per step, 2(P-1) steps. |
-| AllGather | `pld.tensor.allgather` | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Push-based. Input and target must be different buffers. |
-| ReduceScatter | `pld.tensor.reduce_scatter` | — | `Sum`, `Max`, `Min`, `Prod` (InCore); `Sum` only (HOST builtin) | — | FP32 only (HOST builtin); any GM dtype (InCore) | Every rank stages all NR chunks before the call. |
-| Broadcast | `pld.tensor.broadcast` | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Root stages data before the call. |
-| All-to-All | `pld.tensor.all_to_all` | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Personalized exchange. Input and target must be different buffers. |
-| Barrier | `pld.tensor.barrier` | — | — | — | — | Signal is INT32, single-shot per call. |
-| Put | `pld.tensor.put` | — | — | `None_` / `Add` | All GM dtypes | `dst` must be window-bound. Supports chunked + pipelined staging. |
-| Get | `pld.tensor.get` | — | — | — | All GM dtypes | `src` must be window-bound. Supports chunked + pipelined staging. |
-| Notify | `pld.system.notify` | `AtomicAdd` / `Set` | — | — | — | Side-effect-only signal deposit. |
-| Wait | `pld.system.wait` | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
-| Deferred Wait | `pld.system.defer_wait` | `Ge` only | — | — | INT32 signal | Register a monotonic counter condition without spinning the AIV; Simpler keeps the ordinary waiter TaskId incomplete and later work uses ordinary `deps=[wait_tid]`. |
-| Remote Load | `pld.tile.remote_load` | — | — | — | Any (tile) | Tile-level cross-rank load. |
-| Remote Store | `pld.tile.remote_store` | — | — | — | Any (tile) | Tile-level cross-rank store. |
+| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` (InCore + HOST), `ring` (InCore + HOST) | `Sum`, `Max`, `Min`, `Prod` (mesh); `Sum` only (HOST ring) | — | FP16, FP32 (mesh; hard compile-time check); HOST ring: FP32 only (4-byte) | Mesh: O(N) remote traffic per step. Ring: O(N/P) remote traffic per step, 2(P-1) steps. |
+| AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Push-based. Input and target must be different buffers. |
+| ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`, `Max`, `Min`, `Prod` (InCore); `Sum` only (HOST builtin) | — | FP32 only (HOST builtin); any GM dtype (InCore) | Every rank stages all NR chunks before the call. |
+| Broadcast | [`pld.tensor.broadcast`][pypto.language.distributed.op.tensor_ops.broadcast] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Root stages data before the call. |
+| All-to-All | [`pld.tensor.all_to_all`][pypto.language.distributed.op.tensor_ops.all_to_all] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Personalized exchange. Input and target must be different buffers. |
+| All-to-All-V | [`pld.tensor.all_to_all_v`][pypto.language.distributed.op.tensor_ops.all_to_all_v] | — | — | — | FP32, INT8 (HOST/CHIP builtin); no FP32/INT8 allowlist on the InCore composite (matching input/target dtype required; built from [`pld.tile.put`][pypto.language.distributed.op.tile_ops.put]) | Variable-size personalized exchange (`MPI_Alltoallv`). `send_counts`/`recv_counts` are runtime row counts exchanged via a two-round credit barrier; window-as-result (no built-in read-back). |
+| Indexed All-to-All-V | [`pld.tensor.indexed_all_to_all_v`][pypto.language.distributed.op.tensor_ops.indexed_all_to_all_v] | — | — | — | FP32, INT8 (A5 URMA, L2 only — HOST and InCore unsupported) | Reads `input[Nmax,H]` rows through an INT32 `index[P,C]`; no packed send buffer. `core_num` is an exact launch width. |
+| Barrier | [`pld.tensor.barrier`][pypto.language.distributed.op.tensor_ops.barrier] | — | — | — | — | Signal is INT32, single-shot per call. |
+| Put | [`pld.tensor.put`][pypto.language.distributed.op.tensor_ops.put] | — | — | `None_` / `Add` | All GM dtypes | `dst` must be window-bound. Supports chunked + pipelined staging. |
+| Get | [`pld.tensor.get`][pypto.language.distributed.op.tensor_ops.get] | — | — | — | All GM dtypes | `src` must be window-bound. Supports chunked + pipelined staging. |
+| Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | Side-effect-only signal deposit. |
+| Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
+| Deferred Wait | [`pld.system.defer_wait`][pypto.language.distributed.op.system_ops.defer_wait] | `Ge` only | — | — | INT32 signal | Register a monotonic counter condition without spinning the AIV; Simpler keeps the ordinary waiter TaskId incomplete and later work uses ordinary `deps=[wait_tid]`. |
+| Remote Load | [`pld.tile.remote_load`][pypto.language.distributed.op.tile_ops.remote_load] | — | — | — | Any (tile) | Tile-level cross-rank load. |
+| Remote Store (tile) | [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store] | — | — | `None_` / `Add` | Any (tile) for `None_`; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Tile-level cross-rank store. |
+| Remote Store (tensor) | [`pld.tensor.remote_store`][pypto.language.distributed.op.tensor_ops.remote_store] | — | — | `None_` / `Add` | All GM dtypes; `Add` requires an `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8` destination (`bf16` needs Ascend910 A2/A3) | Pushes a *computed* tensor-level value cross-rank; lowers 1:1 to [`pld.tile.remote_store`][pypto.language.distributed.op.tile_ops.remote_store], so no GM round-trip in between. |
 
 ## Worked examples
 

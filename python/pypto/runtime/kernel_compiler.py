@@ -259,8 +259,8 @@ class KernelCompiler:
                 link_flags.append(f"--symbol-ordering-file={order}")
             if text_only:
                 # CANN headers may define unused allocated data (g_tilingKey).
-                # GC removes only unreachable sections. Any surviving data
-                # remains an error: the persistent loader retains only .text.
+                # GC removes only unreachable sections; it does not establish
+                # whether surviving compiler metadata is needed by the loader.
                 link_flags.append("--gc-sections")
             binary = self._run(
                 [
@@ -328,6 +328,9 @@ class KernelCompiler:
             "native-vf-and-simt-object-abi-v2",
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
+            "reg-spill-policy-v1",
+            "device-image-allocated-sections-v3",
+            _vpto.REG_SPILL_GUARD_FLAG,
             "bisheng-memory-attrs-v1",
             check_ptoas_version(ptoas),
             result.stdout,
@@ -374,9 +377,14 @@ class KernelCompiler:
                 flags = tuple(flag for flag in flags if flag != _vpto.LLVM_IR_FLAG)
                 flags = (*flags, _vpto.DEVICE_OBJECT_FLAG, *_vpto.SIMT_OBJECT_FLAGS)
 
+            spill_flags = (
+                [f"--Xbisheng={_vpto.REG_SPILL_GUARD_FLAG}"]
+                if self.platform == "a5" and _vpto.REG_SPILL_DENY_MARKER in source_text.splitlines()
+                else []
+            )
             native = directory / f"vpto_{index}.native.o"
             native_data = self._run(
-                [ptoas, str(snapshot_path), *flags, "-o", str(native)],
+                [ptoas, str(snapshot_path), *flags, *spill_flags, "-o", str(native)],
                 native,
                 "VPTO native object compilation",
                 env={**os.environ, "ASCEND_HOME_PATH": str(Path(bisheng).parent.parent)},

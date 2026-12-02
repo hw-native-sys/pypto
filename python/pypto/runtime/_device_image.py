@@ -113,7 +113,16 @@ def _text_section(
                 )
             text_index = index
         elif self_contained and section.flags & 2 and section.size:
-            raise ValueError(f"Device image needs unsupported allocated section {name!r}")
+            # Bisheng emits VF stack usage as 32-bit records in this writable
+            # PROGBITS metadata section. The persistent loader only copies .text.
+            if not (
+                not plain_callee
+                and name == b"__CCE_VF_STACK_SIZE"
+                and section.kind == 1
+                and section.flags == 3
+                and section.size % 4 == 0
+            ):
+                raise ValueError(f"Device image needs unsupported allocated section {name!r}")
         if self_contained and section.kind in (4, 9) and section.size:
             raise ValueError("Device image must have no remaining relocations")
     if not text_index:
@@ -191,9 +200,10 @@ def _function_groups(functions: dict[str, tuple[int, int]]) -> frozenset[frozens
 def validate_device_image(data: bytes, *, entry_symbol: str | None = None) -> frozenset[frozenset[str]]:
     """Validate a linked AI Core ELF and group retained function aliases by code range.
 
-    The loader keeps only .text and calls its first byte. No allocated data,
-    unresolved symbols or relocation records can survive. Requiring a named
-    entry additionally retains symbol evidence for compiler stack validation.
+    The loader keeps only .text and calls its first byte. Nonempty allocated
+    sections outside .text, unresolved symbols, and relocations are rejected.
+    The generated VPTO helper path permits Bisheng VF stack usage records.
+    Requiring a named entry additionally retains symbols for stack validation.
     This is structural validation of compiler-produced code, not a proof that
     arbitrary machine code is position-independent or obeys the calling ABI.
     """
