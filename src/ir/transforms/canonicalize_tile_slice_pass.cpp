@@ -183,6 +183,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -1135,6 +1136,51 @@ class SliceStorageAnalysis : public IRVisitor {
   bool written_roots_resolved_ = false;
 };
 
+VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const ExprPtr& row_offset,
+                             const ExprPtr& col_offset, bool transposed, const ExprPtr& shape,
+                             std::vector<StmtPtr>& stmts, const Span& span, bool force_vec) {
+  auto& registry = OpRegistry::GetInstance();
+  const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+  const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
+  const auto valid = GetValidShape(As<TileType>(operand->GetType()));
+  const auto base_type = As<TileType>(base->GetType());
+  const auto base_view = tile_view_semantics::GetEffectiveTileView(*base_type);
+  std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", DataType::FP32}};
+  if (force_vec) kwargs.emplace_back("target_memory", MemorySpace::Vec);
+  auto allocate = registry.Create("tile.create", {shape}, kwargs, span);
+  auto dest = std::make_shared<Var>(operand->name_hint_ + "_row_coeff", allocate->GetType(), span);
+  stmts.push_back(std::make_shared<AssignStmt>(dest, allocate, span));
+
+  auto row = std::make_shared<Var>(operand->name_hint_ + "_coeff_row",
+                                   std::make_shared<ScalarType>(DataType::INDEX), span);
+  const ExprPtr row_index = row;
+  const ExprPtr column_index = zero;
+  auto input_row = MakeCanonicalIndexAdd(transposed ? column_index : row_index, row_offset, span);
+  auto input_col = MakeCanonicalIndexAdd(transposed ? row_index : column_index, col_offset, span);
+  std::vector<ExprPtr> indices{input_row, input_col};
+  if (base_view.blayout == TileLayout::col_major) {
+    auto flat = MakeAdd(MakeMul(input_col, base_type->shape_[0], span), input_row, span);
+    // tile.read takes rank-matched indices and codegen linearizes them
+    // in row-major order; convert the physical column-major offset.
+    indices = {MakeFloorDiv(flat, base_type->shape_[1], span),
+               MakeFloorMod(flat, base_type->shape_[1], span)};
+  }
+  auto read_index = std::make_shared<MakeTuple>(indices, span);
+  auto read = registry.Create("tile.read", {base, read_index}, span);
+  auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
+  auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);
+  auto write = registry.Create("tile.write", {dest, write_index, value}, span);
+  auto body = SeqStmts::Flatten(
+      {std::make_shared<AssignStmt>(value, read, span), std::make_shared<EvalStmt>(write, span)}, span);
+  stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
+                                            std::vector<VarPtr>{}, span));
+  if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
+  auto set_valid = registry.Create("tile.set_validshape", {dest, valid[0], one}, span);
+  auto normalized = std::make_shared<Var>(operand->name_hint_ + "_coeff_valid", set_valid->GetType(), span);
+  stmts.push_back(std::make_shared<AssignStmt>(normalized, set_valid, span));
+  return normalized;
+}
+
 /// Normalize metadata-backed row-wise coefficients before any generic
 /// slice materialization. The native instruction needs a shared descriptor,
 /// while the coefficient values belong to the original view's coordinates.
@@ -1144,6 +1190,29 @@ class RowWiseCoefficientMutator : public IRMutator {
       : windows_(collector.windows),
         coefficient_views_(collector.coefficient_views),
         coefficient_chain_(collector.CoefficientViewChain()) {}
+
+  StmtPtr PrepareReturns(const StmtPtr& body, std::vector<ExprPtr>& values) {
+    std::vector<StmtPtr> stmts{body};
+    std::unordered_map<const Var*, VarPtr> copied;
+    for (auto& value : values) {
+      const auto var = AsVarLike(value);
+      if (!var || !coefficient_chain_.count(var.get())) continue;
+      const auto tile = As<TileType>(var->GetType());
+      if (!tile) continue;
+      const auto capacity = tile_conversion_utils::Fp32ColumnCapacity(tile->shape_, tile->dtype_);
+      if (!capacity) continue;
+      auto [result, inserted] = copied.try_emplace(var.get());
+      if (inserted) {
+        // Read the live view at function exit, after any intervening writes.
+        // TSTORE needs a dense, block-aligned column even for a strided view.
+        const auto padded = std::make_shared<ConstInt>(*capacity, DataType::INDEX, var->span_);
+        const auto shape = tile_conversion_utils::MakeShapeTuple({padded, tile->shape_[1]}, var->span_);
+        result->second = CopyCoefficient(var, var, shape, stmts, var->span_);
+      }
+      value = result->second;
+    }
+    return stmts.size() == 1 ? body : SeqStmts::Flatten(std::move(stmts), body->span_);
+  }
 
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -1251,11 +1320,7 @@ class RowWiseCoefficientMutator : public IRMutator {
 
   VarPtr CopyCoefficient(const VarPtr& original, const VarPtr& operand, const ExprPtr& shape,
                          std::vector<StmtPtr>& stmts, const Span& span, bool force_vec = true) {
-    auto& registry = OpRegistry::GetInstance();
     const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
-    const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
-    const auto type = As<TileType>(operand->GetType());
-    const auto valid = GetValidShape(type);
     const auto window = windows_.find(original.get());
     ExprPtr base = operand;
     ExprPtr row_offset = zero;
@@ -1267,42 +1332,8 @@ class RowWiseCoefficientMutator : public IRMutator {
       col_offset = VisitExpr(window->second.off_col);
       transposed = window->second.transposed;
     }
-    const auto base_type = As<TileType>(base->GetType());
-    const auto base_view = tile_view_semantics::GetEffectiveTileView(*base_type);
-    std::vector<std::pair<std::string, std::any>> kwargs{{"dtype", DataType::FP32}};
-    if (force_vec) kwargs.emplace_back("target_memory", MemorySpace::Vec);
-    auto allocate = registry.Create("tile.create", {shape}, kwargs, span);
-    auto dest = std::make_shared<Var>(operand->name_hint_ + "_row_coeff", allocate->GetType(), span);
-    stmts.push_back(std::make_shared<AssignStmt>(dest, allocate, span));
-
-    auto row = std::make_shared<Var>(operand->name_hint_ + "_coeff_row",
-                                     std::make_shared<ScalarType>(DataType::INDEX), span);
-    const ExprPtr row_index = row;
-    const ExprPtr column_index = zero;
-    auto input_row = MakeCanonicalIndexAdd(transposed ? column_index : row_index, row_offset, span);
-    auto input_col = MakeCanonicalIndexAdd(transposed ? row_index : column_index, col_offset, span);
-    std::vector<ExprPtr> indices{input_row, input_col};
-    if (base_view.blayout == TileLayout::col_major) {
-      auto flat = MakeAdd(MakeMul(input_col, base_type->shape_[0], span), input_row, span);
-      // tile.read takes rank-matched indices and codegen linearizes them
-      // in row-major order; convert the physical column-major offset.
-      indices = {MakeFloorDiv(flat, base_type->shape_[1], span),
-                 MakeFloorMod(flat, base_type->shape_[1], span)};
-    }
-    auto read_index = std::make_shared<MakeTuple>(indices, span);
-    auto read = registry.Create("tile.read", {base, read_index}, span);
-    auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
-    auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);
-    auto write = registry.Create("tile.write", {dest, write_index, value}, span);
-    auto body = SeqStmts::Flatten(
-        {std::make_shared<AssignStmt>(value, read, span), std::make_shared<EvalStmt>(write, span)}, span);
-    stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
-                                              std::vector<VarPtr>{}, span));
-    if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
-    auto set_valid = registry.Create("tile.set_validshape", {dest, valid[0], one}, span);
-    auto normalized = std::make_shared<Var>(operand->name_hint_ + "_coeff_valid", set_valid->GetType(), span);
-    stmts.push_back(std::make_shared<AssignStmt>(normalized, set_valid, span));
-    return normalized;
+    return CopyCoefficientColumn(operand, base, row_offset, col_offset, transposed, shape, stmts, span,
+                                 force_vec);
   }
 
   const std::unordered_map<const Var*, SliceInfo>& windows_;
@@ -1953,9 +1984,11 @@ class DropDeadSliceMutator : public IRMutator {
 
 /// Propagate liveness back through pure views in reverse definition order.
 StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
-                      const std::unordered_set<const Var*>* coefficient_views = nullptr) {
+                      const std::unordered_set<const Var*>* coefficient_views = nullptr,
+                      const std::vector<ExprPtr>& returned_values = {}) {
   VarUseCollector uses(collector, coefficient_views);
   uses.VisitStmt(body);
+  for (const auto& value : returned_values) uses.VisitExpr(value);
   std::unordered_set<const Var*> dead;
   const auto& order = coefficient_views ? collector.removable_view_order : collector.slice_order;
   for (auto it = order.rbegin(); it != order.rend(); ++it) {
@@ -1973,12 +2006,43 @@ StmtPtr DropDeadViews(const StmtPtr& body, const SliceCollector& collector,
 
 }  // namespace
 
-StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body) {
+ConversionResult MaterializeTensorCoefficientLoad(const CallPtr& load) {
+  const auto source = AsTensorTypeLike(load->args_[0]->GetType());
+  const auto tile = As<TileType>(load->GetType());
+  const auto capacity = tile_conversion_utils::Fp32ColumnCapacity(tile->shape_, tile->dtype_);
+  if (!capacity || !source || source->shape_.size() != 2) return ConversionResult{load};
+  const auto& span = load->span_;
+  const auto layout = source->tensor_view_ ? source->tensor_view_->layout : TensorLayout::ND;
+  const bool strided = layout == TensorLayout::ND && !IsConstValue(source->shape_[1], 1);
+  if (!strided && IsConstValue(tile->shape_[0], *capacity)) return ConversionResult{load};
+
+  const auto padded_rows = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
+  const auto shape = tile_conversion_utils::MakeShapeTuple({padded_rows, tile->shape_[1]}, span);
+  auto args = load->args_;
+  args[2] = shape;
+  if (strided) {
+    // TLOAD keeps the ND row pitch. Pack column zero of that local tile so
+    // arithmetic and quantization can both consume the same native column.
+    const auto pitch = std::make_shared<ConstInt>(8, DataType::INDEX, span);
+    args[2] = tile_conversion_utils::MakeShapeTuple({tile->shape_[0], pitch}, span);
+  }
+  auto transfer = OpRegistry::GetInstance().Create("tile.load", args, load->kwargs_, span);
+  if (!strided) return ConversionResult{transfer};
+  auto base = std::make_shared<Var>("coefficient_window", transfer->GetType(), span);
+  std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(base, transfer, span)};
+  const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+  auto packed = CopyCoefficientColumn(base, base, zero, zero, false, shape, stmts, span, true);
+  return ConversionResult{std::move(stmts), packed};
+}
+
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body, std::vector<ExprPtr>& returned_values) {
   SliceCollector collector;
   collector.VisitStmt(body);
-  auto normalized = RowWiseCoefficientMutator(collector).VisitStmt(body);
+  RowWiseCoefficientMutator mutator(collector);
+  auto normalized = mutator.VisitStmt(body);
+  normalized = mutator.PrepareReturns(normalized, returned_values);
   auto views = collector.CoefficientViewChain();
-  return DropDeadViews(normalized, collector, &views);
+  return DropDeadViews(normalized, collector, &views, returned_values);
 }
 
 Pass CanonicalizeTileSlice() {

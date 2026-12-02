@@ -219,5 +219,64 @@ def test_tensor_row_quant_preserves_valid_region_and_checks_parameters():
         ir.op.tensor.dequant(result, result, scale)
 
 
+@pytest.mark.parametrize("dequant", [False, True])
+def test_tensor_row_coefficients_require_static_capacity(dequant):
+    span = ir.Span.unknown()
+    rows = ir.Var("rows", ir.ScalarType(pl.INDEX), span)
+
+    def tensor(name, dtype, capacity, cols):
+        view = ir.TensorView(layout=ir.TensorLayout.ND, valid_shape=[rows, cols])
+        return ir.Var(name, ir.TensorType([capacity, cols], dtype, tensor_view=view), span)
+
+    src = tensor("src", pl.INT8 if dequant else pl.FP32, 16, 64)
+    scale = tensor("scale", pl.FP32, 16, 1)
+    dynamic = tensor("dynamic", pl.FP32, rows, 1)
+    op = ir.op.tensor.dequant if dequant else ir.op.tensor.quant
+    op(src, scale, scale)  # The valid row count may be dynamic within a fixed capacity.
+    with pytest.raises(ValueError, match="scale to have a positive static physical row count"):
+        op(src, dynamic, scale)
+    with pytest.raises(ValueError, match="offset to have a positive static physical row count"):
+        op(src, scale, dynamic)
+
+
+def test_gm_column_without_quant_preserves_ordinary_consumers():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, src: pl.Tensor[[16, 64], pl.FP32], table: pl.Tensor[[16, 8], pl.FP32]
+        ) -> tuple[pl.Tensor[[16, 64], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
+            col = pl.slice(table, [16, 1], [0, 1])
+            return pl.add(src, col), pl.mul(col, 2.0)
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    load = next(line for line in mlir.splitlines() if "pto.tload " in line and "16x1xf32" in line)
+    assert "cols=1," in load and "blayout=col_major" in load
+    assert "pto.trowexpandadd " in mlir and "pto.tmuls " in mlir
+    assert "pto.tgetval" not in mlir
+
+
+def test_tensor_quant_preserves_returned_coefficient_view():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, src: pl.Tensor[[5, 64], pl.FP32]
+        ) -> tuple[pl.Tensor[[5, 64], pl.INT8], pl.Tensor[[5, 1], pl.FP32]]:
+            scale = pl.full([5, 1], dtype=pl.FP32, value=3.0)
+            codes = pl.quant(src, scale)
+            return codes, scale
+
+    backend.reset_for_testing()
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    mlir = codegen.PTOCodegen().generate(optimized)
+    assert "pto.tquant " in mlir
+    assert mlir.count("pto.tstore ") == 2
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

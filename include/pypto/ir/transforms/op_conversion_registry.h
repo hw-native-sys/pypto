@@ -33,11 +33,6 @@
 namespace pypto {
 namespace ir {
 
-namespace pass {
-/// Finish tensor row-quant conversions once the coefficient view definitions are available.
-StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body);
-}  // namespace pass
-
 /**
  * @brief Result of an op conversion rule
  *
@@ -56,6 +51,14 @@ struct ConversionResult {
   ConversionResult(std::vector<StmtPtr> stmts, ExprPtr expr)
       : prologue{std::move(stmts)}, result{std::move(expr)} {}
 };
+
+namespace pass {
+/// Finish tensor row-quant conversions once the coefficient view definitions are available.
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body, std::vector<ExprPtr>& returned_values);
+
+/// Load a GM slice feeding row quantization into a native FP32 column tile.
+ConversionResult MaterializeTensorCoefficientLoad(const CallPtr& load);
+}  // namespace pass
 
 /**
  * @brief Signature for custom conversion functions

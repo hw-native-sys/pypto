@@ -575,6 +575,8 @@ class ConsumerSpaceCollector : public IRVisitor {
     return it != consumer_reqs_.end() ? std::optional{it->second} : std::nullopt;
   }
 
+  bool FeedsRowCoefficient(const Var* var) const { return row_coefficients_.count(var) != 0; }
+
   /// Second phase: propagate collected requirements backward through
   ///   (a) ops registered with `set_output_memory_inherit_input()` — output
   ///       memory equals the first tile/tensor-typed input's, so a demand on
@@ -588,6 +590,10 @@ class ConsumerSpaceCollector : public IRVisitor {
   /// (output/dst defined after input/src), a single reverse-order sweep
   /// reaches the fixed point in O(N). Total pass cost stays O(N log N).
   void PropagateThroughInheritInputOps() {
+    // A computed coefficient can depend on a GM column through arithmetic or a loop initializer.
+    for (auto it = coefficient_edges_.rbegin(); it != coefficient_edges_.rend(); ++it) {
+      if (FeedsRowCoefficient(it->first)) row_coefficients_.insert(it->second);
+    }
     for (auto it = propagation_edges_.rbegin(); it != propagation_edges_.rend(); ++it) {
       const auto& [dst, src] = *it;
       auto out_it = consumer_reqs_.find(dst);
@@ -602,6 +608,15 @@ class ConsumerSpaceCollector : public IRVisitor {
   }
 
  protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
+      for (size_t i = 1; i < call->args_.size(); ++i) {
+        if (auto var = AsVarLike(call->args_[i])) row_coefficients_.insert(var.get());
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
   /// A loop carry's demand is equally a demand on the value that seeds it: the
   /// two share one buffer for the whole loop, so an accumulator allocated
   /// before the loop must be built the way the body's `tile.matmul_acc` reads
@@ -612,6 +627,7 @@ class ConsumerSpaceCollector : public IRVisitor {
     if (op && op->initValue_) {
       if (auto seed = AsVarLike(op->initValue_)) {
         propagation_edges_.emplace_back(op.get(), seed.get());
+        coefficient_edges_.emplace_back(op.get(), seed.get());
       }
     }
     IRVisitor::VisitExpr_(op);
@@ -620,6 +636,18 @@ class ConsumerSpaceCollector : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op) return;
     auto is_shaped = [](const TypePtr& t) { return As<TensorType>(t) || As<TileType>(t); };
+    const auto output_type = AsTensorTypeLike(op->var_->GetType());
+    if (output_type && output_type->dtype_ == DataType::FP32 && output_type->shape_.size() == 2 &&
+        IsConstValue(output_type->shape_[1], 1)) {
+      auto record_input = [&](const ExprPtr& input) {
+        if (const auto var = AsVarLike(input)) coefficient_edges_.emplace_back(op->var_.get(), var.get());
+      };
+      if (const auto rhs = As<Call>(op->value_)) {
+        for (const auto& input : rhs->args_) record_input(input);
+      } else {
+        record_input(op->value_);
+      }
+    }
 
     // Record a propagation edge `dst -> src` in program order when the RHS is
     // either a plain SSA alias (both sides shaped) or an inherit-input Call
@@ -688,6 +716,8 @@ class ConsumerSpaceCollector : public IRVisitor {
  private:
   const OpConversionRegistry& registry_;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
+  std::unordered_set<const Var*> row_coefficients_;
+  std::vector<std::pair<const Var*, const Var*>> coefficient_edges_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -1034,6 +1064,11 @@ class TensorToTileMutator : public TypePropagatingMutator {
 
     // Run the converter with bridged args
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
+    if (IsOp(call, "tensor.slice") && consumer_collector_.FeedsRowCoefficient(op->var_.get())) {
+      if (const auto load = As<Call>(conv_result.result); IsOp(load, "tile.load")) {
+        conv_result = pass::MaterializeTensorCoefficientLoad(load);
+      }
+    }
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
     std::vector<StmtPtr> stmts;
@@ -2036,20 +2071,25 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
       IRVisitor::VisitStmt_(op);
     }
   } tile_roots;
+  // Exit stores are synthesized below. Their values already count as uses
+  // when coefficient normalization removes dead intermediate views.
+  std::vector<ExprPtr> returned_values;
+  returned_values.reserve(outputs.size());
+  for (const auto& output : outputs) returned_values.push_back(output.value);
   auto indexed_body = SeqStmts::Flatten(new_stmts, span);
   if (mutator.HasRowQuant()) {
-    indexed_body = pass::LowerTensorRowQuantCoefficients(indexed_body);
+    indexed_body = pass::LowerTensorRowQuantCoefficients(indexed_body, returned_values);
     new_stmts = FlattenToStmts(indexed_body);
   }
   tile_roots.VisitStmt(indexed_body);
   std::vector<VarPtr> storage_roots = new_params;
   storage_roots.insert(storage_roots.end(), tile_roots.vars.begin(), tile_roots.vars.end());
-  std::vector<ExprPtr> returned_values;
-  returned_values.reserve(outputs.size());
-  for (const auto& output : outputs) returned_values.push_back(output.value);
   auto storage_indices = return_lineage::TraceExprsToParamIndices(returned_values, indexed_body,
                                                                   storage_roots, nullptr, new_params.size());
-  for (size_t i = 0; i < outputs.size(); ++i) outputs[i].storage_index = storage_indices[i];
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].storage_index = storage_indices[i];
+    outputs[i].value = returned_values[i];
+  }
 
   std::unordered_map<const Expr*, ExprPtr> stored_values;
 

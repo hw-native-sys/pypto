@@ -92,6 +92,7 @@ def _single_coefficient_window(
     out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
+        # Row two has a different scale from row zero.
         scale = pl.slice(table, [1, 1], [2, 0])
         offset = pl.fillpad(pl.full([1, 1], dtype=pl.FP32, value=7.0), pad_value=pl.PadValue.zero)
         quantized = pl.quant(src, scale)
@@ -104,11 +105,15 @@ def _quant_strided_gm_column(
     src: pl.Tensor[[16, 64], pl.FP32],
     table: pl.Tensor[[16, 8], pl.FP32],
     out: pl.Out[pl.Tensor[[16, 64], pl.INT8]],
+    summed: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
+        # Consecutive row scales in column one are eight floats apart in GM.
         scale = pl.slice(table, [16, 1], [0, 1])
-        out = pl.assemble(out, pl.quant(src, scale), [0, 0])
-    return out
+        doubled = pl.mul(scale, 2.0)
+        out = pl.assemble(out, pl.quant(src, doubled), [0, 0])
+        summed = pl.assemble(summed, pl.add(src, scale), [0, 0])
+    return out, summed
 
 
 @pl.jit
@@ -118,6 +123,7 @@ def _computed_row_coefficients(
     out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
+        # The slice must read the doubled values from the computed tile.
         computed = pl.mul(padded, 2.0)
         scales = pl.slice(computed, [16, 1], [0, 0])
         offsets = pl.fillpad(pl.full([16, 1], dtype=pl.FP32, value=7.0), pad_value=pl.PadValue.zero)
@@ -137,6 +143,39 @@ def _dynamic_asymmetric_quant(
         offsets = pl.full([16, 1], dtype=pl.FP32, value=128.0)
         out = pl.assemble(out, pl.quant(src, scales, offsets), [0, 0])
     return out
+
+
+def _returned_coefficient(rows, strided):
+    padded_rows = ((rows + 7) // 8) * 8
+
+    @pl.jit.incore
+    def kernel(
+        src: pl.Tensor[[rows, 64], pl.FP32],
+        table: pl.Tensor[[rows, 8], pl.FP32],
+    ) -> tuple[pl.Tensor[[rows, 64], pl.INT8], pl.Tensor[[rows, 1], pl.FP32]]:
+        if strided:
+            scale = pl.slice(pl.mul(table, 2.0), [rows, 1], [0, 1])
+        else:
+            scale = pl.full([rows, 1], dtype=pl.FP32, value=3.0)
+        codes = pl.quant(src, scale)
+        return codes, scale
+
+    @pl.jit
+    def program(
+        src: pl.Tensor[[rows, 64], pl.FP32],
+        table: pl.Tensor[[rows, 8], pl.FP32],
+        out: pl.Out[pl.Tensor[[rows, 64], pl.INT8]],
+        coefficient: pl.Out[pl.Tensor[[rows, 1], pl.FP32]],
+    ):
+        codes, scale = kernel(src, table)
+        with pl.at(level=pl.Level.CORE_GROUP):
+            values = pl.tile.load(codes, [0, 0], [rows, 64])
+            column = pl.tile.load(scale, [0, 0], [padded_rows, 1], valid_shape=[rows, 1])
+            out = pl.tile.store(values, [0, 0], out)
+            coefficient = pl.tile.store(column, [0, 0], coefficient)
+        return out, coefficient
+
+    return program
 
 
 _TAIL_COLUMNS = 47
@@ -204,6 +243,20 @@ def _quant_cases():
         rtol=0,
         atol=0,
     )
+    yield st.case(
+        _returned_coefficient(5, False),
+        src[:5].clone(),
+        torch.zeros(5, 8),
+        torch.empty((5, 64), dtype=torch.int8),
+        torch.empty((5, 1), dtype=torch.float32),
+        name="returned_coefficient",
+        golden=lambda t: {
+            "out": (t["src"] * 3.0).round().clamp(-128, 127).to(torch.int8),
+            "coefficient": torch.full_like(t["coefficient"], 3.0),
+        },
+        rtol=0,
+        atol=0,
+    )
 
     yield st.case(
         _single_row_tensor_quant_dequant,
@@ -227,15 +280,34 @@ def _quant_cases():
         atol=0,
     )
     padded = torch.full((16, 8), 17.0)
+    # Distinct adjacent columns expose a dropped column offset in either kernel.
     padded[:, :1] = scale * 0.5
     padded[:, 1:2] = scale
+    yield st.case(
+        _returned_coefficient(16, True),
+        src,
+        padded,
+        torch.empty_like(src, dtype=torch.int8),
+        torch.empty((16, 1), dtype=torch.float32),
+        name="returned_strided_coefficient",
+        golden=lambda t: {
+            "out": (t["src"] * (2.0 * t["table"][:, 1:2])).round().clamp(-128, 127).to(torch.int8),
+            "coefficient": 2.0 * t["table"][:, 1:2],
+        },
+        rtol=0,
+        atol=0,
+    )
     yield st.case(
         _quant_strided_gm_column,
         src,
         padded,
         torch.empty_like(src, dtype=torch.int8),
+        torch.empty_like(src),
         name="quant_strided_gm_column",
-        golden=lambda t: (t["src"] * t["table"][:, 1:2]).round().clamp(-128, 127).to(torch.int8),
+        golden=lambda t: {
+            "out": (t["src"] * (2.0 * t["table"][:, 1:2])).round().clamp(-128, 127).to(torch.int8),
+            "summed": t["src"] + t["table"][:, 1:2],
+        },
         rtol=0,
         atol=0,
     )

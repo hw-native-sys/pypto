@@ -55,6 +55,9 @@ static TypePtr DeduceRowQuantType(const std::vector<ExprPtr>& args, bool dequant
     CHECK_SPAN(parameter && parameter->shape_.size() == 2 && parameter->dtype_ == DataType::FP32,
                args[i]->span_)
         << name << " requires a rank-2 FP32 " << role;
+    const auto rows = As<ConstInt>(parameter->shape_[0]);
+    CHECK_SPAN(rows && rows->value_ > 0, args[i]->span_)
+        << name << " requires " << role << " to have a positive static physical row count";
     auto cols = As<ConstInt>(parameter->shape_[1]);
     auto parameter_valid = GetValidShape(parameter);
     auto valid_cols = As<ConstInt>(parameter_valid[1]);

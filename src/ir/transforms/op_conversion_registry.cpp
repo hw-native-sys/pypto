@@ -727,28 +727,6 @@ void OpConversionRegistry::RegisterMemoryOps() {
                                              GetKwargOr<bool>(kwargs, "clamp", false), span),
               span);
           std::vector<std::pair<std::string, std::any>> load_kwargs = {{"target_memory", MemorySpace::Vec}};
-          auto capacity = Fp32ColumnCapacity(full_shape, tensor_type->dtype_);
-          if (drop_dims.empty() && capacity && tensor_type->shape_.size() == 2) {
-            // TLOAD needs the same major axis in GM and Vec. A column of an ND matrix
-            // therefore lands in a row-pitched tile. A contiguous GM column instead
-            // needs whole 32-byte blocks along its row axis.
-            const auto layout =
-                tensor_type->tensor_view_ ? tensor_type->tensor_view_->layout : TensorLayout::ND;
-            const bool strided = layout == TensorLayout::ND && !IsConstOne(tensor_type->shape_[1]);
-            if (strided || !IsConstValue(full_shape[0], *capacity)) {
-              constexpr int64_t kFloatBlockWidth = 8;
-              const auto aligned =
-                  std::make_shared<ConstInt>(strided ? kFloatBlockWidth : *capacity, DataType::INDEX, span);
-              const auto storage = strided ? MakeShapeTuple({full_shape[0], aligned}, span)
-                                           : MakeShapeTuple({aligned, full_shape[1]}, span);
-              auto load =
-                  op_reg.Create("tile.load", {input, offset, storage, valid_shape}, load_kwargs, span);
-              auto column = std::make_shared<Var>("slice_column", load->GetType(), span);
-              return ConversionResult{
-                  {std::make_shared<AssignStmt>(column, load, span)},
-                  op_reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span), valid_shape}, span)};
-            }
-          }
           auto load_call = op_reg.Create("tile.load", {input, offset, shape, valid_shape}, load_kwargs, span);
           return apply_drop_dims(load_call);
         }
