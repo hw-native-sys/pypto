@@ -13,7 +13,7 @@ import re
 
 import pypto.language as pl
 import pytest
-from pypto import backend, codegen, ir
+from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
@@ -179,10 +179,13 @@ def _paired_fifo(*, rows=32, cols=512, dtype=pl.BF16, split=1, slot_size=32768, 
     @pl.program
     class Pair:
         @pl.function(type=pl.FunctionType.AIV)
-        def producer(self, slots: pl.Tensor[[256, 512], pl.BF16]):
+        def producer(self, slots: pl.Tensor[[256, 512], pl.BF16]) -> pl.Tensor[[256, 512], pl.BF16]:
             pl.aiv_initialize_pipe(gm_slot_tensor=slots, dir_mask=2, slot_size=32768, id=2)
             entry = pl.talloc_to_aic(shape=[16, 512], dtype=pl.BF16, split=1, id=2)
+            data = pl.tile.full([16, 512], dtype=pl.BF16, value=1.0)
+            pl.tile.store(data, [0, 0], entry)
             pl.tpush_to_aic(entry, split=1, id=2)
+            return slots
 
         @pl.function(type=pl.FunctionType.AIC)
         def consumer(self, slots: pl.Tensor[[256, 512], pl.BF16]):
@@ -193,9 +196,19 @@ def _paired_fifo(*, rows=32, cols=512, dtype=pl.BF16, split=1, slot_size=32768, 
             pl.tfree_to_aiv(entry)
 
         @pl.function(type=pl.FunctionType.Group)
-        def group(self, slots: pl.Tensor[[256, 512], pl.BF16]):
-            self.producer(slots)
+        def group(self, slots: pl.Tensor[[256, 512], pl.BF16]) -> pl.Tensor[[256, 512], pl.BF16]:
+            written = self.producer(slots)
             self.consumer(slots)
+            return written
+
+        @pl.function(type=pl.FunctionType.Spmd)
+        def launch(self, slots: pl.Tensor[[256, 512], pl.BF16]) -> pl.Tensor[[256, 512], pl.BF16]:
+            return self.group(slots)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, slots: pl.Tensor[[256, 512], pl.BF16]):
+            ring = self.launch(slots)
+            self.launch(ring)
 
     return Pair
 
@@ -219,6 +232,46 @@ def test_paired_fifo_accepts_equivalent_implicit_slot_count():
     mlir = _generate(_paired_fifo(), BackendType.Ascend950)
     assert mlir.count("gm_slot_tensor =") == 2
     assert "slot_num = 8" in mlir
+
+
+def test_reused_gm_ring_orders_both_task_submissions():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_paired_fifo())
+    functions = {f.name: f for f in lowered.functions.values()}
+    assert functions["consumer"].param_directions == [ir.ParamDirection.In]
+    for name in ("producer", "group", "launch", "main"):
+        assert functions[name].param_directions == [ir.ParamDirection.InOut], name
+    # The runtime TensorMap serializes the two tasks through the read/write ring argument.
+    orchestration = codegen.generate_orchestration(lowered, functions["main"]).code
+    assert orchestration.count(".add_inout(ext_slots)") == 2
+
+
+@pytest.mark.parametrize(
+    ("op", "producer_direction", "consumer_direction"),
+    [("system.aic_initialize_pipe", 1, 2), ("system.aiv_initialize_pipe", 2, 1)],
+)
+def test_gm_ring_effect_follows_the_producer(op, producer_direction, consumer_direction):
+    assert ir.get_op_arg_effect(op, 0, dir_mask=producer_direction) == ir.ArgEffect.ReadWrite
+    assert ir.get_op_arg_effect(op, 0, dir_mask=consumer_direction) == ir.ArgEffect.Read
+    assert ir.get_op_write_channel(op) == ir.WriteChannel.Dma
+
+
+def test_outlined_tile_pipe_handle_stays_a_scalar_input():
+    @pl.program
+    class TilePipe:
+        @pl.function
+        def main(self, base: pl.Scalar[pl.INT32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.aiv_initialize_pipe(c2v_consumer_buf=base, dir_mask=2, slot_size=1024, slot_num=2)
+                data = pl.tile.full([16, 16], dtype=pl.FP32, value=1.0)
+                pl.tile.store(data, [0, 0], out)
+            return out
+
+    outlined = passes.outline_incore_scopes()(TilePipe)
+    kernel = next(f for f in outlined.functions.values() if f.func_type == ir.FunctionType.InCore)
+    assert [p.name_hint for p in kernel.params] == ["base", "out"]
+    assert kernel.param_directions == [ir.ParamDirection.In, ir.ParamDirection.Out]
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,7 @@
 #include "pypto/ir/reinterpret_view_semantics.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 
@@ -49,6 +50,14 @@ TypePtr DeduceI32ScalarType(const std::vector<ExprPtr>& args,
   (void)args;
   (void)kwargs;
   return std::make_shared<ScalarType>(DataType::INT32);
+}
+
+// A producer may write only part of a GM slot before publishing it. Treat the
+// ring as in/out so the next task reusing it waits for this task to finish.
+OpArgEffectSpec::Resolver GmRingEffect(int producer_direction) {
+  return [producer_direction](const std::vector<std::pair<std::string, std::any>>& kwargs) {
+    return GetIntKwarg(kwargs, "dir_mask", 0) == producer_direction ? ArgEffect::ReadWrite : ArgEffect::Read;
+  };
 }
 
 TypePtr DeduceInitializePipeType(const std::vector<ExprPtr>& args,
@@ -337,6 +346,8 @@ REGISTER_OP("system.aic_initialize_pipe")
     .set_cross_core_role(core_affinity::CrossCoreRole::InitializePipe)
     .add_argument("c2v_consumer_buf", "C2V consumer buffer base (i32 SSA)")
     .add_argument("v2c_consumer_buf", "V2C consumer buffer base (i32 SSA)")
+    .set_arg_effect(0, GmRingEffect(core_affinity::kDirMaskC2V))
+    .set_write_channel(WriteChannel::Dma)
     .set_attr<int>("dir_mask")
     .set_attr<int>("slot_size")
     .set_attr<int>("slot_num")
@@ -358,6 +369,8 @@ REGISTER_OP("system.aiv_initialize_pipe")
     .set_cross_core_role(core_affinity::CrossCoreRole::InitializePipe)
     .add_argument("c2v_consumer_buf", "C2V consumer buffer base (i32 SSA)")
     .add_argument("v2c_consumer_buf", "V2C consumer buffer base (i32 SSA)")
+    .set_arg_effect(0, GmRingEffect(core_affinity::kDirMaskV2C))
+    .set_write_channel(WriteChannel::Dma)
     .set_attr<int>("dir_mask")
     .set_attr<int>("slot_size")
     .set_attr<int>("slot_num")

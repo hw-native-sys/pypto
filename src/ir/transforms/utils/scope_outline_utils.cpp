@@ -61,6 +61,9 @@ std::vector<CallWriteTarget> CallWriteTargets(const CallPtr& call) {
   if (!entry) return targets;
   const bool buffer_stage = entry->GetIRStage() == OpIRStage::Buffer;
   if (!buffer_stage && !entry->WritesAnyArg()) return targets;
+  // Tile pipe initialization only reads its two i32 SRAM handles. The
+  // single-Tensor overload binds the GM storage accessed by the producer.
+  if (!buffer_stage && op_predicates::IsTilePipeInitializer(call)) return targets;
   for (size_t i = 0; i < call->args_.size(); ++i) {
     ArgEffect effect;
     if (buffer_stage) {

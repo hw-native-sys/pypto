@@ -19,6 +19,8 @@ Pass the same contiguous ND tensor as `gm_slot_tensor` to both peer initializers
 uses its own pipe ID and ring. The ring needs at least `slot_size * slot_num` bytes of static storage.
 Both peers must agree on `slot_size` and the effective `slot_num` (8 by default for a one-way pipe).
 Initialize each pipe once, outside loops, on every path that reaches a transfer.
+The producer marks the ring as read-write at task submission. To reuse it in another launch, return
+the ring and pass that result to the next launch so the runtime orders the two tasks.
 Use separate ring storage for core groups that execute concurrently. Only the payload tiles consume
 on-chip storage. The FIFO slots are in GM.
 
