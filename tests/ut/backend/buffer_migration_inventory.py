@@ -370,6 +370,8 @@ MIGRATION_FAMILIES = (
     MigrationFamily(
         "G20: Cross-core pipe ownership",
         (
+            "system.talloc_to_aic",
+            "system.talloc_to_aiv",
             "tile.tpush_to_aic",
             "tile.tpush_to_aiv",
             "tile.tpop_from_aic",

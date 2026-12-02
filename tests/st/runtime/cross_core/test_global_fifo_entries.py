@@ -104,16 +104,16 @@ def exchange_vector(source: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.O
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def exchange_cube(identity: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
+def exchange_cube(weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
     pl.aic_initialize_pipe(gm_slot_tensor=v2c, dir_mask=2, slot_size=2048, slot_num=2, id=2)
     pl.aic_initialize_pipe(gm_slot_tensor=c2v, dir_mask=1, slot_size=4096, slot_num=2, id=4)
-    unit = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
-    right = pl.tile.move(unit, target_memory=pl.Mem.Right)
+    scale = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+    left = pl.tile.move(scale, target_memory=pl.Mem.Left)
     for _ in pl.range(6):
         received = pl.tpop_entry_from_aiv(shape=[32, 32], dtype=pl.BF16, split=1, id=2)
         data = pl.tile.load(received, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         pl.tfree_to_aiv(received)
-        result = pl.tile.matmul(pl.tile.move(data, target_memory=pl.Mem.Left), right)
+        result = pl.tile.matmul(left, pl.tile.move(data, target_memory=pl.Mem.Right))
         sent = pl.talloc_to_aiv(shape=[32, 32], dtype=pl.FP32, split=1, id=4)
         pl.tile.store(result, [0, 0], sent)
         pl.tpush_to_aiv(sent, split=1, id=4)
@@ -121,33 +121,35 @@ def exchange_cube(identity: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor):
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
 def exchange_group(
-    source: pl.Tensor, unit: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]
+    source: pl.Tensor, weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]
 ):
     out = exchange_vector(source, v2c, c2v, out)
-    exchange_cube(unit, v2c, c2v)
+    exchange_cube(weights, v2c, c2v)
     return out
 
 
 @pl.jit(auto_scope=False)
-def echo(source: pl.Tensor, unit: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]):
+def echo(source: pl.Tensor, weights: pl.Tensor, v2c: pl.Tensor, c2v: pl.Tensor, out: pl.Out[pl.Tensor]):
     with pl.spmd(1):
-        exchange_group(source, unit, v2c, c2v, out)
+        exchange_group(source, weights, v2c, c2v, out)
     return out
 
 
 def _echo_case():
-    # Two independent pipes wrap three times. AIC widens the return path to
-    # FP32 so mixing up either the descriptor or the slot stride corrupts data.
+    # The AIC doubles the lower 16 rows in every frame so that even swapping
+    # the two AIV lanes in both directions changes the round-trip result.
     data = ((torch.arange(192 * 32).reshape(192, 32) % 251) - 125).bfloat16()
+    scales = torch.ones(32, dtype=torch.bfloat16)
+    scales[16:] = 2
     return st.case(
         echo,
         data,
-        torch.eye(32, dtype=torch.bfloat16),
+        torch.diag(scales),
         torch.zeros(64, 32, dtype=torch.bfloat16),
         torch.zeros(64, 32),
         torch.full(data.shape, float("nan")),
         name="gm_entry_two_pipe_echo",
-        golden=lambda tensors: tensors["source"].float(),
+        golden=lambda tensors: tensors["source"].float() * tensors["weights"].diagonal().repeat(6)[:, None],
         rtol=0,
         atol=0,
     )

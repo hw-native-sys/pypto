@@ -57,6 +57,8 @@ class KernelAbiVisitor : public ir::IRVisitor {
         abi_.runtime_split_fifo_push_count += IsSplitEndpoint(call);
       } else if (ir::IsOp(call, "tile.tpop_from_aic")) {
         abi_.runtime_split_fifo_pop_count += IsSplitEndpoint(call);
+      } else if (ir::IsOp(call, "system.talloc_to_aic")) {
+        abi_.needs_runtime_split_fifo_bridge |= IsSplitEndpoint(call);
       }
     }
     IRVisitor::VisitExpr_(call);
@@ -115,7 +117,7 @@ AscendKernelAbi AnalyzeAscendKernelAbi(const ir::FunctionPtr& func, const Backen
   // 910's runtime supplies the distance to the uncached GM alias. 950
   // expresses the bypass policy in the load instruction.
   abi.uses_l2_cache_offset = abi.uses_l2_bypass_load && spec.uses_l2_bypass_alias_offset;
-  abi.needs_runtime_split_fifo_bridge =
+  abi.needs_runtime_split_fifo_bridge |=
       abi.runtime_split_fifo_push_count != 0 || abi.runtime_split_fifo_pop_count != 0;
   abi.needs_runtime_aiv_lane_prologue_strip = func->func_type_ == ir::FunctionType::AIV &&
                                               abi.requires_dual_aiv_dispatch && abi.uses_subblock_param &&

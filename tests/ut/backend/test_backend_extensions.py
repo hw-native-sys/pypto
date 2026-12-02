@@ -174,6 +174,15 @@ def test_split_fifo_bridge_and_fixed_lane(name, func_type, counts, fixed_lane):
         assert abi.needs_runtime_split_fifo_bridge == any(expected)
 
 
+@pytest.mark.parametrize("split", [0, 1])
+def test_gm_fifo_acquire_selects_runtime_lane_on_a2a3(split):
+    func = _function(_call("system.talloc_to_aic", {"split": split}), attrs={"dual_aiv_dispatch": True})
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        abi = backend.analyze_ascend_kernel_abi(func, _target(target))
+        assert abi.needs_runtime_split_fifo_bridge == (target == backend.BackendType.Ascend910 and split == 1)
+        assert (abi.runtime_split_fifo_push_count, abi.runtime_split_fifo_pop_count) == (0, 0)
+
+
 @pytest.mark.parametrize("bad_split", [True, False, "up/down", 0.125])
 def test_split_fifo_preserves_invalid_kwarg_error(bad_split):
     # Explicit no-split dual dispatch still bridges split FIFO endpoints on 910.

@@ -1209,6 +1209,55 @@ _SPLIT_FIFO_TEMPLATE_MARKERS = (
 
 _RUNTIME_SPLIT_FIFO_LANE_ARG = "PYPTO_SPLIT_RUNTIME_LANE_ARG"
 
+_A2A3_SPLIT_FIFO_BRIDGE = """\
+#if defined(__CPU_SIM) || defined(__COSTMODEL)
+#define PYPTO_SPLIT_RUNTIME_LANE_ARG(subblock_id)
+#define pypto_runtime_TALLOC TALLOC
+#define pypto_runtime_TPUSH TPUSH
+#define pypto_runtime_TPOP TPOP
+#else
+#define PYPTO_SPLIT_RUNTIME_LANE_ARG(subblock_id) , subblock_id
+
+// A2/A3's native GM acquire/pop read the hardware subblock ID. Acquire the
+// slot base once and select this AIV's rows using the runtime dispatch lane.
+template <TileSplitAxis Split, typename Entry>
+__aicore__ inline void pypto_select_gm_fifo_rows(Entry& entry, int32_t lane) {
+    static_assert(Split == TileSplitAxis::TILE_UP_DOWN, "GM FIFO entries require a row split");
+    constexpr auto rows = Entry::staticShape[GlobalTensorDim::DIM_3];
+    constexpr auto cols = Entry::staticShape[GlobalTensorDim::DIM_4];
+    TASSIGN(entry, entry.data() + lane * rows * cols);
+}
+
+template <typename Pipe, typename Entry, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TALLOC(Pipe& pipe, Entry& entry, int32_t lane) {
+    auto event = TALLOC<Pipe, Entry, TileSplitAxis::TILE_NO_SPLIT>(pipe, entry);
+    pypto_select_gm_fifo_rows<Split>(entry, lane);
+    return event;
+}
+
+template <typename Pipe, typename Data, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TPUSH(Pipe& pipe, Data& data, int32_t lane) {
+    if constexpr (is_global_data_v<Data>) {
+        return TPUSH<Pipe, Data, Split>(pipe, data);
+    } else {
+        return TPUSH<Pipe, Data, Split>(pipe, data, lane);
+    }
+}
+
+template <typename Pipe, typename Data, TileSplitAxis Split>
+__aicore__ inline auto pypto_runtime_TPOP(Pipe& pipe, Data& data, int32_t lane) {
+    if constexpr (is_global_data_v<Data>) {
+        auto event = TPOP<Pipe, Data, TileSplitAxis::TILE_NO_SPLIT>(pipe, data);
+        pypto_select_gm_fifo_rows<Split>(data, lane);
+        return event;
+    } else {
+        return TPOP<Pipe, Data, Split>(pipe, data, lane);
+    }
+}
+#endif
+
+"""
+
 
 def _uses_explicit_aiv_fifo_lane(func: _ir_core.Function) -> bool:
     """Identify authored logical lanes independently of the runtime bridge backend."""
@@ -1249,7 +1298,7 @@ def _second_call_argument_end(code: str, args_start: int, args_end: int, func_na
     if top_level_commas == 2:
         return None
     if top_level_commas != 1:
-        raise RuntimeError(f"{func_name}: expected split TPUSH/TPOP to have pipe, tile and an optional lane")
+        raise RuntimeError(f"{func_name}: expected a split FIFO call with pipe, data and an optional lane")
     return args_end
 
 
@@ -1259,13 +1308,12 @@ def _forward_runtime_lane_to_split_fifo_calls(
     *,
     abi: _backend_core.AscendKernelAbi,
 ) -> tuple[str, bool]:
-    """Pass the runtime AIV lane directly to split PTO-ISA TPUSH/TPOP calls.
+    """Pass the runtime AIV lane to split FIFO operations that use an implicit lane.
 
     The A2A3 runtime dispatch payload has the authoritative lane identity, while
     PTO-ISA's zero-argument ``get_subblockid()`` can remain zero on both lanes.
-    Its explicit TPUSH/TPOP overloads calculate the per-call byte offset from
-    the actual tile type, so this remains correct when one automatic FIFO carries
-    differently sized transfers at different points in a mixed kernel.
+    Tile entries take the explicit lane on push/pop. GM entries use it to
+    select their row band on allocation/pop. Publishing only signals readiness.
     """
 
     if not abi.needs_runtime_split_fifo_bridge:
@@ -1273,9 +1321,10 @@ def _forward_runtime_lane_to_split_fifo_calls(
     expected_pushes, expected_pops = _runtime_split_fifo_endpoint_counts(func, abi=abi)
 
     params_start, params_end, body_start, body_end = _find_ptoas_function(func.name, ptoas_code)
-    call_pattern = re.compile(r"\b(TPUSH|TPOP)\s*(<)")
+    call_pattern = re.compile(r"\b(TALLOC|TPUSH|TPOP)\s*(<)")
+    insertions: list[tuple[int, str]] = []
     lane_positions: list[int] = []
-    rewritten_counts = {"TPUSH": 0, "TPOP": 0}
+    rewritten_counts = {"TALLOC": 0, "TPUSH": 0, "TPOP": 0}
     position = body_start + 1
     while (match := call_pattern.search(ptoas_code, position, body_end)) is not None:
         template_start = match.start(2)
@@ -1297,6 +1346,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
             raise RuntimeError(f"{func.name}: unterminated split {match.group(1)} call")
         insertion_at = _second_call_argument_end(ptoas_code, args_start, args_end, func.name)
         if insertion_at is not None:
+            insertions.append((match.start(1), "pypto_runtime_"))
             lane_positions.append(insertion_at)
         rewritten_counts[match.group(1)] += 1
         position = args_end + 1
@@ -1329,9 +1379,7 @@ def _forward_runtime_lane_to_split_fifo_calls(
                 f"{func.name}: PTOAS function is missing its trailing runtime subblock parameter"
             )
         subblock_param = trailing_param.group(1)
-    insertions = [
-        (position, f" {_RUNTIME_SPLIT_FIFO_LANE_ARG}({subblock_param})") for position in lane_positions
-    ]
+    insertions.extend((end, f" {_RUNTIME_SPLIT_FIFO_LANE_ARG}({subblock_param})") for end in lane_positions)
     if add_runtime_param:
         separator = "" if not ptoas_code[params_start + 1 : params_end].strip() else ", "
         insertions.append((params_end, f"{separator}int32_t {subblock_param}"))
@@ -1468,17 +1516,11 @@ def _generate_kernel_wrapper(
     fifo_lane_arg_bridge = ""
     fifo_lane_arg_cleanup = ""
     if fifo_uses_subblock:
-        # PTO-ISA exposes the explicit runtime-lane TPUSH/TPOP overload only on
-        # A2A3 device code. CPU simulation and the in-core cost model already
-        # model their lane context through the ordinary two-argument endpoint.
-        fifo_lane_arg_bridge = (
-            "#if defined(__CPU_SIM) || defined(__COSTMODEL)\n"
-            f"#define {_RUNTIME_SPLIT_FIFO_LANE_ARG}(subblock_id)\n"
-            "#else\n"
-            f"#define {_RUNTIME_SPLIT_FIFO_LANE_ARG}(subblock_id) , subblock_id\n"
-            "#endif\n\n"
+        fifo_lane_arg_bridge = _A2A3_SPLIT_FIFO_BRIDGE
+        fifo_lane_arg_cleanup = (
+            f"#undef {_RUNTIME_SPLIT_FIFO_LANE_ARG}\n"
+            "#undef pypto_runtime_TALLOC\n#undef pypto_runtime_TPUSH\n#undef pypto_runtime_TPOP\n\n"
         )
-        fifo_lane_arg_cleanup = f"#undef {_RUNTIME_SPLIT_FIFO_LANE_ARG}\n\n"
 
     # Resolve SPMD block identity once from intrinsic.h::get_block_idx(args) /
     # get_block_num(args). Locals are declared whenever any function in the
