@@ -167,8 +167,8 @@ See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
 writes a converted NZ Mat tile for reuse by Cube. Use
 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)` to insert the converted
-window in an existing noncompact NZ Mat tile. The source must be fully valid
-and the constant column offset must be aligned to 32 bytes. The first scale
+window in an existing noncompact NZ Mat tile. Use fully valid Acc rows. The valid width and column offset must both
+be aligned to 32 destination bytes, including a runtime column offset. The first scale
 word applies to the first source column. All three operations accept
 `pre_relu=True` to apply ReLU to the accumulator before conversion.
 

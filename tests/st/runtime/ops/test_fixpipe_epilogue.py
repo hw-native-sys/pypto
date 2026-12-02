@@ -354,10 +354,12 @@ def vector_scale_writebacks(
         eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         copied = pl.tile.matmul(pl.tile.move(local, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
         pl.tile.store(copied, [0, 0], mat_out)
-        # Preserve the first panel; the second panel receives per-channel
-        # dequantization with ReLU at a nonzero destination row.
+        # The insert updates only the first 16 columns of the second panel.
+        # Check both untouched regions, including the invalid Acc-column tail.
         panel = pl.tile.load(parent, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
-        panel = pl.tile.assemble(panel, acc, [32, 0], pre_quant=scale, pre_relu=True)
+        narrowed = pl.tile.load(rhs, [0, 0], [64, 32], valid_shape=[64, 16], target_memory=pl.Mem.Mat)
+        partial = pl.tile.matmul(pl.tile.move(lhs_mat, pl.Mem.Left), pl.tile.move(narrowed, pl.Mem.Right))
+        panel = pl.tile.assemble(panel, partial, [32, 0], pre_quant=scale, pre_relu=True)
         readback = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
         pl.tile.store(readback, [0, 0], inserted)
     return gm_out, mat_out, inserted
@@ -372,7 +374,8 @@ def _vector_scale_case():
     expected = ((lhs.int() @ rhs.int()).float() * factors).half()
 
     parent = torch.full((64, 32), -7.0, dtype=torch.float16)
-    inserted = torch.cat((parent[:32], expected.relu()))
+    inserted = parent.clone()
+    inserted[32:, :16] = expected.relu()[:, :16]
     return st.case(
         vector_scale_writebacks,
         lhs,

@@ -152,7 +152,7 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
 Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
 NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)`
-可将转换后的窗口写入已有的非紧凑 NZ Mat tile。源 tile 必须完全有效，列偏移必须是按 32 字节对齐的常量。
+可将转换后的窗口写入已有的非紧凑 NZ Mat tile。Acc 的行必须完全有效，有效宽度和列偏移（包括运行时偏移）均须按目标类型的 32 字节对齐。
 第一个缩放参数对应源窗口的第一列。这三个操作均可通过 `pre_relu=True` 在转换前
 对累加器应用 ReLU。
 

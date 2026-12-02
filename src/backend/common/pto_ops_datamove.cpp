@@ -283,7 +283,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     auto r = ir::As<ir::ConstInt>(result_tile_type->shape_[i]);
     full_window_acc_to_mat = s && r && s->value_ == r->value_;
   }
-  if (fixpipe_insert && pre_quant.has_value()) {
+  if (fixpipe_insert && has_scale) {
     // Both architectures write the physical Acc rows and a whole number of
     // 32-byte NZ channel blocks. A partial block could overwrite neighboring
     // values in the destination even when the logical window fits.
@@ -292,14 +292,14 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
                    target_view.fractal == ir::tile_view_semantics::GetImplicitFractal(ir::MemorySpace::Mat) &&
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
-        << "tile.assemble with scalar pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
+        << "tile.assemble with pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
     const int64_t block_cols = result_tile_type->dtype_.GetBit() == 8 ? 32 : 16;
     const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     CHECK_SPAN(ir::AreExprsEqual(source_tile_type->shape_[0], source_view.valid_shape[0]) && valid_cols &&
                    valid_cols->value_ % block_cols == 0 &&
                    (!off_col_c || off_col_c->value_ % block_cols == 0),
                op->span_)
-        << "tile.assemble with scalar pre_quant requires fully valid Acc rows and a valid width and column "
+        << "tile.assemble with pre_quant requires fully valid Acc rows and a valid width and column "
            "offset aligned to "
         << block_cols << " elements";
     full_window_acc_to_mat =

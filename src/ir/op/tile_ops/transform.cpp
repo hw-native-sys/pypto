@@ -710,16 +710,20 @@ TypePtr DeduceTileAssembleType(const std::vector<ExprPtr>& args,
         << "tile.assemble with a scale tile requires a noncompact, 512-byte NZ Mat target";
     // TINSERT writes the physical Acc rows and rounds its valid columns to an
     // entire NZ channel block. Preserve data outside the logical window.
-    CHECK_SPAN(tile_view_semantics::ShapeExprListsEquivalent(GetValidShape(source_type), source_type->shape_),
-               span)
-        << "tile.assemble with a scale tile requires fully valid Acc rows and columns";
+    const auto valid = GetValidShape(source_type);
+    const auto valid_cols = As<ConstInt>(valid[1]);
+    const int64_t channels = target_type->dtype_.GetBit() == 8 ? 32 : 16;
+    CHECK_SPAN(
+        AreExprsEqual(valid[0], source_type->shape_[0]) && valid_cols && valid_cols->value_ % channels == 0,
+        span)
+        << "tile.assemble with a scale tile requires fully valid Acc rows and a valid width aligned to "
+        << channels << " elements";
     auto offsets = As<MakeTuple>(args[2]);
     CHECK_SPAN(offsets->elements_.size() == 2, span)
         << "tile.assemble with a scale tile requires two offsets";
     auto col = As<ConstInt>(offsets->elements_[1]);
-    const int64_t channels = target_type->dtype_.GetBit() == 8 ? 32 : 16;
-    CHECK_SPAN(col && col->value_ % channels == 0, span)
-        << "tile.assemble with a scale tile requires a constant column offset aligned to " << channels;
+    CHECK_SPAN(!col || col->value_ % channels == 0, span)
+        << "tile.assemble with a scale tile requires a column offset aligned to " << channels;
   }
   const bool has_pre_quant = scalar_scale || vector_scale;
   CHECK(target_type->dtype_ == source_type->dtype_ || fixpipe_downcast || has_pre_quant)

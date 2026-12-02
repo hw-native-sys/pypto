@@ -10028,6 +10028,13 @@ def test_fixpipe_assemble_requires_an_aligned_window_and_scale_coverage():
     short = ir.Var("short", ir.TileType([1, 16], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
     result = ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=scale)
     assert result.args[-1] is scale
+    # A dynamic column offset carries the same alignment precondition as a
+    # scalar-scaled insert.
+    column = ir.Var("column", ir.ScalarType(DataType.INDEX), span)
+    assert ir.op.tile.assemble(mat, acc, [0, column], pre_quant=scale).args[-1] is scale
+    narrow = ir.op.tile.set_validshape(acc, 32, 15)
+    with pytest.raises(ValueError, match="valid width aligned to 16"):
+        ir.op.tile.assemble(mat, narrow, [0, 16], pre_quant=scale)
     with pytest.raises(ValueError, match="column offset aligned to 16"):
         ir.op.tile.assemble(mat, acc, [0, 1], pre_quant=scale)
     with pytest.raises(ValueError, match="valid scale word"):

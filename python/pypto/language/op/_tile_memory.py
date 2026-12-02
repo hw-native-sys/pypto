@@ -350,7 +350,7 @@ def assemble(
             target and fully valid Acc rows. The valid source width and destination
             column offset must span whole 32-byte blocks of the destination dtype.
 
-            A full-valid A5 Acc tile can take packed INT64/UINT64 per-column
+            An A5 Acc tile can take packed INT64/UINT64 per-column
             controls in ``Mem.Scaling``. Channel zero applies to the first
             source column at the insertion offset. The destination is an NZ Mat
             tile and its column offset must start on a 32-byte channel block.
