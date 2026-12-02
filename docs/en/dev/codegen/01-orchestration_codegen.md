@@ -94,11 +94,9 @@ This allows extensible operation codegen without modifying the core visitor.
 ```
 
 The runtime SDK supplies include paths and helper sources from its `build_config.py`.
-On A5, compiling a Program with `RuntimeKind.HOST_BUILD_GRAPH` selects Simpler's
-`host_build_graph` implementation. `RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL`
-resolves to the same implementation (see `docs/en/dev/codegen/02-kernel_wrapper.md`
-for why the two selections, once distinct, now coincide). A2/A3 HBG continues to
-use `host_build_graph`. Each chip sub-build records the selected implementation in
+Compiling a Program with `RuntimeKind.HOST_BUILD_GRAPH` selects Simpler's
+`host_build_graph` implementation on both A2/A3 and A5.
+Each chip sub-build records the selected implementation in
 `kernel_config.py`, including built-in collectives. Loading a previously compiled
 artifact uses the implementation recorded in that artifact.
 

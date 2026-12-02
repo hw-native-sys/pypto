@@ -544,18 +544,9 @@ class TestMakeCacheKey:
         assert key_tmrb != key_hbg, "runtime must split the cache key"
 
     def test_a5_hbg_cache_names_physical_implementation(self):
-        """Before Simpler #3262, ``HOST_BUILD_GRAPH`` on A5 named a distinct
-        physical implementation (``percounter``) from ``HOST_BUILD_GRAPH_EXPERIMENTAL``
-        (``host_build_graph``, "the original A5 host graph scheduler"). That PR
-        retired the original implementation's directory and renamed ``percounter``'s
-        directory to ``host_build_graph``, so both kinds now resolve to, and cache
-        under, the one remaining implementation."""
         hbg = self._make_key(platform="a5", runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
-        experimental = self._make_key(platform="a5", runtime=passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL)
         assert hbg.compile_opts is not None
         assert ("runtime", "host_build_graph") in hbg.compile_opts
-        assert experimental.compile_opts is not None
-        assert ("runtime", "host_build_graph") in experimental.compile_opts
 
 
 class TestResolveRuntime:

@@ -236,11 +236,7 @@ void BindPass(nb::module_& m) {
              "Task graph built on the AICPU, dependencies auto-derived through the TensorMap "
              "(default)")
       .value("HOST_BUILD_GRAPH", RuntimeKind::HostBuildGraph,
-             "Host CPU builds the whole task graph up front; required for Graph Execution")
-      .value("HOST_BUILD_GRAPH_EXPERIMENTAL", RuntimeKind::HostBuildGraphExperimental,
-             "Explicit selection of the original A5 host graph implementation. Since Simpler "
-             "#3262 retired that implementation, this now resolves to the same implementation "
-             "as HOST_BUILD_GRAPH on A5 — kept for compatibility, not a distinct implementation");
+             "Host CPU builds the whole task graph up front; required for Graph Execution");
 
   passes.def("is_host_build_graph", &IsHostBuildGraph, nb::arg("kind"));
 

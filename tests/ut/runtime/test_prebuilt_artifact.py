@@ -292,11 +292,9 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
 
 
 def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
-    """Before Simpler #3262, HOST_BUILD_GRAPH_EXPERIMENTAL already recorded
-    runtime_name="host_build_graph" — the name a fresh post-#3262 HOST_BUILD_GRAPH
-    artifact now also uses, for a physically different (retired) implementation.
-    A name-based check alone cannot tell these apart; the schema bump to 3 rejects
-    every pre-#3262 (schema 2) A5 HBG manifest regardless of which name it recorded."""
+    """Schema 3 rejects binaries for the retired A5 scheduler even when their
+    manifest records the current runtime name, ``host_build_graph``.
+    """
     _chip(tmp_path)
     _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)
     manifest = tmp_path / _prebuilt.BINARY_MANIFEST

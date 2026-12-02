@@ -253,16 +253,9 @@ enum class RuntimeKind : uint8_t {
   /// Host CPU builds the whole task graph up front, which is what makes Graph
   /// Execution (record once, replay) possible.
   HostBuildGraph = 1,
-  /// Explicit selection of the original A5 host graph scheduler. Since Simpler #3262
-  /// retired that implementation's directory, this now resolves to the same
-  /// implementation as HostBuildGraph on A5 — kept for compatibility, not a distinct
-  /// physical implementation.
-  HostBuildGraphExperimental = 2,
 };
 
-inline constexpr bool IsHostBuildGraph(RuntimeKind kind) {
-  return kind == RuntimeKind::HostBuildGraph || kind == RuntimeKind::HostBuildGraphExperimental;
-}
+inline constexpr bool IsHostBuildGraph(RuntimeKind kind) { return kind == RuntimeKind::HostBuildGraph; }
 
 inline constexpr RuntimeKind kDefaultRuntimeKind = RuntimeKind::TensorMapAndRingBuffer;
 

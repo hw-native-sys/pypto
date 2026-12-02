@@ -422,7 +422,6 @@ def test_cannbot_binding_rejects_unproven_cache_line_views(tmp_path, shape):
     [
         ("a5sim", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER),
         ("a2a3", passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER),
-        ("a2a3", passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL),
     ],
 )
 def test_cannbot_binding_rejects_unsupported_target(tmp_path, platform, runtime):
@@ -431,14 +430,8 @@ def test_cannbot_binding_rejects_unsupported_target(tmp_path, platform, runtime)
         binding.prepare(_context((32,)), platform, runtime, str(tmp_path))
 
 
-def test_cannbot_binding_honors_experimental_hbg_alias(tmp_path, monkeypatch):
-    """HOST_BUILD_GRAPH_EXPERIMENTAL now resolves to the same A5 HBG implementation
-    as HOST_BUILD_GRAPH (Simpler #3262 retired the implementation it used to name),
-    so it must be admitted past the platform/runtime guard here too — the same
-    guard that used to reject it. Stubs CANNBotDSLProvider.prepare() with a marker
-    exception so the guard is exercised deterministically, independent of whether
-    the optional ``cannbotdsl`` package happens to be installed in this environment.
-    """
+def test_cannbot_binding_accepts_a5_hbg(tmp_path, monkeypatch):
+    """The A5 HBG target passes the guard and reaches provider preparation."""
 
     class _Marker(Exception):
         pass
@@ -450,7 +443,7 @@ def test_cannbot_binding_honors_experimental_hbg_alias(tmp_path, monkeypatch):
     binding = CANNBotDSLBinding(CANNBotDSLProvider(), object())
     context = _context((32,))
     with pytest.raises(_Marker):
-        binding.prepare(context, "a5", passes.RuntimeKind.HOST_BUILD_GRAPH_EXPERIMENTAL, str(tmp_path))
+        binding.prepare(context, "a5", passes.RuntimeKind.HOST_BUILD_GRAPH, str(tmp_path))
 
 
 def test_automatic_discovery_is_request_owned_and_identity_based(native_api):
