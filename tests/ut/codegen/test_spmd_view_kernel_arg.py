@@ -118,13 +118,34 @@ def test_output_view_uses_outer_inout_direction(tmp_path):
     def entry(out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
             with pl.spmd(1):
-                out = fill(out[0:1, :])
+                _result = fill(out[0:1, :])
         return out
 
     source = _orchestration(tmp_path, entry)
 
     assert re.search(r"add_inout\(view", source), source
     assert not re.search(r"add_output\(view", source), source
+
+
+def test_escaping_view_result_is_rejected(tmp_path):
+    """A kernel result written through a partial view cannot be aliased safely.
+
+    Return lineage stops at narrowing views, so the orchestration would alias
+    the parent tensor and lose the view offset. Reject instead.
+    """
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(out: pl.Out[pl.Tensor[[4, 128], pl.FP32]]):
+        with pl.spmd(1):
+            part = fill(out[1:2, :])
+        return part
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, entry)
 
 
 def test_readonly_view_of_inout_base_stays_input(tmp_path):
