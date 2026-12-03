@@ -1212,7 +1212,10 @@ def test_auth_maintenance_only_runs_on_schedule_or_dispatch():
     assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
     job = workflow["jobs"]["auth-maintenance"]
     gemini = workflow["jobs"]["gemini-auth-maintenance"]
-    assert job["if"] == gemini["if"] and "auth-maintenance --model" in gemini["steps"][-1]["run"]
+    assert job["if"] == gemini["if"]
+    assert gemini["steps"][-1]["run"] == (
+        "python .github/scripts/run_gemini_review.py auth-maintenance --model gemini-4-hydrogen-medium"
+    )
     assert workflow_expression(job["if"], {"vars": {"CODEX_REVIEW_ENABLED": "true"}})
     assert not workflow_expression(
         job["if"], {"vars": {"AI_REVIEW_ENABLED": "false", "CODEX_REVIEW_ENABLED": "true"}}

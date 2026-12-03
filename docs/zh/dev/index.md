@@ -338,7 +338,8 @@ Codex 通过 `codex exec resume` 恢复准确的根会话，Gemini 通过 `agy -
 关闭 PR 时，`AI Review Cleanup` 为两个模型分别删除
 `pypto-<provider>-sessions-<repository-id>-<pr-number>` 卷及其 `-index` 配套卷，
 无论是否合并，也适用于草稿、机器人创建的 PR 和已禁用审查的情况。
-每个模型的清理、审查和登录维护共用各自的 runner 锁。创建或恢复卷之前，可信宿主机查询会检查当前 PR 状态、
+Codex 的审查、清理和登录维护共用一把 runner 锁。Gemini 按仓库 ID 和 PR 编号加独占锁，
+审查和清理会持锁直到写完检查点或移除会话卷。不同 PR 可以并行。创建或恢复卷之前，可信宿主机查询会检查当前 PR 状态、
 head 和最近一次关闭事件；卷标签记录该关闭事件，使重新打开的 PR 开始新会话，
 延迟到达的清理保留新会话并删除旧卷。排队的审查发现 PR 已关闭、变为草稿或
 head 已更新时，会跳过审查和产物发布。GitHub 状态仍可能在读取后变化；排队的
@@ -348,7 +349,7 @@ head 已更新时，会跳过审查和产物发布。GitHub 状态仍可能在�
 Shell trap 和独立的 `always()` 步骤会删除本次尝试的容器、私有网络及凭据快照，
 也覆盖审查被取消的情况。会话卷及共享的出口网络（egress network）与 relay 会保留。
 
-开始下一次审查前，可信宿主机代码会在同一个 runner 锁内检查遗留资源。
+开始下一次审查前，可信宿主机代码会在审查锁内检查遗留资源。
 它使用 **Actions: read** 权限查询 GitHub，只有资源所属的准确运行尝试为
 `completed`，且仓库和工作流身份一致时才删除资源。只通过归属标签发现资源；
 缺少完整标签的历史遗留资源需要单独进行一次人工清理。仍在运行的尝试及其他仓库的资源
@@ -372,12 +373,13 @@ Runner 故障可能阻止 `always()` 步骤执行，下一次在同一宿主机�
 Gemini 使用 runner 上已安装的 `~/.local/share/pypto-gemini-review/run`。启用前部署以下两个命令：
 
 ```text
-run review-session --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session [--session-lock-fd FD] --model MODEL --effort medium --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
-工作流选择 `gemini-4-neon-high` 和 high 推理强度。启动脚本沿用非 root 容器、临时 Google OAuth 副本、
-代理和固定镜像 `localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e`。
+审查工作流使用 `gemini-4-hydrogen-medium`，推理强度为 `medium`。账号维护使用同一模型 ID。
+启动脚本沿用非 root 容器、临时 Google OAuth 副本、代理和固定镜像
+`localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e`。
 将输入目录的 `workspace`、`discussion.json`、`schema.json`、`pr.diff` 分别只读挂载到
 `/workspace`、`/review-discussion.json`、`/review-schema.json`、`/pr.diff`。
 runner 校验授权提交的完整 Git 对象，检出时禁用钩子，将仓库符号链接还原为记录目标的文本。
@@ -389,15 +391,21 @@ runner 校验授权提交的完整 Git 对象，检出时禁用钩子，将仓�
 `--output-format json` 和 `--json-schema /review-schema.json`。从可信配置启动，禁用 PR 自带的指令、技能和命令。
 续聊时传入指定 UUID。原生 stdout 存入 `RESULTS_DIR/result.json`，stderr 单独私有保存，退出码原样返回。
 驱动校验 `SUCCESS`、会话 ID 和 `structured_output`，再上传审查结果 `response.txt`。
+审查字段校验失败时，Actions 日志会显示该字段在 `structured_output` 中的路径、失败原因、规则要求和实际收到的 JSON 类型。
+这条诊断只公开格式信息，模型原文和未知字段名保持私有。
 原有的 `run review` 可继续用于独立 diff 审查。原生响应格式见 [Antigravity CLI 无交互模式文档](https://antigravity.google/docs/cli/headless/)。
 
-CI 显式传入 `--print-timeout 20m`，宿主机为这次调用预留 21 分钟。整个任务限时 50 分钟，包含检出和等待共享锁的时间。
+每次调用时，CI 通过 `--session-lock-fd` 将已持有的 PR 锁传给宿主启动器。启动器核对文件描述符是否对应
+该 PR 的锁文件，并将描述符保留在宿主机。驱动还以共享模式持有 `ci.lock`，以兼容使用独占锁的旧版驱动。
+启动器只在为审查复制凭据时持有独立的 OAuth 锁。
+
+CI 显式传入 `--print-timeout 20m`，宿主机为这次调用预留 21 分钟。整个任务限时 50 分钟，包含检出和等锁的时间。
 调用失败时，驱动从 `~/.local/state/pypto-gemini-review/diagnostics/<repository-id>/<run-id>/<run-attempt>/call-<n>/summary.json`
 读取诊断，在任务日志中显示退出状态、是否触发超时，以及能识别的错误码和对应的重试标记。
 每次调用前，任务都须剩余至少 31 分钟，其中宿主机最多使用 21 分钟，另留 10 分钟用于结果校验、上传重试和清理。
 只有诊断明确标记为可重试，且在等待 10 秒前后核对时间都充足时，才重试一次。`agy` 触发输出超时会结束本次审查。
 
-Actions 日志会记录驱动开始等待和取得 `ci.lock` 的时间，以及每次宿主调用的开始时间、退出时间、退出码和耗时。
+Actions 日志会记录驱动开始等待和取得 PR 会话锁的时间，以及每次宿主调用的开始时间、退出时间、退出码和耗时。
 驱动也标记资源清理、PR 会话准备、检查点读取和写入。即使没有生成调用目录，这些宿主命令失败时也能看到阶段和退出码。
 如需记录实际 `agy` 进程的启停，宿主可在本次调用的 `summary.json` 旁原子写入 `timing.json`。
 观察到进程启动就写 `agy_started_at`，观察到退出再补上 `agy_finished_at`。

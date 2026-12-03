@@ -18,13 +18,34 @@ import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 MARKER = "<!-- pypto-codex-review -->"
 GEMINI_MARKER = "<!-- pypto-gemini-review -->"
 MAX_BYTES = 60000
 DIFF_READ_ERRORS = (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError)
+_MISSING = object()
+_JSON_TYPES: dict[type[object], str] = {
+    dict: "object",
+    list: "array",
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    type(None): "null",
+}
+
+
+class ReviewFormatError(ValueError):
+    """A public diagnostic built from schema paths and rules. Model text stays private."""
+
+    def __init__(self, field: str, reason: str, expected: str, value: object = _MISSING) -> None:
+        actual = "missing" if value is _MISSING else _JSON_TYPES.get(type(value), "unknown")
+        if isinstance(value, list):
+            items = cast("list[object]", value)
+            actual = f"array(length={len(items)})"
+        super().__init__(f"field={field} reason={reason} expected={expected} actual={actual}")
 
 
 def is_review_workflow(path: object, *, include_legacy: bool = True) -> bool:
@@ -72,34 +93,59 @@ def read_review(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def parse_review(text: str) -> dict:
+def _review_object(
+    value: object, path: str, required: tuple[str, ...], optional: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ReviewFormatError(path, "wrong_type", "object", value)
+    fields = cast("dict[str, Any]", value)
+    for key in required:
+        if key not in fields:
+            raise ReviewFormatError(f"{path}.{key}", "missing_field", "required field")
+    if set(fields).difference(required, optional):
+        raise ReviewFormatError(path, "unexpected_field", f"only {', '.join(required + optional)}", fields)
+    return fields
+
+
+def _review_text(value: object, path: str) -> None:
+    if not isinstance(value, str):
+        raise ReviewFormatError(path, "wrong_type", "string", value)
+    if not value.strip():
+        raise ReviewFormatError(path, "blank_string", "non-blank string", value)
+
+
+def parse_review(text: str) -> dict[str, Any]:
     """Validate every field before a review can authorize an approval."""
-    review = json.loads(text, object_pairs_hook=unique_object)
-    if not isinstance(review, dict) or set(review) != {"verdict", "summary", "findings"}:
-        raise ValueError("Review must contain exactly verdict, summary, and findings")
-    if review["verdict"] not in ("pass", "findings", "incomplete"):
-        raise ValueError("Unknown review verdict")
-    if not isinstance(review["summary"], str) or not review["summary"].strip():
-        raise ValueError("Review summary must be a non-empty string")
+    review = _review_object(
+        json.loads(text, object_pairs_hook=unique_object), "$", ("verdict", "summary", "findings")
+    )
+    verdict = review["verdict"]
+    if verdict not in ("pass", "findings", "incomplete"):
+        raise ReviewFormatError("$.verdict", "invalid_verdict", "pass, findings or incomplete", verdict)
+    _review_text(review["summary"], "$.summary")
     if not isinstance(review["findings"], list):
-        raise ValueError("Review findings must be a list")
-    for finding in review["findings"]:
+        raise ReviewFormatError("$.findings", "wrong_type", "array", review["findings"])
+    findings = cast("list[object]", review["findings"])
+    for index, item in enumerate(findings):
+        path = f"$.findings[{index}]"
         # Accept older artifacts on workflow reruns; new output includes location.
-        if not isinstance(finding, dict) or set(finding) not in (
-            {"title", "body"},
-            {"title", "body", "location"},
-            {"title", "body", "location", "existing_comment_id"},
-        ):
-            raise ValueError("Each finding must contain title, body, and optional location")
+        finding = _review_object(item, path, ("title", "body"), ("location", "existing_comment_id"))
+        if "existing_comment_id" in finding and "location" not in finding:
+            raise ReviewFormatError(f"{path}.location", "missing_field", "required with existing_comment_id")
         reference = finding.get("existing_comment_id")
         if reference is not None and (type(reference) is not int or reference <= 0):
-            raise ValueError("Existing comment ID must be a positive integer or null")
-        if any(not isinstance(finding[key], str) or not finding[key].strip() for key in ("title", "body")):
-            raise ValueError("Finding title and body must be non-empty strings")
-    if (review["verdict"] == "pass" and review["findings"]) or (
-        review["verdict"] == "findings" and not review["findings"]
-    ):
-        raise ValueError("Review verdict contradicts findings")
+            raise ReviewFormatError(
+                f"{path}.existing_comment_id",
+                "invalid_comment_id",
+                "positive integer comment ID or null",
+                reference,
+            )
+        for key in ("title", "body"):
+            _review_text(finding[key], f"{path}.{key}")
+    if verdict == "pass" and findings:
+        raise ReviewFormatError("$.findings", "verdict_mismatch", "empty array for pass", findings)
+    if verdict == "findings" and not findings:
+        raise ReviewFormatError("$.findings", "verdict_mismatch", "non-empty array for findings", findings)
     return review
 
 
@@ -479,7 +525,7 @@ def publish_gemini(path: Path, repo: str, number: str, head: str, base: str, bas
     if not feedback:
         raise ValueError("Gemini returned an empty response")
     try:
-        review = parse_review(feedback)
+        review: dict[str, Any] = parse_review(feedback)
     except (ValueError, RecursionError):
         # Older launchers returned prose. Preserve their feedback without granting a vote.
         review = {"verdict": "incomplete", "summary": feedback, "findings": []}
