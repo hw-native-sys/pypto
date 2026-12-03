@@ -70,6 +70,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -501,6 +502,133 @@ class InsertCommMarkers : public IRMutator {
   std::unordered_map<const Stmt*, WaitPurity> purity_cache_;
 };
 
+// Order local writes before a Gather PUT gives URMA access to ordinary GM.
+// Incoming tensors may alias even when their SSA variables or MemRefs differ.
+// Within a straight-line block all potentially aliasing GM stores therefore
+// share a release state. A GM fence drains every preceding MTE3 store; keep
+// opaque or Scalar writes pending until whole-cache maintenance and a fence.
+class InsertGatherPayloadFences : public IRMutator {
+ public:
+  StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
+
+ protected:
+  StmtPtr VisitStmt_(const SeqStmtsPtr& op) override { return RewriteBlock(op, PendingWrite::kUnknown); }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return RewriteLeaf(op); }
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return RewriteLeaf(op); }
+
+ private:
+  enum class PendingWrite { kNone, kMte3, kUnknown };
+
+  struct ReleaseState {
+    PendingWrite pending;
+    bool previous_whole_cache_clean = false;
+  };
+
+  // Only the plain Vec-to-GM tile store follows the MTE3 path for which we
+  // can omit Scalar data-cache maintenance. Treat other writes conservatively.
+  static bool IsMte3Store(const CallPtr& call) {
+    if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    return tile && tile->memory_space_ == MemorySpace::Vec &&
+           GetIntKwarg(call->kwargs_, "atomic", static_cast<int>(AtomicType::kNone)) ==
+               static_cast<int>(AtomicType::kNone);
+  }
+
+  static bool MayWriteGm(const CallPtr& call) {
+    // These operations read user buffers or operate on local session state.
+    // A legal Gather writes a peer's window plus private descriptor scratch.
+    if (IsOp(call, "tile.load") || IsOp(call, "tile.alloc") || IsOp(call, "pld.system.rank") ||
+        IsOp(call, "pld.system.get_comm_ctx") || IsOp(call, "pld.system.make_session") ||
+        IsOp(call, "pld.system.defer_wait_event") || IsOp(call, "system.cacheinvalid") ||
+        IsOp(call, "pld.tile.put_async")) {
+      return false;
+    }
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry) return true;
+    const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+    if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return false;
+    // Buffer IR uses a different effect interface. At this point a missing or
+    // incomplete functional effect must not hide a possible GM write.
+    if (evidence == ExecutionMemoryAccessEvidence::Unknown || entry->GetIRStage() != OpIRStage::Functional) {
+      return true;
+    }
+    // A functional op returning a Tensor can materialize a new GM result.
+    if (AsTensorTypeLike(call->GetType())) return true;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto& type = call->args_[i]->GetType();
+      if (const auto tile = As<TileType>(type);
+          tile && tile->memory_space_ && *tile->memory_space_ != MemorySpace::DDR) {
+        continue;
+      }
+      if ((AsTensorTypeLike(type) && !entry->HasDeclaredArgEffect(i)) ||
+          ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
+    auto call = LeafCall(stmt);
+    if (call && IsOp(call, "pld.tile.put_async") && !IsA<DistributedTensorType>(call->args_[2]->GetType())) {
+      if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
+        output.push_back(MakeCacheInvalidAll(stmt->span_));
+      }
+      if (state.pending != PendingWrite::kNone) {
+        output.push_back(MakeNoArgOp("system.fence", stmt->span_));
+        state.pending = PendingWrite::kNone;
+      }
+    } else if (call && IsOp(call, "system.fence")) {
+      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kMte3) {
+        state.pending = PendingWrite::kNone;
+      }
+    } else if (call && IsMte3Store(call)) {
+      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kMte3;
+    } else if ((call && MayWriteGm(call)) || (!call && StmtEffect(stmt) == Effect::kWrite)) {
+      state.pending = PendingWrite::kUnknown;
+    }
+    state.previous_whole_cache_clean =
+        IsCacheInvalidAll(stmt) && !call->GetKwarg<bool>("comm_acquire", false);
+    output.push_back(stmt);
+  }
+
+  StmtPtr RewriteLeaf(const StmtPtr& stmt, PendingWrite incoming = PendingWrite::kUnknown) {
+    ReleaseState state{incoming};
+    std::vector<StmtPtr> output;
+    AppendLeaf(stmt, state, output);
+    return output.size() == 1 ? stmt : SeqStmts::Flatten(std::move(output), stmt->span_);
+  }
+
+  StmtPtr RewriteBlock(const StmtPtr& body, PendingWrite incoming) {
+    const auto seq = As<SeqStmts>(body);
+    if (!seq) {
+      if (!As<AssignStmt>(body) && !As<EvalStmt>(body)) return VisitStmt(body);
+      return RewriteLeaf(body, incoming);
+    }
+
+    ReleaseState state{incoming};
+    std::vector<StmtPtr> output;
+    output.reserve(seq->stmts_.size());
+    bool changed = false;
+    for (const auto& stmt : seq->stmts_) {
+      if (As<AssignStmt>(stmt) || As<EvalStmt>(stmt)) {
+        const auto size = output.size();
+        AppendLeaf(stmt, state, output);
+        changed |= output.size() != size + 1;
+      } else {
+        // A structured statement may contain writes or execute zero times.
+        // Start nested blocks and the continuation conservatively instead of
+        // assuming that a release on one path dominates a different path.
+        auto rewritten = VisitStmt(stmt);
+        changed |= rewritten != stmt;
+        output.push_back(std::move(rewritten));
+        state = {PendingWrite::kUnknown};
+      }
+    }
+    return changed ? SeqStmts::Flatten(std::move(output), body->span_) : body;
+  }
+};
+
 }  // namespace
 
 Pass InsertCommFence() {
@@ -512,6 +640,7 @@ Pass InsertCommFence() {
       if (!func || !func->body_ || !IsInCoreType(func->func_type_)) continue;
       InsertCommMarkers mutator(program);
       auto body = mutator.MarkTopLevel(func->body_);
+      body = InsertGatherPayloadFences().Run(body);
       if (body == func->body_) continue;
       auto updated = MutableCopy(func);
       updated->body_ = body;

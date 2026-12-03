@@ -2725,28 +2725,164 @@ def test_urma_gather_put_orders_producer_store_before_submission():
     ), mlir
 
 
-def test_urma_gather_put_publishes_plain_gm_source_before_submission():
+@pytest.mark.parametrize("scenario", ["readonly", "store", "alias", "repeat", "rewrite", "existing_fence"])
+def test_urma_gather_put_payload_release_placement(scenario):
+    @pl.program
+    class Probe:
+        @pl.function(type=pl.FunctionType.InCore)
+        def readonly(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.Tensor[[1, 32], pl.FP32],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = scratch
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def store(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def alias(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            alias_view = pl.tensor.view(src, [1, 32], offsets=[0, 0])
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, alias_view, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def repeat(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+            next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
+            _, second = pld.tile.put_async(next_row, 1, src, session)
+            pld.system.defer_wait_event(second, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def rewrite(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            next_row = pl.tensor.view(dst, [1, 32], offsets=[1, 0])
+            _, second = pld.tile.put_async(next_row, 1, src, session)
+            pld.system.defer_wait_event(second, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def existing_fence(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
+            pl.system.fence()
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, event = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    func = Probe.get_function(scenario)
+    assert func is not None
+    program = ir.Program([func], func.name, Probe.span)
+    readonly = scenario == "readonly"
+    repeated = scenario in ("repeat", "rewrite")
+    rewrite = scenario == "rewrite"
+    submit = "func.call @pypto_urma_gather_put_f32"
+    cache_op = "pto.cmo.cacheinvalid all #pto.address_space<gm>"
+    fence_op = "pto.fence.barrier_all #pto.fence_scope<gm>"
+    total = 2 if repeated else 1
+    mlir = _generate_mlir_a5(program)
+    assert mlir.count(submit) == total, mlir
+    assert cache_op not in mlir, mlir
+    for index, interval in enumerate(mlir.split(submit)[:total]):
+        needs_fence = not readonly and (index == 0 or rewrite)
+        assert interval.count(fence_op) == int(needs_fence), mlir
+        if needs_fence:
+            assert interval.index("pto.tstore") < interval.index(fence_op), mlir
+    assert mlir.count("pto.tstore") == (0 if readonly else 2 if rewrite else 1), mlir
+
+
+def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
+            value: pl.Scalar[pl.FP32],
+            src: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[1, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            pl.write(src, [0, 0], value)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    mlir = _generate_mlir_a5(P)
+    cache = mlir.index("pto.cmo.cacheinvalid all #pto.address_space<gm>")
+    fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>")
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32")
+    assert cache < fence < submit, mlir
+
+
+def test_urma_gather_put_keeps_release_when_fence_is_conditional():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            cond: pl.Scalar[pl.BOOL],
             inp: pl.Tensor[[1, 32], pl.FP32],
             src: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
             dst: pl.InOut[pld.DistributedTensor[[1, 32], pl.FP32]],
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], src)
+            if cond:
+                pl.system.fence()
             _, event = pld.tile.put_async(dst, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
     mlir = _generate_mlir_a5(P)
-    store = mlir.index("pto.tstore")
-    submit = mlir.index("func.call @pypto_urma_gather_put_f32", store)
-    producer_release = mlir[store:submit]
-    assert producer_release.index("pto.cmo.cacheinvalid all #pto.address_space<gm>") < producer_release.index(
-        "pto.fence.barrier_all #pto.fence_scope<gm>"
-    ), mlir
+    branch = mlir.index("scf.if")
+    inside_fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>", branch)
+    outside_fence = mlir.index("pto.fence.barrier_all #pto.fence_scope<gm>", inside_fence + 1)
+    submit = mlir.index("func.call @pypto_urma_gather_put_f32")
+    assert inside_fence < outside_fence < submit, mlir
 
 
 def test_urma_gather_put_reuses_session_and_destination():

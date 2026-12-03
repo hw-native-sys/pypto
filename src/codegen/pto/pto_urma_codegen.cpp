@@ -135,12 +135,6 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // fail downstream in PTOAS as an unrelated parse error.
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << "Internal error: " << kind << " has no CommContext bound to its window endpoint";
-  if (is_put && !ir::IsA<ir::DistributedTensorType>(src->GetType())) {
-    // InsertCommFence publishes stores into windows. An ordinary source may
-    // have been written in this kernel, so publish local GM before URMA reads it.
-    Emit("pto.cmo.cacheinvalid all #pto.address_space<gm>");
-    Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
-  }
   Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " +
        GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " +
        GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
