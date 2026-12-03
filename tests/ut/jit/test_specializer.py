@@ -844,6 +844,19 @@ class TestSpecializer:
             assert constant.value == (-math.inf if expression.startswith("-") else math.inf)
         ir.assert_structural_equal(program, pl.parse(python_print(program, format=False)))
 
+    @pytest.mark.parametrize(("expression", "literal"), [("1.0 / 127", repr(1.0 / 127)), ("3 * 4", "12")])
+    def test_full_folded_constant_matches_literal(self, expression, literal):
+        def parse_fill(value):
+            ctx = _make_ctx(
+                func_name="kernel",
+                source=f"def kernel():\n    return pl.full([1, 8], pl.FP32, value={value})\n",
+                func_type="opaque",
+                auto_scope=False,
+            )
+            return pl.parse(specialize("Fill", [ctx]))
+
+        ir.assert_structural_equal(parse_fill(expression), parse_fill(literal))
+
     def test_nonfinite_math_module_is_shadowed_by_runtime_parameter(self):
         ctx = _make_ctx(
             func_name="kernel",
