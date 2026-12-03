@@ -15,6 +15,8 @@ from pypto import DataType, ir
 from pypto.ir.op import tensor_ops
 
 _SPAN = ir.Span.unknown()
+_ASSEMBLE_OP = ir.get_op("tensor.assemble").name
+_FULL_OP = ir.get_op("tensor.full").name
 
 
 def test_folded_constant_is_passed_through():
@@ -69,10 +71,10 @@ class Folded:
 
     collector = CollectCalls()
     collector.visit_program(program)
-    fills = [call.args[1] for call in collector.calls if call.op.name == "tensor.assemble"]
+    fills = [call.args[1] for call in collector.calls if call.op.name == _ASSEMBLE_OP]
     assert len(fills) == 1
     full = fills[0]
-    assert isinstance(full, ir.Call) and full.op.name == "tensor.full"
+    assert isinstance(full, ir.Call) and full.op.name == _FULL_OP
     assert isinstance(full.args[1], ir.ConstFloat)
     assert full.args[1].value == pytest.approx(1.0 / 127)
 
