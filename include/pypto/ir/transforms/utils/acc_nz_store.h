@@ -34,7 +34,9 @@ namespace pypto::ir {
 // FIXPIPE encodes the valid rectangle in mSize/nSize. It reads L0C at the
 // physical row pitch, or ceil(validRows/16)*16 for a compact accumulator.
 inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view, DataType gm_dtype,
-                                    const scalar_offset_facts::ScalarOffsetFacts& facts, const Span& span) {
+                                    const scalar_offset_facts::ScalarOffsetFacts& facts,
+                                    const CallPtr& store) {
+  const auto& span = store->span_;
   CHECK_SPAN(source.shape_.size() == 2 && view.valid_shape.size() == 2, span)
       << "NZ tile.store requires a two-dimensional Acc tile.";
   for (std::size_t axis = 0; axis < 2; ++axis) {
@@ -57,6 +59,13 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
                      scalar_offset_facts::IsProvableAtMost(extent, physical->value_, facts, &budget),
                  span)
           << "NZ tile.store requires static valid Acc rows and provably aligned, bounded valid columns.";
+      // Only an unphased store may skip an empty window. A phased FIXPIPE
+      // must execute a valid transfer to check or release the producer's unit flag.
+      if (store->GetKwarg<int>("st_phase", 0) != static_cast<int>(STPhase::kUnspecified)) {
+        int positive_budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+        CHECK_SPAN(scalar_offset_facts::IsProvablePositive(extent, facts, &positive_budget), span)
+            << "A phased NZ tile.store requires provably positive valid columns.";
+      }
     }
   }
 }

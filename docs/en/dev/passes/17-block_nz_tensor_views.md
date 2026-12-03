@@ -157,7 +157,7 @@ The supported write scope is narrower than the read scope:
 | Condition | Store behavior |
 | --------- | -------------- |
 | Backend and dtypes | A2/A3 and A5. Unscaled INT32→INT32 or FP32→FP32/FP16/BF16, or a backend-supported FIXPIPE pre-quantization pair |
-| Tile shape and valid region | Physical extents and valid rows are static positive multiples of 16. Valid columns may be a bounded runtime multiple of both 16 and C0. The rectangle must fit both the tile and destination. A zero runtime width skips the store |
+| Tile shape and valid region | Physical extents and valid rows are static positive multiples of 16. Valid columns may be a bounded runtime multiple of both 16 and C0. The rectangle must fit both the tile and destination. An unphased store skips a zero runtime width. A phased store requires provably positive width |
 | Emitted-store extent limits | Rows at most 65535, columns at most 4095; alignment makes the effective maxima 65520 and 4080 |
 | Emitted-source allocation | Each physical Acc tile must fit the backend's L0C capacity (currently 128 KiB on A2/A3) |
 | Destination row window | One C0 block permits an in-bounds row window starting on a 16-row boundary. Multiple C0 blocks require all parent rows at offset zero |
@@ -191,8 +191,8 @@ tile, not the GM tensor's total size. If full M leaves no legal N/K tile,
 `AutoTileMatmulL0` reports a dedicated compile-time diagnostic. A producer/use
 pattern that cannot be retiled remains subject to allocation checks and the
 final NZ-store guard, so it cannot silently bypass the physical limits.
-Explicit column tiling remains available; every chunk must cover the
-destination's complete row axis.
+With explicit column tiling, each chunk spanning multiple C0 blocks must cover
+the destination's complete row axis.
 
 The full-row restriction protects against a limitation of A2/A3 pto-isa's
 `TStoreAccNz2nz`. It computes the destination column-block pitch from the
@@ -204,11 +204,10 @@ uint32_t dstStride = gShape2 * gShape3 * c0Size >> SHIFT_BLOCK_BYTE;
 ```
 
 For example, a `64 x 16` write into a `[128, 32]` parent needs column blocks
-1024 FP32 elements apart, but this implementation uses 512. Aligned row
-offsets alone cannot make that write correct. Until the underlying stride
-handling supports row subwindows, they are rejected rather than silently
-miswritten. There is no single-column-block exception: even with FP32 C0=8,
-this Acc store requires its valid column count to be a multiple of 16.
+1024 FP32 elements apart, but the instruction places them 512 elements apart.
+An FP16 store of 16 columns occupies a single C0 block and can start at any
+in-bounds, 16-aligned row. FP32 uses C0=8, so its 16-column minimum always
+spans multiple blocks.
 
 Stack independent panels on a leading batch axis (`[PANELS, R, C]`), not the
 row axis (`[PANELS * R, C]`), and store one panel at a time. The blocked

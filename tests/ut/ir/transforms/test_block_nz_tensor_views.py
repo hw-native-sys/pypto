@@ -2546,6 +2546,29 @@ def test_dynamic_acc_nz_columns_require_a_bounded_whole_box(mode):
 
 
 @pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("phase", [pl.STPhase.Partial, pl.STPhase.Final])
+@pytest.mark.parametrize("minimum", [0, 1])
+def test_phased_acc_nz_store_requires_positive_runtime_columns(phase, minimum):
+    span = ir.Span.unknown()
+    idx = DataType.INDEX
+    raw = ir.Var("count", ir.ScalarType(idx), span)
+    lo, hi, block, rows = (ir.ConstInt(i, idx, span) for i in (minimum, 2, 16, 32))
+    count = ir.Min(ir.Max(raw, lo, idx, span), hi, idx, span)
+    program = _nz_store_program(
+        tile_shape=(32, 64),
+        valid_shape=(rows, ir.Mul(count, block, idx, span)),
+        output_shape=(32, 64),
+        offsets=(0, 8),
+        kwargs={"st_phase": int(phase)},
+    )
+    if minimum:
+        assert _store_call(passes.block_nz_tensor_views()(program)).kwargs["st_phase"] == int(phase)
+    else:
+        with pytest.raises(ValueError, match="phased NZ tile.store requires provably positive valid columns"):
+            passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("stale", [False, True])
 def test_acc_nz_store_observes_reaching_descriptor_extent(stale):
     @pl.program

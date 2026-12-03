@@ -304,6 +304,33 @@ class OffsetProof {
     }
   }
 
+  bool Positive(const ExprPtr& expr) {
+    if (!expr || --budget_ < 0) return false;
+    if (auto value = LiteralValue(expr)) return *value > 0;
+    if (auto var = As<Var>(expr)) {
+      return ProveBinding(var, AllowsIndexWidthNoWrapAssumption(GetScalarDtype(var)),
+                          [this](const ExprPtr& source) { return Positive(source); });
+    }
+    auto bin = As<BinaryExpr>(expr);
+    if (!bin) return false;
+    const auto& lhs = bin->left_;
+    const auto& rhs = bin->right_;
+    switch (bin->GetKind()) {
+      case ObjectKind::Min:
+        return Positive(lhs) && Positive(rhs);
+      case ObjectKind::Max:
+        return (GetScalarDtype(bin) != DataType::UINT64 || NonNegative(bin)) &&
+               (Positive(lhs) || Positive(rhs));
+      case ObjectKind::Mul:
+        return Positive(lhs) && Positive(rhs) && ArithmeticUpperBound(bin).has_value();
+      case ObjectKind::Add:
+        return NonNegative(lhs) && NonNegative(rhs) && (Positive(lhs) || Positive(rhs)) &&
+               ArithmeticUpperBound(bin).has_value();
+      default:
+        return false;
+    }
+  }
+
   bool AtMost(const ExprPtr& expr, int64_t limit) {
     const auto upper = TryUpperBound(expr);
     return upper && *upper <= limit;
@@ -420,6 +447,11 @@ bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffs
 bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget) {
   INTERNAL_CHECK(budget != nullptr) << "Internal error: offset upper bound proof requires a step budget";
   return OffsetProof(facts, budget).AtMost(expr, limit);
+}
+
+bool IsProvablePositive(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget) {
+  INTERNAL_CHECK(budget != nullptr) << "Internal error: positive extent proof requires a step budget";
+  return OffsetProof(facts, budget).Positive(expr);
 }
 
 bool IsProvableNonNegative(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget) {

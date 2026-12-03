@@ -58,6 +58,7 @@ class ScalarOffsetFactStore {
 // the original offset as a whole to preserve its evaluation before division.
 bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffsetFacts& facts, int* budget);
 bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget);
+bool IsProvablePositive(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
 bool IsProvableNonNegative(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
 
 }  // namespace pypto::ir::scalar_offset_facts
