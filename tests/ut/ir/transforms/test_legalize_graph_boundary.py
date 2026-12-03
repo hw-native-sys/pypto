@@ -2179,12 +2179,8 @@ class TestBoundaryLegality:
         with pytest.raises(ValueError, match="trip count is not a compile-time constant"):
             _legalize_outlined(Before)
 
-    def test_allocation_with_a_runtime_shape_is_rejected(self):
-        """Recording freezes the shape; replay never re-runs the body.
-
-        A later call with a larger extent would be handed the first call's
-        buffer — a wrong address layout, not a fallback.
-        """
+    def test_allocation_with_a_runtime_shape_hoists_to_the_caller(self):
+        """The caller computes the extent and passes the allocation as a keyed boundary tensor."""
 
         @pl.program
         class Before:
@@ -2211,11 +2207,35 @@ class TestBoundaryLegality:
                 c = self.layer(a, c, n)
                 return c
 
-        # Top-level runtime-shaped create_tensor hoists to the call site (reclaimable heap)
-        # and is keyed via pypto_graph_boundary_layout.
-        after = _legalize_outlined(Before)
-        assert "tensor.create" not in str(after.get_function("layer"))
-        assert "tensor.create" in str(after.get_function("main"))
+        Expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(
+        self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        t = pl.tile.load(a, [0, 0], [128, 128], [128, 128])
+        _stored = pl.tile.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(
+        self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        n: pl.Scalar[pl.INDEX], scratch: pl.InOut[pl.Tensor[[n], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        _updated = self.layer_incore_0(a, c)
+        return c
+
+    @pl.function
+    def main(
+        self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        n: pl.Scalar[pl.INDEX],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        scratch = pl.tensor.create([n], dtype=pl.FP32, layout=pl.TensorLayout.ND)
+        result = self.layer(a, c, n, scratch)
+        return result
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), Expected)
 
     def test_allocation_with_in_graph_data_dependent_shape_is_rejected(self):
         """A create_tensor shaped by in-graph tensor.read cannot hoist or key GraphConfig."""

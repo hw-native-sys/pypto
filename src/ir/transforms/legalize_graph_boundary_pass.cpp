@@ -279,8 +279,32 @@ class DerivedScalarCollector : public IRVisitor {
 
   [[nodiscard]] bool KeepConstantLocal(const VarPtr& var, const ExprPtr& value);
 
-  [[nodiscard]] bool IsPureDerivableBranch(const StmtPtr& stmt,
-                                           std::unordered_set<const Var*>& branch_locals) const {
+  struct ScalarBranchLocals {
+    void Bind(const Var* var) {
+      if (values.insert(var).second) introduced.push_back(var);
+    }
+
+    void Rollback(size_t checkpoint) {
+      while (introduced.size() > checkpoint) {
+        values.erase(introduced.back());
+        introduced.pop_back();
+      }
+    }
+
+    std::unordered_set<const Var*> values;
+    std::vector<const Var*> introduced;
+  };
+
+  [[nodiscard]] bool IsPureDerivableScopedBranch(const StmtPtr& stmt, ScalarBranchLocals& locals) const {
+    // Reuse the inherited scope and remove only the new branch definitions.
+    // Each definition is inserted and removed once even in nested conditionals.
+    const size_t checkpoint = locals.introduced.size();
+    const bool derivable = IsPureDerivableBranch(stmt, locals);
+    locals.Rollback(checkpoint);
+    return derivable;
+  }
+
+  [[nodiscard]] bool IsPureDerivableBranch(const StmtPtr& stmt, ScalarBranchLocals& branch_locals) const {
     if (!stmt) return true;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& s : seq->stmts_) {
@@ -291,13 +315,13 @@ class DerivedScalarCollector : public IRVisitor {
     if (auto assign = As<AssignStmt>(stmt)) {
       auto v = AsVarLike(assign->var_);
       if (!v || !IsScalarType(v->GetType()) || graph_replay::IsTaskIdScalar(v->GetType())) return false;
-      if (!IsDerivable(assign->value_, branch_locals)) return false;
-      branch_locals.insert(v.get());
+      if (!IsDerivable(assign->value_, branch_locals.values)) return false;
+      branch_locals.Bind(v.get());
       return true;
     }
     if (auto yield = As<YieldStmt>(stmt)) {
       for (const auto& val : yield->value_) {
-        if (!IsDerivable(val, branch_locals)) return false;
+        if (!IsDerivable(val, branch_locals.values)) return false;
       }
       return true;
     }
@@ -306,14 +330,12 @@ class DerivedScalarCollector : public IRVisitor {
       for (const auto& rv : nested->return_vars_) {
         if (!rv || !IsScalarType(rv->GetType()) || graph_replay::IsTaskIdScalar(rv->GetType())) return false;
       }
-      if (!IsDerivable(nested->condition_, branch_locals)) return false;
-      auto then_locals = branch_locals;
-      auto else_locals = branch_locals;
-      if (!IsPureDerivableBranch(nested->then_body_, then_locals) ||
-          !IsPureDerivableBranch(*nested->else_body_, else_locals)) {
+      if (!IsDerivable(nested->condition_, branch_locals.values)) return false;
+      if (!IsPureDerivableScopedBranch(nested->then_body_, branch_locals) ||
+          !IsPureDerivableScopedBranch(*nested->else_body_, branch_locals)) {
         return false;
       }
-      for (const auto& rv : nested->return_vars_) branch_locals.insert(rv.get());
+      for (const auto& rv : nested->return_vars_) branch_locals.Bind(rv.get());
       return true;
     }
     return false;
@@ -327,12 +349,10 @@ class DerivedScalarCollector : public IRVisitor {
       if (!invariant_.IsInvariant(rv)) has_non_invariant_return = true;
     }
     if (!has_non_invariant_return) return false;
-    std::unordered_set<const Var*> empty_locals;
-    if (!IsDerivable(op->condition_, empty_locals)) return false;
-    auto then_locals = empty_locals;
-    auto else_locals = empty_locals;
-    return IsPureDerivableBranch(op->then_body_, then_locals) &&
-           IsPureDerivableBranch(*op->else_body_, else_locals);
+    if (!IsDerivable(op->condition_)) return false;
+    ScalarBranchLocals locals;
+    return IsPureDerivableScopedBranch(op->then_body_, locals) &&
+           IsPureDerivableScopedBranch(*op->else_body_, locals);
   }
 
   bool in_conditional_ = false;

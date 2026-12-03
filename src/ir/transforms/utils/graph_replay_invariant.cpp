@@ -419,7 +419,8 @@ void ReplayInvariantSet::SeedBoundaryDimensionSymbols(const FunctionPtr& func) {
 }
 
 void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
-                                          std::unordered_map<const Var*, CallPtr>& tuple_results) {
+                                          std::unordered_map<const Var*, CallPtr>& tuple_results,
+                                          ReturnMaps& return_maps) {
   auto var = AsVarLike(op->var_);
   if (!var) return;
   if (program && As<TupleType>(op->value_->GetType()) != nullptr) {
@@ -494,7 +495,9 @@ void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op, const Program
       if (!gv) return false;
       auto callee = program->GetFunction(gv->name_);
       if (!callee) return false;
-      const auto ret_map = return_lineage::ExplicitReturnedParamIndices(callee);
+      auto [it, inserted] = return_maps.try_emplace(callee.get());
+      if (inserted) it->second = return_lineage::ExplicitReturnedParamIndices(callee);
+      const auto& ret_map = it->second;
       if (return_pos >= ret_map.size() || !ret_map[return_pos].has_value()) return false;
       auto source = AsVarLike(transform_utils::CallerSuppliedArg(wb_call, callee, *ret_map[return_pos]));
       if (!source) return false;
@@ -636,7 +639,7 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
 
     void VisitStmt_(const AssignStmtPtr& op) override {
       IRVisitor::VisitStmt_(op);
-      owner_->TrackTensorAlias(op, program_, tuple_results_);
+      owner_->TrackTensorAlias(op, program_, tuple_results_, return_maps_);
       auto var = AsVarLike(op->var_);
       if (!var || As<ScalarType>(var->GetType()) == nullptr) return;
       if (auto proof = owner_->ProveExpr(op->value_)) {
@@ -649,6 +652,8 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
     bool include_indices_;
     const ProgramPtr& program_;
     std::unordered_map<const Var*, CallPtr> tuple_results_;
+    // The program is fixed for this collection. Each callee body is scanned at most once.
+    ReturnMaps return_maps_;
   };
 
   Collector collector(this, include_constant_trip_indices, program);

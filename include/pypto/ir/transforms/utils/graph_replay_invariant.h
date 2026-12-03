@@ -149,8 +149,9 @@ class ReplayInvariantSet {
  private:
   /// Record a bare alias or a metadata-only view with a proven invariant
   /// source, complete operand list and result shape.
+  using ReturnMaps = std::unordered_map<const Function*, std::vector<std::optional<size_t>>>;
   void TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
-                        std::unordered_map<const Var*, CallPtr>& tuple_results);
+                        std::unordered_map<const Var*, CallPtr>& tuple_results, ReturnMaps& return_maps);
 
   // The empty set is a locally proven invariant. Nonempty sets record the
   // exact tensor arguments a caller must forward in a Graph's layout key.
