@@ -31,8 +31,10 @@ GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
 ```
 
 At branches and loop headers the pass accounts for pending GETs on incoming
-paths, including loop back edges and exits. It conservatively treats a cached
-payload access as a possible alias of any GET destination.
+paths, including loop back edges and exits. A statically nonempty `for` loop can
+share one invalidate before the loop when every trip consumes the pending GET
+and the body has no new GET wait or early exit. The pass conservatively treats
+scalar cached payload accesses as possible aliases of any GET destination.
 
 On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
 issues a whole-GM invalidate at entry. An ordinary tile DMA copy needs no entry invalidate.

@@ -25,7 +25,9 @@ GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
        → cacheinvalid all → scalar_load(b)
 ```
 
-pass 在分支汇合、循环回边及退出处合并待处理状态，保守地把缓存访问视为可能与 GET 目的区重叠。
+pass 在分支汇合、循环回边及退出处合并待处理状态。如果能静态确定 `for` 循环至少执行一次，
+每次迭代都访问缓存，并且循环体内没有新的 GET 等待或提前退出，就可以在循环前统一执行一次缓存失效。
+pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区重叠。
 A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
 纯 tile DMA 拷贝无需入口维护。
 

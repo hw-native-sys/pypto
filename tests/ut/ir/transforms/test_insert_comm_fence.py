@@ -1034,10 +1034,19 @@ def test_cached_gm_at_task_entry(ascend_backend, runtime, expected):
     assert "cacheinvalid" not in str(marked.get_function("copy"))
 
 
-def _cache_trace(body: ir.Stmt, *, include_write=True):
-    names = {"system.cacheinvalid", "system.fence", "tensor.read", "pld.system.wait_event"}
-    if include_write:
-        names.add("tensor.write")
+_CACHE_TRACE_OPS = frozenset(
+    ir.get_op(name).name
+    for name in (
+        "system.cacheinvalid",
+        "system.fence",
+        "tensor.read",
+        "tensor.write",
+        "pld.system.wait_event",
+    )
+)
+
+
+def _cache_trace(body: ir.Stmt) -> list[str]:
     result = []
     for stmt in body.stmts if isinstance(body, ir.SeqStmts) else [body]:
         if isinstance(stmt, ir.AssignStmt):
@@ -1046,7 +1055,7 @@ def _cache_trace(body: ir.Stmt, *, include_write=True):
             value = stmt.expr
         else:
             continue
-        if isinstance(value, ir.Call) and value.op.name in names:
+        if isinstance(value, ir.Call) and value.op.name in _CACHE_TRACE_OPS:
             result.append(value.op.name)
     return result
 
@@ -1056,8 +1065,10 @@ def _cache_trace(body: ir.Stmt, *, include_write=True):
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
 def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, default_pass_manager):
+    entry_acquire = runtime == passes.RuntimeKind.HOST_BUILD_GRAPH
+
     @pl.program
-    class P:
+    class Before:
         @pl.function(type=pl.FunctionType.AIV)
         def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.get_comm_ctx(remote))
@@ -1085,23 +1096,51 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
             pld.system.wait_event(sent, session)
             pl.write(out, [0], pl.read(dst, [0]))
 
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            event = pld.tile.put_async(remote, 1, local, session)[1]
+            alias = event
+            pld.system.wait_event(alias)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            local: pl.Tensor[[32], pl.FP32],
+            remote: pld.DistributedTensor[[32], pl.FP32],
+            other_dst: pl.Tensor[[32], pl.FP32],
+            dst: pl.Tensor[[32], pl.FP32],
+            out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        ):
+            if entry_acquire:
+                pl.system.cacheinvalid()
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            first_put = pld.tile.put_async(remote, 1, local, session)[1]
+            sent = pld.tile.put_async(remote, 1, local, session)[1]
+            first_get = pld.tile.get_async(other_dst, 1, remote, session)[1]
+            fetched = pld.tile.get_async(dst, 1, remote, session)[1]
+            pld.system.wait_event(first_get, session)
+            pld.system.wait_event(first_put, session)
+            pld.system.wait_event(fetched, session)
+            pld.system.wait_event(sent, session)
+            # Both GET waits share one untagged, whole-GM acquire at the first cached read.
+            pl.system.cacheinvalid()
+            pl.write(out, [0], pl.read(dst, [0]))
+
     with passes.PassContext([], runtime=runtime):
-        marked = default_pass_manager.run_passes(P)
-        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
-    wait = "pld.system.wait_event"
-    acquire = "system.cacheinvalid"
-    read = "tensor.read"
-    entry = [acquire] if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else []
-    assert _cache_trace(marked.get_function("send").body) == [*entry, wait]
-    assert _cache_trace(marked.get_function("exchange").body, include_write=False) == [
-        *entry,
-        wait,
-        wait,
-        wait,
-        wait,
-        acquire,
-        read,
-    ]
+        after = default_pass_manager.run_passes(Before)
+        # Apply the same lowering to the hand-written reference. Only the actual
+        # pipeline may insert fence markers, so a missing or elidable acquire fails.
+        expected = Expected
+        for transform in default_pass_manager.passes:
+            if transform.get_name() != "InsertCommFence":
+                expected = transform(expected)
+        ir.assert_structural_equal(after, expected)
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
@@ -1160,6 +1199,42 @@ class P:
     assert _cache_trace(marked.get_function("exchange").body) == expected
 
 
+@pytest.mark.parametrize(
+    "bound, conditional, hoist",
+    [("1024", False, True), ("0", False, False), ("n", False, False), ("1024", True, False)],
+)
+def test_get_acquire_before_guaranteed_loop_consumer(bound, conditional, hoist):
+    read = "pl.write(out, [i], pl.read(dst, [0]))"
+    body = f"if skip == 0:\n                {read}" if conditional else read
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.AIV)
+    def exchange(self, dst: pl.Tensor[[32], pl.INT32], remote: pld.DistributedTensor[[32], pl.INT32],
+                 out: pl.Out[pl.Tensor[[1024], pl.INT32]], n: pl.Scalar[pl.INT32], skip: pl.Scalar[pl.INT32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        event = pld.tile.get_async(dst, 1, remote, session)[1]
+        pld.system.wait_event(event)
+        for i in pl.range({bound}):
+            {body}
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        marked = passes.insert_comm_fence()(passes.convert_to_ssa()(program))
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    func = marked.get_function("exchange")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    loop_index, loop = next(
+        (i, stmt) for i, stmt in enumerate(func.body.stmts) if isinstance(stmt, ir.ForStmt)
+    )
+    acquire = "system.cacheinvalid"
+    # A read on every nonempty execution can share one preheader acquire. A
+    # zero-trip loop or skipped conditional must be able to bypass it entirely.
+    assert _cache_trace(func.body) == ["pld.system.wait_event", *([acquire] if hoist else [])]
+    if hoist:
+        assert _cache_trace(func.body.stmts[loop_index - 1]) == [acquire]
+    assert str(loop.body.stmts).count("system.cacheinvalid()") == int(not hoist)
+
+
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, default_pass_manager):
     @pl.program
@@ -1186,9 +1261,55 @@ def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, defa
     func = marked.get_function("exchange")
     loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.ForStmt))
     expected = ["system.cacheinvalid", "tensor.read", "tensor.write"]
+    # A GET at the end of a trip can feed either the next body read or the read after the last trip.
     assert _cache_trace(loop.body.stmts) == expected
     assert _cache_trace(func.body) == expected
     assert str(func).count("system.cacheinvalid()") == 2
+
+
+def test_get_acquire_before_cached_branch_result():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            dst: pl.Tensor[[32], pl.INT32],
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            use_dst: pl.Scalar[pl.BOOL],
+        ) -> pl.Scalar[pl.INT32]:
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            event = pld.tile.get_async(dst, 1, remote, session)[1]
+            pld.system.wait_event(event)
+            if use_dst:
+                result = pl.yield_(pl.read(dst, [0]))
+            else:
+                result = pl.yield_(pl.const(0, pl.INT32))
+            return result
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            dst: pl.Tensor[[32], pl.INT32],
+            remote: pld.DistributedTensor[[32], pl.INT32],
+            use_dst: pl.Scalar[pl.BOOL],
+        ) -> pl.Scalar[pl.INT32]:
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            event = pld.tile.get_async(dst, 1, remote, session)[1]
+            pld.system.wait_event(event)
+            if use_dst:
+                pl.system.cacheinvalid()
+                result = pl.yield_(pl.read(dst, [0]))
+            else:
+                result = pl.yield_(pl.const(0, pl.INT32))
+            return result
+
+    # A branch with no statements can still read cached GM when it yields its result.
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        after = passes.insert_comm_fence()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
 
 
 def test_cached_while_condition_acquires_on_continue_and_fallthrough():
@@ -1216,6 +1337,7 @@ def test_cached_while_condition_acquires_on_continue_and_fallthrough():
     loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.WhileStmt))
     branch = next(stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
     acquire = "system.cacheinvalid"
+    # Both fallthrough and continue re-evaluate the cached condition after the GET completes.
     assert _cache_trace(loop.body.stmts) == ["pld.system.wait_event", acquire]
     assert _cache_trace(branch.then_body.stmts) == [acquire]
     assert isinstance(branch.then_body.stmts.stmts[-1], ir.ContinueStmt)

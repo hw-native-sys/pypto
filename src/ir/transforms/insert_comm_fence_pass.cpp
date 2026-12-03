@@ -95,6 +95,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/utils/async_completion.h"
@@ -403,6 +404,63 @@ class GetPayloadAcquires : public IRMutator {
     return flow;
   }
 
+  // Hoist only when a full first trip must consume the incoming GET. Any new
+  // GET wait, explicit acquire or early exit keeps placement path-sensitive.
+  enum class LoopUse { kNoRequiredRead, kConsumes, kKeepInside };
+
+  LoopUse ClassifyLoopUse(const ControlFlowBodyPtr& body) {
+    const auto use = ClassifyLoopUse(body->stmts_);
+    if (use == LoopUse::kKeepInside || body->yield_values_.empty()) return use;
+    KernelCacheAccess yields(program_, definitions_);
+    yields.InspectYields(body);
+    if (yields.has_event_acquire) return LoopUse::kKeepInside;
+    return yields.cached_payload ? LoopUse::kConsumes : use;
+  }
+
+  LoopUse ClassifyLoopUse(const StmtPtr& stmt) {
+    const auto it = loop_uses_.find(stmt.get());
+    if (it != loop_uses_.end()) return it->second;
+    const auto use = ClassifyLoopUseImpl(stmt);
+    loop_uses_.emplace(stmt.get(), use);
+    return use;
+  }
+
+  LoopUse ClassifyLoopUseImpl(const StmtPtr& stmt) {
+    if (IsCacheInvalidAll(stmt) || IsA<BreakStmt>(stmt) || IsA<ContinueStmt>(stmt) || IsA<ReturnStmt>(stmt)) {
+      return LoopUse::kKeepInside;
+    }
+    KernelCacheAccess access(program_, definitions_);
+    access.InspectOperands(stmt);
+    if (access.has_event_acquire) return LoopUse::kKeepInside;
+    bool consumes = access.cached_payload || IsA<InlineStmt>(stmt);
+    if (auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) {
+        const auto use = ClassifyLoopUse(child);
+        if (use == LoopUse::kKeepInside) return use;
+        consumes |= use == LoopUse::kConsumes;
+      }
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      const auto left = ClassifyLoopUse(branch->then_body_);
+      const auto right = ClassifyLoopUse(branch->else_body_);
+      if (left == LoopUse::kKeepInside || right == LoopUse::kKeepInside) return LoopUse::kKeepInside;
+      consumes |= left == LoopUse::kConsumes && right == LoopUse::kConsumes;
+    } else {
+      LoopUse use = LoopUse::kNoRequiredRead;
+      bool must_enter = false;
+      if (auto loop = As<ForStmt>(stmt)) {
+        use = ClassifyLoopUse(loop->body_);
+        must_enter = transform_utils::EvalConstTripCount(loop).value_or(0) > 0;
+      } else if (auto loop = As<WhileStmt>(stmt)) {
+        use = ClassifyLoopUse(loop->body_);
+      } else if (auto scope = As<ScopeStmt>(stmt)) {
+        use = ClassifyLoopUse(scope->body_);  // A lane-predicated scope may skip the entire body.
+      }
+      if (use == LoopUse::kKeepInside) return use;
+      consumes |= must_enter && use == LoopUse::kConsumes;
+    }
+    return consumes ? LoopUse::kConsumes : LoopUse::kNoRequiredRead;
+  }
+
   Flow Analyze(const StmtPtr& stmt, bool pending, bool cached_loop_test) {
     // A loop can introduce a pending acquire on its back edge. Memoize the
     // finite input states so revisiting nested loops stays linear in IR size.
@@ -441,6 +499,11 @@ class GetPayloadAcquires : public IRMutator {
     }
     if (auto loop = As<ForStmt>(stmt)) {
       // scf.for evaluates bounds and initial values before the first trip.
+      if (pending && transform_utils::EvalConstTripCount(loop).value_or(0) > 0 &&
+          ClassifyLoopUse(loop->body_) == LoopUse::kConsumes) {
+        before_.insert(stmt.get());
+        pending = false;
+      }
       return AnalyzeLoop(loop->body_, pending, false);
     }
     if (auto loop = As<WhileStmt>(stmt)) {
@@ -474,6 +537,7 @@ class GetPayloadAcquires : public IRMutator {
   const ProgramPtr& program_;
   AsyncHandleDefinitions& definitions_;
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 4>> memo_;
+  std::unordered_map<const Stmt*, LoopUse> loop_uses_;
   std::unordered_set<const Stmt*> before_;
   std::unordered_set<const Stmt*> after_;
 };
