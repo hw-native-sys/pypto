@@ -216,6 +216,11 @@ ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPt
         op->span_)
         << "tile.store has no per-column FIXPIPE conversion from " << src->dtype_.ToString() << " to "
         << dst->dtype_.ToString() << " on " << handler->GetPtoTargetArch();
+  } else if (ir::IsOp(op, "tile.tpush_to_aiv_direct")) {
+    // DeduceDirectAivPush checks the explicitly addressed Vec destination,
+    // including the source-window restrictions. The call itself has no result.
+    CHECK_SPAN(handler->GetPtoTargetArch() == "a5", op->span_)
+        << "Direct tpush_to_aiv with a scale tile requires A5";
   } else {
     const bool insert = ir::IsOp(op, "tile.assemble");
     const auto acc = As<ir::TileType>(op->args_[insert ? 1 : 0]->GetType());
