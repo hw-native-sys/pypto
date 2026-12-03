@@ -427,7 +427,7 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                                     target_memory_opt);
 }
 
-// A5 TMovToFb copies one row of packed 64-bit channel parameters. FPC
+// TMovToFb copies one row of packed 64-bit channel parameters. FPC
 // addresses the buffer in 128-byte units.
 void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const std::string& op_name) {
   CHECK_SPAN(scale && scale->shape_.size() == 2 &&
@@ -820,11 +820,6 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                                  GetKwarg<TileLayout>(kwargs, "slayout", TileLayout::row_major),
                                  args[0]->span_, op_name);
   }
-  CHECK_SPAN(
-      !GetKwarg<bool>(kwargs, "pre_relu", false) &&
-          std::none_of(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "dtype"; }),
-      args[0]->span_)
-      << op_name << " requires a FIXPIPE scale to set dtype or pre_relu";
   const auto& input_shape = tile_type->shape_;
 
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);

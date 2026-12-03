@@ -945,10 +945,6 @@ def _torch_fn(name: str, nargs: int = 1) -> OpHandler:
     return _handler
 
 
-def _identity() -> OpHandler:
-    return lambda a, _kw: a[0]
-
-
 def _expand_as_target() -> OpHandler:
     # row_expand/col_expand in IR deduce promoted dtype from both operands.
     # Materialize expanded view to avoid aliasing issues with zero-stride expands.

@@ -1294,8 +1294,9 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
         if (!attrs.empty()) attrs += ", ";
         attrs += attr;
       };
-      if (phase != ir::STPhase::kUnspecified)
+      if (phase != ir::STPhase::kUnspecified) {
         add_attr("stPhase = #pto<st_phase " + ir::STPhaseToPTOString(phase) + ">");
+      }
       if (relu) add_attr("reluPreMode = #pto<relu_pre_mode normal_relu>");
       if (scalar || constant) {
         CHECK_SPAN(

@@ -370,7 +370,7 @@ void CheckMatmulTf32Mode(const std::vector<std::pair<std::string, std::any>>& kw
  */
 bool CubeWritebackSupportsDataType(DataType accumulator, DataType out);
 
-/// Check the shared A5 vector-scaled Acc-to-Mat descriptor and FBUF capacity.
+/// Validate the boxed Acc-to-Mat descriptor and channel coverage.
 void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
                                  const Span& span, const std::string& op_name);
 
@@ -384,6 +384,9 @@ bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm);
 
 /// Return the optional FP32 multiplier or packed INT64/UINT64 scalar input of a FIXPIPE transfer.
 [[nodiscard]] ExprPtr GetFixpipeScalarOperand(const CallPtr& call);
+
+/// True for scalar INT64/UINT64 control words or packed per-column words in FBUF.
+[[nodiscard]] bool HasPackedFixpipeControl(const CallPtr& call);
 
 /// Validate a per-column FIXPIPE writeback, including the packed scale geometry.
 void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
@@ -410,8 +413,6 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
  *                      quantizing form of the instruction on its own
  * @return true when the writeback lowers to the fix-pipe ``pto.tinsert``
  */
-bool HasPackedFixpipeControl(const CallPtr& call);
-
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant);
 
 /**

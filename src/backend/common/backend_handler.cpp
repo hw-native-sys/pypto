@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 
 namespace pypto {
