@@ -39,13 +39,13 @@ codegen 都会降级成 carry 变量／TaskId 数组。
 
 | 规则 | 边 |
 | ---- | -- |
-| `tensor.assemble` | 结果别名到 `args[0]`（写入目标） |
+| `tensor.assemble` 和 `tensor.write` | 结果别名到 `args[0]`（写入目标） |
 | 输出侧（output-side）调用 | 结果别名到 callee 真正*返回*的那个被写实参（经 `return_lineage` 追踪，因此 GM scratch 的 Out 参数不会误抢别名） |
 | `TupleGetItemExpr` | `ret_tuple[i]` 别名到产生该 tuple 的 `Call` / `Submit` 的第 i 个输出侧实参 |
 | 嵌套 `ForStmt` | 穿过嵌套循环的 carry 以该循环的 `return_var` 重新出现，而它别名到嵌套循环的 init 值 |
 
-assemble 规则与输出侧规则不可能在同一条赋值上同时命中：`tensor.assemble` 是
-builtin op，而 `DeriveCallDirections` 只给非 builtin 调用打 `arg_directions`。
+原地更新规则适用于内置算子。输出侧规则依赖 `DeriveCallDirections` 为非内置调用标注的
+`arg_directions`。
 
 **哪个实参被写入，一律读取 *callee 的* `ParamDirection`，绝不读调用点的
 `ArgDirection`**——这与代码生成自身的别名（`CollectOutIndices`）取自同一处，因此两者

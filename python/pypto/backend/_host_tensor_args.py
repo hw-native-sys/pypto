@@ -50,13 +50,15 @@ class _HostAccess(ir.IRVisitor):
 
     def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
         self.alias(op.var, op.value)
-        # These descriptor-only operations preserve their first argument's storage.
+        # Views and in-place updates preserve their first argument's storage.
         if isinstance(op.value, ir.Call) and op.value.op.name in {
             ir.get_op("tensor.slice").name,
             ir.get_op("tensor.view").name,
             ir.get_op("tensor.reshape").name,
             ir.get_op("tensor.transpose").name,
             ir.get_op("tensor.reinterpret_view").name,
+            ir.get_op("tensor.write").name,
+            ir.get_op("tensor.assemble").name,
         }:
             self.alias(op.var, op.value.args[0])
         super().visit_assign_stmt(op)

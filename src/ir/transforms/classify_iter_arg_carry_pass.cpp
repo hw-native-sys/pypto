@@ -155,7 +155,7 @@ ForStmtPtr FindForStmtByReturnVar(const StmtPtr& body, const Var* target) {
 /// A Var ``X`` belongs to iter_arg ``A``'s alias class exactly when following
 /// ``X → source(X) → …`` lands on ``A``. Four rules produce an edge:
 ///
-///   * ``tensor.assemble``: the result aliases its first arg (the write target).
+///   * ``tensor.assemble`` and ``tensor.write``: the result aliases its first arg (the write target).
 ///   * Calls with output-side args: the result aliases the Out/InOut arg the
 ///     callee actually returns (traced via ``return_lineage``, so a kernel with
 ///     a GM-scratch Out param does not capture the alias).
@@ -166,8 +166,8 @@ ForStmtPtr FindForStmtByReturnVar(const StmtPtr& body, const Var* target) {
 ///
 /// Every Var is written by at most one AssignStmt (SSA) and each rule yields at
 /// most one source, so the edges form a forest and the class query is a memoized
-/// chain walk — no fixpoint. (The assemble rule and the call-direction rule
-/// cannot both fire: ``tensor.assemble`` is a builtin op, and DeriveCallDirections
+/// chain walk — no fixpoint. (The in-place update and call-direction rules
+/// cannot both fire: both update ops are builtins, and DeriveCallDirections
 /// stamps ``arg_directions`` on non-builtin calls only.)
 class AliasForest {
  public:
@@ -271,8 +271,8 @@ class AliasForest {
     auto call = transform_utils::AsCallOrSubmitView(assign->value_);
     if (!call) return nullptr;
 
-    // tensor.assemble: result var aliases its first arg (the target).
-    if (IsOp(call, "tensor.assemble") && !call->args_.empty()) {
+    // In-place tensor updates return their target as a new SSA value.
+    if ((IsOp(call, "tensor.assemble") || IsOp(call, "tensor.write")) && !call->args_.empty()) {
       auto first_arg = AsVarLike(call->args_[0]);
       return first_arg ? first_arg.get() : nullptr;
     }

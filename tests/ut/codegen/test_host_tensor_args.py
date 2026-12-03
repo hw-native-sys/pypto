@@ -85,6 +85,40 @@ def test_host_access_through_slice_selects_source_parameter():
     assert host_tensor_indices(_main(SlicedControl)) == [0]
 
 
+def test_host_access_through_reassigned_write_selects_source_parameter():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            data: pl.Tensor[[8], pl.FP32],
+            flag: pl.Scalar[pl.INT32],
+            control: pl.Out[pl.Tensor[[2], pl.INT32]],
+        ) -> pl.Tensor[[2], pl.INT32]:
+            control = pl.write(control, [0], flag)
+            if flag > 0:
+                control = pl.write(control, [1], flag)
+            return control
+
+    assert host_tensor_indices(_main(passes.convert_to_ssa()(Program))) == [1]
+
+
+def test_device_use_of_reassigned_host_write_is_rejected():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, data: pl.Tensor[[2], pl.INT32]):
+            pass
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, control: pl.InOut[pl.Tensor[[2], pl.INT32]], flag: pl.Scalar[pl.INT32]):
+            control = pl.write(control, [0], flag)
+            self.kernel(control)
+
+    with pytest.raises(ValueError, match="separate tensor arguments"):
+        host_tensor_indices(_main(passes.convert_to_ssa()(Program)))
+
+
 def test_compile_emits_host_control_metadata(tmp_path, monkeypatch):
     from pypto.ir.compile import compile as ir_compile  # noqa: PLC0415
     from pypto.ir.compiled_program import CompiledProgram  # noqa: PLC0415

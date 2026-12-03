@@ -1275,6 +1275,36 @@ class TestDeriveDirectionMatrix:
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_out_param_enclosing_inout_through_scalar_write_promoted(self):
+        """The scalar write's result still resolves to the enclosing InOut root."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, out: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
+                return out
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
+                written = pl.write(dst, [0], pl.const(1.0, pl.FP32))
+                result = self.kernel(written)
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, out: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
+                return out
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, dst: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
+                written = pl.write(dst, [0], pl.const(1.0, pl.FP32))
+                result = self.kernel(written, attrs={"arg_directions": [pl.adir.inout]})
+                return result
+
+        After = passes.derive_call_directions()(Before)
+        ir.assert_structural_equal(After, Expected)
+
     def test_out_param_enclosing_inout_in_parallel_loop_promoted(self):
         """R-enclosing wins even when wrapped in ``pl.parallel``.
 

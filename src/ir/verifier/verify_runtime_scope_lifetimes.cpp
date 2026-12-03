@@ -29,6 +29,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -121,8 +122,8 @@ class LifetimeChecker : public IRVisitor {
     if (AsTensorTypeLike(op->var_->GetType())) {
       if (AsVarLike(value) || As<TupleGetItemExpr>(value)) {
         frame = OwnerOf(value, frame).frame;
-      } else if (call && IsOp(call, "tensor.assemble") && !call->args_.empty()) {
-        frame = OwnerOf(call->args_[0]).frame;
+      } else if (auto aliased = ResultAliasedArgIndex(call)) {
+        frame = OwnerOf(call->args_[*aliased]).frame;
       } else if (call && IsOp(call, "tensor.create") && frame && frame->manual_) {
         // Direct, locally independent creates are batched outside the MANUAL
         // block. The sequence visitor identifies exactly those batch candidates.
