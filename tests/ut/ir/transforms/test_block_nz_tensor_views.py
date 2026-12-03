@@ -2542,11 +2542,51 @@ def test_acc_nz_store_on_a5(ascend_backend):
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_isolated_auto_tiling_preserves_nz_row_axis_on_a5(ascend_backend):
-    before = _wide_acc_nz_program()
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[64, 16], pl.FP16],
+            w: pl.Tensor[[16, 2048], pl.FP16],
+            out: pl.Tensor[[64, 2048], pl.FP32, pl.NZ],
+        ):
+            lhs = pl.load(x, [0, 0], [64, 16], target_memory=pl.Mem.Mat)
+            rhs = pl.load(w, [0, 0], [16, 2048], target_memory=pl.Mem.Mat)
+            return pl.store(pl.matmul(lhs, rhs, out_dtype=pl.FP32), [0, 0], out)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+        def main(
+            self,
+            x: pl.Tensor[[64, 16], pl.FP16],
+            w: pl.Tensor[[16, 2048], pl.FP16],
+            out: pl.Out[pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]],
+        ) -> pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            lhs = pl.tile.load(x, [0, 0], [64, 16], [64, 16], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(w, [0, 0], [16, 2048], [16, 2048], target_memory=pl.Mem.Mat)
+            for row, (row_out,) in pl.pipeline(
+                0, 64, 64, stage=2, init_values=(out,), attrs={"pipeline_overlap_stores": False}
+            ):
+                left = pl.tile.extract(lhs, row, 0, [64, 16], target_memory=pl.Mem.Left)
+                for col, (col_out,) in pl.pipeline(
+                    0, 2048, 1024, stage=2, init_values=(row_out,), attrs={"pipeline_overlap_stores": False}
+                ):
+                    right = pl.tile.extract(rhs, 0, col, [16, 1024], target_memory=pl.Mem.Right)
+                    acc = pl.tile.matmul(left, right)
+                    stored = pl.tile.store(acc, [0, col // 8, 0, 0, 0], col_out, [1, 128, 4, 16, 8])
+                    col_result = pl.yield_(stored)
+                row_result = pl.yield_(col_result)
+            return row_result
+
+    before = Before
     for factory in _PREFIX[:-1]:
         before = factory()(before)
     after = passes.auto_tile_matmul_l0()(before)
     blocked = passes.block_nz_tensor_views()(after)
+    ir.assert_structural_equal(blocked, Expected)
     _assert_nz_column_grid(blocked, 64, 2048, l0c_bytes=256 * 1024)
 
 
