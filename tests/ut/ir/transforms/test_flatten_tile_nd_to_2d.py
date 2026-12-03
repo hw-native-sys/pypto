@@ -26,7 +26,6 @@ _OP_TILE_LOAD = ir.get_op("tile.load").name
 _OP_TILE_MOVE = ir.get_op("tile.move").name
 _OP_TILE_SLICE = ir.get_op("tile.slice").name
 _OP_TILE_TRANSPOSE = ir.get_op("tile.transpose").name
-_OP_TILE_ASSEMBLE = ir.get_op("tile.assemble").name
 _OP_TILE_BATCH_MATMUL = ir.get_op("tile.batch_matmul").name
 _OP_TILE_BATCH_MATMUL_ACC = ir.get_op("tile.batch_matmul_acc").name
 _OP_TILE_MATMUL = ir.get_op("tile.matmul").name
@@ -2654,9 +2653,9 @@ class TestFlattenTileNdTo2DAssemble:
 
     @pytest.mark.parametrize("control_dtype", ["FP32", "INT64", "UINT64"])
     def test_nd_assemble_preserves_scalar_control(self, control_dtype):
-        program = pl.parse_program(f"""
+        Before = pl.parse_program(f"""
 @pl.program
-class Program:
+class Before:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
         acc = pl.tile.create([1, 16, 32], pl.FP32, target_memory=pl.Mem.Acc)
@@ -2664,20 +2663,18 @@ class Program:
         result = pl.tile.assemble(mat, acc, [1, 0, 0], pre_quant=scale)
         return result
 """)
-        fn = next(iter(passes.flatten_tile_nd_to_2d()(program).functions.values()))
-        assert isinstance(fn.body, ir.SeqStmts)
-        insert = next(
-            stmt.value
-            for stmt in fn.body.stmts
-            if isinstance(stmt, ir.AssignStmt)
-            and isinstance(stmt.value, ir.Call)
-            and stmt.value.op.name == _OP_TILE_ASSEMBLE
-        )
-        assert len(insert.args) == 4
-        assert insert.args[-1] is fn.params[0]
-        offset = insert.args[2]
-        assert isinstance(offset, ir.MakeTuple)
-        assert [item.value for item in offset.elements if isinstance(item, ir.ConstInt)] == [16, 0]
+        Expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
+        acc = pl.tile.create([16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [16, 0], pre_quant=scale)
+        return result
+""")
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        ir.assert_structural_equal(After, Expected)
 
     def test_nd_scaled_assemble_rejects_noncontiguous_rows(self):
         program = pl.parse_program("""

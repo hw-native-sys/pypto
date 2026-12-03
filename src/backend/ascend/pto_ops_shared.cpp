@@ -177,7 +177,8 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
 // Mat-to-Scaling writes, including when fixed MemRef bindings bypass allocation.
 void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, codegen::PTOCodegen& codegen) {
   const auto capacity = codegen.GetBackend().GetMemSize(ir::MemorySpace::Scaling);
-  CHECK_SPAN(tile && tile->shape_.size() == 2, op->span_) << "FIXPIPE controls require a 2D scale tile";
+  INTERNAL_CHECK_SPAN(tile && tile->shape_.size() == 2, op->span_)
+      << "Internal error: expected a 2D FIXPIPE scale tile";
   const auto cols = As<ir::ConstInt>(tile->shape_[1]);
   INTERNAL_CHECK_SPAN(cols, op->span_) << "Internal error: FIXPIPE scale width must be static";
   const uint64_t bytes = static_cast<uint64_t>(cols->value_) * sizeof(uint64_t);
@@ -227,8 +228,8 @@ ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPt
     const auto dst = As<ir::TileType>(result);
     const auto target = ir::IsOp(op, "tile.extract") ? BackendHandler::FixpipeDest::kExtractMat
                                                      : BackendHandler::FixpipeDest::kMat;
-    CHECK_SPAN(acc && dst && handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, target, true),
-               op->span_)
+    INTERNAL_CHECK_SPAN(acc && dst, op->span_) << "Internal error: expected Acc and destination tiles";
+    CHECK_SPAN(handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, target, true), op->span_)
         << op->op_->name_ << " has no per-column FIXPIPE mode for this conversion on "
         << handler->GetPtoTargetArch();
   }
