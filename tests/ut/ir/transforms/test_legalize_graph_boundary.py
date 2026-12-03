@@ -2393,8 +2393,8 @@ class Expected:
         with pytest.raises(ValueError, match="trip count is not a compile-time constant"):
             _legalize(Before)
 
-    def test_launch_under_a_conditional_is_rejected(self):
-        """Which arm ran on call one would be replayed for every later call."""
+    def test_conditional_launch_requires_a_task_on_both_paths(self):
+        """An unconditional outlined launch keeps both GraphConfig branches nonempty."""
 
         @pl.program
         class Before:
@@ -2439,9 +2439,42 @@ class Expected:
         # unconditional task after it (before outlining) is rejected by the zero-node guard.
         with pytest.raises(ValueError, match="launches no tasks"):
             _legalize(Before)
-        # After outlining the unconditional CoreGroup launch, both paths launch >= 1 task
-        # and GraphConfig keys `flag`.
-        assert _legalize_outlined(Before).get_function("layer") is not None
+        expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def kernel(self, a: pl.Tensor[[128, 128], pl.FP32],
+               out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [128, 128], [128, 128], target_memory=pl.MemorySpace.Vec)
+        return pl.tile.store(tile, [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, a: pl.Tensor[[128, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              d: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], flag: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        if flag > 0:
+            updated_d = self.kernel(a, d)
+            merged_d = pl.yield_(updated_d)
+        else:
+            merged_d = pl.yield_(d)
+        updated_c = self.layer_incore_0(a, c)
+        return c
+
+    @pl.function
+    def main(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+             d: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], flag: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer(a, c, d, flag)
+        return updated
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
     def test_loop_without_a_launch_keeps_runtime_bounds(self):
         """The topology rules bind launches only — plain compute loops are fine."""

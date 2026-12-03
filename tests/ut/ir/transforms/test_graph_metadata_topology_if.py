@@ -322,6 +322,7 @@ def test_shape_annotation_cannot_launder_a_scalar_or_shadow_into_metadata(shadow
         # `width` is a boundary scalar parameter of `layer`, so GraphConfig keys the branch
         # on the actual scalar value regardless of caller-side shape symbol shadowing.
         legalized = passes.legalize_graph_boundary()(program)
+        ir.assert_structural_equal(legalized, program)
         assert _diagnostics(legalized) == []
 
 
