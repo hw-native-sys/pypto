@@ -897,7 +897,7 @@ class Before:
         return c
 """)
         after = _legalize(before)
-        layer = after.get_function("layer")
+        layer = _graph_func(after, "layer")
         # `shards` must be hoisted onto the Graph boundary so replay patches it per call.
         assert len(layer.params) == 4
         assert any(p.name_hint.startswith("shards") for p in layer.params)

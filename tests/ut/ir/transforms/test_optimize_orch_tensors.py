@@ -2122,8 +2122,16 @@ class Program:
         else:
             # The slab inherits its parent's storage. After flattening, the
             # AIV sees unit stride regardless of the original matrix width.
-            tensor = after.get_function("kernel").params[0].type
-            assert [stride.value for stride in tensor.tensor_view.stride] == [1]
+            kernel = after.get_function("kernel")
+            assert kernel is not None
+            tensor = kernel.params[0].type
+            assert isinstance(tensor, ir.TensorType)
+            view = tensor.tensor_view
+            assert view is not None
+            assert len(view.stride) == 1
+            stride = view.stride[0]
+            assert isinstance(stride, ir.ConstInt)
+            assert stride.value == 1
 
     @pytest.mark.parametrize("path", ["second_call", "branch", "loop_backedge"])
     def test_graph_reshape_rejects_nonpacked_reaching_input(self, path):
