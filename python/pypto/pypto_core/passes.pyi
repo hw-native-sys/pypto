@@ -1115,6 +1115,7 @@ class l0_tile_chooser:
         c_read: bool
         bw_a: float
         bw_b: float
+        price_direct_store_edges: bool
         bw_drain: float
         drain_fixed_cycles: float
         drain_row_cycles: float

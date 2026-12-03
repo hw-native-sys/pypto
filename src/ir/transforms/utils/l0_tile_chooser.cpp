@@ -348,15 +348,29 @@ int64_t OddPart(int64_t x) {
 // odd(12)=3 even though 96%32==0; aligned pow2 N1 (n=64->8, n=128->16) pays nothing.
 // So a misaligned-N tile is priced drain-heavy and is not over-picked. The drain is
 // write-side, so no gamma_c (C read-back rides the load traffic, not the writeback).
-double DrainCycles(int m, int n, const L0TileConfig& cfg) {
-  const double num_drains = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
+double StoreWindowCycles(int m, int n, const L0TileConfig& cfg) {
   const int64_t n0 = std::max<int64_t>(1, cfg.drain_c0_bytes / static_cast<int64_t>(cfg.bytes_c));
   const int64_t n1 = CeilDiv(static_cast<int64_t>(n), n0);  // N-fractal count
   const double throughput = static_cast<double>(cfg.bytes_c) * n / cfg.bw_drain;
   const double per_row = std::max(cfg.drain_row_cycles, throughput) +
                          cfg.drain_penalty_cycles * static_cast<double>(OddPart(n1) - 1);
-  const double per_tile = cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
-  return num_drains * per_tile;
+  return cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
+}
+
+double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) {
+  const int tail_m = cfg.M % m;
+  const int tail_n = cfg.N % n;
+  const double full = StoreWindowCycles(m, n, cfg);
+  if (!cfg.price_direct_store_edges || double_buffer_c || (tail_m == 0 && tail_n == 0)) {
+    return static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n)) * full;
+  }
+  const int full_m = cfg.M / m;
+  const int full_n = cfg.N / n;
+  double cycles = static_cast<double>(full_m) * full_n * full;
+  if (tail_n) cycles += full_m * StoreWindowCycles(m, tail_n, cfg);
+  if (tail_m) cycles += full_n * StoreWindowCycles(tail_m, n, cfg);
+  if (tail_m && tail_n) cycles += StoreWindowCycles(tail_m, tail_n, cfg);
+  return cycles;
 }
 
 // Roofline wall in cycles. With a single L0C (drain_hidden=false) the FIXPIPE
@@ -380,7 +394,7 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg) {
 int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
   const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
                                   static_cast<double>(MadCycles(m, n, k, cfg)));
-  const double drain = DrainCycles(m, n, cfg);
+  const double drain = DrainCycles(m, n, cfg, r.dbc);
   double wall;
   if (r.dbc) {
     const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));

@@ -216,6 +216,8 @@ K-schedule emission preserves the rebuilt MAD attributes, including seed referen
 
 For a direct FP32 accumulator store to NZ global memory, AutoTile takes the write bandwidth from the target’s NZ store estimate (initially 122 B/cycle on A2/A3). Other destinations use the target’s general drain rate (118 B/cycle on A2/A3). Only the byte-throughput term changes. The row floor, issue overhead, and overlap with the next tile still follow the formula above. The operand traffic in this score starts at Mat (L1). A GM layout change that produces the same Mat tiles before the L0 loop adds the same input cost to every candidate schedule.
 
+For A2/A3 BF16 matmuls with a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. The double-buffered overlap estimate continues to use uniform tile sizes.
+
 The search ranges over the **design space** `P = (m, n, k, stationarity, dbC)`:
 
 - **stationarity** `{output, A, B}` — which operand is pinned across the L0 grid. This *derives* the per-operand double-buffer depths (`dbA`/`dbB`): the moving operand(s) double-buffer (depth 2), the stationary one single-buffers (depth 1). They are not searched independently.

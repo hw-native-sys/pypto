@@ -101,7 +101,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
-    const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason) {
+    const ForStmtPtr& source_reduction, const std::optional<DirectGmStoreInfo>& direct_store,
+    const char* full_output_reason) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -483,6 +484,19 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     cfg.allow_double_buffer_c = false;
   }
 
+  const int64_t fixed_output_m = direct_store ? direct_store->full_m : 0;
+  if (cost_model.price_direct_store_edges && direct_store && lhs_tile->dtype_ == DataType::BF16 &&
+      rhs_tile->dtype_ == DataType::BF16 && out_tile->dtype_ == DataType::FP32) {
+    const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
+    const auto rows = As<ConstInt>(output_valid_shape[0]);
+    const auto cols = As<ConstInt>(output_valid_shape[1]);
+    // A partial or symbolic valid rectangle may clip the physical chooser grid further.
+    cfg.price_direct_store_edges =
+        dst && dst->dtype_ == DataType::FP32 &&
+        (!dst->tensor_view_ || dst->tensor_view_->layout == TensorLayout::ND || direct_store->is_nz()) &&
+        rows && cols && rows->value_ == M && cols->value_ == N;
+  }
+
   if (fixed_output_m != 0) {
     // An NZ Acc store must cover the entire parent row axis. Restrict the
     // solver before selection, rather than rejecting its unconstrained M/N
@@ -576,9 +590,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     // Preserve source-reduction scheduling and NZ store limits in the retry.
     if (!keep_output_shape) {
       std::vector<Diagnostic> fallback_hints;
-      if (auto k_only = AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
-                                      restrict_output_grid, true, source_reduction, fixed_output_m,
-                                      full_output_reason)) {
+      if (auto k_only =
+              AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
+                            restrict_output_grid, true, source_reduction, direct_store, full_output_reason)) {
         for (const auto& hint : fallback_hints) hints.push_back(hint);
         return k_only;
       }

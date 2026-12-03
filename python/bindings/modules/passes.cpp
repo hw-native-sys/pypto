@@ -985,6 +985,7 @@ void BindPass(nb::module_& m) {
       .def_rw("c_read", &utils::L0TileConfig::c_read)
       .def_rw("bw_a", &utils::L0TileConfig::bw_a)
       .def_rw("bw_b", &utils::L0TileConfig::bw_b)
+      .def_rw("price_direct_store_edges", &utils::L0TileConfig::price_direct_store_edges)
       .def_rw("bw_drain", &utils::L0TileConfig::bw_drain)
       .def_rw("drain_fixed_cycles", &utils::L0TileConfig::drain_fixed_cycles)
       .def_rw("drain_row_cycles", &utils::L0TileConfig::drain_row_cycles)
