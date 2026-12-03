@@ -41,6 +41,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from importlib import resources
+from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -1647,7 +1648,8 @@ def test_backend_materializes_broadcast_next_level_files(tmp_path):
     )
 
 
-def test_backend_materializes_reduce_scatter_next_level_files(tmp_path):
+@pytest.fixture
+def reduce_scatter_kernel_cpp(tmp_path: Path) -> str:
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1669,13 +1671,42 @@ def test_backend_materializes_reduce_scatter_next_level_files(tmp_path):
             pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
             return 0
 
-    _assert_host_collective_next_level_files(
+    return _assert_host_collective_next_level_files(
         Prog,
         tmp_path,
         variant="builtin.tensor.reduce_scatter__sum__fp32",
         signature='"signature": [_D.INOUT, _D.INOUT]',
         kernel_snippet="TADD",
     )
+
+
+def test_backend_materializes_reduce_scatter_next_level_files(reduce_scatter_kernel_cpp: str) -> None:
+    kernel_cpp = reduce_scatter_kernel_cpp
+    # The pinned PTO-ISA headers supply the CPU simulator cache primitives.
+    assert not re.search(r"\bnamespace\s+cache_line_t\b", kernel_cpp)
+    assert not re.search(r"\bvoid\s+(?:dsb|dcci)\s*\(", kernel_cpp)
+    assert not re.search(r"#\s*(?:define|undef)\s+(?:dsb|dcci)\b", kernel_cpp)
+    assert "cache_line_t::ENTIRE_DATA_CACHE" in kernel_cpp
+    assert "cache_line_t::SINGLE_CACHE_LINE" in kernel_cpp
+    assert "dsb(DSB_DDR)" in kernel_cpp
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_reduce_scatter_kernel_compiles_on_cpu_sim(
+    tmp_path: Path, reduce_scatter_kernel_cpp: str, platform: str
+) -> None:
+    pytest.importorskip("simpler_setup")
+    if shutil.which("g++-15") is None:
+        pytest.skip("GCC 15 is required for the real CPU simulator compiler")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    source = tmp_path / "reduce_scatter.cpp"
+    source.write_text(reduce_scatter_kernel_cpp, encoding="utf-8")
+    # Match the generated runtime config to resolve tensor.h and the shared CommContext header.
+    binary = KernelCompiler(platform).compile_incore(
+        str(source), core_type="aiv", runtime_name="tensormap_and_ringbuffer", build_dir=str(tmp_path)
+    )
+    assert binary
 
 
 def test_backend_materializes_allgather_next_level_files(tmp_path):
@@ -2218,7 +2249,13 @@ def test_kernel_lane_slice_worked_examples(tmp_path):
     assert slice_rows[(2, 4, 8)] == [(0, 2), (2, 2), (2, 2), (2, 2)]
 
 
-def _assert_host_collective_next_level_files(program_cls, tmp_path, variant, signature, kernel_snippet):
+def _assert_host_collective_next_level_files(
+    program_cls: ir.Program,
+    tmp_path: Path,
+    variant: str,
+    signature: str,
+    kernel_snippet: str | tuple[str, ...],
+) -> str:
     program = passes.materialize_comm_domain_scopes()(program_cls)
     program = passes.lower_host_tensor_collectives()(program)
     program = passes.materialize_dist_tensor_ctx()(program)
@@ -2238,6 +2275,7 @@ def _assert_host_collective_next_level_files(program_cls, tmp_path, variant, sig
     snippets = (kernel_snippet,) if isinstance(kernel_snippet, str) else kernel_snippet
     for snippet in snippets:
         assert snippet in kernel_cpp
+    return kernel_cpp
 
 
 @pytest.mark.parametrize(
