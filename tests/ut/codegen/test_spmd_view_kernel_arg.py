@@ -127,6 +127,27 @@ def test_output_view_uses_outer_inout_direction(tmp_path):
     assert not re.search(r"add_output\(view", source), source
 
 
+def test_input_view_with_escaping_result_is_allowed(tmp_path):
+    """A read-only view does not affect the returned Out parameter's alias."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def copy(src: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor[[2, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+    ):
+        with pl.spmd(1):
+            res = copy(x[0:1, :], out)
+        return res
+
+    source = _orchestration(tmp_path, entry)
+
+    assert re.search(r"add_input\(view", source), source
+
+
 def test_escaping_view_result_is_rejected(tmp_path):
     """A kernel result written through a partial view cannot be aliased safely.
 
