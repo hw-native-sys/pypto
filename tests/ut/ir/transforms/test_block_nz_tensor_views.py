@@ -1647,30 +1647,49 @@ def test_acc_nz_store_remaps_expression_valued_attrs_with_the_destination():
     assert _shape_values(store.attrs["nz_output_ref"]) == [1, 8, 4, 16, 8]
 
 
+@pytest.mark.parametrize(
+    ("tile_cols", "valid", "compact"),
+    [(16, None, ir.CompactMode.normal)]
+    + [
+        (32, valid, compact)
+        for valid in [(64, 16), (32, 32), (32, 16)]
+        for compact in [ir.CompactMode.null, ir.CompactMode.normal]
+    ],
+)
 @pytest.mark.usefixtures("ascend_backend")
-def test_acc_nz_store_accepts_compact_full_tiles():
-    """For a fully valid aligned tile, compact and physical row pitches coincide."""
-    before = _nz_store_program(compact=ir.CompactMode.normal)
-    after = passes.block_nz_tensor_views()(before)
-    store = _store_call(after)
-    source_type = store.args[0].type
-    assert isinstance(source_type, ir.TileType)
-    assert source_type.get_effective_tile_view().compact == ir.CompactMode.normal
-    assert _shape_values(source_type) == [64, 16]
-    assert _values(_elements(store.args[3])) == [1, 2, 4, 16, 8]
+def test_acc_nz_store_uses_valid_window(tile_cols, valid, compact):
+    rows, cols = valid or (64, tile_cols)
+    row_blocks = rows // 16
+    col_blocks = cols // 8
 
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[
+                [64, tile_cols], pl.FP32, pl.Mem.Acc, pl.TileView(valid_shape=[rows, cols], compact=compact)
+            ],
+            out: pl.Tensor[[rows, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)],
+        ) -> pl.Tensor[[rows, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            stored = pl.tile.store(acc, [0, 16], out)
+            return stored
 
-@pytest.mark.parametrize("compact", [ir.CompactMode.null, ir.CompactMode.normal])
-@pytest.mark.parametrize("valid", [(64, 16), (32, 32), (32, 16)])
-@pytest.mark.usefixtures("ascend_backend")
-def test_acc_nz_store_uses_valid_window(compact, valid):
-    rows, cols = valid
-    before = _nz_store_program(
-        tile_shape=(64, 32), valid_shape=valid, output_shape=(rows, 64), compact=compact
-    )
-    store = _store_call(passes.block_nz_tensor_views()(before))
-    assert _shape_values(store.args[0]) == [64, 32]
-    assert _values(_elements(store.args[3])) == [1, cols // 8, rows // 16, 16, 8]
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[
+                [64, tile_cols], pl.FP32, pl.Mem.Acc, pl.TileView(valid_shape=[rows, cols], compact=compact)
+            ],
+            out: pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)],
+        ) -> pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, col_blocks, row_blocks, 16, 8])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.usefixtures("ascend_backend")
