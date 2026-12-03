@@ -1027,9 +1027,10 @@ def test_cached_gm_at_task_entry(ascend_backend, runtime, expected):
         body = str(marked.get_function(name))
         if expected:
             access = "tensor.read(" if name == "scalar_read" else "tensor.write("
-            assert body.index("system.cacheinvalid()") < body.index("system.fence()") < body.index(access)
+            assert body[: body.index(access)].count("system.cacheinvalid()") == 1
         else:
             assert "cacheinvalid" not in body
+        assert body.count("system.fence()") == (1 if name == "scalar_read" else 0)
     assert "cacheinvalid" not in str(marked.get_function("copy"))
 
 
@@ -1088,9 +1089,9 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
         marked = default_pass_manager.run_passes(P)
         ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
     wait = "pld.system.wait_event"
-    acquire = ["system.cacheinvalid", "system.fence"]
+    acquire = "system.cacheinvalid"
     read = "tensor.read"
-    entry = acquire if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else []
+    entry = [acquire] if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else []
     assert _cache_trace(marked.get_function("send").body) == [*entry, wait]
     assert _cache_trace(marked.get_function("exchange").body, include_write=False) == [
         *entry,
@@ -1098,19 +1099,29 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
         wait,
         wait,
         wait,
-        *acquire,
+        acquire,
         read,
     ]
 
 
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize(
-    "middle_read, consumer", [(False, "read"), (True, "read"), (False, "dma"), (False, "write")]
+    "middle_read, consumer",
+    [
+        (False, "read"),
+        (True, "read"),
+        (False, "dma"),
+        (False, "write"),
+        (False, "explicit_invalidate"),
+        (False, "explicit_fence"),
+    ],
 )
 def test_acquire_at_first_cached_consumer(ascend_backend, default_pass_manager, middle_read, consumer):
     middle = "pl.write(out, [0], pl.read(first, [0]))" if middle_read else ""
     final = {
         "read": "pl.write(out, [1], pl.read(second, [0]))",
+        "explicit_invalidate": "pl.system.cacheinvalid()\n        pl.write(out, [1], pl.read(second, [0]))",
+        "explicit_fence": "pl.system.fence()\n        pl.write(out, [1], pl.read(second, [0]))",
         "dma": "pl.store(pl.load(second, [0], [32]), [0], out)",
         "write": "pl.write(out, [1], value)",
     }[consumer]
@@ -1135,15 +1146,17 @@ class P:
         marked = default_pass_manager.run_passes(program)
         ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
     wait = "pld.system.wait_event"
-    acquire = ["system.cacheinvalid", "system.fence"]
+    acquire = "system.cacheinvalid"
     expected = [wait]
     if middle_read:
-        expected += [*acquire, "tensor.read", "tensor.write"]
+        expected += [acquire, "tensor.read", "tensor.write"]
     expected += [wait, wait]
-    if consumer == "read":
-        expected += [*acquire, "tensor.read", "tensor.write"]
+    if consumer == "explicit_fence":
+        expected.append("system.fence")
+    if consumer in ("read", "explicit_invalidate", "explicit_fence"):
+        expected += [acquire, "tensor.read", "tensor.write"]
     elif consumer == "write":
-        expected += [*acquire, "tensor.write"]
+        expected += [acquire, "tensor.write"]
     assert _cache_trace(marked.get_function("exchange").body) == expected
 
 
@@ -1172,7 +1185,7 @@ def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, defa
         ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
     func = marked.get_function("exchange")
     loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.ForStmt))
-    expected = ["system.cacheinvalid", "system.fence", "tensor.read", "tensor.write"]
+    expected = ["system.cacheinvalid", "tensor.read", "tensor.write"]
     assert _cache_trace(loop.body) == expected
     assert _cache_trace(func.body) == expected
     assert str(func).count("system.cacheinvalid()") == 2
@@ -1203,9 +1216,9 @@ def test_cached_while_condition_acquires_on_continue_and_fallthrough():
     loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.WhileStmt))
     assert isinstance(loop.body, ir.SeqStmts)
     branch = next(stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
-    acquire = ["system.cacheinvalid", "system.fence"]
-    assert _cache_trace(loop.body) == ["pld.system.wait_event", *acquire]
-    assert _cache_trace(branch.then_body) == acquire
+    acquire = "system.cacheinvalid"
+    assert _cache_trace(loop.body) == ["pld.system.wait_event", acquire]
+    assert _cache_trace(branch.then_body) == [acquire]
     assert isinstance(branch.then_body, ir.SeqStmts)
     assert isinstance(branch.then_body.stmts[-1], ir.ContinueStmt)
 

@@ -781,7 +781,7 @@ void BindPass(nb::module_& m) {
              "peer-region cacheinvalid is emitted by codegen (peer offset not yet\n"
              "IR-expressible). Opaque write (Submit / unregistered call): a conservative\n"
              "whole-GM system.cacheinvalid + system.fence. Signal waits acquire local GM.\n"
-             "Completed GETs share one invalidate and fence before the next cached payload access.\n"
+             "Completed GETs share one whole-GM invalidate before the next cached payload access.\n"
              "A5 HBG also acquires at entry for cached GM accesses.\n"
              "Notify: nothing. Idempotent. Runs last, after all\n"
              "statement-reordering passes.");

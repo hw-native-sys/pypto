@@ -980,7 +980,7 @@ def insert_comm_fence() -> Pass:
       unregistered user function (no single addressable region) — a conservative
       whole-GM ``system.cacheinvalid`` + ``system.fence``.
     * Signal waits acquire local GM. Completed GETs share one whole-GM invalidate
-      and fence before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
+      before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
       also acquires at entry to kernels using the scalar D-cache.
 
     The pass is idempotent.
