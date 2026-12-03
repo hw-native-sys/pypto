@@ -2454,7 +2454,7 @@ def _scatter_get_program(dtype=pl.FP32):
 
 def test_urma_scatter_get_reuses_session_and_destination():
     mlir = _generate_mlir_a5(_scatter_get_program())
-    assert mlir.count("func.call @pypto_urma_make_session") == 1
+    assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
     first, second = (args.split(", ") for args in calls)

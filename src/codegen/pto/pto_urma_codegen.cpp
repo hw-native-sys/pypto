@@ -26,23 +26,32 @@
 namespace pypto::codegen {
 namespace {
 
-constexpr char kSession[] = "!emitc.opaque<\"simpler::urma::UrmaSession\">";
-constexpr char kSessionPtr[] = R"(!emitc.ptr<!emitc.opaque<"simpler::urma::UrmaSession">>)";
+constexpr char kSession[] = "!emitc.opaque<\"pto::comm::AsyncSession\">";
+constexpr char kSessionPtr[] = R"(!emitc.ptr<!emitc.opaque<"pto::comm::AsyncSession">>)";
 
 }  // namespace
 
 void PTOCodegen::EmitUrmaMakeSession(const ir::CallPtr& op) {
   CHECK_SPAN(backend_->GetExtension<backend::AscendUrmaSpec>() != nullptr, op->span_)
       << "pld.system.make_session requires the A5 backend";
-  const auto storage = NewTemp();
-  Emit(storage + R"( = "emitc.variable"() {value = #emitc.opaque<"">} : () -> )" + kSession);
-  auto session = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
-  Emit(session + " = emitc.apply \"&\"(" + storage + ") : (" + kSession + ") -> " + kSessionPtr);
-  const std::string signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionPtr + ")";
-  urma_adapter_signatures_["pypto_urma_make_session"] = signature;
-  Emit("func.call @pypto_urma_make_session(" + GetDeferredCompletionRawArgsSSA() + ", " +
-       GetExprAsCode(op->args_[0]) + ", " + session + ") : " + signature + " -> ()");
-  SetCurrentExprValue(session);
+  const auto workspace = NewTemp();
+  const std::string signature = "(!pto.ptr<i64>) -> !pto.ptr<i8, gm>";
+  urma_adapter_signatures_["pypto_urma_workspace"] = signature;
+  Emit(workspace + " = func.call @pypto_urma_workspace(" + GetExprAsCode(op->args_[0]) + ") : " + signature);
+  const auto session = NewTemp();
+  const auto ok = NewTemp();
+  Emit(session + ", " + ok + " = pto.comm.build_urma_session workspace(" + workspace +
+       " : !pto.ptr<i8, gm>) -> !pto.async_session<urma>, i1");
+  urma_adapter_signatures_["pypto_urma_check_status"] = "(!pto.ptr<i64>, i1)";
+  Emit("func.call @pypto_urma_check_status(" + GetDeferredCompletionRawArgsSSA() + ", " + ok +
+       ") : (!pto.ptr<i64>, i1) -> ()");
+  // Bridge the native SSA handle to a pointer to that exact mutable object for the C++ adapters.
+  const auto opaque = NewTemp();
+  const auto ptr = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
+  Emit(opaque + " = builtin.unrealized_conversion_cast " + session + " : !pto.async_session<urma> to " +
+       kSession);
+  Emit(ptr + " = emitc.apply \"&\"(" + opaque + ") : (" + kSession + ") -> " + kSessionPtr);
+  SetCurrentExprValue(ptr);
 }
 
 void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) {
