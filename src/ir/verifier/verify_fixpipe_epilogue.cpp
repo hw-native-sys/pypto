@@ -174,7 +174,8 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     }
 
     constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
-    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat, HasPackedFixpipeControl(call))) return;
+    const bool packed_control = HasPackedFixpipeControl(call);
+    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat, packed_control)) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
@@ -183,7 +184,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
             handler_->GetPtoTargetArch() + "' backend (function '" + func_name_ +
             "'): the fix-pipe has no scale-bearing " + src_dtype.ToString() + " -> " + dst_dtype.ToString() +
             " mode. Supported Mat targets from a '" + src_dtype.ToString() + "' accumulator here are " +
-            DescribeFixpipePreQuantTargets(*handler_, src_dtype, backend::BackendHandler::FixpipeDest::kMat) +
+            DescribeFixpipePreQuantTargets(*handler_, src_dtype, kMat, packed_control) +
             ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move "
             "that to Mat.",
         call->span_);
@@ -195,6 +196,23 @@ class FixpipeEpilogueVisitor : public IRVisitor {
 };
 
 }  // namespace
+
+std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
+                                           backend::BackendHandler::FixpipeDest dest, bool packed_control) {
+  // Every destination any backend's table can name, probed rather than
+  // enumerated per backend, so a new entry in a handler reaches the diagnostic
+  // without a second edit here.
+  static const DataType kCandidates[] = {DataType::INT8,      DataType::UINT8, DataType::FP16,
+                                         DataType::BF16,      DataType::FP32,  DataType::HF8,
+                                         DataType::FP8E4M3FN, DataType::INT16};
+  std::string listed;
+  for (const auto& candidate : kCandidates) {
+    if (!handler.SupportsFixpipePreQuant(src_dtype, candidate, dest, packed_control)) continue;
+    if (!listed.empty()) listed += "/";
+    listed += candidate.ToString();
+  }
+  return listed.empty() ? "none" : listed;
+}
 
 class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
  public:

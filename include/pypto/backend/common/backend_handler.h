@@ -492,7 +492,11 @@ class BackendHandler {
    * SHIFTS322S16. A numeric multiplier cannot encode that operation.
    */
   [[nodiscard]] virtual bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                                     FixpipeDest dest, bool packed_control = false) const = 0;
+                                                     FixpipeDest dest, bool packed_control) const = 0;
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
+                                             FixpipeDest dest) const {
+    return SupportsFixpipePreQuant(src, dst, dest, /*packed_control=*/false);
+  }
 
   /// The plain 910 TMOV overload cannot drain Acc without an explicit ReLU or phase.
   /// TINSERT always selects the Acc writeback overload.
