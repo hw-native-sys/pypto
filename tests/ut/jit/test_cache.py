@@ -23,6 +23,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 from pypto.ir import DistributedConfig, OptimizationStrategy
+from pypto.jit import _ast_analysis, _call_binding
 from pypto.jit._persistent import _specialization_digest
 from pypto.jit._source import capture_namespaces, function_namespace
 from pypto.jit.cache import (
@@ -1558,6 +1559,63 @@ def test_reg_spill_policy_splits_cache():
     default_key = make_cache_key(**kwargs)
     assert default_key == make_cache_key(**kwargs, allow_reg_spill=True)
     assert default_key != make_cache_key(**kwargs, allow_reg_spill=False)
+
+
+def test_structural_analysis_reuses_definition_across_dependency_lookups(monkeypatch):
+    definition = ast.parse(
+        "def entry(x: 'Tensor[ROWS]'):\n    local = first(x, SCALE)\n    return second(local, SHIFT)\n"
+    ).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    monkeypatch.setattr(_ast_analysis, "get_func_def", lambda _: definition)
+    func = object()
+    names = _ast_analysis.constant_dependency_names(func)
+    first = _call_binding._dep_call_nodes(func, "first")
+    assert set(names) == {"first", "second", "SCALE", "SHIFT", "Tensor", "ROWS"}
+    assert len(first) == 1
+
+    def unexpected_walk(_):
+        pytest.fail("A warm structural lookup traversed the same AST again")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ast, "walk", unexpected_walk)
+        assert _ast_analysis.constant_dependency_names(func) == names
+        assert _call_binding._dep_call_nodes(func, "first") == first
+        assert len(_call_binding._dep_call_nodes(func, "second")) == 1
+        assert _call_binding._dep_call_nodes(func, "missing") == []
+
+
+def test_structural_analysis_uses_local_bindings_from_replaced_definition(monkeypatch):
+    original = ast.parse("def entry(x):\n    WIDTH = x\n    return first(WIDTH, OLD)\n").body[0]
+    replacement = ast.parse("def entry(x): return second(x, WIDTH)").body[0]
+    func = object()
+    monkeypatch.setattr(_ast_analysis, "get_func_def", lambda _: original)
+    assert _ast_analysis.body_local_names(func) == {"x", "WIDTH"}
+    assert _ast_analysis.constant_dependency_names(func) == ("OLD", "first")
+    assert len(_call_binding._dep_call_nodes(func, "first")) == 1
+
+    monkeypatch.setattr(_ast_analysis, "get_func_def", lambda _: replacement)
+    assert _ast_analysis.body_local_names(func) == {"x"}
+    assert _ast_analysis.constant_dependency_names(func) == ("WIDTH", "second")
+    assert _call_binding._dep_call_nodes(func, "first") == []
+    assert len(_call_binding._dep_call_nodes(func, "second")) == 1
+
+
+def test_cached_call_sites_keep_source_order_and_original_submissions(monkeypatch):
+    definition = ast.parse(
+        "def entry(x):\n"
+        "    first(first(x))\n"
+        "    obj.first(x)\n"
+        "    pl.submit(first, x, attrs=placement)\n"
+        "    return pl.spmd_submit(first, x)\n"
+    ).body[0]
+    monkeypatch.setattr(_ast_analysis, "get_func_def", lambda _: definition)
+    func = object()
+    calls = _call_binding._dep_call_nodes(func, "first")
+    assert [(call.lineno, call.col_offset) for call in calls] == [(2, 4), (2, 10), (4, 4), (5, 11)]
+    assert ast.unparse(calls[2]) == "pl.submit(first, x, attrs=placement)"
+    assert ast.unparse(calls[3]) == "pl.spmd_submit(first, x)"
+    calls.clear()
+    assert len(_call_binding._dep_call_nodes(func, "first")) == 4
 
 
 if __name__ == "__main__":
