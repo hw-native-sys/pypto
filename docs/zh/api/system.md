@@ -12,14 +12,14 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 交接仍使用独立的 `set_flag` / `wait_flag` 配对，参见
 [流水线定序](../user/language/04-scopes.md#跨-lane-的定序同样由你负责)。
 
-## A5 手动缓冲区令牌 {#a5-manual-buffer-tokens}
+## A5 manual buffer tokens
 
-访问可复用槽位前调用 `pl.system.get_buf(buf_id, pipe=...)`，访问后调用
-`pl.system.rls_buf(buf_id, pipe=...)`。缓冲区令牌（buffer token）为同一核内
-不同流水的操作建立执行顺序。DSL 对获取和释放均使用 mode 0。
+A5 手动缓冲区令牌为同一核内不同流水的操作建立执行顺序。访问可复用槽位前调用
+`pl.system.get_buf(buf_id, pipe=...)`，访问后调用 `pl.system.rls_buf(buf_id, pipe=...)`。
+DSL 对获取和释放均使用 mode 0。
 
 | 核 | 支持的 `pl.PipeType` |
-| -- | ------------------- |
+| -- | -------------------- |
 | AIC | `M`、`FIX`、`MTE1`、`MTE2` |
 | AIV | `V`、`MTE2`、`MTE3` |
 
@@ -51,7 +51,7 @@ MTE2 令牌没有明确的所属核。手动循环使用 `pl.range`，调度器�
 [此前 AIV 结果](https://github.com/hw-native-sys/pypto/pull/3436)
 
 | A5 设备用例 | 生成的内核中观察到的同步 |
-| ----------- | ---------------------- |
+| ----------- | ------------------------ |
 | AIC L0C 复用 | M 写入累加器，FIX 读出，使用 mode 0 令牌并启用自动事件。 |
 | AIC L1 暂存与 L0C 复用 | MTE2 → MTE1 → M → FIX 之间的交接使用手动令牌，显式事件仅用于循环前后。 |
 | AIV UB 复用 | MTE2 → V → MTE3 的交接使用手动令牌，最后一次写回由一对显式 MTE3 → S 事件排空。双槽用例的输入 ID 0/1 和输出 ID 2/3 分别对应两组独立的物理 UB 槽位。 |
