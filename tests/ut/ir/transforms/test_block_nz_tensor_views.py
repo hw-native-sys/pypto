@@ -2295,7 +2295,7 @@ def test_codegen_rejects_a_store_split_into_partial_parent_rows_after_blocking()
 
     split = SplitStoreRows().visit_program(optimized)
     kernel = next(func for func in split.functions.values() if ir.is_incore_type(func.func_type))
-    with pytest.raises(ValueError, match="NZ tile.store must cover all rows"):
+    with pytest.raises(ValueError, match="For multiple column blocks, the store must cover all rows"):
         codegen.PTOCodegen().generate(ir.Program([kernel], "SplitNzStore", split.span), emit_tile_addr=True)
 
 

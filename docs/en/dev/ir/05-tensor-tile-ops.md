@@ -182,7 +182,11 @@ at least one valid word per valid Acc column. Use the PYPTO or DSA_RP planner fo
 
 For an ND matrix in a higher-rank output, pass the partition shape with one element on each
 leading axis, for example `[1, rows, cols]` at `[batch, row, col]`. An Acc-to-NZ write starts on a destination C0 boundary. One C0 block can update an
-in-bounds row window. A write spanning multiple C0 blocks covers all rows of one panel. Use `pre_relu=True`
+in-bounds row window. A write spanning multiple C0 blocks covers all rows of one panel.
+The valid Acc column count may be a runtime expression when the compiler can prove its alignment
+and that the source and destination windows fit. A zero-width ordinary store leaves GM untouched.
+
+Use `pre_relu=True`
 for ReLU before scaling. With a scalar control or no scale, `st_phase=pl.STPhase.Partial` checks
 a final producer's unit flag and `pl.STPhase.Final` clears it. The per-column operand requires
 the default phase. Atomic addition uses the converted GM dtype. Its supported destinations are
