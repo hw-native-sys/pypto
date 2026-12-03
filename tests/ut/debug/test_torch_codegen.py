@@ -441,6 +441,13 @@ def test_tile_load_store(explicit_shape):
     assert "_tile_store" in code
 
 
+def test_unscaled_mat_move_reference_preserves_relu_and_cast():
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), _span())
+    call = ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_relu=True)
+    func = _simple_function("relu_move", [acc], ir.ReturnStmt([call], _span()))
+    assert "torch.relu(acc).to(torch.float16)" in torch_codegen(func)
+
+
 @pytest.mark.parametrize("op", ["tile.move", "tile.store"])
 def test_vector_fixpipe_rejected_by_torch_codegen(op):
     acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())

@@ -137,8 +137,10 @@ class Ascend910Handler : public BackendHandler {
   //
   // The A2/A3 Acc-to-Mat TINSERT overload requires signed INT8 for an FP32
   // source. TSTORE also accepts UINT8 for that accumulator.
-  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst, FixpipeDest dest,
+                                             bool packed_control) const override {
+    if (dest != FixpipeDest::kGm && packed_control && src == DataType::INT32 && dst == DataType::INT16)
+      return true;
     if (dest == FixpipeDest::kMat && src == DataType::FP32) return dst == DataType::INT8;
     if (dest == FixpipeDest::kExtractMat && src == DataType::FP32) return dst == DataType::INT8;
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;

@@ -2440,6 +2440,9 @@ class STPhase(enum.IntEnum):
     Unspecified = 0
     """Do not use the unit-flag protocol."""
 
+    Partial = 2
+    """Check the unit flag and leave it set for another writeback."""
+
     Final = 3
     """Check and clear the unit flag."""
 

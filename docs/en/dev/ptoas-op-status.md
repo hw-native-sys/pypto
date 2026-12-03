@@ -280,8 +280,8 @@ output elements outside the valid rectangle.
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | emits `pto.tfillpad`; PTOAS planning preserves the destination pad/full validity with a `pto.treshape` alias; allocation-backed results retain runtime validity updates |
-| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
-| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | On A5, `tile.assemble(..., pre_quant=controls)` emits the `fp` operand of `pto.tinsert` for packed per-column controls in `Mem.Scaling`. Device ST checks ReLU, a nonzero row offset and preservation outside the valid window. |
+| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
+| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | On A2/A3 and A5, `tile.assemble(..., pre_quant=controls)` emits the `fp` operand of `pto.tinsert` for packed per-column controls in `Mem.Scaling`. Device ST checks ReLU, a nonzero row offset and preservation outside the valid window. |
 | **Sorting (2)** |  |  |  |  |  |  |  |  |
 | pto.tsort32 | TSORT32 | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tmrgsort | TMRGSORT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -294,7 +294,7 @@ output elements outside the valid rectangle.
 | pto.tsetval | .SetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.write` |
 | **MX Quantization (6)** |  |  |  |  |  |  |  |  |
 | pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen; Mat→scale `tmov` emitted in source order, PTOAS `PTOA5NormalizeTMovPass` reorders bind-before-fill; see [operators MX constraints](ir/05-operators.md#mx--ascend950-ptoas-constraints) |
-| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.move(..., pre_quant=scale, dtype=...)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |
+| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 support packed per-column controls and Partial/Final store phases. A5 also supports ND/DN Mat output. |
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |

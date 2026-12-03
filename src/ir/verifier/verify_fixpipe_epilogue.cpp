@@ -29,6 +29,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
@@ -51,13 +52,14 @@ std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const
     return "tile.extract FIXPIPE requires an Acc source and Mat destination";
   }
   if (channels && handler.GetCapacityBytes(MemorySpace::Scaling) == 0) {
-    return "tile.extract with a FIXPIPE scale tile requires A5 Scaling memory";
+    return "tile.extract with a FIXPIPE scale tile requires Scaling memory";
   }
   if (!CubeMatWritebackUsesFixpipe(source->dtype_, target->dtype_, scaled)) {
     return "tile.extract unscaled FIXPIPE conversion requires FP32 to FP16 or BF16";
   }
   constexpr auto kExtractMat = backend::BackendHandler::FixpipeDest::kExtractMat;
-  if (scaled && !handler.SupportsFixpipePreQuant(source->dtype_, target->dtype_, kExtractMat)) {
+  if (scaled && !handler.SupportsFixpipePreQuant(source->dtype_, target->dtype_, kExtractMat,
+                                                 HasPackedFixpipeControl(call))) {
     return "tile.extract pre_quant does not support " + source->dtype_.ToString() + " -> " +
            target->dtype_.ToString() + " on the '" + handler.GetPtoTargetArch() + "' backend";
   }
@@ -120,18 +122,11 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     }
     const bool move = IsOp(call, "tile.move");
     if (!move && !IsOp(call, "tile.assemble")) return;
-    if (GetFixpipeScaleOperand(call)) {
-      if (handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
-        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
-                                  call->op_->name_ + " with a FIXPIPE scale tile requires A5 Scaling memory",
-                                  call->span_);
-      }
-      return;  // The dtype pair was checked by the vector-scale deducer.
-    }
-    const bool has_scale =
-        GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() || GetFixpipeScalarOperand(call);
+    const bool has_scale = GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+                           GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value();
     const bool pre_relu = call->GetKwarg<bool>("pre_relu", false);
-    if (!has_scale && (!pre_relu || move)) return;
+    const bool phased_move = move && call->HasKwarg("st_phase");
+    if (!has_scale && !pre_relu && !phased_move && !(move && call->HasKwarg("dtype"))) return;
 
     const auto& args = call->args_;
     const auto source_arg = move ? 0 : kSourceArg;
@@ -160,27 +155,26 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     const auto& src_dtype = source_type->dtype_;
     const auto& dst_dtype = target_type->dtype_;
 
-    // Acc -> Mat has two lowerings and only one of them is the fix-pipe. A
-    // same-dtype assemble is an MTE1 `pto.subview` + `pto.tmov` with no fix-pipe
-    // in the path, so it can carry neither pre-op -- unlike the Acc -> GM store,
-    // where every write is a fix-pipe drain and `pre_relu` alone is fine.
-    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, has_scale)) {
-      diagnostics_.emplace_back(
-          DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-          "tile.assemble carries pre_relu but writes a '" + dst_dtype.ToString() + "' Mat tile from a '" +
-              src_dtype.ToString() + "' accumulator (function '" + func_name_ +
-              "'), which is a plain on-chip move, not a fix-pipe writeback -- there is no fix-pipe to "
-              "apply the activation. Narrow on the way out so the writeback converts (assemble into an "
-              "FP16 or BF16 Mat tile), add a pre_quant scale, or apply the activation in the vector "
-              "unit -- pl.maximum(result, 0.0).",
-          call->span_);
+    const auto target_view = tile_view_semantics::GetEffectiveTileView(*target_type);
+    if (move && target_view.slayout == TileLayout::none_box && !handler_->SupportsUnboxedMatWriteback()) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                "unboxed Acc-to-Mat TMOV requires target support for ND/DN writeback",
+                                call->span_);
+      return;
+    }
+    if (!has_scale) {
+      if (!handler_->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                  call->op_->name_ + " has no unscaled FIXPIPE writeback from " +
+                                      src_dtype.ToString() + " to " + dst_dtype.ToString() + " on " +
+                                      handler_->GetPtoTargetArch(),
+                                  call->span_);
+      }
       return;
     }
 
-    if (!has_scale) return;  // pre_relu alone rides the unscaled narrowing.
-
-    const auto support = backend_->CheckOpSupport(call);
-    if (support.status != backend::OpSupportStatus::Unsupported) return;
+    constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
+    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat, HasPackedFixpipeControl(call))) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,

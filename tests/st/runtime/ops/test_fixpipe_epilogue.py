@@ -883,9 +883,103 @@ def _vector_extract_case():
     )
 
 
-@pytest.mark.platforms("a5")
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(_vector_extract_case())
 def test_fixpipe_vector_extract(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def extract_channel_words(
+    lhs: pl.Tensor,
+    rhs: pl.Tensor,
+    controls: pl.Tensor,
+    identity: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    dtype: pl.constexpr,
+    read_dtype: pl.constexpr,
+    alias_result: pl.constexpr,
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(rhs, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+        words = pl.tile.load(controls, [0, 0], [1, 64], target_memory=pl.Mem.Mat)
+        fp = pl.tile.move(words, pl.Mem.Scaling)
+        # An identity MMA reads the Mat result back. UINT8 and INT16 bind
+        # the same bytes to a supported signed-byte or FP16 matrix operand.
+        if alias_result:
+            _extracted: pl.Tile[[16, 32], dtype, pl.MemRef("extracted"), pl.Mem.Mat] = pl.tile.extract(
+                product, 16, 16, [16, 32], target_memory=pl.Mem.Mat, dtype=dtype, pre_quant=fp
+            )
+            observed: pl.Tile[[16, 32], read_dtype, pl.MemRef("extracted"), pl.Mem.Mat] = pl.tile.create(
+                [16, 32], read_dtype, target_memory=pl.Mem.Mat
+            )
+        else:
+            observed = pl.tile.extract(
+                product, 16, 16, [16, 32], target_memory=pl.Mem.Mat, dtype=dtype, pre_quant=fp
+            )
+        eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        result = pl.tile.matmul(pl.tile.move(observed, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+        pl.tile.store(result, [0, 0], out)
+    return out
+
+
+def _extract_channel_words_case(source, target):
+    generator = torch.Generator().manual_seed(220)
+    column = torch.arange(64).reshape(1, 64)
+    if target == torch.int16:
+        # The resulting INT16 bit patterns are finite, normal half values.
+        lhs = torch.full((32, 64), 16, dtype=source)
+        rhs = (32 + column % 17).expand(64, 64).to(source).contiguous()
+        shift = (column // 3) % 3
+        words = shift << 32
+        raw = torch.bitwise_right_shift(lhs.int() @ rhs.int(), shift + 1).to(torch.int16)
+        read_type = pl.FP16
+        identity = torch.eye(32, dtype=torch.float16)
+        expected = raw.view(torch.float16).float()
+        dst_type = pl.INT16
+    else:
+        lhs = torch.randint(-5, 6, (32, 64), generator=generator).to(source)
+        rhs = torch.randint(-5, 6, (64, 64), generator=generator).to(source)
+        factor = (column % 7 + 1).float() / 16
+        factor[:, ::3] *= -1
+        offset = column % 13 + (128 if target == torch.uint8 else 0)
+        words = factor.view(torch.int32).long() & 0xFFFFFFFF | (offset << 37)
+        if target == torch.int8:
+            words |= 1 << 46
+        lo, hi = (-128, 127) if target == torch.int8 else (0, 255)
+        raw = torch.round((lhs.float() @ rhs.float()) * factor + offset).clamp(lo, hi).to(target)
+        read_type = pl.INT8
+        identity = torch.eye(32, dtype=torch.int8)
+        expected = raw.view(torch.int8).int()
+        dst_type = pl.INT8 if target == torch.int8 else pl.UINT8
+    window = expected[16:32, 16:48].contiguous()
+    return st.case(
+        extract_channel_words,
+        lhs,
+        rhs,
+        words,
+        identity,
+        torch.zeros_like(window),
+        dst_type,
+        read_type,
+        dst_type != read_type,
+        name=f"extract_channel_words_{source}_{target}",
+        golden=lambda _: window,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@st.cases(
+    _extract_channel_words_case(torch.float16, torch.int8),
+    _extract_channel_words_case(torch.int8, torch.int8),
+    _extract_channel_words_case(torch.int8, torch.uint8),
+    _extract_channel_words_case(torch.int8, torch.int16),
+)
+def test_910_extract_channel_words(case_run):
     case_run.assert_passed()
 
 
@@ -911,6 +1005,210 @@ def _scaled_extract_case(*, packed: bool):
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(_scaled_extract_case(packed=False), _scaled_extract_case(packed=True))
 def test_scaled_extract_window(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def phased_mat_writebacks(
+    lhs: pl.Tensor,
+    rhs: pl.Tensor,
+    controls: pl.Tensor,
+    identity: pl.Tensor,
+    parent: pl.Tensor,
+    moved: pl.Out[pl.Tensor],
+    final: pl.Out[pl.Tensor],
+    window: pl.Out[pl.Tensor],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(lhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        fmat = pl.tile.load(controls, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        fp = pl.tile.move(fmat, pl.Mem.Scaling)
+        acc = pl.tile.matmul(
+            pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right), acc_phase=pl.AccPhase.Final
+        )
+        first = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=fp, st_phase=pl.STPhase.Partial)
+        last = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=-0.5, st_phase=pl.STPhase.Final)
+        target = pl.tile.load(parent, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        target = pl.tile.assemble(target, acc, [32, 0], pre_quant=fp, pre_relu=True)
+        eye = pl.tile.move(pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat), pl.Mem.Right)
+        pl.tile.store(pl.tile.matmul(pl.tile.move(first, pl.Mem.Left), eye), [0, 0], moved)
+        pl.tile.store(pl.tile.matmul(pl.tile.move(last, pl.Mem.Left), eye), [0, 0], final)
+        pl.tile.store(pl.tile.matmul(pl.tile.move(target, pl.Mem.Left), eye), [0, 0], window)
+    return moved, final, window
+
+
+def _phased_mat_case():
+    x = ((torch.arange(32 * 32).reshape(32, 32) % 13) - 6).to(torch.int8)
+    factor = ((torch.arange(32, dtype=torch.float32) % 7) + 1).reshape(1, 32) / 8
+    reference = x.float() * factor
+    parent = torch.full((64, 32), -7.0, dtype=torch.float16)
+    inserted = parent.float()
+    inserted[32:] = reference.relu()
+    return st.case(
+        phased_mat_writebacks,
+        x,
+        torch.eye(32, dtype=torch.int8),
+        factor.view(torch.int32).long(),
+        torch.eye(32, dtype=torch.float16),
+        parent,
+        torch.zeros(32, 32),
+        torch.zeros(32, 32),
+        torch.zeros(64, 32),
+        name="phased_mat_writebacks",
+        golden=lambda _: {"moved": reference, "final": x.float() * -0.5, "window": inserted},
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(_phased_mat_case())
+def test_phased_mat_writebacks(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def mat_shift_words(
+    lhs: pl.Tensor,
+    rhs: pl.Tensor,
+    controls: pl.Tensor,
+    scalar: pl.Tensor,
+    identity: pl.Tensor,
+    moved: pl.Out[pl.Tensor],
+    inserted: pl.Out[pl.Tensor],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(lhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+        words = pl.tile.move(
+            pl.tile.load(controls, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling
+        )
+        word = pl.tensor.read(scalar, [0])
+        _channels: pl.Tile[[32, 32], pl.INT16, pl.MemRef("shifts"), pl.Mem.Mat] = pl.tile.move(
+            acc,
+            pl.Mem.Mat,
+            dtype=pl.INT16,
+            pre_quant=words,
+        )
+        channel_bits: pl.Tile[[32, 32], pl.FP16, pl.MemRef("shifts"), pl.Mem.Mat] = pl.tile.create(
+            [32, 32],
+            pl.FP16,
+            target_memory=pl.Mem.Mat,
+        )
+        target: pl.Tile[[32, 32], pl.INT16, pl.MemRef("shifted"), pl.Mem.Mat] = pl.tile.create(
+            [32, 32],
+            pl.INT16,
+            target_memory=pl.Mem.Mat,
+        )
+        _shifted = pl.tile.assemble(target, acc, [0, 0], pre_quant=word)
+        scalar_bits: pl.Tile[[32, 32], pl.FP16, pl.MemRef("shifted"), pl.Mem.Mat] = pl.tile.create(
+            [32, 32],
+            pl.FP16,
+            target_memory=pl.Mem.Mat,
+        )
+        eye = pl.tile.move(pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat), pl.Mem.Right)
+        pl.tile.store(pl.tile.matmul(pl.tile.move(channel_bits, pl.Mem.Left), eye), [0, 0], moved)
+        pl.tile.store(pl.tile.matmul(pl.tile.move(scalar_bits, pl.Mem.Left), eye), [0, 0], inserted)
+    return moved, inserted
+
+
+def _mat_shift_case():
+    lhs = torch.full((32, 32), 32, dtype=torch.int8)
+    col = torch.arange(32).reshape(1, 32)
+    rhs = (32 + col % 17).expand(32, -1).to(torch.int8).contiguous()
+    acc = lhs.int() @ rhs.int()
+    shift = (col % 3).long()
+    return st.case(
+        mat_shift_words,
+        lhs,
+        rhs,
+        shift << 32,
+        torch.tensor([1 << 32], dtype=torch.int64),
+        torch.eye(32, dtype=torch.float16),
+        torch.zeros(32, 32),
+        torch.zeros(32, 32),
+        name="mat_shift_words",
+        golden=lambda _: {
+            "moved": (acc >> (shift + 1)).to(torch.int16).view(torch.float16).float(),
+            "inserted": (acc >> 2).to(torch.int16).view(torch.float16).float(),
+        },
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@st.cases(_mat_shift_case())
+def test_mat_shift_words(case_run):
+    case_run.assert_passed()
+
+
+def _unboxed_mat_program(blayout):
+    @pl.jit
+    def writeback(
+        lhs: pl.Tensor, rhs: pl.Tensor, words: pl.Tensor, identity: pl.Tensor, out: pl.Out[pl.Tensor]
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            a = pl.tile.load(lhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            b = pl.tile.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+            fp = pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)
+            _flat: pl.Tile[
+                [32, 32],
+                pl.FP16,
+                pl.MemRef("dest"),
+                pl.Mem.Mat,
+                pl.TileView(blayout=blayout, slayout=pl.TileLayout.none_box, fractal=512),
+            ] = pl.tile.move(
+                acc,
+                pl.Mem.Mat,
+                blayout=blayout,
+                slayout=pl.TileLayout.none_box,
+                dtype=pl.FP16,
+                pre_quant=fp,
+            )
+            # Read the same bytes as NZ to distinguish the actual ND and DN physical order.
+            boxed: pl.Tile[[32, 32], pl.FP16, pl.MemRef("dest"), pl.Mem.Mat] = pl.tile.create(
+                [32, 32],
+                pl.FP16,
+                target_memory=pl.Mem.Mat,
+            )
+            eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            pl.tile.store(
+                pl.tile.matmul(pl.tile.move(boxed, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right)), [0, 0], out
+            )
+        return out
+
+    return writeback
+
+
+def _unboxed_mat_case(dn):
+    x = (torch.arange(32 * 32).reshape(32, 32) % 29 - 14).to(torch.int8)
+    factor = (torch.arange(32) % 7 + 1).float().reshape(1, 32) / 8
+    flat = (x.float() * factor).half()
+    if dn:
+        flat = flat.T.contiguous()
+    expected = flat.reshape(2, 32, 16).transpose(0, 1).reshape(32, 32).float()
+    layout = pl.TileLayout.col_major if dn else pl.TileLayout.row_major
+    return st.case(
+        _unboxed_mat_program(layout),
+        x,
+        torch.eye(32, dtype=torch.int8),
+        factor.view(torch.int32).long(),
+        torch.eye(32, dtype=torch.float16),
+        torch.zeros(32, 32),
+        name=f"unboxed_mat_{'dn' if dn else 'nd'}",
+        golden=lambda _: expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(_unboxed_mat_case(False), _unboxed_mat_case(True))
+def test_unboxed_mat_writebacks(case_run):
     case_run.assert_passed()
 
 

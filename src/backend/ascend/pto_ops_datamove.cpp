@@ -186,7 +186,9 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
   const bool has_epilogue = has_scale || pre_relu;
   const bool fixpipe_insert =
       cross_space_acc_to_mat &&
-      ir::CubeMatWritebackUsesFixpipe(source_tile_type->dtype_, result_tile_type->dtype_, has_scale);
+      (ir::CubeMatWritebackUsesFixpipe(source_tile_type->dtype_, result_tile_type->dtype_, has_scale) ||
+       (pre_relu && codegen.GetBackendHandler()->SupportsUnscaledMatWriteback(
+                        source_tile_type->dtype_, result_tile_type->dtype_, true)));
   INTERNAL_CHECK_SPAN(fixpipe_insert || !has_epilogue, op->span_)
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
@@ -307,7 +309,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     auto r = ir::As<ir::ConstInt>(result_tile_type->shape_[i]);
     full_window_acc_to_mat = s && r && s->value_ == r->value_;
   }
-  if (fixpipe_insert && has_scale) {
+  if (fixpipe_insert && has_epilogue) {
     // Both architectures write the physical Acc rows and a whole number of
     // 32-byte NZ channel blocks. A partial block could overwrite neighboring
     // values in the destination even when the logical window fits.
@@ -422,6 +424,11 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       tins << " fp " << codegen.GetExprAsCode(scale_tile) << " : "
            << codegen.GetExprTypeAnnotation(scale_tile);
     } else if (has_scale) {
+      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(
+                     source_tile_type->dtype_, result_tile_type->dtype_, BackendHandler::FixpipeDest::kMat,
+                     ir::HasPackedFixpipeControl(op)),
+                 op->span_)
+          << "tile.assemble has no scalar FIXPIPE mode for this conversion";
       const auto word =
           pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile_type->dtype_, pre_quant, scalar_operand);
       tins << " pre_quant " << word << " : i64";
@@ -2124,7 +2131,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     std::ostringstream oss;
     oss << "pto.textract ins(" << src << ", " << offsets[0] << ", " << offsets[1];
     if (scale || runtime_scale) {
-      CHECK_SPAN(SupportsAscendExtractPreQuant(pto_target, source_tile->dtype_, result_tile->dtype_),
+      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(
+                     source_tile->dtype_, result_tile->dtype_, BackendHandler::FixpipeDest::kExtractMat,
+                     ir::HasPackedFixpipeControl(op)),
                  op->span_)
           << "tile.extract pre_quant does not support " << source_tile->dtype_.ToString() << " -> "
           << result_tile->dtype_.ToString() << " on this backend";

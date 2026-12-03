@@ -338,7 +338,7 @@ def store(
             destination clamp, which is what lets an INT32 accumulator reach an
             FP16 or INT8 tensor without a vector round-trip. ``None`` (default)
             emits no scale at all — distinct from ``1.0``, which still selects
-            the quantizing instruction form. On A5 a packed INT64/UINT64 scale
+            the quantizing instruction form. A packed INT64/UINT64 scale
             tile in ``MemorySpace.Scaling`` supplies per-column parameters for
             a rank-2 ND destination.
         pre_relu: Apply ReLU to the accumulator before quantization and clamping.
@@ -509,6 +509,7 @@ def move(
     dtype: DataType | None = None,
     pre_quant: float | Expr | None = None,
     pre_relu: bool | Expr = False,
+    st_phase: STPhase = STPhase.Unspecified,
 ) -> Call:
     """Move tile between memory levels.
 
@@ -523,8 +524,10 @@ def move(
         span: Optional source span for debugging (auto-captured if not provided)
         dtype: Destination element type for scaled Acc-to-Mat writeback.
         pre_quant: Numeric scale, runtime FP32 scale, or raw INT64/UINT64 control word.
-            An A5 Scaling tile supplies packed per-column words. The destination uses the NZ Mat layout.
-        pre_relu: Apply ReLU to the accumulator before scaling.
+            A Scaling tile supplies one packed word per column. INT32-to-INT16 on 910 requires
+            raw shift control words. NZ is the default. A5 also supports unboxed ND and DN.
+        pre_relu: Apply ReLU to the accumulator during writeback.
+        st_phase: Check a final accumulator producer, leaving its flag set (Partial) or clearing it (Final).
 
     Returns:
         Call expression that returns a TileType in the target memory space
@@ -538,6 +541,8 @@ def move(
     if slayout is not None:
         kwargs["slayout"] = slayout
 
+    if st_phase != STPhase.Unspecified:
+        kwargs["st_phase"] = int(st_phase)
     args = [tile]
     if dtype is not None:
         kwargs["dtype"] = dtype
@@ -944,7 +949,7 @@ def extract(
     Args:
         src: Source tile expression (TileType, 2D)
         dtype: Destination dtype. The default preserves the source dtype.
-        pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or an A5
+        pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or a
             packed Scaling tile indexed by original accumulator column even for sliced sources.
             Its absolute column offset must be a constant multiple of 16 words.
         pre_relu: Apply ReLU before scaling the accumulator.

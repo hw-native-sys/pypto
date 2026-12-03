@@ -410,6 +410,8 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
  *                      quantizing form of the instruction on its own
  * @return true when the writeback lowers to the fix-pipe ``pto.tinsert``
  */
+bool HasPackedFixpipeControl(const CallPtr& call);
+
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant);
 
 /**

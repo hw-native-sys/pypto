@@ -641,6 +641,13 @@ ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
   return operand && As<ScalarType>(operand->GetType()) ? operand : nullptr;
 }
 
+bool HasPackedFixpipeControl(const CallPtr& call) {
+  if (GetFixpipeScaleOperand(call)) return true;
+  const auto word = GetFixpipeScalarOperand(call);
+  const auto type = word ? As<ScalarType>(word->GetType()) : nullptr;
+  return type && (type->dtype_ == DataType::INT64 || type->dtype_ == DataType::UINT64);
+}
+
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant) {
   // A scale has no other instruction to ride: it selects the quantizing form of
   // `pto.tinsert` whatever the dtypes are.

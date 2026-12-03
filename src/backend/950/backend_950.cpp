@@ -38,6 +38,9 @@ Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950TargetSpec());
   RegisterExtension(&GetAscend950CastSpec());
   RegisterExtension(&GetAscend950FlatGatherSpec());
+  static const MatWritebackSupport mat_writeback{/*unboxed_layout=*/true, /*plain_tmov_cast=*/true,
+                                                 /*same_dtype_relu=*/true};
+  RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend950L0Spec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());

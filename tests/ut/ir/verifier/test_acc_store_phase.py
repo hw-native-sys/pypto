@@ -315,7 +315,7 @@ def test_invalid_store_phase_reports_a_diagnostic():
 
     assert len(diagnostics) == 1
     assert diagnostics[0].rule_name == "AccStorePhaseValid"
-    assert "must encode pl.STPhase.Unspecified (0) or pl.STPhase.Final (3)" in diagnostics[0].message
+    assert "must encode a valid unit-flag consumer phase" in diagnostics[0].message
     assert "got 99" in diagnostics[0].message
 
 
@@ -968,3 +968,29 @@ class Program:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(
+    ("producer", "phases", "valid"),
+    [
+        ("Final", ["Partial", "Final"], True),
+        ("Final", ["Partial"], False),
+        ("Unspecified", ["Partial", "Final"], False),
+        ("Final", ["Final", "Partial"], False),
+    ],
+)
+def test_mat_move_unit_flag_protocol(producer, phases, valid):
+    moves = [
+        f"        part{i} = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, "
+        f"pre_quant=1.0, st_phase=pl.STPhase.{phase})"
+        for i, phase in enumerate(phases)
+    ]
+    program = pl.parse_program(
+        "@pl.program\n"
+        "class Prog:\n"
+        "    @pl.function(type=pl.FunctionType.InCore)\n"
+        "    def kernel(self, a: pl.Tile[[32, 32], pl.INT8, pl.Mem.Left], "
+        "b: pl.Tile[[32, 32], pl.INT8, pl.Mem.Right]):\n"
+        f"        acc = pl.tile.matmul(a, b, acc_phase=pl.AccPhase.{producer})\n" + "\n".join(moves)
+    )
+    assert (not _verify(program)) == valid

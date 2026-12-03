@@ -173,33 +173,61 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
   return word;
 }
 
-// The registry checks the operand geometry, layout, and conversion even for
-// direct codegen of hand-built IR. Both baked-address planners bound the
-// Scaling allocation, whereas PTOAS cannot enforce the 4 KiB hardware limit.
-ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
-                                         codegen::PTOCodegen& codegen) {
+// FPC addresses packed rows in 128-byte units. The store reads the same range that
+// Mat-to-Scaling writes, including when fixed MemRef bindings bypass allocation.
+void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, codegen::PTOCodegen& codegen) {
   const auto capacity = codegen.GetBackend().GetMemSize(ir::MemorySpace::Scaling);
-  CHECK_SPAN(capacity != 0, op->span_) << op->op_->name_ << " with a FIXPIPE scale tile requires A5";
-  CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
-      << op->op_->name_ << " requires a PyPTO memory planner to enforce the 4 KiB FIXPIPE limit";
-  const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
-  const auto result = entry.GetDeduceType()(op->args_, op->kwargs_);
-  const auto tile = As<ir::TileType>(scale->GetType());
-  if (tile && tile->memref_ && *tile->memref_) {
+  CHECK_SPAN(tile && tile->shape_.size() == 2, op->span_) << "FIXPIPE controls require a 2D scale tile";
+  const auto cols = As<ir::ConstInt>(tile->shape_[1]);
+  INTERNAL_CHECK_SPAN(cols, op->span_) << "Internal error: FIXPIPE scale width must be static";
+  const uint64_t bytes = static_cast<uint64_t>(cols->value_) * sizeof(uint64_t);
+  CHECK_SPAN(bytes <= capacity, op->span_)
+      << op->op_->name_ << " scale row exceeds the " << capacity << "-byte FIXPIPE buffer";
+  if (tile->memref_ && *tile->memref_) {
     const auto& memref = *tile->memref_;
     // Explicit addresses may bypass the planner. The FPC instruction addresses
     // the packed row in 128-byte increments. Symbolic slot offsets stay under
     // the planner's allocation bound.
     if (const auto offset = As<ir::ConstInt>(memref->byte_offset_)) {
-      const auto cols = As<ir::ConstInt>(tile->shape_[1]);
-      INTERNAL_CHECK_SPAN(cols, op->span_) << "Internal error: FIXPIPE scale width must be static";
-      const uint64_t bytes = static_cast<uint64_t>(cols->value_) * sizeof(uint64_t);
-      CHECK_SPAN(offset->value_ >= 0 && offset->value_ % 128 == 0 && bytes <= capacity &&
+      CHECK_SPAN(offset->value_ >= 0 && offset->value_ % 128 == 0 &&
                      static_cast<uint64_t>(offset->value_) <= capacity - bytes && bytes <= memref->size_,
                  op->span_)
-          << op->op_->name_ << " requires a 128-byte aligned scale row inside the 4 KiB FIXPIPE buffer";
+          << op->op_->name_ << " requires a 128-byte aligned scale row inside its FIXPIPE buffer";
     }
   }
+}
+
+// The registry checks the operand geometry, layout, and conversion even for
+// direct codegen of hand-built IR. Both baked-address planners bound the
+// Scaling allocation, whereas PTOAS cannot enforce the target-specific FBUF capacity.
+ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
+                                         codegen::PTOCodegen& codegen) {
+  const auto* handler = codegen.GetBackendHandler();
+  CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
+      << op->op_->name_ << " requires a PyPTO memory planner to bound its FIXPIPE buffer";
+  const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
+  const auto result = entry.GetDeduceType()(op->args_, op->kwargs_);
+  if (ir::IsOp(op, "tile.store")) {
+    const auto src = As<ir::TileType>(op->args_[0]->GetType());
+    const auto dst = AsTensorTypeLike(result);
+    INTERNAL_CHECK_SPAN(src && dst, op->span_) << "Internal error: expected an Acc tile and GM tensor";
+    CHECK_SPAN(
+        handler->SupportsFixpipePreQuant(src->dtype_, dst->dtype_, BackendHandler::FixpipeDest::kGm, true),
+        op->span_)
+        << "tile.store has no per-column FIXPIPE conversion from " << src->dtype_.ToString() << " to "
+        << dst->dtype_.ToString() << " on " << handler->GetPtoTargetArch();
+  } else {
+    const bool insert = ir::IsOp(op, "tile.assemble");
+    const auto acc = As<ir::TileType>(op->args_[insert ? 1 : 0]->GetType());
+    const auto dst = As<ir::TileType>(result);
+    const auto target = ir::IsOp(op, "tile.extract") ? BackendHandler::FixpipeDest::kExtractMat
+                                                     : BackendHandler::FixpipeDest::kMat;
+    CHECK_SPAN(acc && dst && handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, target, true),
+               op->span_)
+        << op->op_->name_ << " has no per-column FIXPIPE mode for this conversion on "
+        << handler->GetPtoTargetArch();
+  }
+  ValidateFixpipeBuffer(op, As<ir::TileType>(scale->GetType()), codegen);
   return result;
 }
 

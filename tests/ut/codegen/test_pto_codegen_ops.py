@@ -3834,19 +3834,11 @@ class TestFixpipeEpilogueCodegen:
 
         return Prog
 
-    def test_a2a3_rejects_vector_fixpipe(self, vector_fixpipe_program):
-        # Plan on A5 so the A2/A3 emitter sees the actual writeback, including
-        # its Scaling operand, after all memory-routing passes have finished.
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend950)
-        with ir.PassContext([], ir.VerificationLevel.BASIC):
-            pipeline = PassManager.get_strategy(OptimizationStrategy.Default)
-            optimized = pipeline.run_passes(vector_fixpipe_program)
-        kernel = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
-        with pytest.raises(ValueError, match=r"tile\.store with a FIXPIPE scale tile requires A5"):
-            codegen.PTOCodegen().generate(ir.Program([kernel], kernel.name, optimized.span))
+    def test_a2a3_vector_fixpipe(self, vector_fixpipe_program):
+        mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend910)
+        assert re.search(r"pto\.tmov ins\(.*loc=acc.*loc=scaling", mlir)
+        assert re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+        assert re.search(r"pto\.textract ins\(.* fp %.*loc=scaling", mlir)
 
     def test_a5_vector_fixpipe_assembles(self, tmp_path, vector_fixpipe_program):
         mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend950)

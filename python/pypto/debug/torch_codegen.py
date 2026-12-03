@@ -1083,6 +1083,12 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
 
 
+def _handle_tile_move(a: list[str], kw: dict[str, Any]) -> str:
+    value = f"torch.relu({a[0]})" if kw.get("pre_relu") else a[0]
+    dtype = kw.get("dtype")
+    return value if dtype is None else f"{value}.to({_torch_dtype(dtype)})"
+
+
 def _handle_tile_extract(a: list[str], kw: dict[str, Any]) -> str:
     window = f"_tensor_slice({a[0]}, [{a[1]}, {a[2]}], {a[3]})"
     if kw.get("pre_relu"):
@@ -1477,7 +1483,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.create"] = _handle_create
     m["tile.full"] = _handle_full
     m["tile.alloc"] = _handle_create
-    m["tile.move"] = _identity()
+    m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (

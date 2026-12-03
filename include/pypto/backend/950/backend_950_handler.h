@@ -143,8 +143,10 @@ class Ascend950Handler : public BackendHandler {
   // scale on device. Keep this in step with pto-isa, not with ptoas.
   //
   // TINSERT and TSTORE share the scale-bearing GetScalarPreQuantMode table on A5.
-  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst, FixpipeDest dest,
+                                             bool packed_control) const override {
+    if (dest == FixpipeDest::kGm && packed_control && src == DataType::FP32 && dst == DataType::FP32)
+      return true;
     // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
     if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;

@@ -39,6 +39,13 @@ class Backend;
 /// Presence of this backend extension enables CCU collective lowering.
 struct CcuCollectiveSupport {};
 
+/// Acc-to-Mat FIXPIPE overloads and layouts available on this target.
+struct MatWritebackSupport {
+  bool unboxed_layout;
+  bool plain_tmov_cast;
+  bool same_dtype_relu;
+};
+
 /**
  * @brief The (src, dst) dtype pairs an architecture converts in one `pto.tcvt`.
  *
@@ -481,12 +488,17 @@ class BackendHandler {
    * instead of failing. So this table, not the assembler, is what keeps a
    * mis-typed fold from becoming a wrong answer on device.
    *
-   * `INT16` is excluded on every backend even where pto-isa lists it: its
-   * `SHIFTS322S16` payload is a shift count, not an FP32 scale, so it cannot
-   * carry the multiplier this interface promises.
+   * Packed Mat control words additionally select integer shifts on targets with
+   * SHIFTS322S16. A numeric multiplier cannot encode that operation.
    */
   [[nodiscard]] virtual bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                                     FixpipeDest dest) const = 0;
+                                                     FixpipeDest dest, bool packed_control = false) const = 0;
+
+  /// The plain 910 TMOV overload cannot drain Acc without an explicit ReLU or phase.
+  /// TINSERT always selects the Acc writeback overload.
+  [[nodiscard]] bool SupportsUnscaledMatWriteback(DataType src, DataType dst, bool explicit_mode) const;
+
+  [[nodiscard]] bool SupportsUnboxedMatWriteback() const;
 
   /**
    * @brief Compute the destination tile view for a cross-core transfer.

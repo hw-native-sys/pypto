@@ -354,7 +354,7 @@ def assemble(
 
             An FP32 scalar supplies a runtime multiplier. An INT64 or UINT64
             scalar supplies the packed FIXPIPE word, including its sign flag.
-            An A5 Acc tile can take packed INT64/UINT64 per-column
+            An Acc tile can take packed INT64/UINT64 per-column
             controls in ``Mem.Scaling``. Channel zero applies to the first
             source column at the insertion offset. The destination is an NZ Mat
             tile and its column offset must start on a 32-byte channel block.
@@ -466,7 +466,7 @@ def extract(
         src: Source tile (typically in Mat or Acc memory)
         dtype: Destination dtype. The default preserves the source dtype.
         pre_quant: A literal or FP32 scalar multiplier, or a packed INT64/UINT64 scalar control word.
-            On A5 a packed ``Mem.Scaling`` tile selects per-column scaling. The starting column
+            A packed ``Mem.Scaling`` tile selects per-column scaling. The starting column
             in the original accumulator must be a constant multiple of 16. Word ``k`` scales original
             accumulator column ``k`` even when ``src`` is a slice.
             Select a supported destination dtype with ``dtype``.
@@ -541,6 +541,7 @@ def move(
     dtype: DataType | None = None,
     pre_quant: float | Scalar | Tile | None = None,
     pre_relu: bool = False,
+    st_phase: STPhase = STPhase.Unspecified,
 ) -> Tile:
     """Move tile between memory levels.
 
@@ -554,8 +555,10 @@ def move(
         slayout: Optional scatter layout for the destination tile
         dtype: Destination element type for scaled Acc-to-Mat writeback.
         pre_quant: Numeric scale, runtime FP32 scale, or raw INT64/UINT64 control word.
-            An A5 Scaling tile supplies packed per-column words. The destination uses the NZ Mat layout.
-        pre_relu: Apply ReLU to the accumulator before scaling.
+            A Scaling tile supplies one packed word per column. INT32-to-INT16 on 910 requires
+            raw shift control words. NZ is the default. A5 also supports unboxed ND and DN.
+        pre_relu: Apply ReLU to the accumulator during writeback.
+        st_phase: Check a final accumulator producer, leaving its flag set (Partial) or clearing it (Final).
 
     Returns:
         Tile wrapping the move operation
@@ -563,6 +566,7 @@ def move(
     call_expr = _ir_ops.move(
         tile.unwrap(),
         target_memory,
+        st_phase=st_phase,
         blayout=blayout,
         slayout=slayout,
         dtype=dtype,

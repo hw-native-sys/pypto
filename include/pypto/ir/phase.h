@@ -26,10 +26,8 @@ namespace ir {
 // values.
 //
 // The integer values are part of the IR ABI and intentionally match PTO-ISA.
-// AccPhase exposes the full producer protocol: unspecified = off, partial =
-// check-only, and final = check-and-set. PyPTO deliberately limits STPhase to
-// unspecified = off and final = check-and-clear. PTO-ISA's check-only store
-// phase requires an ordered multi-consumer lifecycle that PyPTO does not expose.
+// Partial checks the unit flag. A final producer sets it and a final consumer
+// clears it after the last store of the same accumulator.
 enum class AccPhase : int {
   kUnspecified = 0x0,
   kPartial = 0x2,
@@ -38,6 +36,7 @@ enum class AccPhase : int {
 
 enum class STPhase : int {
   kUnspecified = 0x0,
+  kPartial = 0x2,
   kFinal = 0x3,
 };
 
@@ -75,7 +74,7 @@ inline std::string PhaseValueToPTOString(int value, const std::string& enum_name
 
 inline bool IsValidAccPhase(int value) { return detail::IsValidPhaseValue(value); }
 
-inline bool IsValidSTPhase(int value) { return value == 0x0 || value == 0x3; }
+inline bool IsValidSTPhase(int value) { return detail::IsValidPhaseValue(value); }
 
 inline std::string AccPhaseToString(AccPhase phase) {
   return detail::PhaseValueToPythonMember(static_cast<int>(phase), "AccPhase");

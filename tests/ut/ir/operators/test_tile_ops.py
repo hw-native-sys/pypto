@@ -3185,7 +3185,7 @@ class TestTileMatMulOps:
         assert int(ir.AccPhase.Final) == 3
         assert int(ir.STPhase.Unspecified) == 0
         assert int(ir.STPhase.Final) == 3
-        assert not hasattr(ir.STPhase, "Partial")
+        assert int(ir.STPhase.Partial) == 0x2
         assert dict(default_call.kwargs) == {"acc_phase": int(ir.AccPhase.Unspecified)}
         assert dict(partial_call.kwargs) == {"acc_phase": int(ir.AccPhase.Partial)}
 
@@ -10123,7 +10123,7 @@ def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
         ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP32, pre_quant=scale)
     with pytest.raises((TypeError, ValueError), match="target_memory=Mat"):
         ir.op.tile.move(acc, ir.MemorySpace.Vec, dtype=DataType.FP16, pre_quant=scale)
-    with pytest.raises((TypeError, ValueError), match="requires a FIXPIPE scale"):
+    with pytest.raises((TypeError, ValueError), match="no unscaled FIXPIPE conversion"):
         ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16)
     bad_scalar = ir.Var("bad_scalar", ir.ScalarType(DataType.INT32), ir.Span.unknown())
     with pytest.raises((TypeError, ValueError), match="FP32 multiplier"):

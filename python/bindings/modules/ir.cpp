@@ -1995,6 +1995,7 @@ void BindIR(nb::module_& m) {
 
   nb::enum_<STPhase>(ir, "STPhase", nb::is_arithmetic(), "Consumer-side unit-flag phase for tile.store")
       .value("Unspecified", STPhase::kUnspecified, "Do not use the unit-flag protocol")
+      .value("Partial", STPhase::kPartial, "Check the unit flag and leave it set for another writeback")
       .value("Final", STPhase::kFinal, "Check and clear the unit flag");
 
   nb::enum_<ReduceOp>(ir, "ReduceOp", nb::is_arithmetic(),

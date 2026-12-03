@@ -147,7 +147,7 @@ Packed `FP4E2M1X2` 的 tile 字节别名需要 PYPTO 或 DSA_RP；PTOAS 0.65
 planner 要求；编排层另支持 shape 相同的 FP4/字节别名。
 Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
-### 按列 FIXPIPE 写回（Ascend950） {#per-column-fixpipe-writeback}
+### 按列 FIXPIPE 写回 {#per-column-fixpipe-writeback}
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
 Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
@@ -156,6 +156,10 @@ NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [
 第一个缩放参数对应源窗口的第一列。这三个操作均可通过 `pre_relu=True` 在转换前
 对累加器应用 ReLU。
 
+Ascend910 的 INT32→INT16 写回读取 INT64/UINT64 控制字的第 35 至 32 位，算术右移位数为该字段加一。Python 数字及 FP32 标量用作乘数。
+在 Ascend950 上，`tile.move` 设置 `slayout=pl.TileLayout.none_box` 并指定行主或列主 `blayout` 即可输出 ND 或 DN Mat，目标行距或列距须按 32 字节对齐。
+对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。TINSERT 和 TEXTRACT 没有此参数。
+
 在 Ascend910 和 Ascend950 上，INT32 Acc 移动到 FP16 Mat 时可传入 `pre_quant=0.25` 等标量，为所有列应用同一缩放系数。
 Ascend910 支持 INT32 到 FP16、INT8 或 UINT8，以及 FP32 到 INT8。Ascend950 支持 INT32 或 FP32 到 FP16、BF16、INT8 或 UINT8，以及 FP32 到 HF8 或 FP8E4M3FN。
 传入 FP32 标量可在运行时指定倍率，传入 INT64/UINT64 标量可直接使用打包的 FIXPIPE 控制字。
@@ -163,7 +167,7 @@ Ascend910 支持 INT32 到 FP16、INT8 或 UINT8，以及 FP32 到 INT8。Ascend
 
 先将一行打包的 INT64 或 UINT64 量化参数加载到 Mat，再移动到
 `pl.Mem.Scaling` 得到 `scale`。参数 tile 的物理列数必须是 16 的倍数，且每个有效 Acc 列至少需要一个有效的
-参数字。4 KiB 的 FIXPIPE 缓冲区独立于 MX scale 缓冲区，由 PyPTO 内存规划器分配。
+参数字。FIXPIPE 缓冲区（Ascend910 为 2 KiB，Ascend950 为 4 KiB）独立于 MX scale 缓冲区，由 PyPTO 内存规划器分配。
 
 向 `tile.store` 或 `tile.assemble` 的 `pre_quant` 传数值表示所有列共用一个 scale。按列量化的 store
 执行普通覆盖写，使用默认的写回阶段和缓存策略。INT32 Acc 可转换为 FP16、BF16、INT8 或 UINT8。

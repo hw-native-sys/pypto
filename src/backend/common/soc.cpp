@@ -121,11 +121,12 @@ const SoC& Create910SoC() {
   static SoC soc = []() {
     // AIC (CUBE) core configuration
     Core aic_core(ir::CoreType::CUBE, {
-                                          Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),  // 512KB Mat
-                                          Mem(ir::MemorySpace::Left, 64ULL * 1024, 64),   // 64KB Left
-                                          Mem(ir::MemorySpace::Right, 64ULL * 1024, 64),  // 64KB Right
-                                          Mem(ir::MemorySpace::Acc, 128ULL * 1024, 128),  // 128KB Acc
-                                          Mem(ir::MemorySpace::Bias, 1ULL * 1024, 64)     // 1KB Bias
+                                          Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),   // 512KB Mat
+                                          Mem(ir::MemorySpace::Left, 64ULL * 1024, 64),    // 64KB Left
+                                          Mem(ir::MemorySpace::Right, 64ULL * 1024, 64),   // 64KB Right
+                                          Mem(ir::MemorySpace::Acc, 128ULL * 1024, 128),   // 128KB Acc
+                                          Mem(ir::MemorySpace::Bias, 1ULL * 1024, 64),     // 1KB Bias
+                                          Mem(ir::MemorySpace::Scaling, 2ULL * 1024, 128)  // 2KB FBUF
                                       });
 
     // AIV (VECTOR) core configuration.
@@ -148,7 +149,8 @@ const SoC& Create910SoC() {
     std::map<ir::MemorySpace, std::vector<ir::MemorySpace>> mem_graph;
     mem_graph[ir::MemorySpace::DDR] = {ir::MemorySpace::Vec, ir::MemorySpace::Mat};
     mem_graph[ir::MemorySpace::Vec] = {ir::MemorySpace::DDR};
-    mem_graph[ir::MemorySpace::Mat] = {ir::MemorySpace::Left, ir::MemorySpace::Right, ir::MemorySpace::Bias};
+    mem_graph[ir::MemorySpace::Mat] = {ir::MemorySpace::Left, ir::MemorySpace::Right, ir::MemorySpace::Bias,
+                                       ir::MemorySpace::Scaling};
     mem_graph[ir::MemorySpace::Acc] = {ir::MemorySpace::Mat, ir::MemorySpace::DDR};
 
     return SoC(die, 1, std::move(mem_graph));

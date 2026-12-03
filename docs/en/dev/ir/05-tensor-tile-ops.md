@@ -161,7 +161,7 @@ rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
-### Per-column FIXPIPE writeback (Ascend950) {#per-column-fixpipe-writeback}
+### Per-column FIXPIPE writeback {#per-column-fixpipe-writeback}
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
@@ -172,6 +172,13 @@ be aligned to 32 destination bytes, including a runtime column offset. The first
 word applies to the first source column. All three operations accept
 `pre_relu=True` to apply ReLU to the accumulator before conversion.
 
+On Ascend910, packed INT32-to-INT16 writeback uses bits 35:32 of each INT64/UINT64 control word.
+The arithmetic right shift is that field plus one. A Python number or FP32 scalar selects a multiplier.
+On Ascend950, `tile.move` also accepts `slayout=pl.TileLayout.none_box` with a row-major (ND)
+or column-major (DN) `blayout`; the destination pitch must be a multiple of 32 bytes.
+A whole Acc-to-Mat move can consume a final accumulator with `st_phase=pl.STPhase.Partial`
+to leave its unit flag set, or `pl.STPhase.Final` to clear it. TINSERT and TEXTRACT take no store phase.
+
 On Ascend910 and Ascend950, pass a scalar such as `pre_quant=0.25` to apply the same scale across the accumulator when moving INT32 Acc to FP16 Mat.
 Ascend910 supports INT32 to FP16, INT8 or UINT8, and FP32 to INT8. Ascend950 supports INT32 or FP32 to FP16, BF16, INT8 or UINT8, and FP32 to HF8 or FP8E4M3FN.
 Pass an FP32 scalar to set the scale at runtime, or an INT64/UINT64 scalar to supply its packed FIXPIPE control word.
@@ -179,7 +186,7 @@ After changing the Acc valid shape with `pl.tile.set_validshape`, pass the retur
 
 Load a row of packed INT64 or UINT64 channel parameter words into Mat and move
 it to `pl.Mem.Scaling` to obtain `scale`. The packed tile width must be a multiple
-of 16 with at least one valid word per valid Acc column. The 4 KiB FIXPIPE buffer
+of 16 with at least one valid word per valid Acc column. The FIXPIPE buffer (2 KiB on Ascend910 and 4 KiB on Ascend950)
 is separate from the MX scale buffers and uses the PyPTO memory planner.
 
 A numeric `pre_quant` on `tile.store` or `tile.assemble` selects one scale for all columns.

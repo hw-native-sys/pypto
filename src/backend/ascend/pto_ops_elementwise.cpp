@@ -1269,55 +1269,63 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // in-place same-address instruction.
   reg("tile.move", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
-    if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
-      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
-      codegen.RequireFixpipeMoveShape(op->args_[0], op->span_);
-      const auto dst = codegen.GetCurrentResultTileType();
-      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
-          << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
-      const auto& acc = op->args_[0];
-      // The scaled TMOV overload types each input individually in PTO assembly.
-      std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
-                         codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) + " : " +
-                         codegen.GetExprTypeAnnotation(scale) + ") outs(" + codegen.GetCurrentResultTarget() +
-                         " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
-      if (op->GetKwarg<bool>("pre_relu", false)) line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
-      codegen.Emit(line);
-      return std::string("");
-    }
-    const auto scalar_operand = ir::GetFixpipeScalarOperand(op);
-    const auto constant_scale = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
-    if (constant_scale || scalar_operand) {
-      const auto& src = op->args_[0];
-      const auto acc = As<ir::TileType>(src->GetType());
-      const auto dst = codegen.GetCurrentResultTileType();
+    const auto scale = ir::GetFixpipeScaleOperand(op);
+    const auto scalar = ir::GetFixpipeScalarOperand(op);
+    const auto constant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
+    const auto phase = static_cast<ir::STPhase>(op->GetKwarg<int>("st_phase", 0));
+    const bool relu = op->GetKwarg<bool>("pre_relu", false);
+    const auto dst = codegen.GetCurrentResultTileType();
+    const auto& src = op->args_[0];
+    if (scale || scalar || constant || relu || phase != ir::STPhase::kUnspecified || op->HasKwarg("dtype")) {
       const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
-      const auto expected = entry.GetDeduceType()(op->args_, op->kwargs_);
+      const auto expected = scale ? pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen)
+                                  : entry.GetDeduceType()(op->args_, op->kwargs_);
+      const auto acc = As<ir::TileType>(src->GetType());
       codegen.RequireFixpipeMoveShape(src, op->span_);
       CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
-          << "tile.move with a scalar FIXPIPE scale requires the deduced NZ Mat destination";
-      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_,
-                                                                      BackendHandler::FixpipeDest::kMat),
+          << "tile.move with FIXPIPE requires the deduced Mat destination";
+      const auto* handler = codegen.GetBackendHandler();
+      const auto view = ir::tile_view_semantics::GetEffectiveTileView(*dst);
+      CHECK_SPAN(view.slayout != ir::TileLayout::none_box || handler->SupportsUnboxedMatWriteback(),
                  op->span_)
-          << "tile.move has no scalar FIXPIPE mode for " << acc->dtype_.ToString() << " -> "
-          << dst->dtype_.ToString() << " on " << codegen.GetBackendHandler()->GetPtoTargetArch();
-      const auto word =
-          pto_ops_detail::EmitFixpipeScalarWord(codegen, dst->dtype_, constant_scale, scalar_operand);
-      // The v0.79 custom TMOV parser treats the optional third operand as a tile.
-      // Generic MLIR selects the scalar operand segment explicitly.
-      const char* relu = op->GetKwarg<bool>("pre_relu", false) ? "normal_relu" : "no_relu";
-      codegen.Emit("\"pto.tmov\"(" + codegen.GetExprAsCode(src) + ", " + codegen.GetCurrentResultTarget() +
-                   ", " + word +
-                   ") <{operandSegmentSizes = array<i32: 1, 1, 0, 1>, reluPreMode = "
-                   "#pto<relu_pre_mode " +
-                   relu + ">}> : (" + codegen.GetExprTypeAnnotation(src) + ", " +
-                   codegen.GetCurrentResultTileBufTypeString() + ", i64) -> ()");
+          << "tile.move unboxed Acc-to-Mat writeback requires target support for ND/DN";
+      std::string attrs;
+      auto add_attr = [&](const std::string& attr) {
+        if (!attrs.empty()) attrs += ", ";
+        attrs += attr;
+      };
+      if (phase != ir::STPhase::kUnspecified)
+        add_attr("stPhase = #pto<st_phase " + ir::STPhaseToPTOString(phase) + ">");
+      if (relu) add_attr("reluPreMode = #pto<relu_pre_mode normal_relu>");
+      if (scalar || constant) {
+        CHECK_SPAN(
+            handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, BackendHandler::FixpipeDest::kMat,
+                                             ir::HasPackedFixpipeControl(op)),
+            op->span_)
+            << "tile.move has no scalar FIXPIPE mode for " << acc->dtype_.ToString() << " -> "
+            << dst->dtype_.ToString() << " on " << handler->GetPtoTargetArch();
+        const auto word = pto_ops_detail::EmitFixpipeScalarWord(codegen, dst->dtype_, constant, scalar);
+        // The custom assembly parses a third operand as a tile; select the scalar segment explicitly.
+        add_attr("operandSegmentSizes = array<i32: 1, 1, 0, 1>");
+        codegen.Emit("\"pto.tmov\"(" + codegen.GetExprAsCode(src) + ", " + codegen.GetCurrentResultTarget() +
+                     ", " + word + ") <{" + attrs + "}> : (" + codegen.GetExprTypeAnnotation(src) + ", " +
+                     codegen.GetCurrentResultTileBufTypeString() + ", i64) -> ()");
+      } else {
+        CHECK_SPAN(scale || handler->SupportsUnscaledMatWriteback(acc->dtype_, dst->dtype_,
+                                                                  relu || phase != ir::STPhase::kUnspecified),
+                   op->span_)
+            << "tile.move has no native unscaled Acc-to-Mat conversion on this target";
+        std::string ins = codegen.GetExprAsCode(src) + " : " + codegen.GetExprTypeAnnotation(src);
+        if (scale) ins += ", " + codegen.GetExprAsCode(scale) + " : " + codegen.GetExprTypeAnnotation(scale);
+        codegen.Emit("pto.tmov ins(" + ins + ") outs(" + codegen.GetCurrentResultTarget() + " : " +
+                     codegen.GetCurrentResultTileBufTypeString() + ")" +
+                     (attrs.empty() ? "" : " {" + attrs + "}"));
+      }
       return std::string("");
     }
-    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-        << "tile.move expects a tile and an optional FIXPIPE scale tile";
-    CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
-        << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
+    if (dst && dst->memory_space_ == ir::MemorySpace::Scaling) {
+      pto_ops_detail::ValidateFixpipeBuffer(op, dst, codegen);
+    }
 
     // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
     // and the reuse-packer's not_inplace_safe gate are both skipped). A
