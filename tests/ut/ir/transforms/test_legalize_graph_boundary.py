@@ -715,12 +715,23 @@ class Before:
         assert after.get_function("layer") is not None
 
     @pytest.mark.parametrize("expression", ["blocks ** 2 + 1", "blocks % 4 + 4", "blocks // 4 + 4"])
-    @pytest.mark.parametrize("bind_width", [False, True], ids=["inline", "bound"])
-    def test_unrenderable_config_keyed_launch_width_is_rejected(self, expression, bind_width):
+    @pytest.mark.parametrize("width_source", ["inline", "bound", "if-then", "if-else"])
+    def test_unrenderable_config_keyed_launch_width_is_rejected(self, expression, width_source):
         # The recording must agree with the IR for signed parameters. In
         # particular, (-1 % 4) + 4 is 7 in IR and 3 under C++ remainder.
-        binding = f"        width = {expression}\n" if bind_width else ""
-        launch = "width" if bind_width else expression
+        binding = ""
+        launch = expression
+        if width_source == "bound":
+            binding = f"        width = {expression}\n"
+            launch = "width"
+        elif width_source in ("if-then", "if-else"):
+            then = expression if width_source == "if-then" else "1"
+            other = expression if width_source == "if-else" else "1"
+            binding = (
+                f"        if choose:\n            width = {then}\n"
+                f"        else:\n            width = {other}\n"
+            )
+            launch = "width"
         before = pl.parse_program(f"""
 @pl.program
 class Before:
@@ -733,7 +744,8 @@ class Before:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
-              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX],
+              choose: pl.Scalar[pl.BOOL]
     ) -> pl.Tensor[[16, 128], pl.FP32]:
 {binding}        with pl.manual_scope():
             _updated, _done = pl.spmd_submit(self.work, a, c, core_num={launch})
@@ -741,9 +753,10 @@ class Before:
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, a: pl.Tensor[[16, 128], pl.FP32],
-             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX],
+              choose: pl.Scalar[pl.BOOL]
     ) -> pl.Tensor[[16, 128], pl.FP32]:
-        c = self.layer(a, c, blocks)
+        c = self.layer(a, c, blocks, choose)
         return c
 """)
         with pytest.raises(ValueError, match=r"core_num.*(unsupported|GraphConfig-keyable)"):

@@ -52,6 +52,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -1363,8 +1364,22 @@ class LaunchSpecChecker : public IRVisitor {
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (width_locals_) definitions_.try_emplace(op->var_.get(), op->value_);
+    if (width_locals_) definitions_.try_emplace(op->var_.get(), WidthSources{op->value_, nullptr});
     IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    if (!width_locals_ || op->return_vars_.empty() || !op->else_body_) return;
+    auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
+    auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
+    if (!then_yield || !else_yield) return;
+    const size_t count =
+        std::min({op->return_vars_.size(), then_yield->value_.size(), else_yield->value_.size()});
+    for (size_t i = 0; i < count; ++i) {
+      definitions_.try_emplace(op->return_vars_[i].get(),
+                               WidthSources{then_yield->value_[i], else_yield->value_[i]});
+    }
   }
 
   void VisitStmt_(const SpmdScopeStmtPtr& op) override {
@@ -1406,20 +1421,22 @@ class LaunchSpecChecker : public IRVisitor {
       pending.pop_back();
       auto definition = definitions_.find(var);
       if (definition == definitions_.end() || !width_locals_->insert(var).second) continue;
-      if (check_config_width && !graph_replay::IsRenderableGraphCoreNum(definition->second)) {
-        // An SSA binding can hide an unsupported operation when Step A replaces
-        // it with a new parameter. Check it before that rewrite, preserving
-        // closed resource expressions whose arithmetic is safe after expansion.
-        auto closed = resource_counts_.Resolve(definition->second, func_, nullptr);
-        CHECK_SPAN(graph_replay::GetSafeWidthRange(closed).has_value(), span)
-            << "Graph function '" << func_->name_
-            << "' launches a task whose core_num uses unsupported "
-               "GraphConfig-keyable arithmetic in a local binding. Pass a precomputed integer width to "
-               "the Graph.";
+      for (const auto& source : definition->second) {
+        if (!source) continue;
+        if (check_config_width && !graph_replay::IsRenderableGraphCoreNum(source)) {
+          // Step A can replace an SSA assignment or a scalar If result with a
+          // parameter. Validate both branches before that hides their arithmetic.
+          auto closed = resource_counts_.Resolve(source, func_, nullptr);
+          CHECK_SPAN(graph_replay::GetSafeWidthRange(closed).has_value(), span)
+              << "Graph function '" << func_->name_
+              << "' launches a task whose core_num uses unsupported "
+                 "GraphConfig-keyable arithmetic in a local binding. Pass a precomputed integer width to "
+                 "the Graph.";
+        }
+        var_collectors::VarDefUseCollector inputs;
+        inputs.VisitExpr(source);
+        pending.insert(pending.end(), inputs.var_uses_ordered.begin(), inputs.var_uses_ordered.end());
       }
-      var_collectors::VarDefUseCollector inputs;
-      inputs.VisitExpr(definition->second);
-      pending.insert(pending.end(), inputs.var_uses_ordered.begin(), inputs.var_uses_ordered.end());
     }
   }
 
@@ -1460,7 +1477,9 @@ class LaunchSpecChecker : public IRVisitor {
   std::unordered_set<const Var*>* width_locals_;
   graph_replay::ReplayInvariantSet config_invariant_;
   bool collect_only_ = false;
-  std::unordered_map<const Var*, ExprPtr> definitions_;
+  // An assignment has one source. A scalar If result has one per branch.
+  using WidthSources = std::array<ExprPtr, 2>;
+  std::unordered_map<const Var*, WidthSources> definitions_;
   graph_replay::ResourceCountResolver resource_counts_;
 };
 

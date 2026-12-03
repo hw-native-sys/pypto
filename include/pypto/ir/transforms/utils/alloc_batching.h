@@ -32,8 +32,6 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
-#include "pypto/ir/transforms/utils/var_collectors.h"
-#include "pypto/ir/type.h"
 
 namespace pypto {
 namespace ir {
@@ -139,9 +137,7 @@ class GMPipeConsumerIndex {
       if (candidate.core_num) {
         std::unordered_map<const Var*, ExprPtr> arg_map;
         for (size_t k = 0; k < supplied; ++k) {
-          if (As<ScalarType>(graph->params_[k]->GetType())) {
-            arg_map.emplace(graph->params_[k].get(), graph_call->args_[k]);
-          }
+          arg_map.emplace(graph->params_[k].get(), graph_call->args_[k]);
         }
         if (!arg_map.empty()) {
           candidate.core_num = transform_utils::Substitute(candidate.core_num, arg_map);
@@ -234,34 +230,12 @@ class GMPipeConsumerIndex {
           callee->func_type_ == FunctionType::Group || callee->func_type_ == FunctionType::Spmd ||
           callee->func_type_ == FunctionType::AIC || callee->func_type_ == FunctionType::AIV;
       auto core = EffectiveCoreNum(call, callee);
-      // Reconstruct the query at the caller's allocation site. A Graph-local
-      // alias cannot escape its function even though its value is run-stable;
-      // boundary scalar parameters are substituted with caller arguments in
-      // `Resolve`.
+      // Expand local bindings before leaving the Graph. Resolve then substitutes
+      // caller arguments for the scalar and tensor inputs of the width expression.
       auto width = resource_counts_.Resolve(core, graph_, callee);
-      ExprPtr resolved_core = width;
-      bool width_ok = !core || graph_replay::IsSafePositiveLaunchWidth(width);
-      if (core && !width_ok && graph_replay::IsRenderableGraphCoreNum(core)) {
-        std::unordered_set<const Var*> graph_scalars;
-        for (const auto& p : graph_->params_) {
-          if (p && As<ScalarType>(p->GetType()) && !graph_replay::IsTaskIdScalar(p->GetType())) {
-            graph_scalars.insert(p.get());
-          }
-        }
-        var_collectors::VarDefUseCollector uses;
-        uses.VisitExpr(core);
-        bool only_graph_scalars = true;
-        for (const auto* v : uses.var_uses) {
-          if (graph_scalars.count(v) == 0) {
-            only_graph_scalars = false;
-            break;
-          }
-        }
-        if (only_graph_scalars) {
-          resolved_core = core;
-          width_ok = true;
-        }
-      }
+      auto resolved_core = width ? width : resource_counts_.ResolveGraphWidth(core, graph_);
+      const bool width_ok =
+          !core || (width ? graph_replay::IsSafePositiveLaunchWidth(width) : resolved_core != nullptr);
       auto& consumer = found->second;
       if (!concrete || !width_ok) {
         consumer.ambiguous = true;

@@ -1081,6 +1081,35 @@ class P:
     _assert_orchestration_compiles(main_cpp, arch=platform)
 
 
+def _pipe_metadata_launch_width(width_kind):
+    if width_kind == "metadata-symbol":
+        return "", "profile_rows"
+    if width_kind == "metadata-alias":
+        return "        width = pl.tensor.dim(profile, 0)\n        alias = width\n", "alias"
+    return "", "pl.tensor.dim(profile, 0)"
+
+
+def _plug_pipe_launch_count(expression, width_kind, core_num, runtime_query, body):
+    if width_kind == "literal":
+        return expression
+    if width_kind.startswith("metadata"):
+        # Evaluate the caller expression with this group's representative extent.
+        extent = r"(?:\(int64_t\))?(?:orch_args\.tensor\(0\)\.ref\(\)|(?:ext_)?profile)\.shapes\[0\]"
+        result, count = re.subn(extent, str(core_num), expression)
+        assert count == 1, expression
+        return result
+    # Hoisting emits a query, and the C++ integration check catches local names.
+    assert runtime_query in expression, expression
+    if width_kind == "aiv-capped-alias":
+        query = re.escape(runtime_query)
+        value = rf"(?:static_cast<\w+>\({query}\)|{query})"
+        bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
+        assert re.search(bounded, expression), expression
+        assert "std::min<" in body and "20" in body, body
+        return re.sub(bounded, str(core_num), expression)
+    return expression.replace(runtime_query, str(core_num))
+
+
 @pytest.mark.parametrize(
     ("record_graph", "width_kind"),
     [
@@ -1094,6 +1123,9 @@ class P:
                 "aiv",
                 "aiv-alias",
                 "aiv-capped-alias",
+                "metadata",
+                "metadata-alias",
+                "metadata-symbol",
                 "guarded-divisor",
             )
         ],
@@ -1142,7 +1174,20 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
                 _updated = self.large_group(first_out)
 """
         )
-    elif width_kind != "literal":
+    metadata_width = width_kind.startswith("metadata")
+    profile_param = ""
+    profile_arg = ""
+    profile_symbol = ""
+    if metadata_width:
+        profile_param = "profile: pl.Tensor[[profile_rows, 1], pl.FP32], "
+        profile_arg = "profile, "
+        profile_symbol = 'profile_rows = pl.dynamic("profile_rows")\n'
+        resource, width = _pipe_metadata_launch_width(width_kind)
+        launches = launches.replace("core_num=8", f"core_num={width}")
+        launches = launches.replace("core_num=2", f"core_num={width}")
+        launches = launches.replace("pl.spmd(8)", f"pl.spmd({width})")
+        launches = launches.replace("pl.spmd(2)", f"pl.spmd({width})")
+    elif width_kind not in ("literal", "guarded-divisor"):
         query = "available_cluster_count" if width_kind.startswith("cluster") else "available_aiv_count"
         width = f"pl.system.{query}()"
         runtime_query = f"rt_{query}()"
@@ -1156,7 +1201,7 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
         launches = launches.replace("core_num=2", f"core_num={width}")
         launches = launches.replace("pl.spmd(8)", f"pl.spmd({width})")
         launches = launches.replace("pl.spmd(2)", f"pl.spmd({width})")
-    program = pl.parse_program(f"""@pl.program
+    program = pl.parse_program(f"""{profile_symbol}@pl.program
 class PipeCapacities:
     @pl.function(type=pl.FunctionType.AIC)
     def small_cube(self):
@@ -1201,12 +1246,14 @@ class PipeCapacities:
         return out
 
     @pl.function(type=pl.FunctionType.{scope_type})
-    def layer(self, out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
+    def layer(self, {profile_param}out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
 {resource}{launches}
         return out
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
-        out = self.layer(out)
+    def main(self, {profile_param}out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        out = self.layer({profile_arg}out)
         return out
 """)
     expected = (
@@ -1246,6 +1293,8 @@ class PipeCapacities:
         params = launch.group(2)
         if width_kind == "literal":
             assert f"{params}.launch_spec.set_block_num({core_num});" in launch.group(1), body
+        elif metadata_width:
+            assert "shapes[0]" in body, body
         else:
             assert runtime_query in body, body
         pipe = re.search(rf"{params}\.add_output\((gm_pipe_buffer_\w+)\);", launch.group(1))
@@ -1259,21 +1308,7 @@ class PipeCapacities:
         shape = re.search(rf"{caller_pipe}_ci_shapes\[1\]\s*=\s*\{{([^}}]+)\}};", entry)
         assert shape is not None, entry
         expression = re.sub(r"\s+", "", shape.group(1)).replace("static_cast<uint32_t>", "")
-        if width_kind != "literal":
-            # Hoisting must emit a query, never the Graph-local alias. The C++
-            # integration check below independently catches leaked identifiers.
-            assert runtime_query in expression, expression
-            if width_kind == "aiv-capped-alias":
-                # Flattening can bind the cohort in the Graph body. At the outer
-                # allocation the entire capped expression must be self-contained.
-                query = re.escape(runtime_query)
-                value = rf"(?:static_cast<\w+>\({query}\)|{query})"
-                bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
-                assert re.search(bounded, expression), expression
-                assert "std::min<" in body and "20" in body, body
-                expression = re.sub(bounded, str(core_num), expression)
-            else:
-                expression = expression.replace(runtime_query, str(core_num))
+        expression = _plug_pipe_launch_count(expression, width_kind, core_num, runtime_query, body)
         factors = expression.replace("(", "").replace(")", "").split("*")
         assert all(factor.isdigit() for factor in factors), expression
         capacity = 1

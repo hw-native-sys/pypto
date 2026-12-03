@@ -175,6 +175,10 @@ class ResourceCountResolver {
   [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller, const FunctionPtr& callee,
                                 bool* too_large = nullptr) const;
 
+  /// Expand a Graph launch width to keyable scalar inputs, boundary tensor metadata,
+  /// literals, and run-local resource queries. The caller must bind the resulting inputs.
+  [[nodiscard]] ExprPtr ResolveGraphWidth(const ExprPtr& expr, const FunctionPtr& graph) const;
+
  private:
   struct WidthBinding {
     ExprPtr expr;
@@ -183,11 +187,14 @@ class ResourceCountResolver {
   using WidthBindings = std::unordered_map<const Var*, WidthBinding>;
 
   [[nodiscard]] static bool CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
-                                                 std::unordered_map<const Var*, ExprPtr>& used,
-                                                 size_t& nodes);
-  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings);
-  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
+                                                 std::unordered_map<const Var*, ExprPtr>& used, size_t& nodes,
+                                                 bool allow_boundary_inputs);
+  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings,
+                                                bool allow_boundary_inputs);
+  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func,
+                                       bool allow_boundary_inputs = false) const;
   mutable std::unordered_map<const Function*, WidthBindings> widths_;
+  mutable std::unordered_map<const Function*, WidthBindings> graph_widths_;
 };
 
 }  // namespace graph_replay
