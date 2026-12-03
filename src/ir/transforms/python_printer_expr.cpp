@@ -1149,10 +1149,13 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         stream_ << prefix_ << ".KernelType." << kernel;
       } else if (is_syncall && key == "mode") {
         stream_ << prefix_ << ".SyncAllMode." << AttrValueToEnumMember(str_val);
-      } else if (key == "init" && IsOp(op, "pld.tensor.alloc_window_buffer")) {
-        stream_ << QuotePythonString(str_val);
       } else {
-        stream_ << "'" << str_val << "'";
+        // Default: quote as a proper Python string literal. The previous
+        // ``"'" << str_val << "'"`` form could not represent a value containing
+        // ``'``, ``\`` or a newline — ``message='can't launch'`` printed
+        // unparseable text. ``QuotePythonString`` uses double quotes and
+        // escapes control bytes, so every accepted kwarg value round-trips.
+        stream_ << QuotePythonString(str_val);
       }
     } else if (value.type() == typeid(AccPushEpilogue)) {
       PrintAttrValue(value, op->span_);
