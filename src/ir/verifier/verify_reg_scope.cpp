@@ -47,98 +47,161 @@
 namespace pypto::ir {
 namespace {
 struct LoopAccessFacts {
-  bool has_loop = false;
-  bool has_dynamic_access = false;
+  std::unordered_set<const ForStmt*> loops_with_access;
   std::unordered_set<const Stmt*> may_exit;
   std::unordered_set<const Var*> assigned_scalars;
-  std::unordered_set<const Var*> call_arguments;
+  std::unordered_set<const Var*> unstable_scalars;
 };
 
-// Check actual first/last iterations, without unrolling or treating an interval
-// overapproximation as a reachable index. These two walks cover extrema of an
-// affine offset in one loop and cost the same for two or two billion iterations.
-class RegisterLoopEndpointChecker : public IRVisitor {
+// A fixed budget across the whole loop nest bounds visits per IR node. Small
+// iteration spaces are checked exactly, including non-monotone offsets. Beyond
+// the budget, two walks suffice only for an offset affine in one remaining index.
+class RegisterLoopBoundsChecker : public IRVisitor {
  public:
-  RegisterLoopEndpointChecker(const LoopAccessFacts& index, bool last, std::vector<Diagnostic>& diagnostics)
-      : index_(index), last_(last), diagnostics_(diagnostics) {}
+  RegisterLoopBoundsChecker(const LoopAccessFacts& facts, std::vector<Diagnostic>& diagnostics)
+      : facts_(facts), diagnostics_(diagnostics) {}
 
-  void VisitStmt(const StmtPtr& stmt) override {
-    if (!diagnostics_.empty()) return;
-    if (auto scope = As<ScopeStmt>(stmt); scope && scope->HasAttr("predicate")) {
-      locals_.clear();
-      return;
+  void Run(const StmtPtr& body) {
+    VisitStmt(body);
+    if (used_endpoints_ && diagnostics_.empty()) {
+      last_ = true;
+      Restore(0);
+      flow_ = kNext;
+      VisitStmt(body);
     }
-    IRVisitor::VisitStmt(stmt);
   }
 
  protected:
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!diagnostics_.empty() || !(flow_ & kNext)) return;
+    const unsigned previous_exits = flow_ & ~kNext;
+    flow_ = kNext;
+    IRVisitor::VisitStmt(stmt);
+    flow_ |= previous_exits;
+  }
+
+  [[nodiscard]] bool ShouldVisitScopeAttr(const std::string& key) const override {
+    // Dispatch predicates guard execution of the whole scope. Its body must
+    // still be valid whenever the caller chooses to launch it.
+    return key != kAttrPredicate;
+  }
+
   void VisitStmt_(const ForStmtPtr& loop) override {
-    const auto start = Evaluate(loop->start_);
-    const auto stop = Evaluate(loop->stop_);
-    const auto step = Evaluate(loop->step_);
-    // A mutable scalar from before the loop can have a different value on a
-    // later iteration. Only enclosing immutable induction variables survive.
-    locals_.clear();
     const auto* var = loop->loop_var_.get();
-    if (!start || !stop || !step || loop->kind_ != ForKind::Sequential || index_.may_exit.count(loop.get()) ||
-        index_.assigned_scalars.count(var) || index_.call_arguments.count(var) || indices_.count(var) ||
+    if (!facts_.loops_with_access.count(loop.get()) || loop->kind_ != ForKind::Sequential ||
+        facts_.assigned_scalars.count(var) || facts_.unstable_scalars.count(var) || values_.count(var) ||
         GetScalarDtype(loop->loop_var_) != DataType::INDEX) {
       return;
     }
+    const auto start = Evaluate(loop->start_);
+    const auto stop = Evaluate(loop->stop_);
+    const auto step = Evaluate(loop->step_);
+    const auto bounds = {Classify(loop->start_), Classify(loop->stop_), Classify(loop->step_)};
+    for (const auto& form : bounds) {
+      if (form.kind == Kind::Runtime) return;
+    }
+    for (const auto& form : bounds) {
+      if (!form.IsFixed()) {
+        CannotProve("nested loop bounds", loop->span_);
+        return;
+      }
+    }
+    if (!start || !stop || !step) {
+      CannotProve("loop bounds", loop->span_);
+      return;
+    }
     if (*step == 0 || (*step > 0 && *start >= *stop) || (*step < 0 && *start <= *stop)) return;
-    // Round the inclusive end back to an executed iteration for either
-    // direction. The index difference can be wider than int64_t.
     const int64_t end = *step > 0 ? *stop - 1 : *stop + 1;
-    const int64_t iteration =
-        last_ ? end - static_cast<int64_t>((static_cast<__int128>(end) - *start) % *step) : *start;
-    indices_[var] = iteration;
+    const __int128 trips = (static_cast<__int128>(end) - *start) / *step + 1;
+    const auto saved_budget = budget_;
+    const bool exact = trips <= budget_;
+    const int visits = exact ? static_cast<int>(trips) : 1;
+    budget_ /= visits;
+    used_endpoints_ |= !exact;
     const auto* enclosing = current_;
     current_ = var;
-    VisitStmt(loop->body_);
+    const auto mark = bindings_.size();
+    const bool outer_guard = uncertain_guard_;
+    uncertain_guard_ |= !exact && facts_.may_exit.count(loop.get());
+    unsigned exits = 0;
+    for (int i = 0; i < visits && diagnostics_.empty(); ++i) {
+      flow_ = kNext;
+      const __int128 ordinal = !exact && last_ ? trips - 1 : i;
+      const auto iteration = static_cast<int64_t>(*start + ordinal * *step);
+      int64_t adjacent = iteration;
+      if (!exact) adjacent = last_ ? iteration - *step : iteration + *step;
+      Bind(var, {iteration, adjacent, {Kind::Affine, exact ? nullptr : var}});
+      VisitStmt(loop->body_);
+      Restore(mark);
+      exits |= flow_ & kReturn;
+      if (flow_ & kBreak) exits |= kNext;
+      if (!(flow_ & (kNext | kContinue))) break;
+    }
+    flow_ = exits | ((flow_ & (kNext | kContinue)) ? kNext : 0U);
+    uncertain_guard_ = outer_guard;
     current_ = enclosing;
-    indices_.erase(var);
-    locals_.clear();
+    budget_ = saved_budget;
   }
 
   void VisitStmt_(const SeqStmtsPtr& seq) override {
     for (const auto& stmt : seq->stmts_) {
       VisitStmt(stmt);
-      if (index_.may_exit.count(stmt.get())) break;
+      if (!(flow_ & kNext) || !diagnostics_.empty()) break;
     }
   }
+
   void VisitStmt_(const IfStmtPtr& branch) override {
     VisitExpr(branch->condition_);
-    auto condition = As<ConstBool>(branch->condition_);
-    if (auto cmp = As<BinaryExpr>(branch->condition_)) {
-      const auto lhs = Evaluate(cmp->left_);
-      const auto rhs = Evaluate(cmp->right_);
-      if (lhs && rhs) {
-        condition = As<ConstBool>(arith::TryConstFoldBinary(
-            cmp->GetKind(), arith::MakeConstInt(*lhs, GetScalarDtype(cmp->left_)),
-            arith::MakeConstInt(*rhs, GetScalarDtype(cmp->right_)), DataType::BOOL));
+    const auto form = Classify(branch->condition_);
+    const auto condition = Condition(branch->condition_, form);
+    const bool outer_guard = uncertain_guard_;
+    uncertain_guard_ |= !condition.has_value();
+    unsigned paths = 0;
+    std::vector<Binding> results;
+    auto visit_path = [&](const StmtPtr& body) {
+      const auto mark = bindings_.size();
+      flow_ = kNext;
+      if (body) VisitStmt(body);
+      if ((flow_ & kNext) && !branch->return_vars_.empty()) {
+        const auto yield = body ? transform_utils::GetLastYieldStmt(body) : nullptr;
+        const bool has_yield = yield && yield->value_.size() == branch->return_vars_.size();
+        const bool first_path = results.empty();
+        for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
+          const auto value = has_yield ? ScalarBinding(yield->value_[i]) : Binding{};
+          if (first_path) {
+            results.push_back(value);
+          } else {
+            results[i] = MergeBranches(results[i], value, form);
+          }
+        }
+      }
+      paths |= flow_;
+      Restore(mark);
+    };
+    if (!condition || *condition) visit_path(branch->then_body_);
+    if (!condition || !*condition) visit_path(branch->else_body_.value_or(nullptr));
+    uncertain_guard_ = outer_guard;
+    flow_ = paths;
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto& var = branch->return_vars_[i];
+      if (As<ScalarType>(var->GetType()) && !facts_.unstable_scalars.count(var.get())) {
+        Bind(var.get(), results[i]);
       }
     }
-    // Only inspect a branch actually taken at this witness. A dynamic
-    // condition can also change local bindings on either path.
-    if (!condition) {
-      locals_.clear();
-    } else if (condition->value_) {
-      VisitStmt(branch->then_body_);
-    } else if (branch->else_body_) {
-      VisitStmt(*branch->else_body_);
-    }
-    for (const auto& result : branch->return_vars_) locals_.erase(result.get());
   }
-  void VisitStmt_(const WhileStmtPtr&) override { locals_.clear(); }
+
+  void VisitStmt_(const BreakStmtPtr&) override { flow_ = kBreak; }
+  void VisitStmt_(const ContinueStmtPtr&) override { flow_ = kContinue; }
+  void VisitStmt_(const ReturnStmtPtr& stmt) override {
+    IRVisitor::VisitStmt_(stmt);
+    flow_ = kReturn;
+  }
+  void VisitStmt_(const WhileStmtPtr&) override {}
 
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     VisitExpr(stmt->value_);
-    if (!As<ScalarType>(stmt->var_->GetType()) || index_.call_arguments.count(stmt->var_.get())) return;
-    const auto value = Evaluate(stmt->value_);
-    if (value) {
-      locals_[stmt->var_.get()] = *value;
-    } else {
-      locals_.erase(stmt->var_.get());
+    if (As<ScalarType>(stmt->var_->GetType()) && !facts_.unstable_scalars.count(stmt->var_.get())) {
+      Bind(stmt->var_.get(), ScalarBinding(stmt->value_));
     }
   }
 
@@ -148,40 +211,181 @@ class RegisterLoopEndpointChecker : public IRVisitor {
         As<ConstInt>(call->args_[1])) {
       return;
     }
+    const auto form = Classify(call->args_[1]);
+    if (form.kind == Kind::Runtime) return;
     const auto offset = Evaluate(call->args_[1]);
-    if (!offset) return;
+    const auto& name = call->op_->name_;
+    if (form.kind != Kind::Affine || !offset) {
+      CannotProve(name + " offset bounds", call->span_);
+      return;
+    }
     auto args = call->args_;
     args[1] = std::make_shared<ConstInt>(*offset, DataType::INDEX, args[1]->span_);
-    // Apply the same width, stride, view and allocation rules as for a
-    // literal offset, using a temporary argument list only for validation.
     try {
-      (void)OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+      (void)OpRegistry::GetInstance().Create(name, args, call->kwargs_, call->span_);
     } catch (const pypto::ValueError& error) {
-      diagnostics_.emplace_back(DiagnosticSeverity::Error, "RegScopeValid", 0,
-                                call->op_->name_ + " at " + current_->name_hint_ + " = " +
-                                    std::to_string(indices_.at(current_)) + ": " + error.what(),
-                                call->span_);
+      if (uncertain_guard_) {
+        CannotProve(name + " offset bounds under the loop guard", call->span_);
+      } else {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "RegScopeValid", 0,
+                                  name + " at " + current_->name_hint_ + " = " +
+                                      std::to_string(*values_.at(current_).value) + ": " + error.what(),
+                                  call->span_);
+      }
+      return;
+    }
+    if (form.axis) {
+      const auto adjacent = Evaluate(call->args_[1], true);
+      if (!adjacent || !PreservesLayoutConstraints(call, *offset, *adjacent)) {
+        CannotProve(name + " layout constraints", call->span_);
+      }
     }
   }
 
  private:
-  std::optional<int64_t> Evaluate(const ExprPtr& expr) const {
-    return arith::TryEvaluateIntConstant(expr, [this](const VarPtr& var) -> std::optional<int64_t> {
-      if (auto it = indices_.find(var.get()); it != indices_.end()) {
-        return it->second;
+  // The canonical register operator has already checked a positive,
+  // representable static shape and a legal footprint at the sampled offset.
+  // An affine offset changes by the same amount at each executed iteration.
+  // Keeping its residue modulo a layout period preserves every lane's position
+  // within that period, including its alignment and initialized columns.
+  static bool PreservesLayoutConstraints(const CallPtr& call, int64_t offset, int64_t adjacent) {
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (offset == adjacent || !tile->tile_view_) return true;
+    const auto& view = *tile->tile_view_;
+    if (view.compact == CompactMode::row_plus_one) {
+      const auto rows = As<ConstInt>(tile->shape_[0])->value_;
+      constexpr int64_t kBf16BlockElements = 16;
+      const int64_t period = (rows + 1) * kBf16BlockElements;
+      return offset % period == adjacent % period;
+    }
+    if (!IsOp(call, "reg.load") || view.valid_shape.empty()) return true;
+    int64_t period = 1;
+    for (size_t i = tile->shape_.size(); i > 1; --i) {
+      const auto dim = As<ConstInt>(tile->shape_[i - 1])->value_;
+      period *= dim;
+      const auto valid = As<ConstInt>(view.valid_shape[i - 1]);
+      if (valid && valid->value_ < dim && offset % period != adjacent % period) return false;
+    }
+    return true;
+  }
+
+  enum : unsigned { kNext = 1U, kContinue = 2U, kBreak = 4U, kReturn = 8U };
+  enum class Kind { Affine, NonAffine, Runtime };
+  struct Form {
+    Kind kind;
+    const Var* axis = nullptr;  // The only induction variable left unenumerated.
+    [[nodiscard]] bool IsFixed() const { return kind == Kind::Affine && !axis; }
+  };
+  struct Binding {
+    std::optional<int64_t> value;
+    std::optional<int64_t> adjacent;
+    Form form{Kind::Runtime};
+  };
+
+  Form Classify(const ExprPtr& expr) const {
+    if (As<ConstInt>(expr) || As<ConstBool>(expr)) return {Kind::Affine};
+    if (auto var = AsVarLike(expr)) {
+      auto it = values_.find(var.get());
+      return it == values_.end() ? Form{Kind::Runtime} : it->second.form;
+    }
+    if (auto unary = As<UnaryExpr>(expr)) {
+      const auto input = Classify(unary->operand_);
+      if (input.kind != Kind::Affine || input.IsFixed()) return input;
+      if (As<Neg>(expr) && GetScalarDtype(expr) == DataType::INDEX) return input;
+      return {Kind::NonAffine};
+    }
+    if (auto binary = As<BinaryExpr>(expr)) {
+      const auto lhs = Classify(binary->left_);
+      const auto rhs = Classify(binary->right_);
+      if (lhs.kind == Kind::Runtime || rhs.kind == Kind::Runtime) return {Kind::Runtime};
+      if (lhs.IsFixed() && rhs.IsFixed()) return {Kind::Affine};
+      if (lhs.kind == Kind::Affine && rhs.kind == Kind::Affine &&
+          (!lhs.axis || !rhs.axis || lhs.axis == rhs.axis) && GetScalarDtype(expr) == DataType::INDEX &&
+          (As<Add>(expr) || As<Sub>(expr) || (As<Mul>(expr) && (!lhs.axis || !rhs.axis)))) {
+        return {Kind::Affine, lhs.axis ? lhs.axis : rhs.axis};
       }
-      if (auto it = locals_.find(var.get()); it != locals_.end()) {
-        return it->second;
+      return {Kind::NonAffine};
+    }
+    return {Kind::Runtime};
+  }
+
+  std::optional<bool> Condition(const ExprPtr& expr, const Form& form) const {
+    if (!form.IsFixed()) return std::nullopt;
+    if (auto value = As<ConstBool>(expr)) return value->value_;
+    if (auto var = AsVarLike(expr)) {
+      const auto& binding = values_.at(var.get());
+      if (binding.value) return *binding.value != 0;
+    }
+    if (auto cmp = As<BinaryExpr>(expr)) {
+      const auto lhs = Evaluate(cmp->left_);
+      const auto rhs = Evaluate(cmp->right_);
+      if (lhs && rhs) {
+        auto folded = As<ConstBool>(arith::TryConstFoldBinary(
+            cmp->GetKind(), arith::MakeConstInt(*lhs, GetScalarDtype(cmp->left_)),
+            arith::MakeConstInt(*rhs, GetScalarDtype(cmp->right_)), DataType::BOOL));
+        if (folded) return folded->value_;
       }
-      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  Binding ScalarBinding(const ExprPtr& expr) const {
+    const auto type = As<ScalarType>(expr->GetType());
+    if (!type) return {};
+    const auto form = Classify(expr);
+    if (type->dtype_ == DataType::BOOL) {
+      const std::optional<int64_t> value = Condition(expr, form);
+      return {value, value, form};
+    }
+    const auto value = Evaluate(expr);
+    return {value, form.axis ? Evaluate(expr, true) : value, form};
+  }
+
+  static Binding MergeBranches(const Binding& lhs, const Binding& rhs, const Form& condition) {
+    // Two affine expressions on the same axis agree everywhere if they agree
+    // at consecutive indices. Distinct static alternatives are piecewise.
+    if (lhs.form.kind == Kind::Affine && rhs.form.kind == Kind::Affine && lhs.form.axis == rhs.form.axis &&
+        lhs.value && lhs.value == rhs.value && lhs.adjacent && lhs.adjacent == rhs.adjacent) {
+      return lhs;
+    }
+    if (condition.kind == Kind::Runtime || lhs.form.kind == Kind::Runtime || rhs.form.kind == Kind::Runtime) {
+      return {};
+    }
+    return {std::nullopt, std::nullopt, {Kind::NonAffine}};
+  }
+
+  std::optional<int64_t> Evaluate(const ExprPtr& expr, bool adjacent = false) const {
+    return arith::TryEvaluateIntConstant(expr, [this, adjacent](const VarPtr& var) -> std::optional<int64_t> {
+      auto it = values_.find(var.get());
+      if (it == values_.end()) return std::nullopt;
+      return adjacent ? it->second.adjacent : it->second.value;
     });
   }
-  const LoopAccessFacts& index_;
-  bool last_;
+
+  void Bind(const Var* var, Binding binding) {
+    if (values_.emplace(var, binding).second) bindings_.push_back(var);
+  }
+  void Restore(size_t mark) {
+    while (bindings_.size() > mark) {
+      values_.erase(bindings_.back());
+      bindings_.pop_back();
+    }
+  }
+  void CannotProve(const std::string& subject, const Span& span) {
+    diagnostics_.emplace_back(DiagnosticSeverity::Error, "RegScopeValid", 0,
+                              "Cannot prove " + subject + " for every iteration of the static loop", span);
+  }
+
+  const LoopAccessFacts& facts_;
   std::vector<Diagnostic>& diagnostics_;
+  std::unordered_map<const Var*, Binding> values_;
+  std::vector<const Var*> bindings_;
   const Var* current_ = nullptr;
-  std::unordered_map<const Var*, int64_t> indices_;
-  std::unordered_map<const Var*, int64_t> locals_;
+  unsigned flow_ = kNext;
+  int budget_ = 64;
+  bool used_endpoints_ = false;
+  bool last_ = false;
+  bool uncertain_guard_ = false;
 };
 
 /// Two linear walks separate ownership from uses, including uses preceding an
@@ -208,11 +412,8 @@ class RegionChecker : public IRVisitor {
     VisitStmt(function_->body_);
     collecting_ = false;
     VisitStmt(function_->body_);
-    if (diagnostics_.empty() && loop_facts_.has_loop && loop_facts_.has_dynamic_access) {
-      RegisterLoopEndpointChecker(loop_facts_, false, diagnostics_).VisitStmt(function_->body_);
-      if (diagnostics_.empty()) {
-        RegisterLoopEndpointChecker(loop_facts_, true, diagnostics_).VisitStmt(function_->body_);
-      }
+    if (diagnostics_.empty() && !loop_facts_.loops_with_access.empty()) {
+      RegisterLoopBoundsChecker(loop_facts_, diagnostics_).Run(function_->body_);
     }
   }
 
@@ -274,7 +475,9 @@ class RegionChecker : public IRVisitor {
     }
     if (collecting_) {
       auto type = op->var_->GetType();
-      if (As<ScalarType>(type)) loop_facts_.assigned_scalars.insert(op->var_.get());
+      if (As<ScalarType>(type) && !loop_facts_.assigned_scalars.insert(op->var_.get()).second) {
+        loop_facts_.unstable_scalars.insert(op->var_.get());
+      }
       if (ContainsRegionValue(type, true)) {
         auto [it, inserted] = owners_.emplace(op->var_.get(), region_);
         if (!inserted && it->second != region_) {
@@ -329,13 +532,13 @@ class RegionChecker : public IRVisitor {
       if (As<GlobalVar>(op->op_)) {
         for (const auto& arg : op->args_) {
           if (auto var = AsVarLike(arg); var && As<ScalarType>(var->GetType())) {
-            loop_facts_.call_arguments.insert(var.get());
+            loop_facts_.unstable_scalars.insert(var.get());
           }
         }
       }
       if (region_ && (IsOp(op, "reg.load") || IsOp(op, "reg.store")) && op->args_.size() > 1 &&
           !As<ConstInt>(op->args_[1])) {
-        loop_facts_.has_dynamic_access = true;
+        ++dynamic_accesses_;
       }
     }
     if (!collecting_ && IsOp(op, "reg.mem_bar") && op.get() != statement_barrier_) {
@@ -382,7 +585,7 @@ class RegionChecker : public IRVisitor {
     yield_region_ = previous;
   }
   void VisitStmt_(const ForStmtPtr& op) override {
-    loop_facts_.has_loop = true;
+    const auto accesses_before = dynamic_accesses_;
     // Require is VF-local intent, including for empty loops. Check containment
     // before visiting the body: a RegScope inside a loop cannot authorize it.
     if (collecting_ && !region_ && op->hardware_loop_policy_ == HardwareLoopPolicy::Require) {
@@ -433,6 +636,7 @@ class RegionChecker : public IRVisitor {
       for (const auto& var : op->return_vars_) RecordControlFlowValue(var);
     }
     IRVisitor::VisitStmt_(op);
+    if (collecting_ && dynamic_accesses_ != accesses_before) loop_facts_.loops_with_access.insert(op.get());
     if (hardware_loop) --hardware_loop_depth_;
     empty_hardware_loop_ = previous_empty;
     yield_region_ = previous;
@@ -499,7 +703,9 @@ class RegionChecker : public IRVisitor {
   }
 
   void RecordControlFlowValue(const VarPtr& var) {
-    if (As<ScalarType>(var->GetType())) loop_facts_.assigned_scalars.insert(var.get());
+    if (As<ScalarType>(var->GetType()) && !loop_facts_.assigned_scalars.insert(var.get()).second) {
+      loop_facts_.unstable_scalars.insert(var.get());
+    }
     // Tuple aliases are only lowered within a straight-line block. SCF results
     // and carries must expose individual registers, including nested tuples.
     if (region_ && As<TupleType>(var->GetType()) && ContainsRegionValue(var->GetType(), false)) {
@@ -524,6 +730,7 @@ class RegionChecker : public IRVisitor {
   bool final_;
   LoopAccessFacts loop_facts_;
   size_t exits_ = 0;
+  size_t dynamic_accesses_ = 0;
   int hardware_loop_depth_ = 0;
   bool empty_hardware_loop_ = false;
   // Inline helpers inherit execution placement from their eventual caller.

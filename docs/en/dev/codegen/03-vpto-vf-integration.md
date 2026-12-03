@@ -60,10 +60,17 @@ scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
 view's element origin once at the memory instruction. For a planned local Tile,
 `reg.load` and `reg.store` can use a scalar element offset from the caller, including
 an index from an enclosing `pl.range` loop. Before outlining the VF, PyPTO checks
-offsets it can evaluate at the first and last iterations of a statically bounded
-loop. For example, a 64-lane access at `segment * 64` fits a 128-element Tile
-for `pl.range(2)`. With `pl.range(3)`, PyPTO reports an error at `segment = 2`. The caller owns
-runtime bounds and initialization when these cannot be resolved statically.
+every executed iteration of short static loops, with a budget of 64 iterations
+across a loop nest. A 64-lane access at `segment * 64` fits a 128-element Tile
+for `pl.range(2)` and fails at `segment = 2` for `pl.range(3)`. In the latter
+loop, `segment * (2 - segment) * 128` fails at `segment = 1`.
+For larger iteration spaces, the verifier checks both endpoints when the offset
+is affine in one remaining loop index. For stores to RowPlusOne Tiles and reads
+from partially initialized inner dimensions, it also checks that the address
+stride preserves the position within each relevant layout period.
+It reports a compile error when it cannot
+prove a statically determined offset safe. The caller owns bounds and initialization
+for runtime-dependent offsets and trip counts.
 
 ## Two synchronization boundaries
 

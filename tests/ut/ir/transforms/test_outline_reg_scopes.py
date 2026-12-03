@@ -70,6 +70,11 @@ def helpers(prog: ir.Program) -> list[ir.Function]:
         ("pl.range(0, 4, 2)", "segment * 32", None),
         ("pl.range(2, -1, -1)", "(1 - segment) * 64", (2, -64)),
         ("pl.range(3, 3)", "segment * 64", None),
+        ("pl.range(3)", "segment * (2 - segment) * 128", (1, 128)),
+        ("pl.range(3)", "segment * (2 - segment) * 64", None),
+        ("pl.range(8, 0, -2)", "(segment - 2) * (8 - segment) * 16", (6, 128)),
+        ("pl.range(1000000000)", "(segment - segment) * 64", None),
+        ("pl.range(1000000000)", "n * segment", None),
     ],
 )
 def test_loop_register_access_bounds(operation, loop, offset, invalid):
@@ -92,6 +97,160 @@ def test_loop_register_access_bounds(operation, loop, offset, invalid):
             r"extent 64, Tile capacity 128",
         ):
             program(body)
+
+
+def test_large_static_loop_rejects_unproven_interior_offset():
+    with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.load offset bounds for every iteration"):
+        program("""
+            for segment in pl.range(1000000001):
+                offset = segment * (1000000000 - segment) * 128
+                with pl.reg_scope():
+                    x = pl.reg.load(src, offset, lanes=64)
+                    dst = pl.reg.store(dst, 0, x)
+        """)
+
+
+@pytest.mark.parametrize(
+    ("cols", "offset", "valid"),
+    [(512, "segment * 16", False), (2048, "segment * 272", True)],
+)
+def test_large_affine_store_checks_row_plus_one_padding(cols, offset, valid):
+    body = f"""
+        source = pl.tile.full([128], pl.BF16, 1)
+        nz: pl.Tile[
+            [16, {cols}], pl.BF16, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512, compact=pl.CompactMode.row_plus_one),
+        ] = pl.tile.create([16, {cols}], pl.BF16, target_memory=pl.Mem.Vec)
+        for segment in pl.range(65):
+            pos = {offset}
+            with pl.reg_scope():
+                x = pl.reg.load(source, lanes=128)
+                nz = pl.reg.store(nz, pos, x, block_stride=17)
+    """
+    if valid:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.store layout constraints"):
+            program(body)
+
+
+@pytest.mark.parametrize(("rows", "step", "valid"), [(2, 2, False), (128, 128, True)])
+def test_large_affine_load_checks_partial_rows(rows, step, valid):
+    body = f"""
+        partial: pl.Tile[
+            [{rows}, 128], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[{rows}, 64], stride=[128, 1])
+        ] = pl.tile.create([{rows}, 128], pl.FP32, target_memory=pl.Mem.Vec)
+        for segment in pl.range(65):
+            with pl.reg_scope():
+                x = pl.reg.load(partial, segment * {step}, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if valid:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.load layout constraints"):
+            program(body)
+
+
+@pytest.mark.parametrize(("trips", "middle"), [(3, 64), (3, 128), (65, 128)])
+def test_static_loop_tracks_branch_yielded_offset(trips, middle):
+    body = f"""
+        for segment in pl.range({trips}):
+            at_middle = segment == 1
+            if at_middle:
+                offset = pl.yield_(segment * 0 + {middle})
+            else:
+                offset = pl.yield_(segment * 0)
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if middle == 64:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        message = r"reg.load at segment = 1: .*offset 128" if trips == 3 else r"Cannot prove reg.load offset"
+        with pytest.raises(ParserSyntaxError, match=message):
+            program(body)
+
+
+@pytest.mark.parametrize("trips", [2, 3])
+def test_predicated_core_group_checks_its_register_accesses(trips):
+    source = f"""
+@pl.program
+class Kernel:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def kernel(self, gate: pl.Tensor[[1], pl.INT32]):
+        with pl.at(level=pl.Level.CORE_GROUP, predicate=(gate[0] > 0)):
+            src = pl.tile.full([128], dtype=pl.FP32, value=1.0)
+            dst = pl.tile.full([128], dtype=pl.FP32, value=0.0)
+            for segment in pl.range({trips}):
+                with pl.reg_scope():
+                    x = pl.reg.load(src, segment * 64, lanes=64)
+                    dst = pl.reg.store(dst, 0, x)
+"""
+    if trips == 2:
+        parse_program(source)
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 2: .*offset 128"):
+            parse_program(source)
+
+
+@pytest.mark.parametrize("exit_stmt", ["break", "continue", "return"])
+def test_known_loop_exit_skips_unreachable_access(exit_stmt):
+    program(f"""
+        for segment in pl.range(3):
+            if segment == 2:
+                {exit_stmt}
+            with pl.reg_scope():
+                x = pl.reg.load(src, segment * 64, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """)
+
+
+def test_possible_break_still_checks_reachable_iterations():
+    with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 2: .*offset 128"):
+        program("""
+            for segment in pl.range(3):
+                with pl.reg_scope():
+                    x = pl.reg.load(src, segment * 64, lanes=64)
+                    dst = pl.reg.store(dst, 0, x)
+                if n == segment:
+                    break
+        """)
+
+
+def test_loop_guard_only_reaches_the_invalid_interior_iteration():
+    with pytest.raises(ParserSyntaxError, match=r"reg.store at segment = 3: .*offset 192, extent 64"):
+        program("""
+            for segment in pl.range(7):
+                if segment == 3:
+                    with pl.reg_scope():
+                        x = pl.reg.load(src, lanes=64)
+                        dst = pl.reg.store(dst, segment * 64, x)
+        """)
+
+
+def test_large_static_loop_checks_interior_only_guard():
+    with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.store offset bounds under the loop guard"):
+        program("""
+            for segment in pl.range(1000):
+                if segment == 3:
+                    with pl.reg_scope():
+                        x = pl.reg.load(src, lanes=64)
+                        dst = pl.reg.store(dst, segment * 64, x)
+        """)
+
+
+def test_mixed_loop_corners_are_checked():
+    with pytest.raises(ParserSyntaxError, match=r"reg.load at inner = 0: .*offset 128, extent 64"):
+        program("""
+            for outer in pl.range(2):
+                for inner in pl.range(2):
+                    with pl.reg_scope():
+                        x = pl.reg.load(src, (outer - inner + 1) * 64, lanes=64)
+                        dst = pl.reg.store(dst, 0, x)
+        """)
 
 
 def test_guarded_loop_register_access_stays_in_bounds():
