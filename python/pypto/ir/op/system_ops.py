@@ -297,8 +297,10 @@ def wait_flag(
 def _buffer_lock(name: str, buf_id: int | Expr, pipe: object, span: Span | None) -> Call:
     if not isinstance(pipe, PipeType):
         raise TypeError(f"{name} pipe must be a PipeType")
-    if pipe not in (PipeType.M, PipeType.FIX):
-        raise ValueError(f"{name} currently supports only PIPE_M and PIPE_FIX")
+    if pipe in (PipeType.S, PipeType.ALL):
+        raise ValueError(
+            f"{name}: unsupported buffer token pipe {pipe.name}; use MTE1, MTE2, MTE3, M, V or FIX"
+        )
     actual_span = _get_span_or_capture(span, frame_offset=2)
     if isinstance(buf_id, ConstInt):
         buf_id = buf_id.value
@@ -312,12 +314,12 @@ def _buffer_lock(name: str, buf_id: int | Expr, pipe: object, span: Span | None)
 
 
 def get_buf(buf_id: int | Expr, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Acquire an A5 matrix/FIX hardware buffer token in mode 0."""
+    """Acquire an A5 same-core hardware buffer token in mode 0."""
     return _buffer_lock("system.get_buf", buf_id, pipe, span)
 
 
 def rls_buf(buf_id: int | Expr, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Release an A5 matrix/FIX hardware buffer token in mode 0."""
+    """Release an A5 same-core hardware buffer token in mode 0."""
     return _buffer_lock("system.rls_buf", buf_id, pipe, span)
 
 

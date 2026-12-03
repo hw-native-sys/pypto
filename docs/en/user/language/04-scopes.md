@@ -378,15 +378,11 @@ Keep explicit flags outside `pl.pipeline` loops. Pipeline scheduling cannot yet
 preserve their authored order, so PyPTO rejects either flag in such a loop.
 Use `pl.range` when manually synchronizing work inside a loop.
 
-On A5, the AIC matrix and FIX pipes can also acquire/release an explicit
-hardware buffer token with `pl.system.get_buf(buf_id, pipe=...)` and
-`pl.system.rls_buf(buf_id, pipe=...)`. These lower to mode-0 buffer locks;
-`pipe` is either `pl.PipeType.M` or `pl.PipeType.FIX`, and the ID is a
-literal in [0, 31] or a dynamic INDEX scalar in the same range. For example,
-a rotating L0C accumulator can be protected by the same token on M
-while producing it and on FIX while consuming it. The author controls token
-allocation, paired acquire/release, and all other pipe dependencies.
-Use `pl.range`, not `pl.pipeline`, for manually synchronized loops.
+On A5, `pl.system.get_buf` and `pl.system.rls_buf` order slot reuse across
+pipes within an AIC or AIV kernel. For example, bracket an L0C write on M and
+a read on FIX with separate acquire/release pairs that use the same slot ID.
+Use `pl.range` for a loop containing manual token pairs. The supported pipes
+and ID lifetime rules are listed under [manual buffer tokens](../../api/system.md#a5-manual-buffer-tokens).
 
 For explicit L1→L0 storage assignment, `pl.tile.extract_into(dst, src, row, col)`
 (A5) writes a standard TEXTRACT directly into an existing full-valid Left or Right

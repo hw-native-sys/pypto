@@ -13,6 +13,54 @@ The old `bar_v()`, `bar_m()`, and `bar_all()` APIs have been removed.
 Directional event handoffs still use a separate
 `set_flag` / `wait_flag` pair; see [pipeline ordering](../user/language/04-scopes.md#cross-lane-ordering-is-yours-too).
 
+## A5 manual buffer tokens
+
+Use `pl.system.get_buf(buf_id, pipe=...)` before accessing a reusable slot and
+`pl.system.rls_buf(buf_id, pipe=...)` after the access. A token orders work
+across pipelines on the same core. The DSL emits mode 0 for both calls.
+
+| Core | Supported `pl.PipeType` values |
+| ---- | ------------------------------ |
+| AIC | `M`, `FIX`, `MTE1`, `MTE2` |
+| AIV | `V`, `MTE2`, `MTE3` |
+
+The ID can be a static integer in `[0, 31]` or a dynamic `pl.INDEX` scalar
+whose value the author keeps in that range. Assign one ID per independently
+reused slot. Pair every acquire with a release on the same pipe and ID along
+each executed path. Release the ID before acquiring it again on any pipe.
+For example, an AIC kernel can bracket an L0C write on M with one pair and
+the subsequent read on FIX with a second pair using the same ID.
+
+A mode-0 acquire blocks its pipe until earlier releases of that ID complete.
+A release waits for preceding work on its own pipe. Consecutive pairs on the
+same pipe and ID can still require a pipe barrier for dependencies within the
+pipe. CANN mode 1 has a nonblocking acquire and adds a same-ID dependency to
+release. The PyPTO API exposes mode 0 only. Hardware validation of mode 1 and
+framework-managed Mutex ID allocation remain outside this contract.
+[CANN acquire](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_lock.md) ·
+[CANN release](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_unlock.md)
+
+MTE2 belongs to both cores. Use a typed AIC or AIV function to select its
+owner. Inside a mixed `pl.Level.CORE_GROUP` scope of a `@pl.jit` or plain
+`@pl.function`, place an AIV-owned pair in `pl.split_aiv`. Outside that region,
+an MTE2 pair in the mixed scope has ambiguous ownership. Use
+`pl.range` for manual loops. The scheduler rejects tokens inside
+`pl.pipeline`. PTOAS 0.79 lacks a buffer-token endpoint for `PIPE_S`.
+
+With PTOAS 0.79, PTO-ISA `01439aa7` and CANN 9.3, six A5 device cases
+matched their reference exactly over 12 frames each. Each sequence below
+ran with a fixed slot and with two alternating slots. The earlier M/FIX
+tests used PTOAS 0.79 and the earlier AIV tests used a companion 0.74 build.
+[Device tests](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) ·
+[Earlier AIC results](https://github.com/hw-native-sys/pypto/pull/3661) ·
+[Earlier AIV results](https://github.com/hw-native-sys/pypto/pull/3436)
+
+| A5 device case | Evidence in the generated kernel |
+| -------------- | -------------------------------- |
+| AIC L0C reuse | M writes and FIX drains the accumulator with mode-0 tokens and automatic events enabled. |
+| AIC L1 staging and L0C reuse | Manual tokens order the MTE2 → MTE1 → M → FIX handoffs. Explicit flags cover prologue and tail only. |
+| AIV UB reuse | Manual tokens order MTE2 → V → MTE3. One explicit MTE3 → S event drains the final store. In the alternating case, input IDs 0/1 and output IDs 2/3 follow separate pairs of physical UB slots. |
+
 ## Explicit AIV lane
 
 `tpush_to_aic` and `tpop_from_aic` accept the optional keyword

@@ -720,6 +720,27 @@ static std::string MakeSetFFTSCodegenPTO(const CallPtr& op, codegen::CodegenBase
   return "";
 }
 
+// PTOAS 0.79 accepts a PIPE_* attribute syntactically but its EmitC
+// legalization for get_buf/rls_buf consumes an operation endpoint.
+static const char* BufferTokenEndpoint(ir::PipeType pipe) {
+  switch (pipe) {
+    case ir::PipeType::MTE1:
+      return "TMOV_M2L";
+    case ir::PipeType::MTE2:
+      return "TLOAD";
+    case ir::PipeType::MTE3:
+      return "TSTORE_VEC";
+    case ir::PipeType::M:
+      return "TMATMUL";
+    case ir::PipeType::V:
+      return "TVEC";
+    case ir::PipeType::FIX:
+      return "TSTORE_ACC";
+    default:
+      throw ValueError("Unsupported A5 buffer token pipe: " + ir::PipeTypeToString(pipe));
+  }
+}
+
 void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
                           const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
@@ -757,21 +778,24 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   auto emit_buffer_lock = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& base,
                                        const char* instruction) {
     auto& codegen = AsPto(base);
-    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
-        << op->op_->name_ << " requires an A5 AIC function";
-    codegen.RecordExplicitPipeFlag();
+    CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && (codegen.IsAICFunction() || codegen.IsAIVFunction()),
+               op->span_)
+        << op->op_->name_ << " requires A5 and an AIC or AIV function";
     INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_) << "Buffer lock requires one buffer ID";
     const auto pipe = static_cast<ir::PipeType>(op->GetKwarg<int>("pipe"));
-    // Although <PIPE_M>/<PIPE_FIX> parse, PTOAS 0.78 EmitC does not lower
-    // those attributes for buffer locks. These native operation kinds emit the
-    // matching hardware pipe, unlike flag synchronization instructions.
-    const std::string operation = pipe == ir::PipeType::M ? "\"TMATMUL\"" : "\"TSTORE_ACC\"";
+    const auto affinity = ir::core_affinity::ClassifyCallAffinity(op);
+    using ir::core_affinity::CoreAffinity;
+    CHECK_SPAN(affinity != CoreAffinity::CUBE || codegen.IsAICFunction(), op->span_)
+        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIC function";
+    CHECK_SPAN(affinity != CoreAffinity::VECTOR || codegen.IsAIVFunction(), op->span_)
+        << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIV function";
+    codegen.RecordExplicitPipeFlag();
+    const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(pipe) + "\", ";
     if (auto id = As<ir::ConstInt>(op->args_[0])) {
-      codegen.Emit(std::string("pto.") + instruction + " " + operation + ", " + std::to_string(id->value_) +
-                   ", 0");
+      codegen.Emit(std::string("pto.") + instruction + endpoint + std::to_string(id->value_) + ", 0");
     } else {
       const auto dynamic_id = EmitIndexOperand(codegen, op->args_[0], "buffer lock ID");
-      codegen.Emit(std::string("pto.") + instruction + "_dyn " + operation + ", " + dynamic_id + ", 0");
+      codegen.Emit(std::string("pto.") + instruction + "_dyn" + endpoint + dynamic_id + ", 0");
     }
     return std::string("");
   };

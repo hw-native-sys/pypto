@@ -123,18 +123,18 @@ def wait_flag(
 
 
 def get_buf(buf_id: IntLike, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Acquire an A5 hardware buffer token on PIPE_M or PIPE_FIX (mode 0).
+    """Acquire an A5 same-core hardware buffer token in blocking mode 0.
 
-    Pair with :func:`rls_buf` using the same pipe and token. Static IDs are
-    0--31; a dynamic ID must be an INDEX scalar in that range. The author owns
-    the token lifetime and must avoid collision with automatic synchronization.
+    AIC supports M, FIX, MTE1 and MTE2. AIV supports V, MTE2 and MTE3.
+    Pair with :func:`rls_buf` on the same pipe and ID. A static ID or dynamic
+    INDEX must be in [0, 31]. The author owns the token lifetime.
     """
     operand = buf_id.unwrap() if isinstance(buf_id, Scalar) else buf_id
     return _ir_ops.get_buf(operand, pipe=pipe, span=span)
 
 
 def rls_buf(buf_id: IntLike, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Release a matrix/FIX token after the preceding work on that pipe."""
+    """Release a mode-0 token after the preceding work on its acquiring pipe."""
     operand = buf_id.unwrap() if isinstance(buf_id, Scalar) else buf_id
     return _ir_ops.rls_buf(operand, pipe=pipe, span=span)
 

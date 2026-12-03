@@ -49,12 +49,18 @@ ISA 将 INT32 中间结果保存在 scratch 中，不会写回输入。
 
 ### 同步模式选择
 
-自动提取的 A5 混合内核可以在 `aic_initialize_pipe` 和
-`aiv_initialize_pipe` 中同时设置 `ptoas_buffer_id_sync=True`，让整个混合模块
-通过 PTOAS 的 `--enable-bufid_sync` 使用 buffer ID 同步。生成的 PTO 会记录这一
-选择，重编产物时使用相同模式。两个初始化器同时设置
-`ptoas_plan_memory=True` 时，由 PTOAS 通过 `--pto-level=level2` 负责该模块的
-片上内存规划。
+自动提取的 A5 混合内核默认使用事件同步。在 `aic_initialize_pipe` 和
+`aiv_initialize_pipe` 中同时设置 `ptoas_buffer_id_sync=True` 可选择自动
+Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若两个初始化器还同时
+设置 `ptoas_plan_memory=True`，则由 PTOAS 通过 `--pto-level=level2`
+负责片上内存规划。
+
+在 Buffer-ID 同步模式下，只要函数内出现显式 `get_buf` 或 `rls_buf`，该函数
+就对自己的 ID 负责，作者需补全所有必要的流水交接。如果组内所有内核都使用手动
+令牌，则编译时关闭自动同步插入。同组还有内核需要自动分配 ID 时，PTOAS 必须跳过
+手动管理 ID 的函数。PTOAS 0.79 能跳过含静态令牌的函数，却可能在一对动态令牌
+之间插入静态 ID 0；若动态 ID 取 0 就会重复获取同一令牌。PyPTO 在受影响的后端上
+会报告该组合。[手动令牌约定](../../api/system.md#a5-manual-buffer-tokens)
 
 ### 生成顺序
 

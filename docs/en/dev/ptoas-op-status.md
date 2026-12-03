@@ -148,8 +148,8 @@ output elements outside the valid rectangle.
 | pto.subview | — | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.set_validshape | .SetValidShape | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Buffer IDs (2)** |  |  |  |  |  |  |  |  |
-| pto.get_buf | get_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.get_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
-| pto.rls_buf | rls_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.rls_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
+| pto.get_buf | get_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.get_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
+| pto.rls_buf | rls_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.rls_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
 | **DMA Data Movement (10)** |  |  |  |  |  |  |  |  |
 | pto.tload | TLOAD | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tprefetch | TPREFETCH | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |

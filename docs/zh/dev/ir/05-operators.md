@@ -659,7 +659,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.sync_src` | 设置同步标志 | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.sync_dst` | 等待同步标志 | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.set_flag` / `system.wait_flag` | 显式核内流水线事件 | `src_pipe`、`dst_pipe`、静态 `event_id` 或一个动态 INDEX 操作数；可选 `core_type` |
-| `system.get_buf` / `system.rls_buf` | A5 AIC 硬件 buffer token（mode 0） | 一个 INDEX 操作数，常量或运行时值均在 [0, 31]；`pipe` 为 M 或 FIX |
+| `system.get_buf` / `system.rls_buf` | A5 核内硬件缓冲区令牌（mode 0） | 一个值在 [0, 31] 内的静态或动态 INDEX 操作数。AIC 支持 M、FIX、MTE1、MTE2，AIV 支持 V、MTE2、MTE3。 |
 | `system.task_invalid` | `TaskId::invalid()` 哨兵——TaskId carry 的 "暂无 producer" 种子 | 无 |
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
@@ -675,7 +675,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 `PipelineLoopValid` 验证器会在流水线调度前拒绝 `ForKind::Pipeline` 循环中的
 任一操作。即使关闭可选 IR 验证，调度 pass 也会拒绝这种放置方式；普通循环可以使用显式 flag。
 
-A5 buffer token 操作返回 `UnknownType`，固定在 CUBE lane。EmitC 将 M 映射到 `TMATMUL`、FIX 映射到 `TSTORE_ACC`，这是 PTOAS 0.78 的 `get_buf` / `rls_buf`（含 `_dyn` 形式）唯一支持的原生 operation kind。与显式 flag 同理，buffer token 不能出现在 `pl.pipeline` 中。
+A5 缓冲区令牌操作返回 `UnknownType`。代码生成根据流水选择 PTOAS 端点。M、FIX、MTE1、MTE2、V、MTE3 依次对应 `TMATMUL`、`TSTORE_ACC`、`TMOV_M2L`、`TLOAD`、`TVEC`、`TSTORE_VEC`。常量生成 `pto.get_buf` / `pto.rls_buf`，其余 INDEX 操作数生成 `_dyn` 形式。[手动缓冲区令牌](../../api/system.md#a5-manual-buffer-tokens)
 
 `system.syncall` 有两种 mode，由其 `mode` **IR 属性**选择；Python 接口则用 `pl.SyncAllMode` 成员表达（见下文）。**hard** 形态（属性 `"hard"`，默认）下沉为 FFTS 屏障，等待所选 `core_type` 的**全部**物理核到达；kernel 必须以满占用方式启动（每个物理核一个 block）**且带 `sync_start=True`**（使所有 block 同时驻留——非 sync_start 启动可能分波次派发 block 而使屏障死锁），否则屏障死锁（AICore 错误 507018）。**soft** 形态（属性 `"soft"`）轮询一段共享 GM workspace，因此可在**部分**占用下工作。`gm_workspace` 是共享、清零的 GM `INT32` tensor，至少包含 16 个元素（64 字节）。请将它作为 kernel 参数传入，使所有 block 共享同一缓冲；该缓冲必须独占一条 cache line，并在首次使用前清零。
 
