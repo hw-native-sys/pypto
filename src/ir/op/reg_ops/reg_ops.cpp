@@ -73,7 +73,8 @@ bool IsLinearContiguousVecTile(const TileType& tile) {
 }
 
 bool NativeDecodeDType(DataType dtype) {
-  return dtype.IsPackedFp4() || dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2;
+  return dtype.IsPackedFp4() || dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 ||
+         dtype == DataType::HF8;
 }
 
 RegTypePtr Register(const ExprPtr& e, RegKind kind, bool allow_encoded_float = false) {
@@ -311,6 +312,12 @@ constexpr ConversionRule kConversionRules[] = {
     {"", Saturation::Required, DataType::UINT32, DataType::UINT8},
     {"", Saturation::Required, DataType::UINT32, DataType::UINT16},
     {"", Saturation::Required, DataType::UINT16, DataType::UINT8},
+    {"", Saturation::Required, DataType::INT32, DataType::UINT16},
+    {"", Saturation::Required, DataType::INT32, DataType::UINT8},
+    {"", Saturation::Required, DataType::INT16, DataType::UINT8},
+    {"", Saturation::Required, DataType::UINT32, DataType::INT16},
+    {"", Saturation::NoSatOnly, DataType::UINT32, DataType::INT8},
+    {"", Saturation::NoSatOnly, DataType::UINT16, DataType::INT8},
     {"RAZ", Saturation::Required, DataType::FP32, DataType::FP16},
     {"RAZ", Saturation::Required, DataType::FP32, DataType::BF16},
     {"RAHZ", Saturation::Forbidden, DataType::FP16, DataType::BF16},
@@ -334,6 +341,13 @@ constexpr ConversionRule kConversionRules[] = {
     {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP32},
     {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::FP16},
     {"", Saturation::Forbidden, DataType::FP8E5M2, DataType::BF16},
+    {"", Saturation::Forbidden, DataType::HF8, DataType::FP32},
+    {"", Saturation::Forbidden, DataType::HF8, DataType::FP16},
+    {"", Saturation::Forbidden, DataType::HF8, DataType::BF16},
+    {"", Saturation::Required, DataType::FP32, DataType::HF8},
+    {"", Saturation::Required, DataType::FP16, DataType::HF8},
+    {"RAFZC", Saturation::Forbidden, DataType::BF16, DataType::FP4E2M1X2},
+    {"RAFZC", Saturation::Forbidden, DataType::BF16, DataType::FP4E1M2X2},
 };
 
 TypePtr Convert(const Args& args, const Kwargs& kwargs) {
@@ -341,14 +355,7 @@ TypePtr Convert(const Args& args, const Kwargs& kwargs) {
   auto value = Register(args[0], RegKind::VecReg, true);
   const auto src = value->GetDType();
   const auto dst = GetRequiredKwarg<DataType>(kwargs, "dtype", "reg.convert");
-  if (args.size() == 2) {
-    // These paths have A5 VPTO coverage for a predicate in the source granularity.
-    CHECK_SPAN(src == DataType::FP32 && (dst == DataType::FP16 || dst == DataType::BF16 ||
-                                         dst == DataType::INT16 || dst == DataType::INT32),
-               args[1]->span_)
-        << "reg.convert: mask is supported only for FP32 -> FP16, BF16, INT16, or INT32";
-    Mask(args[1], value);
-  }
+  if (args.size() == 2) Mask(args[1], value);
   const ConversionRule identity{"", Saturation::Forbidden, src, src};
   const auto* rule = src == dst ? &identity
                                 : std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
@@ -380,9 +387,13 @@ TypePtr Convert(const Args& args, const Kwargs& kwargs) {
       << "reg.convert requires explicit saturate";
   // Each packed FP4 carrier decodes to two consecutive BF16 lanes.
   const bool packed_decode = src.IsPackedFp4() && dst == DataType::BF16;
+  const bool packed_encode = src == DataType::BF16 && dst.IsPackedFp4();
   CHECK(!packed_decode || value->GetShape() <= std::numeric_limits<int64_t>::max() / 2)
       << "Packed FP4 conversion lane count overflows";
-  return std::make_shared<RegType>(value->GetShape() * (packed_decode ? 2 : 1), dst, RegKind::VecReg);
+  CHECK_SPAN(!packed_encode || value->GetShape() % 2 == 0, args[0]->span_)
+      << "Packed FP4 conversion requires an even number of BF16 source lanes";
+  auto lanes = value->GetShape() * (packed_decode ? 2 : 1) / (packed_encode ? 2 : 1);
+  return std::make_shared<RegType>(lanes, dst, RegKind::VecReg);
 }
 
 bool Integer(DataType dtype) { return dtype.IsInt() && dtype.GetBit() <= 32 && dtype.GetBit() >= 8; }
@@ -687,8 +698,9 @@ REGISTER_OP("reg.interpret_cast")
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 1) << "reg.interpret_cast expects one VecReg";
       auto x = Register(a[0], RegKind::VecReg, true);
-      CHECK(!x->GetDType().IsPackedFp4()) << "Use reg.convert for packed FP4 decoding";
       auto dtype = GetRequiredKwarg<DataType>(k, "dtype", "reg.interpret_cast");
+      CHECK(!x->GetDType().IsPackedFp4() || dtype == DataType::UINT8)
+          << "Packed FP4 can only be reinterpreted as UINT8 storage; use reg.convert for numeric decoding";
       CHECK(Supported(dtype)) << "Unsupported reinterpret destination dtype";
       const auto source_bits = static_cast<int64_t>(x->GetDType().GetBit());
       const auto target_bits = static_cast<int64_t>(dtype.GetBit());

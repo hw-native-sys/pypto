@@ -418,8 +418,8 @@ def test_convert_with_source_mask(dst, rounding):
     [
         (vec(), vec(), DataType.INT32, "Expected MaskReg"),
         (vec(), mask(32), DataType.INT32, "Mask lane mismatch"),
-        (vec(), mask(), DataType.FP32, "mask is supported only"),
-        (vec(dtype=DataType.FP4E2M1X2), mask(), DataType.BF16, "mask is supported only"),
+        (vec(), mask(), DataType.UINT32, "Unsupported convert dtype pair"),
+        (vec(dtype=DataType.FP4E2M1X2), mask(32), DataType.BF16, "Mask lane mismatch"),
     ],
 )
 def test_convert_rejects_invalid_masks(source, predicate, dst, diagnostic):

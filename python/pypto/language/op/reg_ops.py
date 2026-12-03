@@ -244,9 +244,8 @@ def convert(
 ) -> Reg:
     """Convert an explicitly supported dtype pair.
 
-    Logical lanes are preserved except packed FP4 to BF16, which decodes
-    each byte carrier into two consecutive BF16 lanes.
-    For FP32 to FP16, BF16, INT16, or INT32, an optional source MaskReg zeros inactive lanes.
+    A source MaskReg can zero inactive lanes for any supported conversion.
+    Each packed FP4 carrier corresponds to two consecutive BF16 lanes.
     """
     expr = _expr(value)
     if not isinstance(expr.type, ir.RegType) or expr.type.kind != ir.RegKind.VecReg:
@@ -256,7 +255,9 @@ def convert(
         return Reg(expr)
     kwargs: dict[str, Any] = {"dtype": dtype}
     if rounding is None and src in (DataType.FP32, DataType.FP16, DataType.BF16):
-        if dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN, DataType.FP8E5M2) and src != dtype:
+        if src == DataType.BF16 and dtype in (DataType.FP4E2M1X2, DataType.FP4E1M2X2):
+            rounding = "R"
+        elif dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN, DataType.FP8E5M2) and src != dtype:
             rounding = "R"
         elif dtype in (DataType.INT32, DataType.INT16, DataType.INT8, DataType.UINT8):
             rounding = "Z"
