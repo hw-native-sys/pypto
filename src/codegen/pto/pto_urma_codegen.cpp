@@ -26,8 +26,7 @@
 namespace pypto::codegen {
 namespace {
 
-constexpr char kSession[] = "!emitc.opaque<\"pto::comm::AsyncSession\">";
-constexpr char kSessionPtr[] = R"(!emitc.ptr<!emitc.opaque<"pto::comm::AsyncSession">>)";
+constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
 
 }  // namespace
 
@@ -38,20 +37,14 @@ void PTOCodegen::EmitUrmaMakeSession(const ir::CallPtr& op) {
   const std::string signature = "(!pto.ptr<i64>) -> !pto.ptr<i8, gm>";
   urma_adapter_signatures_["pypto_urma_workspace"] = signature;
   Emit(workspace + " = func.call @pypto_urma_workspace(" + GetExprAsCode(op->args_[0]) + ") : " + signature);
-  const auto session = NewTemp();
+  const auto session = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
   const auto ok = NewTemp();
   Emit(session + ", " + ok + " = pto.comm.build_urma_session workspace(" + workspace +
        " : !pto.ptr<i8, gm>) -> !pto.async_session<urma>, i1");
   urma_adapter_signatures_["pypto_urma_check_status"] = "(!pto.ptr<i64>, i1)";
   Emit("func.call @pypto_urma_check_status(" + GetDeferredCompletionRawArgsSSA() + ", " + ok +
        ") : (!pto.ptr<i64>, i1) -> ()");
-  // Bridge the native SSA handle to a pointer to that exact mutable object for the C++ adapters.
-  const auto opaque = NewTemp();
-  const auto ptr = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
-  Emit(opaque + " = builtin.unrealized_conversion_cast " + session + " : !pto.async_session<urma> to " +
-       kSession);
-  Emit(ptr + " = emitc.apply \"&\"(" + opaque + ") : (" + kSession + ") -> " + kSessionPtr);
-  SetCurrentExprValue(ptr);
+  SetCurrentExprValue(session);
 }
 
 void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) {
@@ -93,7 +86,7 @@ void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) {
   const std::string ptr = "!pto.ptr<" + element + ">";
   const auto suffix = element.rfind("!pto.", 0) == 0 ? element.substr(5) : element;
   const auto name = "pypto_urma_scatter_get_" + suffix;
-  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionPtr + ", !pto.ptr<ui8>, " +
+  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
                          ptr + ", " + ptr + ", i64, i64)";
   urma_adapter_signatures_[name] = signature;
   const auto& params = fs_.current_function->params_;
@@ -110,8 +103,14 @@ void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) {
       urma && extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
       op->span_)
       << "URMA Scatter descriptor scratch must cover every physical sender";
+  const auto session = GetExprAsCode(op->args_[3]);
+  // PTOAS lowers a native session in an external function signature by value.
+  // Bind a C++ reference so the adapter shares the builder's mutable session.
+  const auto session_ref = NewTemp();
+  Emit(session_ref + " = builtin.unrealized_conversion_cast " + session + " : !pto.async_session<urma> to " +
+       kSessionRef);
   Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + GetCommCtxSSAFor(src.get()) +
-       ", " + GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) +
-       ", " + GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
+       ", " + session_ref + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " +
+       GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
 }
 }  // namespace pypto::codegen

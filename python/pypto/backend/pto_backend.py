@@ -471,15 +471,15 @@ static_assert(sizeof(PyptoScatterDescriptors) == 64);
 
 template <typename T>
 static __aicore__ void pypto_urma_scatter_get(
-    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession* session,
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
     __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
-  if (!session->valid) return;  // The builder already published the error.
+  if (!session.valid) return;  // The builder already published the error.
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
-  const auto width = session->cfg.urma.qpCount;
+  const auto width = session.cfg.urma.qpCount;
   constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
-  if (width == 0 || session->qpIdxBase / width >= slots ||
+  if (width == 0 || session.qpIdxBase / width >= slots ||
       peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
@@ -487,10 +487,10 @@ static __aicore__ void pypto_urma_scatter_get(
     pto2::detail::defer_flush(async);
     return;
   }
-  auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[session->qpIdxBase / width];
+  auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[session.qpIdxBase / width];
   desc.destination.addr = reinterpret_cast<__gm__ uint8_t*>(dst);
   desc.destination.length = static_cast<uint32_t>(nbytes);
-  desc.source.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session->contextGm, peer, offset);
+  desc.source.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
   desc.source.segCount = 1;
   desc.source.peer = static_cast<uint32_t>(peer);
 #if !defined(__CPU_SIM)
@@ -498,7 +498,7 @@ static __aicore__ void pypto_urma_scatter_get(
   dsb(DSB_DDR);
 #endif
   // Simpler publishes submission and registration failures to this task.
-  send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), *session);
+  send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), session);
 }
 #endif
 """
@@ -1056,7 +1056,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         if name == _URMA_SCATTER_OP:
             scatter_wrappers.append(
                 f'extern "C" {{ static __aicore__ void pypto_urma_scatter_get_{suffix}(\n'
-                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession* session,\n"
+                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
                 "  pypto_urma_scatter_get(args, comm, session, scratch, dst, src, bytes, peer);\n} }"
