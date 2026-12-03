@@ -319,7 +319,7 @@ and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/C
 
 Squeeze-store uses physical micro instructions for its alignment state. A
 register scope containing a stream uses physical register codegen throughout.
-It currently supports full 256-byte loads/stores,
+It currently supports contiguous full 256-byte loads/stores,
 scalar broadcast, index generation, reinterpretation, comparisons, selection,
 mask generation/logic, and squeeze. Other operations or partial register shapes
 are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a

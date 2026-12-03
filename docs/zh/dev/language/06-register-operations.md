@@ -624,7 +624,7 @@ squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze �
 和 [squeeze-store 的 AR 语义](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html)。
 
 squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
-使用物理寄存器 codegen。当前支持完整 256 字节 load/store、
+使用物理寄存器 codegen。当前支持连续的完整 256 字节 load/store、
 标量广播、索引生成、位重解释、比较、选择、mask 生成与逻辑运算及 squeeze；
 其他操作和非完整寄存器形状会明确报错。验证器会拒绝含流的 scope 内的 `reg.add`。
 不含流的 scope 继续使用 VMI lowering，

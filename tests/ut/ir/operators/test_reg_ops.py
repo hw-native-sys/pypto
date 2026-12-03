@@ -100,6 +100,15 @@ def test_load_rejects_removed_dist():
         call("load", [src, integer(0)], lanes=64, dist="UNPK4_B8")
 
 
+@pytest.mark.parametrize("shape", [[64], [1, 64]])
+def test_hf8_conversion_does_not_enable_hf8_load(shape):
+    source = ir.Var("src", ir.TileType(shape, DataType.HF8, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="Unsupported load/store dtype"):
+        call("load", [source, integer(0)], lanes=64)
+    converted = call("convert", [vec(dtype=DataType.HF8), mask()], dtype=DataType.FP32)
+    assert reg_type(converted).dtype == DataType.FP32
+
+
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
 def test_row_plus_one_store_physical_bounds(rows, cols):
     view = ir.TileView(
