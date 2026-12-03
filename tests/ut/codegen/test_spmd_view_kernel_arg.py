@@ -89,13 +89,42 @@ def test_local_scalar_view_offset_is_resolved(tmp_path):
         for i in pl.range(4):
             with pl.spmd(1):
                 j = i + 1
-                out = noop(x[j : j + 1, :], out)
+                k = j * j
+                out = noop(x[k : k + 1, :], out)
         return out
 
     source = _orchestration(tmp_path, entry)
 
-    assert "static_cast<uint32_t>((i + 1))" in source
-    assert "static_cast<uint32_t>(j)" not in source
+    # Each binding is emitted once, in dependency order, and referenced by name;
+    # inlining the chain would duplicate `j * j` inside the descriptor.
+    assert source.count("auto j = ") == 1
+    assert source.count("auto k = ") == 1
+    assert "static_cast<uint32_t>(k)" in source
+
+
+def test_output_view_uses_outer_inout_direction(tmp_path):
+    """The outer launch's direction is kept for a materialized output view.
+
+    Inside the wrapper there is no enclosing loop or prior writer, so the
+    inner call classifies the argument as OutputExisting. The outer launch
+    promotes it to InOut; using the inner direction would drop WAW ordering.
+    """
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        for i in pl.range(4):
+            with pl.spmd(1):
+                out = fill(out[0:1, :])
+        return out
+
+    source = _orchestration(tmp_path, entry)
+
+    assert re.search(r"add_inout\(view", source), source
+    assert not re.search(r"add_output\(view", source), source
 
 
 if __name__ == "__main__":
