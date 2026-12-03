@@ -119,12 +119,7 @@ class InitializationChecker : public IRVisitor {
       auto valid = valid_shape.empty() ? shape : As<ConstInt>(valid_shape[i]);
       if (!shape || !valid || valid->value_ <= 0 || shape->value_ < valid->value_) return;
     }
-    // Credit the contiguous initialized prefix. A partial innermost dimension
-    // still initializes its first row (e.g. [1,128] valid [1,64] initializes 64
-    // elements). Stop extending at the first physical gap, rather than losing
-    // that prefix or claiming the padding between rows as initialized.
-    // TODO(reg-vmi-generalize): represent rectangular strided initialization
-    // symbolically so later valid rows can be proved without enumerating rows.
+    // Credit the contiguous initialized prefix up to the first physical gap.
     for (size_t i = tile->shape_.size(); i > 0; --i) {
       auto shape = As<ConstInt>(tile->shape_[i - 1]);
       auto valid = tile->tile_view_ && !tile->tile_view_->valid_shape.empty()
@@ -136,7 +131,32 @@ class InitializationChecker : public IRVisitor {
       if (valid->value_ != shape->value_) break;
     }
     if (count > (std::numeric_limits<int64_t>::max() - begin) / bytes) return;
-    Add(memref->base_.get(), begin, begin + count * bytes);
+    const auto* root = memref->base_.get();
+    Add(root, begin, begin + count * bytes);
+
+    // A dense row-major tile with a partial column extent initializes the
+    // same prefix of each valid row. Keep the padding between rows uncredited.
+    // Bound interval insertions independently of the tile's logical size.
+    if (!tile->tile_view_ || tile->shape_.size() != 2 || valid_shape.empty()) return;
+    const auto& view = *tile->tile_view_;
+    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
+        view.compact != CompactMode::null) {
+      return;
+    }
+    const auto cols = As<ConstInt>(tile->shape_[1])->value_;
+    if (count >= cols) return;
+    if (!view.stride.empty()) {
+      if (view.stride.size() != 2) return;
+      const auto row_stride = As<ConstInt>(view.stride[0]);
+      const auto col_stride = As<ConstInt>(view.stride[1]);
+      if (!row_stride || !col_stride || row_stride->value_ != cols || col_stride->value_ != 1) return;
+    }
+    const auto rows = std::min(As<ConstInt>(valid_shape[0])->value_, kMaxTrackedRegStrideBlocks);
+    const auto available_elements = (std::numeric_limits<int64_t>::max() - begin) / bytes;
+    for (int64_t row = 1; row < rows && row <= (available_elements - count) / cols; ++row) {
+      const int64_t row_begin = begin + row * cols * bytes;
+      Add(root, row_begin, row_begin + count * bytes);
+    }
   }
 
  protected:

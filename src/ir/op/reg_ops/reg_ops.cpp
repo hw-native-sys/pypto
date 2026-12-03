@@ -73,17 +73,17 @@ bool IsLinearContiguousVecTile(const TileType& tile) {
 }
 
 bool NativeDecodeDType(DataType dtype) {
-  return dtype.IsPackedFp4() || dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 ||
-         dtype == DataType::HF8;
+  return dtype.IsPackedFp4() || dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2;
 }
 
 RegTypePtr Register(const ExprPtr& e, RegKind kind, bool allow_encoded_float = false) {
   auto t = As<RegType>(e->GetType());
   CHECK_SPAN(t && t->GetRegKind() == kind, e->span_)
       << "Expected " << (kind == RegKind::VecReg ? "VecReg" : "MaskReg");
-  CHECK_SPAN(kind == RegKind::MaskReg || Supported(t->GetDType()) ||
-                 (allow_encoded_float && NativeDecodeDType(t->GetDType())),
-             e->span_)
+  CHECK_SPAN(
+      kind == RegKind::MaskReg || Supported(t->GetDType()) ||
+          (allow_encoded_float && (NativeDecodeDType(t->GetDType()) || t->GetDType() == DataType::HF8)),
+      e->span_)
       << "Unsupported register dtype " << t->GetDType().ToString();
   return t;
 }
