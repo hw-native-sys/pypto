@@ -1166,6 +1166,22 @@ def _alias_dim(alias: tuple[str, int] | None, local: Mapping[str, TensorMeta]) -
     return src_meta.actual_dim(axis) if 0 <= axis < rank else None
 
 
+def _descriptor_read_dim(
+    expr: ast.expr, scope: "_StaticScope", local: Mapping[str, TensorMeta], inline_owner: str | None
+) -> ShapeDim | None:
+    alias = _extract_dim_alias(expr, lambda axis: _resolve_dim_axis(axis, scope))
+    extent = _alias_dim(alias, local)
+    # Inline bodies retain tensor.dim as a runtime read until inlining.
+    # A local sized by that read cannot impose its parameter's symbol on
+    # another argument when a shared helper is specialized.
+    if inline_owner and isinstance(extent, DynDim) and alias is not None:
+        return replace(
+            synthesized_dyn_dim(inline_owner, f"read_l{expr.lineno}_c{expr.col_offset}", 0),
+            static_bound=extent.static_bound,
+        )
+    return extent
+
+
 def _assignment_parts(stmt: ast.stmt) -> tuple[list[ast.expr], ast.expr | None] | None:
     """Return all targets and the value for a supported assignment."""
     if isinstance(stmt, ast.Assign):
@@ -2397,8 +2413,8 @@ def extract_local_tensor_metas(
         if isinstance(elt, ast.Constant) and isinstance(elt.value, int):
             return elt.value
         if isinstance(elt, (ast.Subscript, ast.Call)):
-            return declared_dims.get(elt) or _alias_dim(
-                _extract_dim_alias(elt, lambda axis: _resolve_dim_axis(axis, scope)), local
+            return declared_dims.get(elt) or _descriptor_read_dim(
+                elt, scope, local, func_def.name if caller_func_type == "inline" else None
             )
         if isinstance(elt, ast.Name):
             if elt.id in scope.constexpr:

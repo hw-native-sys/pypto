@@ -1136,5 +1136,40 @@ def test_external_signatures_split_through_inline_helper(tmp_path, difference):
     assert "orchestration/entry.cpp" in files
 
 
+def test_inline_dim_read_does_not_constrain_shared_callee(tmp_path):
+    source = tmp_path / "copy.cpp"
+    source.write_text('extern "C" void kernel_entry(long long*) {}\n')
+
+    @pl.jit.extern(core_type="aiv", aiv_source=source)
+    def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit.inline
+    def stage(out: pl.Tensor, src: pl.Tensor):
+        out = copy(src, out)
+        return out
+
+    @pl.jit.inline
+    def first(x: pl.Tensor):
+        length = pl.tensor.dim(x, 0)
+        out = pl.create_tensor([length, 8], dtype=pl.FP32)
+        return stage(out, x)
+
+    @pl.jit.inline
+    def second(x: pl.Tensor):
+        length = pl.tensor.dim(x, 0)
+        out = pl.create_tensor([length, 8], dtype=pl.FP32)
+        return stage(out, x)
+
+    @pl.jit
+    def entry(x: pl.Tensor[[64, 8], pl.FP32], n: pl.Scalar[pl.INDEX], m: pl.Scalar[pl.INDEX]):
+        u = x[:n, :]
+        v = x[:m, :]
+        a = first(u)
+        b = second(v)
+        return a, b
+
+    assert entry.specialize().get_function("stage") is not None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
