@@ -84,6 +84,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 
@@ -93,19 +94,10 @@ namespace pass {
 
 namespace {
 
+using transform_utils::GetCallFromStmt;
+
 // The effect a leaf statement has on the inserted markers.
 enum class Effect { kWrite, kWait, kNone };
-
-// The call carried by a leaf statement, if any.
-CallPtr LeafCall(const StmtPtr& stmt) {
-  ExprPtr value;
-  if (auto eval = As<EvalStmt>(stmt)) {
-    value = eval->expr_;
-  } else if (auto assign = As<AssignStmt>(stmt)) {
-    value = assign->value_;
-  }
-  return value ? As<Call>(value) : nullptr;
-}
 
 // Classify a call-like statement (EvalStmt / AssignStmt). A submit is treated
 // conservatively as a publishing write for ordering; its launched task body is
@@ -167,18 +159,18 @@ VarPtr AsInvalidatableTarget(const ExprPtr& target) {
 // The invalidatable target of `stmt` if it is a publishing write, else null.
 ExprPtr WriteTargetToInvalidate(const StmtPtr& stmt) {
   if (StmtEffect(stmt) != Effect::kWrite) return nullptr;
-  auto target = PublishingWriteTarget(LeafCall(stmt));
+  auto target = PublishingWriteTarget(GetCallFromStmt(stmt));
   return AsInvalidatableTarget(target) ? target : nullptr;
 }
 
 bool IsLeafOp(const StmtPtr& stmt, const char* op_name) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   return call && IsOp(call, op_name);
 }
 
 // True if `stmt` is a region `system.cacheinvalid` whose target Var is `target`.
 bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   if (!call || !IsOp(call, "system.cacheinvalid") || call->args_.empty()) return false;
   auto have = AsVarLike(call->args_[0]);
   auto want = AsVarLike(target);
@@ -187,7 +179,7 @@ bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
 
 // True if `stmt` is a whole-GM `system.cacheinvalid` (the no-argument form).
 bool IsCacheInvalidAll(const StmtPtr& stmt) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   return call && IsOp(call, "system.cacheinvalid") && call->args_.empty();
 }
 
@@ -298,7 +290,7 @@ class InsertCommMarkers : public IRMutator {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
         }
-      } else if (IsRemoteWrite(LeafCall(child))) {
+      } else if (IsRemoteWrite(GetCallFromStmt(child))) {
         if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
@@ -380,7 +372,7 @@ class InsertCommMarkers : public IRMutator {
     if (auto target = WriteTargetToInvalidate(body)) {
       out.push_back(MakeCacheInvalid(target, body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
-    } else if (IsRemoteWrite(LeafCall(body))) {
+    } else if (IsRemoteWrite(GetCallFromStmt(body))) {
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (eff == Effect::kWrite) {
       // Opaque write (Submit / unregistered op): conservative whole-GM ci + fence.
@@ -487,7 +479,7 @@ class InsertCommMarkers : public IRMutator {
     // VF declarations borrow local Tiles and cannot capture GM tensors. Their
     // memory effects are synchronized by the annotated Tile adapter in PTOAS,
     // so the opaque-call GM publication fallback would add a spurious fence.
-    if (ResolveVFCall(LeafCall(stmt), program_)) return Effect::kNone;
+    if (ResolveVFCall(GetCallFromStmt(stmt), program_)) return Effect::kNone;
     return StmtEffect(stmt);
   }
 
@@ -529,18 +521,18 @@ class InsertGatherPayloadFences : public IRMutator {
   static bool IsMte3Store(const CallPtr& call) {
     if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
     const auto tile = As<TileType>(call->args_[0]->GetType());
-    return tile && tile->memory_space_ == MemorySpace::Vec &&
-           GetIntKwarg(call->kwargs_, "atomic", static_cast<int>(AtomicType::kNone)) ==
-               static_cast<int>(AtomicType::kNone);
+    if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
+    auto destination = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
+    const auto* entry = LookupOpEntry(call->op_);
+    return destination && entry && entry->GetArgEffect(*destination, call->kwargs_) == ArgEffect::Write;
   }
 
   static bool MayWriteGm(const CallPtr& call) {
-    // These operations read user buffers or operate on local session state.
-    // A legal Gather writes a peer's window plus private descriptor scratch.
-    if (IsOp(call, "tile.load") || IsOp(call, "tile.alloc") || IsOp(call, "pld.system.rank") ||
-        IsOp(call, "pld.system.get_comm_ctx") || IsOp(call, "pld.system.make_session") ||
-        IsOp(call, "pld.system.defer_wait_event") || IsOp(call, "system.cacheinvalid") ||
-        IsOp(call, "pld.tile.put_async")) {
+    // tile.load has an implicit read effect. These operations do not write
+    // local user payloads; Gather writes a peer's window and descriptor scratch.
+    if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.defer_wait_event") ||
+        IsOp(call, "system.cacheinvalid") || IsOp(call, "pld.tile.put_async")) {
       return false;
     }
     const auto* entry = LookupOpEntry(call->op_);
@@ -569,7 +561,7 @@ class InsertGatherPayloadFences : public IRMutator {
   }
 
   static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
-    auto call = LeafCall(stmt);
+    auto call = GetCallFromStmt(stmt);
     if (call && IsOp(call, "pld.tile.put_async") && !IsA<DistributedTensorType>(call->args_[2]->GetType())) {
       if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
         output.push_back(MakeCacheInvalidAll(stmt->span_));

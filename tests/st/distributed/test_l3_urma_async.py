@@ -1300,50 +1300,9 @@ class TestL3UrmaAsync:
         Both tile sizes must observe the new payload in every round. Override
         PYPTO_PUT_STRESS_ROUNDS to run more rounds.
         """
-        if len(device_ids) < 2:
-            pytest.skip("URMA async PUT stress needs 2 devices")
-
-        # _build_local_async's kernels read the module-level SIZE at call
-        # time, so patching it before building/compiling parametrizes the
-        # kernel's tile shape without touching every other test's default.
+        # _build_local_async reads the module-level SIZE when it builds the kernel.
         monkeypatch.setattr(sys.modules[__name__], "SIZE", tile_size)
-
-        inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE).share_memory_()
-        scratch = torch.full_like(inputs, -17).share_memory_()
-        outputs = torch.zeros_like(inputs).share_memory_()
-        compiled = _build_local_async(f"gather_put_{source}_src").compile(
-            inputs,
-            scratch,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
-                save_kernels=test_config.save_kernels,
-                save_kernels_dir=(
-                    str(Path(test_config.save_kernels_dir) / f"gather-{source}-{tile_size}")
-                    if test_config.save_kernels_dir
-                    else None
-                ),
-                dump_passes=test_config.dump_passes,
-            ),
-        )
-        stress_rounds = int(os.environ.get("PYPTO_PUT_STRESS_ROUNDS", str(REPEATS)))
-        # Reuse the worker and registered domains so the stress loop exercises
-        # repeated transfers without reinitializing the two-card session.
-        run_config = RunConfig(platform=test_config.platform)
-        with compiled.prepare(run_config, persistent=True) as worker:
-            for round_index in range(stress_rounds):
-                inputs.add_(10000)
-                scratch.fill_(-17)
-                outputs.zero_()
-                worker(inputs, scratch, outputs, config=run_config)
-                torch.testing.assert_close(
-                    outputs,
-                    inputs.flip(0),
-                    rtol=0,
-                    atol=0,
-                    msg=lambda message: f"PUT stress round {round_index}/{stress_rounds}: {message}",
-                )
+        _check_gather_put_payloads(test_config, device_ids, source, f"gather-{source}-{tile_size}")
 
     def test_exchange_repeated(self, test_config, device_ids):
         """Repeated calls must each observe their own payload."""
@@ -2185,17 +2144,17 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     return host_orch
 
 
-@pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
-@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias"])
-def test_gather_put_payload_control(test_config, device_ids, pattern):
-    """Check peer payloads from read-only, aliased, and repeatedly read GM."""
+def _check_gather_put_payloads(
+    test_config, device_ids, source: str, artifact_name: str, *, pattern: str = "store"
+) -> None:
+    """Check every peer payload over successive submissions to one prepared worker."""
     if len(device_ids) < 2:
         pytest.skip("Gather PUT needs two devices")
     output_rows = 2 if pattern == "repeat" else 1
     inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE).share_memory_()
     scratch = torch.full_like(inputs, -17).share_memory_()
     outputs = torch.zeros((2, output_rows, SIZE), dtype=torch.float32).share_memory_()
-    compiled = _build_local_async("gather_put_plain_src", pattern).compile(
+    compiled = _build_local_async(f"gather_put_{source}_src", pattern).compile(
         inputs,
         scratch,
         outputs,
@@ -2204,7 +2163,7 @@ def test_gather_put_payload_control(test_config, device_ids, pattern):
             distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
             save_kernels=test_config.save_kernels,
             save_kernels_dir=(
-                str(Path(test_config.save_kernels_dir) / f"gather-{pattern}")
+                str(Path(test_config.save_kernels_dir) / artifact_name)
                 if test_config.save_kernels_dir
                 else None
             ),
@@ -2213,6 +2172,7 @@ def test_gather_put_payload_control(test_config, device_ids, pattern):
     )
     rounds = int(os.environ.get("PYPTO_PUT_STRESS_ROUNDS", str(REPEATS)))
     run_config = RunConfig(platform=test_config.platform)
+    # Keep the worker and registered domains alive across stress rounds.
     with compiled.prepare(run_config, persistent=True) as worker:
         for round_index in range(rounds):
             inputs.add_(10000)
@@ -2224,8 +2184,15 @@ def test_gather_put_payload_control(test_config, device_ids, pattern):
                 inputs.flip(0).expand_as(outputs),
                 rtol=0,
                 atol=0,
-                msg=lambda message: f"Gather PUT {pattern} round {round_index}/{rounds}: {message}",
+                msg=lambda message: f"{artifact_name} round {round_index}/{rounds}: {message}",
             )
+
+
+@pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
+@pytest.mark.parametrize("pattern", ["readonly", "repeat", "alias"])
+def test_gather_put_payload_control(test_config, device_ids, pattern):
+    """Check peer payloads from read-only, aliased, and repeatedly read GM."""
+    _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
