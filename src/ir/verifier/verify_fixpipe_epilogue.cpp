@@ -66,12 +66,10 @@ std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const
 
 namespace {
 
-/// Check per-column move storage and backend support for Acc-to-Mat extract and assemble epilogues.
+/// Checks the target's FIXPIPE capabilities for Acc-to-Mat moves and assembles.
 ///
-/// The epilogue only exists on the cube's Acc->Mat writeback (`pto.tinsert`,
-/// pto-isa `mte_l0c_l1`), so two things have to hold: the assemble must *be*
-/// that writeback, and the backend's fix-pipe must have a scale-bearing mode for
-/// this (source, target) dtype pair.
+/// The cube's Acc->Mat writeback (`pto.tmov` or `pto.tinsert`) requires
+/// a scale-bearing mode for the source and target dtype pair when scaled.
 ///
 /// **Why this is an error and not a perf hint.** For the Acc->GM half
 /// (`AccToGmStoreValid`) an illegal pair is at least caught downstream: ptoas
@@ -120,22 +118,26 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       }
       return;
     }
-    if (IsOp(call, "tile.move") && GetFixpipeScaleOperand(call) &&
-        backend_->GetMemSize(MemorySpace::Scaling) == 0) {
-      diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
-                                "tile.move with a FIXPIPE scale tile requires A5 Scaling memory",
-                                call->span_);
+    const bool move = IsOp(call, "tile.move");
+    if (!move && !IsOp(call, "tile.assemble")) return;
+    if (GetFixpipeScaleOperand(call)) {
+      if (handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+                                  call->op_->name_ + " with a FIXPIPE scale tile requires A5 Scaling memory",
+                                  call->span_);
+      }
+      return;  // The dtype pair was checked by the vector-scale deducer.
     }
-    if (!IsOp(call, "tile.assemble")) return;
-
-    const auto pre_quant = GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+    const bool has_scale =
+        GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() || GetFixpipeScalarOperand(call);
     const bool pre_relu = call->GetKwarg<bool>("pre_relu", false);
-    if (!pre_quant.has_value() && !pre_relu) return;
+    if (!has_scale && (!pre_relu || move)) return;
 
     const auto& args = call->args_;
-    if (args.size() <= kSourceArg) return;
-    auto target_type = args[kTargetArg] ? As<TileType>(args[kTargetArg]->GetType()) : nullptr;
-    auto source_type = args[kSourceArg] ? As<TileType>(args[kSourceArg]->GetType()) : nullptr;
+    const auto source_arg = move ? 0 : kSourceArg;
+    if (args.size() <= source_arg || !args[source_arg] || (!move && !args[kTargetArg])) return;
+    const auto target_type = move ? As<TileType>(call->GetType()) : As<TileType>(args[kTargetArg]->GetType());
+    const auto source_type = As<TileType>(args[source_arg]->GetType());
     if (!target_type || !source_type) return;
     // Unresolved spaces are not classifiable; InferTileMemorySpace owns that.
     if (!target_type->memory_space_.has_value() || !source_type->memory_space_.has_value()) return;
@@ -145,7 +147,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     if (!acc_to_mat) {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-          "tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but moves " +
+          call->op_->name_ + " carries a FIXPIPE epilogue (pre_quant / pre_relu) but moves " +
               MemorySpaceToString(*source_type->memory_space_) + " -> " +
               MemorySpaceToString(*target_type->memory_space_) + " (function '" + func_name_ +
               "'). The epilogue is part of the cube's Acc-to-Mat writeback and has no meaning on any "
@@ -162,7 +164,7 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     // same-dtype assemble is an MTE1 `pto.subview` + `pto.tmov` with no fix-pipe
     // in the path, so it can carry neither pre-op -- unlike the Acc -> GM store,
     // where every write is a fix-pipe drain and `pre_relu` alone is fine.
-    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, pre_quant.has_value())) {
+    if (!CubeMatWritebackUsesFixpipe(src_dtype, dst_dtype, has_scale)) {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
           "tile.assemble carries pre_relu but writes a '" + dst_dtype.ToString() + "' Mat tile from a '" +
@@ -175,17 +177,21 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       return;
     }
 
-    if (!pre_quant.has_value()) return;  // pre_relu alone rides the unscaled narrowing.
+    if (!has_scale) return;  // pre_relu alone rides the unscaled narrowing.
 
     const auto support = backend_->CheckOpSupport(call);
     if (support.status != backend::OpSupportStatus::Unsupported) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-        "a '" + src_dtype.ToString() + "' cube accumulator cannot be assembled into a '" +
-            dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
-            backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
-            "' backend (function '" + func_name_ + "'): " + support.reason,
+        "a '" + src_dtype.ToString() + "' cube accumulator cannot be " + (move ? "moved" : "assembled") +
+            " into a '" + dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
+            handler_->GetPtoTargetArch() + "' backend (function '" + func_name_ +
+            "'): the fix-pipe has no scale-bearing " + src_dtype.ToString() + " -> " + dst_dtype.ToString() +
+            " mode. Supported Mat targets from a '" + src_dtype.ToString() + "' accumulator here are " +
+            DescribeFixpipePreQuantTargets(*handler_, src_dtype, backend::BackendHandler::FixpipeDest::kMat) +
+            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move "
+            "that to Mat.",
         call->span_);
   }
 

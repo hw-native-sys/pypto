@@ -245,22 +245,90 @@ class TestAccToMatPreQuant:
         """PTOAS 0.65 emits the typed scaled ``TINSERT`` on both backends."""
         _run(_int_matmul_to_mat(pl.FP16, pre_relu=True), backend_type)
 
-    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-    @pytest.mark.parametrize("mat_dtype", [pl.BF16, pl.INT8, pl.INT16])
-    def test_unsupported_int32_targets_are_rejected(self, mat_dtype, backend_type):
-        with pytest.raises(pypto.Error, match="FixpipeEpilogueValid") as excinfo:
-            _run(_int_matmul_to_mat(mat_dtype), backend_type)
-        message = str(excinfo.value)
-        assert "cannot be assembled" in message, message
-        assert "Supported Mat targets from a 'int32' accumulator here are fp16" in message, message
+    @pytest.mark.parametrize("mat_dtype", [pl.FP16, pl.BF16])
+    def test_a5_supports_scaled_fp32_narrowing(self, mat_dtype):
+        _run(_float_matmul_to_mat(mat_dtype), BackendType.Ascend950)
+
+    def test_a5_supports_scaled_int32_to_bf16(self):
+        _run(_int_matmul_to_mat(pl.BF16), BackendType.Ascend950)
 
     @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-    def test_unsupported_fp32_source_is_rejected(self, backend_type):
+    def test_int16_target_requires_a_shift_count(self, backend_type):
         with pytest.raises(pypto.Error, match="FixpipeEpilogueValid") as excinfo:
-            _run(_float_matmul_to_mat(pl.FP16), backend_type)
-        message = str(excinfo.value)
-        assert "cannot be assembled" in message, message
-        assert "Supported Mat targets from a 'fp32' accumulator here are none" in message, message
+            _run(_int_matmul_to_mat(pl.INT16), backend_type)
+        assert "cannot be assembled" in str(excinfo.value)
+
+    @pytest.mark.parametrize("control", ["0.5", "scale", "word"])
+    def test_910_rejects_scaled_fp32_to_fp16_move_during_verification(self, control):
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[32, 32], pl.FP16], scale: pl.Scalar[pl.FP32],
+               word: pl.Scalar[pl.UINT64], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.move(panel, pl.Mem.Right)
+        acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), rhs)
+        converted = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant={control})
+        result = pl.tile.matmul(pl.tile.move(converted, pl.Mem.Left), rhs)
+        return pl.tile.store(result, [0, 0], out)
+""")
+        _run(program, BackendType.Ascend950)
+        with pytest.raises(pypto.Error, match="FixpipeEpilogueValid") as caught:
+            _run(program, BackendType.Ascend910)
+        assert "Supported Mat targets from a 'fp32' accumulator here are int8" in str(caught.value)
+
+    @pytest.mark.parametrize("mat_dtype", [pl.FP16, pl.BF16])
+    def test_910_rejects_unsupported_fp32_targets(self, mat_dtype):
+        with pytest.raises(pypto.Error, match="FixpipeEpilogueValid") as excinfo:
+            _run(_float_matmul_to_mat(mat_dtype))
+        assert "Supported Mat targets from a 'fp32' accumulator here are int8" in str(excinfo.value)
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("acc_dtype", [pl.INT32, pl.FP32])
+    def test_uint8_mat_target(self, backend_type, acc_dtype):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                target: pl.Tile[[32, 32], pl.UINT8, pl.Mem.Mat],
+                acc: pl.Tile[[32, 32], acc_dtype, pl.Mem.Acc],
+            ):
+                return pl.tile.assemble(target, acc, [0, 0], pre_quant=2.0)
+
+        backend.set_backend_type(backend_type)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.FixpipeEpilogueValid)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, Prog)
+        if backend_type == BackendType.Ascend910 and acc_dtype == pl.FP32:
+            assert len(diagnostics) == 1
+            assert "cannot be assembled" in diagnostics[0].message
+        else:
+            assert diagnostics == []
+
+    def test_910_rejects_a_channel_scale_on_assemble(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                target: pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat],
+                acc: pl.Tile[[32, 32], pl.INT32, pl.Mem.Acc],
+                scale: pl.Tile[[1, 32], pl.UINT64, pl.Mem.Scaling],
+            ):
+                return pl.tile.assemble(target, acc, [0, 0], pre_quant=scale)
+
+        backend.set_backend_type(BackendType.Ascend910)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.FixpipeEpilogueValid)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, Prog)
+        assert len(diagnostics) == 1
+        assert "tile.assemble with a FIXPIPE scale tile requires A5 Scaling memory" in diagnostics[0].message
+
+    def test_910_rejects_int32_to_bf16(self):
+        with pytest.raises(pypto.Error, match="FixpipeEpilogueValid"):
+            _run(_int_matmul_to_mat(pl.BF16))
 
     def test_pre_relu_alone_needs_a_converting_writeback(self):
         """Acc -> Mat has two lowerings and only one is the fix-pipe.

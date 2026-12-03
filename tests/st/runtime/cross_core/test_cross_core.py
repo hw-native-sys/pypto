@@ -1341,5 +1341,117 @@ def test_direct_tpush_to_aiv(case_run):
     case_run.assert_passed()
 
 
+@pl.jit.incore(level=pl.Level.AIC)
+def _write_quantized_peer_mailboxes(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+):
+    mailbox: pl.Tile[[32, 64], pl.FP16, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+        [32, 64], pl.FP16, target_memory=pl.Mem.Vec
+    )
+    left = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+    right = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+    whole = pl.tile.matmul(left, right)
+    scale = pl.tensor.read(coefficient, [0])
+    pl.tpush_to_aiv(whole, split=0, dst=mailbox, aiv_subblockid=0, pre_quant=scale, pre_relu=True)
+
+    # Two controls write the right-hand rectangles of lane 0 independently.
+    patch_left = pl.tile.load(a, [48, 0], [16, 64], target_memory=pl.Mem.Mat)
+    patch_right = pl.tile.load(b, [0, 64], [64, 32], target_memory=pl.Mem.Mat)
+    patch = pl.tile.matmul(patch_left, patch_right)
+    pl.tpush_to_aiv(
+        patch,
+        split=0,
+        dst=mailbox,
+        aiv_subblockid=0,
+        offset=[0, 32],
+        pre_quant=pl.const(0x3E000000, pl.UINT64),  # Binary32 encoding of 0.125
+    )
+    scalar_word = pl.tensor.read(words, [0, 0])
+    pl.tpush_to_aiv(
+        patch, split=0, dst=mailbox, aiv_subblockid=0, offset=[16, 32], pre_quant=scalar_word, pre_relu=True
+    )
+
+    # Lane 1 receives a source window whose first scale is word 32.
+    full_left = pl.tile.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+    full_right = pl.tile.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+    full = pl.tile.matmul(full_left, full_right)
+    factors = pl.tile.move(pl.tile.load(words, [0, 0], [1, 128], target_memory=pl.Mem.Mat), pl.Mem.Scaling)
+    pl.tpush_to_aiv(full, split=0, dst=mailbox, aiv_subblockid=1, src_offset=[16, 32], pre_quant=factors)
+    pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+    pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _read_quantized_peer_mailbox(out: pl.Out[pl.Tensor[[64, 64], pl.FP16]]):
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+    mailbox: pl.Tile[[32, 64], pl.FP16, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+        [32, 64], pl.FP16, target_memory=pl.Mem.Vec
+    )
+    pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
+    pl.tile.mark_remote_written(mailbox)
+    return pl.tile.store(mailbox, [pl.tile.get_subblock_idx() * 32, 0], out)
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _quantized_peer_group(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
+):
+    _write_quantized_peer_mailboxes(a, b, coefficient, words)
+    return _read_quantized_peer_mailbox(out)
+
+
+@pl.jit(auto_scope=False)
+def _quantized_peer_windows(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
+):
+    with pl.spmd(1):
+        out = _quantized_peer_group(a, b, coefficient, words, out)
+    return out
+
+
+def _quantized_peer_case():
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
+    b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
+    factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
+    coefficient = torch.tensor([0.5], dtype=torch.float32)
+    factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
+    words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    product = (a.int() @ b.int()).float()
+    lane0 = product[:32, :64].relu() * 0.5
+    lane0[:16, 32:] = product[48:, 64:96] * 0.125
+    lane0[16:, 32:] = product[48:, 64:96].relu() * -0.25
+    lane1 = product[16:48, 32:96] * factors[:, 32:96]
+    expected = torch.cat([lane0, lane1]).half()
+    return st.case(
+        _quantized_peer_windows,
+        a,
+        b,
+        coefficient,
+        words,
+        torch.zeros(64, 64, dtype=torch.float16),
+        golden=lambda _: expected,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5", reason="Selected-lane FIXPIPE writes target A5 peer UB")
+@st.cases(_quantized_peer_case())
+def test_quantized_direct_tpush_windows(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))

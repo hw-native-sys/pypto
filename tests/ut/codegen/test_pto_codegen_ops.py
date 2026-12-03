@@ -17,6 +17,7 @@ and verifies the generated orchestration code.
 
 import re
 import subprocess
+import textwrap
 import warnings
 
 import pypto
@@ -3800,6 +3801,7 @@ class TestFixpipeEpilogueCodegen:
                 gm: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
                 out_mat: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
                 out_window: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+                out_insert: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ):
                 fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
                 fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
@@ -3824,7 +3826,11 @@ class TestFixpipeEpilogueCodegen:
                 small_eye = pl.tile.extract(eye, 0, 0, [16, 16], target_memory=pl.Mem.Right)
                 result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), small_eye)
                 out_window = pl.tile.store(result, [0, 0], out_window)
-                return gm, out_mat, out_window
+                mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.assemble(mat, c, [0, 0], pre_quant=fp, pre_relu=True)
+                product = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+                out_insert = pl.tile.store(product, [0, 0], out_insert)
+                return gm, out_mat, out_window, out_insert
 
         return Prog
 
@@ -3856,6 +3862,7 @@ class TestFixpipeEpilogueCodegen:
         cpp = dst.read_text()
         assert "TSTORE_FP" in cpp
         assert "TEXTRACT_FP" in cpp
+        assert "TINSERT_FP" in cpp
         assert "TMOV_FP" in cpp
         assert "TileType::Scaling" in cpp
 
@@ -3881,7 +3888,17 @@ class TestFixpipeEpilogueCodegen:
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling", mlir), mlir
 
     @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
-    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type):
+    @pytest.mark.parametrize(
+        ("control", "word"),
+        [
+            ("1.0 / 1024", SCALE_WORD),
+            ("2", 0x40000000),
+            ("-2", 0xC0000000),
+            ("pl.const(0x3e800000, pl.INT64)", 0x3E800000),
+            ("pl.const(0x4000003e800001, pl.UINT64)", 0x4000003E800001),
+        ],
+    )
+    def test_acc_to_mat_assemble_emits_pre_quant_clause_and_relu_attr(self, backend_type, control, word):
         """An INT32 accumulator dequantized into an FP16 Mat scratch, then read by
         a second matmul — the whole chain stays on the cube.
 
@@ -3915,13 +3932,21 @@ class TestFixpipeEpilogueCodegen:
                 )
                 return pl.tile.store(y, [0, 0], out)
 
-        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        # Substitute the DSL spelling at the same real Acc writeback site so this
+        # checks parsing and reprinting of both Python literals and typed words.
+        source, count = re.subn(r"pre_quant=[^,)]+", f"pre_quant={control}", ir.python_print(Prog), count=1)
+        assert count == 1
+        program = pl.parse_program(source)
+        printed = ir.python_print(program)
+        if control.startswith("pl.const"):
+            assert "pre_quant=pl.const(" in printed
+        reparsed = pl.parse_program(printed)
+        ir.assert_structural_equal(program, reparsed)
+        mlir = self._generate_mlir_all_incore(reparsed, backend_type=backend_type)
         tinserts = [line for line in mlir.splitlines() if "pto.tinsert" in line]
         assert len(tinserts) == 1, f"one Acc->Mat writeback expected, got {len(tinserts)}:\n{mlir}"
         line = tinserts[0]
-        assert f"arith.constant {self.SCALE_WORD} : i64" in mlir, (
-            f"pre_quant=1/1024 must encode as the FP32 bit pattern {self.SCALE_WORD:#x}:\n{mlir}"
-        )
+        assert f"arith.constant {word} : i64" in mlir, mlir
         assert "index, index pre_quant %" in line and " : i64)" in line, (
             f"pre_quant belongs inside ins(...) after the type list:\n{line}"
         )
@@ -3933,6 +3958,224 @@ class TestFixpipeEpilogueCodegen:
         assert "loc=acc, dtype=i32" in line and "loc=mat, dtype=f16" in line, (
             f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
         )
+
+    def test_folded_fp32_assemble_operand_roundtrips(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)
+                scale: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
+                target = pl.tile.assemble(target, acc, [0, 0], pre_quant=scale)
+
+        folded = passes.simplify()(Program)
+        replayed = pl.parse_program(folded.as_python())
+        ir.assert_structural_equal(folded, replayed)
+
+    @pytest.mark.parametrize(
+        ("dtype", "packing"),
+        [("FP32", "arith.bitcast"), ("INT64", None), ("UINT64", "ui64 to i64")],
+    )
+    def test_assemble_runtime_scalar_control(self, dtype, packing):
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            f"    def kernel(self, control: pl.Scalar[pl.{dtype}]):\n"
+            "        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)\n"
+            "        mat = pl.tile.create([32, 32], pl.INT8, target_memory=pl.Mem.Mat)\n"
+            "        mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=control)\n"
+        )
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tinsert ins\(.*pre_quant %\w+ : i64", mlir)
+        if packing:
+            assert packing in mlir
+        else:
+            assert "pre_quant %arg0 : i64" in mlir
+        assert ("arith.ori" in mlir) == (dtype == "FP32")
+
+    @pytest.mark.parametrize(
+        ("width", "offset", "accepted"),
+        [
+            (65568, "65536", False),
+            (65568, "col", False),
+            (65568, "65504", True),
+            (65568, "pl.const(65504, pl.UINT64)", True),
+            (65568, "(col % 2048) * 32", True),
+            (65536, "col", True),
+        ],
+    )
+    def test_scaled_assemble_offset_fits_native_tinsert(self, width, offset, accepted):
+        # A single-row NZ Mat can fit in L1 even when its column coordinate
+        # exceeds uint16. Prior EmitC truncated 65536 to zero on the device.
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, a: pl.Tensor[[1, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
+               col: pl.Scalar[pl.INDEX]):
+        lhs = pl.tile.load(a, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(lhs, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
+        target: pl.Tile[[1, {width}], pl.INT8, pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)
+                        ] = pl.tile.create([1, {width}], pl.INT8, target_memory=pl.Mem.Mat)
+        target = pl.tile.assemble(target, acc, [0, {offset}], pre_quant=1.0)
+""")
+        if accepted:
+            assert "pto.tinsert" in self._generate_mlir_all_incore(
+                program, backend_type=BackendType.Ascend950
+            )
+        else:
+            with pytest.raises(ValueError, match="TINSERT offset 1 to fit uint16"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+
+    def test_scaled_assemble_rejects_an_unaligned_nz_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                target = pl.tile.create([32, 64], pl.INT8, target_memory=pl.Mem.Mat)
+                target = pl.tile.assemble(target, acc, [0, 1], pre_quant=1.0)
+
+        with pytest.raises(ValueError, match="column offset aligned to 32 elements"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    @pytest.mark.parametrize(
+        ("destination", "scale", "valid_rows", "valid_cols", "expected"),
+        [
+            ("INT8", "0.5", 32, 16, "live Acc valid columns.*multiple of 32"),
+            ("FP16", "fp", 32, 17, "live Acc valid columns.*multiple of 16"),
+            ("FP16", "0.5", 16, 32, "live shape.*physical Acc rows"),
+            ("FP16", "fp", 32, 16, None),
+        ],
+    )
+    def test_scaled_assemble_checks_live_acc_valid_shape(
+        self, destination, scale, valid_rows, valid_cols, expected
+    ):
+        # The discarded set_validshape result and the original Acc share the
+        # descriptor observed by TINSERT, even though their IR types differ.
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], scales: pl.Tensor[[1, 32], pl.UINT64]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        acc = pl.tile.matmul(left, pl.tile.move(panel, pl.Mem.Right))\n"
+            "        scale_mat = pl.tile.load(scales, [0, 0], [1, 32], target_memory=pl.Mem.Mat)\n"
+            "        fp = pl.tile.move(scale_mat, pl.Mem.Scaling)\n"
+            f"        pl.tile.set_validshape(acc, {valid_rows}, {valid_cols})\n"
+            f"        mat = pl.tile.create([32, 64], pl.{destination}, target_memory=pl.Mem.Mat)\n"
+            f"        mat = pl.tile.assemble(mat, acc, [0, 32], pre_quant={scale})\n"
+        )
+        if expected:
+            with pytest.raises(ValueError, match=expected):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.set_validshape" in mlir and re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
+
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "after_insert",
+            "restored",
+            "other_branch",
+            "zero_iterations",
+            "one_iteration",
+            "loop_local",
+            "loop_backedge",
+            "loop_local_stale",
+        ],
+    )
+    def test_scaled_assemble_uses_reaching_acc_shape(self, order):
+        make_acc = "acc = pl.tile.matmul(left, right)\n"
+        insert = (
+            "mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)\n"
+            "mat = pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)\n"
+            "result = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(mat, pl.Mem.Right))\n"
+            "out = pl.tile.store(result, [0, 0], out)\n"
+        )
+        narrow = "tail = pl.tile.set_validshape(acc, 16, 32)\nraw = pl.tile.store(tail, [0, 0], raw)\n"
+        restore = "pl.tile.set_validshape(acc, 32, 32)\n"
+        loop = "for _ in pl.range(2):\n"
+        body = {
+            "after_insert": make_acc + insert + narrow,
+            "restored": make_acc + narrow + restore + insert,
+            "other_branch": make_acc
+            + "if condition:\n"
+            + textwrap.indent(narrow, "    ")
+            + "else:\n"
+            + textwrap.indent(insert, "    "),
+            "zero_iterations": make_acc
+            + "for _ in pl.range(0):\n"
+            + textwrap.indent(narrow + insert, "    ")
+            + insert,
+            "one_iteration": make_acc + "for _ in pl.range(1):\n" + textwrap.indent(insert + narrow, "    "),
+            "loop_local": loop + textwrap.indent(make_acc + insert + narrow, "    "),
+            "loop_backedge": make_acc + loop + textwrap.indent(insert + narrow, "    "),
+            "loop_local_stale": loop + textwrap.indent(make_acc + narrow + insert, "    "),
+        }[order]
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], condition: pl.Scalar[pl.BOOL],\n"
+            "               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],\n"
+            "               raw: pl.Out[pl.Tensor[[32, 32], pl.INT32]]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        right = pl.tile.move(panel, pl.Mem.Right)\n" + textwrap.indent(body, "        ")
+        )
+        if order in ("loop_backedge", "loop_local_stale"):
+            with pytest.raises(ValueError, match="preserve the physical Acc rows"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+            assert "pto.tinsert" in mlir
+            if order != "zero_iterations":
+                assert "pto.set_validshape" in mlir
+
+    def test_scaled_assemble_rejects_growing_past_the_verified_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+                panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(panel, pl.Mem.Right))
+                prefix = pl.tile.set_validshape(acc, 32, 16)
+                pl.tile.set_validshape(acc, 32, 32)
+                mat = pl.tile.create([32, 64], pl.FP16, target_memory=pl.Mem.Mat)
+                mat = pl.tile.assemble(mat, prefix, [0, 16], pre_quant=0.5)
+
+        with pytest.raises(ValueError, match="fit the verified insertion window"):
+            self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
+    def test_scaled_assemble_separate_destination_requires_full_live_acc(self):
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIC)
+            def kernel(self):
+                acc: pl.Tile[[32, 32], pl.INT32, pl.MemRef("acc", 0, 4096), pl.Mem.Acc] = pl.tile.create(
+                    [32, 32], pl.INT32, target_memory=pl.Mem.Acc
+                )
+                mat: pl.Tile[[32, 32], pl.FP16, pl.MemRef("first", 0, 2048), pl.Mem.Mat] = pl.tile.create(
+                    [32, 32], pl.FP16, target_memory=pl.Mem.Mat
+                )
+                pl.tile.set_validshape(acc, 32, 16)
+                _result: pl.Tile[[32, 32], pl.FP16, pl.MemRef("second", 0, 2048), pl.Mem.Mat] = (
+                    pl.tile.assemble(mat, acc, [0, 0], pre_quant=0.5)
+                )
+
+        with pytest.raises(ValueError, match="requires a full-width Acc"):
+            codegen.PTOCodegen().generate(Prog)
 
     def test_acc_to_gm_store_emits_pre_quant_operand_and_relu_attr(self):
         """The same epilogue on the direct-to-GM path, where the packed scale is a
@@ -4031,6 +4274,122 @@ class TestFixpipeEpilogueCodegen:
         mlir = self._generate_mlir_all_incore(Prog)
         assert "pre_quant" not in mlir, f"an epilogue-free kernel must emit no pre_quant:\n{mlir}"
         assert "relu_pre_mode" not in mlir, f"an epilogue-free kernel must emit no relu:\n{mlir}"
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("use_move", [False, True])
+    def test_acc_to_mat_emits_pre_quant_and_relu(self, backend_type, use_move):
+        """An INT32 accumulator dequantized into an FP16 Mat scratch, then read by
+        a second matmul — the whole chain stays on the cube.
+
+        PTOAS 0.65 fixes the scaled ``TINSERT`` overload ambiguity, so this runs
+        with verification enabled on both A2/A3 and A5. The assertions also pin
+        the ``.pto`` spelling consumed by that corrected toolchain.
+        """
+
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                k: pl.Tensor[[128, 64], pl.INT8],
+                q: pl.Tensor[[128, 64], pl.INT8],
+                w: pl.Tensor[[128, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[128, 32], pl.FP32]],
+            ) -> pl.Tensor[[128, 32], pl.FP32]:
+                k_mat = pl.tile.load(k, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+                q_mat = pl.tile.load(q, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(
+                    pl.tile.move(k_mat, target_memory=pl.Mem.Left),
+                    pl.tile.move(pl.tile.transpose_view(q_mat), target_memory=pl.Mem.Right),
+                )
+                if use_move:
+                    s_mat = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=1.0 / 1024, pre_relu=True)
+                else:
+                    s_mat = pl.tile.create([128, 128], pl.FP16, target_memory=pl.Mem.Mat)
+                    s_mat = pl.tile.assemble(s_mat, acc, [0, 0], pre_quant=1.0 / 1024, pre_relu=True)
+                w_mat = pl.tile.load(w, [0, 0], [128, 32], target_memory=pl.Mem.Mat)
+                y = pl.tile.matmul(
+                    pl.tile.move(s_mat, target_memory=pl.Mem.Left),
+                    pl.tile.move(w_mat, target_memory=pl.Mem.Right),
+                )
+                return pl.tile.store(y, [0, 0], out)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
+        assert f"arith.constant {self.SCALE_WORD} : i64" in mlir
+        mnemonic = '"pto.tmov"' if use_move else "pto.tinsert"
+        [line] = [line for line in mlir.splitlines() if mnemonic in line]
+        if use_move:
+            assert "operandSegmentSizes = array<i32: 1, 1, 0, 1>" in line
+            assert ", i64) -> ()" in line
+        else:
+            assert "index, index pre_quant %" in line and " : i64)" in line
+        assert "reluPreMode = #pto<relu_pre_mode normal_relu>" in line
+        assert "loc=acc, dtype=i32" in line and "loc=mat, dtype=f16" in line, (
+            f"this writeback is the i32 -> f16 dequant (DEQF16):\n{line}"
+        )
+
+    @pytest.mark.parametrize("scale", ["0.5", "fp"])
+    @pytest.mark.parametrize(
+        "order",
+        [
+            "stale",
+            "restored",
+            "after_move",
+            "loop_backedge",
+            "loop_local",
+            "loop_local_stale",
+            "separate_arms",
+            "loop_restored",
+            "loop_conditional_restore",
+            "one_iteration",
+            "branch_restored",
+        ],
+    )
+    def test_scaled_move_uses_live_acc_shape(self, scale, order):
+        move = (
+            f"mat = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant={scale})\n"
+            "left_mat = pl.tile.move(mat, pl.Mem.Left)\n"
+            "result = pl.tile.matmul(left_mat, pl.tile.move(mat, pl.Mem.Right))\n"
+            "out = pl.tile.store(result, [0, 0], out)\n"
+        )
+        narrow = "pl.tile.set_validshape(acc, 32, 16)\n"
+        restore = "pl.tile.set_validshape(acc, 32, 32)\n"
+        make_acc = "acc = pl.tile.matmul(left, pl.tile.move(panel, pl.Mem.Right))\n"
+        body = {
+            "stale": narrow + move,
+            "restored": narrow + restore + move,
+            "after_move": move + narrow,
+            "separate_arms": "if condition:\n"
+            + textwrap.indent(narrow, "    ")
+            + "else:\n"
+            + textwrap.indent(move, "    "),
+            "loop_backedge": "for _ in pl.range(2):\n" + textwrap.indent(move + narrow, "    "),
+            "loop_local": "for _ in pl.range(2):\n" + textwrap.indent(make_acc + move + narrow, "    "),
+            "loop_local_stale": "for _ in pl.range(2):\n" + textwrap.indent(make_acc + narrow + move, "    "),
+            "loop_restored": "for _ in pl.range(2):\n" + textwrap.indent(move + narrow + restore, "    "),
+            "loop_conditional_restore": "for _ in pl.range(2):\n"
+            + textwrap.indent(move + narrow + "if condition:\n" + textwrap.indent(restore, "    "), "    "),
+            "one_iteration": "for _ in pl.range(1):\n" + textwrap.indent(move + narrow, "    "),
+            "branch_restored": "if condition:\n" + textwrap.indent(narrow + restore, "    ") + move,
+        }[order]
+        if order not in ("loop_local", "loop_local_stale"):
+            body = make_acc + body
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Prog:\n"
+            "    @pl.function(type=pl.FunctionType.AIC)\n"
+            "    def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], words: pl.Tensor[[1, 32], pl.UINT64],\n"
+            "               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]], condition: pl.Scalar[pl.BOOL]):\n"
+            "        panel = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)\n"
+            "        left = pl.tile.move(panel, pl.Mem.Left)\n"
+            "        params = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)\n"
+            "        fp = pl.tile.move(params, pl.Mem.Scaling)\n" + textwrap.indent(body, "        ")
+        )
+        if order in ("stale", "loop_backedge", "loop_conditional_restore", "loop_local_stale"):
+            with pytest.raises(ValueError, match="live Acc valid shape"):
+                self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        else:
+            assert "pto.tmov" in self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
 
 
 class TestSetValidShapeCodegen:

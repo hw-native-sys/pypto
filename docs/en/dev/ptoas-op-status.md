@@ -275,13 +275,13 @@ output elements outside the valid rectangle.
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | tensor flat-element Vec interface via `pl.gather(src, index=idx)` when src remains in GM; canonical tile Vec/Mat overloads with row/elem coalesce; expanded Vec/Mat matrix pending |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ❌ | ❌ | ✅ | — | emitted by `tile.assemble` / automatic matmul lowering |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` and automatic matmul lowering emit TINSERT. Acc-to-Mat windows on A2/A3 and A5 accept a numeric scale, runtime FP32 multiplier or INT64/UINT64 control word. |
 | pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | Includes A5 `tile.extract_into` with an explicit dense L0 destination (CPU codegen/BiSheng validation) |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | emits `pto.tfillpad`; PTOAS planning preserves the destination pad/full validity with a `pto.treshape` alias; allocation-backed results retain runtime validity updates |
 | pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
-| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
+| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | On A5, `tile.assemble(..., pre_quant=controls)` emits the `fp` operand of `pto.tinsert` for packed per-column controls in `Mem.Scaling`. Device ST checks ReLU, a nonzero row offset and preservation outside the valid window. |
 | **Sorting (2)** |  |  |  |  |  |  |  |  |
 | pto.tsort32 | TSORT32 | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tmrgsort | TMRGSORT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -318,7 +318,7 @@ output elements outside the valid rectangle.
 | pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

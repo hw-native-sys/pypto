@@ -962,7 +962,7 @@ def set_quant_scalar(scale: Expr, *, id: int = 0, span: Span | None = None) -> C
 
 
 def set_quant_vector(controls: Expr, *, id: int = 0, span: Span | None = None) -> Call:
-    """Set packed INT64/UINT64 Scaling controls for the specified ``deqf16_vec`` pipe."""
+    """Set packed INT64/UINT64 Scaling controls for the specified per-column FIXPIPE pipe."""
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call("system.set_quant_vector", [controls], {"id": id}, actual_span)
 

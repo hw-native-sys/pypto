@@ -459,6 +459,31 @@ def test_vector_fixpipe_rejected_by_torch_codegen(op):
         torch_codegen(func)
 
 
+@pytest.mark.parametrize("control", ["zero", "relu", "fp32", "int64", "uint64", "per_channel"])
+def test_assemble_fixpipe_epilogues_are_rejected_by_torch_codegen(control):
+    acc_type = DataType.FP32 if control == "relu" else DataType.INT32
+    acc = ir.Var("acc", ir.TileType([16, 32], acc_type, memory_space=ir.MemorySpace.Acc), _span())
+    mat = ir.Var("mat", ir.TileType([16, 32], DataType.FP16, memory_space=ir.MemorySpace.Mat), _span())
+    params = [mat, acc]
+    if control in ("zero", "relu"):
+        call = ir.op.tile.assemble(
+            mat, acc, [0, 0], pre_quant=0.0 if control == "zero" else None, pre_relu=control == "relu"
+        )
+    else:
+        if control == "per_channel":
+            param_type = ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling)
+        else:
+            param_type = ir.ScalarType(
+                {"fp32": DataType.FP32, "int64": DataType.INT64, "uint64": DataType.UINT64}[control]
+            )
+        scale = ir.Var("scale", param_type, _span())
+        params.append(scale)
+        call = ir.op.tile.assemble(mat, acc, [0, 0], pre_quant=scale)
+    func = _simple_function("scaled_insert", params, ir.EvalStmt(call, _span()))
+    with pytest.raises(ValueError, match="does not implement FIXPIPE epilogues for tile.assemble"):
+        torch_codegen(func)
+
+
 def test_tile_transpose_view():
     """tile.transpose_view should emit .mT (matrix transpose of the trailing dims)."""
     src = _tile_var("src", [64, 32])
@@ -2001,14 +2026,15 @@ def test_tile_extract_scaled_reference(runtime):
     torch.testing.assert_close(namespace["f"](values, *([-0.5] if runtime else [])), expected)
 
 
-def test_tile_assemble_writes_source():
+@pytest.mark.parametrize("kwargs", [{}, {"pre_relu": False}])
+def test_tile_assemble_writes_source(kwargs):
     """tile.assemble should write source into target at offset."""
     target = _tile_var("target", [8, 8])
     source = _tile_var("source", [4, 4])
     offset = _make_tuple(_int(2), _int(2))
     result = _tile_var("result", [8, 8])
 
-    call = _op_call("tile.assemble", [target, source, offset])
+    call = _op_call("tile.assemble", [target, source, offset], kwargs)
     assign = ir.AssignStmt(result, call, _span())
     ret = ir.ReturnStmt([result], _span())
     body = ir.SeqStmts([assign, ret], _span())

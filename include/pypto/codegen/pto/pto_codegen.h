@@ -421,9 +421,11 @@ class PTOCodegen : public CodegenBase {
    * PTOAS frontend tpop accepts optional `(valid_row, valid_col)` operands only
    * when the result tile type carries dynamic valid shape (`v_row=?, v_col=?`).
    * Returns empty strings when the current result does not require dynamic
-   * valid_shape operands.
+   * valid_shape operands. Set include_full_extent to initialize a mutable
+   * logical descriptor even when the pop transports its full physical box.
    */
-  std::pair<std::string, std::string> GetCurrentResultTpopValidShapeOperands();
+  std::pair<std::string, std::string> GetCurrentResultTpopValidShapeOperands(
+      bool include_full_extent = false);
 
   /**
    * @brief Get the TileType of the current assignment result, if any.
@@ -583,11 +585,22 @@ class PTOCodegen : public CodegenBase {
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);
   bool IsMutableTileName(const std::string& ssa_name) const;
-  /// Require all live valid-column updates of this BF16 NZ insert source to
-  /// remain multiples of 16. Checked after the whole function is emitted so
-  /// aliases, branches, and loop backedges cannot evade the requirement.
+  /// NZ Vec inserts only require a column block. Scaled Acc inserts also write
+  /// the physical rows and must stay inside the verified insertion/scale window.
+  struct NZInsertShape {
+    ir::Span span;
+    int64_t column_block;
+    ir::ExprPtr physical_rows;
+    int64_t verified_width;
+    bool requires_full_width;
+  };
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
-  void RecordTileValidColumnUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_cols);
+  void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
+  void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
+                                  const ir::ExprPtr& cols);
+  /// The native scaled move reads the live Acc descriptor. Its result's valid
+  /// shape must agree with every descriptor update that can reach the move.
+  void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
@@ -860,6 +873,9 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] std::string GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask);
 
+  void RecordC2VByteQuantPipe(int pipe_id) { fs_.c2v_byte_quant_pipes.insert(pipe_id); }
+  [[nodiscard]] bool IsC2VByteQuantPipe(int pipe_id) const { return fs_.c2v_byte_quant_pipes.count(pipe_id); }
+
   /// Emitter-only, function-local contract from an explicit pipe initializer.
   /// NoConvert in PTOAS also accepts INT32; retain the declared dtype so a pop
   /// cannot silently disagree with the Python API's c2v_dtype.
@@ -1025,6 +1041,11 @@ class PTOCodegen : public CodegenBase {
    * @brief Generate PTO-ISA MLIR for a single function
    */
   void GenerateFunction(const ir::FunctionPtr& func);
+  void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
+  [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
+                                                                    size_t position) const;
+  void ValidateFixpipeMoveShapes() const;
+  void ValidateFixpipeInsertShapes() const;
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
   // path never enters Tile/MemRef allocation or handle discovery.
@@ -1282,6 +1303,28 @@ class PTOCodegen : public CodegenBase {
     /// whereas independently initialized views of the same storage do not.
     std::map<std::string, ir::Span> nz_insert_sources;
     std::set<std::string> unaligned_valid_column_updates;
+    // Node zero is function entry. Writes name the emitted descriptor. Empty
+    // names are joins with predecessors from both branches or a loop backedge.
+    struct ShapeNode {
+      std::string descriptor;
+      std::vector<ir::ExprPtr> shape;
+      std::vector<size_t> predecessors;
+    };
+    struct ScaledMoveShape {
+      std::string descriptor;
+      std::vector<ir::ExprPtr> expected;
+      ir::Span span;
+      size_t position;
+    };
+    struct ScaledInsertShape {
+      std::string descriptor;
+      NZInsertShape requirement;
+      size_t position;
+    };
+    std::vector<ShapeNode> shape_nodes{ShapeNode{}};
+    size_t shape_position = 0;
+    std::vector<ScaledMoveShape> scaled_move_shapes;
+    std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
     struct C2VView {
@@ -1364,6 +1407,7 @@ class PTOCodegen : public CodegenBase {
     DataType gm_slot_buffer_dtype = DataType::FP32;
     std::map<std::pair<int, int>, std::string> gm_slot_buffer_region_by_pipe;
     std::map<int, DataType> c2v_payload_dtypes;
+    std::set<int> c2v_byte_quant_pipes;
 
     /// SSA name of the synthetic runtime-owned SDMA workspace pointer param.
     /// Empty when the current function does not use prefetch.make_context.
@@ -1436,6 +1480,10 @@ class PTOCodegen : public CodegenBase {
       mutable_tile_names.clear();
       nz_insert_sources.clear();
       unaligned_valid_column_updates.clear();
+      shape_nodes.assign(1, ShapeNode{});
+      shape_position = 0;
+      scaled_move_shapes.clear();
+      scaled_insert_shapes.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
       vec_reservations.clear();
@@ -1478,6 +1526,7 @@ class PTOCodegen : public CodegenBase {
       gm_slot_buffer_dtype = DataType::FP32;
       gm_slot_buffer_region_by_pipe.clear();
       c2v_payload_dtypes.clear();
+      c2v_byte_quant_pipes.clear();
 
       sdma_workspace_arg_ssa.clear();
       l2_cache_offset_arg.clear();

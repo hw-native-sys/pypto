@@ -7035,18 +7035,20 @@ class TestTileAssembleOp:
         with pytest.raises(ValueError, match="same dtype"):
             tile.assemble(target_var, source_var, [0, 0], pre_relu=True)
 
-    def test_runtime_scale_is_rejected_with_a_reason(self):
-        """The fix-pipe reads its scale from a configuration register written at
-        assembly time, so a runtime scalar genuinely cannot be encoded. Saying so
-        here beats letting it reach codegen as an un-castable kwarg."""
+    @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT64, DataType.UINT64, DataType.FP16])
+    def test_runtime_assemble_control(self, dtype):
+        """Runtime multipliers and register words are SSA operands."""
         span = ir.Span.unknown()
         dim = ir.ConstInt(128, DataType.INT32, span)
         target_var = ir.Var("target", ir.TileType([dim, dim], DataType.FP16), span)
         source_var = ir.Var("source", ir.TileType([dim, dim], DataType.INT32), span)
-        runtime_scale = ir.Var("scale", ir.ScalarType(DataType.FP32), span)
-
-        with pytest.raises(TypeError, match="compile-time constant scale"):
-            tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        runtime_scale = ir.Var("scale", ir.ScalarType(dtype), span)
+        if dtype == DataType.FP16:
+            with pytest.raises(TypeError, match="FP32 multiplier"):
+                tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+        else:
+            call = tile.assemble(target_var, source_var, [0, 0], pre_quant=runtime_scale)
+            assert call.args[3] is runtime_scale and "pre_quant" not in dict(call.kwargs)
 
 
 class TestTileExtractOp:
@@ -10078,6 +10080,27 @@ def test_move_to_fixpipe_scaling_requires_one_aligned_i64_row():
             ir.op.tile.move(src, ir.MemorySpace.Scaling)
 
 
+def test_fixpipe_assemble_requires_an_aligned_window_and_scale_coverage():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
+    mat = ir.Var("mat", ir.TileType([32, 64], DataType.FP16, memory_space=ir.MemorySpace.Mat), span)
+    scale = ir.Var("scale", ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    short = ir.Var("short", ir.TileType([1, 16], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
+    result = ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=scale)
+    assert result.args[-1] is scale
+    # A dynamic column offset carries the same alignment precondition as a
+    # scalar-scaled insert.
+    column = ir.Var("column", ir.ScalarType(DataType.INDEX), span)
+    assert ir.op.tile.assemble(mat, acc, [0, column], pre_quant=scale).args[-1] is scale
+    narrow = ir.op.tile.set_validshape(acc, 32, 15)
+    with pytest.raises(ValueError, match="valid width aligned to 16"):
+        ir.op.tile.assemble(mat, narrow, [0, 16], pre_quant=scale)
+    with pytest.raises(ValueError, match="column offset aligned to 16"):
+        ir.op.tile.assemble(mat, acc, [0, 1], pre_quant=scale)
+    with pytest.raises(ValueError, match="valid scale word"):
+        ir.op.tile.assemble(mat, acc, [0, 16], pre_quant=short)
+
+
 def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
     acc = ir.Var(
         "acc",
@@ -10100,8 +10123,11 @@ def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
         ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP32, pre_quant=scale)
     with pytest.raises((TypeError, ValueError), match="target_memory=Mat"):
         ir.op.tile.move(acc, ir.MemorySpace.Vec, dtype=DataType.FP16, pre_quant=scale)
-    with pytest.raises((TypeError, ValueError), match="requires a FIXPIPE scale tile"):
+    with pytest.raises((TypeError, ValueError), match="requires a FIXPIPE scale"):
         ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16)
+    bad_scalar = ir.Var("bad_scalar", ir.ScalarType(DataType.INT32), ir.Span.unknown())
+    with pytest.raises((TypeError, ValueError), match="FP32 multiplier"):
+        ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=bad_scalar)
     out = ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale)
     assert isinstance(out.type, ir.TileType)
     assert out.type.dtype == DataType.FP16

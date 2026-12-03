@@ -1260,6 +1260,108 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     });
   }
 
+  // tile.move → pto.tmov.
+  //
+  // tile.move is registered not_inplace_safe(), so the PyPTO and DSA-RP
+  // planners must assign distinct source and destination addresses. Validate
+  // that invariant here as well: explicit MemRef bindings and hand-built IR can
+  // bypass planner-created no-alias constraints, and TMOV does not support an
+  // in-place same-address instruction.
+  reg("tile.move", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+    auto& codegen = AsPto(codegen_base);
+    if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
+      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+      codegen.RequireFixpipeMoveShape(op->args_[0], op->span_);
+      const auto dst = codegen.GetCurrentResultTileType();
+      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
+          << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
+      const auto& acc = op->args_[0];
+      // The scaled TMOV overload types each input individually in PTO assembly.
+      std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
+                         codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) + " : " +
+                         codegen.GetExprTypeAnnotation(scale) + ") outs(" + codegen.GetCurrentResultTarget() +
+                         " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
+      if (op->GetKwarg<bool>("pre_relu", false)) line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+      codegen.Emit(line);
+      return std::string("");
+    }
+    const auto scalar_operand = ir::GetFixpipeScalarOperand(op);
+    const auto constant_scale = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
+    if (constant_scale || scalar_operand) {
+      const auto& src = op->args_[0];
+      const auto acc = As<ir::TileType>(src->GetType());
+      const auto dst = codegen.GetCurrentResultTileType();
+      const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
+      const auto expected = entry.GetDeduceType()(op->args_, op->kwargs_);
+      codegen.RequireFixpipeMoveShape(src, op->span_);
+      CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
+          << "tile.move with a scalar FIXPIPE scale requires the deduced NZ Mat destination";
+      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_,
+                                                                      BackendHandler::FixpipeDest::kMat),
+                 op->span_)
+          << "tile.move has no scalar FIXPIPE mode for " << acc->dtype_.ToString() << " -> "
+          << dst->dtype_.ToString() << " on " << codegen.GetBackendHandler()->GetPtoTargetArch();
+      const auto word =
+          pto_ops_detail::EmitFixpipeScalarWord(codegen, dst->dtype_, constant_scale, scalar_operand);
+      // The v0.79 custom TMOV parser treats the optional third operand as a tile.
+      // Generic MLIR selects the scalar operand segment explicitly.
+      const char* relu = op->GetKwarg<bool>("pre_relu", false) ? "normal_relu" : "no_relu";
+      codegen.Emit("\"pto.tmov\"(" + codegen.GetExprAsCode(src) + ", " + codegen.GetCurrentResultTarget() +
+                   ", " + word +
+                   ") <{operandSegmentSizes = array<i32: 1, 1, 0, 1>, reluPreMode = "
+                   "#pto<relu_pre_mode " +
+                   relu + ">}> : (" + codegen.GetExprTypeAnnotation(src) + ", " +
+                   codegen.GetCurrentResultTileBufTypeString() + ", i64) -> ()");
+      return std::string("");
+    }
+    INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
+        << "tile.move expects a tile and an optional FIXPIPE scale tile";
+    CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
+        << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
+
+    // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
+    // and the reuse-packer's not_inplace_safe gate are both skipped). A
+    // redundant loop-carry write-back that YieldFixupMutator inserts collapses
+    // onto a single tile_buf handle, and PTO codegen re-points the producer at
+    // the phi handle (#1956/#1985). Elide only that exact case — src and dst
+    // denote one handle — so we never emit an illegal same-handle pto.tmov.
+    if (!codegen.EmitTileAddr()) {
+      std::string src_ssa = codegen.GetExprAsCode(op->args_[0]);
+      if (!src_ssa.empty() && src_ssa == codegen.GetCurrentResultTarget()) {
+        return std::string("");  // no-op: one handle, the op already wrote in place
+      }
+      codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
+      return std::string("");
+    }
+
+    const auto src_var = AsVarLike(op->args_[0]);
+    const auto dst_var = codegen.GetCurrentResultVar();
+    if (src_var && dst_var) {
+      const auto src_tile = As<ir::TileType>(src_var->GetType());
+      const auto dst_tile = As<ir::TileType>(dst_var->GetType());
+      if (src_tile && dst_tile && src_tile->memref_.has_value() && dst_tile->memref_.has_value()) {
+        const auto src_space = src_tile->GetMemorySpace();
+        const auto dst_space = dst_tile->GetMemorySpace();
+        if (src_space.has_value() && dst_space.has_value() && *src_space == *dst_space) {
+          const ir::MemRefPtr& src_memref = *src_tile->memref_;
+          const ir::MemRefPtr& dst_memref = *dst_tile->memref_;
+          if (src_memref && dst_memref && src_memref->byte_offset_ && dst_memref->byte_offset_ &&
+              ir::AreExprsEqual(src_memref->byte_offset_, dst_memref->byte_offset_)) {
+            const auto const_offset = As<ir::ConstInt>(src_memref->byte_offset_);
+            const std::string address = const_offset ? "byte offset " + std::to_string(const_offset->value_)
+                                                     : "the same symbolic byte offset";
+            CHECK_SPAN(false, op->span_)
+                << "tile.move requires distinct source and destination addresses in "
+                << ir::MemorySpaceToString(*src_space) << ", but both resolve to " << address;
+          }
+        }
+      }
+    }
+
+    codegen.Emit("pto.tmov " + GenerateInsOutsClause(op, codegen));
+    return std::string("");
+  });
+
   reg("tile.quant", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 2 || op->args_.size() == 3, op->span_)

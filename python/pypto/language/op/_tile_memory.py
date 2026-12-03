@@ -325,8 +325,8 @@ def assemble(
     source: Tile,
     offset: Sequence[IntLike],
     *,
-    pre_quant: float | None = None,
-    pre_relu: bool = False,
+    pre_quant: float | Scalar | Tile | Expr | None = None,
+    pre_relu: bool | Expr = False,
 ) -> Tile:
     """Write source tile data into target tile at specified offset.
 
@@ -343,13 +343,21 @@ def assemble(
             on-chip. ``None`` (default) emits no scale; ``1.0`` is a real
             identity scale and still selects the quantizing form.
 
-            **Currently rejected on every backend** (PTOAS#1570). ptoas assembles the scale
-            onto ``pto.tinsert`` but emits a pto-isa call that binds it to the
-            row index instead, silently dropping it, so PyPTO refuses the whole
-            destination rather than emit a kernel that computes the wrong thing.
-            Use the Acc -> GM form — ``tile.store(acc, ..., pre_quant=s)``, which
-            is device-verified — or scale in the vector unit. ``pre_relu`` alone
-            is unaffected here.
+            On Ascend910, FP32 accumulators can write INT8. INT32 accumulators
+            can write INT8, UINT8, or FP16. On Ascend950, FP32 accumulators can
+            also write UINT8, FP16, BF16, HF8, or FP8E4M3FN, and INT32
+            accumulators can also write BF16. Use a noncompact 512-byte NZ Mat
+            target and fully valid Acc rows. The valid source width and destination
+            column offset must span whole 32-byte blocks of the destination dtype.
+            Both coordinates must fit uint16. For a large Mat whose legal insertion
+            windows can exceed 65535, the compiler must prove the offset bound.
+
+            An FP32 scalar supplies a runtime multiplier. An INT64 or UINT64
+            scalar supplies the packed FIXPIPE word, including its sign flag.
+            An A5 Acc tile can take packed INT64/UINT64 per-column
+            controls in ``Mem.Scaling``. Channel zero applies to the first
+            source column at the insertion offset. The destination is an NZ Mat
+            tile and its column offset must start on a 32-byte channel block.
         pre_relu: Apply ReLU in the same writeback. It runs on the *accumulator*,
             **before** ``pre_quant`` — pto-isa spells it ``ReluPreMode`` — with
             the destination clamp last, so the pair reproduces
@@ -369,7 +377,7 @@ def assemble(
         target.unwrap(),
         source.unwrap(),
         _normalize_intlike(offset),
-        pre_quant=pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
         pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)
@@ -531,7 +539,7 @@ def move(
     slayout: TileLayout | None = None,
     *,
     dtype: DataType | None = None,
-    pre_quant: Tile | None = None,
+    pre_quant: float | Scalar | Tile | None = None,
     pre_relu: bool = False,
 ) -> Tile:
     """Move tile between memory levels.
@@ -544,24 +552,21 @@ def move(
             N is a positive multiple of 16. Both layouts are unboxed row-major with packed strides.
         blayout: Optional block layout for the destination tile
         slayout: Optional scatter layout for the destination tile
-        dtype: Destination element type for A5 per-column Acc-to-Mat writeback.
-        pre_quant: Packed INT64/UINT64 scale tile in ``pl.Mem.Scaling``. One
-            parameter word per column controls conversion to the NZ Mat result.
-        pre_relu: Apply ReLU to the accumulator before per-column conversion.
+        dtype: Destination element type for scaled Acc-to-Mat writeback.
+        pre_quant: Numeric scale, runtime FP32 scale, or raw INT64/UINT64 control word.
+            An A5 Scaling tile supplies packed per-column words. The destination uses the NZ Mat layout.
+        pre_relu: Apply ReLU to the accumulator before scaling.
 
     Returns:
         Tile wrapping the move operation
     """
-    # DSL calls are validated at runtime as well as by the Python type checker.
-    if pre_quant is not None and not isinstance(pre_quant, Tile):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
     call_expr = _ir_ops.move(
         tile.unwrap(),
         target_memory,
         blayout=blayout,
         slayout=slayout,
         dtype=dtype,
-        pre_quant=None if pre_quant is None else pre_quant.unwrap(),
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
         pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)

@@ -370,7 +370,15 @@ void CheckMatmulTf32Mode(const std::vector<std::pair<std::string, std::any>>& kw
  */
 bool CubeWritebackSupportsDataType(DataType accumulator, DataType out);
 
-/// Return the packed scale operand of a vector FIXPIPE store/move/extract. An ND
+/// Check the shared A5 vector-scaled Acc-to-Mat descriptor and FBUF capacity.
+void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                                 const Span& span, const std::string& op_name);
+
+/// Check the native A5 per-column control buffer geometry.
+void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const std::string& op_name);
+bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm);
+
+/// Return the packed scale operand of a vector FIXPIPE writeback. An ND
 /// partition tuple occupies the same store slot and is not a scale.
 [[nodiscard]] ExprPtr GetFixpipeScaleOperand(const CallPtr& call);
 

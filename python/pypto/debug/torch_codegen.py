@@ -71,6 +71,15 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | No
     if len(args) == 5 and op_name == "tile.extract" and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
             raise ValueError("torch_codegen does not implement packed FIXPIPE control words for tile.extract")
+    if op_name == "tile.assemble":
+        kwargs = dict(op.kwargs or ())
+        if len(args) == 4 or "pre_quant" in kwargs or kwargs.get("pre_relu", False):
+            raise ValueError("torch_codegen does not implement FIXPIPE epilogues for tile.assemble")
+    if op_name == _ir.get_op("tile.move").name and (
+        (op.kwargs and "pre_quant" in dict(op.kwargs))
+        or (len(args) == 2 and isinstance(args[1].type, _ir.ScalarType))
+    ):
+        raise ValueError("torch_codegen does not implement scalar FIXPIPE conversion for tile.move")
     # A vector FIXPIPE epilogue uses packed control words. Ordinary move
     # and store handlers would silently discard the per-channel conversion.
     if (
