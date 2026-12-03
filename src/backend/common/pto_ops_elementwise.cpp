@@ -1383,8 +1383,10 @@ void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::stri
           INTERNAL_CHECK_SPAN(op->args_.size() == 1 || op->args_.size() == 2, op->span_)
               << "tile.col_sum requires 1 or 2 arguments, but got " << op->args_.size();
           std::string config_attr = op->args_.size() == 2 ? " {isBinary = true}" : "";
-          const bool needs_static_view =
-              op->args_.size() == 2 && codegen.GetBackendHandler()->RequiresLevel3TmpScratch();
+          // PTOAS TColSumOp::verify() requires static src valid_shape to verify binary tmp before
+          // PlanMemory runs. Bridge on A2/A3 and A5 at both level 2 and level 3, regardless of
+          // RequiresLevel3TmpScratch() or EmitTileAddr().
+          const bool needs_static_view = op->args_.size() == 2;
           if (needs_static_view) {
             auto src_type = ir::As<ir::TileType>(op->args_[0]->GetType());
             auto tmp_type = ir::As<ir::TileType>(op->args_[1]->GetType());
