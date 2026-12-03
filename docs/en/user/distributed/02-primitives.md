@@ -255,6 +255,21 @@ to name). It lowers 1:1 to the tile form, so the value reaches the peer as a sin
 remote write with no global-memory round-trip. The short form `pld.remote_store`
 dispatches between the two on the operand you pass.
 
+### Asynchronous GET on A5
+
+Create an ISA session with `pld.system.make_session` on the remote source window. `pld.tile.get_async` accepts an ordinary GM destination or a window from any domain. Select the per-call CQE and submission policies with `pld.UrmaCqePolicy` and `pld.AsyncSubmitMode`.
+
+```python
+session = pld.system.make_session(pld.system.get_comm_ctx(window))
+pld.tile.get_async(left, peer, window, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
+right, final = pld.tile.get_async(right, peer, window, session, cqe_policy=pld.UrmaCqePolicy.Final,
+                                  submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+ready = pld.system.wait_event(final)
+```
+
+Consume both destinations after `pld.system.wait_event` succeeds. The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
+
 ## Put and Get (`pld.tensor.*`)
 
 One-sided bulk transfer — rank A writes to or reads from rank B's window

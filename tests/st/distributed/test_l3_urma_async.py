@@ -1874,6 +1874,11 @@ def _build_local_async(case: str):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
     scatter_into_scratch = case == "scatter_get_plain_dst"
+    nocqe_prefix = case == "scatter_get_nocqe_final"
+    quarter = SIZE // 4
+    half = SIZE // 2
+    rank_stride = float(SIZE)
+    half_stride = float(half)
     window_rows = 2 if registered_dst else 1
     readback_row = window_rows - 1
 
@@ -1923,6 +1928,74 @@ def _build_local_async(case: str):
             return pld.tensor.get_async(scratch, peer, data)
 
     @pl.jit.incore
+    def controlled_get(
+        data: pld.DistributedTensor[[1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ctx = pld.get_comm_ctx(data)
+        peer = 1 - pld.rank(ctx)
+        session = pld.system.make_session(ctx)
+        flat_src = pl.tensor.view(data, [SIZE])
+        flat_dst = pl.tensor.view(scratch, [SIZE])
+        if nocqe_prefix:
+            for index in pl.unroll(3):
+                src = pl.tensor.view(flat_src, [quarter], offsets=[index * quarter])
+                dst = pl.tensor.view(flat_dst, [quarter], offsets=[index * quarter])
+                pld.tile.get_async(
+                    dst,
+                    peer,
+                    src,
+                    session,
+                    cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                    submit_mode=pld.AsyncSubmitMode.Defer,
+                )
+            src_final = pl.tensor.view(flat_src, [quarter], offsets=[3 * quarter])
+            dst_final = pl.tensor.view(flat_dst, [quarter], offsets=[3 * quarter])
+            _, event = pld.tile.get_async(
+                dst_final,
+                peer,
+                src_final,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.Final,
+                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            )
+            ok = pld.system.wait_event(event)
+            if not ok:
+                pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        else:
+            # Both calls target the same peer and default single jetty. Only the second threshold publishes.
+            left = pl.tensor.view(flat_dst, [half], offsets=[0])
+            first = pl.tensor.view(flat_src, [half], offsets=[0])
+            _, e1 = pld.tile.get_async(
+                left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
+            )
+            right = pl.tensor.view(flat_dst, [half], offsets=[half])
+            second = pl.tensor.view(flat_src, [half], offsets=[half])
+            _, e2 = pld.tile.get_async(
+                right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
+            )
+            ok1 = pld.system.wait_event(e1)
+            ok2 = pld.system.wait_event(e2)
+            if not ok1:
+                pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+            if not ok2:
+                pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, half], scratch)
+        # The per-rank input ramps differ by SIZE and change each host round.
+        # Read both halves on the issuing AIV after the final completion.
+        local_base = pl.read(data, [0, 0])
+        peer_base = local_base + rank_stride
+        if peer == 0:
+            peer_base = local_base - rank_stride
+        if (pl.read(scratch, [0, 0]) != peer_base) or (
+            pl.read(scratch, [0, half]) != peer_base + half_stride
+        ):
+            pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        return scratch
+
+    fetch_local = controlled_get if nocqe_prefix or case == "scatter_get_batch_commit" else get_local
+
+    @pl.jit.incore
     def scatter_get_local(
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
@@ -1970,7 +2043,7 @@ def _build_local_async(case: str):
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = get_local(initialized, scratch, ready_signal)
+        transferred = fetch_local(initialized, scratch, ready_signal)
         done_signal = rendezvous(transferred, done)
         return readback(transferred, done_signal, out)
 
@@ -2012,7 +2085,15 @@ def _build_local_async(case: str):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 @pytest.mark.parametrize(
-    "case", ["put_plain_src", "get_plain_dst", "scatter_get_registered_dst", "scatter_get_plain_dst"]
+    "case",
+    [
+        "put_plain_src",
+        "get_plain_dst",
+        "scatter_get_registered_dst",
+        "scatter_get_plain_dst",
+        "scatter_get_nocqe_final",
+        "scatter_get_batch_commit",
+    ],
 )
 def test_plain_local_async_endpoint(test_config, device_ids, case):
     """The consumer reads the peer data after the transfer task completes."""
@@ -2036,15 +2117,22 @@ def test_plain_local_async_endpoint(test_config, device_ids, case):
         outputs.zero_()
         compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
         assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: local endpoint mismatch"
-        if case in ("get_plain_dst", "scatter_get_plain_dst"):
+        if case in (
+            "get_plain_dst",
+            "scatter_get_plain_dst",
+            "scatter_get_nocqe_final",
+            "scatter_get_batch_commit",
+        ):
             assert torch.equal(scratch, inputs.flip(0)), f"round {round_index}: GET destination mismatch"
 
 
-def _replay_plain_local_async(output_dir: str, device_ids: list[int]) -> None:
+def _replay_plain_local_async(
+    output_dir: str, device_ids: list[int], cases: tuple[str, ...] = ("put_plain_src", "get_plain_dst")
+) -> None:
     """Replay card-free prebuilt artifacts and inputs under a two-device allocation."""
     root = Path(output_dir)
     results = []
-    for name in ("put_plain_src", "get_plain_dst"):
+    for name in cases:
         compiled = DistributedCompiledProgram.from_dir(
             root / name,
             distributed_config=DistributedConfig(device_ids=device_ids, num_sub_workers=0),
@@ -2054,7 +2142,7 @@ def _replay_plain_local_async(output_dir: str, device_ids: list[int]) -> None:
         ):
             compiled(inputs, scratch, outputs, config=RunConfig(platform="a5"))
             assert torch.equal(outputs, expected), f"{name} round {round_index}: output mismatch"
-            if name == "get_plain_dst":
+            if name != "put_plain_src":
                 assert torch.equal(scratch, expected), f"GET round {round_index}: destination mismatch"
             result = dict(
                 case=name,

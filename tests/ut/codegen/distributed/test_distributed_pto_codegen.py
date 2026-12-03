@@ -2425,10 +2425,6 @@ def test_put_async_rejects_subbyte_element_type_before_byte_offset_codegen():
         _generate_mlir_a5(P)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def _scatter_get_program(dtype=pl.FP32):
     @pl.program
     class P:
@@ -2644,14 +2640,110 @@ def test_urma_scatter_get_mix_members_share_scratch_payload(tmp_path):
         )
 
 
-def test_urma_scatter_get_wait_event_has_no_backend_lowering():
+def _controlled_scatter_program():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
             session = pld.system.make_session(pld.system.get_comm_ctx(src))
-            _, event = pld.tile.get_async(dst, 1, src, session)
-            pld.system.wait_event(event)
+            # The prefix has no individual completion. Final publishes and covers it.
+            after, _prefix = pld.tile.get_async(
+                dst,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                submit_mode=pld.AsyncSubmitMode.Defer,
+                batch_size=4,
+            )
+            final = pld.tile.get_async(
+                after,
+                1,
+                src,
+                session,
+                cqe_policy=pld.UrmaCqePolicy.Final,
+                submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+            )
+            pld.system.wait_event(final[1])
+            # Reuse the native session with the helper's default submission settings.
+            _, event = pld.tile.get_async(after, 1, src, session)
+            pld.system.defer_wait_event(event, session)
 
-    with pytest.raises(ValueError, match="No codegen registered for operation: pld.system.wait_event"):
-        _generate_mlir_a5(P)
+    return P
+
+
+def test_controlled_scatter_routes_each_submission_and_wait():
+    mlir = _generate_mlir_a5(_controlled_scatter_program())
+    assert mlir.count("pto.comm.build_urma_session") == 1
+    assert mlir.count("pto.comm.tget_async_scatter") == 2
+    assert mlir.count("pto.comm.wait_async_event") == 1
+    assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
+    assert "#pto.urma_cqe_policy<no_cqe>" in mlir
+    assert "#pto.async_submit_mode<defer>, batch_size = 4 : ui32" in mlir
+    assert "#pto.urma_cqe_policy<final>" in mlir
+    assert "#pto.async_submit_mode<defer_and_submit>" in mlir
+
+
+def test_default_scatter_wait_uses_submitting_session():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            second: pl.Tensor[[32], pl.FP32],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(src))
+            _, event = pld.tile.get_async(dst, 1, src, session)
+            alias = event
+            pld.system.wait_event(alias, session)
+            g2 = pld.tile.get_async(second, 1, src, session)[1]
+            pld.system.wait_event(g2)
+            pl.write(out, [0], pl.read(dst, [0]) + pl.read(second, [0]))
+
+    mlir = _generate_mlir_a5(P)
+    assert mlir.count("pto.comm.tget_async_scatter") == 2
+    assert mlir.count("pto.comm.wait_async_event") == 2
+    assert mlir.count("pto.cmo.cacheinvalid all") == 1
+    after_wait = mlir.rsplit("pto.comm.wait_async_event", 1)[1]
+    before_read = after_wait[: after_wait.index("pto.load ")]
+    assert "pto.cmo.cacheinvalid all" in before_read
+    assert "pto.fence.barrier_all" not in before_read
+    assert "#pto.urma_cqe_policy<one_cqe>" in mlir and "#pto.async_submit_mode<immediate>" in mlir
+    assert "func.call @pypto_urma_scatter_get_" not in mlir
+
+
+def test_scatter_no_cqe_without_final_still_submits():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.system.get_comm_ctx(src))
+            pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
+
+    mlir = _generate_mlir_a5(P)
+    assert mlir.count("pto.comm.tget_async_scatter") == 1
+    assert "#pto.urma_cqe_policy<no_cqe>" in mlir
+    assert "pto.comm.wait_async_event" not in mlir
+
+
+def test_controlled_scatter_compiles_with_a5_runtime(tmp_path):
+    if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):
+        pytest.skip("Requires PTOAS, CANN and PTO-ISA for A5 kernel compilation")
+    pytest.importorskip("simpler_setup")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(_controlled_scatter_program())
+    source = tmp_path / "scatter_get.cpp"
+    source.write_text(generate(program, str(tmp_path))["kernels/aiv/kernel.cpp"])
+    assert KernelCompiler("a5").compile_incore(
+        str(source), runtime_name="tensormap_and_ringbuffer", pto_isa_root=os.environ["PTO_ISA_ROOT"]
+    )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

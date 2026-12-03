@@ -20,7 +20,7 @@ from pypto.ir.op.distributed import tile_ops as _ir_tile
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AtomicType, Call, Expr
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -61,7 +61,14 @@ def put_async(
 
 
 def get_async(
-    dst: TensorT, peer: IntLike, src: DistributedTensor, session: AsyncSession
+    dst: TensorT,
+    peer: IntLike,
+    src: DistributedTensor,
+    session: AsyncSession,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
 ) -> tuple[TensorT, AsyncEvent]:
     """Submit a single-peer GET from a remote window into a dense local GM view.
 
@@ -73,12 +80,23 @@ def get_async(
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
         session: AIV-local URMA session created by pld.system.make_session.
+        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: Native queue publication policy. Wait does not publish deferred work.
+        batch_size: Per-call uint32 publication threshold. Omit all controls to use defer_wait_event.
 
     Returns:
-        The destination alias and its completion event. Pass the event to wait_event or defer_wait_event.
+        The destination alias and event. Wait on a covering Final before using NoCqe results.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tile.get_async", src=src)
-    call = _ir_tile.get_async(_unwrap(dst), _unwrap(peer), src_expr, _unwrap(session))
+    call = _ir_tile.get_async(
+        _unwrap(dst),
+        _unwrap(peer),
+        src_expr,
+        _unwrap(session),
+        cqe_policy=cqe_policy,
+        submit_mode=submit_mode,
+        batch_size=batch_size,
+    )
     return _wrap_async_transfer_result(dst, call)
 
 
