@@ -66,7 +66,7 @@ def test_slice_inside_spmd_is_materialized(tmp_path):
     def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
         for i in pl.range(4):
             with pl.spmd(1):
-                out = noop(x[i:i + 1, :], out)
+                out = noop(x[i : i + 1, :], out)
         return out
 
     source = _orchestration(tmp_path, entry)
@@ -75,6 +75,27 @@ def test_slice_inside_spmd_is_materialized(tmp_path):
     assert views, source
     forwarded = [name for name in views if re.search(rf"add_\w+\({re.escape(name)}\)", source)]
     assert forwarded, source
+
+
+def test_local_scalar_view_offset_is_resolved(tmp_path):
+    """A scalar local in the offset is expanded, not emitted as a bare name."""
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def noop(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(x: pl.Tensor[[4, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        for i in pl.range(4):
+            with pl.spmd(1):
+                j = i + 1
+                out = noop(x[j : j + 1, :], out)
+        return out
+
+    source = _orchestration(tmp_path, entry)
+
+    assert "static_cast<uint32_t>((i + 1))" in source
+    assert "static_cast<uint32_t>(j)" not in source
 
 
 if __name__ == "__main__":
