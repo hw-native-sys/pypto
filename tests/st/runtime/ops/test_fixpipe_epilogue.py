@@ -949,7 +949,9 @@ def _extract_channel_words_case(source, target):
         if target == torch.int8:
             words |= 1 << 46
         lo, hi = (-128, 127) if target == torch.int8 else (0, 255)
-        raw = torch.round((lhs.float() @ rhs.float()) * factor + offset).clamp(lo, hi).to(target)
+        # FIXPIPE rounds the scaled accumulator before adding the integer offset.
+        scaled = (lhs.float() @ rhs.float()) * factor
+        raw = (scaled.round() + offset).clamp(lo, hi).to(target)
         read_type = pl.INT8
         identity = torch.eye(32, dtype=torch.int8)
         expected = raw.view(torch.int8).int()
