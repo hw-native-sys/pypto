@@ -97,13 +97,21 @@ std::string CoreTypeToSubmitPrefix(CoreType core_type) {
 // site, so a view offset naming `j` must be expanded to its expression.
 class LocalDefinitions : public IRVisitor {
  public:
+  /// Call-valued definitions whose result is a tensor/tile (a view base).
   std::unordered_map<const Var*, CallPtr> calls;
+  /// Pure scalar expressions that can be emitted at the call site.
   std::unordered_map<const Var*, ExprPtr> scalars;
+  /// Scalar-valued Call results (for example `tensor.dim`); not resolvable here.
+  std::unordered_map<const Var*, CallPtr> scalar_calls;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_)) {
-      calls.emplace(op->var_.get(), std::move(call));
+      if (As<ScalarType>(op->var_->GetType()) != nullptr) {
+        scalar_calls.emplace(op->var_.get(), std::move(call));
+      } else {
+        calls.emplace(op->var_.get(), std::move(call));
+      }
     } else if (As<ScalarType>(op->var_->GetType()) != nullptr) {
       scalars.emplace(op->var_.get(), op->value_);
     }
@@ -682,10 +690,7 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
 
       auto [cached, inserted] = materialized_views.try_emplace(inner_arg_var.get());
       if (inserted) {
-        // Substitute wrapper parameters with their outer orchestration
-        // arguments, then expand local scalar assignments (`j = i + 1`) so the
-        // emitted descriptor references only values that exist at the call
-        // site. Iterate to a fixed point so scalar chains resolve in any order.
+        // Base substitution: wrapper parameters -> outer orchestration args.
         std::unordered_map<const Var*, ExprPtr> substitution;
         substitution.reserve(wrapper_func->params_.size() + local_definitions.scalars.size());
         for (size_t param_idx = 0; param_idx < wrapper_func->params_.size(); ++param_idx) {
@@ -693,27 +698,60 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           substitution.emplace(wrapper_func->params_[param_idx].get(),
                                resolve_outer_arg(param_idx, &unused_dir));
         }
-        std::unordered_set<const Var*> pending;
-        for (const auto& entry : local_definitions.scalars) pending.insert(entry.first);
-        bool progressed = true;
-        while (progressed && !pending.empty()) {
-          progressed = false;
-          for (auto it = pending.begin(); it != pending.end();) {
-            const auto scalar = local_definitions.scalars.find(*it);
-            auto expanded = transform_utils::Substitute(scalar->second, substitution);
-            var_collectors::VarDefUseCollector uses;
-            uses.VisitExpr(expanded);
-            const bool depends_on_pending =
-                std::any_of(uses.var_uses_ordered.begin(), uses.var_uses_ordered.end(),
-                            [&](const Var* used) { return pending.count(used) > 0; });
-            if (depends_on_pending) {
+        // Collect the scalar locals the view needs, transitively. Each is
+        // emitted once, in dependency order, and the descriptor references its
+        // emitted name: inlining a chain like `a2 = a1 * a1` would double the
+        // expression size at every step.
+        std::unordered_set<const Var*> needed;
+        std::vector<const Var*> worklist;
+        var_collectors::VarDefUseCollector view_uses;
+        view_uses.VisitExpr(view_call);
+        for (const auto* used : view_uses.var_uses_ordered) {
+          if (local_definitions.scalars.count(used) > 0) worklist.push_back(used);
+        }
+        while (!worklist.empty()) {
+          const auto* var = worklist.back();
+          worklist.pop_back();
+          if (!needed.insert(var).second) continue;
+          var_collectors::VarDefUseCollector definition_uses;
+          definition_uses.VisitExpr(local_definitions.scalars.at(var));
+          for (const auto* used : definition_uses.var_uses_ordered) {
+            if (local_definitions.scalars.count(used) > 0) worklist.push_back(used);
+          }
+        }
+        while (!needed.empty()) {
+          bool progressed = false;
+          for (auto it = needed.begin(); it != needed.end();) {
+            const Var* var = *it;
+            const ExprPtr& defined = local_definitions.scalars.at(var);
+            var_collectors::VarDefUseCollector definition_uses;
+            definition_uses.VisitExpr(defined);
+            const bool ready =
+                std::none_of(definition_uses.var_uses_ordered.begin(), definition_uses.var_uses_ordered.end(),
+                             [&](const Var* used) { return needed.count(used) > 0; });
+            if (!ready) {
               ++it;
               continue;
             }
-            substitution.emplace(*it, expanded);
-            it = pending.erase(it);
+            auto rhs = transform_utils::Substitute(defined, substitution);
+            var_collectors::VarDefUseCollector rhs_uses;
+            rhs_uses.VisitExpr(rhs);
+            for (const auto* used : rhs_uses.var_uses_ordered) {
+              CHECK_SPAN(local_definitions.scalar_calls.count(used) == 0, view_call->span_)
+                  << "Orchestration codegen cannot resolve local scalar '" << used->name_hint_
+                  << "', which is produced by a call; bind it before the pl.spmd scope";
+            }
+            auto handle = std::make_shared<Var>(var->name_hint_, var->GetType(), var->span_);
+            const std::string emit_name = ReserveVarEmitName(handle.get());
+            EmitIndentedLine("auto " + emit_name + " = " + GenerateExprString(rhs) + ";");
+            substitution.emplace(var, handle);
+            it = needed.erase(it);
             progressed = true;
           }
+          CHECK_SPAN(progressed, view_call->span_)
+              << "Orchestration codegen cannot resolve a cyclic scalar dependency in the view passed "
+                 "to '"
+              << wrapper_func->name_ << "'; bind it before the pl.spmd scope";
         }
         auto substituted = As<Call>(transform_utils::Substitute(view_call, substitution));
         INTERNAL_CHECK_SPAN(substituted != nullptr, view_call->span_)
@@ -727,6 +765,9 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
                 << "Orchestration codegen does not support a local view of another local view; "
                    "bind the innermost view before the pl.spmd scope";
           }
+          CHECK_SPAN(local_definitions.scalar_calls.count(used) == 0, view_call->span_)
+              << "Orchestration codegen cannot resolve local scalar '" << used->name_hint_
+              << "', which is produced by a call; bind it before the pl.spmd scope";
           CHECK_SPAN(local_definitions.scalars.count(used) == 0, view_call->span_)
               << "Orchestration codegen cannot resolve a local scalar used by the view passed to '"
               << wrapper_func->name_ << "'; bind it before the pl.spmd scope";
@@ -734,21 +775,31 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
         cached->second = ReserveSyntheticEmitName("view");
         GenerateTensorOpCode(substituted, cached->second, /*assign_var=*/nullptr);
       }
-      // A dump request on the scope names the source tensor; carry it onto the
-      // materialized descriptor so selective dump still sees this argument.
+      // The inner call was classified inside the wrapper, where there is no
+      // enclosing loop or prior sibling writer, so it can downgrade an InOut
+      // source to OutputExisting. Take the direction from the outer launch of
+      // the base tensor to preserve WAW/RAW edges across iterations. A dump
+      // request on the scope likewise names the source tensor.
+      ArgDirection direction = inner_directions[inner_idx];
       bool is_dump = inner_dump_var_set.count(inner_arg_var.get()) > 0;
-      if (!is_dump && !dump_var_set.empty() && !view_call->args_.empty()) {
+      if (!view_call->args_.empty()) {
         if (auto base_var = AsVarLike(view_call->args_[0])) {
           auto base_param = wrapper_param_to_outer_idx.find(base_var.get());
           if (base_param != wrapper_param_to_outer_idx.end()) {
-            size_t unused_dir = kNoDir;
-            if (auto outer_base = AsVarLike(resolve_outer_arg(base_param->second, &unused_dir))) {
-              is_dump = dump_var_set.count(outer_base.get()) > 0;
+            size_t base_dir_idx = kNoDir;
+            ExprPtr outer_base = resolve_outer_arg(base_param->second, &base_dir_idx);
+            if (base_dir_idx < outer_arg_directions.size()) {
+              direction = outer_arg_directions[base_dir_idx];
+            }
+            if (!is_dump && !dump_var_set.empty()) {
+              if (auto outer_var = AsVarLike(outer_base)) {
+                is_dump = dump_var_set.count(outer_var.get()) > 0;
+              }
             }
           }
         }
       }
-      params.push_back({inner_directions[inner_idx], cached->second, is_dump});
+      params.push_back({direction, cached->second, is_dump});
       continue;
     }
 
