@@ -456,10 +456,6 @@ def test_fifo_push_rejects_direct_controls_without_dst(kwargs):
         ir.op.tile.tpush_to_aiv(acc, split=1, **kwargs)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def _peer_quant_program(
     *, dst_shape, args, packed=False, final=False, src="INT32", dst="FP16", words=64, layout="nd"
 ):
@@ -723,3 +719,7 @@ def test_direct_writeback_rejects_stale_acc_shape():
 
     with pytest.raises(ValueError, match="live Acc valid shape"):
         generated_mlir(Program)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

@@ -966,10 +966,6 @@ class Program:
     assert "pl.STPhase.Final" in diagnostics[0].message
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize(
     ("producer", "phases", "valid"),
     [
@@ -994,3 +990,7 @@ def test_mat_move_unit_flag_protocol(producer, phases, valid):
         f"        acc = pl.tile.matmul(a, b, acc_phase=pl.AccPhase.{producer})\n" + "\n".join(moves)
     )
     assert (not _verify(program)) == valid
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

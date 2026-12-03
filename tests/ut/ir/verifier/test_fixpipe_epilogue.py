@@ -470,10 +470,6 @@ class TestAccToGmPreQuant:
         assert "needs a scale this store cannot carry" in str(excinfo.value)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize("op", ["move", "assemble"])
 @pytest.mark.parametrize(
     ("arch", "source", "target", "operand", "accepted"),
@@ -520,3 +516,7 @@ def test_unboxed_mat_writeback_is_target_specific(layout):
     backend.reset_for_testing()
     with pytest.raises(pypto.Error, match="unboxed Acc-to-Mat"):
         _verify_extract(program, BackendType.Ascend910)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
