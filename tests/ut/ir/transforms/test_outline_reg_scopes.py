@@ -160,6 +160,28 @@ def test_static_register_bounds_from_plain_branch_assignment(middle):
             program(body)
 
 
+@pytest.mark.parametrize("first", ["segment * 0 + 128", "n"])
+def test_large_static_register_bounds_from_plain_branch_assignment(first):
+    body = f"""
+        for segment in pl.range(65):
+            offset = 0
+            if segment == 1:
+                offset = {first}
+            else:
+                offset = segment * 0
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if first == "n":
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(
+            ParserSyntaxError, match=r"Cannot prove reg.load offset bounds for every iteration"
+        ):
+            program(body)
+
+
 @pytest.mark.parametrize("trips", [2, 3])
 def test_static_child_register_bounds_inside_while(trips):
     body = f"""
