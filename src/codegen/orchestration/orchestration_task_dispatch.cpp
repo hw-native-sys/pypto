@@ -30,6 +30,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
 #include "pypto/codegen/orchestration/orchestration_codegen.h"
+#include "pypto/codegen/orchestration_op_registry.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/core.h"
@@ -39,8 +40,11 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/orchestration/orchestration_stmt_codegen.h"
@@ -80,6 +84,34 @@ bool RequiresDualAivDispatch(const FunctionPtr& aiv_func) {
 std::string CoreTypeToSubmitPrefix(CoreType core_type) {
   std::string func = core_type == CoreType::CUBE ? "rt_submit_aic_task" : "rt_submit_aiv_task";
   return func + "(";
+}
+
+// Collects the defining Call of every local Var assigned one in a body.
+//
+// A wrapper function is orchestration-level code, so a local view feeding the
+// inner kernel launch is a descriptor the orchestrator can build itself. The
+// dispatcher needs its definition to resolve the view's operands back to the
+// wrapper parameters and, from there, to the outer call's arguments.
+class LocalCallDefinitions : public IRVisitor {
+ public:
+  std::unordered_map<const Var*, CallPtr> definitions;
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (auto call = As<Call>(op->value_)) definitions.emplace(op->var_.get(), std::move(call));
+    IRVisitor::VisitStmt_(op);
+  }
+};
+
+// True for tensor view ops orchestration codegen can emit at a call site.
+//
+// Views are pure descriptors, so materializing one next to the dispatch is
+// equivalent to the author binding it before the scope. Data-producing ops are
+// deliberately excluded: they belong inside a kernel, and a local result cannot
+// be handed to a task without an allocation or transfer decision.
+bool IsCallSiteMaterializableView(const CallPtr& call) {
+  return IsOp(call, "tensor.slice") || IsOp(call, "tensor.view") || IsOp(call, "tensor.reshape") ||
+         IsOp(call, "tensor.reinterpret_view") || IsOp(call, "tensor.transpose");
 }
 
 }  // namespace
@@ -578,6 +610,16 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   std::set<const Var*> dump_var_set = CollectDumpVarSet(outer_call);
   std::set<const Var*> inner_dump_var_set = CollectDumpVarSet(inner_call);
 
+  // A local tensor view inside the wrapper — for example the slice the external
+  // call normalizer binds for ``noop(x[i:i + 1, :], out)`` — has no wrapper
+  // parameter of its own. The wrapper is orchestration-level code, so resolve
+  // the view's definition and materialize it next to this dispatch. That is the
+  // same IR the author gets by binding the view before the scope, which already
+  // flows through the wrapper params.
+  LocalCallDefinitions local_definitions;
+  if (wrapper_func->body_) local_definitions.VisitStmt(wrapper_func->body_);
+  std::unordered_map<const Var*, std::string> materialized_views;
+
   std::vector<ParamEntry> params;
   for (size_t inner_idx = 0; inner_idx < inner_call->args_.size(); ++inner_idx) {
     const auto& inner_arg = inner_call->args_[inner_idx];
@@ -610,8 +652,59 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       if (As<ScalarType>(inner_arg->GetType()) != nullptr) {
         continue;
       }
-      INTERNAL_CHECK_SPAN(false, inner_call->span_)
-          << "Internal error: inner call arg " << inner_idx << " does not map to any wrapper parameter";
+
+      // A local tensor view is orchestration-level IR: emit it here and pass
+      // the result, matching the view-bound-before-the-scope spelling.
+      auto definition = local_definitions.definitions.find(inner_arg_var.get());
+      CHECK_SPAN(definition != local_definitions.definitions.end(), inner_call->span_)
+          << "Orchestration codegen cannot resolve inner call arg " << inner_idx << " of '"
+          << wrapper_func->name_
+          << "': it is neither a wrapper parameter nor a local assignment";
+      const CallPtr& view_call = definition->second;
+      CHECK_SPAN(IsCallSiteMaterializableView(view_call), view_call->span_)
+          << "Orchestration codegen cannot pass the result of local '" << view_call->op_->name_
+          << "' as a task argument. Bind the value outside the pl.spmd scope, or use one of "
+             "tensor.slice/view/reshape/reinterpret_view/transpose";
+      const auto inner_directions = inner_call->GetArgDirections();
+      CHECK_SPAN(inner_directions.size() == inner_call->args_.size(), inner_call->span_)
+          << "Inner call to the wrapper has arg_directions size " << inner_directions.size()
+          << " but args size " << inner_call->args_.size()
+          << ". DeriveCallDirections must run before orchestration codegen.";
+      CHECK_SPAN(inner_directions[inner_idx] != ArgDirection::Scalar, inner_call->span_)
+          << "Internal error: tensor view arg " << inner_idx << " of the inner call is classified Scalar";
+
+      auto [cached, inserted] = materialized_views.try_emplace(inner_arg_var.get());
+      if (inserted) {
+        // Substitute every wrapper parameter with its outer orchestration
+        // argument so the emitted descriptor references the caller's SSA
+        // values (including a loop variable inside the view offsets).
+        std::unordered_map<const Var*, ExprPtr> outer_for_param;
+        outer_for_param.reserve(wrapper_func->params_.size());
+        for (size_t param_idx = 0; param_idx < wrapper_func->params_.size(); ++param_idx) {
+          size_t unused_dir = kNoDir;
+          outer_for_param.emplace(wrapper_func->params_[param_idx].get(),
+                                  resolve_outer_arg(param_idx, &unused_dir));
+        }
+        auto substituted = As<Call>(transform_utils::Substitute(view_call, outer_for_param));
+        CHECK_SPAN(substituted != nullptr, view_call->span_)
+            << "Orchestration codegen could not resolve the operands of local '" << view_call->op_->name_
+            << "'";
+        // A view of another local view must materialize the inner descriptor
+        // first; reject it explicitly rather than emitting a dangling name.
+        for (const auto& operand : substituted->args_) {
+          if (auto operand_var = AsVarLike(operand);
+              operand_var && local_definitions.definitions.count(operand_var.get()) > 0) {
+            CHECK_SPAN(false, view_call->span_)
+                << "Orchestration codegen does not support a local view of another local view; "
+                   "bind the innermost view before the pl.spmd scope";
+          }
+        }
+        cached->second = ReserveSyntheticEmitName("view");
+        GenerateTensorOpCode(substituted, cached->second, /*assign_var=*/nullptr);
+      }
+      const bool is_dump = inner_dump_var_set.count(inner_arg_var.get()) > 0;
+      params.push_back({inner_directions[inner_idx], cached->second, is_dump});
+      continue;
     }
 
     size_t outer_idx = it->second;
