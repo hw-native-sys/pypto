@@ -568,6 +568,10 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
   CheckPeerMailboxLayout(*dst, dst_view);
   const bool dn = dst_view.blayout == TileLayout::col_major && dst_view.slayout == TileLayout::none_box;
   const bool nz = dst_view.slayout == TileLayout::row_major;
+  // The A5 channel-split converter produces 512-byte NZ from FP32. INT32
+  // keeps the 16-column L0C packing even when a 512-byte view is declared.
+  CHECK(!nz || dst->dtype_ != DataType::INT32 || dst_view.fractal == tile_view_semantics::kAccFractal)
+      << "INT32 peer writeback requires 1024-byte NZ panels or an unboxed mailbox";
   CHECK(offset && offset->elements_.size() == 2 && (!src_offset || src_offset->elements_.size() == 2))
       << "Direct tpush_to_aiv requires two index offsets";
   const int split = GetKwargOr<int>(kwargs, "split", 0);
@@ -595,6 +599,12 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
       return kwarg.first == "aiv_subblockid";
     })) << "Direct tpush_to_aiv aiv_subblockid requires split=0";
     CHECK(!scale && !scalar) << "Direct tpush_to_aiv quantization controls require split=0";
+    // The A5 dual-destination FIXPIPE faults with NormalRelu. With 32-bit
+    // outputs only 1024-byte NZ panels preserve the native 16-element C0.
+    CHECK(!relu) << "Dual-lane FIXPIPE requires pre_relu=False";
+    CHECK(!nz || dst_view.fractal == tile_view_semantics::kAccFractal)
+        << "Dual-lane FIXPIPE needs 1024-byte NZ panels or ND";
+
     CHECK(!dn && acc->dtype_ == dst->dtype_)
         << "Dual-lane FIXPIPE requires equal source/destination dtype and an ND or NZ mailbox";
   }

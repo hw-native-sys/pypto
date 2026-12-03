@@ -452,9 +452,10 @@ def tpush_to_aiv(  # noqa: PLR0913
     accepts ND or NZ; a source-window TEXTRACT requires ND. A5 converts FP32
     to FP32, FP16 or BF16 without a scale, and supports INT32 to INT32 on TMOV
     and TINSERT. Split 1 or 2 partitions equal unconverted rows or columns
-    across both peers in ND or NZ; split 0 selects one lane for conversion
+    across both peers in ND or 1024-byte NZ with ReLU disabled. Split 0 selects one lane for conversion
     and optional scaling. NZ transfers use all physical Acc rows and complete
-    column blocks. ND and DN accept static valid source rectangles.
+    column blocks; INT32 NZ requires 1024-byte panels. ND and DN accept static
+    valid source rectangles.
 
     Direct mode uses caller-managed peer addresses and synchronization. After
     waiting for the write, the consumer calls ``tile.mark_remote_written`` on

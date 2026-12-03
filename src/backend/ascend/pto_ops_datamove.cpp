@@ -1902,6 +1902,15 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
                src_extent->value_ / divisor == dst_extent->value_;
     }
     if (whole) {
+      // PTO-ISA selects the L0C N-panel pitch from the template's ValidRow.
+      // A dynamically typed descriptor would use round_up(live rows, 16)
+      // instead of the wider physical pitch of this non-compact accumulator.
+      if (!ir::AreExprsEqual(active[0], acc_tile->shape_[0]) &&
+          ir::tile_view_semantics::GetEffectiveTileView(*acc_tile).compact != ir::CompactMode::normal) {
+        const auto window = EmitStaticValidTileView(codegen, acc, "peer_acc_window");
+        acc_code = window.ssa;
+        acc_type = window.type;
+      }
       if (scalar) {
         // PTOAS 0.79's optional fp and scalar operands have identical delimiters.
         // Its custom parser treats a lone scalar as fp. Spell the two segments explicitly.

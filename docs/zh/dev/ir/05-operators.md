@@ -511,7 +511,7 @@ store 负责检查并清位；普通 store 则有意保留默认的
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) 保留该契约：中间 K 分块
 使用 `Partial`，只有最后一个分块使用 `Final`。显式阶段不会删除其他自动插入的同步。
 
-A5 的 `pl.tpush_to_aiv(acc, split=..., dst=mailbox)` 直写对端 Vec UB。收发两端声明相同的物理布局、类型、地址和尺寸。整块 TMOV 支持 ND、DN、NZ；用 `offset` 写目标子窗的 TINSERT 支持 ND、NZ；用 `src_offset` 读取源子窗的 TEXTRACT 写入 ND 信箱。split=0 指定单个 AIV，无缩放时 FP32 可写 FP32、FP16、BF16；TMOV 和 TINSERT 也可将 INT32 原样写回。标量或逐列控制字选择受支持的 FIXPIPE 转换。split=1 或 2 将原类型源沿行或列平分给两个 ND 或 NZ 信箱。双 lane 的 TEXTRACT 传输整个源有效区，源起点必须为零。
+A5 的 `pl.tpush_to_aiv(acc, split=..., dst=mailbox)` 直写对端 Vec UB。收发两端声明相同的物理布局、类型、地址和尺寸。整块 TMOV 支持 ND、DN、NZ；用 `offset` 写目标子窗的 TINSERT 支持 ND、NZ；用 `src_offset` 读取源子窗的 TEXTRACT 写入 ND 信箱。split=0 指定单个 AIV，无缩放时 FP32 可写 FP32、FP16、BF16；TMOV 和 TINSERT 也可将 INT32 原样写回，其 NZ 信箱要求 1024 字节分块。标量或逐列控制字选择受支持的 FIXPIPE 转换。split=1 或 2 将原类型源沿行或列平分给两个 ND 或 1024 字节分块的 NZ 信箱，须关闭 ReLU。双 lane 的 TEXTRACT 传输整个源有效区，源起点必须为零。
 
 零目标偏移的整块传输可用 `st_phase=pl.STPhase.Partial` 检查 Final 生产者并保留 unit flag。随后对同一 SSA 值执行 `st_phase=pl.STPhase.Final`，检查并清除 flag。
 AIV 等待对端后，在寄存器作用域读取连续接收视图之前调用 `pl.tile.mark_remote_written(view)`；仅将该视图的有效区间标记为已初始化，不标记整个底层分配，也不生成指令。由作者负责地址一致性与事件握手。
