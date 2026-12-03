@@ -1096,15 +1096,33 @@ class TypeCheckPropertyVerifierImpl : public PropertyVerifier {
   }
 };
 
-std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
+namespace {
+/// One run of the handle walk, shared by both entry points so they cannot classify differently.
+std::pair<std::unordered_set<const Var*>, std::vector<Diagnostic>> RunAsyncHandleChecker(
+    const StmtPtr& body) {
   std::vector<Diagnostic> diagnostics;
   AsyncHandleChecker checker(body, diagnostics);
   checker.VisitStmt(body);
+  return {std::move(checker.deferred_transfers), std::move(diagnostics)};
+}
+}  // namespace
+
+TileTransferClassification ClassifyTileTransfers(const StmtPtr& body) {
+  auto [deferred, diagnostics] = RunAsyncHandleChecker(body);
+  return {std::move(deferred), diagnostics.empty()};
+}
+
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
+  auto [deferred, diagnostics] = RunAsyncHandleChecker(body);
   if (!diagnostics.empty()) {
     const auto& diag = diagnostics.front();
-    CHECK_SPAN(false, diag.span) << diag.message;
+    // INTERNAL_, not CHECK_: the only production caller is MaterializeAsyncSessions, which
+    // runs after AsyncHandleProvenance has been verified, so a surviving handle defect is a
+    // compiler bug. A caller that may see unverified input takes ClassifyTileTransfers and
+    // reports the same diagnostics instead of raising.
+    INTERNAL_CHECK_SPAN(false, diag.span) << diag.message;
   }
-  return std::move(checker.deferred_transfers);
+  return std::move(deferred);
 }
 
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier() {

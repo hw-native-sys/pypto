@@ -388,7 +388,7 @@ which decodes values directly in both supported runtimes.
 ## Position in the pipeline
 
 Runs after the final `Simplify` and immediately before
-[`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md).
+[`MaterializeRuntimeScopes`](55-materialize_runtime_scopes.md).
 
 That position is forced from both sides. `DeriveCallDirections` and
 `AutoDeriveTaskDependencies` must already have run, so argument directions and
@@ -425,7 +425,7 @@ instead of the graph heap, which is independent of where the caller puts it.
 ## See also
 
 - [Pass Manager](00-pass_manager.md) — full pipeline order
-- [MaterializeRuntimeScopes](54-materialize_runtime_scopes.md) — runs immediately after
+- [MaterializeRuntimeScopes](55-materialize_runtime_scopes.md) — runs immediately after
 
 ## Host control tensors
 

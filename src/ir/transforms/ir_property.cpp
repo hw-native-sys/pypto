@@ -145,6 +145,8 @@ std::string IRPropertyToString(IRProperty prop) {
       return "BackendCapabilitiesValid";
     case IRProperty::SignatureContractValid:
       return "SignatureContractValid";
+    case IRProperty::AsyncSessionsMaterialized:
+      return "AsyncSessionsMaterialized";
     default:
       return "Unknown";
   }
@@ -218,7 +220,8 @@ const IRPropertySet& GetVerifiedProperties() {
                                    IRProperty::AccStorePhaseValid,
                                    IRProperty::ClosedTypeSymbols,
                                    IRProperty::AsyncHandleProvenance,
-                                   IRProperty::SignatureContractValid};
+                                   IRProperty::SignatureContractValid,
+                                   IRProperty::AsyncSessionsMaterialized};
   return props;
 }
 

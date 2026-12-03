@@ -46,4 +46,4 @@ The pass has no required or produced IR properties. It invalidates
 
 - [InlineFunctions](02-inline_functions.md)
 - [OutlineGraphScopes](09-outline_graph_scopes.md)
-- [LegalizeGraphBoundary](53-legalize_graph_boundary.md)
+- [LegalizeGraphBoundary](54-legalize_graph_boundary.md)

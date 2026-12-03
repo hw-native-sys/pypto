@@ -260,13 +260,40 @@ inline std::string GetLegacyCompatibleBaseName(const std::string& name) {
   return StripLegacyBaseName(name);
 }
 
-inline std::string ReserveUniqueName(const std::string& base_name, std::set<std::string>& used_names) {
-  std::string candidate = base_name;
-  int suffix = 0;
+/// Next suffix to try for each base name, so a caller that mints many names from a handful of
+/// bases does not rescan its own earlier reservations. Keyed by base name, it grows with the
+/// number of distinct bases, not with the number of reservations.
+///
+/// **A cursor map is valid only for the `used_names` set it was first used with**, and the two
+/// must be created and discarded together. The cursor records how far that set has already been
+/// consumed; handing it to a fresh set skips suffixes, so the first reservation returns
+/// `base_3` where `base` was free -- a silent rename, which is exactly what the equivalence
+/// below promises cannot happen. Both callers create the pair per function and reset it per
+/// function for this reason.
+using NameSuffixCursors = std::unordered_map<std::string, size_t>;
+
+/// Reserve a name derived from `base_name` that nothing in `used_names` holds, and record it
+/// there. Two calls with one `base_name` therefore return different names.
+///
+/// `cursors` is optional and exists only for the complexity bound; the sequence of names is the
+/// same either way (`base`, `base_1`, `base_2`, ...). Without it the suffix search restarts at
+/// zero on every call, which is right for a caller minting a handful of names but costs
+/// Theta(N^2) ordered-set probes for a pass reserving one name per IR node, breaking the
+/// O(N log N) bound in `.claude/rules/pass-complexity.md`. Sharing one cursor map across the
+/// calls makes each reservation amortised O(log N): a base whose names already occupy suffixes
+/// 0..k is walked past once in total rather than once per call.
+inline std::string ReserveUniqueName(const std::string& base_name, std::set<std::string>& used_names,
+                                     NameSuffixCursors* cursors = nullptr) {
+  size_t scratch = 0;
+  // The reference stays valid for the loop below: nothing inserts into `*cursors` there.
+  size_t& suffix = cursors != nullptr ? (*cursors)[base_name] : scratch;
+  // Suffix 0 spells the bare base, so the first reservation of a free base is the base itself.
+  std::string candidate = suffix == 0 ? base_name : base_name + "_" + std::to_string(suffix);
   while (!used_names.insert(candidate).second) {
     ++suffix;
     candidate = base_name + "_" + std::to_string(suffix);
   }
+  ++suffix;
   return candidate;
 }
 

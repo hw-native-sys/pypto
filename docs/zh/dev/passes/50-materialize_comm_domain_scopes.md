@@ -56,12 +56,17 @@ signal 和 send counts 使用 MTE。本地 input、receive counts 和 index 不�
 ## 流水线位置
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify（最终）
+... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify（最终）
 ```
 
 本 pass 跑在默认 pipeline 的末尾阶段，位于
-[`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) 和最后一次
-`Simplify` 之前。从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
+[`MaterializeAsyncSessions`](51-materialize_async_sessions.md)、
+[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) 和最后一次
+`Simplify` 之前。`MaterializeAsyncSessions` 紧随其后，是因为它需要本 pass 物化出的
+comm domain 已经就位；它的键是 engine 与来源 window——即 session 的 context 是从哪个
+distributed tensor 查询而来，而不是 context 值本身——因此指向同一 domain 的两个不同
+context `Var` 会被合并。
+从 `InlineFunctions` 到这里之间的所有 pass 都不会触碰
 host_orch 的 alloc / window / dispatch 链：host_orch 本身不会被 tile lower，
 L2（chip 级）orchestration 也永远不会被 inline 进 L3，所以本 pass 需要的
 alloc / view / dispatch 点在此时仍然可见。放在较晚阶段还能让产生 IR 在描述符
