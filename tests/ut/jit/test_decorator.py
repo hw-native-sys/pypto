@@ -8099,6 +8099,29 @@ class TestRuntimeSizedLocalExtents:
         assert metas["first"].shape[0] is a_dim
         assert metas["second"].shape[0] is b_dim
 
+    def test_inline_allocations_share_only_unchanged_scalar_bindings(self):
+        def body(x):
+            rows, cols = x.shape
+            square = pl.create_tensor([rows, rows], dtype=pl.FP32)
+            first = pl.create_tensor([rows], dtype=pl.FP32)
+            rows = cols
+            second = pl.create_tensor([rows], dtype=pl.FP32)
+            return square, first, second
+
+        rows = DynDim(name="ROWS", literal="ROWS", static_bound=17)
+        cols = DynDim(name="COLS", literal="COLS", static_bound=9)
+        metas = extract_local_tensor_metas(
+            body,
+            seed_meta={"x": TensorMeta(shape=(rows, cols), dtype=DataType.FP32)},
+            caller_func_type="inline",
+            discover_deps=_discover_dep_bindings,
+        )
+        first = metas["first"].actual_dim(0)
+        second = metas["second"].actual_dim(0)
+        assert metas["square"].actual_dim(0) is metas["square"].actual_dim(1) is first
+        assert isinstance(first, DynDim) and first is not rows and first.static_bound == 17
+        assert isinstance(second, DynDim) and second is not first and second.static_bound == 9
+
     def test_shortened_helper_results_preserve_runtime_extent_identity(self):
         @jit.inline
         def shorten_pair(src: pl.Tensor, limit: pl.Scalar[pl.INDEX]):

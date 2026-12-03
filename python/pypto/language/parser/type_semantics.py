@@ -15,7 +15,7 @@ return-provenance analysis remain here; compatibility aliases preserve the
 parser's existing import paths.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from pypto.language.typing.type_utils import (  # noqa: PLC2701 — the shared syntax-level seam
     _const_int_value,
@@ -218,9 +218,9 @@ class ShapeDimAliasExpander(ir.IRMutator):
 class ParameterReturnDims(ir.IRMutator):
     """Expand shape computations that can be expressed in the signature."""
 
-    def __init__(self, func: ir.Function) -> None:
+    def __init__(self, func: ir.Function, callees: Mapping[ir.GlobalVar, ir.Function] | None = None) -> None:
         super().__init__()
-        assignments = InlineReturnProvenanceCollector()
+        assignments = InlineReturnProvenanceCollector(callees)
         assignments.visit_stmt(func.body)
         parameter_ids = {param.unique_id for param in func.params}
         self.params = parameter_ids - assignments.assigned_ids
@@ -299,19 +299,38 @@ class ParameterReturnDims(ir.IRMutator):
 class InlineReturnProvenanceCollector(ir.IRVisitor):
     """Check that a trailing inline return has no competing return or rebound formal."""
 
-    def __init__(self) -> None:
+    def __init__(self, callees: Mapping[ir.GlobalVar, ir.Function] | None = None) -> None:
         super().__init__()
+        self.callees = callees
         self.return_count = 0
         self.assigned_ids: set[int] = set()
         self.assignment_counts: dict[int, int] = {}
+
+    def _record_assignment(self, var: ir.Var) -> None:
+        self.assigned_ids.add(var.unique_id)
+        self.assignment_counts[var.unique_id] = self.assignment_counts.get(var.unique_id, 0) + 1
+
+    def visit_call(self, op: ir.Call) -> None:
+        if self.callees is not None and isinstance(op.op, ir.GlobalVar):
+            # An Out/InOut scalar is another definition even before inlining.
+            # With no signature, a scalar passed by name might be writable.
+            callee = self.callees.get(op.op)
+            directions = callee.param_directions if callee is not None else ()
+            for i, arg in enumerate(op.args):
+                if (
+                    isinstance(arg, ir.Var)
+                    and isinstance(arg.type, ir.ScalarType)
+                    and (i >= len(directions) or directions[i] != ir.ParamDirection.In)
+                ):
+                    self._record_assignment(arg)
+        super().visit_call(op)
 
     def visit_return_stmt(self, op: ir.ReturnStmt) -> None:
         self.return_count += 1
         super().visit_return_stmt(op)
 
     def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
-        self.assigned_ids.add(op.var.unique_id)
-        self.assignment_counts[op.var.unique_id] = self.assignment_counts.get(op.var.unique_id, 0) + 1
+        self._record_assignment(op.var)
         super().visit_assign_stmt(op)
 
 
