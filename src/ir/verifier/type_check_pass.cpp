@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -38,6 +40,7 @@
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/verification_error.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
@@ -309,8 +312,9 @@ void TypeChecker::CollectVarValues() {
 class AsyncHandleChecker : public IRVisitor {
  public:
   AsyncHandleChecker(StmtPtr body, std::vector<Diagnostic>& diagnostics)
-      : body_(std::move(body)), diagnostics_(diagnostics) {}
+      : definitions_(std::move(body)), diagnostics_(diagnostics) {}
 
+  std::unordered_set<const Var*> deferred_gets;
   void VisitStmt(const StmtPtr& stmt) override;
   void VisitExpr_(const CallPtr& op) override;
 
@@ -336,19 +340,9 @@ class AsyncHandleChecker : public IRVisitor {
   }
   void VisitStmt_(const BreakStmtPtr& stmt) override { CheckExit(stmt); }
   void VisitStmt_(const ContinueStmtPtr& stmt) override { CheckExit(stmt); }
-  StmtPtr body_;
+  AsyncHandleDefinitions definitions_;
   std::vector<Diagnostic>& diagnostics_;
-  std::optional<VarValueCollector> var_values_;
   std::optional<std::unordered_map<const Var*, bool>> prefetch_handles_;
-  // Keep the SSA definition as well as its RHS: two executions of an identical
-  // make_session call still produce distinct mutable session objects.
-  struct Definition {
-    ExprPtr identity;
-    ExprPtr value;
-  };
-  std::unordered_map<const Var*, Definition> async_definitions_;
-  Definition ResolveAsyncDefinition(const ExprPtr& expr);
-  const VarValueCollector& Values();
 
   bool IsPrefetchHandle(const ExprPtr& expr);
   void CheckAsyncOperands(const CallPtr& op);
@@ -389,27 +383,6 @@ void AsyncHandleChecker::CheckExit(const StmtPtr& stmt) {
   }
 }
 
-const VarValueCollector& AsyncHandleChecker::Values() {
-  if (!var_values_) var_values_.emplace().VisitStmt(body_);
-  return *var_values_;
-}
-
-AsyncHandleChecker::Definition AsyncHandleChecker::ResolveAsyncDefinition(const ExprPtr& expr) {
-  auto var = AsVarLike(expr);
-  if (!var) return {expr, expr};
-  // A loop-carried handle can refer back to itself. Merged values and function
-  // parameters without a unique local producer cannot identify a submission.
-  auto [entry, inserted] = async_definitions_.try_emplace(var.get());
-  if (!inserted) return entry->second;
-  const auto& values = Values().values;
-  auto found = values.find(var.get());
-  if (found == values.end() || found->second.size() != 1) return {};
-  const auto& rhs = found->second.front();
-  auto& definition = entry->second;
-  definition = AsVarLike(rhs) ? ResolveAsyncDefinition(rhs) : Definition{var, rhs};
-  return definition;
-}
-
 bool IsTileAsyncTransfer(const CallPtr& op) {
   return IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async");
 }
@@ -422,7 +395,7 @@ bool AsyncHandleChecker::IsPrefetchHandle(const ExprPtr& expr) {
   auto var = AsVarLike(expr);
   if (!var) return is_prefetch(expr);
   if (!prefetch_handles_) {
-    prefetch_handles_ = Values().CommonOrigins<bool>(
+    prefetch_handles_ = definitions_.Values().CommonOrigins<bool>(
         [](const TypePtr& type) { return IsA<AsyncEventType>(type) || IsA<AsyncSessionType>(type); },
         [&](const ExprPtr& value) { return std::make_pair(AsVarLike(value).get(), is_prefetch(value)); });
   }
@@ -434,7 +407,8 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   const auto mismatch = [&](const std::string& message) {
     Report(op->span_, op->op_->name_ + " " + message);
   };
-  if (IsOp(op, "pld.tile.get_async")) {
+  if (IsOp(op, "pld.tile.get_async") &&
+      op->GetKwarg<int>("cqe_policy", 0) != static_cast<int>(UrmaCqePolicy::NoCqe)) {
     auto assign = As<AssignStmt>(statement_);
     if (assign && assign->value_ == op) {
       region_->pending_gets.insert(assign->var_.get());
@@ -443,7 +417,7 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     }
   }
   if (IsTileAsyncTransfer(op) && op->args_.size() == 4) {
-    if (!IsOp(As<Call>(ResolveAsyncDefinition(op->args_[3]).value), "pld.system.make_session")) {
+    if (!IsOp(As<Call>(definitions_.Resolve(op->args_[3]).value), "pld.system.make_session")) {
       mismatch("requires a session from pld.system.make_session in this function");
     }
     return;
@@ -462,14 +436,23 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
     }
     return;
   }
-  auto event = ResolveAsyncDefinition(op->args_[0]).value;
-  auto field = As<TupleGetItemExpr>(event);
-  const auto producer = field && field->index_ == 1 ? ResolveAsyncDefinition(field->tuple_) : Definition{};
+  const auto producer = definitions_.EventProducer(op->args_[0]);
   auto submit = As<Call>(producer.value);
-  if (IsOp(submit, "pld.tile.get_async") &&
-      !region_->pending_gets.erase(AsVarLike(producer.identity).get())) {
-    mismatch(
-        "requires a preceding, unconsumed pld.tile.get_async event in the same branch and loop iteration");
+  if (IsOp(submit, "pld.tile.get_async")) {
+    if (submit->GetKwarg<int>("cqe_policy", 0) == static_cast<int>(UrmaCqePolicy::NoCqe)) {
+      mismatch("cannot consume a NoCqe event");
+      return;
+    }
+    if (!region_->pending_gets.erase(AsVarLike(producer.identity).get())) {
+      mismatch(
+          "requires a preceding, unconsumed pld.tile.get_async event in the same branch and loop iteration");
+    }
+    if (IsOp(op, "pld.system.defer_wait_event")) {
+      if (!submit->kwargs_.empty()) {
+        mismatch("requires wait_event when GET submission controls are specified");
+      }
+      deferred_gets.insert(AsVarLike(producer.identity).get());
+    }
   }
   const bool implicit_session = IsOp(submit, "pld.tensor.get_async_event");
   const bool explicit_session = IsTileAsyncTransfer(submit);
@@ -478,11 +461,11 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   } else if (implicit_session && op->args_.size() == 2) {
     mismatch("requires the event-only form for tensor GET; omit the session argument");
   } else if (op->args_.size() == 2) {
-    const auto session = ResolveAsyncDefinition(op->args_[1]);
+    const auto session = definitions_.Resolve(op->args_[1]);
     if (!IsOp(As<Call>(session.value), "pld.system.make_session")) {
       mismatch("requires an explicit session from pld.system.make_session");
     } else if (explicit_session && submit->args_.size() == 4 &&
-               ResolveAsyncDefinition(submit->args_[3]).identity != session.identity) {
+               definitions_.Resolve(submit->args_[3]).identity != session.identity) {
       mismatch("requires the same session that submitted the transfer");
     }
   }
@@ -1148,6 +1131,17 @@ class TypeCheckPropertyVerifierImpl : public PropertyVerifier {
     }
   }
 };
+
+std::unordered_set<const Var*> CollectDeferredScatterGets(const StmtPtr& body) {
+  std::vector<Diagnostic> diagnostics;
+  AsyncHandleChecker checker(body, diagnostics);
+  checker.VisitStmt(body);
+  if (!diagnostics.empty()) {
+    const auto& diag = diagnostics.front();
+    CHECK_SPAN(false, diag.span) << diag.message;
+  }
+  return std::move(checker.deferred_gets);
+}
 
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier() {
   return std::make_shared<AsyncHandleProvenanceVerifier>();

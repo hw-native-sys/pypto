@@ -17,10 +17,25 @@ The contract is **two-sided**:
   `pto.comm.ttest`) requires an explicit `pto.cmo.cacheinvalid all
   #pto.address_space<gm>` first, so the reader sees the peer's fresh write.
 
-That `ttest` half of the consume side is a statement about the hardware contract,
-not about this pass: PyPTO has no `ttest` operator, so `pld.system.wait` is the
-only consume-side point the pass can recognise. If a `ttest` op is ever added,
-`StmtEffect` must classify it as `Effect::kWait` too.
+A distributed GET can asynchronously overwrite cached local GM. Its event wait
+marks a whole-GM acquire as pending. Before the next scalar GM read, partial
+scalar write or opaque operation that may access cached payload, the pass emits
+one `system.cacheinvalid()`. Multiple completed GETs share this
+invalidate, including when another transfer is submitted between waits. A PUT updates
+peer GM. Pure tile DMA and register arithmetic can leave the acquire pending,
+and a kernel returning without a cached consumer needs no GET acquire.
+
+```text
+GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
+       → cacheinvalid all → scalar_load(b)
+```
+
+At branches and loop headers the pass accounts for pending GETs on incoming
+paths, including loop back edges and exits. It conservatively treats a cached
+payload access as a possible alias of any GET destination.
+
+On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
+issues a whole-GM invalidate at entry. An ordinary tile DMA copy needs no entry invalidate.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -30,7 +45,8 @@ distinguished by arity:
 | Region | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-Generated wait acquires use `system.cacheinvalid(comm_acquire=True)`. Codegen
+Signal waits in kernels with an entry acquire or GET wait also use an untagged
+whole-GM invalidate. Other signal waits use `system.cacheinvalid(comm_acquire=True)`. Codegen
 adds `{pto.comm_acquire}`, which lets PTOAS omit the CMO when it proves scalar
 GM cache maintenance is unnecessary. Explicit and release markers remain untagged.
 
@@ -39,9 +55,7 @@ barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
 
 ## What the pass inserts
 
-Verified empirically on ptoas 0.50, the contract reduces to **two purely-local
-rules** — the *notify* itself needs no marker. A single structural traversal
-(`InsertCommMarkers`), with no control-flow state, inserts:
+The structural part of the pass places the following publication and signal markers.
 
 - **after each local publishing write** — a `tile.store` or `tensor.write` into a
   window-bound destination, or a `get` into a window-bound local destination: a
@@ -53,7 +67,7 @@ rules** — the *notify* itself needs no marker. A single structural traversal
   unregistered user function whose body is not analysed here (no single
   addressable region): a conservative **whole-GM** `system.cacheinvalid()` +
   `system.fence`;
-- **after each wait** — a **whole-GM** `system.cacheinvalid` (the consume-side
+- **after each signal wait** — a **whole-GM** `system.cacheinvalid` (the consume-side
   invalidate before the next cacheable read). **Batched**: a run of consecutive
   waits, or a *pure wait-loop* (a `for`/`while` whose body — through `if`/`seq`
   nesting — contains only waits **and at least one**, e.g. the mesh composite's
@@ -164,9 +178,9 @@ A `remote_load` (result is a tile, no GM write) and a `tile.store` / `tensor.wri
 / `get` whose destination is a plain `Tensor` rather than a window-bound
 `DistributedTensor` are **not** publishing writes — no marker at all.
 
-## Algorithm — one structural traversal, with consume-side batching
+## Publication and signal-wait traversal
 
-The pass carries one piece of control-flow state — a flag that suppresses the
+The signal-wait traversal carries one piece of control-flow state — a flag that suppresses the
 per-wait invalidate while visiting the body of a **pure wait-loop** (a `for`/`while`
 whose body contains only `pld.system.wait` through seq/if nesting — **at least
 one** — with memory-inert control expressions; a wait-free loop is not a pure

@@ -2403,6 +2403,16 @@ class AtomicType(enum.IntEnum):
     Add = 1
     """Atomically add the source data into the destination."""
 
+class UrmaCqePolicy(enum.IntEnum):
+    OneCqe = 0
+    NoCqe = 1
+    Final = 2
+
+class AsyncSubmitMode(enum.IntEnum):
+    Immediate = 0
+    Defer = 1
+    DeferAndSubmit = 2
+
 class CommEngine(enum.IntEnum):
     """Communication engine selected by distributed ops."""
 
