@@ -140,6 +140,43 @@ def test_static_register_bounds_after_reassigning_offset(last_value):
             program(body)
 
 
+@pytest.mark.parametrize("middle", [64, 128])
+def test_static_register_bounds_from_plain_branch_assignment(middle):
+    body = f"""
+        for segment in pl.range(3):
+            offset = 0
+            if segment == 1:
+                offset = segment * 0 + {middle}
+            else:
+                offset = segment * 0
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if middle == 64:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 1: .*offset 128"):
+            program(body)
+
+
+@pytest.mark.parametrize("trips", [2, 3])
+def test_static_child_register_bounds_inside_while(trips):
+    body = f"""
+        while True:
+            for segment in pl.range({trips}):
+                with pl.reg_scope():
+                    x = pl.reg.load(src, segment * 64, lanes=64)
+                    dst = pl.reg.store(dst, 0, x)
+            break
+    """
+    if trips == 2:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 2: .*offset 128"):
+            program(body)
+
+
 def test_large_static_loop_rejects_unproven_interior_offset():
     with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.load offset bounds for every iteration"):
         program("""

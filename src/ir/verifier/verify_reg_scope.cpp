@@ -172,7 +172,7 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     std::vector<Binding> results;
     auto visit_path = [&](const StmtPtr& body) {
       const auto mark = bindings_.size();
-      ++binding_generation_;
+      if (!condition.has_value()) ++binding_generation_;
       flow_ = kNext;
       if (body) VisitStmt(body);
       if ((flow_ & kNext) && !branch->return_vars_.empty()) {
@@ -193,7 +193,9 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     };
     if (!condition || *condition) visit_path(branch->then_body_);
     if (!condition || !*condition) visit_path(branch->else_body_.value_or(nullptr));
-    ++binding_generation_;
+    // A selected path supplies the reaching definitions of pre-SSA names.
+    // Distinct executions of an unresolved branch must keep those names isolated.
+    if (!condition.has_value()) ++binding_generation_;
     uncertain_guard_ = outer_guard;
     flow_ = paths;
     for (size_t i = 0; i < results.size(); ++i) {
