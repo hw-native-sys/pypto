@@ -145,6 +145,7 @@ class InnerResultEscapeProbe : public IRVisitor {
   bool Escapes() {
     if (!wrapper_ || !wrapper_->body_) return false;
     VisitStmt(wrapper_->body_);
+    if (result_vars_.empty()) return false;
     std::vector<const Var*> pending = return_vars_ordered_;
     std::unordered_set<const Var*> seen;
     while (!pending.empty()) {
@@ -158,9 +159,23 @@ class InnerResultEscapeProbe : public IRVisitor {
     return false;
   }
 
+  /// True for the inner kernel call, whether it is a plain Call or a Submit.
+  ///
+  /// FindWrapperInnerCall returns a Submit through the transient Call view, so
+  /// pointer identity against the Submit stored in the body would never match.
+  [[nodiscard]] bool IsInnerCall(const ExprPtr& value) const {
+    if (!inner_call_ || !inner_call_->op_) return false;
+    const auto same_callee = [&](const OpPtr& op) {
+      return op && (op == inner_call_->op_ || op->name_ == inner_call_->op_->name_);
+    };
+    if (auto call = As<Call>(value)) return call.get() == inner_call_.get() || same_callee(call->op_);
+    if (auto submit = As<Submit>(value)) return same_callee(submit->op_);
+    return false;
+  }
+
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
-    if (op->value_.get() == inner_call_.get()) result_vars_.insert(op->var_.get());
+    if (IsInnerCall(op->value_)) result_vars_.insert(op->var_.get());
     if (auto rhs = AsVarLike(op->value_)) {
       aliases_.emplace(op->var_.get(), rhs.get());
     } else if (auto element = As<TupleGetItemExpr>(op->value_)) {
@@ -694,6 +709,15 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   LocalDefinitions local_definitions;
   if (wrapper_func->body_) local_definitions.VisitStmt(wrapper_func->body_);
   std::unordered_map<const Var*, std::string> materialized_views;
+  // Which inner parameter the kernel returns decides whether a materialized
+  // view can affect the wrapper's result alias. A read-only Input view cannot;
+  // only the returned Out/InOut slot can.
+  FunctionPtr inner_callee;
+  if (inner_call && inner_call->op_) inner_callee = program_->GetFunction(inner_call->op_->name_);
+  const auto returned_param =
+      inner_callee ? return_lineage::ExplicitReturnedParamIndex(inner_callee) : std::nullopt;
+  bool returned_view_materialized = false;
+  bool any_output_view_materialized = false;
 
   std::vector<ParamEntry> params;
   for (size_t inner_idx = 0; inner_idx < inner_call->args_.size(); ++inner_idx) {
@@ -746,6 +770,8 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           << "; DeriveCallDirections must run before orchestration codegen";
       INTERNAL_CHECK_SPAN(inner_directions[inner_idx] != ArgDirection::Scalar, inner_call->span_)
           << "Internal error: tensor view arg " << inner_idx << " of the inner call is classified Scalar";
+      if (inner_directions[inner_idx] != ArgDirection::Input) any_output_view_materialized = true;
+      if (returned_param.has_value() && *returned_param == inner_idx) returned_view_materialized = true;
 
       auto [cached, inserted] = materialized_views.try_emplace(inner_arg_var.get());
       if (inserted) {
@@ -933,8 +959,11 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
 
   // A kernel result written through a materialized view and returned from the
   // wrapper would alias the parent tensor (offset zero) because return lineage
-  // stops at narrowing views. Reject it before emitting a wrong alias.
-  if (!materialized_views.empty() && InnerResultEscapeProbe(inner_call, wrapper_func).Escapes()) {
+  // stops at narrowing views. Reject it before emitting a wrong alias. When the
+  // returned slot is unknown, any output view is treated as a candidate.
+  const bool view_may_alias_return =
+      returned_param.has_value() ? returned_view_materialized : any_output_view_materialized;
+  if (view_may_alias_return && InnerResultEscapeProbe(inner_call, wrapper_func).Escapes()) {
     CHECK_SPAN(false, inner_call->span_)
         << "Orchestration codegen cannot return a kernel result written through a materialized view; "
            "bind the view before the pl.spmd scope or return the parent tensor";
