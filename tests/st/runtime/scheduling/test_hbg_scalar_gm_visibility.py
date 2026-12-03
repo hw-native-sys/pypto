@@ -56,11 +56,9 @@ def test_scalar_read_after_mte_publication(test_config):
     # entry acquire, so a cold D-cache cannot hide its removal from codegen.
     pto_dir = compiled.output_dir / "ptoas"
     consumer = (pto_dir / "snapshot.pto").read_text()
-    assert (
-        consumer.index("pto.cmo.cacheinvalid all")
-        < consumer.index("pto.fence.barrier_all")
-        < consumer.index("pto.load ")
-    )
+    before_load = consumer[: consumer.index("pto.load ")]
+    assert before_load.count("pto.cmo.cacheinvalid all") == 1
+    assert "pto.fence.barrier_all" not in before_load
     assert "pto.cmo.cacheinvalid" not in (pto_dir / "publish.pto").read_text()
     if test_config.codegen_only:
         return

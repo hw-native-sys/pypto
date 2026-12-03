@@ -20,14 +20,14 @@ The contract is **two-sided**:
 A distributed GET can asynchronously overwrite cached local GM. Its event wait
 marks a whole-GM acquire as pending. Before the next scalar GM read, partial
 scalar write or opaque operation that may access cached payload, the pass emits
-`system.cacheinvalid()` and `system.fence()`. Multiple completed GETs share this
-pair, including when another transfer is submitted between waits. A PUT updates
+one `system.cacheinvalid()`. Multiple completed GETs share this
+invalidate, including when another transfer is submitted between waits. A PUT updates
 peer GM. Pure tile DMA and register arithmetic can leave the acquire pending,
 and a kernel returning without a cached consumer needs no GET acquire.
 
 ```text
 GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
-       → cacheinvalid all → fence → scalar_load(b)
+       → cacheinvalid all → scalar_load(b)
 ```
 
 At branches and loop headers the pass accounts for pending GETs on incoming
@@ -35,7 +35,7 @@ paths, including loop back edges and exits. It conservatively treats a cached
 payload access as a possible alias of any GET destination.
 
 On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
-acquires at entry. An ordinary tile DMA copy needs no entry invalidate.
+issues a whole-GM invalidate at entry. An ordinary tile DMA copy needs no entry invalidate.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -45,7 +45,7 @@ distinguished by arity:
 | Region | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | Whole-GM | `system.cacheinvalid()` (no args) | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-Signal waits in kernels with an entry acquire or GET wait also use an ordered
+Signal waits in kernels with an entry acquire or GET wait also use an untagged
 whole-GM invalidate. Other signal waits use `system.cacheinvalid(comm_acquire=True)`. Codegen
 adds `{pto.comm_acquire}`, which lets PTOAS omit the CMO when it proves scalar
 GM cache maintenance is unnecessary. Explicit and release markers remain untagged.

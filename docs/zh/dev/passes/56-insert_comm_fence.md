@@ -15,18 +15,18 @@
   的最新写。
 
 异步 GET 会覆盖本地 GM。GET 的 `wait_event` 完成后，pass 记下需要刷新本核缓存；
-首次可能通过 D-cache 读取数据、部分标量写或不透明调用之前，再插入一组
-`system.cacheinvalid()` 和 `system.fence()`。即使两次等待之间还有其他传输提交，
-多个已完成的 GET 也可以共用这一组指令。PUT 写入 peer 的 GM。纯 tile DMA 和寄存器运算
+首次可能通过 D-cache 读取数据、部分标量写或不透明调用之前，再插入一条
+`system.cacheinvalid()`。即使两次等待之间还有其他传输提交，
+多个已完成的 GET 也可以共用这条失效指令。PUT 写入 peer 的 GM。纯 tile DMA 和寄存器运算
 无需消费这次失效；kernel 返回前始终没有缓存消费者时可以省掉它。
 
 ```text
 GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
-       → cacheinvalid all → fence → scalar_load(b)
+       → cacheinvalid all → scalar_load(b)
 ```
 
 pass 在分支汇合、循环回边及退出处合并待处理状态，保守地把缓存访问视为可能与 GET 目的区重叠。
-A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入全 GM 失效和 fence。
+A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
 纯 tile DMA 拷贝无需入口维护。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
@@ -36,7 +36,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-带入口维护或 GET 等待的 kernel 在信号等待后也使用全 GM 失效和 fence。其他信号等待使用
+带入口维护或 GET 等待的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
 `system.cacheinvalid(comm_acquire=True)`，允许 PTOAS 在不需要缓存维护时省略 CMO。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM

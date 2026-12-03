@@ -37,16 +37,15 @@
  *     `system.fence`. Both transfers bypass the producer scalar data cache.
  *   - after a **signal wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
  *     communication acquire. In kernels with GET waits or A5 HBG cached GM accesses,
- *     emit a non-elidable invalidate followed by a GM fence (DCCI then DSB).
- *     The latter kernels also need this pair at task entry, after dependency
- *     completion but before the first scalar access. PTOAS may omit a tagged
+ *     emit a non-elidable invalidate. The latter kernels also invalidate
+ *     at task entry after dependency completion and before the first scalar access. PTOAS may omit a tagged
  *     acquire when scalar GM cache maintenance is unnecessary. Batched:
  *     a *pure wait-loop* (a for/while whose body contains only waits through
  *     seq/if nesting, with memory-inert control expressions) and a run of
  *     consecutive waits each share ONE whole-GM cacheinvalid after the loop/run
  *     instead of one after every wait — nothing memory-touching happens between
  *     the waits, so after the last is equivalent to after every wait.
- *   - after a GET event completes, defer its whole-GM invalidate and fence
+ *   - after a GET event completes, defer its whole-GM invalidate
  *     until the next potentially cached local payload access. Multiple waits
  *     can share it, including across intervening submissions and DMA.
  *   - **notify**: nothing.
@@ -313,26 +312,19 @@ StmtPtr MakeCommAcquire(const Span& span) {
   return std::make_shared<EvalStmt>(call, span);
 }
 
-// Consume an existing acquire at this position, or emit the missing pieces.
-// For an ordered acquire DCCI must finish before the first cached access.
-// A tagged CMO is elidable by PTOAS, so it cannot satisfy that obligation.
+// Reuse a whole-GM invalidate, removing the elidable tag when the kernel
+// requires cache maintenance.
 bool AppendAcquire(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& following, size_t& next,
-                   const Span& span, bool ordered) {
+                   const Span& span, bool require_invalidate) {
   const bool existing = next < following.size() && IsCacheInvalidAll(following[next]);
-  const bool replace = existing && ordered && LeafCall(following[next])->GetKwarg<bool>("comm_acquire");
+  const bool replace =
+      existing && require_invalidate && LeafCall(following[next])->GetKwarg<bool>("comm_acquire");
   if (existing && !replace) {
     out.push_back(following[next]);
   } else {
-    out.push_back(ordered ? MakeCacheInvalidAll(span) : MakeCommAcquire(span));
+    out.push_back(require_invalidate ? MakeCacheInvalidAll(span) : MakeCommAcquire(span));
   }
   if (existing) ++next;
-  if (ordered) {
-    if (next == following.size() || !IsLeafOp(following[next], "system.fence")) {
-      out.push_back(MakeNoArgOp("system.fence", span));
-      return true;
-    }
-    out.push_back(following[next++]);
-  }
   return !existing || replace;
 }
 
@@ -390,13 +382,9 @@ class GetPayloadAcquires : public IRMutator {
     const bool after = after_.count(stmt.get()) != 0;
     if (!before && !after) return body;
     std::vector<StmtPtr> out;
-    const auto acquire = [&]() {
-      out.push_back(MakeCacheInvalidAll(stmt->span_));
-      out.push_back(MakeNoArgOp("system.fence", stmt->span_));
-    };
-    if (before) acquire();
+    if (before) out.push_back(MakeCacheInvalidAll(stmt->span_));
     out.push_back(body);
-    if (after) acquire();
+    if (after) out.push_back(MakeCacheInvalidAll(stmt->span_));
     return SeqStmts::Flatten(std::move(out), stmt->span_);
   }
 
@@ -425,14 +413,11 @@ class GetPayloadAcquires : public IRMutator {
   }
 
   Flow AnalyzeImpl(const StmtPtr& stmt, bool pending, bool cached_loop_test) {
+    if (IsCacheInvalidAll(stmt) && !LeafCall(stmt)->GetKwarg<bool>("comm_acquire")) return {false};
     if (auto seq = As<SeqStmts>(stmt)) {
       Flow flow{pending};
-      for (size_t i = 0; i < seq->stmts_.size() && flow.next.has_value(); ++i) {
-        const auto& child = seq->stmts_[i];
-        if (IsCacheInvalidAll(child) && !LeafCall(child)->GetKwarg<bool>("comm_acquire") &&
-            i + 1 < seq->stmts_.size() && IsLeafOp(seq->stmts_[i + 1], "system.fence")) {
-          flow.next = false;
-        }
+      for (const auto& child : seq->stmts_) {
+        if (!flow.next) break;
         const auto part = Analyze(child, *flow.next, cached_loop_test);
         flow.next = part.next;
         flow.on_break |= part.on_break;
@@ -497,8 +482,8 @@ class GetPayloadAcquires : public IRMutator {
 // Consecutive waits with memory-inert operands can share an acquire.
 class InsertCommMarkers : public IRMutator {
  public:
-  InsertCommMarkers(ProgramPtr program, AsyncHandleDefinitions& definitions, bool ordered)
-      : program_(std::move(program)), definitions_(definitions), ordered_(ordered) {}
+  InsertCommMarkers(ProgramPtr program, AsyncHandleDefinitions& definitions, bool require_invalidate)
+      : program_(std::move(program)), definitions_(definitions), require_invalidate_(require_invalidate) {}
 
   StmtPtr MarkTopLevel(const StmtPtr& body, bool entry_acquire) {
     auto marked = MarkBody(body);
@@ -568,7 +553,7 @@ class InsertCommMarkers : public IRMutator {
                              ClassifyWaitLeaf(LeafCall(stmts[i + 1])) == WaitPurity::kPureWithAcquire;
       if (!saved_pwl && (pure_wait_loop || (eff == Effect::kWait && !next_wait))) {
         size_t next = i + 1;
-        changed |= AppendAcquire(out, stmts, next, child->span_, ordered_);
+        changed |= AppendAcquire(out, stmts, next, child->span_, require_invalidate_);
         i = next - 1;
       }
     }
@@ -629,7 +614,7 @@ class InsertCommMarkers : public IRMutator {
     }
     if (!saved_pwl && (eff == Effect::kWait || pure_wait_loop)) {
       size_t next = 0;
-      AppendAcquire(out, {}, next, body->span_, ordered_);
+      AppendAcquire(out, {}, next, body->span_, require_invalidate_);
     }
     if (out.size() == 1) return visited;
     return SeqStmts::Flatten(std::move(out), body->span_);
@@ -753,7 +738,7 @@ class InsertCommMarkers : public IRMutator {
 
   ProgramPtr program_;
   AsyncHandleDefinitions& definitions_;
-  bool ordered_;
+  bool require_invalidate_;
 
   /// Set while visiting a pure wait-loop's body: suppresses the per-wait
   /// consume-side cacheinvalid (the loop's containing sequence emits one
