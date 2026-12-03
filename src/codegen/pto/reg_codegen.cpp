@@ -325,7 +325,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   }
   if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
     CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
-        << "Squeeze-store micro lowering requires contiguous register stores";
+        << "Squeeze-store micro lowering requires contiguous register loads and stores";
     const auto base = pointer(args[0], args[1]);
     auto tile = As<TileType>(args[0]->GetType());
     auto ptr_type = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
@@ -515,15 +515,15 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
       Emit(adjusted + " = arith.addi " + offset + ", " + origin + " : index");
       offset = adjusted;
     }
+    const auto stride = ir::GetKwargOr<int>(call->kwargs_, "block_stride", 0);
+    std::string access = addr->second + "[" + offset + "]";
+    if (stride) {
+      auto scalar = NewNamedTemp("reg_block_stride");
+      Emit(scalar + " = arith.constant " + std::to_string(stride) + " : i16");
+      access += ", " + scalar;
+    }
     if (store) {
-      std::string line =
-          spec->emitter + " " + GetExprAsCode(args[2]) + ", " + addr->second + "[" + offset + "]";
-      const auto stride = ir::GetKwargOr<int>(call->kwargs_, "block_stride", 0);
-      if (stride) {
-        auto scalar = NewNamedTemp("reg_block_stride");
-        Emit(scalar + " = arith.constant " + std::to_string(stride) + " : i16");
-        line += ", " + scalar;
-      }
+      std::string line = spec->emitter + " " + GetExprAsCode(args[2]) + ", " + access;
       // VMI prints the offset type after the pointer. A block stride is an
       // implicit i16 and its predicate is explicit, even for an all-lane store.
       auto types = operand_type(args[2]) + ", " + ptr_type + ", index";
@@ -543,8 +543,8 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
       return true;
     }
     auto name = NewNamedTemp(result->name_hint_);
-    Emit(name + " = " + spec->emitter + " " + addr->second + "[" + offset + "] : " + ptr_type +
-         ", index -> " + GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
+    Emit(name + " = " + spec->emitter + " " + access + " : " + ptr_type + ", index -> " +
+         GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
     BindVarToMlir(result, name);
     return true;
   }

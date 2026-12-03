@@ -131,13 +131,18 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T`. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
-in **32-byte blocks**; `offset` remains in elements. Omission preserves the
-contiguous store. For element size `E`, block width `B = 32 / E`, active lane
-`i` writes element `offset + (i // B) * block_stride * B + i % B`.
+in **32-byte blocks**. The `offset` is in elements. Omitting the stride selects
+contiguous access. For element size `E` and block width `B = 32 / E`, lane
+`i` addresses element `offset + (i // B) * block_stride * B + i % B`.
+A block-strided load requires `lanes` to be a multiple of `B` and each
+accessed block to be initialized. PTOAS lowers it to `vsldb`.
+The compiler proves sparse initialization up to 256 blocks or initialized
+intervals per access. A fully initialized bounding interval also proves the
+load safe.
 Inactive lanes and gaps retain their prior contents. Static bounds include the
 last strided block; initialization checks credit only active written blocks.
 Dynamic offsets remain caller-managed. The memory-effect query returns the
@@ -480,7 +485,7 @@ with pl.reg_scope():
 
 ## Dtype conversion
 
-`convert(value, *, dtype, rounding=None, saturate=None)` returns a VecReg with the
+`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` returns a VecReg with the
 same lanes and destination `dtype`, except packed FP4 decoding doubles the lane count. `value` is the source VecReg. `rounding`
 selects rounding for supported narrowing conversions; `saturate` explicitly
 chooses saturation. They are not universal flags: only the pairs below accept them.
@@ -521,8 +526,13 @@ R rounds to nearest with ties to even; A rounds away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
-Same-dtype DSL conversion returns the original register if both optional
-attributes are omitted. Other dtype pairs are rejected.
+For FP32 → FP16, BF16, INT16, or INT32, `mask` accepts a MaskReg with the same
+lane count as the source. The conversion uses the source predicate granularity
+and clears inactive result lanes to zero.
+PyPTO passes the mask to `pto.vmi.vcvt` as its optional second operand.
+Omitting `mask` converts all logical lanes.
+Same-dtype DSL conversion returns the original register when `rounding`,
+`saturate`, and `mask` are omitted. Other dtype pairs are rejected.
 FP8 conversions preserve logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
 an integer Tile. FP8 arithmetic and direct register stores remain unsupported.

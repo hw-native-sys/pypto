@@ -36,6 +36,7 @@ def memory_program(
     branch_writes=None,
     dynamic_mask=False,
     block_stride=None,
+    load_block_stride=None,
 ):
     ib = IRBuilder()
     with ib.function("memory", span=SPAN, type=ir.FunctionType.AIV) as f:
@@ -89,7 +90,10 @@ def memory_program(
                 "read",
                 "reg.load",
                 [storage, ir.ConstInt(read_offset, DataType.INDEX, SPAN)],
-                {"lanes": read_lanes},
+                {
+                    "lanes": read_lanes,
+                    **({} if load_block_stride is None else {"block_stride": load_block_stride}),
+                },
                 SPAN,
             )
     return ir.Program([f.get_result()], "RegisterMemory", SPAN)
@@ -271,6 +275,18 @@ def test_strided_store_initializes_blocks_without_gaps(write_offset, read_offset
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+def test_strided_load_accepts_uninitialized_gaps():
+    initialize(memory_program(writes=(0,), block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2))
+
+
+def test_strided_load_rejects_an_uninitialized_last_block():
+    program = memory_program(
+        writes=(0,), active=56, block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2
+    )
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
 
 
 @pytest.mark.parametrize("initialized", [False, True])

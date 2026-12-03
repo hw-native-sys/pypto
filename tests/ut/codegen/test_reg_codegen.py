@@ -840,6 +840,7 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, tmp_p
     with passes.PassContext([]):
         source = generate(passes.init_mem_ref()(ir.Program([f.get_result()], "Review", SPAN)))
     cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
+    assert "!pto.vmi.mask<" not in cvt
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
     compile_review_pto(source, tmp_path)

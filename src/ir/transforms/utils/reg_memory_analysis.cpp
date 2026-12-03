@@ -200,8 +200,9 @@ class InitializationChecker : public IRVisitor {
       CHECK_SPAN(*effect.end <= std::numeric_limits<int64_t>::max() / bytes, call->span_)
           << "Register byte interval overflows";
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
+      const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(Contains(effect.root.get(), begin, end), call->span_)
+        CHECK_SPAN(Contains(effect.root.get(), begin, end, stride), call->span_)
             << "reg.load reads an uninitialized interval";
       } else {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -213,7 +214,6 @@ class InitializationChecker : public IRVisitor {
           // generators prove only a prefix, not the entire register width.
           active = it == masks_.end() ? 0 : it->second;
         }
-        const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
         const int64_t block = 32 / bytes;
         // Credit only written blocks; the enclosing interval contains gaps.
         // Bounds inference has already checked this arithmetic for all lanes.
@@ -224,7 +224,7 @@ class InitializationChecker : public IRVisitor {
           // arbitrary count would violate the pass's O(N log N) budget. Keep
           // a fixed-size prefix proof; omitted blocks remain unproved, never
           // initialized gaps or a reason to disable checking this allocation.
-          const int64_t tracked_lanes = std::min(active, kMaxTrackedStoreBlocks * block);
+          const int64_t tracked_lanes = std::min(active, kMaxTrackedRegStrideBlocks * block);
           for (int64_t lane = 0; lane < tracked_lanes; lane += block) {
             const int64_t start = begin + (lane / block) * stride * 32;
             Add(effect.root.get(), start, start + std::min(block, active - lane) * bytes);
@@ -306,10 +306,6 @@ class InitializationChecker : public IRVisitor {
   }
 
  private:
-  // Analysis budget only, not a hardware/API lane limit. Large stores remain
-  // legal; preinitialized destinations retain their complete incoming proof.
-  static constexpr int64_t kMaxTrackedStoreBlocks = 256;
-
   struct Change {
     const Var* root;
     int64_t begin, end;
@@ -330,13 +326,26 @@ class InitializationChecker : public IRVisitor {
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
 
-  // Maximal disjoint intervals make the predecessor of begin the only range
-  // that could contain the entire requested access.
-  bool Contains(const Var* root, int64_t begin, int64_t end) const {
+  // A contiguous load needs one initialized interval. A strided load may skip
+  // gaps. Advance across all whole blocks covered by each initialized interval
+  // so checking a large load costs work per interval, not per lane or block.
+  bool Contains(const Var* root, int64_t begin, int64_t end, int64_t stride) const {
     auto state = initialized_.find(root);
     if (state == initialized_.end()) return false;
-    auto it = state->second.upper_bound(begin);
-    return it != state->second.begin() && std::prev(it)->second >= end;
+    const int64_t block_bytes = 32;
+    const int64_t step = stride * block_bytes;
+    for (int64_t checked = 0; checked < kMaxTrackedRegStrideBlocks; ++checked) {
+      auto it = state->second.upper_bound(begin);
+      if (it == state->second.begin()) return false;
+      const int64_t initialized_end = std::prev(it)->second;
+      if (initialized_end >= end) return true;
+      if (stride == 1 || initialized_end - begin < block_bytes) return false;
+      const int64_t advance = ((initialized_end - begin - block_bytes) / step + 1) * step;
+      // The requested end lies in a whole block beyond initialized_end.
+      // A further block therefore exists and its start is bounded by end.
+      begin += advance;
+    }
+    return false;
   }
   // Union a proven write/output region into the state, recording inverse edits.
   // Empty writes (including unknown/empty masks) establish no new facts.

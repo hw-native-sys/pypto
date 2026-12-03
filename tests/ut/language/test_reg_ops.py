@@ -19,7 +19,10 @@ from pypto.language.parser import ParserError
 
 
 def test_load_signature():
-    assert list(inspect.signature(pl.reg.load).parameters) == ["tile", "offset", "lanes"]
+    params = inspect.signature(pl.reg.load).parameters
+    assert list(params) == ["tile", "offset", "lanes", "block_stride"]
+    assert params["block_stride"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["block_stride"].default is None
 
 
 def test_dynamic_active_mask_roundtrip():
@@ -241,6 +244,20 @@ def test_raw_same_dtype_convert_roundtrip():
     original = function.get_result()
     restored = pl.parse(python_print(original, format=False))
     ir.assert_structural_equal(original, restored, enable_auto_mapping=True)
+
+
+def test_masked_convert_roundtrip():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(src: pl.Tile[[128], pl.FP32, pl.MemorySpace.Vec]):
+        with pl.reg_scope():
+            value = pl.reg.load(src, lanes=128)
+            keep = pl.reg.active_mask(65, lanes=128)
+            _result = pl.reg.convert(value, dtype=pl.INT32, saturate=True, mask=keep)
+
+    printed = python_print(kernel, format=False)
+    assert "mask=keep" in printed
+    assert "rounding='Z'" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 
 @pytest.mark.parametrize(
