@@ -1428,12 +1428,16 @@ def _quantized_peer_case():
     coefficient = torch.tensor([0.5], dtype=torch.float32)
     factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
     words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    product = (a.int() @ b.int()).float()
-    lane0 = product[:32, :64].relu() * 0.5
-    lane0[:16, 32:] = product[48:, 64:96] * 0.125
-    lane0[16:, 32:] = product[48:, 64:96].relu() * -0.25
-    lane1 = product[16:48, 32:96] * factors[:, 32:96]
-    expected = torch.cat([lane0, lane1]).half()
+
+    # pytest-forked collects every case in the parent. Compute the reference matmul in the case worker.
+    def golden(tensors):
+        product = (tensors["a"].int() @ tensors["b"].int()).float()
+        lane0 = product[:32, :64].relu() * 0.5
+        lane0[:16, 32:] = product[48:, 64:96] * 0.125
+        lane0[16:, 32:] = product[48:, 64:96].relu() * -0.25
+        lane1 = product[16:48, 32:96] * factors[:, 32:96]
+        return torch.cat([lane0, lane1]).half()
+
     return st.case(
         _quantized_peer_windows,
         a,
@@ -1441,7 +1445,7 @@ def _quantized_peer_case():
         coefficient,
         words,
         torch.zeros(64, 64, dtype=torch.float16),
-        golden=lambda _: expected,
+        golden=golden,
         atol=0,
         rtol=0,
     )
@@ -1565,21 +1569,6 @@ def _layout_writeback(
     b = torch.randint(-4, 5, (32, 64), generator=generator).half()
     if integer:
         a, b = a.to(torch.int8), b.to(torch.int8)
-    product = (a.int() @ b.int()) if integer else (a.float() @ b.float())
-    if partial_source:
-        lane0, lane1 = product[:16, :32].half(), (product[:16, :32] * 0.5).half()
-    elif split:
-        lane0, lane1 = (value.clone() for value in product.chunk(2, dim=split - 1))
-        if write_window:
-            patch0, patch1 = product[:16, :32].chunk(2, dim=split - 1)
-            lane0[rows // 2 :, cols // 2 :] = patch0
-            lane1[rows // 2 :, cols // 2 :] = patch1
-    elif integer:
-        lane0 = lane1 = product
-    else:
-        lane0, lane1 = (2 * product).half(), product.half()
-        if layout == "nz":
-            lane0[16:, 32:] = product[:16, :32]
 
     def packed(values):
         if layout == "dn":
@@ -1589,14 +1578,35 @@ def _layout_writeback(
             return values.reshape(rows, cols // c0, c0).permute(1, 0, 2).contiguous().reshape(rows, cols)
         return values
 
-    expected = torch.cat((packed(lane0), packed(lane1)))
+    def golden(tensors):
+        lhs, rhs = tensors["a"], tensors["b"]
+        product = (lhs.int() @ rhs.int()) if integer else (lhs.float() @ rhs.float())
+        if partial_source:
+            lane0, lane1 = product[:16, :32].half(), (product[:16, :32] * 0.5).half()
+        elif split:
+            lane0, lane1 = (value.clone() for value in product.chunk(2, dim=split - 1))
+            if write_window:
+                patch0, patch1 = product[:16, :32].chunk(2, dim=split - 1)
+                lane0[rows // 2 :, cols // 2 :] = patch0
+                lane1[rows // 2 :, cols // 2 :] = patch1
+        elif integer:
+            lane0 = lane1 = product
+        else:
+            lane0, lane1 = (2 * product).half(), product.half()
+            if layout == "nz":
+                lane0[16:, 32:] = product[:16, :32]
+
+        return torch.cat((packed(lane0), packed(lane1)))
+
     return st.case(
         main,
         a,
         b,
-        torch.zeros_like(expected),
+        torch.zeros(
+            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
+        ),
         name=f"direct_{layout}_split{split}_f{fractal}_partial{int(partial_source)}_{transfer}_i{int(integer)}",
-        golden=lambda _: expected,
+        golden=golden,
         atol=0,
         rtol=0,
     )
