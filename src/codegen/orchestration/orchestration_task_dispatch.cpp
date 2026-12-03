@@ -145,6 +145,7 @@ class InnerResultEscapeProbe : public IRVisitor {
   bool Escapes() {
     if (!wrapper_ || !wrapper_->body_) return false;
     VisitStmt(wrapper_->body_);
+    if (direct_return_) return true;
     if (result_vars_.empty()) return false;
     std::vector<const Var*> pending = return_vars_ordered_;
     std::unordered_set<const Var*> seen;
@@ -186,6 +187,10 @@ class InnerResultEscapeProbe : public IRVisitor {
 
   void VisitStmt_(const ReturnStmtPtr& op) override {
     for (const auto& value : op->value_) {
+      if (IsInnerCall(value)) direct_return_ = true;
+      if (auto element = As<TupleGetItemExpr>(value); element && IsInnerCall(element->tuple_)) {
+        direct_return_ = true;
+      }
       var_collectors::VarDefUseCollector uses;
       uses.VisitExpr(value);
       for (const auto* used : uses.var_uses_ordered) {
@@ -202,6 +207,7 @@ class InnerResultEscapeProbe : public IRVisitor {
   std::unordered_set<const Var*> return_vars_;
   std::vector<const Var*> return_vars_ordered_;
   std::unordered_map<const Var*, const Var*> aliases_;
+  bool direct_return_{false};
 };
 
 }  // namespace
@@ -715,9 +721,14 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   FunctionPtr inner_callee;
   if (inner_call && inner_call->op_) inner_callee = program_->GetFunction(inner_call->op_->name_);
   // One entry per returned position: a tuple-returning kernel can write the
-  // view through a later slot, not only the first.
-  const auto returned_params = inner_callee ? return_lineage::ExplicitReturnedParamIndices(inner_callee)
-                                            : std::vector<std::optional<size_t>>{};
+  // view through a later slot, not only the first. A single tuple-valued
+  // return keeps the tuple as one position in the plain map, so its elements
+  // are projected separately, the same way tuple return aliasing is resolved.
+  const auto returned_params =
+      inner_callee ? (return_lineage::HasSingleTupleReturn(inner_callee)
+                          ? return_lineage::ReturnedTupleElementParamIndices(inner_callee, program_)
+                          : return_lineage::ExplicitReturnedParamIndices(inner_callee))
+                   : std::vector<std::optional<size_t>>{};
   bool returned_view_materialized = false;
   bool any_output_view_materialized = false;
 
@@ -900,7 +911,8 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
                 // An explicit no-dependency request applies to the materialized
                 // descriptor too, including a read-only view.
                 direction = ArgDirection::NoDep;
-              } else if (direction != ArgDirection::Input && outer_direction == ArgDirection::InOut) {
+              } else if (direction != ArgDirection::Input && direction != ArgDirection::NoDep &&
+                         outer_direction == ArgDirection::InOut) {
                 direction = ArgDirection::InOut;
               }
             }
