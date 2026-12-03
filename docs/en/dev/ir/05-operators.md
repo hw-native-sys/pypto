@@ -677,6 +677,7 @@ follow — the restriction `set_flag` / `wait_flag` already carry.
 | `system.task_is_valid` | Test whether a `TASK_ID` value is a valid (non-sentinel) handle | None; sole positional arg is the TaskId Var |
 | `system.available_cluster_count` | This run's MIX cluster (= AIC) count, read from the device. Result `Scalar[INT32]` | None |
 | `system.available_aiv_count` | This run's standalone AIV core count, read from the device. Result `Scalar[INT32]` | None |
+| `system.assert` | Runtime assertion. One `Scalar[BOOL]` predicate; if false at runtime, orchestration codegen emits `rt_report_fatal(code, "%s", message)` and the runtime latches `SIMPLER_ERROR_INVALID_ARGS` so every later submit / scope boundary becomes a no-op. Required kwargs: `message` (string) and `code` (C identifier naming a `SIMPLER_ERROR_*` constant). Used by lowering passes to guard a dynamic launch-parameter value next to the IR expression that computes it (RFC #2521 §12.3). | `message`, `code` |
 
 Explicit flag calls return `UnknownType` and are retained as `EvalStmt(Call)`.
 `src_pipe` and `dst_pipe` must be distinct concrete `PipeType` values (not `ALL`).

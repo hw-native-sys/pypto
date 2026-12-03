@@ -46,6 +46,34 @@ namespace codegen {
 
 using namespace pypto::ir;  // NOLINT(build/namespaces)
 
+namespace {
+
+// Quote ``value`` as a C++ string literal. Escape ``"``, ``\`` and the control
+// bytes; everything printable passes through. Shared by the ``system.assert``
+// codegen path and anything else that interpolates a user string into emitted
+// C++ (e.g. in an ``rt_report_fatal`` argument).
+std::string QuoteCppString(const std::string& value) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string out = "\"";
+  for (char c : value) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (byte < 0x20 || byte == 0x7f) {
+      out += "\\x";
+      out += kHex[byte >> 4];
+      out += kHex[byte & 0xf];
+    } else {
+      out += c;
+    }
+  }
+  out += '"';
+  return out;
+}
+
+}  // namespace
+
 OrchestrationStmtCodegen::OrchestrationStmtCodegen(
     const ProgramPtr& prog, KernelRegistrations* registrations, const std::vector<VarPtr>& params,
     std::unordered_map<const Var*, std::string> param_to_emit_name, std::set<std::string> param_name_set,
@@ -500,17 +528,24 @@ void OrchestrationStmtCodegen::VisitStmt_(const EvalStmtPtr& eval) {
   if (auto call = AsCallOrSubmitView(eval->expr_)) {
     const std::string& op_name = call->op_->name_;
     // system.assert: when the predicate is false at runtime, call rt_report_fatal
-    // with the attached error code and message. The runtime latches the fatal and
-    // turns every later submit / scope boundary into a no-op, so no return is
-    // emitted (this dispatch may sit inside a scope with a non-void return type).
+    // with the attached error code and message. ``rt_report_fatal`` is printf-
+    // style, so use ``"%s"`` and pass the escaped message as a C++ string
+    // literal — otherwise a ``%`` inside the message would be consumed as a
+    // format directive and ``"`` / ``\`` / newlines would break compilation.
+    // ``code`` is a C identifier (the IR op validates this on construction) so
+    // it can be interpolated verbatim. The runtime latches the fatal and turns
+    // every later submit / scope boundary into a no-op, so no return is emitted
+    // (this dispatch may sit inside a scope with a non-void return type).
     if (IsOp(call, "system.assert")) {
       INTERNAL_CHECK_SPAN(call->args_.size() == 1, eval->span_)
           << "Internal error: system.assert expects exactly 1 predicate argument, got " << call->args_.size();
+      INTERNAL_CHECK_SPAN(call->HasKwarg("code") && call->HasKwarg("message"), eval->span_)
+          << "Internal error: system.assert reached codegen without the required 'code' and 'message' kwargs";
       const std::string pred_expr = GenerateExprString(call->args_[0]);
-      const std::string code = call->GetKwarg<std::string>("code", "SIMPLER_ERROR_INVALID_ARGS");
-      const std::string message = call->GetKwarg<std::string>("message", "assertion failed");
+      const std::string code = call->GetKwarg<std::string>("code");
+      const std::string message = call->GetKwarg<std::string>("message");
       EmitIndentedLine("if (!(" + pred_expr + ")) {");
-      EmitIndentedLine("    rt_report_fatal(" + code + ", \"" + message + "\");");
+      EmitIndentedLine("    rt_report_fatal(" + code + ", \"%s\", " + QuoteCppString(message) + ");");
       EmitIndentedLine("}");
       return;
     }
