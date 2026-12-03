@@ -123,7 +123,7 @@ def _two_calls(first: str, second: str) -> ir.Program:
     program = pl.parse(f"""
 import pypto.language as pl
 @pl.program
-class Calls:
+class Before:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(
         self, x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]],
@@ -158,8 +158,33 @@ class Calls:
     ],
 )
 def test_every_call_and_submit_must_agree(first, second, expected):
-    program = _two_calls(first, second)
-    after = passes.annotate_gm_origins()(program)
+    before = _two_calls(first, second)
+    expected_program = pl.parse(f"""
+import pypto.language as pl
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]],
+    ) -> pl.Tensor[[16], pl.FP32]:
+        pl.func_attr({expected})
+        return dst
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[16], pl.FP32], dst: pl.Out[pl.Tensor[[16], pl.FP32]],
+    ) -> pl.Tensor[[16], pl.FP32]:
+        a = pl.create_tensor([16], dtype=pl.FP32)
+        b = pl.create_tensor([16], dtype=pl.FP32)
+        c = pl.create_tensor([16], dtype=pl.FP32)
+        r = self.kernel({first})
+        with pl.manual_scope():
+            s, task = pl.submit(self.kernel, {second})
+        return s
+""")
+    assert isinstance(expected_program, ir.Program)
+    after = passes.annotate_gm_origins()(before)
+    ir.assert_structural_equal(after, expected_program)
     assert _origins(_kernel(after)) == expected
     twice = passes.annotate_gm_origins()(after)
     assert twice.same_as(after)
@@ -405,9 +430,11 @@ class Slices:
 @pytest.mark.parametrize(
     ("alternative", "second", "swap", "expected"),
     [
+        # Views of one helper result share an allocation. Separate helper calls create distinct ones.
         ("filled", "value", False, [1, 1, 0, 2]),
         ("x", "value", False, [None, None, 0, 1]),
         ("filled", "self.make(x, cond)", False, [1, 2, 0, 3]),
+        # Swapping the two views across calls loses consensus for both. The caller's dst stays group 1.
         ("filled", "self.make(x, cond)", True, [None, None, 0, 1]),
     ],
 )
@@ -458,6 +485,71 @@ class HelperAllocation:
     assert _origins(_kernel(after)) == {
         f"gm_origin.{index}": group for index, group in enumerate(expected) if group is not None
     }
+
+
+@pytest.mark.parametrize(
+    ("helper_result", "groups"),
+    [
+        pytest.param("pl.create_tensor([8], dtype=pl.FP32)", [1, 1, 2, 3, 4], id="direct-create"),
+        pytest.param("pl.slice(pl.slice(x, [16], [8]), [8], [4])", [1, 1, 1, 0, 1], id="nested-slice"),
+    ],
+)
+def test_unflattened_helper_result_keeps_allocation_identity(helper_result, groups):
+    # Reusing one return preserves identity. Two calls on the same input share a root only for a view.
+    expected = {f"gm_origin.{i}": group for i, group in enumerate(groups)}
+    before = pl.parse(f"""
+import pypto.language as pl
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Graph)
+    def make(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        return {helper_result}
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, a: pl.Tensor[[8], pl.FP32], reused: pl.Tensor[[8], pl.FP32], sibling: pl.Tensor[[8], pl.FP32],
+        external_result: pl.Tensor[[8], pl.FP32], caller_view: pl.Tensor[[8], pl.FP32],
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return a
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        local = pl.create_tensor([32], dtype=pl.FP32)
+        caller_view = pl.slice(local, [8], [0])
+        first = self.make(local)
+        sibling = self.make(local)
+        external_result = self.make(x)
+        return self.kernel(first, first, sibling, external_result, caller_view)
+""")
+    expected_program = pl.parse(f"""
+import pypto.language as pl
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.Graph)
+    def make(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        return {helper_result}
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self, a: pl.Tensor[[8], pl.FP32], reused: pl.Tensor[[8], pl.FP32], sibling: pl.Tensor[[8], pl.FP32],
+        external_result: pl.Tensor[[8], pl.FP32], caller_view: pl.Tensor[[8], pl.FP32],
+    ) -> pl.Tensor[[8], pl.FP32]:
+        pl.func_attr({expected})
+        return a
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        local = pl.create_tensor([32], dtype=pl.FP32)
+        caller_view = pl.slice(local, [8], [0])
+        first = self.make(local)
+        sibling = self.make(local)
+        external_result = self.make(x)
+        return self.kernel(first, first, sibling, external_result, caller_view)
+""")
+    assert isinstance(before, ir.Program) and isinstance(expected_program, ir.Program)
+    after = passes.annotate_gm_origins()(before)
+    ir.assert_structural_equal(after, expected_program)
+    assert _origins(_kernel(after)) == expected
 
 
 def test_nested_helper_preserves_aliases_between_fresh_tuple_results():

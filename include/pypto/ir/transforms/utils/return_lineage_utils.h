@@ -171,9 +171,10 @@ std::vector<std::optional<size_t>> TraceToParamIndices(const std::vector<VarPtr>
                                                        const std::vector<VarPtr>& params,
                                                        const ProgramPtr& program);
 
-/// Storage-only facts for a single body. A designated root may point directly
-/// to an equivalent designated root. Every other key must be a uniquely bound
-/// metadata-only view; its value is the immediate descriptor that it views.
+/// Storage-only facts for a single body. Designated roots in the same origin
+/// group may map to one representative, even for distinct external buffers.
+/// Equal representatives therefore do not establish that two tensors must alias.
+/// Any other key is a uniquely bound metadata-only view of its mapped descriptor.
 using StorageAliases = std::unordered_map<const Var*, const Var*>;
 
 /// Expression generalization of TraceToParamIndices.

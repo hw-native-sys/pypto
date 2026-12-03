@@ -112,6 +112,7 @@ class TestPrefetchPTOCodegen:
 
         mlir = codegen.PTOCodegen().generate(ir.Program([func], func.name, optimized.span))
         signature_line = next(line.strip() for line in mlir.splitlines() if "func.func @ordered(" in line)
+        # All three tensor parameters come from the caller and share external storage group 0.
         assert re.search(
             r"func\.func @ordered\("
             r"%arg0: !pto\.ptr<f32> \{pypto\.gm_origin = 0 : i64\}, "

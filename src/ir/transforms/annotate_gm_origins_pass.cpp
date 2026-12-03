@@ -11,12 +11,14 @@
 
 #include <algorithm>
 #include <any>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -30,7 +32,8 @@ namespace {
 FunctionPtr WithGmOrigins(const FunctionPtr& func, const std::vector<std::optional<int>>& groups) {
   std::vector<std::pair<std::string, int>> expected;
   for (size_t i = 0; i < groups.size(); ++i) {
-    if (groups[i]) expected.emplace_back(MakeGmOriginAttrKey(i), *groups[i]);
+    const auto& group = groups[i];
+    if (group) expected.emplace_back(MakeGmOriginAttrKey(i), *group);
   }
 
   // Compare only compiler-owned attrs. This also catches obsolete indices,

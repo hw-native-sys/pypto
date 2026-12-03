@@ -3,7 +3,7 @@
 在最终设备表示边界，将完成存储规划的 Tile SSA 转换成显式 Buffer 操作。
 PTO codegen 直接接收分配句柄和目标操作数。
 
-## 默认整函数选择
+## 默认整函数选择 {#default-whole-kernel-selection}
 
 `enable_buffer_ir` 保持 bool 接口，默认 `True`。正常流水线在 `InitMemRef` 之后、
 `MaterializeSemanticAliases` 之前执行 `SelectBufferIRFunctions`，将选择记录为函数
@@ -140,7 +140,7 @@ False:       所有 kernel                 => Tile
 用 `PassContext([], enable_buffer_ir=False)` 选择旧路径。JIT 缓存包含 bool 与 Buffer
 语义版本；嵌套 dump/profiling 上下文、预编译 worker 和调试重编译保持有效开关值。
 
-## 共享原生发射
+## 共享原生发射 {#shared-native-emission}
 
 Tile 与 Buffer 适配层分别解析操作数，再使用
 `pto_ops_detail::FormatInsOutsClause` 格式化显式 SSA/类型对。格式化器保留
@@ -448,7 +448,7 @@ buffer.store(left_buf, (row_result, column_result), (16, 32), Out)
 当前转换支持直线程序、分支和循环、二维稠密 Vec FP16/BF16/FP32/INT32 Tile、显式存储视图、使用处窗口、静态或运行时有效范围、
 普通紧密排列的 ND GM Tensor 以及默认加载/存储策略，另外还有上文的 cube 路径：Mat load、
 Mat 到 Left/Right 的拷贝与 extract、matmul/matmul_acc 以及 Acc store。
-它转换分配、create、load、store、move、已经合法化的别名及[带类型的逐元素配方](../ir/05-operators.md#typed-buffer-elementwise-recipes)。
+它转换分配、create、load、store、move、已经合法化的别名及[带类型的逐元素配方](../ir/05-tensor-tile-ops.md#typed-buffer-elementwise-recipes)。
 标量输入在 lowering 中显式转换为目标 dtype；发射器直接消费这些类型。
 `tile.full` 的形状和 dtype 由目标描述符表示，不会重复作为指令属性发射。
 GM load/store 保留匹配的元素类型，不插入转换。`add`/`mul` 支持 FP16/FP32/INT32；

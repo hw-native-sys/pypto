@@ -16,6 +16,7 @@
 #include <optional>
 #include <vector>
 
+#include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 
@@ -26,7 +27,7 @@ namespace pypto::ir {
 
 /// Immediate operand of a metadata-only GM view. The caller must still prove the
 /// storage of a loop-carried or merged operand. Other producers return null.
-[[nodiscard]] VarPtr GetGmViewStorageSource(const CallPtr& call, bool orchestration);
+[[nodiscard]] ExprPtr GetGmViewStorageSource(const CallPtr& call, bool orchestration);
 
 /// Each InCore function has one entry per original parameter. A missing origin
 /// may alias any other entry. Distinct known groups denote disjoint allocations

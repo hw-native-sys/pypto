@@ -86,6 +86,17 @@ struct StorageTraceState {
     return FreshAllocSlot{it->second};
   }
 
+  // An inline create has no defining Var. Cache its analysis-only root so
+  // separate return queries for the same expression agree on its allocation.
+  const Var* InlineAllocationRoot(const CallPtr& create) {
+    auto& root = inline_allocations[create];
+    if (!root) {
+      root = std::make_shared<Var>("gm_allocation", create->GetType(), create->span_);
+      RecordAllocation(root);
+    }
+    return root.get();
+  }
+
   bool IsCallResult(const Var* var) const { return call_results.count(var) != 0; }
 
   // Returning two views of a local allocation retains one caller identity. A
@@ -102,6 +113,7 @@ struct StorageTraceState {
 
  private:
   std::unordered_map<const Var*, VarPtr> allocations;
+  std::unordered_map<CallPtr, VarPtr> inline_allocations;
   std::unordered_set<const Var*> call_results;
   std::map<std::pair<ExprPtr, VarPtr>, VarPtr> instances;
 };
@@ -405,7 +417,9 @@ const ReturnMap<Slot>& CachedReturnedSlots(const FunctionPtr& func, const Progra
   auto& ctx = Ctx();
   if (!func || !func->body_ || !ctx.CanSummarize(func.get())) return empty;
   auto& maps = ctx.ReturnMaps<Slot>(project_tuple);
-  if (auto it = maps.find(func.get()); it != maps.end()) return it->second;
+  if (auto it = maps.find(func.get()); it != maps.end()) {
+    return it->second;
+  }
   auto result = ReturnedSlotsImpl<Slot>(func, program, project_tuple);
   return maps.emplace(func.get(), std::move(result)).first->second;
 }
@@ -436,8 +450,9 @@ ExprPtr ResolveCallResultImpl(const CallLikeView& call, const FunctionPtr& calle
   }
   const auto& map = CachedReturnedSlots<Slot>(callee, program, project_tuple);
   const size_t pos = position.value_or(0);
-  if ((!position && map.size() != 1) || pos >= map.size() || !map[pos]) return nullptr;
-  return ResolveReturnSlot(call, callee, *map[pos]);
+  if ((!position && map.size() != 1) || pos >= map.size()) return nullptr;
+  const auto& slot = map[pos];
+  return slot ? ResolveReturnSlot(call, callee, *slot) : nullptr;
 }
 
 ExprPtr ResolveCallResult(const CallLikeView& call, const FunctionPtr& callee, const ProgramPtr& program,
@@ -841,6 +856,16 @@ VarLineage TraceVar(const Var* var, const BodyIndexCollector& index, const Param
         var = view->second;
         continue;
       }
+      if (auto source = GetGmViewStorageSource(call, HasOrchestrationBody(Ctx().StorageOwner()));
+          source && AsTensorTypeLike(var->GetType())) {
+        path.back().second = true;
+        if (auto source_var = AsVarLike(source)) {
+          var = source_var.get();
+          continue;
+        }
+        auto lineage = TraceExpr(source, index, param_indices, program, memo);
+        return finish(lineage.root, lineage.returned_type, lineage.proof);
+      }
     }
     if (auto rhs_var = AsVarLike(value)) {
       path.back().second = true;
@@ -950,14 +975,17 @@ VarLineage TraceExpr(const ExprPtr& expr, const BodyIndexCollector& index, const
     // Its writeback or storage view has the same source as an assigned call.
     if (const auto call = As<Call>(expr); call && AsTensorTypeLike(call->GetType())) {
       const auto* owner = Ctx().StorageOwner();
-      if (const auto source = owner ? GetGmViewStorageSource(call, HasOrchestrationBody(owner)) : nullptr) {
+      const auto source = owner ? GetGmViewStorageSource(call, HasOrchestrationBody(owner)) : nullptr;
+      if (owner && !As<GlobalVar>(call->op_) && IsOp(call, "tensor.create")) {
+        lineage = {Ctx().storage->session.InlineAllocationRoot(call), call->GetType()};
+      } else if (source) {
         lineage = TraceExpr(source, index, param_indices, program, memo);
       } else if (const auto aliased = WritebackArgument(call)) {
         lineage = TraceExpr(call->args_[*aliased], index, param_indices, program, memo);
         lineage.returned_type = call->GetType();
       } else if (!IsBuiltinOp(call->op_->name_)) {
-        auto source = ResolveTupleElement(expr, 0, index, program, memo.tuple_sources);
-        lineage = TraceExpr(source, index, param_indices, program, memo);
+        auto result = ResolveTupleElement(expr, 0, index, program, memo.tuple_sources);
+        lineage = TraceExpr(result, index, param_indices, program, memo);
       }
     }
   }
@@ -987,18 +1015,9 @@ ReturnMap<Slot> TraceIndexedExprsToSlots(const std::vector<ExprPtr>& exprs, cons
   memo.formal_param_count = formal_param_count;
   // A recursive storage query uses the callee's formals as distinct symbolic
   // roots. A top-level query supplies its caller-specific alias map instead.
-  StorageAliases callee_views;
+  const StorageAliases no_aliases;
   if constexpr (std::is_same_v<Slot, StorageReturnSlot>) {
-    if (!storage_aliases) {
-      const bool orchestration = HasOrchestrationBody(Ctx().StorageOwner());
-      for (const auto& [var, def] : index.var_def) {
-        if (!def || param_indices.count(var) || !AsTensorTypeLike(var->GetType())) continue;
-        if (auto source = GetGmViewStorageSource(As<Call>(def->value_), orchestration)) {
-          callee_views.emplace(var, source.get());
-        }
-      }
-      storage_aliases = &callee_views;
-    }
+    if (!storage_aliases) storage_aliases = &no_aliases;
   }
   memo.storage_aliases = storage_aliases;
   // Callees and return sites share the same exact type projections within
@@ -1074,8 +1093,8 @@ ReturnMap<Slot> ExpandForwardedTupleVar(const Var* tuple_var, const BodyIndexCol
 
   std::vector<ExprPtr> forwarded_args(inner_map.size());
   for (size_t pos = 0; pos < inner_map.size(); ++pos) {
-    if (!inner_map[pos]) continue;
-    forwarded_args[pos] = ResolveReturnSlot(call, callee, *inner_map[pos]);
+    const auto& slot = inner_map[pos];
+    if (slot) forwarded_args[pos] = ResolveReturnSlot(call, callee, *slot);
   }
   // Args may themselves be assemble / loop-carry chains, so trace them through
   // the same batch path as ordinary returns.
@@ -1105,8 +1124,9 @@ ReturnMap<Slot> MapWrapperReturnSlots(const FunctionPtr& wrapper, const ProgramP
   ReturnMap<Slot> result(inner_map.size());
   const auto call = AsCallLike(returning_call);
   for (size_t pos = 0; pos < inner_map.size(); ++pos) {
-    if (!inner_map[pos]) continue;
-    if (auto arg = AsVarLike(ResolveReturnSlot(call, returning_callee, *inner_map[pos]))) {
+    const auto& slot = inner_map[pos];
+    if (!slot) continue;
+    if (auto arg = AsVarLike(ResolveReturnSlot(call, returning_callee, *slot))) {
       result[pos] = ClassifyRoot<Slot>(arg.get(), param_indices);
     }
   }

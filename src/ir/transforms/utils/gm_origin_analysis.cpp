@@ -21,8 +21,11 @@
 #include <vector>
 
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -34,7 +37,7 @@ bool HasOrchestrationBody(const Function* func) {
   return IsOrchestrationLike(func->func_type_) || func->role_ == Role::Orchestrator;
 }
 
-VarPtr GetGmViewStorageSource(const CallPtr& call, bool orchestration) {
+ExprPtr GetGmViewStorageSource(const CallPtr& call, bool orchestration) {
   if (!call || As<GlobalVar>(call->op_) || call->args_.empty()) return nullptr;
   // A device tensor.slice can become a tile.load. Only tensor.view is an
   // explicit GM descriptor in either context; the orchestration emitter
@@ -43,7 +46,7 @@ VarPtr GetGmViewStorageSource(const CallPtr& call, bool orchestration) {
       (orchestration &&
        (IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") || IsOp(call, "tensor.reinterpret_view") ||
         IsOp(call, "tensor.transpose") || IsOp(call, "tensor.set_validshape")))) {
-    return AsVarLike(call->args_.front());
+    return call->args_.front();
   }
   return nullptr;
 }
@@ -109,18 +112,10 @@ class CallCollector : public IRVisitor {
   FunctionState& caller_;
 };
 
-// The whole-value tracer checks SSA, tuple results and both arms of loop/if
-// joins. Keep the immediate source of each view so those joins can compare
-// storage identities even when their inputs have different descriptors.
-class LocalDefinitions : public IRVisitor {
+// Designate uniquely bound local allocations as roots when tracing outgoing calls.
+class LocalAllocations : public IRVisitor {
  public:
-  explicit LocalDefinitions(const Function* func) : orchestration_(HasOrchestrationBody(func)) {}
-
-  struct Definition {
-    VarPtr var;
-    VarPtr view_source;  // null for a tensor.create allocation
-  };
-  std::vector<Definition> definitions;
+  std::vector<VarPtr> allocations;
   std::unordered_map<const Var*, size_t> counts;
 
  protected:
@@ -129,16 +124,11 @@ class LocalDefinitions : public IRVisitor {
       ++counts[assign->var_.get()];
       const auto call = As<Call>(assign->value_);
       if (call && !As<GlobalVar>(call->op_) && IsOp(call, "tensor.create")) {
-        definitions.push_back({assign->var_, nullptr});
-      } else if (const auto source = GetGmViewStorageSource(call, orchestration_)) {
-        definitions.push_back({assign->var_, source});
+        allocations.push_back(assign->var_);
       }
     }
     IRVisitor::VisitStmt_(assign);
   }
-
- private:
-  bool orchestration_;
 };
 
 // Return one flat row of actual origins per outgoing site, in callee parameter
@@ -146,7 +136,7 @@ class LocalDefinitions : public IRVisitor {
 Origins TraceActuals(const ProgramPtr& program, const Function* func, const CallGraph& graph,
                      return_lineage::StorageTraceSession& session) {
   const auto& state = graph.at(func);
-  LocalDefinitions locals(func);
+  LocalAllocations locals;
   locals.VisitStmt(func->body_);
 
   auto designated = func->params_;
@@ -155,21 +145,17 @@ Origins TraceActuals(const ProgramPtr& program, const Function* func, const Call
   std::map<const Var*, const Var*> representatives;
   for (size_t i = 0; i < state.params.size(); ++i) {
     const auto* var = designated[i].get();
-    roots.emplace(var, state.params[i]);
-    if (!state.params[i]) continue;
-    auto [it, inserted] = representatives.emplace(state.params[i]->get(), var);
+    const auto& origin = state.params[i];
+    roots.emplace(var, origin);
+    if (!origin) continue;
+    auto [it, inserted] = representatives.emplace(origin->get(), var);
     if (!inserted) aliases.emplace(var, it->second);
   }
   // A formal rebound in pre-SSA IR must still pass the tracer's normal formal
   // validation. Never reintroduce it as a trusted local allocation or view.
   for (const auto& param : func->params_) ++locals.counts[param.get()];
-  for (const auto& def : locals.definitions) {
-    if (locals.counts.at(def.var.get()) != 1) continue;
-    if (def.view_source) {
-      aliases.emplace(def.var.get(), def.view_source.get());
-    } else {
-      designated.push_back(def.var);
-    }
+  for (const auto& allocation : locals.allocations) {
+    if (locals.counts.at(allocation.get()) == 1) designated.push_back(allocation);
   }
 
   std::vector<ExprPtr> queries;
@@ -185,7 +171,7 @@ Origins TraceActuals(const ProgramPtr& program, const Function* func, const Call
   actuals.reserve(trace.size());
   for (const auto& root : trace) {
     if (!root) {
-      actuals.push_back(std::nullopt);
+      actuals.emplace_back();
       continue;
     }
     // Any proven non-formal is a local create or a fresh factory call result.
@@ -199,8 +185,9 @@ std::vector<std::optional<int>> NumberGroups(const Origins& roots) {
   std::map<const Var*, int> groups{{nullptr, 0}};
   std::vector<std::optional<int>> result(roots.size());
   for (size_t i = 0; i < roots.size(); ++i) {
-    if (roots[i]) {
-      result[i] = groups.emplace(roots[i]->get(), static_cast<int>(groups.size())).first->second;
+    const auto& root = roots[i];
+    if (root) {
+      result[i] = groups.emplace(root->get(), static_cast<int>(groups.size())).first->second;
     }
   }
   return result;

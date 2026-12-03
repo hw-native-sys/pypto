@@ -21,7 +21,7 @@ Compare group numbers **within one function**. Distinct numbers prove disjoint
 storage. Equal numbers permit overlap.
 
 | Parameter origin | Emitted group |
-| --- | --- |
+| ---------------- | ------------- |
 | External tensor, including an external output | `0`. The caller may supply the same tensor for several parameters. |
 | Internal `tensor.create` | A positive number, allocated in parameter order. Views of one allocation share its number. |
 | Conflicting call sites, unresolved lineage, or recursion | Omitted. The parameter may overlap any other parameter. |

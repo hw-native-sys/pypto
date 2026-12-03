@@ -39,7 +39,7 @@ pass 出现之前，PTO codegen 会打印 `Variable VALID not found in MLIR mapp
 4. 若调用点的 `arg_directions` 已解析，则同步前置对应的 `ArgDirection::Scalar`。
 
 该 pass 在 `Default` 策略中完成设备签名和调用实参的最后一次扩展。随后，
-[AnnotateGmOrigins](59-annotate_gm_origins.md) 按最终形参索引记录 GM 分配来源。
+[AnnotateGmOrigins](58-annotate_gm_origins.md) 按最终形参索引记录 GM 分配来源。
 
 ## 为何参数置于最前
 
