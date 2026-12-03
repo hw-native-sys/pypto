@@ -56,8 +56,8 @@
     ]
   },
   {
-    "name": "models-deepseek_v4_1_flash-sparse_attention",
-    "entry": "models/deepseek_v4_1_flash/sparse_attention.py",
+    "name": "models-deepseek_v4_1_flash-flashmla",
+    "entry": "models/deepseek_v4_1_flash/flashmla.py",
     "platforms": [
       "a5"
     ]
