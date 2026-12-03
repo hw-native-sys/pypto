@@ -675,7 +675,7 @@ instructions without a corresponding listed API are not exposed through `pl.reg`
 
 | API | PTOAS operation | Contract |
 | --- | --------------- | -------- |
-| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | Preserve every bit, without numeric conversion. Source and destination use `T`; result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
+| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | Preserve every bit. The destination uses `T`. The source can use `T`, FP8E4M3FN, FP8E5M2, or HF8. Packed FP4 (FP4E2M1X2 or FP4E1M2X2) can be reinterpreted as UINT8 only. Result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
 | `chist(acc, source, mask)` | `vchist` | `result[b] = acc[b] + count(active source <= b)`, modulo 65536. |
 | `dhist(acc, source, mask)` | `vdhist` | `result[b] = acc[b] + count(active source == b)`, modulo 65536. |
 | `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | `create_group_mask` | Return a BOOL MaskReg with `num_groups * group_size` lanes. Lane `i` is active iff `i % group_size < active_elems_per_group`. |

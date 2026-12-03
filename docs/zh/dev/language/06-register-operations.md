@@ -497,7 +497,7 @@ mask，但不据此认定整个缓冲区已初始化或访问区间互不重叠�
 
 | API | PTOAS 算子 | 契约 |
 | --- | ---------- | ---- |
-| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | 保留所有位，不做数值转换。源和目标均支持 `T`；结果 lane 数为 `input_lanes * input_bits / output_bits`，必须整除。 |
+| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | 保留所有位。目标支持 `T`，源支持 `T`、FP8E4M3FN、FP8E5M2 和 HF8。Packed FP4（FP4E2M1X2 或 FP4E1M2X2）仅可重解释为 UINT8。结果 lane 数为 `input_lanes * input_bits / output_bits`，必须整除。 |
 | `chist(acc, source, mask)` | `vchist` | `result[b] = acc[b] + count(active source <= b)`，按 65536 取模。 |
 | `dhist(acc, source, mask)` | `vdhist` | `result[b] = acc[b] + count(active source == b)`，按 65536 取模。 |
 | `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | `create_group_mask` | 返回 `num_groups * group_size` lane 的 BOOL MaskReg；当 `i % group_size < active_elems_per_group` 时，第 `i` lane 有效。 |
