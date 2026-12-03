@@ -1711,7 +1711,7 @@ class CallTypeSubstitution : public IRMutator {
  private:
   // Proofs compare caller expressions. Only a declared return expression may
   // replace tensor formals, until a scalar binding leads back into the caller.
-  bool InCallerScope() const { return !tensor_args_ || !remap_resolving_.empty(); }
+  [[nodiscard]] bool InCallerScope() const { return !tensor_args_ || !remap_resolving_.empty(); }
   const TypeVarMap* tensor_args_;
 };
 

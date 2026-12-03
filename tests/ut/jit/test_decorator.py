@@ -3261,12 +3261,20 @@ class TestDynamicLocalTensorMetadata:
     local can flow into a sub-function's annotation as `pl.Tensor[[M, ...], ...]`.
     """
 
-    def test_copy_meta_with_dynamic_tensor_in_graph(self):
+    def test_copy_meta_with_dynamic_tensor_in_graph(self, monkeypatch, tmp_path):
+        torch = pytest.importorskip("torch")
+        monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
         rows, cols = pl.dynamic("ROWS"), pl.dynamic("COLS")
+
+        @pl.jit.incore
+        def touch(buf: pl.InOut[pl.Tensor]):
+            tile = pl.load(buf, [0, 0], [16, 16])
+            pl.store(tile, [0, 0], buf)
+            return buf
 
         @pl.jit.inline
         def copy_meta(matrix: pl.Tensor) -> pl.Tensor:
-            out = pl.create_tensor([matrix.shape[0], matrix.shape[1]], dtype=pl.INT32)
+            out = pl.create_tensor([matrix.shape[0], matrix.shape[1]], dtype=pl.INT32)  # type: ignore[index]
             return out
 
         @pl.jit
@@ -3274,6 +3282,7 @@ class TestDynamicLocalTensorMetadata:
             with pl.graph("metadata"):
                 first = copy_meta(table)
                 second = copy_meta(first)
+                second = touch(second)
             return second
 
         lowered = entry.lower()
@@ -3292,16 +3301,23 @@ class TestDynamicLocalTensorMetadata:
         entry_func = lowered.get_function("entry")
         assert entry_func is not None
         table = entry_func.params[0]
+        tensor_dim_name = ir.get_op("tensor.dim").name
         for allocated in allocations:
             assert allocated.dtype == pl.INT32
             assert len(allocated.shape) == 2
             for axis, extent in enumerate(allocated.shape):
-                assert isinstance(extent, ir.Call) and extent.op.name == "tensor.dim"
-                assert extent.args[1].value == axis
-        assert all(extent.args[0] is table for extent in allocations[0].shape)
-        first = allocations[1].shape[0].args[0]
-        assert all(extent.args[0] is first for extent in allocations[1].shape)
+                assert isinstance(extent, ir.Call) and extent.op.name == tensor_dim_name
+                assert isinstance(extent.args[1], ir.ConstInt) and extent.args[1].value == axis
+        assert all(isinstance(extent, ir.Call) and extent.args[0] is table for extent in allocations[0].shape)
+        first_dim = allocations[1].shape[0]
+        assert isinstance(first_dim, ir.Call)
+        first = first_dim.args[0]
+        assert all(isinstance(extent, ir.Call) and extent.args[0] is first for extent in allocations[1].shape)
+        assert isinstance(first.type, ir.TensorType)
         assert all(ir.structural_equal(a, b) for a, b in zip(first.type.shape, allocations[0].shape))
+
+        compiled = entry.compile(torch.empty(16, 16, dtype=torch.int32))
+        assert isinstance(compiled, CompiledProgram)
 
     def test_dim_alias_propagates_dyndim_to_local(self):
         """`tokens = pl.tensor.dim(P, 0)` then `pl.create_tensor([tokens, K], ...)`

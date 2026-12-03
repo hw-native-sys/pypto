@@ -50,19 +50,24 @@ namespace {
 // without such a cut may publish a replacement for later def/use sites.
 class ActiveVarRemap {
  public:
-  ActiveVarRemap(std::unordered_set<const Expr*>& active, size_t& cycles, const Expr* key)
+  ActiveVarRemap(std::unordered_set<const Expr*>& active, size_t& own_cycles, const size_t* extra_cycles,
+                 const Expr* key)
       : active_(active),
-        cycles_(cycles),
-        initial_cycles_(cycles),
+        own_cycles_(own_cycles),
+        extra_cycles_(extra_cycles),
+        initial_own_cycles_(own_cycles),
+        initial_extra_cycles_(extra_cycles ? *extra_cycles : 0),
         key_(key),
         entered_(active.insert(key).second) {
-    if (!entered_) ++cycles;
+    if (!entered_) ++own_cycles;
   }
   ~ActiveVarRemap() {
     if (entered_) active_.erase(key_);
   }
-  bool Entered() const { return entered_; }
-  bool Complete() const { return cycles_ == initial_cycles_; }
+  [[nodiscard]] bool Entered() const { return entered_; }
+  [[nodiscard]] bool Complete() const {
+    return own_cycles_ == initial_own_cycles_ && (!extra_cycles_ || *extra_cycles_ == initial_extra_cycles_);
+  }
 
   ExprPtr RecordFresh(std::unordered_map<const Expr*, ExprPtr>& remap, const VarPtr& fresh) const {
     CHECK_SPAN(Complete(), key_->span_)
@@ -74,8 +79,10 @@ class ActiveVarRemap {
 
  private:
   std::unordered_set<const Expr*>& active_;
-  const size_t& cycles_;
-  size_t initial_cycles_;
+  const size_t& own_cycles_;
+  const size_t* extra_cycles_;
+  size_t initial_own_cycles_;
+  size_t initial_extra_cycles_;
   const Expr* key_;
   bool entered_;
 };
@@ -290,7 +297,7 @@ ExprPtr IRMutator::ResolveVarRemapHit(const Expr* key, ExprPtr remapped) {
   // Cycle guard: if `key` is already being resolved on the stack, the user's
   // substitution map has a cycle (e.g. A→B, B→A). Return the unresolved value
   // rather than recursing forever.
-  ActiveVarRemap visit(remap_resolving_, remap_cycles_, key);
+  ActiveVarRemap visit(remap_resolving_, remap_cycles_, &rebuild_cycles_, key);
   if (!visit.Entered()) return remapped;
   auto resolved = ExprFunctor<ExprPtr>::VisitExpr(remapped);
   if (!visit.Complete()) return remapped;
@@ -306,7 +313,7 @@ ExprPtr IRMutator::VisitExpr_(const VarPtr& op) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
   if (As<ScalarType>(op->GetType())) return op;
-  ActiveVarRemap visit(vars_rebuilding_, remap_cycles_, op.get());
+  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
   if (!visit.Entered()) return op;
   // Walk the type because shape dims, TileView/TensorView fields, and any
   // embedded MemRef may embed Vars in var_remap_. Identity-bearing — must
@@ -324,7 +331,7 @@ ExprPtr IRMutator::VisitExpr_(const IterArgPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, remap_cycles_, op.get());
+  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
   if (!visit.Entered()) return op;
   INTERNAL_CHECK_SPAN(op->initValue_, op->span_) << "IterArg has null initValue";
   auto new_init_value = ExprFunctor<ExprPtr>::VisitExpr(op->initValue_);
@@ -343,7 +350,7 @@ ExprPtr IRMutator::VisitExpr_(const MemRefPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, remap_cycles_, op.get());
+  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
   if (!visit.Entered()) return op;
   // MemRef's own type_ is the singleton MemRefType (no embedded exprs); only
   // base_/byte_offset_ need remapping.
@@ -387,7 +394,7 @@ ExprPtr IRMutator::VisitExpr_(const WindowBufferPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, remap_cycles_, op.get());
+  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
   if (!visit.Entered()) return op;
   // WindowBuffer's own type_ is the singleton WindowBufferType (no embedded
   // exprs); only base_/size_ need remapping. Mirror MemRef's pattern.

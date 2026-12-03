@@ -676,11 +676,17 @@ class TestSubstituteTypeEmbeddedRefs:
         )
         expr = ir.MakeTuple([dependent, source, dependent], _span())
 
-        first, new_source, last = ir.substitute_expr(expr, [(rows, new_rows)]).elements
+        substituted = ir.substitute_expr(expr, [(rows, new_rows)])
+        assert isinstance(substituted, ir.MakeTuple)
+        first, new_source, last = substituted.elements
         assert first is last
+        assert isinstance(new_source.type, ir.TensorType)
         assert new_source.type.shape[0] is new_rows
+        assert isinstance(first.type, ir.TensorType)
+        assert isinstance(first.type.shape[0], ir.Call)
         assert first.type.shape[0].args[0] is new_source
         if loop_carried:
+            assert isinstance(first, ir.IterArg)
             assert first.initValue is new_source
 
     @pytest.mark.parametrize("indirect", [False, True])
@@ -719,7 +725,19 @@ class TestSubstituteTypeEmbeddedRefs:
         a, b = _index_var("a"), _index_var("b")
         expr = ir.MakeTuple([a, b, a, b], _span())
         result = ir.substitute_expr(expr, [(a, b), (b, a)])
+        assert isinstance(result, ir.MakeTuple)
         assert all(actual is expected for actual, expected in zip(result.elements, [b, a, b, a], strict=True))
+
+    def test_alias_cycle_in_tensor_shape_rebuilds_finitely(self):
+        a, b = _index_var("a"), _index_var("b")
+        x = ir.Var("x", ir.TensorType([a], DataType.FP32), _span())
+        expr = ir.MakeTuple([x, x], _span())
+        result = ir.substitute_expr(expr, [(a, b), (b, a)])
+        assert isinstance(result, ir.MakeTuple)
+        first, second = result.elements
+        assert first is second
+        assert isinstance(first.type, ir.TensorType)
+        assert first.type.shape[0] is b
 
     def test_call_return_type_is_remapped(self):
         """A Call's return type can be a TileType embedding a substituted Var.

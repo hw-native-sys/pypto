@@ -726,7 +726,7 @@ def test_nested_call_shape_reads_preserve_the_actual_expression(is_inline):
     for result, actual in ((first, table), (second, inner)):
         assert isinstance(result, ir.TensorType)
         assert len(result.shape) == 2
-        assert all(extent.args[0] is actual for extent in result.shape)
+        assert all(isinstance(extent, ir.Call) and extent.args[0] is actual for extent in result.shape)
 
 
 def test_chained_calls_return_shape_reads_from_each_actual():
@@ -736,7 +736,7 @@ def test_chained_calls_return_shape_reads_from_each_actual():
     class Prog:
         @pl.function(type=pl.FunctionType.Inline)
         def copy_meta(self, matrix: pl.Tensor[[rows, cols], pl.INT32]):
-            out = pl.create_tensor([matrix.shape[0], matrix.shape[1]], dtype=pl.INT32)
+            out = pl.create_tensor([matrix.shape[0], matrix.shape[1]], dtype=pl.INT32)  # type: ignore[index]
             return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -757,9 +757,9 @@ def test_chained_calls_return_shape_reads_from_each_actual():
         assert isinstance(result, ir.TensorType)
         assert len(result.shape) == 2
         for axis, extent in enumerate(result.shape):
-            assert isinstance(extent, ir.Call) and extent.op.name == "tensor.dim"
+            assert isinstance(extent, ir.Call) and extent.op.name == ir.get_op("tensor.dim").name
             assert extent.args[0] is actual
-            assert extent.args[1].value == axis
+            assert isinstance(extent.args[1], ir.ConstInt) and extent.args[1].value == axis
 
 
 @pytest.mark.parametrize("source_kind", ["var", "call", "projection"])
@@ -781,7 +781,9 @@ def test_return_shape_binding_keeps_caller_tensor_operand(source_kind):
     # At a recursive call site the same Var can denote the caller's matrix
     # inside an actual extent, and the callee's matrix in the declared return.
     (result,) = ir.deduce_call_return_type([matrix], [view], [ir.TensorType([rows, formal_extent], pl.INT32)])
+    assert isinstance(result, ir.TensorType)
     assert result.shape[0] is caller_extent
+    assert isinstance(result.shape[1], ir.Call)
     assert result.shape[1].args[0] is view
 
 

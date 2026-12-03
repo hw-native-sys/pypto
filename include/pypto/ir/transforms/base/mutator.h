@@ -174,8 +174,11 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
 
   /// Active visits on a remap miss, including a carry's seed and storage operands.
   std::unordered_set<const Expr*> vars_rebuilding_;
-  /// A back edge invalidates memoization in visits that were active when it was seen.
+  /// Back-edge counters tracked separately so an alias swap (a->b, b->a) does
+  /// not invalidate a finite enclosing variable rebuild while still keeping
+  /// partial alias resolutions out of `var_remap_`.
   std::size_t remap_cycles_ = 0;
+  std::size_t rebuild_cycles_ = 0;
 };
 
 }  // namespace ir
