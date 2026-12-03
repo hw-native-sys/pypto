@@ -61,7 +61,7 @@ def _quote_cpp_string(value: str) -> str:
     out = ['"']
     for i, byte in enumerate(encoded):
         ch = chr(byte)
-        if ch == '"' or ch == "\\":
+        if ch in {'"', "\\"}:
             out.append("\\" + ch)
         elif byte < 0x20 or byte == 0x7F:
             out.append(f"\\x{byte:02x}")
