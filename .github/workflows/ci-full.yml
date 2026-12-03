@@ -1820,13 +1820,8 @@ jobs:
           retention-days: 7
 
   pypto-lib-model:
-    # No container: each model run borrows an NPU from the host-level
-    # `task-submit --device auto` queue (mechanism B — the whole `python
-    # models/...` invocation, which compiles + runs in one process, is wrapped).
-    # Host setup mirrors dist-system-tests (conda py310 + venv + activate.sh);
-    # the job holds no card and runs on a CPU runner. task-submit preserves the
-    # caller's environment (per daily_ci.yml `a5-system-tests`), so sourcing
-    # activate.sh before the wrap is enough — the child inherits the venv + env.
+    # Qwen decode borrows a card per dispatch through the pypto-lib device harness.
+    # The other model steps borrow their cards for the whole Python invocation.
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree
     # that doesn't lint. `toolchain` is ungated and runs alongside the gate.
@@ -1842,8 +1837,8 @@ jobs:
     # Checkout + clone pypto-lib + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
-    # TEST MODE: keep the device runner and pin task-submit to its card (see
-    # system-tests). FLIP TO PROD: cpu runner + `--device auto`.
+    # TEST MODE: keep the device runner and pin whole-model submissions to its
+    # card (see system-tests). FLIP TO PROD: cpu runner + `--device auto`.
     #
     # Runs on the whole `npu` pool, x86_64 half included. It was pinned to
     # aarch64 as a PRECAUTION alongside dist-system-tests, on weaker evidence
@@ -1916,10 +1911,6 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/pypto-lib"
           git clone --depth 1 https://github.com/hw-native-sys/pypto-lib.git "$GITHUB_WORKSPACE/pypto-lib"
 
-      # Each model run borrows a card via task-submit for the whole `python ...`
-      # invocation (compile + run). task-submit propagates the inner exit code,
-      # so a model crash fails the step. $TASK_DEVICE is the lent card.
-      #
       # HOW MANY CARDS. pypto-lib states each model's requirement in the model
       # file itself, as a `# ci: devices=N` marker on its own line, and the
       # --device-num below must match it. On main today that is one card for the
@@ -1931,12 +1922,18 @@ jobs:
       # this job clones pypto-lib main, so its requirements move without any
       # change on this side.
       - name: Run pypto-lib Qwen3-14B decode example
+        working-directory: pypto-lib
         env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
+          PLATFORM: a2a3
+          FILES: models/qwen3_14b/decode_fwd.py
+          # The harness includes its build directory in each queued command. Keep
+          # lib-checkout in that path so cancellation cleanup finds this job's tasks.
+          PYPTO_PROG_BUILD_DIR: ${{ github.workspace }}/lib-checkout/build_output
         run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/qwen3_14b/decode_fwd.py -p a2a3 -d \$TASK_DEVICE"
+          # The harness sources ./activate.sh on the host and in each fresh device process.
+          # The job's activation script locates its venv relative to its own file.
+          printf 'source %q\n' "$GITHUB_WORKSPACE/lib-checkout/activate.sh" > activate.sh
+          bash .github/scripts/run_device_tests.sh
 
       # Prefill exercises the dynamic-shape host path that decode does not: its
       # token axis is a `pl.dynamic()` symbol, the per-layer temp is sized from
