@@ -714,8 +714,10 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   // only the returned Out/InOut slot can.
   FunctionPtr inner_callee;
   if (inner_call && inner_call->op_) inner_callee = program_->GetFunction(inner_call->op_->name_);
-  const auto returned_param =
-      inner_callee ? return_lineage::ExplicitReturnedParamIndex(inner_callee) : std::nullopt;
+  // One entry per returned position: a tuple-returning kernel can write the
+  // view through a later slot, not only the first.
+  const auto returned_params = inner_callee ? return_lineage::ExplicitReturnedParamIndices(inner_callee)
+                                            : std::vector<std::optional<size_t>>{};
   bool returned_view_materialized = false;
   bool any_output_view_materialized = false;
 
@@ -771,7 +773,11 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       INTERNAL_CHECK_SPAN(inner_directions[inner_idx] != ArgDirection::Scalar, inner_call->span_)
           << "Internal error: tensor view arg " << inner_idx << " of the inner call is classified Scalar";
       if (inner_directions[inner_idx] != ArgDirection::Input) any_output_view_materialized = true;
-      if (returned_param.has_value() && *returned_param == inner_idx) returned_view_materialized = true;
+      const bool is_returned_slot = std::any_of(returned_params.begin(), returned_params.end(),
+                                                [inner_idx](const std::optional<size_t>& index) {
+                                                  return index.has_value() && *index == inner_idx;
+                                                });
+      if (is_returned_slot) returned_view_materialized = true;
 
       auto [cached, inserted] = materialized_views.try_emplace(inner_arg_var.get());
       if (inserted) {
@@ -962,7 +968,7 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
   // stops at narrowing views. Reject it before emitting a wrong alias. When the
   // returned slot is unknown, any output view is treated as a candidate.
   const bool view_may_alias_return =
-      returned_param.has_value() ? returned_view_materialized : any_output_view_materialized;
+      !returned_params.empty() ? returned_view_materialized : any_output_view_materialized;
   if (view_may_alias_return && InnerResultEscapeProbe(inner_call, wrapper_func).Escapes()) {
     CHECK_SPAN(false, inner_call->span_)
         << "Orchestration codegen cannot return a kernel result written through a materialized view; "
