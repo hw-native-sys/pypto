@@ -561,7 +561,7 @@ class InsertGatherPayloadFences : public IRMutator {
 
   static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
     auto call = GetCallFromStmt(stmt);
-    if (call && IsOp(call, "pld.tile.put_async") && !IsA<DistributedTensorType>(call->args_[2]->GetType())) {
+    if (call && IsOp(call, "pld.tile.put_async")) {
       if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
         output.push_back(MakeCacheInvalidAll(stmt->span_));
       }

@@ -2725,7 +2725,19 @@ def test_urma_gather_put_orders_producer_store_before_submission():
     ), mlir
 
 
-@pytest.mark.parametrize("scenario", ["readonly", "store", "alias", "repeat", "rewrite", "existing_fence"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "readonly",
+        "readonly_distributed",
+        "store",
+        "alias",
+        "repeat",
+        "rewrite",
+        "existing_fence",
+        "registered_mscatter",
+    ],
+)
 def test_urma_gather_put_payload_release_placement(scenario):
     @pl.program
     class Probe:
@@ -2741,6 +2753,16 @@ def test_urma_gather_put_payload_release_placement(scenario):
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
             _, first = pld.tile.put_async(row, 1, src, session)
             pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def readonly_distributed(
+            self,
+            src: pld.DistributedTensor[[2, 32], pl.FP32],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
 
         @pl.function(type=pl.FunctionType.InCore)
         def store(
@@ -2816,10 +2838,27 @@ def test_urma_gather_put_payload_release_placement(scenario):
             _, event = pld.tile.put_async(row, 1, src, session)
             pld.system.defer_wait_event(event, session)
 
+        @pl.function(type=pl.FunctionType.InCore)
+        def registered_mscatter(
+            self,
+            inp: pl.Tensor[[2, 32], pl.FP32],
+            indices: pl.Tensor[[2, 32], pl.INT32],
+            scratch: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            src_tile = pl.load(inp, [0, 0], [2, 32])
+            index_tile = pl.load(indices, [0, 0], [2, 32])
+            # mscatter writes a window-backed tensor, then PUT reads it as the
+            # payload; release the scatter before asynchronous submission.
+            src = pl.mscatter(src_tile, index_tile, scratch)
+            _, event = pld.tile.put_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event, session)
+
     func = Probe.get_function(scenario)
     assert func is not None
     program = ir.Program([func], func.name, Probe.span)
-    readonly = scenario == "readonly"
+    readonly = scenario in ("readonly", "readonly_distributed")
     repeated = scenario in ("repeat", "rewrite")
     rewrite = scenario == "rewrite"
     submit = "func.call @pypto_urma_gather_put_f32"
@@ -2828,13 +2867,22 @@ def test_urma_gather_put_payload_release_placement(scenario):
     total = 2 if repeated else 1
     mlir = _generate_mlir_a5(program)
     assert mlir.count(submit) == total, mlir
-    assert cache_op not in mlir, mlir
+    assert (cache_op in mlir) == (scenario == "registered_mscatter"), mlir
     for index, interval in enumerate(mlir.split(submit)[:total]):
         needs_fence = not readonly and (index == 0 or rewrite)
         assert interval.count(fence_op) == int(needs_fence), mlir
         if needs_fence:
-            assert interval.index("pto.tstore") < interval.index(fence_op), mlir
-    assert mlir.count("pto.tstore") == (0 if readonly else 2 if rewrite else 1), mlir
+            write_op = "pto.mscatter" if scenario == "registered_mscatter" else "pto.tstore"
+            assert interval.index(write_op) < interval.index(fence_op), mlir
+    assert mlir.count("pto.tstore") == (
+        0 if readonly or scenario == "registered_mscatter" else 2 if rewrite else 1
+    ), mlir
+    if scenario == "registered_mscatter":
+        scatter = mlir.index("pto.mscatter")
+        cache = mlir.index(cache_op, scatter)
+        fence = mlir.index(fence_op, scatter)
+        submit = mlir.index(submit)
+        assert scatter < cache < fence < submit, mlir
 
 
 def test_urma_gather_put_keeps_cache_maintenance_for_scalar_writes():
