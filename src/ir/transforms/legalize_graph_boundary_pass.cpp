@@ -65,8 +65,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1461,7 +1463,24 @@ class LaunchSpecChecker : public IRVisitor {
       return IsProvablyPositiveDivisor(min_e->left_, active) &&
              IsProvablyPositiveDivisor(min_e->right_, active);
     }
-    if (auto cast = As<Cast>(expr)) return IsProvablyPositiveDivisor(cast->operand_, active);
+    if (auto cast = As<Cast>(expr)) {
+      const auto from = As<ScalarType>(cast->operand_->GetType());
+      const auto to = As<ScalarType>(cast->GetType());
+      const auto positive_bits = [](DataType dtype) -> size_t {
+        if (dtype.IsUnsignedInt()) return dtype.GetBit();
+        if (dtype.IsSignedInt() || dtype == DataType::INDEX) return dtype.GetBit() - 1;
+        return 0;
+      };
+      if (!from || !to) return false;
+      const auto source_bits = positive_bits(from->dtype_);
+      if (source_bits != 0 && positive_bits(to->dtype_) >= source_bits) {
+        return IsProvablyPositiveDivisor(cast->operand_, active);
+      }
+      // A narrowing cast can turn a positive operand into zero or a negative value.
+      // Permit it only when the range proof includes the conversion itself.
+      const auto range = graph_replay::GetSafeWidthRange(cast);
+      return range && range->min > 0;
+    }
     if (auto var = AsVarLike(expr)) {
       auto it = definitions_.find(var.get());
       if (it == definitions_.end() || !active.insert(var.get()).second) return false;
@@ -1500,7 +1519,10 @@ class LaunchSpecChecker : public IRVisitor {
         auto binary = As<BinaryExpr>(expr);
         std::unordered_set<const Var*> active;
         if (IsProvablyPositiveDivisor(binary->right_, active)) {
-          return IsRenderableConfigWidthSource(binary->left_);
+          // A min/max can prove positivity even if one of its operands traps.
+          // Both operands of division still have to be safe to evaluate.
+          return IsRenderableConfigWidthSource(binary->left_) &&
+                 IsRenderableConfigWidthSource(binary->right_);
         }
         return false;
       }

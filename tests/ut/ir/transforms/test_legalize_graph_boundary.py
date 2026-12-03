@@ -593,47 +593,72 @@ class Before:
         with pytest.raises(ValueError, match="resource-width expression that is too large"):
             _legalize_outlined(before)
 
-    @pytest.mark.parametrize("cap_by_cohort", [False, True])
-    def test_core_num_from_a_boundary_scalar_is_rejected(self, cap_by_cohort):
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.AIV)
-            def kernel(
-                self,
-                x: pl.Tensor[[128, 128], pl.FP32],
-                o: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                t: pl.Tile[[128, 128], pl.FP32] = pl.load(x, [0, 0], [128, 128])
-                o = pl.store(t, [0, 0], o)
-                return o
+    @pytest.mark.parametrize(
+        ("width", "expected_width"),
+        [
+            pytest.param("blocks", "blocks", id="boundary-scalar"),
+            pytest.param(
+                "pl.min(blocks, pl.system.available_cluster_count())",
+                "pl.min(blocks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))",
+                id="resource-cap",
+            ),
+            pytest.param("blocks * 2", "blocks * 2", id="scaled-boundary-scalar"),
+            pytest.param("4", "4", id="constant"),
+        ],
+    )
+    def test_config_keyed_core_num_is_preserved(self, width, expected_width):
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[128, 128], pl.FP32],
+               out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.load(x, [0, 0], [128, 128])
+        out = pl.store(tile, [0, 0], out)
+        return out
 
-            @pl.function(type=pl.FunctionType.Graph)
-            def layer(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-                blocks: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                with pl.manual_scope():
-                    if cap_by_cohort:
-                        c, _ = pl.spmd_submit(
-                            self.kernel, a, c, core_num=pl.min(blocks, pl.system.available_cluster_count())
-                        )
-                    else:
-                        c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
-                return c
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        with pl.manual_scope():
+            c, _ = pl.spmd_submit(self.kernel, a, c, core_num={width})
+        return c
 
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                c = self.layer(a, c, 4)
-                return c
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[128, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        c = self.layer(a, c, 4)
+        return c
+""")
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[128, 128], pl.FP32],
+               out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(x, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(tile, [0, 0], out)
+        return out
 
-        after = _legalize_outlined(Before)
-        assert after.get_function("layer") is not None
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[128, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        with pl.manual_scope():
+            submit = pl.spmd_submit(self.kernel, a, c, core_num={expected_width})
+            updated = submit[0]
+            task_id = submit[1]
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[128, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer(a, c, 4)
+        return c
+""")
+
+        ir.assert_structural_equal(_legalize_outlined(before), expected)
 
     def test_core_num_from_in_graph_tensor_read_is_rejected(self):
         """A core_num depending on in-graph tensor.read cannot key GraphConfig."""
@@ -674,45 +699,6 @@ class Before:
 
         with pytest.raises(ValueError, match="GraphConfig"):
             _legalize_outlined(Before)
-
-    def test_core_num_derived_from_a_boundary_scalar_is_hoisted(self):
-        """Step A would hoist `blocks * 2` into a parameter, which makes it a
-        replay-patchable *argument* but not a replay-patchable *launch spec*."""
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.AIV)
-            def kernel(
-                self,
-                x: pl.Tensor[[128, 128], pl.FP32],
-                o: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                t: pl.Tile[[128, 128], pl.FP32] = pl.load(x, [0, 0], [128, 128])
-                o = pl.store(t, [0, 0], o)
-                return o
-
-            @pl.function(type=pl.FunctionType.Graph)
-            def layer(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-                blocks: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                with pl.manual_scope():
-                    c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks * 2)
-                return c
-
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                c = self.layer(a, c, 4)
-                return c
-
-        after = _legalize_outlined(Before)
-        assert after.get_function("layer") is not None
 
     @pytest.mark.parametrize("expression", ["blocks ** 2 + 1", "blocks % stride + 4", "blocks // stride + 4"])
     @pytest.mark.parametrize("width_source", ["inline", "bound", "if-then", "if-else"])
@@ -759,6 +745,50 @@ class Before:
         return c
 """)
         with pytest.raises(ValueError, match=r"core_num.*(unsupported|GraphConfig-keyable)"):
+            _legalize_outlined(before)
+
+    @pytest.mark.parametrize("operator", ["//", "%"], ids=["floor-div", "floor-mod"])
+    @pytest.mark.parametrize(
+        ("then_stride", "else_stride", "divisor"),
+        [
+            pytest.param(256, 512, "pl.cast(pl.cast(stride, pl.INT8), pl.INDEX)", id="narrowed-to-zero"),
+            pytest.param(0, 2, "pl.max(1, 16 // stride)", id="positive-clamp-with-unsafe-operand"),
+        ],
+    )
+    def test_bound_config_width_rejects_unsafe_divisors(self, operator, then_stride, else_stride, divisor):
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        tile = pl.load(a, [0, 0], [16, 128])
+        c = pl.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+              blocks: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        if choose:
+            stride = {then_stride}
+        else:
+            stride = {else_stride}
+        width = pl.max(1, blocks {operator} {divisor})
+        with pl.manual_scope():
+            _updated, _done = pl.spmd_submit(self.work, a, c, core_num=width)
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+             blocks: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        c = self.layer(a, c, blocks, choose)
+        return c
+""")
+        with pytest.raises(ValueError, match=r"core_num.*unsupported GraphConfig-keyable arithmetic"):
             _legalize_outlined(before)
 
     @pytest.mark.parametrize("expression", ["((blocks + 15) // 16) * 4", "blocks // 4 + 4", "blocks % 4 + 4"])
@@ -911,41 +941,6 @@ class Before:
 """)
         after = _legalize_outlined(before)
         assert after.get_function("layer") is not None
-
-    def test_constant_core_num_is_accepted(self):
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.AIV)
-            def kernel(
-                self,
-                x: pl.Tensor[[128, 128], pl.FP32],
-                o: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                t: pl.Tile[[128, 128], pl.FP32] = pl.load(x, [0, 0], [128, 128])
-                o = pl.store(t, [0, 0], o)
-                return o
-
-            @pl.function(type=pl.FunctionType.Graph)
-            def layer(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-                blocks: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                with pl.manual_scope():
-                    c, _ = pl.spmd_submit(self.kernel, a, c, core_num=4)
-                return c
-
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                a: pl.Tensor[[128, 128], pl.FP32],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                c = self.layer(a, c, 4)
-                return c
-
-        _legalize_outlined(Before)
 
 
 # ---------------------------------------------------------------------------
