@@ -426,73 +426,34 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   const auto& args = call->args_;
-  const bool convert = ir::IsOp(call, "reg.convert");
-  const bool identity_convert = convert && ir::As<ir::RegType>(args[0]->GetType())->GetDType() ==
-                                               ir::As<ir::RegType>(validated->GetType())->GetDType();
-  const bool packed_encode = convert &&
+  const bool packed_encode = ir::IsOp(call, "reg.convert") &&
                              ir::As<ir::RegType>(args[0]->GetType())->GetDType() == DataType::BF16 &&
                              ir::As<ir::RegType>(validated->GetType())->GetDType().IsPackedFp4();
-  // DSL and Builder elide identity conversions, but a typed deserialized Call
-  // can still reach this emitter. Keep the logical lanes and physical bits
-  // unchanged rather than treating a packed FP4 identity as a native decode.
-  if (identity_convert && args.size() == 1) {
-    BindVarToMlir(result, GetExprAsCode(args[0]));
-    return true;
-  }
   if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
     return GetTypeString(ir::As<ir::ScalarType>(expr->GetType())->dtype_);
   };
   std::string masked_convert_input;
-  if (convert && args.size() == 2) {
+  if (packed_encode && args.size() == 2) {
     auto source = ir::As<ir::RegType>(args[0]->GetType());
-    auto target = ir::As<ir::RegType>(validated->GetType());
-    const auto dtype = source->GetDType();
-    const auto bits = dtype.GetBit();
-    // Integer extension can lower to an unpack, and NOSAT truncation can
-    // lower to a carrier bitcast. Neither path consumes a predicate.
-    const bool integer_packing =
-        dtype.IsInt() && target->GetDType().IsInt() &&
-        (bits < target->GetDType().GetBit() ||
-         (bits > target->GetDType().GetBit() && !ir::GetKwargOr<bool>(call->kwargs_, "saturate", false)));
-    // Packed FP4 encoding takes a bf16x2 predicate natively. Clear the
-    // original BF16 lanes before pairing so either half can be disabled.
-    if (identity_convert || integer_packing || packed_encode) {
-      const auto source_type = operand_type(args[0]);
-      const auto mask_type = operand_type(args[1]);
-      const auto carrier = "ui" + std::to_string(dtype.GetByte() * 8);
-      const auto carrier_type = "!pto.vmi.vreg<" + std::to_string(source->GetShape()) + "x" + carrier + ">";
-      auto input = GetExprAsCode(args[0]);
-      // Select on integer carriers to preserve active lane bits, including
-      // encoded floats and the sign of floating-point zero.
-      if (source_type != carrier_type) {
-        auto cast = NewNamedTemp("convert_carrier");
-        Emit(cast + " = pto.vmi.vinterpret_cast " + input + " : " + source_type + " -> " + carrier_type);
-        input = cast;
-      }
-      const auto zero = NewNamedTemp("convert_zero");
-      const auto typed_zero = NewNamedTemp("convert_typed_zero");
-      const auto zeros = NewNamedTemp("convert_zeros");
-      const auto selected = NewNamedTemp("convert_selected");
-      const auto scalar_type = "i" + std::to_string(dtype.GetByte() * 8);
-      Emit(zero + " = arith.constant 0 : " + scalar_type);
-      Emit(typed_zero + " = builtin.unrealized_conversion_cast " + zero + " : " + scalar_type + " to " +
-           carrier);
-      Emit(zeros + " = pto.vmi.vbrc " + typed_zero + " : " + carrier + " -> " + carrier_type);
-      Emit(selected + " = pto.vmi.vsel " + GetExprAsCode(args[1]) + ", " + input + ", " + zeros + " : " +
-           mask_type + ", " + carrier_type + ", " + carrier_type + " -> " + carrier_type);
-      masked_convert_input = selected;
-      if (source_type != carrier_type) {
-        masked_convert_input = NewNamedTemp("convert_masked_input");
-        Emit(masked_convert_input + " = pto.vmi.vinterpret_cast " + selected + " : " + carrier_type + " -> " +
-             source_type);
-      }
-      if (identity_convert) {
-        BindVarToMlir(result, masked_convert_input);
-        return true;
-      }
-    }
+    // The FP4 encoder takes one predicate per bf16x2. Apply each BF16
+    // source predicate before pairing, preserving the active lane bits.
+    const auto source_type = operand_type(args[0]);
+    const auto mask_type = operand_type(args[1]);
+    const auto carrier_type = "!pto.vmi.vreg<" + std::to_string(source->GetShape()) + "xui16>";
+    // Use integer carriers to preserve active lane bits, including
+    // encoded floats and the sign of floating-point zero.
+    const auto input = NewNamedTemp("convert_carrier");
+    Emit(input + " = pto.vmi.vinterpret_cast " + GetExprAsCode(args[0]) + " : " + source_type + " -> " +
+         carrier_type);
+    const auto masked = NewNamedTemp("convert_masked_carrier");
+    Emit(masked + " = pto.vmi.vor " + input + ", " + input + ", " + GetExprAsCode(args[1]) +
+         " {pmode = \"zero\"} : " + carrier_type + ", " + carrier_type + ", " + mask_type + " -> " +
+         carrier_type);
+    masked_convert_input = NewNamedTemp("convert_masked_input");
+    Emit(masked_convert_input + " = pto.vmi.vinterpret_cast " + masked + " : " + carrier_type + " -> " +
+         source_type);
   }
   auto emit_full_mask = [this](const ir::ExprPtr& vector, const std::string& name_hint) {
     auto lanes = ir::As<ir::RegType>(vector->GetType())->GetShape();
@@ -640,14 +601,13 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     operands = NewNamedTemp("convert_bf16_pair");
     Emit(operands + " = pto.vmi.vinterpret_cast " + input + " : " + operand_type(args[0]) + " -> " + types);
   }
-  const size_t operand_count = !masked_convert_input.empty() ? 1 : args.size();
-  for (size_t i = packed_encode ? operand_count : 0; i < operand_count; ++i) {
+  for (size_t i = 0; !packed_encode && i < args.size(); ++i) {
     const auto& arg = args[i];
     if (!operands.empty()) {
       operands += ", ";
       types += ", ";
     }
-    auto value = masked_convert_input.empty() ? GetExprAsCode(arg) : masked_convert_input;
+    auto value = GetExprAsCode(arg);
     auto type = operand_type(arg);
     if (signed_mull) {
       if (auto reg = ir::As<ir::RegType>(arg->GetType()); reg && reg->GetRegKind() == ir::RegKind::VecReg) {

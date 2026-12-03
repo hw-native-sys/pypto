@@ -327,7 +327,7 @@ with pl.reg_scope():
 
 ## Dtype 转换
 
-`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` 返回具有目标 `dtype` 的 VecReg。
+`convert(value, *, dtype, mask=None, rounding=None, saturate=None)` 返回具有目标 `dtype` 的 VecReg。
 普通转换保持 lane 数，packed FP4 解码使 lane 数翻倍，编码使 lane 数减半。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
 的舍入策略，`saturate` 显式指定是否饱和。它们不是通用开关，仅下表中的转换对可接受。
 
@@ -376,9 +376,10 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
-PTOAS lowering 支持原生谓词时，PyPTO 将掩码传给 `pto.vmi.vcvt`。
-同 dtype 转换、整数扩宽、非饱和整数收窄和 packed FP4 编码通过 select 清零未激活的源 lane。
-省略 `mask` 时转换所有逻辑 lane。同 dtype 转换省略所有选项时返回源寄存器。
+普通跨 dtype 转换将源掩码直接传给 `pto.vmi.vcvt`。
+PTOAS v0.79 会在部分整数 unpack 布局和降为 bitcast 的非饱和整数收窄路径上拒绝谓词。
+Packed FP4 编码在配对前通过带谓词的位运算清零未激活的 BF16 lane。
+省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
 原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
 

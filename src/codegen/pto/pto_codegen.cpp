@@ -3549,8 +3549,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
 
   fs_.current_expr_value = "";
   VisitExpr(op->value_);
-  // Bind plain Reg aliases as well as scalar/index/CommCtx results. Same-type
-  // reg.convert is canonicalized to a Var and must retain its source SSA.
+  // Bind plain Reg aliases as well as scalar/index/CommCtx results.
   // Subsequent expressions can look up
   // this variable. N7: CommCtxType is a singleton marker; the bound SSA is the
   // matching explicit ``!pto.ptr<i64>`` ctx ptr from the func.func signature

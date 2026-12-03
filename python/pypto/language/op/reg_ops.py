@@ -238,9 +238,9 @@ def convert(
     value: Reg | ir.Expr,
     *,
     dtype: DataType,
+    mask: Reg | ir.Expr | None = None,
     rounding: str | None = None,
     saturate: bool | None = None,
-    mask: Reg | ir.Expr | None = None,
 ) -> Reg:
     """Convert an explicitly supported dtype pair.
 
@@ -251,13 +251,11 @@ def convert(
     if not isinstance(expr.type, ir.RegType) or expr.type.kind != ir.RegKind.VecReg:
         raise TypeError("reg.convert requires VecReg")
     src = expr.type.dtype
-    if src == dtype and rounding is None and saturate is None and mask is None:
-        return Reg(expr)
     kwargs: dict[str, Any] = {"dtype": dtype}
     if rounding is None and src in (DataType.FP32, DataType.FP16, DataType.BF16):
         if src == DataType.BF16 and dtype in (DataType.FP4E2M1X2, DataType.FP4E1M2X2):
             rounding = "R"
-        elif dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN, DataType.FP8E5M2) and src != dtype:
+        elif dtype in (DataType.FP16, DataType.BF16, DataType.FP8E4M3FN, DataType.FP8E5M2):
             rounding = "R"
         elif dtype in (DataType.INT32, DataType.INT16, DataType.INT8, DataType.UINT8):
             rounding = "Z"

@@ -380,24 +380,6 @@ std::vector<std::pair<std::string, std::any>> NormalizeRegKwargs(
   return normalized;
 }
 
-void RejectRawNoOpConvert(const std::string& op_name, const std::vector<ExprPtr>& args,
-                          const std::vector<std::pair<std::string, std::any>>& kwargs, const Span& span) {
-  if (op_name != "reg.convert" || args.size() != 1) return;
-  bool has_rounding = false;
-  bool has_saturate = false;
-  const DataType* target = nullptr;
-  for (const auto& [key, value] : kwargs) {
-    if (key == "rounding") has_rounding = true;
-    if (key == "saturate") has_saturate = true;
-    if (key == "dtype") target = std::any_cast<DataType>(&value);
-  }
-  if (has_rounding || has_saturate || target == nullptr || !args[0]) return;
-  auto source = std::dynamic_pointer_cast<const RegType>(args[0]->GetType());
-  if (source && source->GetRegKind() == RegKind::VecReg && source->GetDType() == *target) {
-    CHECK_SPAN(false, span) << "Raw reg.convert same-dtype no-op is non-canonical; use the operand directly";
-  }
-}
-
 OpRegistry& OpRegistry::GetInstance() {
   static OpRegistry instance;
   return instance;
@@ -441,9 +423,8 @@ CallPtr OpRegistry::CreateUserFacing(const std::string& op_name, const std::vect
 CallPtr OpRegistry::CreateUserFacing(const std::string& op_name, const std::vector<ExprPtr>& args,
                                      const std::vector<std::pair<std::string, std::any>>& kwargs,
                                      Span span) const {
-  auto normalized = NormalizeRegKwargs(op_name, kwargs);
-  RejectRawNoOpConvert(op_name, args, normalized, span);
-  return CreateImpl(op_name, args, normalized, std::move(span), /*allow_internal=*/false);
+  return CreateImpl(op_name, args, NormalizeRegKwargs(op_name, kwargs), std::move(span),
+                    /*allow_internal=*/false);
 }
 
 CallPtr OpRegistry::CreateInternal(const std::string& op_name, const std::vector<ExprPtr>& args,
