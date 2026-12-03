@@ -492,6 +492,21 @@ def test_distributed_assembly_uses_attached_runtime(tmp_path, fake_runtime):
     assert compiled._artifact_runtime.handle.spec.state is ArtifactState.BINARY_READY
 
 
+def test_distributed_replay_loads_prebuilt_with_ordinary_host_parameters(tmp_path, fake_runtime):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(tmp_path)
+    compile_ = fake_runtime.runner._compile_and_assemble
+    compile_.reset_mock()
+    compile_.side_effect = AssertionError("compilation during prebuilt replay")
+
+    chips, runtime_name, sdma = _assemble_chip_callables(compiled)
+
+    assert set(chips) == {"left", "right"}
+    assert runtime_name == "test_runtime" and sdma
+    compile_.assert_not_called()
+
+
 def test_ready_diagnostic_labels_do_not_execute_config(tmp_path, fake_runtime, monkeypatch):
     _chip(tmp_path / "ready")
     _prebuilt.prepare_prebuilt(tmp_path / "ready", "a2a3sim", BuildKind.SINGLE_CHIP)
