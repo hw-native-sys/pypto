@@ -27,6 +27,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/storage_size.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::utils {
@@ -83,6 +84,11 @@ inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type
     ++extents[0];
   }
 
+  if (const auto tile = As<TileType>(type); tile && space == MemorySpace::Vec) {
+    if (const auto pitch = tile_view_semantics::DenseVectorPitch(*tile)) {
+      return storage_size::StaticStorageBytes(static_cast<uint64_t>(*pitch), tile->dtype_);
+    }
+  }
   if (space == MemorySpace::Acc) {
     // L0C is matrix storage. Do not guess a linear footprint for an invalid or
     // not-yet-lowered rank; all supported cube accumulators are at least 2D.

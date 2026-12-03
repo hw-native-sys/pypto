@@ -118,6 +118,7 @@ WINDOW_OK = _ops(
     "tensor.cast",
     "tensor.cmp",
     "tensor.cos",
+    "tensor.dequant",
     "tensor.div",
     "tensor.divs",
     "tensor.exp",
@@ -136,6 +137,7 @@ WINDOW_OK = _ops(
     "tensor.part_max",
     "tensor.part_min",
     "tensor.part_mul",
+    "tensor.quant",
     "tensor.recip",
     "tensor.rsqrt",
     "tensor.shl",
@@ -309,6 +311,10 @@ PROBES.update(
         # path from GM into L0C), and the deducer rejects it there with its own message.
         ir.get_op("tensor.matmul_acc").name: lambda: t.matmul_acc(
             T(shape=(16, 16)), W(dtype=DT.BF16), T(shape=(32, 16), dtype=DT.BF16)
+        ),
+        ir.get_op("tensor.quant").name: lambda: t.quant(W(), W("scale", (16, 1)), W("offset", (16, 1))),
+        ir.get_op("tensor.dequant").name: lambda: t.dequant(
+            W(dtype=DT.INT8), W("scale", (16, 1)), W("offset", (16, 1))
         ),
         ir.get_op("tensor.quant_mx").name: lambda: t.quant_mx(W(shape=(16, 64), dtype=DT.BF16), group_axis=1),
         ir.get_op("tensor.matmul_mx").name: lambda: t.matmul_mx(

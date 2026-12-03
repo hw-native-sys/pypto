@@ -33,6 +33,8 @@ __all__ = [
     "arange",
     "random",
     "matmul",
+    "dequant",
+    "quant",
     "quant_mx",
     "matmul_mx",
     "matmul_acc",
@@ -770,6 +772,29 @@ def matmul(
         lhs_expr, rhs_expr, out_dtype, a_trans, b_trans, c_matrix_nz, tf32_mode=tf32_mode
     )
     return Tensor(expr=call_expr)
+
+
+def quant(src: Tensor, scale: Tensor, offset: Tensor | None = None) -> Tensor:
+    """Quantize an FP32 matrix using one FP32 scale per row on Ascend950.
+
+    With no offset, return INT8 with round-to-nearest-even and saturation.
+    With a per-row FP32 offset, return UINT8 using the same rounding and
+    saturation after adding the offset. The result preserves the source
+    shape and valid region. Coefficients have shape ``[rows, 1]`` with positive static row capacity.
+    The generated source tile must cover each 64-column vector read."""
+    return Tensor(
+        expr=_ir_ops.quant(src.unwrap(), scale.unwrap(), offset.unwrap() if offset is not None else None)
+    )
+
+
+def dequant(src: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
+    """Dequantize a signed INT8 or INT16 matrix to FP32 on targets supporting TDEQUANT.
+
+    Computes ``(float(src) - offset) * scale`` using FP32 column tensors
+    of shape ``[rows, 1]`` with positive static row capacity. The result
+    preserves the source shape and valid region.
+    The generated source tile must cover each 64-column vector read."""
+    return Tensor(expr=_ir_ops.dequant(src.unwrap(), scale.unwrap(), offset.unwrap()))
 
 
 def quant_mx(

@@ -65,6 +65,8 @@ __all__ = [
     "fillpad",
     "fillpad_expand",
     "matmul",
+    "dequant",
+    "quant",
     "quant_mx",
     "matmul_mx",
     "batch_matmul",
@@ -1148,6 +1150,36 @@ def fillpad_expand(
 # ---------------------------------------------------------------------------
 # Different-signature ops (accept superset of kwargs)
 # ---------------------------------------------------------------------------
+
+
+@overload
+def quant(src: Tensor, scale: Tensor, offset: Tensor | None = ...) -> Tensor: ...
+@overload
+def quant(src: Tile, scale: Tile, offset: Tile | None = ...) -> Tile: ...
+def quant(src: object, scale: object, offset: object = None) -> Tensor | Tile:
+    """Quantize FP32 to signed INT8 or, with per-row offsets, UINT8 on Ascend950."""
+    if (
+        isinstance(src, Tensor)
+        and isinstance(scale, Tensor)
+        and (offset is None or isinstance(offset, Tensor))
+    ):
+        return _tensor.quant(src, scale, offset)
+    if isinstance(src, Tile) and isinstance(scale, Tile) and (offset is None or isinstance(offset, Tile)):
+        return _tile.quant(src, scale, offset)
+    _raise_type_dispatch_error("quant", src, scale, offset)
+
+
+@overload
+def dequant(src: Tensor, scale: Tensor, offset: Tensor) -> Tensor: ...
+@overload
+def dequant(src: Tile, scale: Tile, offset: Tile) -> Tile: ...
+def dequant(src: object, scale: object, offset: object) -> Tensor | Tile:
+    """Dequantize INT8 or INT16 to FP32 using per-row offsets and scales on targets supporting TDEQUANT."""
+    if isinstance(src, Tensor) and isinstance(scale, Tensor) and isinstance(offset, Tensor):
+        return _tensor.dequant(src, scale, offset)
+    if isinstance(src, Tile) and isinstance(scale, Tile) and isinstance(offset, Tile):
+        return _tile.dequant(src, scale, offset)
+    _raise_type_dispatch_error("dequant", src, scale, offset)
 
 
 @overload

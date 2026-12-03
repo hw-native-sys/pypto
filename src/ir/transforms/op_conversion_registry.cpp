@@ -52,6 +52,7 @@
 namespace pypto {
 namespace ir {
 
+using tile_conversion_utils::Fp32ColumnCapacity;
 using tile_conversion_utils::MakeShapeTuple;
 using tile_conversion_utils::MakeZeroOffsets;
 
@@ -106,13 +107,16 @@ ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
     return ConversionResult{reg.Create("tile.mul", args, kwargs, span)};
   }
 
-  // An expand instruction repeats one physical row or column. Both operands
-  // must already agree on the other axis (in particular, exclude outer products).
+  // A native column operand can have extra physical rows for block alignment.
+  // Row expansion reads the matrix's valid rows.
   std::optional<size_t> broadcast_axis;
   if (lhs->shape_.size() == 2 && rhs->shape_.size() == 2) {
     for (size_t axis = 0; axis < 2; ++axis) {
-      if (DimensionsEqual(lhs->shape_[1 - axis], rhs->shape_[1 - axis]) &&
-          (IsConstOne(lhs->shape_[axis]) || IsConstOne(rhs->shape_[axis]))) {
+      const bool same_extent =
+          DimensionsEqual(lhs->shape_[1 - axis], rhs->shape_[1 - axis]) ||
+          (axis == 1 &&
+           ProveValidExtentEqual(GetValidShape(lhs)[0], GetValidShape(rhs)[0]) == ProofResult::kTrue);
+      if (same_extent && IsConstOne(lhs->shape_[axis]) != IsConstOne(rhs->shape_[axis])) {
         broadcast_axis = axis;
         break;
       }
@@ -351,6 +355,22 @@ void OpConversionRegistry::RegisterScalarAndUnaryOps() {
   RegisterSimple("tensor.sin", "tile.sin");
   RegisterSimple("tensor.cos", "tile.cos");
   RegisterSimple("tensor.sqrt", "tile.sqrt");
+  // Coefficient slices can inherit a parent pitch which is absent from their
+  // logical tensor shape. Finish these conversions after the kernel body has
+  // been bridged, when the original on-chip storage and offsets are known.
+  for (const std::string name : {"tensor.quant", "tensor.dequant"}) {
+    RegisterCustom(name, [name](const auto& args, const auto& kwargs, const Span& span) {
+      const auto source = As<TileType>(args[0]->GetType());
+      INTERNAL_CHECK_SPAN(source, span) << name << " requires a tile after GM bridging";
+      const auto dtype =
+          name == "tensor.dequant" ? DataType::FP32 : (args.size() == 3 ? DataType::UINT8 : DataType::INT8);
+      TileView view;
+      view.valid_shape = GetValidShape(source);
+      auto result = std::make_shared<TileType>(source->shape_, dtype, std::nullopt, view, MemorySpace::Vec);
+      return ConversionResult{
+          std::make_shared<Call>(OpRegistry::GetInstance().GetOp(name), args, kwargs, result, span)};
+    });
+  }
   RegisterSimple("tensor.cast", "tile.cast");
 
   // tensor.rsqrt preserves high_precision when lowering to tile.rsqrt.
@@ -477,7 +497,29 @@ void OpConversionRegistry::RegisterBroadcastAndTransformOps() {
   RegisterSimple("tensor.concat", "tile.concat");
   RegisterSimple("tensor.set_validshape", "tile.set_validshape");
 
-  RegisterSimple("tensor.full", "tile.full");
+  RegisterCustom("tensor.full", [](const auto& args, const auto& kwargs, const Span& span) {
+    auto& reg = OpRegistry::GetInstance();
+    const auto shape = As<MakeTuple>(args[0]);
+    const auto capacity =
+        shape ? Fp32ColumnCapacity(shape->elements_, GetKwargOr<DataType>(kwargs, "dtype", DataType::FP32))
+              : std::nullopt;
+    if (capacity) {
+      // TEXPANDS writes row-major tiles. Fill a contiguous, 32-byte-aligned
+      // row and transpose its descriptor to expose the original column.
+      const auto padded = std::make_shared<ConstInt>(*capacity, DataType::INDEX, span);
+      auto dims = MakeShapeTuple({shape->elements_[1], padded}, span);
+      auto full = reg.Create("tile.full", {dims, args[1]}, kwargs, span);
+      auto row = std::make_shared<Var>("full_row", full->GetType(), span);
+      std::vector<StmtPtr> stmts{std::make_shared<AssignStmt>(row, full, span)};
+      auto transpose = reg.Create("tile.transpose_view", {row}, span);
+      if (IsConstValue(shape->elements_[0], *capacity)) return ConversionResult{std::move(stmts), transpose};
+      auto column = std::make_shared<Var>("full_column", transpose->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(column, transpose, span));
+      return ConversionResult{std::move(stmts),
+                              reg.Create("tile.slice", {column, shape, MakeZeroOffsets(2, span)}, span)};
+    }
+    return ConversionResult{reg.Create("tile.full", args, kwargs, span)};
+  });
   RegisterSimple("tensor.ci", "tile.ci");
   RegisterSimple("tensor.random", "tile.random");
 }
@@ -985,9 +1027,25 @@ void OpConversionRegistry::RegisterMemoryOps() {
         auto& op_reg = OpRegistry::GetInstance();
         const auto& input = args[0];
 
-        if (As<TileType>(input->GetType())) {
-          if (kwargs.empty()) {
-            return ConversionResult{op_reg.Create("tile.fillpad", {input}, span)};
+        if (auto tile = As<TileType>(input->GetType())) {
+          const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+          const auto capacity = Fp32ColumnCapacity(tile->shape_, tile->dtype_);
+          // A fully valid sub-block slice has no padding to fill and no standalone
+          // native descriptor. Keep reading the view backed by its aligned parent.
+          if (capacity && !IsConstValue(tile->shape_[0], *capacity) &&
+              tile_view_semantics::ShapeExprListsEquivalent(tile->shape_, GetValidShape(tile))) {
+            return ConversionResult{input};
+          }
+          if (capacity && view.blayout == TileLayout::col_major && view.slayout == TileLayout::none_box) {
+            // TFILLPAD uses physical columns as its vector row stride. A contiguous column
+            // has the same bytes as one row, which keeps every vector address block-aligned.
+            auto transpose = op_reg.Create("tile.transpose_view", {input}, span);
+            auto row = std::make_shared<Var>("fillpad_row", transpose->GetType(), span);
+            auto fill = op_reg.Create("tile.fillpad", {row}, kwargs, span);
+            auto filled = std::make_shared<Var>("filled_row", fill->GetType(), span);
+            return ConversionResult{{std::make_shared<AssignStmt>(row, transpose, span),
+                                     std::make_shared<AssignStmt>(filled, fill, span)},
+                                    op_reg.Create("tile.transpose_view", {filled}, span)};
           }
           return ConversionResult{op_reg.Create("tile.fillpad", {input}, kwargs, span)};
         }

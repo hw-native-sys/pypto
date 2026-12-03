@@ -52,6 +52,15 @@ struct ConversionResult {
       : prologue{std::move(stmts)}, result{std::move(expr)} {}
 };
 
+namespace pass {
+/// Finish tensor row-quant conversions once the coefficient view definitions are available.
+StmtPtr LowerTensorRowQuantCoefficients(const StmtPtr& body, std::vector<ExprPtr>& returned_values,
+                                        const std::unordered_map<const Var*, VarPtr>& column_copies);
+
+/// Load a GM slice feeding row quantization into a native FP32 column tile.
+ConversionResult MaterializeTensorCoefficientLoad(ConversionResult lowered);
+}  // namespace pass
+
 /**
  * @brief Signature for custom conversion functions
  *

@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -82,7 +83,12 @@ namespace {
  */
 class AlignLoopCarriesToInitMutator : public IRMutator {
  public:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return AlignLoop(op); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return AlignLoop(op); }
+
+ private:
+  template <typename LoopPtr>
+  StmtPtr AlignLoop(const LoopPtr& op) {
     if (op->iter_args_.empty()) return IRMutator::VisitStmt_(op);
 
     std::vector<IterArgPtr> new_iter_args = op->iter_args_;
@@ -153,6 +159,11 @@ class AlignLoopCarriesToInitMutator : public IRMutator {
 
     // Recurse into the body AFTER seeding var_remap_ so nested loops observe
     // the corrected outer iter_args as their init.
+    auto loop = MutableCopy(op);
+    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
+      loop->condition_ = VisitExpr(op->condition_);
+      changed |= loop->condition_ != op->condition_;
+    }
     auto new_body = VisitStmt(op->body_);
 
     // iter_arg references are confined to the loop body; drop them so a sibling
@@ -163,11 +174,10 @@ class AlignLoopCarriesToInitMutator : public IRMutator {
     }
 
     if (!changed && new_body == op->body_) return op;
-    auto new_for = MutableCopy(op);
-    new_for->iter_args_ = std::move(new_iter_args);
-    new_for->return_vars_ = std::move(new_return_vars);
-    new_for->body_ = new_body;
-    return new_for;
+    loop->iter_args_ = std::move(new_iter_args);
+    loop->return_vars_ = std::move(new_return_vars);
+    loop->body_ = new_body;
+    return loop;
   }
 };
 
@@ -259,18 +269,23 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return std::make_shared<AssignStmt>(new_var, assignment->value_, assignment->span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return FixupLoop(op); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return FixupLoop(op); }
+
+  template <typename LoopPtr>
+  StmtPtr FixupLoop(const LoopPtr& op) {
+    using Loop = typename LoopPtr::element_type;
     if (selections_) return op;  // Loop-touched storage is excluded from the plan.
     if (canonical_branch_storage_ && !LoopMayExecute(op, false)) {
-      return IRMutator::VisitStmt_(As<ForStmt>(FixupCanonicalLoop(op)));
+      return IRMutator::VisitStmt_(std::dynamic_pointer_cast<Loop>(FixupCanonicalLoop(op)));
     }
     // First recurse into nested control flow
     auto result = IRMutator::VisitStmt_(op);
-    auto for_stmt = As<ForStmt>(result);
-    if (!for_stmt || for_stmt->iter_args_.empty()) return result;
-    if (canonical_branch_storage_) return FixupCanonicalLoop(for_stmt);
+    auto loop = std::dynamic_pointer_cast<Loop>(result);
+    if (!loop || loop->iter_args_.empty()) return result;
+    if (canonical_branch_storage_) return FixupCanonicalLoop(loop);
 
-    auto yield_stmt = FindYieldStmt(for_stmt->body_);
+    auto yield_stmt = FindYieldStmt(loop->body_);
     if (!yield_stmt) return result;
 
     // Check each (iter_arg, yield_value) pair for MemRef mismatch.
@@ -278,12 +293,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     // and MemoryReuse may have updated initValue's MemRef without updating iter_arg's.
     // One index over the carry buffers serves both the overlap rejection below
     // and the conflict graph in OrderCarryCopies.
-    const std::vector<MemRefPtr> carry_ranges = CollectCarryRanges(for_stmt);
+    const std::vector<MemRefPtr> carry_ranges = CollectCarryRanges(loop);
     const CarryRangeIndex carry_index(carry_ranges);
-    RejectOverlappingCarryBuffers(for_stmt, carry_index);
+    RejectOverlappingCarryBuffers(loop, carry_index);
 
     std::vector<CarryCopy> copies;
-    for (size_t i = 0; i < yield_stmt->value_.size() && i < for_stmt->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < yield_stmt->value_.size() && i < loop->iter_args_.size(); ++i) {
       // AsVarLike, not As<Var>: a nested loop both yields and seeds carries with
       // the enclosing loop's IterArg, whose own ObjectKind As<Var> does not match.
       // Skipping those left the nested carry with no writeback at all.
@@ -294,14 +309,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // there is nothing to write back. Short-circuit before comparing buffers:
       // it is the one case where the two sides are the same storage by
       // construction, whatever their (possibly still stale) types say.
-      if (yield_var.get() == static_cast<const Var*>(for_stmt->iter_args_[i].get())) continue;
+      if (yield_var.get() == static_cast<const Var*>(loop->iter_args_[i].get())) continue;
 
       auto yield_tile = GetTileTypeWithMemRef(yield_var->GetType());
       if (!yield_tile) continue;
       auto yield_memref = GetDefinedMemRef(yield_tile);
 
       // Get the initValue's MemRef (the actual buffer used at runtime)
-      auto init_var = AsVarLike(for_stmt->iter_args_[i]->initValue_);
+      auto init_var = AsVarLike(loop->iter_args_[i]->initValue_);
       if (!init_var) continue;
       auto init_tile = GetTileTypeWithMemRef(init_var->GetType());
       if (!init_tile) continue;
@@ -316,8 +331,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // bytes. Copying is wrong if they coincide (a tile.move onto itself, which
       // Acc cannot lower at all) and skipping is wrong if they do not, so say so
       // rather than pick one and hope.
-      CHECK_SPAN(relation == AddressRelation::kDifferent, for_stmt->span_)
-          << "Loop-carried value '" << for_stmt->iter_args_[i]->name_hint_
+      CHECK_SPAN(relation == AddressRelation::kDifferent, loop->span_)
+          << "Loop-carried value '" << loop->iter_args_[i]->name_hint_
           << "' is yielded at a slot of its own allocation that cannot be shown equal to, or "
              "distinct from, the slot it is carried in, so whether the carry needs a copy is "
              "undecidable here. Subscript the declared allocation with the same expression at both "
@@ -335,28 +350,18 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // Even without tile.move insertion, iter_arg and return_var may have stale MemRefs
       // (MemoryReuse updates initValue/yield but not iter_arg/return_var types).
       // Ensure all 4 loop-carry variables share the same MemRef (= initValue's).
-      return PatchIterArgsAndReturnVars(for_stmt, yield_stmt);
+      return PatchIterArgsAndReturnVars(loop, yield_stmt);
     }
 
     std::vector<StmtPtr> moves;
     const auto order = OrderCarryCopies(&copies, carry_index, &moves);
-    auto new_body = InsertYieldCopies(for_stmt->body_, yield_stmt, copies, order, std::move(moves));
+    auto new_body = InsertYieldCopies(loop->body_, yield_stmt, copies, order, std::move(moves));
 
-    // Build intermediate ForStmt with new body, then patch iter_args/return_vars
-    auto intermediate_for = MutableCopy(for_stmt);
-    intermediate_for->body_ = new_body;
+    // Patch the carry bindings after inserting the copies.
+    auto updated = MutableCopy(loop);
+    updated->body_ = new_body;
 
-    return PatchIterArgsAndReturnVars(intermediate_for, FindYieldStmt(new_body));
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    if (selections_) return op;
-    if (canonical_branch_storage_ && !LoopMayExecute(op, false)) {
-      return IRMutator::VisitStmt_(As<WhileStmt>(FixupCanonicalLoop(op)));
-    }
-    auto result = IRMutator::VisitStmt_(op);
-    if (!canonical_branch_storage_) return result;
-    return FixupCanonicalLoop(As<WhileStmt>(result));
+    return PatchIterArgsAndReturnVars(LoopPtr(updated), FindYieldStmt(new_body));
   }
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
@@ -1261,13 +1266,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   /// The byte range each carry owns, indexed by iter_arg position (null when the
   /// carry is not a tile with a MemRef).
-  static std::vector<MemRefPtr> CollectCarryRanges(const ForStmtPtr& for_stmt) {
-    std::vector<MemRefPtr> ranges(for_stmt->iter_args_.size());
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+  template <typename LoopPtr>
+  static std::vector<MemRefPtr> CollectCarryRanges(const LoopPtr& loop) {
+    std::vector<MemRefPtr> ranges(loop->iter_args_.size());
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       // AsVarLike: a nested loop seeds its carries from the enclosing loop's
       // IterArg, which As<Var> would skip -- and skipping it is exactly how two
       // nested carries seeded from one outer carry would slip past the check below.
-      auto init_var = AsVarLike(for_stmt->iter_args_[i]->initValue_);
+      auto init_var = AsVarLike(loop->iter_args_[i]->initValue_);
       if (!init_var) continue;
       auto init_tile = GetTileTypeWithMemRef(init_var->GetType());
       if (!init_tile) continue;
@@ -1288,11 +1294,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   ///
   /// Byte ranges, not allocations: disjoint slices of one declared multi-slot
   /// buffer are independent carries and stay legal.
-  static void RejectOverlappingCarryBuffers(const ForStmtPtr& for_stmt, const CarryRangeIndex& index) {
+  template <typename LoopPtr>
+  static void RejectOverlappingCarryBuffers(const LoopPtr& loop, const CarryRangeIndex& index) {
     for (const auto& [lhs, rhs] : index.OverlappingPairs()) {
-      CHECK_SPAN(false, for_stmt->span_)
-          << "Loop-carried values '" << for_stmt->iter_args_[lhs]->name_hint_ << "' and '"
-          << for_stmt->iter_args_[rhs]->name_hint_
+      CHECK_SPAN(false, loop->span_)
+          << "Loop-carried values '" << loop->iter_args_[lhs]->name_hint_ << "' and '"
+          << loop->iter_args_[rhs]->name_hint_
           << "' share the same on-chip buffer, so one iteration cannot preserve both. Give each "
              "loop-carried tile its own initial value -- build them with separate ops instead of "
              "seeding both from the same tile.";
@@ -1573,13 +1580,14 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
   // Patch iter_args and return_vars to share initValue's MemRef.
   // Returns the original ForStmt if no patching is needed.
-  StmtPtr PatchIterArgsAndReturnVars(const ForStmtPtr& for_stmt, const YieldStmtPtr& yield_stmt) {
+  template <typename LoopPtr>
+  StmtPtr PatchIterArgsAndReturnVars(const LoopPtr& loop, const YieldStmtPtr& yield_stmt) {
     bool changed = false;
-    std::vector<IterArgPtr> new_iter_args = for_stmt->iter_args_;
-    std::vector<VarPtr> new_return_vars = for_stmt->return_vars_;
+    std::vector<IterArgPtr> new_iter_args = loop->iter_args_;
+    std::vector<VarPtr> new_return_vars = loop->return_vars_;
 
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
-      auto init_var = AsVarLike(for_stmt->iter_args_[i]->initValue_);
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      auto init_var = AsVarLike(loop->iter_args_[i]->initValue_);
       if (!init_var) continue;
       auto init_tile = GetTileTypeWithMemRef(init_var->GetType());
       if (!init_tile) continue;
@@ -1591,7 +1599,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // sites only retype a node, they never move data, so anything not provably
       // init's address is repointed: an unprovable pair costs nothing to realign
       // and would otherwise leave a possibly-wrong slot in the metadata.
-      auto ia_tile = As<TileType>(for_stmt->iter_args_[i]->GetType());
+      auto ia_tile = As<TileType>(loop->iter_args_[i]->GetType());
       if (ia_tile && ia_tile->memref_.has_value()) {
         auto ia_memref = GetDefinedMemRef(ia_tile);
         if (CompareBaseAddress(ia_memref, init_memref) != AddressRelation::kSame) {
@@ -1599,9 +1607,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
               ia_tile, init_memref, [this](const ExprPtr& expr) { return VisitExpr(expr); },
               init_tile->GetMemorySpace());
           new_iter_args[i] =
-              std::make_shared<IterArg>(for_stmt->iter_args_[i]->name_hint_, new_ia_type,
-                                        for_stmt->iter_args_[i]->initValue_, for_stmt->iter_args_[i]->span_);
-          var_remap_[for_stmt->iter_args_[i].get()] = new_iter_args[i];
+              std::make_shared<IterArg>(loop->iter_args_[i]->name_hint_, new_ia_type,
+                                        loop->iter_args_[i]->initValue_, loop->iter_args_[i]->span_);
+          var_remap_[loop->iter_args_[i].get()] = new_iter_args[i];
           changed = true;
         }
       }
@@ -1623,24 +1631,25 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         new_return_vars[i] =
             std::make_shared<Var>(new_return_vars[i]->name_hint_, new_rv_type, new_return_vars[i]->span_);
         // Register old→new so downstream references (e.g., ReturnStmt) are updated
-        var_remap_[for_stmt->return_vars_[i].get()] = new_return_vars[i];
+        var_remap_[loop->return_vars_[i].get()] = new_return_vars[i];
         changed = true;
       }
     }
 
-    if (!changed) return for_stmt;
+    if (!changed) return loop;
 
-    auto patched_body = VisitStmt(for_stmt->body_);
+    auto updated = MutableCopy(loop);
+    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) updated->condition_ = VisitExpr(loop->condition_);
+    auto patched_body = VisitStmt(loop->body_);
 
-    for (const auto& old_iter_arg : for_stmt->iter_args_) {
+    for (const auto& old_iter_arg : loop->iter_args_) {
       var_remap_.erase(old_iter_arg.get());
     }
 
-    auto new_for = MutableCopy(for_stmt);
-    new_for->iter_args_ = new_iter_args;
-    new_for->body_ = patched_body;
-    new_for->return_vars_ = std::move(new_return_vars);
-    return new_for;
+    updated->iter_args_ = new_iter_args;
+    updated->body_ = patched_body;
+    updated->return_vars_ = std::move(new_return_vars);
+    return updated;
   }
 
   // Follow the same trailing path as GetLastYieldStmt. Keep transfers inside

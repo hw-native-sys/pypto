@@ -61,6 +61,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
@@ -557,11 +558,89 @@ MemRefPtr GetDeclaredAlloc(const TypePtr& type) {
   return memref;
 }
 
+/// A cast must use the same lane count for its source and output, even when
+/// their element widths imply different minimum numbers of lanes per block.
+class VectorCastAlignment : public IRVisitor {
+ public:
+  explicit VectorCastAlignment(bool enabled) : enabled(enabled) {}
+  const bool enabled;
+  std::map<int64_t, int64_t> block_by_extent;
+
+ protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tile.cast") && !call->args_.empty()) {
+      const auto src = As<TileType>(call->args_[0]->GetType());
+      const auto dst = As<TileType>(call->GetType());
+      if (src && dst && src->shape_.size() == 2 && !src->dtype_.IsPackedFp4() && !dst->dtype_.IsPackedFp4()) {
+        const auto rows = As<ConstInt>(src->shape_[0]);
+        const auto cols = As<ConstInt>(src->shape_[1]);
+        if (rows && cols && (rows->value_ == 1 || cols->value_ == 1)) {
+          auto& min_block = block_by_extent[std::max(rows->value_, cols->value_)];
+          const auto bytes = std::min(src->dtype_.GetByte(), dst->dtype_.GetByte());
+          min_block = std::max(min_block, static_cast<int64_t>(32 / bytes));
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+};
+
+/// Size the singleton axis pitch at allocation time, after logical shape inference.
+TypePtr WithVectorPitch(const TypePtr& type, const VectorCastAlignment& vectors,
+                        uint64_t available_bytes = std::numeric_limits<uint64_t>::max()) {
+  const auto tile = As<TileType>(type);
+  if (!vectors.enabled || !tile || tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2 ||
+      tile->dtype_.GetBit() < 8 || tile->dtype_.IsPackedFp4()) {
+    return type;
+  }
+  auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  if (!view.stride.empty() || view.start_offset || view.slayout != TileLayout::none_box ||
+      view.compact != CompactMode::null) {
+    return type;
+  }
+  const auto rows = As<ConstInt>(tile->shape_[0]);
+  const auto cols = As<ConstInt>(tile->shape_[1]);
+  if (!rows || !cols || rows->value_ <= 0 || cols->value_ <= 0) return type;
+  const bool column = view.blayout == TileLayout::col_major;
+  if ((column ? cols : rows)->value_ != 1) return type;
+  const auto extent = (column ? rows : cols)->value_;
+  auto block = static_cast<int64_t>(32 / tile->dtype_.GetByte());
+  if (const auto it = vectors.block_by_extent.find(extent); it != vectors.block_by_extent.end()) {
+    block = std::max(block, it->second);
+  }
+  if (extent % block == 0) return type;
+  CHECK_SPAN(extent <= std::numeric_limits<int64_t>::max() - block + 1, rows->span_)
+      << "Vec vector pitch overflow";
+  const int64_t padded = (extent + block - 1) / block * block;
+  // A view or carry can borrow only the bytes its original allocation owns.
+  if (static_cast<uint64_t>(padded) > available_bytes / tile->dtype_.GetByte()) return type;
+  auto stride = std::make_shared<ConstInt>(padded, DataType::INDEX, rows->span_);
+  const auto one = column ? cols : rows;
+  view.stride = column ? std::vector<ExprPtr>{one, stride} : std::vector<ExprPtr>{stride, one};
+  return std::make_shared<TileType>(tile->shape_, tile->dtype_, tile->memref_, view, tile->GetMemorySpace());
+}
+
+/// A zero-origin prefix of an unpacked Vec vector can use its first physical block.
+bool IsDenseVectorPrefix(const CallPtr& call, const ShapedTypePtr& parent, const ExprPtr& offset) {
+  const auto tile = As<TileType>(parent);
+  const auto start = As<ConstInt>(offset);
+  if (!IsOp(call, "tile.slice") || !tile || tile->GetMemorySpace() != MemorySpace::Vec ||
+      tile->shape_.size() != 2 || !start || start->value_ != 0) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  const auto singleton = As<ConstInt>(tile->shape_[view.blayout == TileLayout::col_major ? 1 : 0]);
+  return singleton && singleton->value_ == 1 && view.slayout == TileLayout::none_box &&
+         view.compact == CompactMode::null && !view.start_offset &&
+         (view.stride.empty() || tile_view_semantics::DenseVectorPitch(*tile));
+}
+
 /// Collect every declared allocation in a function, deriving each one's size
 /// (the largest bound tile) and checking the bound tiles agree on memory space.
 class DeclaredAllocCollector : public IRVisitor {
  public:
-  explicit DeclaredAllocCollector(const backend::BackendHandler* handler) : handler_(handler) {}
+  DeclaredAllocCollector(const backend::BackendHandler* handler, const VectorCastAlignment& align_vectors)
+      : handler_(handler), align_vectors_(align_vectors) {}
 
   DeclaredAllocMap buffers;
 
@@ -583,7 +662,8 @@ class DeclaredAllocCollector : public IRVisitor {
     auto tile_type = As<TileType>(var->GetType());
 
     const MemorySpace space = tile_type->GetMemorySpace().value_or(MemorySpace::DDR);
-    auto size = utils::StaticPhysicalAllocationBytes(tile_type, space, handler_);
+    auto size = utils::StaticPhysicalAllocationBytes(As<TileType>(WithVectorPitch(tile_type, align_vectors_)),
+                                                     space, handler_);
     CHECK_SPAN(size.has_value(), var->span_)
         << "Tile '" << var->name_hint_ << "' is bound to the declared allocation '" << base->name_hint_
         << "' but has a dynamic shape; a declared allocation must be sized at compile time";
@@ -615,6 +695,7 @@ class DeclaredAllocCollector : public IRVisitor {
   }
 
   const backend::BackendHandler* handler_ = nullptr;
+  const VectorCastAlignment& align_vectors_;
   std::map<const Var*, MemorySpace> spaces_;
 };
 
@@ -622,11 +703,12 @@ class DeclaredAllocCollector : public IRVisitor {
 class InitMemRefMutator : public IRMutator {
  public:
   InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::BackendHandler* handler,
-                    FunctionType func_type, ProgramPtr program)
+                    FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
       : declared_allocs_(declared_allocs),
         handler_(handler),
         func_type_(func_type),
-        program_(std::move(program)) {}
+        program_(std::move(program)),
+        align_vectors_(align_vectors) {}
 
   /// The MemRef a user binding asks for, sized to the slot it selects.
   /// Returns nullopt when `type` carries no binding.
@@ -747,6 +829,20 @@ class InitMemRefMutator : public IRMutator {
     return shaped_type->GetMemorySpace();
   }
 
+  static StmtPtr BindTileStorage(const VarPtr& var, ExprPtr value, const Span& span) {
+    const auto tile = As<TileType>(var->GetType());
+    const auto call = As<Call>(value);
+    if (tile && call && tile_view_semantics::DenseVectorPitch(*tile)) {
+      // Calls describe the computed shape. Only the binding owns a slot, which
+      // MemoryReuse can later relocate or coalesce with another variable.
+      const auto result = std::make_shared<TileType>(tile->shape_, tile->dtype_, std::nullopt,
+                                                     tile->tile_view_, tile->GetMemorySpace());
+      value =
+          std::make_shared<Call>(call->op_, call->args_, call->kwargs_, call->attrs_, result, call->span_);
+    }
+    return std::make_shared<AssignStmt>(var, value, span);
+  }
+
   // Process IterArg variable (inherits MemRef from initValue)
   VarPtr ProcessIterArg(const VarPtr& old_var) {
     auto iter_arg = std::static_pointer_cast<const IterArg>(old_var);
@@ -759,8 +855,8 @@ class InitMemRefMutator : public IRMutator {
     auto old_var_expr = std::static_pointer_cast<const Expr>(old_var);
     auto source_memory_space = ExtractMemorySpaceFromType(new_init->GetType());
     TypePtr new_type = CloneTypeWithMemRefAndRemapExprs(
-        old_var_expr->GetType(), memref, [this](const ExprPtr& expr) { return VisitExpr(expr); },
-        source_memory_space);
+        WithVectorPitch(old_var_expr->GetType(), align_vectors_, memref ? (*memref)->size_ : 0), memref,
+        [this](const ExprPtr& expr) { return VisitExpr(expr); }, source_memory_space);
 
     auto result = std::make_shared<IterArg>(iter_arg->name_hint_, new_type, new_init, iter_arg->span_);
     borrowed_.BindAlias(result, new_init);
@@ -771,7 +867,7 @@ class InitMemRefMutator : public IRMutator {
   // Process normal Var variable (creates new MemRef based on usage)
   VarPtr ProcessNormalVar(const VarPtr& var) {
     auto var_expr = std::static_pointer_cast<const Expr>(var);
-    TypePtr new_type = var_expr->GetType();
+    TypePtr new_type = WithVectorPitch(var_expr->GetType(), align_vectors_);
 
     // ArrayType lives on the on-core scalar register file / C stack and never
     // needs a runtime MemRef — codegen lowers it to a stack array directly.
@@ -780,7 +876,7 @@ class InitMemRefMutator : public IRMutator {
       return var;
     }
 
-    if (auto shaped_type = std::dynamic_pointer_cast<const ShapedType>(var_expr->GetType())) {
+    if (auto shaped_type = std::dynamic_pointer_cast<const ShapedType>(new_type)) {
       // A tile must already have its space: InitMemRef declares
       // IRProperty::TileMemoryInferred as required, so an unset one here means
       // InferTileMemorySpace did not cover this function. Defaulting it to DDR
@@ -818,7 +914,7 @@ class InitMemRefMutator : public IRMutator {
       auto memref = UserBoundMemRef(var_expr->GetType());
       if (!memref.has_value()) memref = CreateMemRef(shaped_type, var, memory_space);
       new_type = CloneTypeWithMemRefAndRemapExprs(
-          var_expr->GetType(), memref, [this](const ExprPtr& expr) { return VisitExpr(expr); }, memory_space);
+          new_type, memref, [this](const ExprPtr& expr) { return VisitExpr(expr); }, memory_space);
     } else {
       // Non-shaped types (e.g. ScalarType for dynamic-shape dimensions like M, N)
       // don't need MemRef initialization — return the original Var to preserve
@@ -928,6 +1024,7 @@ class InitMemRefMutator : public IRMutator {
     // is measured in the same layout model as the byte offset just computed —
     // physical strides for rectangular GM slices, NZ boxes for eligible
     // accumulator windows, and row-major elements for packed slices.
+    auto view_type = op->var_->GetType();
     uint64_t view_size = parent_memref->size_;  // default: same size as parent
     if (auto call = As<Call>(new_value)) {
       auto parent_shaped = std::dynamic_pointer_cast<const ShapedType>(source->GetType());
@@ -937,6 +1034,17 @@ class InitMemRefMutator : public IRMutator {
         view_size = StaticTensorViewSpanBytes(tensor, tensor->shape_).value_or(0);
       } else if (auto slice_span = StaticSliceViewSpanBytes(call, parent_shaped, out_shaped)) {
         view_size = *slice_span;
+        if (align_vectors_.enabled && !non_dense_source &&
+            IsDenseVectorPrefix(call, parent_shaped, additional_offset)) {
+          // Borrow only the bounded aligned prefix. Other views keep the exact touched envelope.
+          const auto pitched = WithVectorPitch(view_type, align_vectors_, parent_memref->size_);
+          if (pitched != view_type) {
+            view_type = pitched;
+            view_size =
+                utils::StaticPhysicalAllocationBytes(As<TileType>(pitched), MemorySpace::Vec, handler_)
+                    .value_or(view_size);
+          }
+        }
       }
     }
 
@@ -947,11 +1055,16 @@ class InitMemRefMutator : public IRMutator {
     if (non_dense_source) non_dense_view_memrefs_.insert(view_memref);
 
     std::optional<MemRefPtr> view_opt = view_memref;
+    // A full dense alias can describe the same block. A sliced rectangular
+    // parent keeps its original pitch and bounds until it is materialized.
+    if (!non_dense_source && view_size == parent_memref->size_) {
+      view_type = WithVectorPitch(view_type, align_vectors_, view_size);
+    }
     TypePtr new_type = CloneTypeWithMemRefAndRemapExprs(
-        op->var_->GetType(), view_opt, [this](const ExprPtr& e) { return VisitExpr(e); }, source_ms);
+        view_type, view_opt, [this](const ExprPtr& e) { return VisitExpr(e); }, source_ms);
     VarPtr new_var = std::make_shared<Var>(op->var_->name_hint_, new_type, op->var_->span_);
     var_map_[op->var_] = new_var;
-    return std::make_shared<AssignStmt>(new_var, new_value, op->span_);
+    return BindTileStorage(new_var, new_value, op->span_);
   }
 
   // Rebuild an AssignStmt whose LHS tile var keeps its TileType + memory_space but
@@ -977,7 +1090,7 @@ class InitMemRefMutator : public IRMutator {
     auto new_var = std::make_shared<Var>(op->var_->name_hint_, new_type, op->var_->span_);
     var_map_[op->var_] = new_var;
     borrowed_.Bind(new_var, root);
-    return std::make_shared<AssignStmt>(new_var, new_value, op->span_);
+    return BindTileStorage(new_var, new_value, op->span_);
   }
 
   // A projected alias keeps the operand's complete view, including borrowed FIFO storage.
@@ -1091,7 +1204,7 @@ class InitMemRefMutator : public IRMutator {
 
     // Default case: visit the variable normally
     auto new_var = GetNewVar(op->var_);
-    return std::make_shared<AssignStmt>(new_var, new_value, op->span_);
+    return BindTileStorage(new_var, new_value, op->span_);
   }
 
   StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override {
@@ -1295,6 +1408,7 @@ class InitMemRefMutator : public IRMutator {
   const backend::BackendHandler* handler_ = nullptr;
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
+  const VectorCastAlignment& align_vectors_;
   TupleResultStorage tuple_results_;
   uint64_t next_id_ = 0;
 };
@@ -1347,7 +1461,9 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // ...]`), then mutate variables to initialize their MemRef. They must be
   // collected up front: a declared allocation's size is the max over ALL tiles
   // bound to it, which is only known after the whole function has been seen.
-  DeclaredAllocCollector declared_alloc_collector(handler);
+  VectorCastAlignment align_vectors(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
+  if (align_vectors.enabled) align_vectors.VisitStmt(normalized_func->body_);
+  DeclaredAllocCollector declared_alloc_collector(handler, align_vectors);
   declared_alloc_collector.VisitStmt(normalized_func->body_);
   const DeclaredAllocMap& declared_allocs = declared_alloc_collector.buffers;
 
@@ -1374,7 +1490,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     }
   }
 
-  InitMemRefMutator mutator(declared_allocs, handler, normalized_func->func_type_, program);
+  InitMemRefMutator mutator(declared_allocs, handler, normalized_func->func_type_, program, align_vectors);
 
   std::vector<VarPtr> new_params;
   new_params.reserve(normalized_func->params_.size());

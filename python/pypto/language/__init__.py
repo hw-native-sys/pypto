@@ -210,6 +210,7 @@ from .op.unified_ops import (
     col_sum,
     concat,
     cos,
+    dequant,
     div,
     exp,
     expands,
@@ -234,6 +235,7 @@ from .op.unified_ops import (
     part_max,
     part_min,
     part_mul,
+    quant,
     quant_mx,
     read,
     recip,
@@ -536,6 +538,8 @@ __all__ = [
     "sels",
     "tri",
     # MX quantization
+    "dequant",
+    "quant",
     "quant_mx",
     "tmov_x2zz",
     # Promoted system ops (cross-core)

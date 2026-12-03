@@ -50,7 +50,7 @@ def _scalar_operand_to_expr(value: int | Scalar | Expr) -> Expr:
 
 
 def dequant(src: Tile, scale: Tile, offset: Tile) -> Tile:
-    """Dequantize an A5 integer tile to FP32 with per-row parameters.
+    """Dequantize an integer tile to FP32 with per-row parameters.
 
     Computes `(float(src[i,j]) - offset[i,0]) * scale[i,0]` on the valid region.
     Physical source rows must be 32-byte aligned and have room for each full

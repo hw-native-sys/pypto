@@ -456,7 +456,9 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
       // Other args (e.g. matmul_acc's acc, which has no input_req) still need Phase-1 loads
       // so they reach the converter as TileType.
       for (size_t i = 0; i < call->args_.size(); ++i) {
-        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i)) continue;
+        if (conv_entry->input_reqs.count(i) || NeedsPackedFp4DnCastLoad(call, i)) {
+          continue;
+        }
         const auto& arg = call->args_[i];
         // ``AsTensorTypeLike`` also collects ``DistributedTensorType`` params: inside
         // an InCore scope a window is this rank's local GM, so an op with no
@@ -563,6 +565,22 @@ class ConsumerSpaceCollector : public IRVisitor {
     return it != consumer_reqs_.end() ? std::optional{it->second} : std::nullopt;
   }
 
+  bool FeedsRowCoefficient(const Var* var) const { return row_coefficients_.count(var) != 0; }
+
+  // A carried or yielded tensor and its phi value must share a tile descriptor
+  // on every path, including the initializer of a zero-trip loop.
+  void AddColumnValueFlow(const Var* source, const Var* target) {
+    const auto dst = AsTensorTypeLike(target->GetType());
+    if (row_coefficients_.empty() || !dst || dst->dtype_ != DataType::FP32 || dst->shape_.size() != 2 ||
+        !IsConstValue(dst->shape_[1], 1)) {
+      return;
+    }
+    const auto src = AsTensorTypeLike(source->GetType());
+    if (!src || src->dtype_ != dst->dtype_ || !AreExprVectorsEqual(src->shape_, dst->shape_)) return;
+    coefficient_edges_[source].push_back(target);
+    coefficient_edges_[target].push_back(source);
+  }
+
   /// Second phase: propagate collected requirements backward through
   ///   (a) ops registered with `set_output_memory_inherit_input()` — output
   ///       memory equals the first tile/tensor-typed input's, so a demand on
@@ -576,6 +594,18 @@ class ConsumerSpaceCollector : public IRVisitor {
   /// (output/dst defined after input/src), a single reverse-order sweep
   /// reaches the fixed point in O(N). Total pass cost stays O(N log N).
   void PropagateThroughInheritInputOps() {
+    // A pointwise column expression needs compatible storage for all of its
+    // operands, including a sibling used only by an ordinary result.
+    std::vector<const Var*> columns(row_coefficients_.begin(), row_coefficients_.end());
+    while (!columns.empty()) {
+      const auto* column = columns.back();
+      columns.pop_back();
+      const auto edges = coefficient_edges_.find(column);
+      if (edges == coefficient_edges_.end()) continue;
+      for (const auto* next : edges->second) {
+        if (row_coefficients_.insert(next).second) columns.push_back(next);
+      }
+    }
     for (auto it = propagation_edges_.rbegin(); it != propagation_edges_.rend(); ++it) {
       const auto& [dst, src] = *it;
       auto out_it = consumer_reqs_.find(dst);
@@ -590,6 +620,15 @@ class ConsumerSpaceCollector : public IRVisitor {
   }
 
  protected:
+  void VisitExpr_(const CallPtr& call) override {
+    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
+      for (size_t i = 1; i < call->args_.size(); ++i) {
+        if (auto var = AsVarLike(call->args_[i])) row_coefficients_.insert(var.get());
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
   /// A loop carry's demand is equally a demand on the value that seeds it: the
   /// two share one buffer for the whole loop, so an accumulator allocated
   /// before the loop must be built the way the body's `tile.matmul_acc` reads
@@ -608,6 +647,24 @@ class ConsumerSpaceCollector : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!op) return;
     auto is_shaped = [](const TypePtr& t) { return As<TensorType>(t) || As<TileType>(t); };
+    const auto output_type = AsTensorTypeLike(op->var_->GetType());
+    if (output_type && output_type->dtype_ == DataType::FP32 && output_type->shape_.size() == 2 &&
+        IsConstValue(output_type->shape_[1], 1)) {
+      auto record_input = [&](const ExprPtr& input) {
+        if (const auto var = AsVarLike(input)) {
+          coefficient_edges_[op->var_.get()].push_back(var.get());
+          const auto src = AsTensorTypeLike(var->GetType());
+          if (src && src->dtype_ == DataType::FP32 && AreExprVectorsEqual(src->shape_, output_type->shape_)) {
+            coefficient_edges_[var.get()].push_back(op->var_.get());
+          }
+        }
+      };
+      if (const auto rhs = As<Call>(op->value_)) {
+        for (const auto& input : rhs->args_) record_input(input);
+      } else {
+        record_input(op->value_);
+      }
+    }
 
     // Record a propagation edge `dst -> src` in program order when the RHS is
     // either a plain SSA alias (both sides shaped) or an inherit-input Call
@@ -676,6 +733,8 @@ class ConsumerSpaceCollector : public IRVisitor {
  private:
   const OpConversionRegistry& registry_;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
+  std::unordered_set<const Var*> row_coefficients_;
+  std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -692,11 +751,16 @@ class TensorConversionAnalysis : public IRVisitor {
  public:
   explicit TensorConversionAnalysis(const OpConversionRegistry& registry) : registry_(registry) {}
 
-  void Propagate() {
+  void Propagate(ConsumerSpaceCollector& consumers) {
     // Yield edges can precede the tuple definitions in their branch/body.
     // Resolve projections only after the complete definition index exists.
     for (const auto& [source, target] : projection_flows_) {
       if (auto var = AsVarLike(ResolveFlowSource(source))) AddFlow(var, target);
+    }
+    // Reuse the same value flows for coefficient storage. In particular,
+    // tuple projections are now resolved and each branch has its own yield.
+    for (const auto& [source, targets] : users_) {
+      for (const auto* target : targets) consumers.AddColumnValueFlow(source, target);
     }
     while (!worklist_.empty()) {
       const auto* value = worklist_.back();
@@ -881,6 +945,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
         tile_values_(tile_values),
         cache_policies_(std::move(cache_policies)) {}
 
+  bool HasRowQuant() const { return has_row_quant_; }
+  const std::unordered_map<const Var*, VarPtr>& ColumnCopies() const { return column_copies_; }
+
   /// A cached load is a compute operand, never an SSA replacement for its GM
   /// source. Only parameters proven unwritten throughout the function enter
   /// this map; all other GM operands load at the consuming statement.
@@ -927,6 +994,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
       if (yield_tile_targets_[i] && AsTensorTypeLike(values[i]->GetType())) {
         values[i] = LoadTensorOperand(values[i], op->span_, stmts);
       }
+      values[i] = PackColumnView(values[i], stmts, op->span_);
     }
     if (values != result->value_) {
       auto copy = MutableCopy(result);
@@ -1018,8 +1086,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0));
 
-    // Run the converter with bridged args
-    auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
+    PrepareColumnOperands(call, bridged_args, bridge_stmts);
+    auto conv_result = ConvertWithCoefficientLayout(*entry, op->var_, call, bridged_args);
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
     std::vector<StmtPtr> stmts;
@@ -1039,6 +1107,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
 
     auto tile_name = MakeTileValueName(op->var_->name_hint_);
     auto tile_var = std::make_shared<Var>(tile_name, new_result->GetType(), op->var_->span_);
+    if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) RecordColumnView(tile_var, new_result);
     RecordPackedTile(tile_var, new_result);
     InheritCachePolicy(tile_var, new_result);
     stmts.push_back(std::make_shared<AssignStmt>(tile_var, new_result, op->span_));
@@ -1066,6 +1135,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
 
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->expr_), 0));
+    PrepareColumnOperands(call, bridged_args, bridge_stmts);
     auto conv_result = entry->func(bridged_args, call->kwargs_, call->span_, conversion_context_);
 
     std::vector<StmtPtr> stmts;
@@ -1075,11 +1145,87 @@ class TensorToTileMutator : public TypePropagatingMutator {
       stmts.push_back(VisitStmt(prologue_stmt));
     }
     auto new_result = VisitExpr(conv_result.result);
-    stmts.push_back(std::make_shared<EvalStmt>(new_result, op->span_));
+    if (IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) {
+      // The native destinations and coefficient normalization both use an SSA definition.
+      auto discarded = std::make_shared<Var>("discarded", new_result->GetType(), op->span_);
+      stmts.push_back(std::make_shared<AssignStmt>(discarded, new_result, op->span_));
+    } else {
+      stmts.push_back(std::make_shared<EvalStmt>(new_result, op->span_));
+    }
     return SeqStmts::Flatten(std::move(stmts), op->span_);
   }
 
  private:
+  void RecordColumnView(const VarPtr& result, const ExprPtr& value) {
+    const auto type = As<TileType>(result->GetType());
+    if (!type || !tile_conversion_utils::Fp32ColumnCapacity(type->shape_, type->dtype_)) return;
+    const auto call = As<Call>(value);
+    const auto parent = call && !call->args_.empty() ? AsVarLike(call->args_[0]) : AsVarLike(value);
+    const auto* entry = call ? LookupOpEntry(call->op_) : nullptr;
+    if (IsOp(call, "tile.slice") || (parent && onchip_columns_.count(parent.get()) &&
+                                     (!call || (entry && entry->GetExecutionMemoryAccessEvidence() ==
+                                                             ExecutionMemoryAccessEvidence::NoAccess)))) {
+      onchip_columns_.insert(result.get());
+    }
+  }
+
+  ExprPtr PackColumnView(const ExprPtr& value, std::vector<StmtPtr>& stmts, const Span& span) {
+    const auto source = AsVarLike(value);
+    if (!source || !onchip_columns_.count(source.get())) return value;
+    const auto type = As<TileType>(source->GetType());
+    const auto shape = MakeShapeTuple(type->shape_, span);
+    auto alloc = op_registry_.Create("tile.create", {shape},
+                                     {{"dtype", type->dtype_}, {"target_memory", MemorySpace::Vec}}, span);
+    auto tile = As<TileType>(alloc->GetType());
+    auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    view.valid_shape = GetValidShape(type);
+    auto packed =
+        std::make_shared<TileType>(type->shape_, type->dtype_, std::nullopt, view, MemorySpace::Vec);
+    auto column = std::make_shared<Var>(source->name_hint_ + "_packed", packed, span);
+    // The coefficient pass fills this logical column at this use, after it has
+    // indexed every parent window. Keep its storage distinct from the source.
+    column_copies_.emplace(column.get(), source);
+    stmts.push_back(std::make_shared<AssignStmt>(column, alloc, span));
+    return column;
+  }
+
+  void PrepareColumnOperands(const CallPtr& call, std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
+    if (onchip_columns_.empty() || IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant")) return;
+    if (IsOp(call, "tensor.assemble")) {
+      args[1] = PackColumnView(args[1], stmts, call->span_);
+    } else if (IsOp(call, "tensor.read") ||
+               (UsesDefaultTileInputs(call) && !IsOp(call, "tensor.set_validshape"))) {
+      for (auto& arg : args) arg = PackColumnView(arg, stmts, call->span_);
+    }
+  }
+
+  ConversionResult ConvertWithCoefficientLayout(const ConversionEntry& entry, const VarPtr& result,
+                                                const CallPtr& call, std::vector<ExprPtr>& args) {
+    const auto& span = call->span_;
+    const auto convert = [&]() { return entry.func(args, call->kwargs_, span, conversion_context_); };
+    const auto logical = AsTensorTypeLike(result->GetType());
+    if (!logical || !consumer_collector_.FeedsRowCoefficient(result.get())) return convert();
+    const auto capacity = tile_conversion_utils::Fp32ColumnCapacity(logical->shape_, logical->dtype_);
+    if (!capacity) return convert();
+    auto lowered = convert();
+    if (IsOp(call, "tensor.slice") && AsTensorTypeLike(args[0]->GetType())) {
+      return pass::MaterializeTensorCoefficientLoad(std::move(lowered));
+    }
+    const auto tile = As<TileType>(lowered.result->GetType());
+    if (tile && !AreExprVectorsEqual(tile->shape_, logical->shape_)) {
+      // Cube boxing and reductions can leave a column wider in storage than the
+      // tensor in the program. Preserve the logical geometry for its consumers.
+      const auto storage = std::make_shared<Var>("coefficient_storage", tile, span);
+      lowered.prologue.push_back(std::make_shared<AssignStmt>(storage, lowered.result, span));
+      lowered.result =
+          op_registry_.Create("tile.slice",
+                              {storage, MakeShapeTuple(logical->shape_, span), MakeZeroOffsets(2, span),
+                               MakeShapeTuple(GetValidShape(logical), span)},
+                              span);
+    }
+    return lowered;
+  }
+
   std::optional<int> GetCachePolicy(const ExprPtr& value) const {
     if (cache_policies_.empty()) return std::nullopt;
     auto source = value;
@@ -1130,6 +1276,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto assign = As<AssignStmt>(result);
     INTERNAL_CHECK_SPAN(assign, op->span_)
         << "Internal error: pass-through assignment must stay an assignment";
+    if (consumer_collector_.FeedsRowCoefficient(op->var_.get())) {
+      RecordColumnView(assign->var_, assign->value_);
+    }
     RecordPackedTile(assign->var_, assign->value_);
     InheritCachePolicy(assign->var_, assign->value_);
     return result;
@@ -1152,6 +1301,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
       if (tile_values_.IsTile(iter) && AsTensorTypeLike(init->GetType())) {
         init = LoadTensorOperand(init, iter->span_, stmts);
       }
+      init = PackColumnView(init, stmts, iter->span_);
       if (init != iter->initValue_) {
         auto new_iter = std::make_shared<IterArg>(iter->name_hint_, init->GetType(), init, iter->span_);
         RetainVar(new_iter);
@@ -1188,7 +1338,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto tensor_type = AsTensorTypeLike(source->GetType());
     INTERNAL_CHECK_SPAN(tensor_type, span) << "Internal error: expected a GM tensor operand";
     auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), span);
-    auto valid = MakeShapeTuple(tensor_type->shape_, span);
+    // A parameter or GM view can already carry a narrowed valid region.
+    // Allocate its physical shape, but read only the elements the tensor owns.
+    auto valid = MakeShapeTuple(GetValidShape(tensor_type), span);
     auto var = AsVarLike(source);
     auto req = var ? consumer_collector_.GetConsumerReq(var.get()) : std::nullopt;
     // There is no GM -> Acc load. Keep the natural load so memory inference
@@ -1197,7 +1349,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     std::vector<std::pair<std::string, std::any>> kwargs;
     if (req) kwargs.emplace_back("target_memory", req->space);
     AppendCachePolicyKwarg(source, cache_policies_, &kwargs);
-    ExprPtr shapes = valid;
+    ExprPtr shapes = MakeShapeTuple(tensor_type->shape_, span);
     if (req && req->cube_m_align > 0) {
       auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
@@ -1411,6 +1563,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
       bool preserve_packed_fp4_dn) {
     auto args = call->args_;
     std::vector<StmtPtr> stmts;
+    const bool row_quant = IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant");
+    has_row_quant_ |= row_quant;
     // Preserve the tensor call's layout intent from before VisitExpr remapped
     // its producer. The rewritten operand may already be a row-major TileType,
     // which the tensor-only GM bridge below cannot recognize as a DN cast.
@@ -1580,7 +1734,10 @@ class TensorToTileMutator : public TypePropagatingMutator {
   const ConsumerSpaceCollector& consumer_collector_;
   const TensorConversionAnalysis& tile_values_;
   std::unordered_map<const Expr*, ExprPtr> preloaded_tiles_;
+  bool has_row_quant_ = false;
   ConversionContext conversion_context_;
+  std::unordered_set<const Var*> onchip_columns_;
+  std::unordered_map<const Var*, VarPtr> column_copies_;
   std::vector<bool> yield_tile_targets_;
   /// Declared GM cache policies of this function's params (empty when the
   /// function carries no ``pl.set_cache_policy`` declaration).
@@ -1925,7 +2082,6 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   // chain like `slice → fillpad → matmul` routes the slice's load directly into Mat.
   ConsumerSpaceCollector consumer_collector(conv_registry);
   consumer_collector.VisitStmt(canonical_body);
-  consumer_collector.PropagateThroughInheritInputOps();
 
   // Resolve the scope-declared GM cache policies onto this function's params.
   // Every load this pass synthesises below, and every load already in the body,
@@ -1935,7 +2091,8 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
 
   TensorConversionAnalysis tile_values(conv_registry);
   tile_values.VisitStmt(canonical_body);
-  tile_values.Propagate();
+  tile_values.Propagate(consumer_collector);
+  consumer_collector.PropagateThroughInheritInputOps();
 
   TensorToTileMutator mutator(conv_registry, op_registry, consumer_collector, tile_values, cache_policies);
 
@@ -1996,16 +2153,26 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
       IRVisitor::VisitStmt_(op);
     }
   } tile_roots;
-  auto indexed_body = SeqStmts::Flatten(new_stmts, span);
-  tile_roots.VisitStmt(indexed_body);
-  std::vector<VarPtr> storage_roots = new_params;
-  storage_roots.insert(storage_roots.end(), tile_roots.vars.begin(), tile_roots.vars.end());
+  // Exit stores are synthesized below. Their values already count as uses
+  // when coefficient normalization removes dead intermediate views.
   std::vector<ExprPtr> returned_values;
   returned_values.reserve(outputs.size());
   for (const auto& output : outputs) returned_values.push_back(output.value);
+  auto indexed_body = SeqStmts::Flatten(new_stmts, span);
+  if (mutator.HasRowQuant()) {
+    indexed_body =
+        pass::LowerTensorRowQuantCoefficients(indexed_body, returned_values, mutator.ColumnCopies());
+    new_stmts = FlattenToStmts(indexed_body);
+  }
+  tile_roots.VisitStmt(indexed_body);
+  std::vector<VarPtr> storage_roots = new_params;
+  storage_roots.insert(storage_roots.end(), tile_roots.vars.begin(), tile_roots.vars.end());
   auto storage_indices = return_lineage::TraceExprsToParamIndices(returned_values, indexed_body,
                                                                   storage_roots, nullptr, new_params.size());
-  for (size_t i = 0; i < outputs.size(); ++i) outputs[i].storage_index = storage_indices[i];
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].storage_index = storage_indices[i];
+    outputs[i].value = returned_values[i];
+  }
 
   std::unordered_map<const Expr*, ExprPtr> stored_values;
 
@@ -2069,10 +2236,11 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   UpgradeWrittenTensorParamDirections(new_stmts, new_params, new_param_directions);
 
   auto new_body = SeqStmts::Flatten(std::move(new_stmts), span);
-  auto new_func = std::make_shared<Function>(func->name_, new_params, new_param_directions, new_return_types,
-                                             new_body, span, func->func_type_, func->level_, func->role_,
-                                             EraseCachePolicyAttr(func->attrs_),
-                                             func->requires_runtime_binding_, func->ir_stage_);
+  auto attrs = EraseCachePolicyAttr(func->attrs_);
+  if (mutator.HasRowQuant()) attrs.emplace_back(kTensorRowQuantVectorsAttr, true);
+  auto new_func = std::make_shared<Function>(
+      func->name_, new_params, new_param_directions, new_return_types, new_body, span, func->func_type_,
+      func->level_, func->role_, std::move(attrs), func->requires_runtime_binding_, func->ir_stage_);
 
   return {new_func, std::move(added_outputs)};
 }

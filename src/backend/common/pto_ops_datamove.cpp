@@ -43,6 +43,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -418,6 +419,33 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   auto view_type_info =
       codegen::ExtractTileTypeInfo(*source_tile_type, codegen.GetTypeString(source_tile_type->dtype_));
   auto view_memory_space = source_tile_type->memory_space_.value();
+  if (ir::tile_view_semantics::DenseVectorPitch(*source_tile_type)) {
+    // TMOV reads the source with its own pitch. The destination window only needs
+    // the blocks covering the logical vector, even when a cast over-aligned its source.
+    const bool column = source_view.blayout == ir::TileLayout::col_major;
+    const int64_t length = (column ? rows_const : cols_const)->value_;
+    const auto block = static_cast<int64_t>(256 / ir::storage_size::GetStorageBitWidth(dtype));
+    auto& extent = column ? view_type_info.rows : view_type_info.cols;
+    extent = ((length - 1) / block + 1) * block;
+    const auto dst_info =
+        codegen::ExtractTileTypeInfo(*result_tile_type, codegen.GetTypeString(result_tile_type->dtype_));
+    const auto capacity = column ? dst_info.rows : dst_info.cols;
+    const auto offset = column ? off_row_c : off_col_c;
+    CHECK_SPAN(
+        capacity >= extent && (!offset || (offset->value_ >= 0 && offset->value_ <= capacity - extent)),
+        op->span_)
+        << "tile.assemble: the 32-byte-aligned Vec window exceeds the destination tile";
+    if (!offset && extent > length) {
+      // For an in-bounds logical window, aligned origin and capacity leave a
+      // whole number of blocks available. Padding then cannot cross the end.
+      const auto& origin = offset_tuple->elements_[column ? 0 : 1];
+      int budget = ir::scalar_offset_facts::kScalarOffsetProofStepBudget;
+      CHECK_SPAN(
+          capacity % block == 0 && ir::scalar_offset_facts::IsProvableMultipleOf(origin, block, {}, &budget),
+          op->span_)
+          << "tile.assemble: a partial-block Vec window requires a provably 32-byte-aligned dynamic offset";
+    }
+  }
   if (cross_space_acc_to_mat) {
     INTERNAL_CHECK_SPAN(result_tile_type->memory_space_.has_value(), op->span_)
         << "tile.assemble cross-space Acc->Mat result must carry a memory space for pto.subview result "
@@ -447,7 +475,7 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
   std::string dst_view = codegen.NewNamedTemp("assemble_view");
   std::ostringstream sv;
   sv << dst_view << " = pto.subview " << dst << "[" << row_off << ", " << col_off << "] sizes ["
-     << rows_const->value_ << ", " << cols_const->value_ << "]";
+     << view_type_info.rows << ", " << view_type_info.cols << "]";
   sv << " valid [" << valid_rows << ", " << valid_cols << "]";
   if (!dst_type.empty() && !view_type.empty()) {
     sv << " : " << dst_type << " -> " << view_type;
@@ -1473,7 +1501,7 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     auto cols_const = ir::As<ir::ConstInt>(shape_tuple->elements_[1]);
     INTERNAL_CHECK_SPAN(rows_const && cols_const, op->span_)
         << "tile.slice shape must be compile-time constant for pto.subview sizes attribute";
-    const auto pto_shape = codegen::GetPtoTileCoordinates(*source_tile_type, shape_tuple->elements_);
+    auto pto_shape = codegen::GetPtoTileCoordinates(*source_tile_type, shape_tuple->elements_);
 
     std::vector<std::string> valid_codes;
     // valid_shape is the optional 4th operand; an empty MakeTuple means "none"
@@ -1500,7 +1528,22 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     // allocation when the slice offset was dynamic.
     auto view_type_info = InferSubviewTileTypeComponents(*source_tile_type, *shape_tuple, *offset_tuple,
                                                          codegen.GetTypeString(source_tile_type->dtype_));
-    if (!has_explicit_valid_shape && (view_type_info.v_row_dynamic || view_type_info.v_col_dynamic)) {
+    const auto slice_type = codegen.GetCurrentResultTileType();
+    INTERNAL_CHECK_SPAN(slice_type, op->span_) << "tile.slice result must be TileType";
+    const auto pitch = ir::tile_view_semantics::DenseVectorPitch(*slice_type);
+    const bool padded_prefix =
+        pitch && slice_type->memref_ &&
+        static_cast<uint64_t>(*pitch) <= (*slice_type->memref_)->size_ / slice_type->dtype_.GetByte() &&
+        ir::IsConstValue(pto_offsets[0], 0) && ir::IsConstValue(pto_offsets[1], 0);
+    if (padded_prefix) {
+      // The backed prefix and its descriptor cover a full physical block. The
+      // logical window still bounds the validity of every consumer, including TSTORE.
+      const bool column = view_type_info.blayout == ir::TileLayout::col_major;
+      pto_shape[column ? 0 : 1] = std::make_shared<ir::ConstInt>(*pitch, DataType::INDEX, op->span_);
+      (column ? view_type_info.rows : view_type_info.cols) = *pitch;
+    }
+    if (!has_explicit_valid_shape &&
+        (padded_prefix || view_type_info.v_row_dynamic || view_type_info.v_col_dynamic)) {
       // PTOAS cannot infer runtime clipping from a parent's dynamic type alone.
       // Carry PyPTO's window intersection explicitly, before drop_dims changes
       // the logical rank, so slice -> reinterpret retains empty/partial extents.
@@ -1539,8 +1582,6 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
       if (valid_col_const) view_type_info.v_col = valid_col_const->value_;
     }
 
-    const auto slice_type = codegen.GetCurrentResultTileType();
-    INTERNAL_CHECK_SPAN(slice_type, op->span_) << "tile.slice result must be TileType";
     const bool empty_slice = ir::tile_view_semantics::HasZeroValidExtent(ir::GetValidShape(slice_type));
     if (empty_slice) {
       // Constant subview valid operands require matching static type dimensions

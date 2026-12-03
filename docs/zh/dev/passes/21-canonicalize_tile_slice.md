@@ -27,7 +27,7 @@ base + (off_row * base_cols + off_col) * storage_bits
 
 两种 Vec 实例化只要可证明等价，就把 `tile.extract` 放在 **slice 的定义处**，使拷贝留在作者书写 slice 的位置——尤其是同一个 `pl.split_aiv` 区域内——且有多个消费者的 slice 只拷贝一次。slice 是在被消费时才读取源的视图，因此在定义处拷贝只有在两处之间没有任何写入该存储时才等价；若可能有写入到达，则改为在每个消费者之前放置 extract（见[Vec extract 的放置位置](#vec-extract-的放置位置)）。
 
-对于 A5 `tile.dequant`，原生指令要求两个系数操作数使用同一个 tile 类型。
+对于 `tile.dequant`，原生指令要求两个系数操作数使用同一个 tile 类型。
 当任一系数引用 slice 或其他元数据视图时，两者均在消费者处被复制到形状一致的对齐 FP32 列 tile。
 标量读写保留各视图的源步长、偏移和有效行数，包括显式缩小有效形状及未对齐的窗口。
 transpose view、交换轴的向量 reshape 及降低秩的列 slice 保留相应的父窗口坐标映射，包括后续链式 slice 引入的偏移。

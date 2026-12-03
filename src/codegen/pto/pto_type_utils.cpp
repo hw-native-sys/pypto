@@ -49,6 +49,12 @@ std::string FormatMatmulTf32Attr(const ir::CallPtr& call, const std::string& tar
   return " {tf32_mode = #pto<tf32_mode " + mode + ">}";
 }
 
+bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor) {
+  const auto layout = tensor.tensor_view_ ? tensor.tensor_view_->layout : ir::TensorLayout::ND;
+  return tensor.shape_.size() >= 2 && ir::IsConstValue(tensor.shape_.back(), 1) &&
+         !ir::IsMxTensorLayout(layout) && !tensor.dtype_.IsPackedFp4();
+}
+
 std::string DataTypeToMLIR(DataType dtype) {
   if (dtype == DataType::FP32) {
     return "f32";
@@ -401,6 +407,9 @@ TileTypeComponents ExtractTileTypeInfo(const ir::TileType& tile_type, const std:
   c.v_row_dynamic = true;
   c.v_col_dynamic = true;
 
+  if (const auto pitch = ir::tile_view_semantics::DenseVectorPitch(tile_type)) {
+    (view.blayout == ir::TileLayout::col_major ? c.rows : c.cols) = *pitch;
+  }
   c.blayout = view.blayout;
   c.slayout = view.slayout;
   c.fractal = view.fractal;

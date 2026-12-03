@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,6 +96,17 @@ inline ExprPtr MakeZeroOffsets(size_t ndim, const Span& span) {
     zeros.push_back(std::make_shared<ConstInt>(0, DataType::INDEX, span));
   }
   return std::make_shared<MakeTuple>(zeros, span);
+}
+
+/// Physical rows for a rank-2 FP32 column occupying whole 32-byte Vec blocks.
+inline std::optional<int64_t> Fp32ColumnCapacity(const std::vector<ExprPtr>& shape, DataType dtype) {
+  if (dtype != DataType::FP32 || shape.size() != 2 || !IsConstValue(shape[1], 1)) return std::nullopt;
+  const auto rows = As<ConstInt>(shape[0]);
+  if (!rows || rows->value_ <= 0) return std::nullopt;
+  constexpr int64_t kBlockElements = 8;
+  CHECK_SPAN(rows->value_ <= std::numeric_limits<int64_t>::max() - (kBlockElements - 1), rows->span_)
+      << "FP32 column exceeds the supported tile size";
+  return (rows->value_ + kBlockElements - 1) / kBlockElements * kBlockElements;
 }
 
 /// Build a MakeTuple from a shape vector.

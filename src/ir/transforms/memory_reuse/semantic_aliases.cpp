@@ -272,7 +272,7 @@ struct VarDef {
   StmtPtr assign_stmt;   // AssignStmt (for kAssign)
   StmtPtr control_stmt;  // IfStmt/ForStmt/WhileStmt defining a control-flow result
   StmtPtr definition_stmt;
-  ForStmtPtr nearest_for;
+  StmtPtr nearest_loop;
   size_t return_idx = 0;  // index into control-flow return_vars_ or iter_args_
   IterArgPtr iter_arg;    // for kIterArg
   size_t order = 0;       // lexical statement order of the definition
@@ -331,7 +331,7 @@ class DefMapVisitor : public IRVisitor {
       d.kind = VarDef::kAssign;
       d.assign_stmt = op;
       d.definition_stmt = op;
-      d.nearest_for = for_stack_.empty() ? nullptr : for_stack_.back();
+      d.nearest_loop = loop_stack_.empty() ? nullptr : loop_stack_.back();
       d.order = stmt_order.at(op.get());
       defs[op->var_] = d;
       writes[op.get()].insert(op->var_);
@@ -379,7 +379,7 @@ class DefMapVisitor : public IRVisitor {
       // Unknown producer kinds take the existing conservative copy path.
       VarDef definition;
       definition.definition_stmt = op;
-      definition.nearest_for = for_stack_.empty() ? nullptr : for_stack_.back();
+      definition.nearest_loop = loop_stack_.empty() ? nullptr : loop_stack_.back();
       definition.order = stmt_order.at(op.get());
       defs[op->results_[i]] = definition;
       writes[op.get()].insert(op->results_[i]);
@@ -398,7 +398,7 @@ class DefMapVisitor : public IRVisitor {
       d.kind = VarDef::kIfReturn;
       d.control_stmt = op;
       d.definition_stmt = op;
-      d.nearest_for = for_stack_.empty() ? nullptr : for_stack_.back();
+      d.nearest_loop = loop_stack_.empty() ? nullptr : loop_stack_.back();
       d.return_idx = i;
       d.order = stmt_order.at(op.get());
       defs[rv] = d;
@@ -417,15 +417,15 @@ class DefMapVisitor : public IRVisitor {
     VisitExpr(op->step_);
     VisitLoopInitializers(op);
 
-    RegisterLoopBindings(op, VarDef::kForReturn, op);
-    for_stack_.push_back(op);
+    RegisterLoopBindings(op, VarDef::kForReturn);
+    loop_stack_.push_back(op);
     binding_stack_.push_back(op);
     const bool saved_reachable = payload_reachable_;
     payload_reachable_ = payload_reachable_ && LoopMayExecute(op, false);
     VisitStmt(op->body_);
     payload_reachable_ = saved_reachable;
     binding_stack_.pop_back();
-    for_stack_.pop_back();
+    loop_stack_.pop_back();
   }
 
   void VisitExpr_(const CallPtr& call) override {
@@ -458,7 +458,8 @@ class DefMapVisitor : public IRVisitor {
   void VisitStmt_(const WhileStmtPtr& loop) override {
     loops.push_back(loop);
     VisitLoopInitializers(loop);
-    RegisterLoopBindings(loop, VarDef::kWhileReturn, for_stack_.empty() ? nullptr : for_stack_.back());
+    RegisterLoopBindings(loop, VarDef::kWhileReturn);
+    loop_stack_.push_back(loop);
     reading_condition_ = true;
     VisitExpr(loop->condition_);
     reading_condition_ = false;
@@ -468,6 +469,7 @@ class DefMapVisitor : public IRVisitor {
     VisitStmt(loop->body_);
     payload_reachable_ = saved_reachable;
     binding_stack_.pop_back();
+    loop_stack_.pop_back();
   }
 
   void VisitStmt_(const YieldStmtPtr& op) override {
@@ -530,7 +532,7 @@ class DefMapVisitor : public IRVisitor {
   }
 
   template <typename LoopPtr>
-  void RegisterLoopBindings(const LoopPtr& loop, VarDef::Kind return_kind, const ForStmtPtr& nearest_for) {
+  void RegisterLoopBindings(const LoopPtr& loop, VarDef::Kind return_kind) {
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& argument = loop->iter_args_[i];
       if (!As<TileType>(argument->GetType())) continue;
@@ -538,7 +540,7 @@ class DefMapVisitor : public IRVisitor {
       def.kind = VarDef::kIterArg;
       def.control_stmt = loop;
       def.definition_stmt = loop;
-      def.nearest_for = nearest_for;
+      def.nearest_loop = loop;
       def.return_idx = i;
       def.iter_arg = argument;
       def.order = stmt_order.at(loop.get());
@@ -551,7 +553,7 @@ class DefMapVisitor : public IRVisitor {
       def.kind = return_kind;
       def.control_stmt = loop;
       def.definition_stmt = loop;
-      def.nearest_for = nearest_for;
+      def.nearest_loop = loop;
       def.return_idx = i;
       def.order = stmt_order.at(loop.get());
       defs[result] = def;
@@ -562,7 +564,7 @@ class DefMapVisitor : public IRVisitor {
   bool payload_reachable_ = true;
   bool reading_condition_ = false;
   bool reading_initializer_ = false;
-  std::vector<ForStmtPtr> for_stack_;
+  std::vector<StmtPtr> loop_stack_;
   std::vector<StmtPtr> binding_stack_;
   size_t next_order_ = 0;
 };
@@ -1529,7 +1531,7 @@ class TopDownRetargeter {
   /// Runs the analysis. Returns map: old VarPtr -> new Type (with target MemRef).
   std::map<VarPtr, TypePtr> Compute(const StmtPtr& func_body) {
     BuildAnalysis(func_body);
-    VisitForStmts(func_body);
+    VisitLoops(func_body);
     return std::move(rewrites_);
   }
 
@@ -2152,34 +2154,34 @@ class TopDownRetargeter {
     return current;
   }
 
-  // Walk IR, calling Propagate for each ForStmt we encounter.
-  void VisitForStmts(const StmtPtr& stmt) {
+  // Visit outer carries first so nested loops see their canonical storage.
+  void VisitLoops(const StmtPtr& stmt) {
     if (!stmt) return;
     if (auto seq = As<SeqStmts>(stmt)) {
-      for (const auto& s : seq->stmts_) VisitForStmts(s);
+      for (const auto& s : seq->stmts_) VisitLoops(s);
     } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      PropagateFromForStmt(for_stmt);
-      VisitForStmts(for_stmt->body_);
+      PropagateLoopCarries(for_stmt);
+      VisitLoops(for_stmt->body_);
     } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      VisitForStmts(while_stmt->body_);
+      PropagateLoopCarries(while_stmt);
+      VisitLoops(while_stmt->body_);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
-      VisitForStmts(if_stmt->then_body_);
-      if (if_stmt->else_body_.has_value()) VisitForStmts(if_stmt->else_body_.value());
+      VisitLoops(if_stmt->then_body_);
+      if (if_stmt->else_body_.has_value()) VisitLoops(if_stmt->else_body_.value());
     } else if (auto scope = As<ScopeStmt>(stmt)) {
-      VisitForStmts(scope->body_);
+      VisitLoops(scope->body_);
     }
   }
 
-  void PropagateFromForStmt(const ForStmtPtr& for_stmt) {
-    if (for_stmt->iter_args_.empty()) return;
-    auto yield = FindYieldStmt(for_stmt->body_);
+  template <typename LoopPtr>
+  void PropagateLoopCarries(const LoopPtr& loop) {
+    if (loop->iter_args_.empty()) return;
+    auto yield = FindYieldStmt(loop->body_);
     if (!yield) return;
 
-    for (size_t i = 0; i < for_stmt->iter_args_.size() && i < yield->value_.size(); ++i) {
-      auto ia = for_stmt->iter_args_[i];
-      // If a prior PropagateFromForStmt (an enclosing ForStmt) already retyped
-      // this iter_arg, use the planned new TileType so we don't push a stale
-      // target down the chain.
+    for (size_t i = 0; i < loop->iter_args_.size() && i < yield->value_.size(); ++i) {
+      auto ia = loop->iter_args_[i];
+      // An enclosing loop can retype this iter_arg. Propagate its current storage.
       auto ia_var_key = std::static_pointer_cast<const Var>(ia);
       auto rit = rewrites_.find(ia_var_key);
       TypePtr ia_type = (rit != rewrites_.end()) ? rit->second : ia->GetType();
@@ -2789,7 +2791,7 @@ class TopDownRetargeter {
 
   /// Is target's physical window untouched after the definition, including
   /// observations reached through an enclosing-loop backedge? Check recurrence
-  /// before the nearest-loop/branch suffix so For-carry retargeting cannot
+  /// before the nearest-loop/branch suffix so loop-carry retargeting cannot
   /// overwrite old values before the accumulator-phi coalescer runs. The dual
   /// lexical ordering excludes mutually exclusive sibling arms.
   bool IsTargetDeadAfterDefinition(const VarDef& def, const MemRefPtr& target,
@@ -2798,7 +2800,7 @@ class TopDownRetargeter {
     auto component = memref_component_.find(target.get());
     if (component == memref_component_.end()) return false;
     // Include every recurrence interval spanning this producer, including its
-    // own For: a handle defined before that For can observe the old seed on
+    // own loop: a handle defined before that loop can observe the old seed on
     // the next iteration. Reads of the advancing carry itself already exclude
     // its own loop when the recurrence index compares logical definitions.
     auto recurring = recurring_physical_read_index_.find(component->second);
@@ -2810,7 +2812,7 @@ class TopDownRetargeter {
     if (accesses == physical_access_index_.end()) return true;
 
     const Stmt* boundary = stop_at;
-    if (!boundary && def.nearest_for) boundary = def.nearest_for.get();
+    if (!boundary && def.nearest_loop) boundary = def.nearest_loop.get();
     if (!boundary && analysis_root_) boundary = analysis_root_.get();
     auto boundary_end = stmt_end_order_.find(boundary);
     auto reverse_definition = reverse_stmt_order_.find(def.definition_stmt.get());
@@ -3075,7 +3077,7 @@ StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body) {
 }
 
 // Semantic must-alias materialization — the "Step 0" formerly at the head of
-// MemoryReuse. Propagates each ForStmt iter_arg/initValue's canonical MemRef
+// MemoryReuse. Propagates each loop iter_arg/initValue's canonical MemRef
 // down the yield/producer chain so accumulator producers (and other loop-carry
 // / in-place chains) write directly into the carried buffer. This is a
 // *semantics-required* aliasing (the loop accumulator must live in one buffer),

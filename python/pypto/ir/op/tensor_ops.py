@@ -458,6 +458,28 @@ def matmul(
     return _ir_core.create_op_call("tensor.matmul", args, kwargs, actual_span)
 
 
+def quant(src: Expr, scale: Expr, offset: Expr | None = None, span: Span | None = None) -> Call:
+    """Quantize an FP32 matrix using one FP32 scale per row on Ascend950.
+
+    With no offset, return INT8 with round-to-nearest-even and saturation.
+    With a per-row FP32 offset, return UINT8 using the same rounding and
+    saturation after adding the offset. The result preserves the source
+    shape and valid region. Coefficients have shape ``[rows, 1]`` with positive static row capacity.
+    The generated source tile must cover each 64-column vector read."""
+    operands = [src, scale] if offset is None else [src, scale, offset]
+    return _ir_core.create_op_call("tensor.quant", operands, {}, _get_span_or_capture(span))
+
+
+def dequant(src: Expr, scale: Expr, offset: Expr, span: Span | None = None) -> Call:
+    """Dequantize a signed INT8 or INT16 matrix to FP32 on targets supporting TDEQUANT.
+
+    Computes ``(float(src) - offset) * scale`` using FP32 column tensors
+    of shape ``[rows, 1]`` with positive static row capacity. The result
+    preserves the source shape and valid region.
+    The generated source tile must cover each 64-column vector read."""
+    return _ir_core.create_op_call("tensor.dequant", [src, scale, offset], {}, _get_span_or_capture(span))
+
+
 def quant_mx(
     src: Expr,
     *,

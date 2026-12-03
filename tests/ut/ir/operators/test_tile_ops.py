@@ -2316,6 +2316,21 @@ class TestTileBroadcastOps:
         assert isinstance(valid_shape[0], ir.ConstInt) and valid_shape[0].value == 8
         assert isinstance(valid_shape[1], ir.ConstInt) and valid_shape[1].value == 4
 
+    @pytest.mark.parametrize("valid_rows", [4, 5, 6])
+    def test_tile_row_expand_mul_with_padded_column(self, valid_rows):
+        span = ir.Span.unknown()
+        main = ir.Var("main", ir.TileType([5, 64], DataType.FP32), span)
+        view = ir.TileView(valid_shape=[valid_rows, 1], blayout=ir.TileLayout.col_major)
+        col = ir.Var("col", ir.TileType([8, 1], DataType.FP32, tile_view=view), span)
+        if valid_rows != 5:
+            with pytest.raises(ValueError, match="matching row dimensions"):
+                tile.row_expand_mul(main, col)
+            return
+        result = tile.row_expand_mul(main, col).type
+        assert isinstance(result, ir.TileType)
+        assert _shape_ints(result.shape) == [5, 64]
+        assert _shape_ints(result.get_effective_tile_view().valid_shape) == [5, 64]
+
     def test_tile_row_expand_mul_preserves_input_valid_shape(self):
         """tile.row_expand_mul must propagate the main tile's valid_shape (issue #1450)."""
         main = self._make_sliced_tile_with_valid_shape()

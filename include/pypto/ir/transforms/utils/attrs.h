@@ -31,6 +31,9 @@ namespace ir {
 /// deliberately do not carry it.
 inline constexpr const char* kCompilerTensorToTileMatBridgeAttr = "__compiler_tensor_to_tile_mat_bridge";
 
+/// Tensor row operations keep logical vector shapes through arithmetic and control flow.
+inline constexpr const char* kTensorRowQuantVectorsAttr = "__compiler_tensor_row_quant_vectors";
+
 /// Compiler-owned software-pipeline provenance: loops carry the slot count;
 /// slot load/create Calls carry true through MemoryReuse to codegen, including
 /// schedules with no steady loop. This is not a private PTOAS scheduling contract.

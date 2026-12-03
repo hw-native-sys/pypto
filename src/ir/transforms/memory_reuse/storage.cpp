@@ -31,6 +31,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -109,6 +110,13 @@ std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefP
   auto move_call = op_reg.Create("tile.move", {source}, kwargs, source->span_);
   auto moved_type =
       CloneTypeWithMemRefAndRemapExprs(source->GetType(), target_memref, visit_expr, target_memory);
+  if (const auto tile = As<TileType>(moved_type); tile && tile_view_semantics::DenseVectorPitch(*tile)) {
+    // A carry move writes the destination's pitched tile. The variable owns
+    // the chosen slot; the call records only the descriptor of its result.
+    const auto result_type = CloneTypeWithMemRef(moved_type, std::nullopt);
+    move_call = std::make_shared<Call>(move_call->op_, move_call->args_, move_call->kwargs_,
+                                       move_call->attrs_, result_type, move_call->span_);
+  }
   auto moved_var = std::make_shared<Var>(name, moved_type, source->span_);
   auto move_stmt = std::make_shared<AssignStmt>(moved_var, move_call, source->span_);
   return {moved_var, move_stmt};
