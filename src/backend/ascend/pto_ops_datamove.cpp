@@ -1854,6 +1854,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
         << "Direct tpush_to_aiv requires an explicit A5 AIC function";
     const auto& acc = op->args_[0];
+    codegen.RequireFixpipeMoveShape(acc, op->span_);
     const auto& dst = op->args_[1];
     const auto offset = As<ir::MakeTuple>(op->args_[2]);
     auto dst_code = codegen.GetExprAsCode(dst);

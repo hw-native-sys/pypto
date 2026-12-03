@@ -706,3 +706,20 @@ def test_peer_partial_requires_matching_final():
     program = qk_program(pl.STPhase.Partial, pl.AccPhase.Final)
     with pytest.raises(pypto.Error, match="AccStorePhaseValid"):
         lower(program)
+
+
+def test_direct_writeback_rejects_stale_acc_shape():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, x: pl.Tensor[[32, 64], pl.BF16], y: pl.Tensor[[64, 64], pl.BF16]):
+            lhs = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(y, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            prefix = pl.tile.set_validshape(acc, 32, 32)
+            pl.tile.set_validshape(acc, 32, 64)
+            mailbox = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Vec)
+            pl.tpush_to_aiv(prefix, split=0, dst=mailbox, aiv_subblockid=0, pre_quant=0.5)
+
+    with pytest.raises(ValueError, match="live Acc valid shape"):
+        generated_mlir(Program)

@@ -3068,7 +3068,7 @@ void PTOCodegen::ValidateFixpipeMoveShapes() const {
     for (const size_t pos : GetReachingTileShapeDefinitions(move.descriptor, move.position)) {
       CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, move.expected),
                  move.span)
-          << "tile.move with pre_quant requires the live Acc valid shape to match its result; "
+          << "FIXPIPE writeback requires the live Acc valid shape to match the source handle; "
              "pass the handle returned by tile.set_validshape";
     }
   }

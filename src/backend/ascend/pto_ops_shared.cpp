@@ -219,7 +219,7 @@ ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPt
   } else if (ir::IsOp(op, "tile.tpush_to_aiv_direct")) {
     // DeduceDirectAivPush checks the explicitly addressed Vec destination,
     // including the source-window restrictions. The call itself has no result.
-    CHECK_SPAN(handler->GetPtoTargetArch() == "a5", op->span_)
+    CHECK_SPAN(handler->SupportsC2VFixpipeEpilogue(), op->span_)
         << "Direct tpush_to_aiv with a scale tile requires A5";
   } else {
     const bool insert = ir::IsOp(op, "tile.assemble");
