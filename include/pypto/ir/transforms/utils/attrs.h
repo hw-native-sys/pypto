@@ -16,13 +16,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "pypto/ir/function.h"
+
 namespace pypto {
 namespace ir {
+
+/// Per-kernel allocation group, keyed by the original IR parameter index.
+inline constexpr const char* kAttrGmOriginPrefix = "gm_origin.";
+
+inline std::string MakeGmOriginAttrKey(size_t param_idx) {
+  return std::string(kAttrGmOriginPrefix) + std::to_string(param_idx);
+}
+
+inline std::optional<int> GetParamGmOrigin(const FunctionPtr& func, size_t param_idx) {
+  const int group = func->GetAttr<int>(MakeGmOriginAttrKey(param_idx), -1);
+  return group >= 0 ? std::optional<int>(group) : std::nullopt;
+}
 
 /// Private provenance on every compiler-generated ``tile.load(GM -> Mat)``
 /// call introduced while bridging a Tensor operand to tile IR.

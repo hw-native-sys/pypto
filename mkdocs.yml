@@ -369,6 +369,7 @@ nav:
           - en/dev/passes/55-classify_iter_arg_carry.md
           - en/dev/passes/56-insert_comm_fence.md
           - en/dev/passes/57-materialize_valid_shape_symbols.md
+          - en/dev/passes/59-annotate_gm_origins.md
           - en/dev/passes/58-lower_tile_to_buffer.md
           - en/dev/passes/91-utility_passes.md
           - en/dev/passes/92-diagnostics.md

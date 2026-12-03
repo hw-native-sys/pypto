@@ -480,14 +480,14 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
   stream_ << "  func.func @" << func->name_ << "(";
   for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
-    const auto& param = parameters.abi_order[i];
+    const auto& [decl_index, param] = parameters.abi_order[i];
     const std::string name = "%arg" + std::to_string(i);
     fs_.used_ssa_names.insert(name.substr(1));
     BindVarToMlir(param, name);
     if (i != 0) stream_ << ", ";
     stream_ << name << ": ";
-    if (auto tensor = As<ir::TensorType>(param->GetType())) {
-      stream_ << "!pto.ptr<" << GetTypeString(tensor->dtype_) << ">";
+    if (auto tensor = ir::AsTensorTypeLike(param->GetType())) {
+      EmitGmTensorParameterType(func, decl_index, tensor->dtype_);
       RegisterBasePtr(param, name);
     } else {
       stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);

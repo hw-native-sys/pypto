@@ -235,6 +235,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/materialize_dist_tensor_ctx_pass.cpp
     src/ir/transforms/legalize_graph_boundary_pass.cpp
     src/ir/transforms/materialize_valid_shape_symbols_pass.cpp
+    src/ir/transforms/annotate_gm_origins_pass.cpp
     src/ir/transforms/lower_tile_to_buffer_pass.cpp
     src/ir/transforms/select_buffer_ir_functions_pass.cpp
     src/ir/transforms/optimize_orch_tensors_pass.cpp
@@ -338,6 +339,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/pipeline_loop_utils.cpp
     src/ir/transforms/utils/software_pipeline.cpp
     src/ir/transforms/utils/return_lineage_utils.cpp
+    src/ir/transforms/utils/gm_origin_analysis.cpp
     src/ir/transforms/utils/result_alias_utils.cpp
     src/ir/transforms/utils/scalar_offset_facts.cpp
     src/ir/transforms/utils/scalar_output_hoist.cpp

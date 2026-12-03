@@ -79,14 +79,15 @@ EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_
 
   EntryParameterPlan plan;
   plan.abi_order.reserve(func.params_.size());
-  std::vector<ir::VarPtr> trailing_params;
-  for (const auto& parameter : func.params_) {
+  std::vector<EntryParameter> trailing_params;
+  for (size_t i = 0; i < func.params_.size(); ++i) {
+    const auto& parameter = func.params_[i];
     const auto type = ir::AsTensorTypeLike(parameter->GetType());
     if (!type) {
-      trailing_params.push_back(parameter);
+      trailing_params.push_back({i, parameter});
       continue;
     }
-    plan.abi_order.push_back(parameter);
+    plan.abi_order.push_back({i, parameter});
     if (body_vars.var_uses.count(parameter.get()) == 0) continue;
     // Outlining shares a public signature across cores. Unused parameters need
     // no view, and PTOAS cannot infer some unused layouts (e.g. MX).

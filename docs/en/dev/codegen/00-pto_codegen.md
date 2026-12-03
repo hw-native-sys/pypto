@@ -475,6 +475,11 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 | `ScalarType` | `dtype` (e.g., `f32`) | Direct usage as `%argN` |
 | `TileType` | Not allowed as parameter | Must be computed internally |
 
+Tile and Buffer entries emit `{pypto.gm_origin = N : i64}` on GM tensor pointers with proven provenance.
+Distinct groups within a signature prove disjoint storage. Equal groups or a missing annotation allow overlap.
+Group `0` denotes external storage. Positive groups identify internal `tensor.create` allocations.
+See [AnnotateGmOrigins](../passes/59-annotate_gm_origins.md).
+
 ## Code Generation Details
 
 ### Tensor View Generation

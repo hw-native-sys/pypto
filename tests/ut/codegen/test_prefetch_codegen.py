@@ -114,7 +114,9 @@ class TestPrefetchPTOCodegen:
         signature_line = next(line.strip() for line in mlir.splitlines() if "func.func @ordered(" in line)
         assert re.search(
             r"func\.func @ordered\("
-            r"%arg0: !pto\.ptr<f32>, %arg1: !pto\.ptr<f32>, %arg2: !pto\.ptr<f32>, "
+            r"%arg0: !pto\.ptr<f32> \{pypto\.gm_origin = 0 : i64\}, "
+            r"%arg1: !pto\.ptr<f32> \{pypto\.gm_origin = 0 : i64\}, "
+            r"%arg2: !pto\.ptr<f32> \{pypto\.gm_origin = 0 : i64\}, "
             r"%arg3: index, %arg4: !pto\.ptr<i8>, %__pypto_l2_cache_offset: i64, "
             r"%__pypto_spmd_block_idx: i32, %__pypto_spmd_block_num: i32\)",
             signature_line,

@@ -43,9 +43,8 @@ value end to end:
 4. When call-site `arg_directions` are already resolved, prepend matching
    `ArgDirection::Scalar` entries.
 
-It runs last in the `Default` strategy: it only extends signatures and call
-argument lists, and by that point both are final, so no later pass has to account
-for the added parameter.
+This is the final signature and call-site extension in the `Default` strategy.
+[AnnotateGmOrigins](59-annotate_gm_origins.md) then records GM origins using the final parameter indices.
 
 ## Why the Parameters Go First
 

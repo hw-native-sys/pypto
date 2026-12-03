@@ -13,7 +13,10 @@
 #define PYPTO_IR_TRANSFORMS_UTILS_RETURN_LINEAGE_UTILS_H_
 
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -168,6 +171,11 @@ std::vector<std::optional<size_t>> TraceToParamIndices(const std::vector<VarPtr>
                                                        const std::vector<VarPtr>& params,
                                                        const ProgramPtr& program);
 
+/// Storage-only facts for a single body. A designated root may point directly
+/// to an equivalent designated root. Every other key must be a uniquely bound
+/// metadata-only view; its value is the immediate descriptor that it views.
+using StorageAliases = std::unordered_map<const Var*, const Var*>;
+
 /// Expression generalization of TraceToParamIndices.
 ///
 /// Also follows direct tuple projections, tuple-variable aliases, and nested
@@ -187,6 +195,36 @@ std::vector<std::optional<size_t>> TraceExprsToParamIndices(
     const std::vector<ExprPtr>& exprs, const StmtPtr& body, const std::vector<VarPtr>& params,
     const ProgramPtr& program, std::optional<size_t> formal_param_count = std::nullopt,
     bool trace_if_merges = false);
+
+struct StorageTraceState;
+
+/// Own storage-return summaries for one unchanged program and a fixed set of
+/// acyclic callees. A helper allocation is instantiated separately at each call
+/// site and has the same identity throughout the session.
+class StorageTraceSession {
+ public:
+  explicit StorageTraceSession(std::unordered_set<const Function*> acyclic_callees);
+  ~StorageTraceSession();
+  StorageTraceSession(const StorageTraceSession&) = delete;
+  StorageTraceSession& operator=(const StorageTraceSession&) = delete;
+
+ private:
+  friend std::vector<VarPtr> TraceExprsToStorageRoots(const std::vector<ExprPtr>&, const Function*,
+                                                      const std::vector<VarPtr>&, const ProgramPtr&, size_t,
+                                                      const StorageAliases&, StorageTraceSession&);
+
+  std::unique_ptr<StorageTraceState> state_;
+};
+
+/// Trace storage instead of complete tensor values using the same SSA/phi proof.
+/// Results are a designated root, a fresh allocation made by a particular helper
+/// call (shared across its aliased return positions), or null when unproven.
+/// The analysis-only allocation Vars never enter the IR. Views can change shape
+/// or offset; do not use a storage root to substitute a returned tensor value.
+std::vector<VarPtr> TraceExprsToStorageRoots(const std::vector<ExprPtr>& exprs, const Function* caller,
+                                             const std::vector<VarPtr>& params, const ProgramPtr& program,
+                                             size_t formal_param_count, const StorageAliases& storage_aliases,
+                                             StorageTraceSession& session);
 
 /// Trace multiple Vars in @p body back to @p params for scope outlining.
 ///

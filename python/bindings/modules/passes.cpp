@@ -739,6 +739,8 @@ void BindPass(nb::module_& m) {
   passes.def("legalize_graph_boundary", &pass::LegalizeGraphBoundary,
              "Hoist derived boundary scalars out of Graph functions and reject graphs the "
              "host_build_graph runtime could not record");
+  passes.def("annotate_gm_origins", &pass::AnnotateGmOrigins,
+             "Record proven GM allocation-origin groups on InCore tensor parameters.");
   passes.def("materialize_valid_shape_symbols", &pass::MaterializeValidShapeSymbols,
              "Materialize a Scalar[INDEX] parameter per unbindable device-kernel valid_shape symbol.\n\n"
              "A pl.dynamic() symbol named only in a parameter's pl.TensorView(valid_shape=...) is\n"
