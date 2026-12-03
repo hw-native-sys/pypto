@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -1084,7 +1085,18 @@ class P:
     ("record_graph", "width_kind"),
     [
         (False, "literal"),
-        *[(True, kind) for kind in ("literal", "cluster", "cluster-alias", "aiv", "aiv-alias")],
+        *[
+            (True, kind)
+            for kind in (
+                "literal",
+                "cluster",
+                "cluster-alias",
+                "aiv",
+                "aiv-alias",
+                "aiv-capped-alias",
+                "guarded-divisor",
+            )
+        ],
     ],
 )
 @pytest.mark.parametrize("manual", [False, True], ids=["spmd-scope", "manual-submit"])
@@ -1112,12 +1124,33 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
     )
     resource = ""
     runtime_query = ""
-    if width_kind != "literal":
+    if width_kind == "guarded-divisor":
+        resource = "        cohort = pl.system.available_cluster_count()\n"
+        launches = (
+            """        with pl.manual_scope():
+            first_out, first = pl.spmd_submit(self.small_group, out, core_num=1)
+            if cohort > 1:
+                blocks = 20 // (cohort - 1)
+                _updated, _last = pl.spmd_submit(self.large_group, first_out, core_num=blocks, deps=[first])
+"""
+            if manual
+            else """        with pl.spmd(1):
+            first_out = self.small_group(out)
+        if cohort > 1:
+            blocks = 20 // (cohort - 1)
+            with pl.spmd(blocks):
+                _updated = self.large_group(first_out)
+"""
+        )
+    elif width_kind != "literal":
         query = "available_cluster_count" if width_kind.startswith("cluster") else "available_aiv_count"
         width = f"pl.system.{query}()"
         runtime_query = f"rt_{query}()"
+        if width_kind == "aiv-capped-alias":
+            resource = "        cap = 20\n"
+            width = f"pl.min(cap, {width})"
         if width_kind.endswith("-alias"):
-            resource = f"        width = {width}\n        alias = width\n"
+            resource += f"        width = {width}\n        alias = width\n"
             width = "alias"
         launches = launches.replace("core_num=8", f"core_num={width}")
         launches = launches.replace("core_num=2", f"core_num={width}")
@@ -1176,9 +1209,15 @@ class PipeCapacities:
         out = self.layer(out)
         return out
 """)
+    expected = (
+        pytest.raises(ValueError, match="core_num cannot be proven safe and strictly positive")
+        if width_kind == "guarded-divisor"
+        else nullcontext()
+    )
     with (
         mock.patch("pypto.backend.pto_backend._compile_pto_module", lambda *_a, **_kw: _STUB_PTOAS_OUTPUT),
         passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        expected,
     ):
         ir_compile(
             program,
@@ -1187,6 +1226,8 @@ class PipeCapacities:
             output_dir=str(tmp_path),
             dump_passes=False,
         )
+    if width_kind == "guarded-divisor":
+        return
     source = tmp_path / "orchestration/main.cpp"
     orch = source.read_text()
     entry = _entry_body(orch)
@@ -1222,7 +1263,17 @@ class PipeCapacities:
             # Hoisting must emit a query, never the Graph-local alias. The C++
             # integration check below independently catches leaked identifiers.
             assert runtime_query in expression, expression
-            expression = expression.replace(runtime_query, str(core_num))
+            if width_kind == "aiv-capped-alias":
+                # Flattening can bind the cohort in the Graph body. At the outer
+                # allocation the entire capped expression must be self-contained.
+                query = re.escape(runtime_query)
+                value = rf"(?:static_cast<\w+>\({query}\)|{query})"
+                bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
+                assert re.search(bounded, expression), expression
+                assert "std::min<" in body and "20" in body, body
+                expression = re.sub(bounded, str(core_num), expression)
+            else:
+                expression = expression.replace(runtime_query, str(core_num))
         factors = expression.replace("(", "").replace(")", "").split("*")
         assert all(factor.isdigit() for factor in factors), expression
         capacity = 1

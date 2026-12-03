@@ -437,14 +437,18 @@ class TestLaunchSpec:
     call — the rest of the blocks are never scheduled, with no diagnostic.
     """
 
-    @pytest.mark.parametrize("query", ["available_cluster_count", "available_aiv_count"])
-    @pytest.mark.parametrize("bind_width", [False, True])
-    def test_run_local_resource_query_width_is_accepted(self, query, bind_width):
-        """A run's resource cohort remains fixed while its Graph Definition lives."""
-        width = f"pl.system.{query}()"
-        binding = f"blocks = {width}\n                alias = blocks" if bind_width else ""
-        launch = "alias" if bind_width else width
-        before = pl.parse(f"""
+    @staticmethod
+    def _resource_spmd_program(launch, bindings=(), *, spmd_scope=False):
+        if spmd_scope:
+            body = [*bindings, f"with pl.spmd({launch}):", "    c = self.kernel(a, c)"]
+        else:
+            body = [
+                "with pl.manual_scope():",
+                *(f"    {line}" for line in bindings),
+                f"    c, done = pl.spmd_submit(self.kernel, a, c, core_num={launch})",
+            ]
+        launch_body = "\n        ".join(body)
+        return pl.parse_program(f"""
 import pypto.language as pl
 @pl.program
 class Before:
@@ -459,9 +463,7 @@ class Before:
     def layer(
         self, a: pl.Tensor[[16, 128], pl.FP32], c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
     ) -> pl.Tensor[[16, 128], pl.FP32]:
-        with pl.manual_scope():
-                {binding}
-                c, done = pl.spmd_submit(self.kernel, a, c, core_num={launch})
+        {launch_body}
         return c
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
@@ -469,14 +471,130 @@ class Before:
     ) -> pl.Tensor[[16, 128], pl.FP32]:
         return self.layer(a, c)
 """)
+
+    @pytest.mark.parametrize(
+        ("width", "bindings"),
+        [
+            ("pl.system.available_cluster_count()", ()),
+            ("pl.system.available_aiv_count()", ()),
+            ("pl.min(20, pl.system.available_cluster_count())", ()),
+            ("pl.cast(pl.max(1, pl.min(50, pl.system.available_aiv_count())), pl.INT32)", ()),
+            ("pl.min(50, 2 * pl.system.available_cluster_count())", ()),
+            ("pl.max(1, pl.system.available_aiv_count() // 2)", ()),
+            ("pl.min(cap, pl.system.available_cluster_count())", ("cap = 20",)),
+            ("pl.min(cap, pl.system.available_aiv_count())", ("factor = 5", "cap = factor * 4")),
+        ],
+    )
+    @pytest.mark.parametrize("bind_width", [False, True])
+    def test_run_local_resource_query_width_is_accepted(self, width, bindings, bind_width):
+        """A run's resource cohort remains fixed while its Graph Definition lives."""
+        if bind_width:
+            query = next(
+                q
+                for q in ("pl.system.available_cluster_count()", "pl.system.available_aiv_count()")
+                if q in width
+            )
+            bindings = (
+                *bindings,
+                f"cohort = {query}",
+                f"blocks = {width.replace(query, 'cohort')}",
+                "alias = blocks",
+            )
+            width = "alias"
+        before = self._resource_spmd_program(width, bindings)
         assert isinstance(before, ir.Program)
         after = _legalize_outlined(before)
+        assert not _scalar_param_names(_graph_func(after, "layer"))
         props = passes.IRPropertySet()
         props.insert(passes.IRProperty.GraphBoundaryLegalized)
         diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
         assert not [d for d in diagnostics if d.rule_name == "GraphBoundaryLegalized"]
 
-    def test_core_num_from_a_boundary_scalar_is_rejected(self):
+    def test_hoisted_uses_of_launch_cap_aliases_resolve_in_caller(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                view: pl.Tensor[[16, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                offset: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                value = pl.load(view, [0, 0], [1, 128])
+                c = pl.store(value, [offset, 0], c)
+                return c
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                w: pl.Tensor[[64, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                idx: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                cap = 4
+                alias = cap
+                alias2 = alias
+                offset = alias2 + idx
+                view = pl.tensor.slice(w, [16, 128], [alias, 0])
+                with pl.manual_scope():
+                    c, done = pl.spmd_submit(
+                        self.kernel, view, c, offset, core_num=pl.min(cap, pl.system.available_aiv_count())
+                    )
+                return c
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                w: pl.Tensor[[64, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+                idx: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[16, 128], pl.FP32]:
+                c = self.layer(w, c, idx)
+                return c
+
+        caller = python_print(_graph_func(_legalize_outlined(Before), "main"))
+        assert "__FREE_VAR" not in caller, caller
+        assert "4 + idx" in caller, caller
+        assert "[16, 128], [4, 0]" in caller, caller
+
+    @pytest.mark.parametrize("spmd_scope", [False, True])
+    def test_flatten_inline_resource_width(self, spmd_scope):
+        before = self._resource_spmd_program(
+            "pl.min(20, pl.system.available_cluster_count())", spmd_scope=spmd_scope
+        )
+        after = passes.flatten_call_expr()(passes.convert_to_ssa()(before))
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.NoNestedCalls)
+        assert not passes.PropertyVerifierRegistry.verify(props, after)
+
+    @pytest.mark.parametrize(
+        "width",
+        [
+            "pl.system.available_aiv_count() // 64",
+            "pl.min(0, pl.system.available_aiv_count())",
+            "pl.system.available_cluster_count() - 24",
+            "-pl.system.available_cluster_count()",
+            "(-pl.system.available_aiv_count() % 4) + 1",
+        ],
+    )
+    def test_graph_width_must_be_positive(self, width):
+        before = self._resource_spmd_program(width)
+        with pytest.raises(ValueError, match="core_num cannot be proven safe and strictly positive"):
+            _legalize_outlined(before)
+
+    def test_resource_width_expansion_has_a_size_limit(self):
+        bindings = ["cohort = pl.system.available_aiv_count()"]
+        last = "cohort"
+        for idx in range(20):
+            width = f"width_{idx}"
+            bindings.append(f"{width} = pl.min({last} + 1, {last} * 2)")
+            last = width
+        before = self._resource_spmd_program(f"pl.min(20, {last})", bindings)
+        with pytest.raises(ValueError, match="resource-width expression that is too large"):
+            _legalize_outlined(before)
+
+    @pytest.mark.parametrize("cap_by_cohort", [False, True])
+    def test_core_num_from_a_boundary_scalar_is_rejected(self, cap_by_cohort):
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
@@ -497,7 +615,12 @@ class Before:
                 blocks: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 with pl.manual_scope():
-                    c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
+                    if cap_by_cohort:
+                        c, _ = pl.spmd_submit(
+                            self.kernel, a, c, core_num=pl.min(blocks, pl.system.available_cluster_count())
+                        )
+                    else:
+                        c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
                 return c
 
             @pl.function(type=pl.FunctionType.Orchestration)
@@ -1948,7 +2071,7 @@ class TestBoundaryLegality:
                 c = self.layer(a, c, n)
                 return c
 
-        with pytest.raises(ValueError, match="shape is not a compile-time constant"):
+        with pytest.raises(ValueError, match=r"shape is not a compile-time constant\."):
             _legalize_outlined(Before)
 
     def test_tensor_full_inside_a_graph_is_rejected(self):

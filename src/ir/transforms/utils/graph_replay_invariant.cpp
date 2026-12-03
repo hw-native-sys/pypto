@@ -12,10 +12,12 @@
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,11 +25,17 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
+#include "pypto/ir/arith/const_fold.h"
+#include "pypto/ir/arith/int_operator.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
@@ -94,32 +102,184 @@ bool IsResourceCountQuery(const CallPtr& call) {
          (IsOp(call, "system.available_cluster_count") || IsOp(call, "system.available_aiv_count"));
 }
 
-ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& func) const {
-  if (IsResourceCountQuery(As<Call>(expr))) return expr;
-  auto var = AsVarLike(expr);
-  if (!var || !func || !func->body_) return nullptr;
-  auto found = queries_.find(func.get());
-  if (found == queries_.end()) {
+namespace {
+
+// Substitution and emission visit the expanded tree even when two uses share
+// one SSA binding. Count both uses before substituting so depth cannot turn a
+// linear chain of assignments into exponential work.
+constexpr size_t kMaxExpandedWidthNodes = 4096;
+constexpr size_t kOversizedWidth = kMaxExpandedWidthNodes + 1;
+
+template <typename Evaluate>
+std::optional<WidthRange> RangeFromCorners(WidthRange a, WidthRange b, Evaluate evaluate) {
+  WidthRange result{std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
+  for (int64_t lhs : std::array{a.min, a.max}) {
+    for (int64_t rhs : std::array{b.min, b.max}) {
+      const auto value = evaluate(lhs, rhs);
+      if (!value) return std::nullopt;
+      result.min = std::min(result.min, *value);
+      result.max = std::max(result.max, *value);
+    }
+  }
+  return result;
+}
+
+std::optional<WidthRange> GetBinaryWidthRange(ObjectKind kind, WidthRange a, WidthRange b) {
+  switch (kind) {
+    case ObjectKind::Min:
+    case ObjectKind::Max: {
+      const bool is_min = kind == ObjectKind::Min;
+      // Non-overlapping intervals prove which operand is selected on every run.
+      // Equal query identities also prove the result when their intervals overlap.
+      if (a.full_count && (a.full_count == b.full_count || (is_min ? a.max <= b.min : a.min >= b.max))) {
+        return a;
+      }
+      if (b.full_count && (is_min ? b.max <= a.min : b.min >= a.max)) return b;
+      if (is_min) return WidthRange{std::min(a.min, b.min), std::min(a.max, b.max)};
+      return WidthRange{std::max(a.min, b.min), std::max(a.max, b.max)};
+    }
+    case ObjectKind::Add:
+      if (arith::AddWouldOverflow(a.min, b.min) || arith::AddWouldOverflow(a.max, b.max)) return std::nullopt;
+      return WidthRange{a.min + b.min, a.max + b.max};
+    case ObjectKind::Sub:
+      if (arith::SubWouldOverflow(a.min, b.max) || arith::SubWouldOverflow(a.max, b.min)) return std::nullopt;
+      return WidthRange{a.min - b.max, a.max - b.min};
+    case ObjectKind::Mul:
+      return RangeFromCorners(a, b, [](int64_t x, int64_t y) -> std::optional<int64_t> {
+        if (arith::MulWouldOverflow(x, y)) return std::nullopt;
+        return x * y;
+      });
+    case ObjectKind::FloorDiv:
+    case ObjectKind::FloorMod:
+      // Host codegen emits C++ division and remainder. In this domain they
+      // agree with floor arithmetic, and division cannot trap.
+      if (a.min < 0 || b.min <= 0) return std::nullopt;
+      if (kind == ObjectKind::FloorMod) return WidthRange{0, std::min(a.max, b.max - 1)};
+      return RangeFromCorners(a, b,
+                              [](int64_t x, int64_t y) { return std::optional(arith::floordiv(x, y)); });
+    default:
+      return std::nullopt;
+  }
+}
+
+}  // namespace
+
+std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+  if (!expr) return std::nullopt;
+  const auto scalar = As<ScalarType>(expr->GetType());
+  if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return std::nullopt;
+  std::optional<WidthRange> range;
+  if (auto value = As<ConstInt>(expr)) {
+    range = WidthRange{value->value_, value->value_};
+  } else if (auto query = As<Call>(expr); IsResourceCountQuery(query)) {
+    int64_t max = std::numeric_limits<int32_t>::max();
+    const auto core = IsOp(query, "system.available_aiv_count") ? CoreType::VECTOR : CoreType::CUBE;
+    if (backend::BackendConfig::IsConfigured()) {
+      const auto count = backend::GetBackend()->GetCoreCount(core);
+      if (count > 0) max = count;
+    }
+    range = WidthRange{1, max, core};
+  } else if (auto binary = As<BinaryExpr>(expr)) {
+    auto left = GetSafeWidthRange(binary->left_);
+    auto right = GetSafeWidthRange(binary->right_);
+    if (!left || !right) return std::nullopt;
+    // Host codegen emits std::min<T>/std::max<T>, converting both operands to T
+    // before comparing. A conversion that changes either operand invalidates the proof.
+    if (As<Min>(expr) || As<Max>(expr)) {
+      if (!arith::detail::ConstIntFitsDtype(std::min(left->min, right->min), scalar->dtype_) ||
+          !arith::detail::ConstIntFitsDtype(std::max(left->max, right->max), scalar->dtype_)) {
+        return std::nullopt;
+      }
+    }
+    range = GetBinaryWidthRange(expr->GetKind(), *left, *right);
+  } else if (auto cast = As<Cast>(expr)) {
+    range = GetSafeWidthRange(cast->operand_);
+  } else if (auto neg = As<Neg>(expr)) {
+    auto operand = GetSafeWidthRange(neg->operand_);
+    if (operand && operand->min != std::numeric_limits<int64_t>::min()) {
+      range = WidthRange{-operand->max, -operand->min};
+    }
+  }
+  if (!range || !arith::detail::ConstIntFitsDtype(range->min, scalar->dtype_) ||
+      !arith::detail::ConstIntFitsDtype(range->max, scalar->dtype_)) {
+    return std::nullopt;
+  }
+  return range;
+}
+
+bool IsSafePositiveLaunchWidth(const ExprPtr& width) {
+  auto range = GetSafeWidthRange(width);
+  return range && range->min > 0 && range->max <= std::numeric_limits<int32_t>::max();
+}
+
+bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
+                                                 std::unordered_map<const Var*, ExprPtr>& used,
+                                                 size_t& nodes) {
+  if (auto var = AsVarLike(expr)) {
+    auto it = bindings.find(var.get());
+    if (it == bindings.end()) return false;
+    nodes = std::min(kOversizedWidth, nodes + it->second.expanded_nodes);
+    if (it->second.expr) used.try_emplace(var.get(), it->second.expr);
+    return true;
+  }
+  nodes = std::min(kOversizedWidth, nodes + 1);
+  if (As<ConstInt>(expr) || IsResourceCountQuery(As<Call>(expr))) return true;
+  // Only arithmetic that Host orchestration can emit may be frozen.
+  auto type = As<ScalarType>(expr->GetType());
+  if (!type || !(type->dtype_.IsInt() || type->dtype_ == DataType::INDEX)) return false;
+  if (As<Add>(expr) || As<Sub>(expr) || As<Mul>(expr) || As<FloorDiv>(expr) || As<FloorMod>(expr) ||
+      As<Min>(expr) || As<Max>(expr)) {
+    auto binary = As<BinaryExpr>(expr);
+    return CollectWidthOperands(binary->left_, bindings, used, nodes) &&
+           CollectWidthOperands(binary->right_, bindings, used, nodes);
+  }
+  if (As<Cast>(expr) || As<Neg>(expr)) {
+    return CollectWidthOperands(As<UnaryExpr>(expr)->operand_, bindings, used, nodes);
+  }
+  return false;
+}
+
+ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const ExprPtr& expr,
+                                                                       const WidthBindings& bindings) {
+  std::unordered_map<const Var*, ExprPtr> used;
+  size_t nodes = 0;
+  if (!CollectWidthOperands(expr, bindings, used, nodes)) return {};
+  if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
+  return {used.empty() ? expr : transform_utils::Substitute(expr, used), nodes};
+}
+
+ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,
+                                       const FunctionPtr& callee, bool* too_large) const {
+  // An outlined launch wrapper can own the SSA binding instead of the caller.
+  auto width = ResolveIn(expr, caller);
+  if (width.expanded_nodes == 0 && caller != callee) width = ResolveIn(expr, callee);
+  if (too_large) *too_large = width.expanded_nodes > kMaxExpandedWidthNodes;
+  return width.expr;
+}
+
+ResourceCountResolver::WidthBinding ResourceCountResolver::ResolveIn(const ExprPtr& expr,
+                                                                     const FunctionPtr& func) const {
+  if (!expr) return {};
+  if (IsResourceCountQuery(As<Call>(expr)) || As<ConstInt>(expr)) return {expr, 1};
+  if (!func || !func->body_) return {};
+  auto found = widths_.find(func.get());
+  if (found == widths_.end()) {
     class Collector : public IRVisitor {
      public:
-      std::unordered_map<const Var*, ExprPtr> queries;
+      WidthBindings widths;
 
      protected:
       void VisitStmt_(const AssignStmtPtr& op) override {
-        if (auto query = As<Call>(op->value_); IsResourceCountQuery(query)) {
-          queries.emplace(op->var_.get(), query);
-        } else if (auto source = AsVarLike(op->value_)) {
-          auto it = queries.find(source.get());
-          if (it != queries.end()) queries.emplace(op->var_.get(), it->second);
+        if (auto closed = ExpandWidth(op->value_, widths); closed.expanded_nodes != 0) {
+          widths.emplace(op->var_.get(), std::move(closed));
         }
         IRVisitor::VisitStmt_(op);
       }
     } collector;
     collector.VisitStmt(func->body_);
-    found = queries_.emplace(func.get(), std::move(collector.queries)).first;
+    found = widths_.emplace(func.get(), std::move(collector.widths)).first;
   }
-  auto query = found->second.find(var.get());
-  return query != found->second.end() ? query->second : nullptr;
+  return ExpandWidth(expr, found->second);
 }
 
 ReplayInvariantSet::ReplayInvariantSet(const FunctionPtr& graph_func,
@@ -292,7 +452,6 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
       owner_->TrackTensorAlias(op);
       auto var = AsVarLike(op->var_);
       if (!var || As<ScalarType>(var->GetType()) == nullptr) return;
-      if (owner_->IsResourceCount(op->value_)) owner_->resource_counts_.insert(var.get());
       if (auto proof = owner_->ProveExpr(op->value_)) {
         owner_->invariant_.try_emplace(var.get(), std::move(*proof));
       }
@@ -435,11 +594,6 @@ ReplayInvariantSet::Proof ReplayInvariantSet::ProveDimRead(const CallPtr& call) 
 }
 
 bool ReplayInvariantSet::IsInvariant(const ExprPtr& expr) const { return ProveExpr(expr).has_value(); }
-
-bool ReplayInvariantSet::IsResourceCount(const ExprPtr& expr) const {
-  if (auto var = AsVarLike(expr)) return resource_counts_.count(var.get()) != 0;
-  return IsResourceCountQuery(As<Call>(expr));
-}
 
 ReplayInvariantSet::Proof ReplayInvariantSet::ProveExpr(const ExprPtr& expr) const {
   if (!expr) return std::nullopt;

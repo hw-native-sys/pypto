@@ -12,6 +12,8 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_GRAPH_REPLAY_INVARIANT_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_GRAPH_REPLAY_INVARIANT_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +21,7 @@
 
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/type.h"
@@ -40,6 +43,20 @@ namespace graph_replay {
 /// Resource-cohort queries read fixed orchestration state throughout one run.
 /// Each later run records its own Graph Definition and queries its own cohort.
 [[nodiscard]] bool IsResourceCountQuery(const CallPtr& call);
+
+/// Bounds for a closed width that can be evaluated without trapping or overflow.
+struct WidthRange {
+  int64_t min;
+  int64_t max;
+  /// When proven, the expression equals this core type's available count on every run.
+  std::optional<CoreType> full_count = std::nullopt;
+};
+
+[[nodiscard]] std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr);
+
+/// Verify that a closed width can be evaluated outside any Graph branch and
+/// yields a positive block count for all supported run-local resource counts.
+[[nodiscard]] bool IsSafePositiveLaunchWidth(const ExprPtr& width);
 
 /// The values inside one Graph function that are the same on every replay.
 ///
@@ -103,10 +120,6 @@ class ReplayInvariantSet {
   /// True when @p expr evaluates to the same value on every replay.
   [[nodiscard]] bool IsInvariant(const ExprPtr& expr) const;
 
-  /// A local resource query or its simple SSA alias, excluding boundary inputs
-  /// and arithmetic. Launch specifications use this narrower invariant proof.
-  [[nodiscard]] bool IsResourceCount(const ExprPtr& expr) const;
-
   /// True for `tensor.dim` of a boundary tensor or a proven metadata-only
   /// view of one, with a literal axis.
   ///
@@ -141,18 +154,29 @@ class ReplayInvariantSet {
   std::unordered_map<const Var*, std::vector<Proof>> fixed_local_axes_;
   std::unordered_map<const Var*, Roots> boundary_tensors_;
   std::unordered_map<const Var*, Roots> invariant_;
-  std::unordered_set<const Var*> resource_counts_;
 };
 
-/// Resolve resource-width aliases to their defining query, safe to emit at
-/// another allocation site. Cache each unchanged function's SSA definitions
-/// once; boundary scalars and arithmetic expressions never qualify.
+/// Resolve closed integer arithmetic on literals and run-local resource queries.
+/// The result can be emitted at another allocation site. Index SSA bindings once per function.
 class ResourceCountResolver {
  public:
-  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& func) const;
+  /// Set @p too_large when the width is closed but its expanded size exceeds the limit.
+  [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller, const FunctionPtr& callee,
+                                bool* too_large = nullptr) const;
 
  private:
-  mutable std::unordered_map<const Function*, std::unordered_map<const Var*, ExprPtr>> queries_;
+  struct WidthBinding {
+    ExprPtr expr;
+    size_t expanded_nodes = 0;  ///< Zero means unresolved; oversized widths have no expression.
+  };
+  using WidthBindings = std::unordered_map<const Var*, WidthBinding>;
+
+  [[nodiscard]] static bool CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
+                                                 std::unordered_map<const Var*, ExprPtr>& used,
+                                                 size_t& nodes);
+  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings);
+  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
+  mutable std::unordered_map<const Function*, WidthBindings> widths_;
 };
 
 }  // namespace graph_replay

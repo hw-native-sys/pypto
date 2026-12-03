@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -83,6 +84,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -130,8 +132,9 @@ struct HoistedValue {
 struct GraphPlan {
   std::string name;
   std::vector<HoistedValue> hoisted;
-  // Identity-only compiler proof, computed from original expressions before
-  // they become scalar parameters. Original runtime formals are never seeded.
+  /// Closed integer bindings stay in the Graph. Hoisted expressions can
+  /// still refer to their folded values at the call site.
+  std::unordered_map<const Var*, ExprPtr> constant_scalars;
   /// `alias = <var>` bindings, in definition order, alias -> what it names.
   ///
   /// Not hoisted — a bare reference names something that already has a binding —
@@ -156,8 +159,9 @@ struct GraphPlan {
 /// or a tensor read is not, and is reported rather than silently frozen.
 class DerivedScalarCollector : public IRVisitor {
  public:
-  DerivedScalarCollector(const FunctionPtr& func, ProgramPtr program)
-      : func_(func), program_(std::move(program)), invariant_(func) {
+  DerivedScalarCollector(const FunctionPtr& func, ProgramPtr program,
+                         const std::unordered_set<const Var*>& width_locals)
+      : func_(func), program_(std::move(program)), invariant_(func), width_locals_(width_locals) {
     for (const auto& param : func->params_) {
       if (IsBoundaryScalarType(param->GetType())) {
         scalar_params_.insert(param.get());
@@ -174,6 +178,10 @@ class DerivedScalarCollector : public IRVisitor {
 
   /// Body variables bound to a derivable expression, in definition order.
   [[nodiscard]] const std::vector<std::pair<VarPtr, ExprPtr>>& derived() const { return derived_; }
+
+  [[nodiscard]] const std::unordered_map<const Var*, ExprPtr>& constant_scalars() const {
+    return constant_scalars_;
+  }
 
   /// `alias = <var>` bindings in definition order, alias -> what it names.
   [[nodiscard]] const std::vector<std::pair<const Var*, VarPtr>>& passthrough() const {
@@ -244,6 +252,8 @@ class DerivedScalarCollector : public IRVisitor {
            "before the Graph conditional. Keep the division and its guard together outside the Graph.";
   }
 
+  [[nodiscard]] bool KeepConstantLocal(const VarPtr& var, const ExprPtr& value);
+
   bool in_conditional_ = false;
 
  protected:
@@ -260,6 +270,7 @@ class DerivedScalarCollector : public IRVisitor {
 
     if (IsBoundaryScalarType(var->GetType())) {
       if (!IsDerivable(op->value_)) return;
+      if (width_locals_.count(var.get()) != 0 && KeepConstantLocal(var, op->value_)) return;
       if (in_conditional_) CheckConditionalHoist(MayTrapWhenSpeculated(op->value_), op->span_);
       // A bare parameter reference is already a pass-through; only a *computed*
       // value needs hoisting.
@@ -595,6 +606,7 @@ class DerivedScalarCollector : public IRVisitor {
   FunctionPtr func_;
   ProgramPtr program_;
   graph_replay::ReplayInvariantSet invariant_;
+  const std::unordered_set<const Var*>& width_locals_;
   /// Tuple-valued call/submit results, so `TupleGetItemExpr` can resolve back
   /// to the callee argument each element writes through.
   std::unordered_map<const Var*, CallPtr> tuple_result_;
@@ -603,6 +615,7 @@ class DerivedScalarCollector : public IRVisitor {
   std::unordered_set<const Var*> scalar_params_;
   std::unordered_set<const Var*> tensor_params_;
   std::unordered_set<const Var*> derived_vars_;
+  std::unordered_map<const Var*, ExprPtr> constant_scalars_;
   std::unordered_set<const Var*> passthrough_;
   std::vector<std::pair<const Var*, VarPtr>> passthrough_order_;
   std::vector<std::pair<const Var*, VarPtr>> scalar_aliases_;
@@ -786,13 +799,28 @@ class ExprSubstituter : public IRMutator {
 
  protected:
   ExprPtr VisitExpr_(const VarPtr& op) override {
-    auto it = binding_.find(op.get());
-    return it == binding_.end() ? IRMutator::VisitExpr_(op) : it->second;
+    if (auto it = binding_.find(op.get()); it != binding_.end()) {
+      return it->second;
+    }
+    return IRMutator::VisitExpr_(op);
   }
 
  private:
   const std::unordered_map<const Var*, ExprPtr>& binding_;
 };
+
+bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr& value) {
+  auto type = As<ScalarType>(var->GetType());
+  if (!type || !(type->dtype_.IsInt() || type->dtype_ == DataType::INDEX)) return false;
+  ExprSubstituter fold_bindings(constant_scalars_);
+  auto folded = arith::TryEvaluateIntConstant(fold_bindings.VisitExpr(value));
+  if (!folded) return false;
+  constant_scalars_.emplace(var.get(), std::make_shared<ConstInt>(*folded, type->dtype_, value->span_));
+  // A derived argument or view may still use this constant. The caller can
+  // rebuild that expression without adding a boundary argument for the constant.
+  passthrough_.insert(var.get());
+  return true;
+}
 
 /// Appends the hoisted scalars to a Graph function's signature.
 [[nodiscard]] FunctionPtr ExtendGraphSignature(const FunctionPtr& func, const GraphPlan& plan,
@@ -1093,12 +1121,21 @@ class RegionAllocationChecker : public IRVisitor {
 /// `pl.spmd` or Group wrapper — so the two agree on what is being checked.
 class LaunchSpecChecker : public IRVisitor {
  public:
-  LaunchSpecChecker(FunctionPtr func, ProgramPtr program)
-      : func_(std::move(func)), program_(std::move(program)), invariant_(func_) {
-    invariant_.Collect(func_->body_);
-  }
+  LaunchSpecChecker(FunctionPtr func, ProgramPtr program,
+                    std::unordered_set<const Var*>* width_locals = nullptr)
+      : func_(std::move(func)), program_(std::move(program)), width_locals_(width_locals) {}
 
  protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (width_locals_) definitions_.try_emplace(op->var_.get(), op->value_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const SpmdScopeStmtPtr& op) override {
+    Check(op->core_num_, nullptr, op->span_);
+    IRVisitor::VisitStmt_(op);
+  }
+
   void VisitExpr_(const CallPtr& op) override {
     IRVisitor::VisitExpr_(op);
     auto callee = Callee(op->op_);
@@ -1122,24 +1159,56 @@ class LaunchSpecChecker : public IRVisitor {
     return program_->GetFunction(gvar->name_);
   }
 
-  [[nodiscard]] bool IsResourceCountWidth(const ExprPtr& core_num, const FunctionPtr& callee) const {
-    return invariant_.IsResourceCount(core_num) || resource_counts_.Resolve(core_num, callee) != nullptr;
+  // Follow each source SSA binding at most once, even when a launch or two
+  // different widths reuse the same constant.
+  void RecordWidthLocals(const ExprPtr& width) {
+    var_collectors::VarDefUseCollector uses;
+    uses.VisitExpr(width);
+    std::vector<const Var*> pending = std::move(uses.var_uses_ordered);
+    while (!pending.empty()) {
+      const auto* var = pending.back();
+      pending.pop_back();
+      auto definition = definitions_.find(var);
+      if (definition == definitions_.end() || !width_locals_->insert(var).second) continue;
+      var_collectors::VarDefUseCollector inputs;
+      inputs.VisitExpr(definition->second);
+      pending.insert(pending.end(), inputs.var_uses_ordered.begin(), inputs.var_uses_ordered.end());
+    }
   }
 
-  void Check(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) const {
-    if (!core_num || IsLiteralScalarExpr(core_num) || IsResourceCountWidth(core_num, callee)) return;
+  void Check(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) {
+    if (!core_num) return;
+    bool too_large = false;
+    auto width = resource_counts_.Resolve(core_num, func_, callee, &too_large);
+    if (!width && IsLiteralScalarExpr(core_num)) width = core_num;
+    if (width) {
+      CHECK_SPAN(graph_replay::IsSafePositiveLaunchWidth(width), span)
+          << "Graph function '" << func_->name_
+          << "' launches a task whose core_num cannot be proven safe and strictly positive for every "
+             "available resource count. Use a positive literal or bound the resource expression "
+             "without relying on a Graph conditional.";
+      if (width_locals_) RecordWidthLocals(core_num);
+      return;
+    }
+    CHECK_SPAN(!too_large, span)
+        << "Graph function '" << func_->name_
+        << "' has a resource-width expression that is too large after expanding local bindings. "
+           "Use a simpler core_num expression.";
     CHECK_SPAN(false, span)
         << "Graph function '" << func_->name_
-        << "' launches a task whose core_num is not a compile-time constant. Recording copies the "
+        << "' launches a task whose core_num is not a compile-time constant or a closed resource-width "
+           "expression. Recording copies the "
            "launch spec into the node and replay restores it unchanged — only boundary tensors and "
            "scalars are patched — so the first call's block count would be replayed for every later "
-           "call, leaving the rest of the work unexecuted. Use a constant core_num inside the Graph, "
+           "call, leaving the rest of the work unexecuted. Compute core_num from literals and run-local "
+           "resource counts, "
            "or move the launch to the call site.";
   }
 
   FunctionPtr func_;
   ProgramPtr program_;
-  graph_replay::ReplayInvariantSet invariant_;
+  std::unordered_set<const Var*>* width_locals_;
+  std::unordered_map<const Var*, ExprPtr> definitions_;
   graph_replay::ResourceCountResolver resource_counts_;
 };
 
@@ -1364,12 +1433,13 @@ class GraphCallSiteChecker : public IRVisitor {
 ///
 /// Tensors are appended before scalars so the resulting signature keeps
 /// `CoreTaskArgs`' tensor-before-scalar ordering, which the runtime enforces.
-[[nodiscard]] GraphPlan BuildPlan(const FunctionPtr& func, const ProgramPtr& program) {
+[[nodiscard]] GraphPlan BuildPlan(const FunctionPtr& func, const ProgramPtr& program,
+                                  const std::unordered_set<const Var*>& width_locals) {
   GraphPlan plan;
   plan.name = func->name_;
   if (!func->body_) return plan;
 
-  DerivedScalarCollector collector(func, program);
+  DerivedScalarCollector collector(func, program, width_locals);
   collector.VisitStmt(func->body_);
 
   auto add = [&plan](const VarPtr& var, const ExprPtr& value, ParamDirection dir, bool is_tensor) {
@@ -1429,6 +1499,7 @@ class GraphCallSiteChecker : public IRVisitor {
   for (const auto& [var, value] : collector.derived()) {
     add(var, value, ParamDirection::In, /*is_tensor=*/false);
   }
+  plan.constant_scalars = collector.constant_scalars();
   plan.passthrough = collector.passthrough();
   plan.definition_index = collector.definition_index();
   plan.scalar_aliases = collector.scalar_aliases();
@@ -1520,7 +1591,8 @@ class CallSiteExtender : public IRMutator {
     auto callee = program_->GetFunction(gvar->name_);
     INTERNAL_CHECK(callee) << "Internal error: planned Graph '" << plan.name << "' not found in program";
 
-    std::unordered_map<const Var*, ExprPtr> binding;  // extended per hoist below
+    // Hoists and their intervening aliases can both depend on Graph-local constants.
+    auto binding = plan.constant_scalars;
     const size_t bound = std::min(old_args.size(), callee->params_.size());
     for (size_t i = 0; i < bound; ++i) binding[callee->params_[i].get()] = old_args[i];
 
@@ -1806,6 +1878,7 @@ class ReturnOnlyPhiRewriter : public IRMutator {
 
   // Step D, part 1: whole-function properties, before anything is rewritten so
   // diagnostics name the user's own signature.
+  std::unordered_map<const Function*, std::unordered_set<const Var*>> width_locals;
   for (const auto& [gvar, func] : program->functions_) {
     if (!func || func->func_type_ != FunctionType::Graph) continue;
     CheckGraphSignature(func);
@@ -1813,7 +1886,7 @@ class ReturnOnlyPhiRewriter : public IRMutator {
 
     CheckRegionAllocations(func);
 
-    LaunchSpecChecker launch_spec(func, program);
+    LaunchSpecChecker launch_spec(func, program, &width_locals[func.get()]);
     launch_spec.VisitStmt(func->body_);
 
     NestedGraphChecker nested(func, program);
@@ -1825,8 +1898,8 @@ class ReturnOnlyPhiRewriter : public IRMutator {
   // Step A: plan, then rewrite bodies and call sites together.
   std::unordered_map<std::string, GraphPlan> plans;
   for (const auto& [gvar, func] : program->functions_) {
-    if (!func || func->func_type_ != FunctionType::Graph) continue;
-    auto plan = BuildPlan(func, program);
+    if (!func || !func->body_ || func->func_type_ != FunctionType::Graph) continue;
+    auto plan = BuildPlan(func, program, width_locals.at(func.get()));
     // An alias-only plan still has work to do: the body rewrite deletes the
     // scalar copies even when nothing is hoisted. Its call sites are rebuilt
     // with an unchanged argument list, which is a no-op by construction.

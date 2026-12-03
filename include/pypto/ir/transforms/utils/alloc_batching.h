@@ -29,6 +29,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 
@@ -141,10 +142,7 @@ class GMPipeConsumerIndex {
     const auto a_core = a.core_num ? transform_utils::EvalConstInt(a.core_num) : std::optional<int64_t>(1);
     const auto b_core = b.core_num ? transform_utils::EvalConstInt(b.core_num) : std::optional<int64_t>(1);
     if (a_core && b_core) return *a_core == *b_core;
-    auto a_query = As<Call>(a.core_num);
-    auto b_query = As<Call>(b.core_num);
-    return graph_replay::IsResourceCountQuery(a_query) && graph_replay::IsResourceCountQuery(b_query) &&
-           a_query->op_->name_ == b_query->op_->name_;
+    return a.core_num && b.core_num && structural_equal(a.core_num, b.core_num);
   }
 
   struct CalleeLayout {
@@ -211,17 +209,15 @@ class GMPipeConsumerIndex {
           callee->func_type_ == FunctionType::Group || callee->func_type_ == FunctionType::Spmd ||
           callee->func_type_ == FunctionType::AIC || callee->func_type_ == FunctionType::AIV;
       auto core = EffectiveCoreNum(call, callee);
-      auto literal = core ? transform_utils::EvalConstInt(core) : std::optional<int64_t>(1);
       // Reconstruct the query at the caller's allocation site. A Graph-local
       // alias cannot escape its function even though its value is run-stable.
-      auto query = resource_counts_.Resolve(core, graph_);
-      if (!query) query = resource_counts_.Resolve(core, callee);
+      auto width = resource_counts_.Resolve(core, graph_, callee);
       auto& consumer = found->second;
-      if (!concrete || (!query && (!literal || *literal <= 0))) {
+      if (!concrete || (core && !graph_replay::IsSafePositiveLaunchWidth(width))) {
         consumer.ambiguous = true;
         return;
       }
-      GMPipeCreateUse use{callee, query ? query : core};
+      GMPipeCreateUse use{callee, width};
       if (consumer.use && !SameUse(*consumer.use, use)) consumer.ambiguous = true;
       if (!consumer.use) consumer.use = std::move(use);
     }
