@@ -58,11 +58,10 @@ std::string CodegenBase::GenerateExprString(const ir::ExprPtr& expr) const {
     const std::string lhs = GenerateExprString(floor_div->left_);
     const std::string rhs = GenerateExprString(floor_div->right_);
     if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
-      if (auto divisor = As<ConstInt>(floor_div->right_); divisor && divisor->value_ > 0) {
-        return "((" + lhs + " / " + rhs + ") - (((" + lhs + " % " + rhs + ") < 0) ? 1 : 0))";
-      }
-      return "((((" + lhs + " % " + rhs + ") != 0) && (((" + lhs + " % " + rhs + ") < 0) != ((" + rhs +
-             ") < 0))) ? ((" + lhs + " / " + rhs + ") - 1) : (" + lhs + " / " + rhs + "))";
+      // Pass each rendered expression once so nesting does not duplicate a subtree.
+      return "([](auto dividend, auto divisor) { const auto remainder = dividend % divisor; "
+             "return dividend / divisor - (remainder != 0 && (remainder < 0) != (divisor < 0)); }(" +
+             lhs + ", " + rhs + "))";
     }
     return "(" + lhs + " / " + rhs + ")";
   }
@@ -71,12 +70,10 @@ std::string CodegenBase::GenerateExprString(const ir::ExprPtr& expr) const {
     const std::string lhs = GenerateExprString(floor_mod->left_);
     const std::string rhs = GenerateExprString(floor_mod->right_);
     if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
-      if (auto divisor = As<ConstInt>(floor_mod->right_); divisor && divisor->value_ > 0) {
-        return "(((" + lhs + " % " + rhs + ") < 0) ? ((" + lhs + " % " + rhs + ") + " + rhs + ") : (" + lhs +
-               " % " + rhs + "))";
-      }
-      return "((((" + lhs + " % " + rhs + ") != 0) && (((" + lhs + " % " + rhs + ") < 0) != ((" + rhs +
-             ") < 0))) ? ((" + lhs + " % " + rhs + ") + " + rhs + ") : (" + lhs + " % " + rhs + "))";
+      return "([](auto dividend, auto divisor) { const auto remainder = dividend % divisor; "
+             "return remainder != 0 && (remainder < 0) != (divisor < 0) ? remainder + divisor : remainder; "
+             "}(" +
+             lhs + ", " + rhs + "))";
     }
     return "(" + lhs + " % " + rhs + ")";
   }

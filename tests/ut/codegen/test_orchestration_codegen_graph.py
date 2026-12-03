@@ -1825,8 +1825,37 @@ def test_graph_calendar_hash_inline_helper(tmp_path, monkeypatch):
         entry,
     )
     assert [name for name, _ in dispatches] == ["outer", "conditional", "layer", "layer"], entry
-    bucket_vars = set(re.findall(r"int64_t (\w+) = .*?\(n / 128\).*?;", entry))
+    bucket_vars = set(re.findall(r"int64_t (\w+) = [^\n]*\}\(n, 128\)[^\n]*;", entry))
     assert all(value in bucket_vars for _, value in dispatches), entry
+
+
+@pytest.mark.parametrize("operator", ["//", "%"], ids=["floor-div", "floor-mod"])
+def test_nested_signed_floor_expressions_keep_generated_cpp_bounded(tmp_path, operator):
+    divisors = [f"divisor_{index}" for index in range(7)]
+    parameters = ", ".join(f"{name}: pl.Scalar[pl.INT64]" for name in divisors)
+    expression = f" {operator} ".join(["n", *divisors])
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def inc(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.load(c, [0, 0], [128, 128])
+        return pl.store(pl.add(tile, 1.0), [0, 0], c)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+             n: pl.Scalar[pl.INT64], {parameters}) -> pl.Tensor[[128, 128], pl.FP32]:
+        count = {expression}
+        with pl.graph("bucket", calendar_hash=count):
+            c = self.inc(c)
+        return c
+""")
+    source = _compile_orch(program)
+    # Each additional operation contributes a constant amount of emitted C++.
+    assert len(source) < 10_000, len(source)
+    cpp = tmp_path / "main.cpp"
+    cpp.write_text(source)
+    _assert_orchestration_compiles(cpp)
 
 
 def test_graph_calendar_hash_jit_surfaces_compile(tmp_path, monkeypatch):

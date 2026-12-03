@@ -824,8 +824,17 @@ class Before:
         after = _legalize_outlined(before)
         assert after.get_function("layer") is not None
 
-    def test_if_phi_positive_divisor_launch_width_is_accepted(self):
-        before = pl.parse_program("""
+    @pytest.mark.parametrize("shared_depth", [0, 32], ids=["phi", "shared-ssa"])
+    def test_if_phi_positive_divisor_launch_width_is_accepted(self, shared_depth):
+        bindings = []
+        divisor = "row_tile"
+        if shared_depth:
+            bindings = ["        d0 = pl.max(blocks, row_tile)", "        d1 = pl.max(row_tile, 1)"]
+            for depth in range(2, shared_depth):
+                bindings.append(f"        d{depth} = pl.min(d{depth - 1}, d{depth - 2})")
+            divisor = f"d{shared_depth - 1}"
+        shared = "\n".join(bindings) + "\n" if bindings else ""
+        before = pl.parse_program(f"""
 @pl.program
 class Before:
     @pl.function(type=pl.FunctionType.AIV)
@@ -844,7 +853,7 @@ class Before:
             row_tile = 8
         else:
             row_tile = 16
-        chunks = blocks // row_tile
+{shared}        chunks = blocks // {divisor}
         workers = pl.max(1, pl.min(chunks, 32))
         with pl.manual_scope():
             _updated, _done = pl.spmd_submit(self.work, a, c, core_num=workers)

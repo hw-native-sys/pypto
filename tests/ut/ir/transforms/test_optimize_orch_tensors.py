@@ -2093,7 +2093,7 @@ class Program:
             "rank_slice": "self.dispatch(table[rank])",
             "both": "self.dispatch(pool)\n        self.dispatch(table[rank])",
         }[source]
-        program = pl.parse_program(f"""
+        program_source = f"""
 Rows = pl.dynamic("Rows")
 Width = pl.dynamic("Width")
 Batch = pl.dynamic("Batch")
@@ -2115,23 +2115,21 @@ class Program:
              tokens: pl.Scalar[pl.INDEX], capacity: pl.Scalar[pl.INDEX]):
         pool = pl.tensor.create([tokens, capacity], dtype=pl.INT32)
         {dispatch}
-""")
-        after = passes.optimize_orch_tensors()(program)
-        if source == "pool":
-            ir.assert_structural_equal(after, program)
-        else:
-            # The slab inherits its parent's storage. After flattening, the
-            # AIV sees unit stride regardless of the original matrix width.
-            kernel = after.get_function("kernel")
-            assert kernel is not None
-            tensor = kernel.params[0].type
-            assert isinstance(tensor, ir.TensorType)
-            view = tensor.tensor_view
-            assert view is not None
-            assert len(view.stride) == 1
-            stride = view.stride[0]
-            assert isinstance(stride, ir.ConstInt)
-            assert stride.value == 1
+"""
+        before = pl.parse_program(program_source)
+        expected_source = program_source.replace(
+            "self.dispatch(table[rank])",
+            "self.dispatch(pl.tensor.slice(table, [1, Batch, TableWidth], [rank, 0, 0], [], [0]))",
+        )
+        if source != "pool":
+            # Flattening a packed slab gives the AIV kernel a unit-stride view.
+            expected_source = expected_source.replace(
+                "pl.Tensor[[Count], pl.INT32]",
+                "pl.Tensor[[Count], pl.INT32, pl.TensorView(stride=[1], layout=pl.TensorLayout.ND)]",
+            )
+        expected = pl.parse_program(expected_source)
+
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(before), expected)
 
     @pytest.mark.parametrize("path", ["second_call", "branch", "loop_backedge"])
     def test_graph_reshape_rejects_nonpacked_reaching_input(self, path):

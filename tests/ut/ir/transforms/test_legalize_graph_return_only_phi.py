@@ -238,9 +238,48 @@ def _legalize(program):
 
 
 def test_moving_boundary_if_merge_hoists_slice_to_call_site():
-    after = _legalize(MovingBoundary)
-    assert "tensor.slice" not in str(after.get_function("layer"))
-    assert "tensor.slice" in str(after.get_function("main"))
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+        def layer_incore_0(
+            self,
+            view: pl.Tensor[[16, 16], pl.FP32],
+            dest: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            tile = pl.tile.load(view, [0, 0], [16, 16], [16, 16])
+            _updated = pl.tile.store(tile, [0, 0], dest)
+            return dest
+
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self,
+            target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
+            dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            profile: pl.Tensor[[N, 16], pl.FP32],
+            offset: pl.Scalar[pl.INDEX],
+            view: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+        ) -> pl.Tensor[[32, 16], pl.FP32]:
+            if N > 8:
+                then_target = target
+                _merged = pl.yield_(then_target)
+            else:
+                else_target = target
+                _merged = pl.yield_(else_target)
+            _updated = self.layer_incore_0(view, dest)
+            return target
+
+        @pl.function
+        def main(
+            self,
+            target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
+            dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            profile: pl.Tensor[[N, 16], pl.FP32],
+            offset: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[32, 16], pl.FP32]:
+            view = pl.tensor.slice(target, [16, 16], [offset, 0])
+            return self.layer(target, dest, profile, offset, view)
+
+    ir.assert_structural_equal(_legalize(MovingBoundary), Expected)
 
 
 @pytest.mark.parametrize("program", [DifferentCapture, ChangedView, NestedTupleCaptures])

@@ -1450,11 +1450,12 @@ class LaunchSpecChecker : public IRVisitor {
     return program_->GetFunction(gvar->name_);
   }
 
-  [[nodiscard]] bool IsProvablyPositiveDivisor(const ExprPtr& expr,
-                                               std::unordered_set<const Var*>& active) const {
+  [[nodiscard]] bool IsProvablyPositiveDivisor(const ExprPtr& expr, std::unordered_set<const Var*>& active) {
     if (!expr) return false;
     if (auto ci = As<ConstInt>(expr)) return ci->value_ > 0;
-    if (auto call = As<Call>(expr); graph_replay::IsResourceCountQuery(call)) return true;
+    if (auto call = As<Call>(expr); graph_replay::IsResourceCountQuery(call)) {
+      return true;
+    }
     if (auto max_e = As<Max>(expr)) {
       return IsProvablyPositiveDivisor(max_e->left_, active) ||
              IsProvablyPositiveDivisor(max_e->right_, active);
@@ -1482,6 +1483,10 @@ class LaunchSpecChecker : public IRVisitor {
       return range && range->min > 0;
     }
     if (auto var = AsVarLike(expr)) {
+      if (const auto proof = positive_divisor_proofs_.find(var.get());
+          proof != positive_divisor_proofs_.end()) {
+        return proof->second;
+      }
       auto it = definitions_.find(var.get());
       if (it == definitions_.end() || !active.insert(var.get()).second) return false;
       bool any = false;
@@ -1495,12 +1500,16 @@ class LaunchSpecChecker : public IRVisitor {
         }
       }
       active.erase(var.get());
-      return any && all_pos;
+      const bool positive = any && all_pos;
+      // SSA definitions dominate their uses. Cache each completed proof so shared
+      // predecessors are visited once, even across multiple launch widths.
+      positive_divisor_proofs_.emplace(var.get(), positive);
+      return positive;
     }
     return false;
   }
 
-  [[nodiscard]] bool IsRenderableConfigWidthSource(const ExprPtr& expr) const {
+  [[nodiscard]] bool IsRenderableConfigWidthSource(const ExprPtr& expr) {
     if (graph_replay::IsRenderableGraphCoreNum(expr)) return true;
     if (!expr) return false;
     const auto scalar = As<ScalarType>(expr->GetType());
@@ -1605,6 +1614,7 @@ class LaunchSpecChecker : public IRVisitor {
   // An assignment has one source. A scalar If result has one per branch.
   using WidthSources = std::array<ExprPtr, 2>;
   std::unordered_map<const Var*, WidthSources> definitions_;
+  std::unordered_map<const Var*, bool> positive_divisor_proofs_;
   graph_replay::ResourceCountResolver resource_counts_;
 };
 
