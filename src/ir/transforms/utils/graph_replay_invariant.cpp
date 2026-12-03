@@ -278,10 +278,15 @@ bool IsRenderableGraphCoreNum(const ExprPtr& expr) {
       return IsRenderableGraphCoreNum(binary->left_) && IsRenderableGraphCoreNum(binary->right_);
     }
     case ObjectKind::FloorDiv:
-    case ObjectKind::FloorMod:
-      // Host C++ truncates toward zero. The range proof also rules out
-      // division by zero and proves that truncation agrees with IR floor semantics.
+    case ObjectKind::FloorMod: {
+      // A positive constant divisor rules out division by zero and INT_MIN / -1,
+      // and CodegenBase emits exact signed floor division / modulo matching IR.
+      auto binary = As<BinaryExpr>(expr);
+      if (auto divisor = As<ConstInt>(binary->right_); divisor && divisor->value_ > 0) {
+        return IsRenderableGraphCoreNum(binary->left_);
+      }
       return GetSafeWidthRange(expr).has_value();
+    }
     case ObjectKind::Neg:
     case ObjectKind::Cast:
       return IsRenderableGraphCoreNum(As<UnaryExpr>(expr)->operand_);
@@ -820,6 +825,15 @@ ReplayInvariantSet::Proof ReplayInvariantSet::ProveExpr(const ExprPtr& expr) con
   Checker checker(*this);
   checker.VisitExpr(expr);
   return checker.proof;
+}
+
+std::vector<BoundaryDimensionBinding> CollectBoundaryDimensionBindings(const FunctionPtr& func) {
+  std::vector<BoundaryDimensionBinding> bindings;
+  if (!func) return bindings;
+  VisitBoundaryDimensionBindings(func, [&bindings](const VarPtr& tensor, const VarPtr& symbol, size_t axis) {
+    bindings.push_back(BoundaryDimensionBinding{tensor, symbol, axis});
+  });
+  return bindings;
 }
 
 }  // namespace graph_replay

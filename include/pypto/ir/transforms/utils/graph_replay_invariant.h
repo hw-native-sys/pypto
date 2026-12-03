@@ -198,6 +198,16 @@ class ResourceCountResolver {
   mutable std::unordered_map<const Function*, WidthBindings> graph_widths_;
 };
 
+struct BoundaryDimensionBinding {
+  VarPtr tensor;
+  VarPtr symbol;
+  size_t axis;
+};
+
+/// Collects each boundary tensor dimension symbol bound by @p func's signature
+/// in the exact order `GenerateDynamicDimDefs` defines them.
+[[nodiscard]] std::vector<BoundaryDimensionBinding> CollectBoundaryDimensionBindings(const FunctionPtr& func);
+
 }  // namespace graph_replay
 }  // namespace ir
 }  // namespace pypto

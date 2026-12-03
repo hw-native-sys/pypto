@@ -54,10 +54,31 @@ std::string CodegenBase::GenerateExprString(const ir::ExprPtr& expr) const {
     return "(" + GenerateExprString(mul->left_) + " * " + GenerateExprString(mul->right_) + ")";
   }
   if (auto floor_div = As<FloorDiv>(expr)) {
-    return "(" + GenerateExprString(floor_div->left_) + " / " + GenerateExprString(floor_div->right_) + ")";
+    auto scalar_type = As<ScalarType>(floor_div->GetType());
+    const std::string lhs = GenerateExprString(floor_div->left_);
+    const std::string rhs = GenerateExprString(floor_div->right_);
+    if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
+      if (auto divisor = As<ConstInt>(floor_div->right_); divisor && divisor->value_ > 0) {
+        return "((" + lhs + " / " + rhs + ") - (((" + lhs + " % " + rhs + ") < 0) ? 1 : 0))";
+      }
+      return "((((" + lhs + " % " + rhs + ") != 0) && (((" + lhs + " % " + rhs + ") < 0) != ((" + rhs +
+             ") < 0))) ? ((" + lhs + " / " + rhs + ") - 1) : (" + lhs + " / " + rhs + "))";
+    }
+    return "(" + lhs + " / " + rhs + ")";
   }
   if (auto floor_mod = As<FloorMod>(expr)) {
-    return "(" + GenerateExprString(floor_mod->left_) + " % " + GenerateExprString(floor_mod->right_) + ")";
+    auto scalar_type = As<ScalarType>(floor_mod->GetType());
+    const std::string lhs = GenerateExprString(floor_mod->left_);
+    const std::string rhs = GenerateExprString(floor_mod->right_);
+    if (scalar_type && (scalar_type->dtype_.IsSignedInt() || scalar_type->dtype_ == DataType::INDEX)) {
+      if (auto divisor = As<ConstInt>(floor_mod->right_); divisor && divisor->value_ > 0) {
+        return "(((" + lhs + " % " + rhs + ") < 0) ? ((" + lhs + " % " + rhs + ") + " + rhs + ") : (" + lhs +
+               " % " + rhs + "))";
+      }
+      return "((((" + lhs + " % " + rhs + ") != 0) && (((" + lhs + " % " + rhs + ") < 0) != ((" + rhs +
+             ") < 0))) ? ((" + lhs + " % " + rhs + ") + " + rhs + ") : (" + lhs + " % " + rhs + "))";
+    }
+    return "(" + lhs + " % " + rhs + ")";
   }
   if (auto min_expr = As<Min>(expr)) {
     auto scalar_type = As<ScalarType>(min_expr->GetType());

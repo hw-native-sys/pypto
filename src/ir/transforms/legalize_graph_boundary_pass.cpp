@@ -80,6 +80,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -193,6 +194,23 @@ class DerivedScalarCollector : public IRVisitor {
     invariant_.Collect(func->body_, /*include_constant_trip_indices=*/true, program_);
     config_invariant_.SeedBoundaryDimensionSymbols(func);
     config_invariant_.Collect(func->body_, /*include_constant_trip_indices=*/true, program_);
+    // Boundary tensor dimension symbols (folded from `tensor.dim(param, axis)`)
+    // are replay-invariant and reconstructible at any call site via
+    // `tensor.dim(actual_param, axis)`. Seeding them as local invariants lets
+    // hoisted scalars and allocations reference them without introducing extra
+    // boundary parameters; unused symbols are pruned in BuildPlan.
+    auto dim_op = OpRegistry::GetInstance().GetOp("tensor.dim");
+    for (const auto& binding : graph_replay::CollectBoundaryDimensionBindings(func)) {
+      if (scalar_params_.count(binding.symbol.get()) != 0) continue;
+      if (local_invariant_vars_.insert(binding.symbol.get()).second) {
+        auto index = std::make_shared<ConstInt>(static_cast<int64_t>(binding.axis), DataType::INDEX,
+                                                binding.symbol->span_);
+        auto dim = std::make_shared<Call>(dim_op, std::vector<ExprPtr>{binding.tensor, index},
+                                          binding.symbol->GetType(), binding.symbol->span_);
+        definition_index_[binding.symbol.get()] = next_definition_++;
+        local_invariants_.emplace_back(binding.symbol, std::move(dim));
+      }
+    }
   }
 
   /// Body variables bound to a derivable expression, in definition order.
@@ -434,7 +452,7 @@ class DerivedScalarCollector : public IRVisitor {
       // can rebuild them when a downstream hoisted expression references them.
       if (invariant_.IsInvariant(op->value_) &&
           ContainsCallOrLocalInvariant(op->value_, local_invariant_vars_)) {
-        if (!in_conditional_ && loop_depth_ == 0) {
+        if (loop_depth_ == 0 && (!in_conditional_ || !MayTrapWhenSpeculated(op->value_))) {
           local_invariant_vars_.insert(var.get());
           definition_index_[var.get()] = next_definition_++;
           local_invariants_.emplace_back(var, op->value_);
@@ -1430,6 +1448,70 @@ class LaunchSpecChecker : public IRVisitor {
     return program_->GetFunction(gvar->name_);
   }
 
+  [[nodiscard]] bool IsProvablyPositiveDivisor(const ExprPtr& expr,
+                                               std::unordered_set<const Var*>& active) const {
+    if (!expr) return false;
+    if (auto ci = As<ConstInt>(expr)) return ci->value_ > 0;
+    if (auto call = As<Call>(expr); graph_replay::IsResourceCountQuery(call)) return true;
+    if (auto max_e = As<Max>(expr)) {
+      return IsProvablyPositiveDivisor(max_e->left_, active) ||
+             IsProvablyPositiveDivisor(max_e->right_, active);
+    }
+    if (auto min_e = As<Min>(expr)) {
+      return IsProvablyPositiveDivisor(min_e->left_, active) &&
+             IsProvablyPositiveDivisor(min_e->right_, active);
+    }
+    if (auto cast = As<Cast>(expr)) return IsProvablyPositiveDivisor(cast->operand_, active);
+    if (auto var = AsVarLike(expr)) {
+      auto it = definitions_.find(var.get());
+      if (it == definitions_.end() || !active.insert(var.get()).second) return false;
+      bool any = false;
+      bool all_pos = true;
+      for (const auto& src : it->second) {
+        if (!src) continue;
+        any = true;
+        if (!IsProvablyPositiveDivisor(src, active)) {
+          all_pos = false;
+          break;
+        }
+      }
+      active.erase(var.get());
+      return any && all_pos;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool IsRenderableConfigWidthSource(const ExprPtr& expr) const {
+    if (graph_replay::IsRenderableGraphCoreNum(expr)) return true;
+    if (!expr) return false;
+    const auto scalar = As<ScalarType>(expr->GetType());
+    if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
+    switch (expr->GetKind()) {
+      case ObjectKind::Add:
+      case ObjectKind::Sub:
+      case ObjectKind::Mul:
+      case ObjectKind::Min:
+      case ObjectKind::Max: {
+        auto binary = As<BinaryExpr>(expr);
+        return IsRenderableConfigWidthSource(binary->left_) && IsRenderableConfigWidthSource(binary->right_);
+      }
+      case ObjectKind::FloorDiv:
+      case ObjectKind::FloorMod: {
+        auto binary = As<BinaryExpr>(expr);
+        std::unordered_set<const Var*> active;
+        if (IsProvablyPositiveDivisor(binary->right_, active)) {
+          return IsRenderableConfigWidthSource(binary->left_);
+        }
+        return false;
+      }
+      case ObjectKind::Neg:
+      case ObjectKind::Cast:
+        return IsRenderableConfigWidthSource(As<UnaryExpr>(expr)->operand_);
+      default:
+        return false;
+    }
+  }
+
   // Follow each source SSA binding at most once, even when a launch or two
   // different widths reuse the same constant.
   void RecordWidthLocals(const ExprPtr& width, const Span& span, bool check_config_width = false) {
@@ -1439,19 +1521,20 @@ class LaunchSpecChecker : public IRVisitor {
     while (!pending.empty()) {
       const auto* var = pending.back();
       pending.pop_back();
+      if (!As<ScalarType>(var->GetType())) continue;
       auto definition = definitions_.find(var);
       if (definition == definitions_.end() || !width_locals_->insert(var).second) continue;
       for (const auto& source : definition->second) {
         if (!source) continue;
-        if (check_config_width && !graph_replay::IsRenderableGraphCoreNum(source)) {
+        if (check_config_width && !IsRenderableConfigWidthSource(source)) {
           // Step A can replace an SSA assignment or a scalar If result with a
           // parameter. Validate both branches before that hides their arithmetic.
           auto closed = resource_counts_.Resolve(source, func_, nullptr);
           CHECK_SPAN(graph_replay::GetSafeWidthRange(closed).has_value(), span)
               << "Graph function '" << func_->name_
               << "' launches a task whose core_num uses unsupported "
-                 "GraphConfig-keyable arithmetic in a local binding. Pass a precomputed integer width to "
-                 "the Graph.";
+                 "GraphConfig-keyable arithmetic in a local binding ("
+              << pypto::ir::PythonPrint(source) << "). Pass a precomputed integer width to the Graph.";
         }
         var_collectors::VarDefUseCollector inputs;
         inputs.VisitExpr(source);

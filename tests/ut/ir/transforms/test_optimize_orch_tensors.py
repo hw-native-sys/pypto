@@ -2085,6 +2085,84 @@ class Program:
             )
             ir.assert_structural_equal(passes.optimize_orch_tensors()(before), expected)
 
+    @pytest.mark.parametrize("operation", ["reshape", "view"])
+    @pytest.mark.parametrize("source", ["pool", "rank_slice", "both"])
+    def test_graph_flattens_packed_dynamic_inputs(self, operation, source):
+        dispatch = {
+            "pool": "self.dispatch(pool)",
+            "rank_slice": "self.dispatch(table[rank])",
+            "both": "self.dispatch(pool)\n        self.dispatch(table[rank])",
+        }[source]
+        program = pl.parse_program(f"""
+Rows = pl.dynamic("Rows")
+Width = pl.dynamic("Width")
+Batch = pl.dynamic("Batch")
+TableWidth = pl.dynamic("TableWidth")
+Count = pl.dynamic("Count")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[Count], pl.INT32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def dispatch(self, x: pl.Tensor[[Rows, Width], pl.INT32]):
+        flat = pl.tensor.{operation}(x, [Rows * Width])
+        self.kernel(flat)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, table: pl.Tensor[[2, Batch, TableWidth], pl.INT32], rank: pl.Scalar[pl.INDEX],
+             tokens: pl.Scalar[pl.INDEX], capacity: pl.Scalar[pl.INDEX]):
+        pool = pl.tensor.create([tokens, capacity], dtype=pl.INT32)
+        {dispatch}
+""")
+        after = passes.optimize_orch_tensors()(program)
+        if source == "pool":
+            ir.assert_structural_equal(after, program)
+        else:
+            # The slab inherits its parent's storage. After flattening, the
+            # AIV sees unit stride regardless of the original matrix width.
+            tensor = after.get_function("kernel").params[0].type
+            assert [stride.value for stride in tensor.tensor_view.stride] == [1]
+
+    @pytest.mark.parametrize("path", ["second_call", "branch", "loop_backedge"])
+    def test_graph_reshape_rejects_nonpacked_reaching_input(self, path):
+        dispatch = {
+            "second_call": "self.dispatch(packed)\n        self.dispatch(crop)",
+            "branch": """if choose:
+            selected = pl.yield_(packed)
+        else:
+            selected = pl.yield_(crop)
+        self.dispatch(selected)""",
+            "loop_backedge": """for _, (carried,) in pl.range(2, init_values=(packed,)):
+            self.dispatch(carried)
+            result = pl.yield_(crop)""",
+        }[path]
+        program = pl.parse_program(f"""
+Width = pl.dynamic("Width")
+Cap = pl.dynamic("Cap")
+Count = pl.dynamic("Count")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[Count], pl.INT32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def dispatch(self, x: pl.Tensor[[8, Width], pl.INT32]):
+        self.kernel(pl.tensor.reshape(x, [8 * Width]))
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, packed: pl.Tensor[[8, Cap], pl.INT32], parent: pl.Tensor[[8, Cap + 8], pl.INT32],
+             choose: pl.Scalar[pl.BOOL]):
+        crop = pl.tensor.slice(parent, [8, Cap], [0, 0])
+        {dispatch}
+""")
+        with pytest.raises(
+            ValueError, match="tensor.reshape requires packed ND storage on every reaching path"
+        ):
+            passes.optimize_orch_tensors()(program)
+
     @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
     @pytest.mark.parametrize("conflict", [False, True])
     def test_graph_parameter_stride_consensus(self, submit, conflict):

@@ -1825,7 +1825,7 @@ def test_graph_calendar_hash_inline_helper(tmp_path, monkeypatch):
         entry,
     )
     assert [name for name, _ in dispatches] == ["outer", "conditional", "layer", "layer"], entry
-    bucket_vars = set(re.findall(r"int64_t (\w+) = \(n / 128\);", entry))
+    bucket_vars = set(re.findall(r"int64_t (\w+) = .*?\(n / 128\).*?;", entry))
     assert all(value in bucket_vars for _, value in dispatches), entry
 
 
