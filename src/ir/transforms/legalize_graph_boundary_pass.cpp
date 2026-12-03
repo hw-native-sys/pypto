@@ -748,17 +748,8 @@ class DerivedScalarCollector : public IRVisitor {
     return it == tensor_root_.end() ? nullptr : it->second;
   }
 
-  /// True when `expr` can be recomputed at a call site.
-  ///
-  /// That holds when it contains no call — a call could read a task output, a
-  /// tensor, or runtime state, none of which the caller can reproduce — and
-  /// every variable it names is a scalar parameter or an already-derived
-  /// scalar, which the caller does supply.
-  ///
-  /// Implemented as a generic walk rather than a hand-written recursion over
-  /// node kinds: an operand is often a list or tuple (a slice's shape and offset
-  /// vectors, for instance), and enumerating every container kind would silently
-  /// treat the ones it missed as non-derivable.
+  /// A boundary dimension read is reproducible if its tensor is available at
+  /// the caller. In-place views stay inside the Graph.
   [[nodiscard]] bool IsCallSiteBoundaryDimRead(const CallPtr& op) const {
     if (!config_invariant_.IsBoundaryDimRead(op)) return false;
     auto source = AsVarLike(op->args_[0]);
@@ -790,6 +781,14 @@ class DerivedScalarCollector : public IRVisitor {
     return finder.found;
   }
 
+  /// True when `expr` can be recomputed at a call site.
+  ///
+  /// The caller can query run-local resource counts and read dimensions of
+  /// tensors available at the boundary. Other calls and submits are rejected.
+  /// Scalar references must have an available or planned caller binding.
+  ///
+  /// The visitor also checks operands in containers such as slice shapes and
+  /// offsets, which are represented as tuples.
   [[nodiscard]] bool IsDerivable(const ExprPtr& expr,
                                  const std::unordered_set<const Var*>& extra_locals = {}) const {
     if (!expr) return false;
