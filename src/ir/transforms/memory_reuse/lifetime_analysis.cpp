@@ -15,7 +15,6 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -102,6 +101,14 @@ class LifetimeAnalyzer : public IRVisitor {
     // Phase 1: Walk IR tree
     if (func_body) {
       VisitStmt(func_body);
+    }
+
+    // A phi's last read, including reads through loop carries, keeps each
+    // possible branch-local buffer live. Expand the sources once per phi.
+    for (const auto& [phi, sources] : phi_local_sources_) {
+      const auto last_use = var_raw_last_use_.find(phi);
+      if (last_use == var_raw_last_use_.end()) continue;
+      for (const auto& source : sources) RecordRawUse(source, last_use->second);
     }
 
     // Keep Scaling live through function completion for asynchronous TPUSH control reads.
@@ -239,45 +246,50 @@ class LifetimeAnalyzer : public IRVisitor {
       const auto& rv = op->return_vars_[i];
       auto tile_type = As<TileType>(rv->GetType());
       if (!tile_type || !tile_type->memref_.has_value()) continue;
+      auto yield_carrier = [&](const ControlFlowBodyPtr& yield) -> VarPtr {
+        if (!yield || i >= yield->yield_values_.size()) return nullptr;
+        return ResolveStorageCarrier(AsVarLike(yield->yield_values_[i]));
+      };
+      auto then_carrier = yield_carrier(then_yield);
+      auto else_carrier = yield_carrier(else_yield);
+      if (then_carrier && then_carrier == else_carrier) {
+        // Both arms forward existing storage. Preserve that owner without
+        // granting the outside value a branch-local sharing exemption.
+        storage_carriers_[rv] = then_carrier;
+        continue;
+      }
       int family_id = next_family_id_++;
       std::vector<VarPtr> local_sources;
-      std::set<const Var*> seen_phi;
       // Flatten a nested-if phi source down to its terminal tracked tiles, and
       // tag THOSE with this (outer) slot's family id -- otherwise the terminals
       // only carry the inner slot's id and `overlap_blocks_sharing` (which sees
       // terminal vars, not the untracked phi wrapper) would reject safe nested
       // mutually-exclusive sharing.
-      std::function<void(const VarPtr&, int, int)> add_source_var = [&](const VarPtr& src, int start,
-                                                                        int end) {
-        auto pit = phi_local_sources_.find(src.get());
-        if (pit != phi_local_sources_.end()) {
-          if (!seen_phi.insert(src.get()).second) return;
-          for (const auto& nested : pit->second) add_source_var(nested, start, end);
-          return;
+      auto add_source = [&](const VarPtr& carrier, int start, int end) {
+        if (!carrier) return;
+        auto add_local = [&](const VarPtr& source) {
+          if (!branch_local(source, start, end)) return;
+          if (var_family_ids_[source.get()].insert(family_id).second) local_sources.push_back(source);
+        };
+        auto phi = phi_local_sources_.find(carrier);
+        if (phi == phi_local_sources_.end()) {
+          add_local(carrier);
+        } else {
+          for (const auto& source : phi->second) add_local(source);
         }
-        if (!branch_local(src, start, end)) return;
-        local_sources.push_back(src);
-        var_family_ids_[src.get()].insert(family_id);
       };
-      auto add_source = [&](const ExprPtr& val, int start, int end) {
-        if (auto src = AsVarLike(val)) add_source_var(src, start, end);
-      };
-      if (then_yield && i < then_yield->yield_values_.size()) {
-        add_source(then_yield->yield_values_[i], then_start, then_end);
-      }
-      if (else_yield && i < else_yield->yield_values_.size()) {
-        add_source(else_yield->yield_values_[i], else_start, else_end);
-      }
+      add_source(then_carrier, then_start, then_end);
+      add_source(else_carrier, else_start, else_end);
       if (!local_sources.empty()) {
         var_family_ids_[rv.get()].insert(family_id);
-        phi_local_sources_[rv.get()] = std::move(local_sources);
+        phi_local_sources_[rv] = std::move(local_sources);
       }
     }
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
-    ProcessLoopBody(op->iter_args_, op->body_);
-    RegisterReturnVars(op->iter_args_, op->return_vars_);
+    const auto while_loop = As<WhileStmt>(op);
+    ProcessLoopBody(op->iter_args_, op->return_vars_, op->body_, while_loop ? while_loop->condition_ : nullptr);
   }
 
  private:
@@ -297,19 +309,20 @@ class LifetimeAnalyzer : public IRVisitor {
   std::map<VarPtr, int> var_raw_last_use_;  // Raw last use (without loop extension)
   std::map<VarPtr, StmtPtr> var_def_stmt_;
 
-  // Maps ForStmt/WhileStmt return_vars directly to their tracked buffer owners.
-  // YieldFixup will place return_vars into initValue's MemRef buffer,
-  // so any post-loop use of a return_var must extend the initValue's lifetime.
-  std::map<VarPtr, VarPtr> return_var_to_init_var_;
+  // An IterArg and its loop return share the initializer's storage, including
+  // on zero-trip loops. An if with identical arm carriers likewise forwards
+  // storage. Resolve these bindings at registration so a use reaches its
+  // tracked tile or divergent phi in one lookup.
+  std::map<VarPtr, VarPtr> storage_carriers_;
 
   // Per-slot phi families: var -> set of family ids (see VisitStmt_(IfStmtPtr)).
   std::map<const Var*, std::set<int>> var_family_ids_;
   int next_family_id_ = 0;
   std::vector<int> branch_deltas_;
 
-  // scf.if phi return_var -> its branch-local yield-sources, so RecordRawUse can
-  // redirect phi reads onto the tiles that actually hold the value.
-  std::map<const Var*, std::vector<VarPtr>> phi_local_sources_;
+  // scf.if phi return_var -> terminal tracked tiles from its branch-local
+  // yields. Phi and carry bindings themselves have no allocation interval.
+  std::map<VarPtr, std::vector<VarPtr>> phi_local_sources_;
 
   void CollectUsesFromExpr(const ExprPtr& expr, int use_order) {
     if (!expr) return;
@@ -327,81 +340,37 @@ class LifetimeAnalyzer : public IRVisitor {
     }
   }
 
-  void ProcessLoopBody(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body) {
-    for (const auto& iter_arg : iter_args) {
+  void ProcessLoopBody(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
+                       const ControlFlowBodyPtr& body, const ExprPtr& condition = nullptr) {
+    for (size_t i = 0; i < iter_args.size(); ++i) {
+      const auto& iter_arg = iter_args[i];
       if (iter_arg->initValue_) {
         CollectUsesFromExpr(iter_arg->initValue_, current_order_);
       }
+      if (!As<TileType>(iter_arg->GetType())) continue;
+      auto carrier = ResolveStorageCarrier(AsVarLike(iter_arg->initValue_));
+      if (!carrier || (var_def_order_.count(carrier) == 0 && phi_local_sources_.count(carrier) == 0)) {
+        continue;
+      }
+      storage_carriers_[iter_arg] = carrier;
+      if (i < return_vars.size()) storage_carriers_[return_vars[i]] = carrier;
     }
     int loop_start = current_order_;
+    // A while condition observes the carry at the loop header on each trip.
+    CollectUsesFromExpr(condition, loop_start);
     VisitControlFlowBody(body);
     int loop_end = current_order_ - 1;
     loop_scopes_.push_back({loop_start, loop_end});
   }
 
-  /// Resolve a loop carry's init to the variable that actually owns the buffer.
-  ///
-  /// A nested loop can start from an enclosing IterArg, and a sequential loop
-  /// can start from a previous loop's return_var. Both are aliases deliberately
-  /// absent from `ordered_defs_` / `var_def_order_`, so later reads must extend
-  /// the lifetime of the tracked tile that actually owns their shared buffer.
-  ///
-  /// RegisterReturnVars records the resolved owner only when it has a tracked
-  /// definition; untracked values cannot contribute a lifetime.
-  [[nodiscard]] VarPtr ResolveCarryInitCarrier(const ExprPtr& init_value) const {
-    auto var = AsVarLike(init_value);
-    // An init is always defined before its own loop, so the chain is acyclic in
-    // well-formed IR; the visited set bounds it anyway rather than hanging.
-    std::set<const Var*> seen;
-    while (var) {
-      // Earlier returns already map directly to tracked owners. Keep that
-      // canonical form rather than walking the whole sequential loop chain.
-      auto return_it = return_var_to_init_var_.find(var);
-      if (return_it != return_var_to_init_var_.end()) return return_it->second;
-      auto iter_arg = As<IterArg>(var);
-      if (!iter_arg) return var;
-      if (!seen.insert(var.get()).second) return nullptr;
-      var = AsVarLike(iter_arg->initValue_);
-    }
-    return nullptr;
-  }
-
-  void RegisterReturnVars(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars) {
-    size_t count = std::min(return_vars.size(), iter_args.size());
-    for (size_t i = 0; i < count; ++i) {
-      const auto& rv = return_vars[i];
-      if (!As<TileType>(rv->GetType())) continue;
-
-      // Map return_var -> the init's buffer carrier so that post-loop uses of the
-      // return_var extend that carrier's lifetime (not the return_var's).
-      // We do NOT register return_vars in ordered_defs_ -- they must not
-      // participate in sharing group computation, which would inflate
-      // group lifetimes and block unrelated reuse opportunities.
-      auto init_var = ResolveCarryInitCarrier(iter_args[i]->initValue_);
-      if (init_var && var_def_order_.count(init_var)) {
-        return_var_to_init_var_[rv] = init_var;
-      }
-    }
+  [[nodiscard]] VarPtr ResolveStorageCarrier(const VarPtr& var) const {
+    auto carrier = storage_carriers_.find(var);
+    return carrier == storage_carriers_.end() ? var : carrier->second;
   }
 
   void RecordRawUse(const VarPtr& var, int use_order) {
-    // If var is an scf.if phi return_var, redirect the use to its branch-local
-    // yield-sources (the tiles holding the value), keeping their buffers live to
-    // the phi's last read.  Sources may themselves be phis (chained scf.if), so
-    // recurse.
-    auto pit = phi_local_sources_.find(var.get());
-    if (pit != phi_local_sources_.end()) {
-      for (const auto& src : pit->second) RecordRawUse(src, use_order);
-      return;
-    }
-
-    // If var is a loop return_var, redirect the use to its initValue var.
-    // YieldFixup will alias the return_var to the initValue's MemRef,
-    // so keeping the initValue live prevents premature buffer reuse.
-    auto it = return_var_to_init_var_.find(var);
-    const VarPtr& target = (it != return_var_to_init_var_.end()) ? it->second : var;
-
-    if (!var_def_order_.count(target)) {
+    auto target = ResolveStorageCarrier(var);
+    if (var_def_order_.count(target) == 0 && phi_local_sources_.count(target) == 0) {
       return;
     }
     // operator[] default-inserts 0 for missing keys; use_order is always >= 0.

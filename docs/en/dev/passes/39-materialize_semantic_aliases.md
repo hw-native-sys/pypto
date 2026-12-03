@@ -299,6 +299,17 @@ physical address for ptoas `PlanMemory`. See
   behavior of the former single `MemoryReuse` pass.
 - `DSA_RP` and `PTOAS` both skip opportunistic MemRef coalescing here; neither
   may undo a must-alias relation established by this pass.
+- On the functional `DSA_RP` path, a Vec `tile.mgather` immediately before a
+  single-result else yield can write directly to the branch result. This avoids
+  keeping a second full tile live for the generated `tile.move`. The gather's
+  fresh output must have no other uses or aliases, and both arms and the result
+  must agree on the full static tile descriptor. The destination must be
+  disjoint from the gather inputs, with its other handles defined in the then
+  arm. Explicit storage bindings and manual pipe synchronization keep the copy.
+  A compiler-owned result initially inherits the then arm's window. If the
+  then value is read independently after the join, the result uses separate
+  storage. A private compatible gather allocation can serve as the result,
+  with a copy in the then arm.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window
   (allocation, offset, size, slot count, and slot index), and both yields and the
   result have the same known memory space, the merged result retains that window

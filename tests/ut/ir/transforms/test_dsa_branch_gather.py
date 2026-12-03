@@ -1,0 +1,202 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Direct gather placement at a DSA-RP branch join."""
+
+import pypto.language as pl
+import pytest
+from pypto import ir, passes
+
+_MGATHER = ir.get_op("tile.mgather").name
+_MOVE = ir.get_op("tile.move").name
+_STORE = ir.get_op("tile.store").name
+
+
+def _main_loop(program: ir.Program) -> ir.ForStmt:
+    function = next(iter(program.functions.values()))
+    return next(stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
+
+
+def _gather_branch(program: ir.Program) -> tuple[ir.IfStmt, list[str], ir.MemRef]:
+    loop = _main_loop(program)
+    branch = next(stmt for stmt in loop.body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    assert branch.else_body is not None
+    operations = [
+        (stmt.var, stmt.value.op.name)
+        for stmt in branch.else_body.stmts.stmts
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
+    ]
+    gather = next(var for var, name in operations if name == _MGATHER)
+    return branch, [name for _, name in operations], _memref(gather)
+
+
+def _memref(var: ir.Expr) -> ir.MemRef:
+    assert isinstance(var.type, ir.TileType) and var.type.memref is not None
+    return var.type.memref
+
+
+def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_gather: bool) -> None:
+    branch, else_ops, gather = _gather_branch(program)
+    assert else_ops.count(_MOVE) == (0 if reuse_gather else 1)
+    assert branch.else_body is not None
+    joined = _memref(branch.return_vars[0])
+    for arm in (branch.then_body, branch.else_body):
+        assert len(arm.yield_values) == 1
+        assert ir.MemRef.same_allocation(_memref(arm.yield_values[0]), joined)
+    assert ir.MemRef.same_allocation(gather, joined) == reuse_gather
+
+    # The then arm copies the original tile into the join. The store of that
+    # original tile after the join must still read the same independent window.
+    then_move = branch.then_body.stmts.stmts[-1]
+    assert isinstance(then_move, ir.AssignStmt) and isinstance(then_move.value, ir.Call)
+    assert then_move.value.op.name == _MOVE
+    old = _memref(then_move.value.args[0])
+    stores = [
+        stmt.value
+        for stmt in _main_loop(program).body.stmts.stmts
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(stores) == 2
+    assert ir.MemRef.same_allocation(_memref(stores[0].args[0]), joined)
+    assert ir.MemRef.same_allocation(_memref(stores[1].args[0]), old)
+    assert not ir.MemRef.same_allocation(old, joined)
+    if allocated:
+        old_start = old.byte_offset_
+        joined_start = joined.byte_offset_
+        assert isinstance(old_start, ir.ConstInt) and isinstance(joined_start, ir.ConstInt)
+        assert (
+            old_start.value + old.size_ <= joined_start.value
+            or joined_start.value + joined.size_ <= old_start.value
+        )
+
+
+def test_gather_writes_into_branch_result(pass_verification_instruments, ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            table: pl.Tensor[[128, 1024], pl.BF16],
+            indices: pl.Tensor[[1, 64], pl.INT32],
+            flag: pl.Scalar[pl.INDEX],
+            out: pl.Out[pl.Tensor[[64, 1024], pl.BF16]],
+        ) -> pl.Tensor[[64, 1024], pl.BF16]:
+            for i in pl.range(2):
+                if flag > i:
+                    loaded = pl.load(table, [0, 0], [64, 1024], target_memory=pl.Mem.Vec)
+                    if flag > i + 1:
+                        selected = pl.yield_(loaded)
+                    else:
+                        selected = pl.yield_(loaded)
+                    result = pl.yield_(selected)
+                else:
+                    index_tile = pl.load(indices, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+                    gathered = pl.tile.mgather(table, index_tile, coalesce="row", gather_oob="zero")
+                    result = pl.yield_(gathered)
+                _out = pl.store(result, [0, 0], out)
+            return out
+
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False
+    ):
+        initialized = passes.init_mem_ref()(Before)
+        _, _, original = _gather_branch(initialized)
+        materialized = passes.materialize_semantic_aliases()(initialized)
+        # A move would require two 128 KiB Vec allocations at once. The gather
+        # instead writes the nested then arm's window for the post-if store.
+        allocated = passes.allocate_memory_addr()(materialized)
+        branch, ops, gather = _gather_branch(materialized)
+        assert _MOVE not in ops
+        assert not ir.MemRef.same_allocation(original, gather)
+        assert ir.MemRef.same_allocation(gather, _memref(branch.return_vars[0]))
+        branch, _, gather = _gather_branch(allocated)
+        assert ir.structural_equal(gather.byte_offset_, _memref(branch.return_vars[0]).byte_offset_)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pinned_source",
+        "pinned_target",
+        "source_used",
+        "independent_target",
+        "independent_target_and_source_used",
+        "independent_target_and_index_target",
+        "index_target",
+    ],
+)
+def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_backend):
+    # Using elem coalescing makes the output and index types identical. In
+    # index_target the output must still be disjoint from the read index tile.
+    lines = [
+        "@pl.program",
+        "class Before:",
+        "    @pl.function(type=pl.FunctionType.InCore)",
+        "    def main(self, table: pl.Tensor[[8, 8], pl.INT32],",
+        "             flag: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[3, 8], pl.INT32]])"
+        " -> pl.Tensor[[3, 8], pl.INT32]:",
+        "        for i in pl.range(2):",
+    ]
+    independent_target = case.startswith("independent_target")
+    target_is_index = case.endswith("index_target")
+    if independent_target or target_is_index:
+        lines.append("            target = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)")
+    lines.append("            if flag > i:")
+    if not independent_target and not target_is_index:
+        target_lhs = (
+            'target: pl.Tile[[1, 8], pl.INT32, pl.MemRef("target_scratch"), pl.Mem.Vec]'
+            if case == "pinned_target"
+            else "target"
+        )
+        lines.append(
+            f"                {target_lhs} = pl.load(table, [1, 0], [1, 8], target_memory=pl.Mem.Vec)"
+        )
+    lines += ["                result = pl.yield_(target)", "            else:"]
+    if not target_is_index:
+        lines.append("                index_tile = pl.load(table, [2, 0], [1, 8], target_memory=pl.Mem.Vec)")
+    index = "target" if target_is_index else "index_tile"
+    lhs = 'gathered: pl.Tile[[1, 8], pl.INT32, pl.MemRef("scratch"), pl.Mem.Vec]'
+    lines.append(
+        f"                {lhs if case == 'pinned_source' else 'gathered'}"
+        f' = pl.tile.mgather(table, {index}, coalesce="elem")'
+    )
+    if case.endswith("source_used"):
+        lines.append("                _observed = pl.store(gathered, [1, 0], out)")
+    lines += [
+        "                result = pl.yield_(gathered)",
+        "            _out = pl.store(result, [0, 0], out)",
+    ]
+    if independent_target:
+        lines.append("            _old = pl.store(target, [2, 0], out)")
+    lines.append("        return out")
+    before = pl.parse_program("\n".join(lines))
+
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False
+    ):
+        materialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
+        if independent_target:
+            reuse_gather = not case.endswith("source_used")
+            _assert_independent_target(materialized, allocated=False, reuse_gather=reuse_gather)
+            allocated = passes.allocate_memory_addr()(materialized)
+            _assert_independent_target(allocated, allocated=True, reuse_gather=reuse_gather)
+            return
+    branch, ops, gather = _gather_branch(materialized)
+    # The fallback keeps the existing DSA-RP reconciliation. This test checks
+    # only the gather fold's eligibility.
+    assert ops.count(_MOVE) == 1
+    assert not ir.MemRef.same_allocation(gather, _memref(branch.return_vars[0]))
+    if case == "pinned_target":
+        assert _memref(branch.return_vars[0]).base_.name_hint == "target_scratch"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

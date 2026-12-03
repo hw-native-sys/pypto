@@ -45,12 +45,14 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
 #include "src/ir/transforms/memory_reuse/storage.h"
@@ -551,6 +553,215 @@ class DefMapVisitor : public IRVisitor {
   std::vector<LoopStmtPtr> loop_stack_;
   std::vector<ControlFlowStmtPtr> binding_stack_;
   size_t next_order_ = 0;
+};
+
+struct GatherJoin {
+  IfStmtPtr branch;
+  VarPtr then_value;
+  VarPtr gather;
+};
+
+std::optional<GatherJoin> FindGatherJoin(const VarDef& definition, const std::map<VarPtr, VarDef>& defs) {
+  if (definition.kind != VarDef::kIfReturn) return std::nullopt;
+  const auto branch = As<IfStmt>(definition.control_stmt);
+  if (branch->return_vars_.size() != 1 || !branch->HasElse()) return std::nullopt;
+  const auto& then_values = branch->then_body_->yield_values_;
+  const auto& else_values = branch->else_body_->yield_values_;
+  if (then_values.size() != 1 || else_values.size() != 1) {
+    return std::nullopt;
+  }
+  const auto then_value = AsVarLike(then_values.front());
+  const auto gather = AsVarLike(else_values.front());
+  const auto producer = defs.find(gather);
+  if (!then_value || producer == defs.end() || producer->second.kind != VarDef::kAssign ||
+      !IsOp(transform_utils::GetCallFromStmt(producer->second.assign_stmt), "tile.mgather")) {
+    return std::nullopt;
+  }
+  return GatherJoin{branch, then_value, gather};
+}
+
+class BranchGatherStorageIndex : public DefMapVisitor {
+ public:
+  void Build(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+    Run(body);
+    IndexStorage(body, parameters);
+  }
+
+  void IndexStorage(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+    alloc_sizes = memref_collectors::CollectAllocSizes(body);
+    std::set<VarPtr> handles;
+    for (const auto& parameter : parameters) handles.insert(parameter);
+    for (const auto& [var, def] : defs) handles.insert(var);
+    for (const auto& [stmt, vars] : reads) {
+      for (const auto& var : vars) {
+        handles.insert(var);
+        ++use_counts[var.get()];
+      }
+    }
+    for (const auto& var : handles) {
+      const auto memory = GetTypeMemRef(var->GetType()).value_or(nullptr);
+      if (!memory) continue;
+      const auto def = defs.find(var);
+      // Parameters and handles with unknown definitions have no branch locality.
+      const auto order = def == defs.end() ? std::numeric_limits<size_t>::max() : def->second.order;
+      definitions_by_base[memory->base_.get()].push_back(order);
+    }
+    for (auto& [base, definitions] : definitions_by_base) {
+      std::sort(definitions.begin(), definitions.end());
+    }
+  }
+
+  bool uses_manual_sync = false;
+  std::map<const Var*, std::vector<size_t>> definitions_by_base;
+  std::map<const Var*, size_t> use_counts;
+  std::map<const Var*, uint64_t> alloc_sizes;
+  std::set<const Var*> explicit_bases;
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& assign) override {
+    if (auto pinned = GetPinnedAllocBase(assign)) explicit_bases.insert(pinned.get());
+    if (const auto call = As<Call>(assign->value_); call && call->HasAttr(kPipelineMembershipAttr)) {
+      if (const auto memory = GetTypeMemRef(assign->var_->GetType()).value_or(nullptr)) {
+        explicit_bases.insert(memory->base_.get());
+      }
+    }
+    DefMapVisitor::VisitStmt_(assign);
+  }
+
+  void VisitExpr_(const MemRefPtr& memory) override { explicit_bases.insert(memory->base_.get()); }
+
+  void VisitExpr_(const CallPtr& call) override {
+    // Direct placement changes the pipe that writes the branch destination.
+    // Leave functions with authored pipe ordering to their existing copy path.
+    uses_manual_sync |= core_affinity::IsPipeBarrier(call) || IsOp(call, "system.set_flag") ||
+                        IsOp(call, "system.wait_flag") || IsOp(call, "system.get_buf") ||
+                        IsOp(call, "system.rls_buf");
+    DefMapVisitor::VisitExpr_(call);
+  }
+};
+
+bool IsWholeStaticVecTile(const TileTypePtr& tile) {
+  if (!tile || tile->GetMemorySpace() != MemorySpace::Vec || tile->shape_.size() != 2) return false;
+  const auto memory = GetDefinedMemRef(tile);
+  if (memory->slot_count_ != 1 || memory->slot_index_ ||
+      transform_utils::EvalConstInt(memory->byte_offset_) != 0 ||
+      utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, nullptr) != memory->size_) {
+    return false;
+  }
+  const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  if (!view.stride.empty() || (view.start_offset && transform_utils::EvalConstInt(view.start_offset) != 0) ||
+      view.valid_shape.size() != tile->shape_.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < tile->shape_.size(); ++i) {
+    const auto dim = As<ConstInt>(tile->shape_[i]);
+    const auto valid = As<ConstInt>(view.valid_shape[i]);
+    if (!dim || dim->value_ <= 0 || !valid || valid->value_ != dim->value_) return false;
+  }
+  return true;
+}
+
+bool HaveSameTileDescriptor(const TileTypePtr& a, const TileTypePtr& b) {
+  return a->dtype_ == b->dtype_ &&
+         tile_view_semantics::GetEffectiveTileView(*a) == tile_view_semantics::GetEffectiveTileView(*b);
+}
+
+class FoldBranchGatherMoves : public IRMutator {
+ public:
+  FoldBranchGatherMoves(const std::set<StmtPtr>& moves, const BranchGatherStorageIndex& index)
+      : moves_(moves), index_(index) {}
+
+  StmtPtr VisitStmt_(const IfStmtPtr& branch) override {
+    const auto result = As<IfStmt>(IRMutator::VisitStmt_(branch));
+    if (result->return_vars_.size() != 1 || !result->HasElse()) return result;
+    const auto& body = result->else_body_;
+    const auto& stmts = body->stmts_->stmts_;
+    if (stmts.size() < 2 || !moves_.count(stmts.back())) return result;
+    const auto move = As<AssignStmt>(stmts.back());
+    const auto gather = As<AssignStmt>(stmts[stmts.size() - 2]);
+    const auto call = gather ? As<Call>(gather->value_) : nullptr;
+    if (!IsOp(call, "tile.mgather") || !move || body->yield_values_.size() != 1 ||
+        body->yield_values_.front() != move->var_ || !CanFold(branch, gather, call, move)) {
+      return result;
+    }
+
+    // Keep the branch result and the generated move's destination binding.
+    // The gather retains its operands, attributes and scheduling position.
+    auto statements = stmts;
+    statements.pop_back();
+    statements.back() = std::make_shared<AssignStmt>(move->var_, call, gather->span_);
+    auto rewritten = MutableCopy(result);
+    rewritten->else_body_ = body->WithStmts(std::move(statements));
+    return rewritten;
+  }
+
+ private:
+  bool IsFullStaticVecTile(const TileTypePtr& tile) const {
+    if (!IsWholeStaticVecTile(tile)) return false;
+    const auto memory = GetDefinedMemRef(tile);
+    const auto* base = memory->base_.get();
+    if (memory->is_pinned_ || index_.explicit_bases.count(base) || index_.use_counts.count(base)) {
+      return false;
+    }
+    const auto size = index_.alloc_sizes.find(base);
+    return size != index_.alloc_sizes.end() && size->second == memory->size_;
+  }
+
+  bool CanFold(const IfStmtPtr& branch, const AssignStmtPtr& gather, const CallPtr& call,
+               const AssignStmtPtr& move) const {
+    const auto copy = As<Call>(move->value_);
+    if (!copy || copy->args_.size() != 1 || copy->args_.front() != gather->var_ || call->args_.size() != 2 ||
+        !AsVarLike(call->args_[0]) || !AsVarLike(call->args_[1]) ||
+        call->GetKwarg<MemorySpace>("target_memory", MemorySpace::Vec) != MemorySpace::Vec) {
+      return false;
+    }
+    const auto uses = index_.use_counts.find(gather->var_.get());
+    if (uses == index_.use_counts.end() || uses->second != 1) return false;
+    const auto source = GetTileTypeWithMemRef(gather->var_->GetType());
+    const auto result = GetTileTypeWithMemRef(branch->return_vars_.front()->GetType());
+    const auto destination = GetTileTypeWithMemRef(move->var_->GetType());
+    const auto& then_values = branch->then_body_->yield_values_;
+    const auto other =
+        then_values.size() == 1 ? GetTileTypeWithMemRef(then_values.front()->GetType()) : nullptr;
+    if (!IsFullStaticVecTile(source) || !IsFullStaticVecTile(result) || !IsFullStaticVecTile(destination) ||
+        !IsFullStaticVecTile(other)) {
+      return false;
+    }
+    const auto source_ref = GetDefinedMemRef(source);
+    const auto target = GetDefinedMemRef(destination);
+    if (source_ref->size_ != target->size_ || MemRef::MayAlias(source_ref, target) ||
+        !SamePhysicalWindow(target, GetDefinedMemRef(result)) ||
+        !SamePhysicalWindow(target, GetDefinedMemRef(other))) {
+      return false;
+    }
+    if (!HaveSameTileDescriptor(source, other) || !HaveSameTileDescriptor(source, result) ||
+        !HaveSameTileDescriptor(source, destination)) {
+      return false;
+    }
+
+    // The op requires a destination disjoint from its index storage. Count
+    // references in its attributes as well so hidden dependencies stay intact.
+    const auto& operands = index_.reads.at(gather.get());
+    for (const auto& operand : operands) {
+      const auto memory = GetTypeMemRef(operand->GetType()).value_or(nullptr);
+      if (memory && MemRef::MayAlias(memory, target)) return false;
+    }
+    const auto& source_definitions = index_.definitions_by_base.at(source_ref->base_.get());
+    if (source_definitions.size() != 1) return false;
+
+    // Apart from the move and the resulting phi, each target handle must bind
+    // inside the opposite arm. No independent handle can observe the new pipe
+    // writing the target on the gather path, including on a loop backedge.
+    const auto& definitions = index_.definitions_by_base.at(target->base_.get());
+    const auto* then_statements = branch->then_body_->stmts_.get();
+    const auto first =
+        std::lower_bound(definitions.begin(), definitions.end(), index_.stmt_order.at(then_statements));
+    const auto last = std::upper_bound(first, definitions.end(), index_.stmt_end_order.at(then_statements));
+    return static_cast<size_t>(last - first) + 2 == definitions.size();
+  }
+
+  const std::set<StmtPtr>& moves_;
+  const BranchGatherStorageIndex& index_;
 };
 
 using SelectionComponents = std::map<const Var*, std::vector<VarPtr>>;
@@ -1579,8 +1790,13 @@ class TopDownRetargeter {
   /// Returns the rewrite map (apply via RetypeApplier).  A needed-but-declined
   /// retarget (after the preconditions hold) is a hard error — no legal Acc->Acc
   /// move exists to fall back to.
-  std::map<VarPtr, TypePtr> CoalesceAccumulatorIfPhis(const StmtPtr& func_body) {
+  std::map<VarPtr, TypePtr> CoalesceAccumulatorIfPhis(const StmtPtr& func_body, bool* has_gather_join) {
     BuildAnalysis(func_body);
+    if (has_gather_join) {
+      *has_gather_join = std::any_of(defs_.begin(), defs_.end(), [&](const auto& entry) {
+        return FindGatherJoin(entry.second, defs_).has_value();
+      });
+    }
     VisitIfPhisForAccumulator(func_body);
     return std::move(rewrites_);
   }
@@ -1600,6 +1816,62 @@ class TopDownRetargeter {
     }
     VisitBranchStorage(func_body, allocations);
     return std::move(rewrites_);
+  }
+
+  std::map<const IfStmt*, bool> ProtectObservedGatherTargets(const StmtPtr& body,
+                                                             const std::vector<VarPtr>& parameters) {
+    BranchGatherStorageIndex index;
+    index.Run(body);
+    std::vector<GatherJoin> joins;
+    for (const auto& [result, def] : index.defs) {
+      if (auto join = FindGatherJoin(def, index.defs)) joins.push_back(std::move(*join));
+    }
+    if (joins.empty()) return {};
+    index.IndexStorage(body, parameters);
+    BuildAnalysis(index);
+    std::map<const IfStmt*, bool> protected_joins;
+    for (const auto& [branch, then_value, gather] : joins) {
+      const auto& result = branch->return_vars_.front();
+      const auto then_tile = GetTileTypeWithMemRef(then_value->GetType());
+      const auto gather_tile = GetTileTypeWithMemRef(gather->GetType());
+      const auto result_tile = GetTileTypeWithMemRef(result->GetType());
+      if (!then_tile || !gather_tile || !result_tile || then_tile->GetMemorySpace() != MemorySpace::Vec ||
+          gather_tile->GetMemorySpace() != MemorySpace::Vec ||
+          result_tile->GetMemorySpace() != MemorySpace::Vec) {
+        continue;
+      }
+      const auto then_ref = GetDefinedMemRef(then_tile);
+      const auto gather_ref = GetDefinedMemRef(gather_tile);
+      const auto result_ref = GetDefinedMemRef(result_tile);
+      const auto* result_base = result_ref->base_.get();
+      const auto result_allocation = index.alloc_sizes.find(result_base);
+      const auto& producer = defs_.at(gather);
+      // Only replace the provisional full window inherited from the then arm.
+      // An independently supplied descriptor belongs to its original binding.
+      if (!branch->HasElse() || !SamePhysicalWindow(result_ref, then_ref) ||
+          SamePhysicalWindow(then_ref, gather_ref) ||
+          !IsInside(producer.definition_stmt, branch->else_body_->stmts_) || result_ref->is_pinned_ ||
+          index.explicit_bases.count(result_base) || result_ref->slot_count_ != 1 ||
+          result_ref->slot_index_ || index.use_counts.count(result_base) ||
+          transform_utils::EvalConstInt(result_ref->byte_offset_) != 0 ||
+          result_allocation == index.alloc_sizes.end() || result_allocation->second != result_ref->size_ ||
+          !HasIndependentExternalUseAfterIf(branch, result, then_value)) {
+        continue;
+      }
+      // Do not write through an incoming value observed independently after
+      // the join. Prefer the gather's already-private full allocation.
+      const auto* base = gather_ref->base_.get();
+      const auto alloc = index.alloc_sizes.find(base);
+      const bool reuse = IsWholeStaticVecTile(gather_tile) && IsWholeStaticVecTile(then_tile) &&
+                         IsWholeStaticVecTile(result_tile) &&
+                         HaveSameTileDescriptor(gather_tile, then_tile) &&
+                         HaveSameTileDescriptor(gather_tile, result_tile) && !gather_ref->is_pinned_ &&
+                         !index.explicit_bases.count(base) && !index.use_counts.count(base) &&
+                         index.use_counts.at(gather.get()) == 1 && alloc != index.alloc_sizes.end() &&
+                         alloc->second == gather_ref->size_ && index.definitions_by_base.at(base).size() == 1;
+      protected_joins.emplace(branch.get(), reuse);
+    }
+    return protected_joins;
   }
 
  private:
@@ -1652,17 +1924,21 @@ class TopDownRetargeter {
   uint64_t branch_storage_counter_ = 0;
 
   void BuildAnalysis(const StmtPtr& func_body, bool index_branch_storage = false) {
-    storage_handle_counts_.clear();
-    branch_storage_handle_bases_.clear();
     DefMapVisitor def_v;
     def_v.Run(func_body);
+    BuildAnalysis(def_v, index_branch_storage);
+  }
+
+  void BuildAnalysis(DefMapVisitor& def_v, bool index_branch_storage = false) {
+    storage_handle_counts_.clear();
+    branch_storage_handle_bases_.clear();
     defs_ = std::move(def_v.defs);
     stmt_order_ = std::move(def_v.stmt_order);
     stmt_end_order_ = std::move(def_v.stmt_end_order);
     analysis_root_ = def_v.root;
 
     ReverseBranchOrderVisitor reverse_v;
-    reverse_v.Run(func_body);
+    reverse_v.Run(analysis_root_);
     reverse_stmt_order_ = std::move(reverse_v.stmt_order);
     reverse_stmt_end_order_ = std::move(reverse_v.stmt_end_order);
     BuildAliasFamilies();
@@ -2353,7 +2629,7 @@ class TopDownRetargeter {
       // Otherwise retargeting the sibling seed would clobber the external value
       // on the path where the loop does not execute.
       if (target.reused_input &&
-          HasIndependentExternalUseAfterIf(if_stmt, if_stmt->return_vars_[i], target)) {
+          HasIndependentExternalUseAfterIf(if_stmt, if_stmt->return_vars_[i], target.reused_input)) {
         continue;
       }
 
@@ -2728,8 +3004,8 @@ class TopDownRetargeter {
   /// either in its lexical suffix or on a later enclosing-loop iteration.
   /// Retargeting the fresh branch must not add a write visible to that observer.
   bool HasIndependentExternalUseAfterIf(const IfStmtPtr& if_stmt, const VarPtr& if_return,
-                                        const AccumulatorTarget& target) {
-    if (!target.reused_input) return false;
+                                        const VarPtr& observed_input) {
+    if (!observed_input) return false;
     auto return_def = defs_.find(if_return);
     if (return_def == defs_.end() || return_def->second.kind != VarDef::kIfReturn) return true;
     auto primary_end = stmt_end_order_.find(if_stmt.get());
@@ -2737,7 +3013,7 @@ class TopDownRetargeter {
     if (primary_end == stmt_end_order_.end() || root_end == stmt_end_order_.end()) {
       return true;
     }
-    const auto* alias_root = ResolveAliasRoot(target.reused_input).get();
+    const auto* alias_root = ResolveAliasRoot(observed_input).get();
     auto if_begin = stmt_order_.find(if_stmt.get());
     if (if_begin == stmt_order_.end()) return true;
     auto recurring = recurring_alias_read_index_.find(alias_root);
@@ -3027,9 +3303,9 @@ class RetypeApplier : public IRMutator {
 // Retyping also propagates a retargeted input through its aliasing views.
 StmtPtr RefreshStorageTypes(const StmtPtr& body) { return RetypeApplier({}).VisitStmt(body); }
 
-StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body) {
+StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body, bool* has_gather_join) {
   TopDownRetargeter coalescer;
-  auto rewrites = coalescer.CoalesceAccumulatorIfPhis(body);
+  auto rewrites = coalescer.CoalesceAccumulatorIfPhis(body, has_gather_join);
   if (rewrites.empty()) return body;
   return RetypeApplier(std::move(rewrites)).VisitStmt(body);
 }
@@ -3100,7 +3376,12 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   // before lifetime analysis so nested K-loop branches enter every memory
   // planner as one allocation family. The legacy planner repeats this repair
   // after packing because packing may introduce new carry mismatches.
-  new_body = CoalesceAccumulatorIfPhis(new_body);
+  const bool functional_dsa =
+      (ctx == nullptr || !ctx->GetEnableBufferIR()) && GetFunctionMemoryPlanner(func) == MemoryPlanner::DsaRP;
+  bool has_gather_join = false;
+  // Detect candidates from the existing accumulator analysis. Only their
+  // functions need a fresh observation index after storage selection.
+  new_body = CoalesceAccumulatorIfPhis(new_body, functional_dsa ? &has_gather_join : nullptr);
   // Accumulator-phi retargeting can expose bare SSA aliases or in-place outputs
   // whose types still name the pre-retarget allocation. Those are semantic
   // aliases too, so normalize them before any planner observes lifetimes or
@@ -3160,13 +3441,26 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
     // Retargeted producers no longer use their original allocations. Removing
     // those now is also necessary for PTOAS, which skips MemoryReuse entirely.
     new_body = RemoveUnusedAllocStatements(new_body, memref_collectors::CollectUsedBasePtrs(new_body));
-  } else if (GetFunctionMemoryPlanner(func) == MemoryPlanner::DsaRP) {
+  } else if (functional_dsa) {
     // Identity-copy normalization brackets YieldFixup on both sides; see the
     // matching step in TransformMemoryReuse for why each side is needed.
     new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
 
-    new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/true);
+    DsaBranchGatherPlan gather_plan;
+    if (has_gather_join) {
+      gather_plan.protected_joins = TopDownRetargeter().ProtectObservedGatherTargets(new_body, func->params_);
+    }
+    new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/true,
+                           /*canonical_branch_storage=*/false, &gather_plan);
     new_body = NormalizeIdentityCopyBuffers(new_body);
+    if (!gather_plan.branch_moves.empty()) {
+      // Index final storage bindings after nested fixes and alias reanchoring.
+      BranchGatherStorageIndex index;
+      index.Build(new_body, func->params_);
+      if (!index.uses_manual_sync) {
+        new_body = FoldBranchGatherMoves(gather_plan.branch_moves, index).VisitStmt(new_body);
+      }
+    }
   } else if (GetFunctionMemoryPlanner(func) == MemoryPlanner::PtoAS) {
     new_body = FixupYields(new_body, func->params_, /*fixup_if_stmts=*/false);
   }

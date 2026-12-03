@@ -232,6 +232,14 @@ pipeline-slot 元数据）的变量渲染成同一个 `tile_buf` handle，因此
   `MemoryReuse` pass 的行为。
 - `DSA_RP` 与 `PTOAS` 都跳过这里的机会性 MemRef 合并；二者都不能撤销本 pass
   建立的强制别名关系。
+- 在 functional `DSA_RP` 路径中，若单结果 else 分支在 yield 前直接执行
+  Vec `tile.mgather`，gather 可以直接写入分支结果，从而省去为生成的
+  `tile.move` 同时保留第二个完整 tile。gather 的新输出不得有其他使用或别名，
+  两个分支和合并结果必须具有相同的完整静态 tile 描述。目标必须与 gather 输入
+  不重叠，其他目标句柄须在 then 分支内定义。显式存储绑定和手动流水线同步会保留复制。
+  由编译器管理的结果最初继承 then 分支的窗口。如果 then 分支 yield 的值在合并后仍被
+  独立读取，合并结果使用独立存储。若 gather 拥有兼容的私有分配，则可将其用于合并
+  结果，并在 then 分支执行复制。
 - 在 legacy `PTOAS` 路径中，若两个分支 yield 同一 tile 字节窗口（allocation、
   offset、size、slot 数量及索引相同），且两个 yield 与合并结果具有相同且已确定的
   存储空间（MemorySpace），合并结果保留该窗口，无需复制。语义别名会跟随修正后的

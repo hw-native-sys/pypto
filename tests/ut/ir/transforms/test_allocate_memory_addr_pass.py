@@ -844,6 +844,112 @@ def _tile_memrefs_by_name(program: ir.Program) -> dict[str, ir.MemRef]:
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(
+    ("forward_seed", "read_carry"),
+    [
+        pytest.param(False, True, id="branch_local_live_carry"),
+        pytest.param(True, True, id="forwarded_seed_live_carry"),
+        pytest.param(True, False, id="forwarded_seed_dead_carry"),
+    ],
+)
+def test_allocate_memory_addr_keeps_phi_storage_live_through_loop_chain(planner, forward_seed, read_carry):
+    """A post-loop read keeps the branch result's physical allocation live."""
+    first = "seed" if forward_seed else "then_tile"
+    second = "seed" if forward_seed else "else_tile"
+    seed = "        seed = pl.tile.full([8, 16], dtype=pl.FP32, value=1.0)\n" if forward_seed else ""
+    then_def = (
+        "" if forward_seed else "            then_tile = pl.tile.full([8, 16], dtype=pl.FP32, value=1.0)\n"
+    )
+    else_def = (
+        "" if forward_seed else "            else_tile = pl.tile.full([8, 16], dtype=pl.FP32, value=2.0)\n"
+    )
+    operand = "carried" if read_carry else "scratch"
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(
+        self, trips: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
+    ) -> pl.Tensor[[8, 16], pl.FP32]:
+{seed}        if trips < 2:
+{then_def}            selected = pl.yield_({first})
+        else:
+{else_def}            selected = pl.yield_({second})
+        for _i, (outer,) in pl.range(trips, init_values=(selected,)):
+            for _j, (inner,) in pl.range(trips, init_values=(outer,)):
+                nested = pl.yield_(inner)
+            first_result = pl.yield_(nested)
+        for carry, step in pl.while_(init_values=(first_result, 0)):
+            pl.cond(step < trips)
+            carried, _steps = pl.yield_(carry, step + 1)
+        scratch = pl.tile.full([8, 16], dtype=pl.FP32, value=9.0)
+        result = pl.tile.add({operand}, scratch)
+        return pl.tile.store(result, [0, 0], out)
+""")
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
+        if planner == passes.MemoryPlanner.PYPTO:
+            prepared = passes.memory_reuse()(prepared)
+        after = passes.allocate_memory_addr()(prepared)
+
+    memrefs = _tile_memrefs_by_name(after)
+    owner, scratch = memrefs[first], memrefs["scratch"]
+    assert isinstance(owner.byte_offset_, ir.ConstInt)
+    assert isinstance(scratch.byte_offset_, ir.ConstInt)
+    owner_start, scratch_start = owner.byte_offset_.value, scratch.byte_offset_.value
+    overlaps = owner_start < scratch_start + scratch.size_ and scratch_start < owner_start + owner.size_
+    # The dead control's single owner remains available for ordinary reuse.
+    assert overlaps == (not read_carry), after.as_python()
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_allocate_memory_addr_keeps_carried_phi_live_across_consumer_loop_backedge(planner):
+    """Scratch after the current row read must preserve the next iteration's source."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            trips: pl.Scalar[pl.INDEX],
+            out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
+        ) -> pl.Tensor[[8, 16], pl.FP32]:
+            if trips < 2:
+                then_tile = pl.tile.full([8, 16], dtype=pl.FP32, value=1.0)
+                selected = pl.yield_(then_tile)
+            else:
+                else_tile = pl.tile.full([8, 16], dtype=pl.FP32, value=2.0)
+                selected = pl.yield_(else_tile)
+            for _i, (first,) in pl.range(trips, init_values=(selected,)):
+                first_result = pl.yield_(first)
+            for _j, (second,) in pl.range(trips, init_values=(first_result,)):
+                carried = pl.yield_(second)
+            for _k in pl.range(trips):
+                row = pl.tile.slice(carried, [1, 16], [0, 0])
+                observed = pl.tile.recip(row)
+                _row_out = pl.tile.store(observed, [0, 0], out)
+                scratch = pl.tile.full([8, 16], dtype=pl.FP32, value=9.0)
+                _scratch_out = pl.tile.store(scratch, [0, 0], out)
+            return out
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+        if planner == passes.MemoryPlanner.PYPTO:
+            prepared = passes.memory_reuse()(prepared)
+        after = passes.allocate_memory_addr()(prepared)
+
+    memrefs = _tile_memrefs_by_name(after)
+    owner, scratch = memrefs["then_tile"], memrefs["scratch"]
+    assert isinstance(owner.byte_offset_, ir.ConstInt)
+    assert isinstance(scratch.byte_offset_, ir.ConstInt)
+    assert (
+        owner.byte_offset_.value + owner.size_ <= scratch.byte_offset_.value
+        or scratch.byte_offset_.value + scratch.size_ <= owner.byte_offset_.value
+    ), after.as_python()
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_allocate_memory_addr_keeps_symbolic_view_offset(planner):
     """A slice view at a runtime row is placed at ``base + offset``, on every planner.
 
