@@ -2853,7 +2853,17 @@ class TestAutoTileMatmulL0MNTiling:
         assert "slots=2" not in printed
         _assert_ssa_valid(After, f"test_system_single_c_{planner}_{M}_{N}")
 
-    def test_full_k_direct_gm_keeps_one_l0c_accumulator(self):
+    @pytest.mark.parametrize(
+        "source_path",
+        [
+            pytest.param("/tmp/test_auto_tile_matmul_l0.py", id="short-source-path"),
+            pytest.param(
+                "/workspace/" + "long_source_path/" * 8 + "test_auto_tile_matmul_l0.py",
+                id="long-source-path",
+            ),
+        ],
+    )
+    def test_full_k_direct_gm_keeps_one_l0c_accumulator(self, source_path):
         """Full-K direct-GM tiling keeps **one** L0C accumulator through the whole
         pipeline.  The stage-2 inner loop sets ``overlap_stores=false`` so
         ``CanonicalizeIOOrder`` schedules each store adjacent to its matmul
@@ -2890,28 +2900,46 @@ class TestAutoTileMatmulL0MNTiling:
                 out = pl.store(c, [0, 0], out)
                 return out
 
+        # Source paths in pipeline metadata may wrap differently in printed IR.
+        # Exercise both lengths without changing the computation being checked.
+        before = pl.parse_program(ir.python_print(Before), filename=source_path)
+        ir.assert_structural_equal(before, Before)
+
         # The full Default pipeline must allocate without an L0C (Acc) overflow.
         # (Pre-fix this raised "Acc buffer usage (204800 bytes) exceeds platform
         # limit (131072 bytes)" — 2× the 100 KB C tile.)
-        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
         assert result is not None
 
         # Structural check on the one-accumulator schedule: after pipeline lowering
         # + IO canonicalization the operand extracts hoist (double-buffered) and
         # each store interleaves with its matmul (one C), not floating to the end.
-        prog = passes.auto_tile_matmul_l0()(Before)
+        prog = passes.auto_tile_matmul_l0()(before)
         prog = passes.infer_tile_memory_space()(prog)
         prog = passes.lower_pipeline_loops()(prog)
         prog = passes.canonicalize_io_order()(prog)
-        seq = []
-        for line in ir.python_print(prog).splitlines():
-            s = line.strip()
-            if ".extract(" in s and ("Left" in s or "Right" in s):
-                seq.append("extract")
-            elif "matmul" in s and "=" in s:
-                seq.append("matmul")
-            elif ".store(" in s and "=" in s:
-                seq.append("store")
+        assert source_path in ir.python_print(prog)
+        seq: list[str] = []
+
+        # Read actual operations; source filenames containing "matmul" are metadata.
+        class ScheduleOps(ir.IRVisitor):
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                call = op.value
+                if isinstance(call, ir.Call):
+                    if call.op.name == ir.get_op("tile.extract").name:
+                        typ = op.var.type
+                        if isinstance(typ, ir.TileType) and typ.memory_space in (
+                            ir.MemorySpace.Left,
+                            ir.MemorySpace.Right,
+                        ):
+                            seq.append("extract")
+                    elif call.op.name == ir.get_op("tile.matmul").name:
+                        seq.append("matmul")
+                    elif call.op.name == ir.get_op("tile.store").name:
+                        seq.append("store")
+                super().visit_assign_stmt(op)
+
+        ScheduleOps().visit_program(prog)
         # Every matmul is immediately followed by its store (interleaved one-C),
         # and no two matmuls are adjacent (which would mean two live accumulators).
         matmul_idxs = [i for i, op in enumerate(seq) if op == "matmul"]
