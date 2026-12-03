@@ -1532,8 +1532,8 @@ class TestCrossCoreTpushTpopCodegen:
             def cube_consumer(
                 self,
                 flag: pl.Scalar[pl.INDEX],
-                output: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
-            ) -> pl.Tensor[[16, 16], pl.FP16]:
+                output: pl.Out[pl.Tensor[[1, 1, 1, 16, 16], pl.FP16, pl.NZ]],
+            ) -> pl.Tensor[[1, 1, 1, 16, 16], pl.FP16, pl.NZ]:
                 pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
                 pl.aic_initialize_pipe(dir_mask=2, slot_size=512, v2c_consumer_buf=pipe_buf)
 
@@ -1541,11 +1541,15 @@ class TestCrossCoreTpushTpopCodegen:
                 if flag == 0:
                     received_left = pl.move(received, target_memory=pl.MemorySpace.Left)
                     received_mat = pl.move(received_left, target_memory=pl.MemorySpace.Mat)
-                    _: pl.Tensor[[16, 16], pl.FP16] = pl.store(received_mat, [0, 0], output)
+                    _: pl.Tensor[[1, 1, 1, 16, 16], pl.FP16, pl.NZ] = pl.store(
+                        received_mat, [0, 0, 0, 0, 0], output, [1, 1, 1, 16, 16]
+                    )
                 else:
                     received_right = pl.move(received, target_memory=pl.MemorySpace.Right)
                     received_mat_else = pl.move(received_right, target_memory=pl.MemorySpace.Mat)
-                    _: pl.Tensor[[16, 16], pl.FP16] = pl.store(received_mat_else, [0, 0], output)
+                    _: pl.Tensor[[1, 1, 1, 16, 16], pl.FP16, pl.NZ] = pl.store(
+                        received_mat_else, [0, 0, 0, 0, 0], output, [1, 1, 1, 16, 16]
+                    )
 
                 pl.tfree_to_aiv(received)
                 return output
