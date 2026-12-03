@@ -2558,8 +2558,133 @@ def test_nz_accepts_uint64_max_batch_within_signed_index_range():
 
 
 @pytest.mark.usefixtures("ascend_backend")
+def test_dynamic_vec_nz_store_blocks_valid_rows():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[
+                [32, 32],
+                pl.INT16,
+                pl.Mem.Vec,
+                pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
+            ],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[64, 64], pl.INT16, pl.NZ],
+        ) -> pl.Tensor[[64, 64], pl.INT16, pl.NZ]:
+            extent = pl.min(pl.max(raw, 0), 2) * 16
+            window = pl.tile.set_validshape(source, extent, 16)
+            stored = pl.tile.store(window, [16, 16], out, [extent, 16])
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[
+                [32, 32],
+                pl.INT16,
+                pl.Mem.Vec,
+                pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
+            ],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            extent = pl.min(pl.max(raw, 0), 2) * 16
+            window = pl.tile.set_validshape(source, extent, 16)
+            stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, extent // 16, 16, 16])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_dynamic_vec_nz_store_blocks_valid_cols():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[
+                [32, 32],
+                pl.INT16,
+                pl.Mem.Vec,
+                pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
+            ],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[64, 64], pl.INT16, pl.NZ],
+        ) -> pl.Tensor[[64, 64], pl.INT16, pl.NZ]:
+            extent = pl.min(pl.max(raw, 0), 2) * 16
+            window = pl.tile.set_validshape(source, 16, extent)
+            stored = pl.tile.store(window, [16, 16], out, [16, extent])
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[
+                [32, 32],
+                pl.INT16,
+                pl.Mem.Vec,
+                pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
+            ],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            extent = pl.min(pl.max(raw, 0), 2) * 16
+            window = pl.tile.set_validshape(source, 16, extent)
+            stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, extent // 16, 1, 16, 16])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("phase", [pl.STPhase.Unspecified, pl.STPhase.Partial, pl.STPhase.Final])
+def test_dynamic_acc_nz_store_blocks_valid_columns(phase):
+    minimum = int(phase != pl.STPhase.Unspecified)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[[32, 64], pl.FP32, pl.Mem.Acc],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[32, 64], pl.FP32, pl.NZ],
+        ) -> pl.Tensor[[32, 64], pl.FP32, pl.NZ]:
+            width = pl.min(pl.max(raw, minimum), 2) * 16
+            window = pl.tile.set_validshape(source, 32, width)
+            stored = pl.tile.store(window, [0, 8], out, st_phase=phase)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[[32, 64], pl.FP32, pl.Mem.Acc],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ],
+        ) -> pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            width = pl.min(pl.max(raw, minimum), 2) * 16
+            window = pl.tile.set_validshape(source, 32, width)
+            stored = pl.tile.store(window, [0, 1, 0, 0, 0], out, [1, width // 8, 2, 16, 8], st_phase=phase)
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("axis", [0, 1], ids=["rows", "cols"])
-@pytest.mark.parametrize("window", ["valid", "unaligned", "unbounded", "outside_destination"])
+@pytest.mark.parametrize("window", ["unaligned", "unbounded", "outside_destination"])
 def test_dynamic_vec_nz_valid_extent_requires_aligned_bounded_window(axis, window):
     span = ir.Span.unknown()
     index = DataType.INDEX
@@ -2585,17 +2710,13 @@ def test_dynamic_vec_nz_valid_extent_requires_aligned_bounded_window(axis, windo
         offsets=offsets,
         partition_shape=valid,
     )
-    if window == "valid":
-        blocked = _elements(_store_call(passes.block_nz_tensor_views()(prog)).args[3])
-        assert isinstance(blocked[2 - axis], ir.FloorDiv)
-    else:
-        match = "fit the GM destination" if window == "outside_destination" else "complete NZ boxes"
-        with pytest.raises(ValueError, match=match):
-            passes.block_nz_tensor_views()(prog)
+    match = "fit the GM destination" if window == "outside_destination" else "complete NZ boxes"
+    with pytest.raises(ValueError, match=match):
+        passes.block_nz_tensor_views()(prog)
 
 
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize("mode", ["valid", "unaligned", "negative", "unbounded", "outside_destination"])
+@pytest.mark.parametrize("mode", ["unaligned", "negative", "unbounded", "outside_destination"])
 def test_dynamic_acc_nz_columns_require_a_bounded_whole_box(mode):
     span = ir.Span.unknown()
     idx = DataType.INDEX
@@ -2613,22 +2734,17 @@ def test_dynamic_acc_nz_columns_require_a_bounded_whole_box(mode):
         output_shape=(32, 64),
         offsets=(0, 48 if mode == "outside_destination" else 8),
     )
-    if mode == "valid":
-        partition = _elements(_store_call(passes.block_nz_tensor_views()(program)).args[3])
-        assert isinstance(partition[1], ir.FloorDiv)
-    else:
-        with pytest.raises(ValueError, match="fit the GM destination|aligned, bounded valid columns"):
-            passes.block_nz_tensor_views()(program)
+    with pytest.raises(ValueError, match="fit the GM destination|aligned, bounded valid columns"):
+        passes.block_nz_tensor_views()(program)
 
 
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("phase", [pl.STPhase.Partial, pl.STPhase.Final])
-@pytest.mark.parametrize("minimum", [0, 1])
-def test_phased_acc_nz_store_requires_positive_runtime_columns(phase, minimum):
+def test_phased_acc_nz_store_requires_positive_runtime_columns(phase):
     span = ir.Span.unknown()
     idx = DataType.INDEX
     raw = ir.Var("count", ir.ScalarType(idx), span)
-    lo, hi, block, rows = (ir.ConstInt(i, idx, span) for i in (minimum, 2, 16, 32))
+    lo, hi, block, rows = (ir.ConstInt(i, idx, span) for i in (0, 2, 16, 32))
     count = ir.Min(ir.Max(raw, lo, idx, span), hi, idx, span)
     program = _nz_store_program(
         tile_shape=(32, 64),
@@ -2637,11 +2753,8 @@ def test_phased_acc_nz_store_requires_positive_runtime_columns(phase, minimum):
         offsets=(0, 8),
         kwargs={"st_phase": int(phase)},
     )
-    if minimum:
-        assert _store_call(passes.block_nz_tensor_views()(program)).kwargs["st_phase"] == int(phase)
-    else:
-        with pytest.raises(ValueError, match="phased NZ tile.store requires provably positive valid columns"):
-            passes.block_nz_tensor_views()(program)
+    with pytest.raises(ValueError, match="phased NZ tile.store requires provably positive valid columns"):
+        passes.block_nz_tensor_views()(program)
 
 
 @pytest.mark.usefixtures("ascend_backend")
