@@ -190,7 +190,7 @@ class Expected:
 def test_scaled_cube_store_seeds_vector_output_loop(column, control):
     before = pl.parse_program(f"""
 @pl.program
-class Program:
+class Before:
     @pl.function(type=pl.FunctionType.InCore)
     def main(self, x: pl.Tensor[[32, 32], pl.BF16], factor: pl.Scalar[pl.FP32],
              raw: pl.Tensor[[1, 32], pl.INT64],
@@ -213,20 +213,45 @@ class Program:
             _expand_raw(before)
         return
 
-    after = _expand_raw(before)
-    aic = after.get_function("main_aic")
-    assert aic is not None and after.get_function("main_aiv") is not None
-    store_op = ir.get_op("tile.store").name
-    stores = [
-        stmt.value
-        for stmt in _flatten_top_level_stmts(aic.body)
-        if isinstance(stmt, ir.AssignStmt)
-        and isinstance(stmt.value, ir.Call)
-        and stmt.value.op.name == store_op
-    ]
-    assert len(stores) == 1 and len(stores[0].args) == 4
-    scale = stores[0].args[-1]
-    assert isinstance(scale, ir.Var) and scale.name_hint.startswith(control)
+    output = "pl.Tensor[[32, 64], pl.BF16]"
+    params = (
+        "x: pl.Tensor[[32, 32], pl.BF16], factor: pl.Scalar[pl.FP32], "
+        f"raw: pl.Tensor[[1, 32], pl.INT64], y: pl.Out[{output}]"
+    )
+    scale_setup = ""
+    if control == "words":
+        scale_setup = """
+        packed = pl.load(raw, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        words = pl.move(packed, target_memory=pl.Mem.Scaling)"""
+
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        {scale_setup}
+        written = pl.store(acc, [0, 0], y, pre_quant={control})
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        for half, (current,) in pl.range(2, init_values=(y,)):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 32], current)
+            result = pl.yield_(stored)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, factor, raw, y)
+        self.main_aiv(x, factor, raw, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
 
 
 @pytest.mark.parametrize(
