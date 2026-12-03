@@ -705,6 +705,86 @@ def test_tensor_dim_is_not_folded_in_an_inline_callee():
     _assert_roundtrips(Prog)
 
 
+@pytest.mark.parametrize("is_inline", [False, True])
+def test_nested_call_shape_reads_preserve_the_actual_expression(is_inline):
+    span = ir.Span.unknown()
+    rows, cols = (ir.Var(name, ir.ScalarType(pl.INDEX), span) for name in ("R", "C"))
+    matrix = ir.Var("matrix", ir.TensorType([rows, cols], pl.INT32), span)
+    table = ir.Var("table", matrix.type, span)
+    dims = [
+        ir.create_op_call("tensor.dim", [matrix, ir.ConstInt(axis, pl.INDEX, span)], {}, span)
+        for axis in range(2)
+    ]
+    returns = [ir.TensorType(dims, pl.INT32)]
+
+    (first,) = ir.deduce_call_return_type([matrix], [table], returns, is_inline=is_inline)
+    inner = ir.Call(ir.GlobalVar("copy_meta"), [table], first, span)
+    (second,) = ir.deduce_call_return_type([matrix], [inner], returns, is_inline=is_inline)
+
+    # The two functions share R and C. Descending into the caller's tensor
+    # type would reapply R -> dim(table, 0) to table's own R.
+    for result, actual in ((first, table), (second, inner)):
+        assert isinstance(result, ir.TensorType)
+        assert len(result.shape) == 2
+        assert all(extent.args[0] is actual for extent in result.shape)
+
+
+def test_chained_calls_return_shape_reads_from_each_actual():
+    rows, cols = pl.dynamic("ROWS"), pl.dynamic("COLS")
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.Inline)
+        def copy_meta(self, matrix: pl.Tensor[[rows, cols], pl.INT32]):
+            out = pl.create_tensor([matrix.shape[0], matrix.shape[1]], dtype=pl.INT32)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, table: pl.Tensor[[rows, cols], pl.INT32]):
+            with pl.graph("metadata"):
+                first = self.copy_meta(table)
+                second = self.copy_meta(first)
+            return second
+
+    main = Prog.get_function("main")
+    assert main is not None and isinstance(main.body, ir.SeqStmts)
+    graph = main.body.stmts[0]
+    assert isinstance(graph, ir.GraphScopeStmt) and isinstance(graph.body, ir.SeqStmts)
+    first, second = graph.body.stmts
+    assert isinstance(first, ir.AssignStmt) and isinstance(second, ir.AssignStmt)
+    for assignment, actual in ((first, main.params[0]), (second, first.var)):
+        result = assignment.value.type
+        assert isinstance(result, ir.TensorType)
+        assert len(result.shape) == 2
+        for axis, extent in enumerate(result.shape):
+            assert isinstance(extent, ir.Call) and extent.op.name == "tensor.dim"
+            assert extent.args[0] is actual
+            assert extent.args[1].value == axis
+
+
+@pytest.mark.parametrize("source_kind", ["var", "call", "projection"])
+def test_return_shape_binding_keeps_caller_tensor_operand(source_kind):
+    span = ir.Span.unknown()
+    rows, cols = (ir.Var(name, ir.ScalarType(pl.INDEX), span) for name in ("R", "C"))
+    matrix = ir.Var("matrix", ir.TensorType([rows, cols], pl.INT32), span)
+    axis = ir.ConstInt(0, pl.INDEX, span)
+    source = matrix
+    if source_kind == "call":
+        source = ir.Call(ir.GlobalVar("get_matrix"), [matrix], ir.TensorType([cols], pl.INT32), span)
+    elif source_kind == "projection":
+        pair = ir.MakeTuple([matrix, cols], span)
+        source = ir.TupleGetItemExpr(pair, 0, span)
+    caller_extent = ir.create_op_call("tensor.dim", [source, axis], {}, span)
+    view = ir.Var("view", ir.TensorType([caller_extent, 8], pl.INT32), span)
+    formal_extent = ir.create_op_call("tensor.dim", [matrix, axis], {}, span)
+
+    # At a recursive call site the same Var can denote the caller's matrix
+    # inside an actual extent, and the callee's matrix in the declared return.
+    (result,) = ir.deduce_call_return_type([matrix], [view], [ir.TensorType([rows, formal_extent], pl.INT32)])
+    assert result.shape[0] is caller_extent
+    assert result.shape[1].args[0] is view
+
+
 @pytest.mark.parametrize(
     "expression, extent", [("signed_shift", 21), ("same_symbol", 16), ("constant_actual", 16)]
 )

@@ -943,12 +943,16 @@ class ASTParser:
                 # Annotation specifies tensor view (stride/layout); preserve it
                 override_type = resolved
             elif type(resolved) is ir.TensorType and type(value_expr.type) is ir.TensorType:
-                # Restore declarative shapes only when direct tensor.dim
-                # temporaries prove them identical to the inferred shape.
-                # Other annotations must not override computed extents.
-                expander = ShapeDimAliasExpander(self.function.shape_dim_aliases)
+                # Inlining and flattening can leave the dimension read in the
+                # annotation and its temporary or signature symbol on the RHS.
+                expander = ShapeDimAliasExpander(
+                    self.function.shape_dim_aliases,
+                    self.function.param_dim_symbols
+                    if ir.is_orchestration_like(self.function.func_type)
+                    else None,
+                )
                 if all(
-                    ir.structural_equal(ann_dim, expander.visit_expr(inf_dim))
+                    ir.structural_equal(expander.visit_expr(ann_dim), expander.visit_expr(inf_dim))
                     for ann_dim, inf_dim in zip(resolved.shape, value_expr.type.shape)
                 ):
                     override_type = ir.TensorType(

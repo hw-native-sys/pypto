@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_BASE_MUTATOR_H_
 
 #include <any>
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -170,6 +171,11 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   /// caller-supplied substitution maps (e.g. {A→B, B→A}) and stops recursion
   /// before a stack overflow.
   std::unordered_set<const Expr*> remap_resolving_;
+
+  /// Active visits on a remap miss, including a carry's seed and storage operands.
+  std::unordered_set<const Expr*> vars_rebuilding_;
+  /// A back edge invalidates memoization in visits that were active when it was seen.
+  std::size_t remap_cycles_ = 0;
 };
 
 }  // namespace ir

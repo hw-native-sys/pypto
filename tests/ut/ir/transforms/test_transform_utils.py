@@ -663,6 +663,42 @@ class TestSubstituteTypeEmbeddedRefs:
         assert new_type.tile_view is not None
         assert new_type.tile_view.valid_shape[0] is valid_rows_new
 
+    @pytest.mark.parametrize("loop_carried", [False, True])
+    def test_cross_tensor_dim_remap(self, loop_carried):
+        rows, new_rows = _index_var("rows"), _index_var("new_rows")
+        source = ir.Var("source", ir.TensorType([rows], DataType.INT32), _span())
+        dim = ir.create_op_call("tensor.dim", [source, ir.ConstInt(0, DataType.INDEX, _span())], {}, _span())
+        shape = ir.TensorType([dim], DataType.INT32)
+        dependent = (
+            ir.IterArg("carry", shape, source, _span())
+            if loop_carried
+            else ir.Var("dependent", shape, _span())
+        )
+        expr = ir.MakeTuple([dependent, source, dependent], _span())
+
+        first, new_source, last = ir.substitute_expr(expr, [(rows, new_rows)]).elements
+        assert first is last
+        assert new_source.type.shape[0] is new_rows
+        assert first.type.shape[0].args[0] is new_source
+        if loop_carried:
+            assert first.initValue is new_source
+
+    @pytest.mark.parametrize("indirect", [False, True])
+    @pytest.mark.parametrize("loop_carried", [False, True])
+    def test_cycle_through_tensor_type_is_diagnosed(self, indirect, loop_carried):
+        source = ir.Var("source", ir.TensorType([8], DataType.INT32), _span())
+        dim = ir.create_op_call("tensor.dim", [source, ir.ConstInt(0, DataType.INDEX, _span())], {}, _span())
+        shape = ir.TensorType([dim], DataType.INT32)
+        seed = ir.Var("seed", source.type, _span())
+        dependent = (
+            ir.IterArg("carry", shape, seed, _span()) if loop_carried else ir.Var("dependent", shape, _span())
+        )
+        # Replacing the operand of dim(source, 0) with the dependent itself
+        # would make its rewritten type refer back to the binder being rebuilt.
+        bindings = [(source, seed), (seed, dependent)] if indirect else [(source, dependent)]
+        with pytest.raises(ValueError, match="Cyclic"):
+            ir.substitute_expr(dependent, bindings)
+
     def test_cyclic_substitution_does_not_infinite_recurse(self):
         """A cyclic substitution map (A→B, B→A) must not stack-overflow.
         Transitive resolution short-circuits via the cycle guard."""
@@ -678,6 +714,12 @@ class TestSubstituteTypeEmbeddedRefs:
         # substitution itself: the use of `a` still becomes `b`.
         expected = ir.Call(op, [b], ir.ScalarType(DataType.INT64), _span())
         ir.assert_structural_equal(result, expected)
+
+    def test_alias_cycle_does_not_cache_a_partial_resolution(self):
+        a, b = _index_var("a"), _index_var("b")
+        expr = ir.MakeTuple([a, b, a, b], _span())
+        result = ir.substitute_expr(expr, [(a, b), (b, a)])
+        assert all(actual is expected for actual, expected in zip(result.elements, [b, a, b, a], strict=True))
 
     def test_call_return_type_is_remapped(self):
         """A Call's return type can be a TileType embedding a substituted Var.
