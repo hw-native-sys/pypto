@@ -698,6 +698,16 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           substitution.emplace(wrapper_func->params_[param_idx].get(),
                                resolve_outer_arg(param_idx, &unused_dir));
         }
+        // Values that exist at the dispatch site: every Var inside the outer
+        // arguments substituted for a wrapper parameter. Anything else in the
+        // emitted descriptor would name a value the call site never declares
+        // (a wrapper-local, including a control-flow result).
+        std::unordered_set<const Var*> resolvable;
+        for (const auto& [param, value] : substitution) {
+          var_collectors::VarDefUseCollector outer_uses;
+          outer_uses.VisitExpr(value);
+          resolvable.insert(outer_uses.var_uses_ordered.begin(), outer_uses.var_uses_ordered.end());
+        }
         // Collect the scalar locals the view needs, transitively. Each is
         // emitted once, in dependency order, and the descriptor references its
         // emitted name: inlining a chain like `a2 = a1 * a1` would double the
@@ -737,14 +747,21 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
             var_collectors::VarDefUseCollector rhs_uses;
             rhs_uses.VisitExpr(rhs);
             for (const auto* used : rhs_uses.var_uses_ordered) {
-              CHECK_SPAN(local_definitions.scalar_calls.count(used) == 0, view_call->span_)
-                  << "Orchestration codegen cannot resolve local scalar '" << used->name_hint_
-                  << "', which is produced by a call; bind it before the pl.spmd scope";
+              if (resolvable.count(used) > 0) continue;
+              CHECK_SPAN(false, view_call->span_)
+                  << "Orchestration codegen cannot resolve local value '" << used->name_hint_
+                  << "' used by the view passed to '" << wrapper_func->name_
+                  << "'; bind it before the pl.spmd scope";
             }
+            // The handle's raw pointer keys emit_name_map_, so retain it for
+            // the codegen instance: a freed address reused by another Var
+            // would resolve to this name without reserving a unique one.
             auto handle = std::make_shared<Var>(var->name_hint_, var->GetType(), var->span_);
+            retained_synthetic_vars_.push_back(handle);
             const std::string emit_name = ReserveVarEmitName(handle.get());
             EmitIndentedLine("auto " + emit_name + " = " + GenerateExprString(rhs) + ";");
             substitution.emplace(var, handle);
+            resolvable.insert(handle.get());
             it = needed.erase(it);
             progressed = true;
           }
@@ -756,29 +773,29 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
         auto substituted = As<Call>(transform_utils::Substitute(view_call, substitution));
         INTERNAL_CHECK_SPAN(substituted != nullptr, view_call->span_)
             << "Internal error: substituting a view call did not produce a Call";
-        // Anything still local would name a value the call site never emits.
+        // Anything not resolvable would name a value the call site never emits.
         var_collectors::VarDefUseCollector local_uses;
         local_uses.VisitExpr(substituted);
         for (const auto* used : local_uses.var_uses_ordered) {
+          if (resolvable.count(used) > 0) continue;
           if (local_definitions.calls.count(used) > 0) {
             CHECK_SPAN(false, view_call->span_)
                 << "Orchestration codegen does not support a local view of another local view; "
                    "bind the innermost view before the pl.spmd scope";
           }
-          CHECK_SPAN(local_definitions.scalar_calls.count(used) == 0, view_call->span_)
-              << "Orchestration codegen cannot resolve local scalar '" << used->name_hint_
-              << "', which is produced by a call; bind it before the pl.spmd scope";
-          CHECK_SPAN(local_definitions.scalars.count(used) == 0, view_call->span_)
-              << "Orchestration codegen cannot resolve a local scalar used by the view passed to '"
-              << wrapper_func->name_ << "'; bind it before the pl.spmd scope";
+          CHECK_SPAN(false, view_call->span_) << "Orchestration codegen cannot resolve local value '"
+                                              << used->name_hint_ << "' used by the view passed to '"
+                                              << wrapper_func->name_ << "'; bind it before the pl.spmd scope";
         }
         cached->second = ReserveSyntheticEmitName("view");
         GenerateTensorOpCode(substituted, cached->second, /*assign_var=*/nullptr);
       }
       // The inner call was classified inside the wrapper, where there is no
       // enclosing loop or prior sibling writer, so it can downgrade an InOut
-      // source to OutputExisting. Take the direction from the outer launch of
-      // the base tensor to preserve WAW/RAW edges across iterations. A dump
+      // source to OutputExisting. For an output view, take the ordering from
+      // the outer launch of the base tensor to preserve WAW/RAW edges across
+      // iterations; a read-only Input view keeps its direction, because copying
+      // the outer InOut onto it would turn a pure read into a write. A dump
       // request on the scope likewise names the source tensor.
       ArgDirection direction = inner_directions[inner_idx];
       bool is_dump = inner_dump_var_set.count(inner_arg_var.get()) > 0;
@@ -789,7 +806,11 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
             size_t base_dir_idx = kNoDir;
             ExprPtr outer_base = resolve_outer_arg(base_param->second, &base_dir_idx);
             if (base_dir_idx < outer_arg_directions.size()) {
-              direction = outer_arg_directions[base_dir_idx];
+              const ArgDirection outer_direction = outer_arg_directions[base_dir_idx];
+              if (direction != ArgDirection::Input && direction != ArgDirection::NoDep &&
+                  (outer_direction == ArgDirection::InOut || outer_direction == ArgDirection::NoDep)) {
+                direction = outer_direction;
+              }
             }
             if (!is_dump && !dump_var_set.empty()) {
               if (auto outer_var = AsVarLike(outer_base)) {
