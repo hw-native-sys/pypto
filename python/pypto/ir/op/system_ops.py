@@ -1105,3 +1105,34 @@ def available_aiv_count(*, span: Span | None = None) -> Call:
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call("system.available_aiv_count", [], {}, actual_span)
+
+
+def assert_(
+    predicate: Expr,
+    *,
+    message: str,
+    code: str = "SIMPLER_ERROR_INVALID_ARGS",
+    span: Span | None = None,
+) -> Call:
+    """Build a ``system.assert`` runtime-assertion call.
+
+    Side-effecting. Orchestration codegen emits
+    ``if (!(<predicate>)) { rt_report_fatal(<code>, "%s", <message>); }``. The
+    runtime latches the fatal and turns every later submit / scope boundary
+    into a no-op, so no explicit return is needed where the call sits.
+
+    Args:
+        predicate: a ``Scalar[BOOL]`` runtime expression; the fatal is raised
+            when this evaluates to false.
+        message: diagnostic text passed as a ``"%s"`` payload (so ``%`` in the
+            message is user data, not a format directive). Escaped before it
+            reaches the emitted C++, so ``"``, ``\\`` and control bytes are
+            safe.
+        code: C identifier naming a ``SIMPLER_ERROR_*`` constant. Validated at
+            IR construction time.
+        span: Optional source span (auto-captured if not provided).
+    """
+    actual_span = _get_span_or_capture(span, frame_offset=1)
+    return _ir_core.create_op_call(
+        "system.assert", [predicate], {"message": message, "code": code}, actual_span
+    )

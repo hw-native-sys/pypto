@@ -53,10 +53,21 @@ namespace {
 // bytes; everything printable passes through. Shared by the ``system.assert``
 // codegen path and anything else that interpolates a user string into emitted
 // C++ (e.g. in an ``rt_report_fatal`` argument).
+//
+// A ``\xNN`` escape must be *terminated* before any following ASCII hex digit,
+// because C++ consumes every subsequent hex digit into the escape (``\x0af``
+// reads as the single byte ``0xaf``, not ``\n`` + ``'f'``). We split the
+// literal after each such escape with ``""``, which preserves the sequence
+// through C++'s adjacent-string-literal concatenation while terminating the
+// hex escape at exactly two digits.
 std::string QuoteCppString(const std::string& value) {
   constexpr char kHex[] = "0123456789abcdef";
+  auto is_hex_ascii = [](unsigned char b) {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+  };
   std::string out = "\"";
-  for (char c : value) {
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const char c = value[i];
     const auto byte = static_cast<unsigned char>(c);
     if (c == '"' || c == '\\') {
       out += '\\';
@@ -65,6 +76,9 @@ std::string QuoteCppString(const std::string& value) {
       out += "\\x";
       out += kHex[byte >> 4];
       out += kHex[byte & 0xf];
+      if (i + 1 < value.size() && is_hex_ascii(static_cast<unsigned char>(value[i + 1]))) {
+        out += "\"\"";  // terminate the hex escape so the next hex digit is a separate char
+      }
     } else {
       out += c;
     }

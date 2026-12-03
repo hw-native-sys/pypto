@@ -51,16 +51,22 @@ def _quote_cpp_string(value: str) -> str:
 
     ``"`` and ``\\`` are backslash-escaped; bytes ``< 0x20`` or ``== 0x7f`` are
     rendered as ``\\xNN`` (the C++ helper encodes per byte of the UTF-8
-    representation); everything else passes through. Keeping this byte-identical
-    to the C++ side means a new tricky-message case won't silently miss.
+    representation); everything else passes through. A ``\\xNN`` escape is
+    terminated by ``""`` when the next byte is an ASCII hex digit, because C++
+    consumes all following hex digits into the escape otherwise (``\\x0af``
+    reads as ``0xaf``, not ``\\n`` + ``'f'``).
     """
+    hex_ascii = set(b"0123456789abcdefABCDEF")
+    encoded = value.encode("utf-8")
     out = ['"']
-    for byte in value.encode("utf-8"):
+    for i, byte in enumerate(encoded):
         ch = chr(byte)
         if ch == '"' or ch == "\\":
             out.append("\\" + ch)
         elif byte < 0x20 or byte == 0x7F:
             out.append(f"\\x{byte:02x}")
+            if i + 1 < len(encoded) and encoded[i + 1] in hex_ascii:
+                out.append('""')
         else:
             out.append(ch)
     out.append('"')
@@ -102,6 +108,19 @@ def test_assert_treats_percent_as_data_not_format():
     backend.set_backend_type(BackendType.Ascend910)
     program = _build_assert_program("got %d blocks, expected positive")
     _assert_guard_pair(_generate_orch_code(program), "got %d blocks, expected positive")
+
+
+def test_assert_delimits_hex_escape_before_following_hex_digit():
+    """A ``\\xNN`` escape followed by an ASCII hex digit must be terminated with
+    ``""``; otherwise C++ consumes the digit into the escape and silently
+    corrupts the message (``\\x0af`` reads as ``0xaf``, not ``\\n`` + ``'f'``)."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    program = _build_assert_program("x\nf")
+    code = _generate_orch_code(program)
+    _assert_guard_pair(code, "x\nf")
+    # Spot-check the raw emit: the hex escape must have a terminator before 'f'.
+    assert '"x\\x0a""f"' in code, f'expected "\\x0a" terminator before f; got:\n{code}'
 
 
 if __name__ == "__main__":

@@ -35,7 +35,6 @@ from pypto.ir.op.system_ops import (
 )
 from pypto.ir.utils import _get_span_or_capture
 from pypto.pypto_core import DataType
-from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import Call, ConstFloat, ConstInt, Expr, PipeType, Span, STPhase
 
 from ..typing import Array, IntLike, Scalar, Tensor, Tile
@@ -752,9 +751,4 @@ def assert_(
     ``pl.system.assert_(...)`` call round-trips through the parser.
     """
     pred = predicate.unwrap() if isinstance(predicate, Scalar) else predicate
-    return _ir_core.create_op_call(
-        "system.assert",
-        [pred],
-        {"message": message, "code": code},
-        _get_span_or_capture(span, frame_offset=1),
-    )
+    return _ir_ops.assert_(pred, message=message, code=code, span=span)
