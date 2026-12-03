@@ -75,6 +75,7 @@ __all__ = [
     "task_dummy",
     "available_cluster_count",
     "available_aiv_count",
+    "assert_",
 ]
 
 
@@ -782,5 +783,5 @@ def assert_(
         "system.assert",
         [pred],
         {"message": message, "code": code},
-        _get_span_or_capture(span, frame_offset=2),
+        _get_span_or_capture(span, frame_offset=1),
     )
