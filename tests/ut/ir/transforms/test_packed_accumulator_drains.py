@@ -46,6 +46,101 @@ class Program:
 """)
 
 
+def test_row_drain_page_selection():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tile[[16, 64], pl.FP16, pl.Mem.Mat],
+            b: pl.Tile[[64, 32], pl.FP16, pl.Mem.Mat],
+            scale: pl.Scalar[pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+        ):
+            init = pl.tile.create([32, 32], dtype=pl.FP32)
+            win = pl.tile.slice(init, [16, 32], [16, 0])
+            updated = pl.tile.matmul_acc(win, a, b, True)
+            result = pl.tile.assemble(init, updated, [16, 0])
+            stored = pl.tile.store(result, [0, 0], out, pre_quant=scale, pre_relu=True)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tile[[16, 64], pl.FP16, pl.Mem.Mat],
+            b: pl.Tile[[64, 32], pl.FP16, pl.Mem.Mat],
+            scale: pl.Scalar[pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+        ):
+            init = pl.tile.create([16, 64], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            win = pl.tile.slice(init, [16, 32], [0, 32])
+            updated = pl.tile.matmul_acc(win, a, b, True)
+            result = pl.tile.assemble(init, updated, [0, 32])
+            acc_drain_0 = pl.tile.slice(result, [16, 32], [0, 0])
+            stored_0 = pl.tile.store(acc_drain_0, [0, 0], out, pre_quant=scale, pre_relu=True)
+            acc_drain_1 = pl.tile.slice(result, [16, 32], [0, 32])
+            stored_1 = pl.tile.store(acc_drain_1, [16, 0], stored_0, pre_quant=scale, pre_relu=True)
+            return stored_1
+
+    ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
+
+def test_batch_drain_page_selection():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[2, 16, 64], pl.FP16],
+            b: pl.Tensor[[2, 64, 32], pl.FP16],
+            scale: pl.Scalar[pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 16, 32], pl.FP16]],
+        ):
+            init = pl.tile.create([2, 16, 32], dtype=pl.FP32)
+            lhs = pl.tile.load(a, [0, 0, 0], [2, 16, 64], [2, 16, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0, 0], [2, 64, 32], [2, 64, 32], target_memory=pl.Mem.Mat)
+            result = pl.tile.batch_matmul_acc(init, lhs, rhs)
+            stored = pl.tile.store(result, [0, 0, 0], out, pre_quant=scale, pre_relu=True)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[2, 16, 64], pl.FP16],
+            b: pl.Tensor[[2, 64, 32], pl.FP16],
+            scale: pl.Scalar[pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 16, 32], pl.FP16]],
+        ):
+            init = pl.tile.create([16, 64], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            lhs_view2d = pl.tensor.view(a, [32, 64])
+            lhs = pl.tile.load(lhs_view2d, [0, 0], [32, 64], [32, 64], target_memory=pl.Mem.Mat)
+            rhs_view2d = pl.tensor.view(b, [128, 32])
+            rhs = pl.tile.load(rhs_view2d, [0, 0], [128, 32], [128, 32], target_memory=pl.Mem.Mat)
+            lhs_slice_0 = pl.tile.slice(lhs, [16, 64], [0, 0])
+            rhs_slice_0 = pl.tile.slice(rhs, [64, 32], [0, 0])
+            acc_page_0 = pl.tile.slice(init, [16, 32], [0, 0])
+            matmul_acc_0 = pl.tile.matmul_acc(acc_page_0, lhs_slice_0, rhs_slice_0)
+            init_1 = pl.tile.assemble(init, matmul_acc_0, [0, 0])
+            lhs_slice_1 = pl.tile.slice(lhs, [16, 64], [16, 0])
+            rhs_slice_1 = pl.tile.slice(rhs, [64, 32], [64, 0])
+            acc_page_1 = pl.tile.slice(init_1, [16, 32], [0, 32])
+            matmul_acc_1 = pl.tile.matmul_acc(acc_page_1, lhs_slice_1, rhs_slice_1)
+            init_2 = pl.tile.assemble(init_1, matmul_acc_1, [0, 32])
+            acc_drain_0 = pl.tile.slice(init_2, [16, 32], [0, 0])
+            stored_0 = pl.tile.store(acc_drain_0, [0, 0, 0], out, [1, 16, 32], pre_quant=scale, pre_relu=True)
+            acc_drain_1 = pl.tile.slice(init_2, [16, 32], [0, 32])
+            stored_1 = pl.tile.store(
+                acc_drain_1, [1, 0, 0], stored_0, [1, 16, 32], pre_quant=scale, pre_relu=True
+            )
+            return stored_1
+
+    ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
+
 @pytest.mark.parametrize("layout", ["row", "batch"])
 @pytest.mark.parametrize(
     "dtype,control", [("FP32", "scale"), ("INT64", "scale"), ("UINT64", "scale"), ("FP32", "0.5")]
