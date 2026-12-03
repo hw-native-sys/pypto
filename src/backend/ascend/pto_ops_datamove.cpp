@@ -1870,8 +1870,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
       acc_to_vec_mode = lane == 0 ? "single_mode_vec0" : "single_mode_vec1";
     }
     std::string attrs = std::string("accToVecMode = #pto.acc_to_vec_mode<") + acc_to_vec_mode + ">";
-    if (phase != ir::STPhase::kUnspecified)
+    if (phase != ir::STPhase::kUnspecified) {
       attrs += ", stPhase = #pto<st_phase " + ir::STPhaseToPTOString(phase) + ">";
+    }
     if (op->GetKwarg<bool>("pre_relu", false)) attrs += ", reluPreMode = #pto<relu_pre_mode normal_relu>";
 
     const auto src_offset = op->args_.size() > 3 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
