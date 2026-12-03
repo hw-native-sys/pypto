@@ -1186,10 +1186,10 @@ VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const E
   auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
   auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);
   auto write = registry.Create("tile.write", {dest, write_index, value}, span);
-  auto body = std::make_shared<ControlFlowBody>(
-      std::vector<StmtPtr>{std::make_shared<AssignStmt>(value, read, span),
-                           std::make_shared<EvalStmt>(write, span)},
-      std::vector<ExprPtr>{}, span);
+  auto body =
+      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{std::make_shared<AssignStmt>(value, read, span),
+                                                             std::make_shared<EvalStmt>(write, span)},
+                                        std::vector<ExprPtr>{}, span);
   stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
                                             std::vector<VarPtr>{}, span));
   if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
