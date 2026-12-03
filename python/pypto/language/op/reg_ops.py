@@ -59,13 +59,24 @@ def mem_bar(kind: str) -> ir.Call:
     return _call("mem_bar", [], kind=kind)
 
 
-def load(tile: Tile | ir.Expr, offset: int | Scalar | ir.Expr = 0, *, lanes: int) -> Reg:
-    """Read consecutive initialized elements from a Vec Tile.
+def load(
+    tile: Tile | ir.Expr,
+    offset: int | Scalar | ir.Expr = 0,
+    *,
+    lanes: int,
+    block_stride: int | None = None,
+) -> Reg:
+    """Read initialized elements from a Vec Tile.
 
     Packed FP4 lanes and offsets count byte carriers, each holding two values.
     VMI layout lowering selects the physical load distribution.
+    With block_stride, read whole 32-byte blocks with a static stride in blocks.
     """
-    return Reg(_call("load", [_expr(tile), _expr(offset)], lanes=_lanes(lanes)))
+    kwargs = {"lanes": _lanes(lanes)}
+    stride = _normalize_reg_block_stride(block_stride)
+    if stride is not None:
+        kwargs["block_stride"] = stride
+    return Reg(_call("load", [_expr(tile), _expr(offset)], **kwargs))
 
 
 def store(
@@ -224,18 +235,24 @@ def maximum(
 
 
 def convert(
-    value: Reg | ir.Expr, *, dtype: DataType, rounding: str | None = None, saturate: bool | None = None
+    value: Reg | ir.Expr,
+    *,
+    dtype: DataType,
+    rounding: str | None = None,
+    saturate: bool | None = None,
+    mask: Reg | ir.Expr | None = None,
 ) -> Reg:
     """Convert an explicitly supported dtype pair.
 
     Logical lanes are preserved except packed FP4 to BF16, which decodes
     each byte carrier into two consecutive BF16 lanes.
+    For FP32 to FP16, BF16, INT16, or INT32, an optional source MaskReg zeros inactive lanes.
     """
     expr = _expr(value)
     if not isinstance(expr.type, ir.RegType) or expr.type.kind != ir.RegKind.VecReg:
         raise TypeError("reg.convert requires VecReg")
     src = expr.type.dtype
-    if src == dtype and rounding is None and saturate is None:
+    if src == dtype and rounding is None and saturate is None and mask is None:
         return Reg(expr)
     kwargs: dict[str, Any] = {"dtype": dtype}
     if rounding is None and src in (DataType.FP32, DataType.FP16, DataType.BF16):
@@ -247,7 +264,10 @@ def convert(
         kwargs["rounding"] = rounding
     if saturate is not None:
         kwargs["saturate"] = saturate
-    return Reg(_call("convert", [expr], **kwargs))
+    args = [expr]
+    if mask is not None:
+        args.append(_expr(mask))
+    return Reg(_call("convert", args, **kwargs))
 
 
 def compare(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, seed: Reg | ir.Expr, *, predicate: str) -> Reg:

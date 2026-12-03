@@ -87,6 +87,12 @@ RegTypePtr Register(const ExprPtr& e, RegKind kind, bool allow_encoded_float = f
   return t;
 }
 
+RegTypePtr Mask(const ExprPtr& expr, const RegTypePtr& vector) {
+  auto mask = Register(expr, RegKind::MaskReg);
+  CHECK_SPAN(mask->GetShape() == vector->GetShape(), expr->span_) << "Mask lane mismatch";
+  return mask;
+}
+
 void Match(const RegTypePtr& a, const RegTypePtr& b) {
   CHECK(a->GetShape() == b->GetShape()) << "Register lane shape mismatch";
   CHECK(a->GetDType() == b->GetDType()) << "Register dtype mismatch (including signedness)";
@@ -121,16 +127,13 @@ int64_t Product(const std::vector<ExprPtr>& shape) {
 
 // The bounding extent includes gaps for bounds/dependency checks, but gaps
 // must never be credited as initialized. Arithmetic is checked before multiplying.
-int64_t StoreExtent(const Args& args, const Kwargs& kwargs) {
-  auto value = Register(args[2], RegKind::VecReg);
-  int stride = GetKwargOr<int>(kwargs, "block_stride", 1);
-  CHECK_SPAN(stride > 0 && stride <= std::numeric_limits<int16_t>::max(), args[0]->span_)
+int64_t BlockStrideExtent(DataType dtype, int64_t lanes, int stride, const Span& span) {
+  CHECK_SPAN(stride > 0 && stride <= std::numeric_limits<int16_t>::max(), span)
       << "block_stride must be a positive i16 integer (1..32767)";
-  const auto bytes = static_cast<int64_t>(value->GetDType().GetByte());
-  CHECK_SPAN(bytes > 0 && bytes <= 32, args[2]->span_)
-      << "Register store element size must be in [1, 32] bytes";
+  const auto bytes = static_cast<int64_t>(dtype.GetByte());
+  CHECK_SPAN(bytes > 0 && bytes <= 32, span) << "Register element size must be in [1, 32] bytes";
   const int64_t block = 32 / bytes;
-  const int64_t last = value->GetShape() - 1;
+  const int64_t last = lanes - 1;
   const int64_t tail = last % block + 1;
   CHECK(last / block <= (std::numeric_limits<int64_t>::max() - tail) / (stride * block))
       << "Register strided extent overflows";
@@ -199,7 +202,6 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
       // A contiguous read can cross rows; both endpoints and every crossed
       // row must lie in the initialized rectangular valid_shape.
       int64_t stride = capacity;
-      int64_t last = offset + lanes - 1;
       for (size_t i = 0; i < t->shape_.size(); ++i) {
         auto dim = Constant(t->shape_[i], "shape");
         stride /= dim;
@@ -210,9 +212,26 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
         auto valid = valid_const->value_;
         CHECK(valid >= 0 && valid <= dim) << "Invalid valid_shape";
         if (!offset_const) continue;
-        bool wraps = offset / (stride * dim) != last / (stride * dim);
-        int64_t max_coordinate = wraps ? dim - 1 : (last / stride) % dim;
-        CHECK(max_coordinate < valid) << "Load interval is not proven initialized by valid_shape";
+        auto interval_is_valid = [&](int64_t begin, int64_t end) {
+          bool wraps = begin / (stride * dim) != end / (stride * dim);
+          int64_t max_coordinate = wraps ? dim - 1 : (end / stride) % dim;
+          return max_coordinate < valid;
+        };
+        const auto last = offset + lanes - 1;
+        if (interval_is_valid(offset, last)) continue;
+        CHECK(block_stride > 1) << "Load interval is not proven initialized by valid_shape";
+        const int64_t block = 32 / static_cast<int64_t>(t->dtype_.GetByte());
+        const int64_t step = block * block_stride;
+        // The coordinate on this axis repeats every stride * dim elements.
+        // A step that is a multiple of that period needs only one check.
+        const int64_t blocks = step % (stride * dim) == 0 ? 1 : (lanes - block) / step + 1;
+        CHECK(blocks <= kMaxTrackedRegStrideBlocks)
+            << "Block-strided load footprint is not proven initialized by valid_shape";
+        for (int64_t b = 0; b < blocks; ++b) {
+          const int64_t begin = offset + b * step;
+          CHECK(interval_is_valid(begin, begin + block - 1))
+              << "Load interval is not proven initialized by valid_shape";
+        }
       }
     }
   } else {
@@ -318,10 +337,18 @@ constexpr ConversionRule kConversionRules[] = {
 };
 
 TypePtr Convert(const Args& args, const Kwargs& kwargs) {
-  CHECK(args.size() == 1) << "reg.convert expects one VecReg";
+  CHECK(args.size() == 1 || args.size() == 2) << "reg.convert expects one VecReg and an optional MaskReg";
   auto value = Register(args[0], RegKind::VecReg, true);
   const auto src = value->GetDType();
   const auto dst = GetRequiredKwarg<DataType>(kwargs, "dtype", "reg.convert");
+  if (args.size() == 2) {
+    // These paths have A5 VPTO coverage for a predicate in the source granularity.
+    CHECK_SPAN(src == DataType::FP32 && (dst == DataType::FP16 || dst == DataType::BF16 ||
+                                         dst == DataType::INT16 || dst == DataType::INT32),
+               args[1]->span_)
+        << "reg.convert: mask is supported only for FP32 -> FP16, BF16, INT16, or INT32";
+    Mask(args[1], value);
+  }
   const ConversionRule identity{"", Saturation::Forbidden, src, src};
   const auto* rule = src == dst ? &identity
                                 : std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
@@ -379,12 +406,6 @@ RegTypePtr Vec(const ExprPtr& expr, bool allow_bf16 = false) {
              expr->span_)
       << "Unsupported VF dtype " << type->GetDType().ToString();
   return type;
-}
-
-RegTypePtr Mask(const ExprPtr& expr, const RegTypePtr& vector) {
-  auto mask = Register(expr, RegKind::MaskReg);
-  CHECK_SPAN(mask->GetShape() == vector->GetShape(), expr->span_) << "Mask lane mismatch";
-  return mask;
 }
 
 void Pmode(const Kwargs& kwargs) {
@@ -567,17 +588,33 @@ REGISTER_OP("reg.mem_bar")
 
 REGISTER_OP("reg.load")
     .set_op_category("RegOp")
-    .set_description("Read a continuous initialized Vec UB interval")
+    .set_description("Read initialized consecutive or block-strided elements from Vec UB")
     .set_reg_op("pto.vmi.vload")
     .add_argument("tile", "Source Vec Tile")
     .add_argument("offset", "Element offset")
     .set_attr<int>("lanes")
+    .set_attr<int>("block_stride")
     .set_input_memory(0, MemorySpace::Vec)
     .set_arg_effect(0, ArgEffect::Read)
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 2) << "reg.load expects tile, offset";
       auto lanes = Lanes(k);
-      auto t = Memory(a, lanes, true, /*linear_destination=*/false, /*native_decode=*/true);
+      const int stride = GetKwargOr<int>(k, "block_stride", 1);
+      auto tile = As<TileType>(a[0]->GetType());
+      CHECK_SPAN(tile, a[0]->span_) << "reg.load requires a Vec Tile";
+      int64_t extent = lanes;
+      const bool has_stride =
+          std::any_of(k.begin(), k.end(), [](const auto& kwarg) { return kwarg.first == "block_stride"; });
+      if (has_stride) {
+        CHECK_SPAN(Supported(tile->dtype_), a[0]->span_) << "Unsupported block-strided load dtype";
+        const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+        // VSLDB operates in whole 32-byte blocks. Bound all bytes of every
+        // active block instead of assuming an element mask protects a tail.
+        CHECK_SPAN(lanes % (32 / bytes) == 0, a[0]->span_)
+            << "block-strided reg.load requires whole 32-byte blocks";
+        extent = BlockStrideExtent(tile->dtype_, lanes, stride, a[0]->span_);
+      }
+      auto t = Memory(a, extent, true, /*linear_destination=*/false, /*native_decode=*/true, stride);
       return std::make_shared<RegType>(lanes, t->dtype_, RegKind::VecReg);
     });
 REGISTER_OP("reg.store")
@@ -596,7 +633,9 @@ REGISTER_OP("reg.store")
     .f_deduce_type([](const Args& a, const Kwargs& k) -> TypePtr {
       CHECK(a.size() == 3 || a.size() == 4) << "reg.store expects tile, offset, value, optional mask";
       auto v = Register(a[2], RegKind::VecReg);
-      auto t = Memory(a, StoreExtent(a, k), false, /*linear_destination=*/false, /*native_decode=*/false,
+      const auto extent =
+          BlockStrideExtent(v->GetDType(), v->GetShape(), GetKwargOr<int>(k, "block_stride", 1), a[0]->span_);
+      auto t = Memory(a, extent, false, /*linear_destination=*/false, /*native_decode=*/false,
                       GetKwargOr<int>(k, "block_stride", 0));
       CHECK(t->dtype_ == v->GetDType()) << "Store dtype mismatch";
       if (a.size() == 4) {
@@ -631,6 +670,7 @@ REGISTER_OP("reg.convert")
     .set_description("Explicit whitelist register conversion")
     .set_reg_op("pto.vmi.vcvt")
     .add_argument("value", "VecReg")
+    .add_argument("mask", "Optional MaskReg matching the source lanes")
     .set_attr<DataType>("dtype")
     .set_attr<std::string>("rounding")
     .set_attr<bool>("saturate")
@@ -1145,8 +1185,11 @@ RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
   auto validated_reg = As<RegType>(load ? validated->GetType() : call->args_[2]->GetType());
   INTERNAL_CHECK_SPAN(validated_reg, call->span_)
       << "Register memory effect validation produced a non-register result";
-  int64_t extent =
-      IsOp(call, "reg.store") ? StoreExtent(call->args_, call->kwargs_) : validated_reg->GetShape();
+  int64_t extent = validated_reg->GetShape();
+  const auto stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
+  if (stride != 1) {
+    extent = BlockStrideExtent(validated_reg->GetDType(), extent, stride, call->span_);
+  }
   // Endpoints are half-open ELEMENT coordinates relative to MemRef.base,
   // including both byte_offset / element_bytes and the TileView origin.
   // An absent root or endpoint means unknown, never an empty/zero access.

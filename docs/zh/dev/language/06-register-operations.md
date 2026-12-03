@@ -119,13 +119,17 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes)` | `tile`：Vec UB 内存中的源 Tile。`offset`：起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T`。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
-`offset` 的单位仍是元素。省略时保留连续写入行为。令元素字节数为 `E`、
-块宽为 `B = 32 / E`，活动 lane `i` 写入元素
+`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+块宽为 `B = 32 / E`，lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
+跨步 load 要求 `lanes` 为 `B` 的倍数，且实际读取的每个块均已初始化。
+PTOAS 将其降为 `vsldb`。
+单次访存的稀疏初始化证明最多检查 256 个块或已初始化区间。
+如果整个包围区间已初始化，也能证明读取安全。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
 仅认可实际写入的活动块。动态 offset 的运行时安全由调用者保证。内存效果查询返回
 包含空隙的保守包围区间，用于依赖和生命周期分析。
@@ -323,7 +327,7 @@ with pl.reg_scope():
 
 ## Dtype 转换
 
-`convert(value, *, dtype, rounding=None, saturate=None)` 返回与输入同 lane、
+`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` 返回与输入同 lane、
 具有目标 `dtype` 的 VecReg；packed FP4 解码后的 lane 数翻倍。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
 的舍入策略，`saturate` 显式指定是否饱和。它们不是通用开关，仅下表中的转换对可接受。
 
@@ -362,7 +366,10 @@ with pl.reg_scope():
 R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
-同 dtype 的 DSL 转换在两个可选属性均省略时返回原寄存器。
+FP32 转为 FP16、BF16、INT16 或 INT32 时，可传入与源 lane 数相同的 MaskReg。
+转换使用源元素的掩码粒度，并将未激活的结果 lane 清零。
+PyPTO 将掩码作为 `pto.vmi.vcvt` 的可选第二个操作数。省略 `mask` 时转换所有逻辑 lane。
+同 dtype 的 DSL 转换在省略 `rounding`、`saturate` 和 `mask` 时返回原寄存器。
 其余 dtype 转换对均拒绝。原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
 
