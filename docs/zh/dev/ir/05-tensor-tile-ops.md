@@ -176,6 +176,8 @@ FBUF 用 PYPTO 或 DSA_RP 规划器分配。
 
 向高维 ND 张量中的矩阵写回时，分区形状的各个前导维取 1，例如在 `[batch, row, col]` 写入
 `[1, rows, cols]`。Acc 写入 NZ 时，起始列须位于目标 C0 边界。只写一个 C0 块时可在 16 行对齐的位置写入部分行，跨多个 C0 块时须覆盖该 panel 的所有行。
+当编译器能证明列数满足对齐要求且源和目标窗口均在边界内时，Acc 的有效列数可以是运行时表达式。普通写回的列数为 0 时，GM 中的值保持不变。
+
 `pre_relu=True` 在缩放前执行 ReLU。无缩放或使用标量控制时，`st_phase=pl.STPhase.Partial`
 检查 final 生产者的 unit flag，`pl.STPhase.Final` 将其清除。逐列控制使用默认 phase。
 原子加按转换后的 GM 类型累加，目标类型支持 FP32、FP16、BF16、INT32、INT16、INT8，
