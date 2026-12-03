@@ -36,10 +36,35 @@
 namespace pypto {
 namespace ir {
 
+std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call) {
+  if (!IsOp(call, "tile.extract") || call->args_.empty() || !call->args_[0]) return {};
+  const auto source = As<TileType>(call->args_[0]->GetType());
+  const auto target = As<TileType>(call->GetType());
+  if (!source || !target) return {};
+  const auto channels = GetFixpipeScaleOperand(call);
+  const bool scaled = channels || GetFixpipeScalarOperand(call) || call->HasKwarg("pre_quant");
+  if (!scaled && !call->GetKwarg<bool>("pre_relu", false) && source->dtype_ == target->dtype_) return {};
+  if ((source->memory_space_ && source->memory_space_ != MemorySpace::Acc) ||
+      (target->memory_space_ && target->memory_space_ != MemorySpace::Mat)) {
+    return "tile.extract FIXPIPE requires an Acc source and Mat destination";
+  }
+  if (channels && handler.GetCapacityBytes(MemorySpace::Scaling) == 0) {
+    return "tile.extract with a FIXPIPE scale tile requires A5 Scaling memory";
+  }
+  if (!CubeMatWritebackUsesFixpipe(source->dtype_, target->dtype_, scaled)) {
+    return "tile.extract unscaled FIXPIPE conversion requires FP32 to FP16 or BF16";
+  }
+  constexpr auto kExtractMat = backend::BackendHandler::FixpipeDest::kExtractMat;
+  if (scaled && !handler.SupportsFixpipePreQuant(source->dtype_, target->dtype_, kExtractMat)) {
+    return "tile.extract pre_quant does not support " + source->dtype_.ToString() + " -> " +
+           target->dtype_.ToString() + " on the '" + handler.GetPtoTargetArch() + "' backend";
+  }
+  return {};
+}
+
 namespace {
 
-/// Checks that per-column moves have Scaling memory, and flags every
-/// `tile.assemble` whose FIXPIPE epilogue the backend cannot perform.
+/// Check per-column move storage and backend support for Acc-to-Mat extract and assemble epilogues.
 ///
 /// The epilogue only exists on the cube's Acc->Mat writeback (`pto.tinsert`,
 /// pto-isa `mte_l0c_l1`), so two things have to hold: the assemble must *be*
@@ -84,6 +109,13 @@ class FixpipeEpilogueVisitor : public IRVisitor {
   static constexpr size_t kSourceArg = 1;
 
   void CheckEpilogue(const CallPtr& call) {
+    if (IsOp(call, "tile.extract")) {
+      const auto error = GetFixpipeExtractError(*handler_, call);
+      if (!error.empty()) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
+      }
+      return;
+    }
     if (IsOp(call, "tile.move") && GetFixpipeScaleOperand(call) &&
         handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,

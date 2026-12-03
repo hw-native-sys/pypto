@@ -35,6 +35,7 @@
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
+#include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
@@ -74,6 +75,10 @@ extern const std::vector<std::string> mask_patterns;
 
 codegen::PTOCodegen& AsPto(codegen::CodegenBase& codegen_base);
 void CheckArity(const ir::CallPtr& op, std::string_view pto_op_name, size_t arity);
+/// Produce the i64 FIXPIPE word from a literal multiplier, FP32 SSA multiplier, or packed i64/u64 SSA word.
+std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dtype,
+                                  std::optional<double> constant, const ir::ExprPtr& operand = nullptr);
+
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen);
 void CheckSafeIdentifier(const std::string& value, const std::string& attr_name);

@@ -41,6 +41,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
@@ -360,8 +361,8 @@ static std::string MakeTileAssembleCodegenPTO(const CallPtr& op, codegen::Codege
     // v0.61 by round-tripping the op through `--emit-pto-ir`). `pto.tstore`
     // spells the same operand differently — see MakeTileStoreCodegenPTO.
     if (pre_quant.has_value()) {
-      const int64_t word = codegen::EncodeFixpipePreQuant(*pre_quant, result_tile_type->dtype_);
-      tins << " pre_quant " << codegen.GetOrEmitConstant(word, DataType::INT64) << " : i64";
+      tins << " pre_quant "
+           << pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile_type->dtype_, pre_quant) << " : i64";
     }
     tins << ") outs(" << dst;
     if (!dst_type.empty()) tins << " : " << dst_type;
@@ -1773,8 +1774,10 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
 
   auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
-    INTERNAL_CHECK_SPAN(op->args_.size() == 4, op->span_)
-        << op->op_->name_ << " requires 4 arguments, but got " << op->args_.size();
+    const auto channel_scale = ir::GetFixpipeScaleOperand(op);
+    const auto runtime_scale = ir::GetFixpipeScalarOperand(op);
+    INTERNAL_CHECK_SPAN(op->args_.size() == 4 || channel_scale || runtime_scale, op->span_)
+        << op->op_->name_ << " requires four arguments and an optional scale tile";
 
     const bool explicit_destination = ir::IsOp(op, "tile.extract_into");
     const size_t source_index = explicit_destination ? 1 : 0;
@@ -1824,16 +1827,47 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
     }
 
     codegen.EmitMxScaleExtractBinding(result_target, result_type, op->span_);
+    const auto scale = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
+    const bool relu = op->GetKwarg<bool>("pre_relu", false);
+    const auto result_tile = codegen.GetCurrentResultTileType();
+    const auto source_tile = ir::As<ir::TileType>(op->args_[source_index]->GetType());
+    if (scale || runtime_scale || channel_scale || relu ||
+        (result_tile && source_tile && result_tile->dtype_ != source_tile->dtype_)) {
+      CHECK_SPAN(source_tile && source_tile->memory_space_ == ir::MemorySpace::Acc && result_tile &&
+                     result_tile->memory_space_ == ir::MemorySpace::Mat,
+                 op->span_)
+          << "tile.extract FIXPIPE requires an Acc source and Mat destination";
+    }
     std::ostringstream oss;
     oss << "pto.textract ins(" << src << ", " << offsets[0] << ", " << offsets[1];
+    if (scale || runtime_scale) {
+      CHECK_SPAN(codegen.GetBackendHandler()->SupportsFixpipePreQuant(
+                     source_tile->dtype_, result_tile->dtype_, BackendHandler::FixpipeDest::kExtractMat),
+                 op->span_)
+          << "tile.extract pre_quant does not support " << source_tile->dtype_.ToString() << " -> "
+          << result_tile->dtype_.ToString() << " on this backend";
+      oss << ", "
+          << pto_ops_detail::EmitFixpipeScalarWord(codegen, result_tile->dtype_, scale, runtime_scale);
+    }
     if (!src_type.empty()) {
       oss << " : " << src_type << ", index, index";
+      if (scale || runtime_scale) oss << ", i64";
+    }
+    if (channel_scale) {
+      const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, channel_scale, codegen);
+      CHECK_SPAN(result_tile && ir::structural_equal(ir::CloneTypeWithoutMemRef(result_tile), expected) &&
+                     result_tile->dtype_ != DataType::HF8,
+                 op->span_)
+          << "tile.extract per-column scale requires a supported NZ Mat destination (PTOAS rejects HF8)";
+      oss << " fp " << codegen.GetExprAsCode(channel_scale) << " : "
+          << codegen.GetExprTypeAnnotation(channel_scale);
     }
     oss << ") outs(" << result_target;
     if (!result_type.empty()) {
       oss << " : " << result_type;
     }
     oss << ")";
+    if (relu) oss << " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
     codegen.Emit(oss.str());
     return std::string("");
   };

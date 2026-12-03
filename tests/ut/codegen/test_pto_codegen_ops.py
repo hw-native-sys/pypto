@@ -3799,6 +3799,7 @@ class TestFixpipeEpilogueCodegen:
                 identity: pl.Tensor[[32, 32], pl.FP16],
                 gm: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
                 out_mat: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+                out_window: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ):
                 fp_mat = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
                 fp = pl.tile.move(fp_mat, pl.Mem.Scaling)
@@ -3810,7 +3811,20 @@ class TestFixpipeEpilogueCodegen:
                 eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
                 copied = pl.tile.matmul(pl.tile.move(c_mat, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
                 out_mat = pl.tile.store(copied, [0, 0], out_mat)
-                return gm, out_mat
+                window = pl.tile.extract(
+                    c,
+                    16,
+                    16,
+                    [16, 16],
+                    target_memory=pl.Mem.Mat,
+                    dtype=pl.FP16,
+                    pre_quant=fp,
+                    pre_relu=True,
+                )
+                small_eye = pl.tile.extract(eye, 0, 0, [16, 16], target_memory=pl.Mem.Right)
+                result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), small_eye)
+                out_window = pl.tile.store(result, [0, 0], out_window)
+                return gm, out_mat, out_window
 
         return Prog
 
@@ -3841,6 +3855,7 @@ class TestFixpipeEpilogueCodegen:
         subprocess.run([ptoas, "--pto-arch=a5", "--pto-level=level3", str(src), "-o", str(dst)], check=True)
         cpp = dst.read_text()
         assert "TSTORE_FP" in cpp
+        assert "TEXTRACT_FP" in cpp
         assert "TMOV_FP" in cpp
         assert "TileType::Scaling" in cpp
 
@@ -4938,6 +4953,56 @@ class TestTileExtractCodegen:
         target = next((f for f in funcs if ir.is_incore_type(f.func_type)), funcs[0])
         single = ir.Program([target], target.name, optimized.span)
         return codegen_instance.generate(single)
+
+    def test_scalar_quantized_acc_window(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.INT8],
+                y: pl.Tensor[[64, 64], pl.INT8],
+                weight: pl.Tensor[[32, 16], pl.FP16],
+                dst: pl.Tensor[[16, 16], pl.FP32],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                x_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat)
+                y_mat = pl.load(y, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
+                acc = pl.matmul(
+                    pl.move(x_mat, target_memory=pl.MemorySpace.Left),
+                    pl.move(y_mat, target_memory=pl.MemorySpace.Right),
+                )
+                factor: pl.Scalar[pl.FP32] = pl.const(0.5, pl.FP32)
+                window = pl.tile.extract(
+                    acc,
+                    16,
+                    32,
+                    [16, 32],
+                    target_memory=pl.MemorySpace.Mat,
+                    dtype=pl.FP16,
+                    pre_quant=factor,
+                    pre_relu=True,
+                )
+                w = pl.load(weight, [0, 0], [32, 16], target_memory=pl.MemorySpace.Mat)
+                out = pl.matmul(
+                    pl.move(window, target_memory=pl.MemorySpace.Left),
+                    pl.move(w, target_memory=pl.MemorySpace.Right),
+                )
+                return pl.store(out, [0, 0], dst)
+
+        folded = passes.simplify()(Prog)
+        printed = ir.python_print(folded)
+        assert "pl._dump.call(" in printed
+        ir.assert_structural_equal(folded, pl.parse_program(printed))
+        source = self._generate_mlir(folded)
+        scale = re.search(r"(%[\w]+) = arith.constant 1056964608 : i64", source)
+        assert scale is not None
+        extract = next(
+            line for line in source.splitlines() if "pto.textract ins(" in line and "loc=acc" in line
+        )
+        assert f", {scale[1]} : " in extract
+        assert ", index, index, i64) outs(" in extract
+        assert "loc=mat, dtype=f16" in extract
+        assert "reluPreMode = #pto<relu_pre_mode normal_relu>" in extract
 
     def test_tile_extract_acc_to_mat_emits_pto_textract(self):
         """tile.extract from an Acc-source tile to Mat lowers to pto.textract."""

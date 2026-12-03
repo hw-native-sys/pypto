@@ -7050,6 +7050,49 @@ class TestTileExtractOp:
         tile_type = ir.TileType([r, c], dtype, memory_space=memory_space)
         return ir.Var("src", tile_type, span)
 
+    def test_extract_channel_scale_uses_original_column(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        scale = self._make_src_var(rows=1, cols=96, dtype=DataType.INT64, memory_space=ir.MemorySpace.Scaling)
+        call = tile.extract(
+            src, 16, 32, [16, 64], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale
+        )
+        assert len(call.args) == 5
+        assert call.args[4] is scale
+        with pytest.raises((TypeError, ValueError), match="aligned to 16 words"):
+            tile.extract(
+                src, 16, 3, [16, 64], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=scale
+            )
+
+    def test_extract_scaled_acc_window(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        call = tile.extract(
+            src,
+            16,
+            32,
+            [16, 64],
+            target_memory=ir.MemorySpace.Mat,
+            dtype=DataType.FP16,
+            pre_quant=0.5,
+            pre_relu=True,
+        )
+        assert isinstance(call.type, ir.TileType)
+        assert call.type.dtype == DataType.FP16
+        kwargs = dict(call.kwargs)
+        assert kwargs["pre_quant"] == 0.5
+        assert kwargs["pre_relu"]
+
+    def test_reject_unaligned_scalar_fixpipe_window(self):
+        src = self._make_src_var(dtype=DataType.INT32, memory_space=ir.MemorySpace.Acc)
+        with pytest.raises((TypeError, ValueError), match="source column offset must be a multiple of 16"):
+            tile.extract(
+                src, 1, 3, [16, 32], target_memory=ir.MemorySpace.Mat, dtype=DataType.FP16, pre_quant=1
+            )
+
+    def test_reject_extract_scale_on_mat_input(self):
+        src = self._make_src_var(memory_space=ir.MemorySpace.Mat)
+        with pytest.raises((TypeError, ValueError), match="require an Acc-to-Mat window"):
+            tile.extract(src, 0, 0, [16, 32], target_memory=ir.MemorySpace.Left, pre_quant=1.0)
+
     def test_tile_extract_basic(self):
         """tile.extract returns a TileType with the requested shape and src dtype."""
         src_var = self._make_src_var()

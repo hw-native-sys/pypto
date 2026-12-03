@@ -134,6 +134,8 @@ class Ascend910Handler : public BackendHandler {
   [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
                                              FixpipeDest dest) const override {
     if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
+    // CheckTMovAccToMat on A2/A3 accepts only signed INT8 from an FP32 Acc.
+    if (dest == FixpipeDest::kExtractMat && src == DataType::FP32) return dst == DataType::INT8;
     const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
     if (src == DataType::INT32) return dst_is_byte || dst == DataType::FP16;
     if (src == DataType::FP32) return dst_is_byte;

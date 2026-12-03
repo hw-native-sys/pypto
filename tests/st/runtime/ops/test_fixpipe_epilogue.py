@@ -168,6 +168,38 @@ def score_dequant_relu_to_mat(k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, out: pl.
 
 
 @pl.jit
+def score_dequant_relu_extract_window(
+    k: pl.Tensor, q: pl.Tensor, w: pl.Tensor, coefficient: pl.Tensor, out: pl.Out[pl.Tensor]
+):
+    """Extract a scaled, non-origin window and consume the resulting FP16 L1 tile."""
+    with pl.at(level=pl.Level.CORE_GROUP):
+        k_mat = pl.tile.load(k, [0, 0], [M, K], target_memory=pl.Mem.Mat)
+        q_mat = pl.tile.load(q, [0, 0], [N, K], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(
+            pl.tile.move(k_mat, target_memory=pl.Mem.Left),
+            pl.tile.move(pl.tile.transpose_view(q_mat), target_memory=pl.Mem.Right),
+        )
+        source = pl.tile.slice(acc, [M // 2, N // 2], [16, 32])
+        score_mat = pl.tile.extract(
+            source,
+            0,
+            0,
+            [M // 2, N // 2],
+            target_memory=pl.Mem.Mat,
+            dtype=pl.FP16,
+            pre_quant=pl.tensor.read(coefficient, [0]),
+            pre_relu=True,
+        )
+        w_mat = pl.tile.load(w, [0, 0], [N // 2, H], target_memory=pl.Mem.Mat)
+        y = pl.tile.matmul(
+            pl.tile.move(score_mat, target_memory=pl.Mem.Left),
+            pl.tile.move(w_mat, target_memory=pl.Mem.Right),
+        )
+        pl.tile.store(y, [0, 0], out)
+    return out
+
+
+@pl.jit
 def matmul_relu_to_mat(a: pl.Tensor, b: pl.Tensor, e: pl.Tensor, out: pl.Out[pl.Tensor]):
     """``relu(a @ b) @ e`` with the ReLU on the cube and no scale at all.
 
@@ -355,6 +387,37 @@ def vector_scale_writebacks(
     return gm_out, mat_out
 
 
+@pl.jit
+def vector_scale_extract(
+    lhs: pl.Tensor[[32, 64], pl.INT8],
+    rhs: pl.Tensor[[64, 32], pl.INT8],
+    channel_words: pl.Tensor[[1, 32], pl.INT64],
+    identity: pl.Tensor[[16, 16], pl.FP16],
+    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+        fp = pl.tile.move(
+            pl.tile.load(channel_words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling
+        )
+        source = pl.tile.slice(acc, [16, 16], [16, 16])
+        window = pl.tile.extract(
+            source,
+            0,
+            0,
+            [16, 16],
+            target_memory=pl.Mem.Mat,
+            dtype=pl.FP16,
+            pre_quant=fp,
+        )
+        eye = pl.tile.load(identity, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+        result = pl.matmul(pl.tile.move(window, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
+        pl.tile.store(result, [0, 0], out)
+    return out
+
+
 def _vector_scale_case():
     gen = torch.Generator().manual_seed(0)
     lhs = torch.randint(-4, 5, (32, 64), dtype=torch.int8, generator=gen)
@@ -382,6 +445,58 @@ def _vector_scale_case():
 @st.cases(_vector_scale_case())
 def test_vector_scale_fixpipe(case_run):
     """Each channel has a distinct DEQF16 multiplier on both output paths."""
+    case_run.assert_passed()
+
+
+def _vector_extract_case():
+    generator = torch.Generator().manual_seed(0)
+    lhs = torch.randint(-4, 5, (32, 64), dtype=torch.int8, generator=generator)
+    rhs = torch.randint(-4, 5, (64, 32), dtype=torch.int8, generator=generator)
+    factors = (torch.arange(32, dtype=torch.float32) + 1).reshape(1, 32) / 16
+    # The window begins in the second aligned block of scale words. Starting
+    # the FPC register at column zero would give smaller values in every column.
+    expected = ((lhs.int() @ rhs.int()).float()[16:, 16:] * factors[:, 16:]).half().float()
+    return st.case(
+        vector_scale_extract,
+        lhs,
+        rhs,
+        factors.view(torch.int32).to(torch.int64),
+        torch.eye(16, dtype=torch.float16),
+        torch.zeros(16, 16),
+        golden=lambda _: expected,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(_vector_extract_case())
+def test_fixpipe_vector_extract(case_run):
+    case_run.assert_passed()
+
+
+def _scaled_extract_case(*, packed: bool):
+    torch.manual_seed(0)
+    k = torch.randint(-4, 5, (M, K), dtype=torch.int8)
+    q = torch.randint(-4, 5, (N, K), dtype=torch.int8)
+    w = torch.randn(N // 2, H, dtype=torch.float16)
+    out = torch.zeros((M // 2, H), dtype=torch.float32)
+
+    def golden(_):
+        window = _int_score(k, q)[16 : 16 + M // 2, 32 : 32 + N // 2]
+        return _fixpipe_dequant(window, SCALE, relu=True).float() @ w.float()
+
+    coefficient = torch.tensor([SCALE], dtype=torch.float32)
+    if packed:
+        coefficient = coefficient.view(torch.int32).to(torch.int64)
+    return st.case(
+        score_dequant_relu_extract_window, k, q, w, coefficient, out, golden=golden, rtol=2e-2, atol=2e-2
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(_scaled_extract_case(packed=False), _scaled_extract_case(packed=True))
+def test_scaled_extract_window(case_run):
     case_run.assert_passed()
 
 

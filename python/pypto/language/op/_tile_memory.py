@@ -446,17 +446,28 @@ def extract(
     shape: Sequence[IntLike],
     *,
     target_memory: MemorySpace,
+    dtype: DataType | None = None,
+    pre_quant: float | Scalar | Tile | None = None,
+    pre_relu: bool = False,
 ) -> Tile:
     """Extract a sub-tile from ``src`` at ``(index_row, index_col)`` — ISA TEXTRACT.
 
-    Maps to ISA TEXTRACT Variant 1 (Standard Extract). The result tile has the
-    given static ``shape`` and lives in ``target_memory``.
+    The result tile has the given static ``shape`` in ``target_memory``.
 
     Args:
         src: Source tile (typically in Mat or Acc memory)
+        dtype: Destination dtype. The default preserves the source dtype.
+        pre_quant: A literal or FP32 scalar multiplier, or a packed INT64/UINT64 scalar control word.
+            On A5 a packed ``Mem.Scaling`` tile selects per-column scaling. The starting column
+            in the original accumulator must be a constant multiple of 16. Word ``k`` scales original
+            accumulator column ``k`` even when ``src`` is a slice.
+            Select a supported destination dtype with ``dtype``.
+        pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset
-        index_col: Starting col offset
-        shape: Static 2D shape of the extracted sub-tile
+        index_col: Starting column. FIXPIPE requires a multiple of 16, including at runtime
+            when a scalar scale uses a dynamic column.
+        shape: Static 2D shape of the extracted sub-tile. FIXPIPE Mat tiles have a multiple
+            of 16 physical rows and row widths in whole 32-byte blocks.
         target_memory: Destination memory space —
             ``Left`` / ``Right`` for Mat sources, ``Mat`` for Acc sources
 
@@ -470,6 +481,9 @@ def extract(
         col,
         shape=_normalize_intlike(shape),
         target_memory=target_memory,
+        dtype=dtype,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
+        pre_relu=pre_relu,
     )
     return Tile(expr=call_expr)
 

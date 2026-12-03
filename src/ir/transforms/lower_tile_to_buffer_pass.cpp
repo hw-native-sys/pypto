@@ -1431,10 +1431,17 @@ class TileToBufferMutator : public IRMutator {
       return Empty(call->span_);
     }
     if (IsOp(call, "tile.extract")) {
+      CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call), call->span_)
+          << "LowerTileToBuffer: tile.extract FIXPIPE scale operand requires TileIR";
       INTERNAL_CHECK_SPAN(result && call->args_.size() == 4, call->span_)
           << "Internal error: tile.extract requires source, offsets, shape and a result";
       const auto& entry = OpRegistry::GetInstance().GetEntry(call->op_->name_);
       ValidateKwargs(call->kwargs_, entry.GetOp()->GetAttrs(), call->op_->name_);
+      CHECK_SPAN(
+          !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") && !call->GetKwarg<bool>("pre_relu", false) &&
+              As<TileType>(call->args_[0]->GetType())->dtype_ == As<TileType>(result->GetType())->dtype_,
+          call->span_)
+          << "LowerTileToBuffer: tile.extract FIXPIPE conversion requires TileIR";
       // The static window shape already selected the destination descriptor.
       return Operation(
           "buffer.extract",

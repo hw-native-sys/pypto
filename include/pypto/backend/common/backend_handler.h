@@ -458,8 +458,9 @@ class BackendHandler {
    * destination has to be part of the query rather than implied by the dtypes.
    */
   enum class FixpipeDest {
-    kMat,  ///< Acc -> Mat (L1), `pto.tinsert` / `mte_l0c_l1`
-    kGm,   ///< Acc -> GM,        `pto.tstore`  / `mte_l0c_gm`
+    kMat,         ///< Acc -> Mat (L1), `pto.tinsert` / `mte_l0c_l1`
+    kGm,          ///< Acc -> GM,        `pto.tstore`  / `mte_l0c_gm`
+    kExtractMat,  ///< Acc window -> Mat (L1), `pto.textract`
   };
 
   /**

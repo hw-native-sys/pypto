@@ -968,8 +968,9 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
           quant_id.reset();
           continue;
         }
-        if (GetFixpipeScaleOperand(call) ||
-            ((IsOp(call, "tile.store") || IsOp(call, "tile.assemble")) && call->HasKwarg("pre_quant"))) {
+        if (GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+            ((IsOp(call, "tile.store") || IsOp(call, "tile.assemble") || IsOp(call, "tile.extract")) &&
+             call->HasKwarg("pre_quant"))) {
           quant_id.reset();
         }
         if (auto result = As<TileType>(call->GetType());

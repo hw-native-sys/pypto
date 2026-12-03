@@ -68,6 +68,98 @@ def _run_pass(program: ir.Program) -> ir.Program:
 class TestSliceIntoExtract:
     """A Mat tile.slice consumed by tile.extract is folded into the extract."""
 
+    @staticmethod
+    def _fixpipe_extract(control, origin, scale_words, *, folded=False, bare=False, valid_cols=None):
+        base = "acc" if folded else "sub"
+        valid = "" if valid_cols is None else f", valid_shape=[16, {valid_cols}]"
+        source = "" if folded else f"        sub = pl.tile.slice(acc, [16, 32], [16, {origin}]{valid})\n"
+        row, col = (16, origin) if folded else (0, 0)
+        call = (
+            f"pl.tile.extract({base}, {row}, {col}, [16, 16], target_memory=pl.Mem.Mat, "
+            f"dtype=pl.FP16, pre_quant={control}, pre_relu=True)"
+        )
+        action = f"        {call}" if bare else f"        return {call}"
+        return_type = "" if bare else " -> pl.Tile[[16, 16], pl.FP16, pl.Mem.Mat]"
+        return pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.InCore)\n"
+            "    def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], "
+            f"words: pl.Tile[[1, {scale_words}], pl.INT64, pl.Mem.Scaling], "
+            f"factor: pl.Scalar[pl.FP32]){return_type}:\n{source}{action}\n"
+        )
+
+    @pytest.mark.parametrize("control", ["words", "factor", "pl.const(1065353216, pl.UINT64)"])
+    @pytest.mark.parametrize("bare", [False, True], ids=["return", "eval"])
+    def test_scaled_acc_extract_uses_absolute_window_and_preserves_control(self, control, bare):
+        before = self._fixpipe_extract(control, 16, 32, bare=bare)
+        expected = self._fixpipe_extract(control, 16, 32, folded=True, bare=bare)
+        # Packed words keep their original column indices when the data window is rebased.
+        ir.assert_structural_equal(_run_pass(before), expected)
+
+    @pytest.mark.parametrize(
+        "input_slice", [None, "", ", valid_shape=[8, 32]"], ids=["root", "slice", "partial"]
+    )
+    @pytest.mark.parametrize("final_slice", [False, True])
+    def test_fixpipe_extract_rejects_shape_changing_acc_alias(self, input_slice, final_slice):
+        # Changing the origin's shape changes which physical accumulator columns an apparent row spans.
+        # A final slice or even a full new extent cannot restore the original coordinates.
+        origin = (
+            "        origin = pl.tile.reshape(acc, [64, 32])\n"
+            if input_slice is None
+            else f"        origin = pl.tile.slice(acc, [16, 32], [16, 16]{input_slice})\n"
+        )
+        new_shape = "[64, 32]" if input_slice is None else "[32, 16]"
+        source = "sub" if final_slice else "reshaped"
+        last = "        sub = pl.tile.slice(reshaped, [16, 16], [0, 0])\n" if final_slice else ""
+        program = pl.parse_program(
+            "@pl.program\n"
+            "class Program:\n"
+            "    @pl.function(type=pl.FunctionType.InCore)\n"
+            "    def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], "
+            "factor: pl.Scalar[pl.FP32]):\n"
+            f"{origin}        reshaped = pl.tile.reshape(origin, {new_shape})\n"
+            f"{last}        pl.tile.extract({source}, 0, 0, [16, 16], target_memory=pl.Mem.Mat, "
+            "dtype=pl.FP16, pre_quant=factor)\n"
+        )
+        with pytest.raises(ValueError, match="requires an exact accumulator window"):
+            _run_pass(program)
+
+    def test_reshaped_sibling_does_not_invalidate_original_accumulator(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc], factor: pl.Scalar[pl.FP32]):
+                sibling = pl.tile.reshape(acc, [64, 32])
+                pl.tile.extract(
+                    acc, 16, 16, [16, 16], target_memory=pl.Mem.Mat, dtype=pl.FP16, pre_quant=factor
+                )
+                return sibling
+
+        ir.assert_structural_equal(_run_pass(Program), Program)
+
+    def test_scaled_acc_extract_explicit_valid_extent(self):
+        expected = self._fixpipe_extract("words", 16, 32, folded=True)
+        # All 32 valid columns preserve the exact slice. Twelve cannot provide the requested 16 columns.
+        full = self._fixpipe_extract("words", 16, 32, valid_cols=32)
+        ir.assert_structural_equal(_run_pass(full), expected)
+        narrowed = self._fixpipe_extract("factor", 16, 32, valid_cols=12)
+        with pytest.raises(ValueError, match="requires an exact accumulator window"):
+            _run_pass(narrowed)
+
+    @pytest.mark.parametrize(
+        ("control", "origin", "words", "message"),
+        [
+            ("words", 3, 32, "aligned to 16 words"),
+            ("factor", 3, 32, "must be a multiple of 16"),
+            ("words", 16, 16, "cover the destination window"),
+        ],
+    )
+    def test_scaled_acc_extract_validates_absolute_column(self, control, origin, words, message):
+        program = self._fixpipe_extract(control, origin, words)
+        with pytest.raises(ValueError, match=message):
+            _run_pass(program)
+
     def test_zero_offset_slice_folded(self):
         """An offset-0 full-shape Mat ``tile.slice`` feeding ``tile.extract``
         is dropped; the extract reads the slice's source directly."""

@@ -450,8 +450,11 @@ void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const 
       << op_name << " requires a row-major FIXPIPE scale tile with one valid row";
 }
 
+}  // namespace
+
 void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
-                                    bool to_gm, const Span& span, const std::string& op_name) {
+                                    bool to_gm, const Span& span, const std::string& op_name,
+                                    std::optional<int64_t> window_end) {
   CHECK_SPAN(acc && acc->shape_.size() == 2 && acc->GetMemorySpace() == MemorySpace::Acc, span)
       << op_name << " requires a 2D Acc source tile";
   CHECK_SPAN(scale && scale->GetMemorySpace() == MemorySpace::Scaling, span)
@@ -466,11 +469,16 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
   const auto acc_cols = As<ConstInt>(acc->shape_[1]);
   const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
   const auto scale_cols = As<ConstInt>(scale_view.valid_shape[1]);
-  CHECK_SPAN(AreExprsEqual(acc_view.valid_shape[1], scale_view.valid_shape[1]) ||
-                 (scale_cols && ((valid_cols && valid_cols->value_ <= scale_cols->value_) ||
-                                 (acc_cols && acc_cols->value_ <= scale_cols->value_))),
-             span)
-      << op_name << " requires at least one valid scale word per valid Acc column";
+  if (window_end) {
+    CHECK_SPAN(scale_cols && *window_end <= scale_cols->value_, span)
+        << op_name << " scale tile must cover the destination window from index_col";
+  } else {
+    CHECK_SPAN(AreExprsEqual(acc_view.valid_shape[1], scale_view.valid_shape[1]) ||
+                   (scale_cols && ((valid_cols && valid_cols->value_ <= scale_cols->value_) ||
+                                   (acc_cols && acc_cols->value_ <= scale_cols->value_))),
+               span)
+        << op_name << " requires at least one valid scale word per valid Acc column";
+  }
 
   // PTO-ISA GetVectorPreQuantMode[Gm]. FP32 with a scale is a quantizing
   // conversion only for the GM overload.
@@ -484,6 +492,8 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
       << op_name << " does not support FIXPIPE vector pre-quantization from " << acc->dtype_.ToString()
       << " to " << dtype.ToString();
 }
+
+namespace {
 
 TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
                               const Span& span, const std::string& op_name) {

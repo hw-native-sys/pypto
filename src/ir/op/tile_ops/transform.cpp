@@ -792,8 +792,9 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
   // tile.extract(src, index_row, index_col, shape) — ISA TEXTRACT Variant 1.
   // shape carries the static destination shape (2D MakeTuple of ConstInt).
   // target_memory kwarg drives the destination memory space.
-  CHECK(args.size() == 4) << "tile.extract requires exactly 4 arguments "
-                          << "(src, index_row, index_col, shape), but got " << args.size();
+  CHECK(args.size() == 4 || args.size() == 5)
+      << "tile.extract requires 4 arguments and an optional scale "
+      << "(src, index_row, index_col, shape), but got " << args.size();
 
   auto src_type = As<TileType>(args[0]->GetType());
   CHECK(src_type) << "tile.extract requires src to be a TileType, but got " << args[0]->GetType()->TypeName();
@@ -871,6 +872,64 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
   // to agree on the default.
   const MemorySpace target = GetKwargOr<MemorySpace>(kwargs, "target_memory", MemorySpace::Vec);
 
+  const DataType dtype = GetKwargOr<DataType>(kwargs, "dtype", src_type->dtype_);
+  const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  const auto operand_type = args.size() == 5 ? args.back()->GetType() : nullptr;
+  const auto runtime_scale = As<ScalarType>(operand_type);
+  const auto channel_scale = As<TileType>(operand_type);
+  if (operand_type) {
+    CHECK_SPAN(!scalar_scale, args[0]->span_) << "tile.extract requires a single pre_quant control";
+    CHECK_SPAN(channel_scale || (runtime_scale && (runtime_scale->dtype_ == DataType::FP32 ||
+                                                   runtime_scale->dtype_ == DataType::INT64 ||
+                                                   runtime_scale->dtype_ == DataType::UINT64)),
+               args[4]->span_)
+        << "tile.extract requires an FP32 multiplier, INT64/UINT64 word, or Scaling tile";
+  }
+  if (channel_scale) {
+    const auto& scale = channel_scale;
+    const auto col = As<ConstInt>(args[2]);
+    const auto width = As<ConstInt>(dst_shape[1]);
+    // SetFPC discards the low seven bits of the FP-buffer byte address.
+    // A packed 64-bit word corresponds to each original accumulator column.
+    CHECK_SPAN(col && col->value_ >= 0 && col->value_ % 16 == 0, args[2]->span_)
+        << "tile.extract per-column scale requires a static column offset aligned to 16 words";
+    CHECK_SPAN(col->value_ <= 512 - width->value_, args[2]->span_)
+        << "tile.extract scaled window cannot exceed the 512-word FIXPIPE buffer";
+    ValidateFixpipeVectorWriteback(src_type, scale, dtype, /*to_gm=*/false, args[0]->span_, "tile.extract",
+                                   col->value_ + width->value_);
+  }
+  const bool scaled = scalar_scale || runtime_scale || channel_scale;
+  if (scaled || GetKwargOr<bool>(kwargs, "pre_relu", false) || dtype != src_type->dtype_) {
+    // FIXPIPE reads L0C and writes a compact NZ512 L1 window. Keep the dtype
+    // and activation attached to that transfer as its memory space is inferred.
+    CHECK_SPAN(target == MemorySpace::Mat &&
+                   (!src_type->memory_space_ || src_type->memory_space_ == MemorySpace::Acc),
+               args[0]->span_)
+        << "tile.extract dtype conversion, pre_quant and pre_relu require an Acc-to-Mat window";
+    CHECK_SPAN(src_type->dtype_ == DataType::INT32 || src_type->dtype_ == DataType::FP32, args[0]->span_)
+        << "tile.extract FIXPIPE requires an INT32 or FP32 accumulator";
+    CHECK_SPAN(CubeMatWritebackUsesFixpipe(src_type->dtype_, dtype, scaled), args[0]->span_)
+        << "tile.extract requires pre_quant for this destination dtype; unscaled conversion supports "
+           "FP32 to FP16 or BF16";
+    // FIXPIPE addresses the 32-bit L0C source in 64-byte units. A dynamic
+    // origin carries the same alignment precondition as the ISA window.
+    if (const auto col = As<ConstInt>(args[2])) {
+      CHECK_SPAN(col->value_ % 16 == 0, args[2]->span_)
+          << "tile.extract FIXPIPE source column offset must be a multiple of 16";
+    }
+    // The NZ write uses physical row counts for both source and destination pitches.
+    const auto acc_view = tile_view_semantics::GetEffectiveTileView(*src_type);
+    CHECK_SPAN(
+        acc_view.compact == CompactMode::null || AreExprsEqual(acc_view.valid_shape[0], src_type->shape_[0]),
+        args[0]->span_)
+        << "tile.extract FIXPIPE requires noncompact Acc storage or fully valid Acc rows";
+    CHECK_SPAN(As<ConstInt>(dst_shape[0])->value_ % 16 == 0, args[0]->span_)
+        << "tile.extract FIXPIPE destination rows must be aligned to 16";
+    // FIXPIPE rounds the transfer width up to a whole 32-byte block.
+    CHECK_SPAN(As<ConstInt>(dst_shape[1])->value_ % (256 / dtype.GetBit()) == 0, args[0]->span_)
+        << "tile.extract FIXPIPE destination rows must span whole 32-byte blocks";
+  }
+
   tile_view_semantics::SetTileLayout(tile_view,
                                      tile_view_semantics::GetImplicitTileLayout(dst_shape, target));
 
@@ -929,7 +988,7 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
   // Canonicalize the view once, against the space it is actually a view of --
   // not against nullopt, which would let OpRegistry::Create re-interpret a
   // collapsed view under a different space's implicit layout.
-  return std::make_shared<TileType>(dst_shape, src_type->dtype_, std::nullopt, tile_view, target);
+  return std::make_shared<TileType>(dst_shape, dtype, std::nullopt, tile_view, target);
 }
 
 REGISTER_OP("tile.extract")
@@ -939,7 +998,12 @@ REGISTER_OP("tile.extract")
     .add_argument("index_row", "Starting row offset (ScalarType INT64/UINT64/INDEX)")
     .add_argument("index_col", "Starting col offset (ScalarType INT64/UINT64/INDEX)")
     .add_argument("shape", "Static destination shape (TupleType, 2D MakeTuple of ConstInt)")
+    .add_argument("scale", "Optional A5 packed FIXPIPE column parameters (Scaling tile)")
     .set_attr<MemorySpace>("target_memory")
+    .set_attr<DataType>("dtype")
+    .set_attr<double>("pre_quant")
+    .set_attr<bool>("pre_relu")
+    .set_input_memory(4, MemorySpace::Scaling)
     .set_output_memory_from_kwarg("target_memory", MemorySpace::Vec)
     // pto.textract repacks a strided window of src (row pitch = src cols) into a
     // dense dst (row pitch = dst cols) while reading src.  With dst on src's

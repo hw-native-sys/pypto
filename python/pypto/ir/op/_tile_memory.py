@@ -38,7 +38,11 @@ from ._pad_value import normalize_pad_value
 
 
 def _fixpipe_epilogue_kwargs(
-    op_name: str, pre_quant: float | Expr | None, pre_relu: bool | Expr
+    op_name: str,
+    pre_quant: float | Expr | None,
+    pre_relu: bool | Expr,
+    *,
+    args: list[Expr] | None = None,
 ) -> dict[str, Any]:
     """Build the FIXPIPE ``pre_quant`` / ``pre_relu`` op kwargs, or none at all.
 
@@ -49,6 +53,22 @@ def _fixpipe_epilogue_kwargs(
     ``float`` is always stored (the op declares ``set_attr<double>``, which an
     ``int`` would fail to cast).
     """
+    # Bare DSL integers can arrive as INDEX constants. Only an explicit 64-bit
+    # integer dtype makes a constant a packed word, exactly like the same SSA scalar.
+    numeric_constant = isinstance(pre_quant, _ir_core.ConstFloat) or (
+        isinstance(pre_quant, _ir_core.ConstInt) and pre_quant.dtype not in (DataType.INT64, DataType.UINT64)
+    )
+    if args is not None and isinstance(pre_quant, Expr) and not numeric_constant:
+        value_type = pre_quant.type
+        if not isinstance(value_type, _ir_core.TileType) and not (
+            isinstance(value_type, _ir_core.ScalarType)
+            and value_type.dtype in (DataType.FP32, DataType.INT64, DataType.UINT64)
+        ):
+            raise TypeError(
+                f"{op_name}: expected an FP32 multiplier, INT64/UINT64 control word or Scaling tile"
+            )
+        args.append(pre_quant)
+        pre_quant = None
     scale, relu = resolve_fixpipe_epilogue(op_name, pre_quant, pre_relu)
     kwargs: dict[str, Any] = {}
     if scale is not None:
@@ -913,32 +933,45 @@ def extract(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     *,
     target_memory: MemorySpace,
+    dtype: DataType | None = None,
+    pre_quant: float | Expr | None = None,
+    pre_relu: bool | Expr = False,
     span: Span | None = None,
 ) -> Call:
     """Extract a sub-tile from src at (index_row, index_col).
 
-    Maps to ISA TEXTRACT Variant 1 (Standard Extract). The result tile has the
+    Maps to ISA TEXTRACT. The result tile has the
     given static ``shape`` and lives in ``target_memory``.
 
     Args:
         src: Source tile expression (TileType, 2D)
+        dtype: Destination dtype. The default preserves the source dtype.
+        pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or an A5
+            packed Scaling tile indexed by original accumulator column even for sliced sources.
+            Its absolute column offset must be a constant multiple of 16 words.
+        pre_relu: Apply ReLU before scaling the accumulator.
         index_row: Starting row offset (int or Expr)
-        index_col: Starting col offset (int or Expr)
+        index_col: Starting column offset (int or Expr). FIXPIPE requires a multiple of 16.
         shape: Static destination shape (2-element sequence or MakeTuple of ConstInt)
         target_memory: Destination memory space (Left/Right for Mat sources, Mat for Acc sources)
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
-        Call expression with TileType[shape, src.dtype] in target_memory
+        Call expression with the requested dtype and shape in target_memory
     """
     actual_span = _get_span_or_capture(span)
     shape_tuple = _to_make_tuple(shape, actual_span)
     row_expr = _normalize_expr(index_row, actual_span, int_dtype=DataType.INDEX)
     col_expr = _normalize_expr(index_col, actual_span, int_dtype=DataType.INDEX)
+    args: list[Expr] = [src, row_expr, col_expr, shape_tuple]
+    kwargs = _fixpipe_epilogue_kwargs("tile.extract", pre_quant, pre_relu, args=args)
+    kwargs["target_memory"] = target_memory
+    if dtype is not None:
+        kwargs["dtype"] = dtype
     return _ir_core.create_op_call(
         "tile.extract",
-        [src, row_expr, col_expr, shape_tuple],
-        {"target_memory": target_memory},
+        args,
+        kwargs,
         actual_span,
     )
 
