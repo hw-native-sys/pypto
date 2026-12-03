@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -37,6 +39,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
@@ -161,6 +164,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
     current_func_ = func;
     handle_contexts_.reset();
+    deferred_gets_.reset();
     current_plan_ = nullptr;
     current_alias_to_ctx_.clear();
     current_tuple_to_ctx_.clear();
@@ -201,7 +205,10 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     pending_prefix_.clear();
+    // A shared Call node may be evaluated by multiple SSA definitions with different consumers.
+    current_lhs_ = op->var_.get();
     auto value = VisitExprWithPrefixSynthesis(op->value_);
+    current_lhs_ = nullptr;
     if (pending_prefix_.empty() && value.get() == op->value_.get()) return op;
 
     auto assign = op;
@@ -287,6 +294,20 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
           << (is_put ? "destination " : "source ") << DescribeDistValue(window);
+      if (!is_put) {
+        if (!deferred_gets_) deferred_gets_ = CollectDeferredScatterGets(current_func_->body_);
+        auto attrs = call->attrs_;
+        const std::string mode = deferred_gets_->count(current_lhs_) ? "defer" : "wait";
+        auto entry = std::find_if(attrs.begin(), attrs.end(),
+                                  [](const auto& attr) { return attr.first == kAttrGetCompletionMode; });
+        if (entry != attrs.end()) {
+          entry->second = mode;
+        } else {
+          attrs.emplace_back(kAttrGetCompletionMode, mode);
+        }
+        return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs),
+                                      call->GetType(), call->span_);
+      }
       return call;
     }
 
@@ -465,6 +486,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   std::unordered_map<const Var*, VarPtr> current_alias_to_ctx_;
   std::unordered_map<const Var*, std::vector<VarPtr>> current_tuple_to_ctx_;
   std::optional<std::unordered_map<const Var*, VarPtr>> handle_contexts_;
+  const Var* current_lhs_ = nullptr;
+  std::optional<std::unordered_set<const Var*>> deferred_gets_;
   std::vector<StmtPtr> pending_prefix_;
   std::unordered_set<std::string> local_ctx_names_;
   bool can_emit_prefix_ = false;

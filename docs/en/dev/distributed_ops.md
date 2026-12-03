@@ -69,7 +69,7 @@ Both directions can reuse a session across peers and views of the same InCore
 window parameter, even when the host places both windows in the same domain.
 For tensor GET, call `wait_event(event)` or `defer_wait_event(event)`. For tile PUT and GET,
 wait and defer also accept the session that submitted the transfer. An in-kernel wait returns success to the caller. Deferring hands completion
-to the task so its consumers can use the destination after logical completion. The A5 TMR backend lowers an explicit session and single-segment tile PUT and GET through Simpler. In the lowered control flow, each transfer must reach exactly one `defer_wait_event` in its branch and iteration. Tensor event GET and in-kernel `wait_event` have frontend and IR support only.
+to the task so its consumers can use the destination after logical completion. On A5 TMR, tile GETs consumed by `wait_event` use native PTOAS Scatter GET and wait. Those consumed by `defer_wait_event` use Simpler's combined submission and completion registration. Each waitable GET requires exactly one completion in its branch and loop iteration. A5 TMR lowers tile PUT with `defer_wait_event` through Simpler Gather PUT. Tensor event GET has frontend and IR support only.
 
 One session can fetch from different peers. Each GET immediately submits and registers a task completion. Dependent tasks can consume the destinations after the issuing task retires.
 

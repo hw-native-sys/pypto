@@ -1553,6 +1553,10 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
     AsPto(backend).EmitUrmaScatterGet(op);
     return std::string{};
   });
+  reg("pld.system.wait_event", [](const ir::CallPtr& op, codegen::CodegenBase& backend) {
+    AsPto(backend).EmitUrmaWaitEvent(op);
+    return std::string{};
+  });
   // The verifier pairs the event with its GET or PUT, whose helper registers completion at
   // submission.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });

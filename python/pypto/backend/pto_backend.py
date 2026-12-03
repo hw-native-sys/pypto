@@ -464,8 +464,8 @@ static __aicore__ void pypto_urma_check_status(__gm__ int64_t* raw_args, bool ok
 
 _URMA_SCATTER_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
-// One cache line per physical sender in the task's GM scratch tensor. The
-// immediate submission consumes both descriptors before this slot is reused.
+// One cache line per physical sender in the task's GM scratch tensor. ISA
+// stages WQEs from both descriptors before the next submit reuses the slot.
 struct alignas(64) PyptoScatterDescriptors {
   pto::comm::ScatterSegment destination;
   pto::comm::ScatterSource source;
@@ -473,13 +473,13 @@ struct alignas(64) PyptoScatterDescriptors {
 static_assert(sizeof(PyptoScatterDescriptors) == 64);
 
 template <typename T>
-static __aicore__ void pypto_urma_scatter_get(
+static __aicore__ __gm__ PyptoScatterDescriptors* pypto_urma_prepare_scatter(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
     __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
-  AsyncCtx async = get_async_ctx(raw_args);
-  if (!session.valid) return;  // The builder already published the error.
+  if (!session.valid) return nullptr;  // The builder already published the error.
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
+  // ISA assigns a disjoint group of jetties to each issuing AIV, including MIX siblings.
   const auto width = session.cfg.urma.qpCount;
   constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
   if (width == 0 || session.qpIdxBase / width >= slots ||
@@ -487,9 +487,8 @@ static __aicore__ void pypto_urma_scatter_get(
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
-    pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    pto2::detail::defer_flush(async);
-    return;
+    pypto_urma_check_status(raw_args, false);
+    return nullptr;
   }
   auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[session.qpIdxBase / width];
   desc.destination.addr = reinterpret_cast<__gm__ uint8_t*>(dst);
@@ -501,8 +500,15 @@ static __aicore__ void pypto_urma_scatter_get(
   pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
   dsb(DSB_DDR);
 #endif
-  // Simpler publishes submission and registration failures to this task.
-  send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), session);
+  return &desc;
+}
+
+extern "C" {
+static __aicore__ __gm__ int8_t* pypto_urma_scatter_source(__gm__ int8_t* segments) {
+  auto* desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(segments);
+  return desc ? reinterpret_cast<__gm__ int8_t*>(&desc->source) : nullptr;
+}
+
 }
 #endif
 """
@@ -1065,13 +1071,13 @@ def _uses_urma_transfer(func: _ir_core.Function) -> bool:
     return _backend_core.analyze_ascend_kernel_abi(func).uses_urma_transfer
 
 
-def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType]]:
-    """Collect ``(op name, dtype)`` for every async transfer in *func*."""
+def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType, bool]]:
+    """Collect the op, element type and native-submission flag for each required wrapper."""
 
     class _UrmaFinder(_ir_core.IRVisitor):
         def __init__(self) -> None:
             super().__init__()
-            self.pairs: set[tuple[str, _DataType]] = set()
+            self.pairs: set[tuple[str, _DataType, bool]] = set()
 
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
@@ -1079,7 +1085,8 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
                 if ir_op.name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
-                        self.pairs.add((ir_op.name, endpoint.dtype))
+                        native = ir_op.name == _URMA_SCATTER_OP and op.attrs.get("completion_mode") == "wait"
+                        self.pairs.add((ir_op.name, endpoint.dtype, native))
             super().visit_call(op)
 
     finder = _UrmaFinder()
@@ -1101,26 +1108,43 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     wrappers: list[str] = []
     scatter_wrappers: list[str] = []
     gather_wrappers: list[str] = []
-    for name, dtype in sorted(pairs, key=lambda item: (item[0], str(item[1]))):
+    for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
         suffix = _codegen_core.data_type_to_mlir(dtype)
         if name in _URMA_TILE_OPS:
             suffix = suffix.removeprefix("!pto.")
         if suffix.startswith("!pto.") or suffix in {"index", "i1"}:
             raise ValueError(f"{name} does not support element type {suffix!r}")
         cpp_type = dtype.to_c_type_string()
-        if name in _URMA_TILE_OPS:
-            # Both directions take the same argument order; only the helper they
-            # forward to differs. dst/src keep their op meaning, so the Gather
-            # helper treats dst as the remote endpoint and Scatter treats src as
-            # one.
-            helper = "pypto_urma_scatter_get" if name == _URMA_SCATTER_OP else "pypto_urma_gather_put"
-            bucket = scatter_wrappers if name == _URMA_SCATTER_OP else gather_wrappers
-            bucket.append(
-                f'extern "C" {{ static __aicore__ void {helper}_{suffix}(\n'
+        if name == _URMA_GATHER_OP:
+            gather_wrappers.append(
+                f'extern "C" {{ static __aicore__ void pypto_urma_gather_put_{suffix}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
-                f"  {helper}(args, comm, session, scratch, dst, src, bytes, peer);\n}} }}"
+                f"  pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);\n}} }}"
+            )
+            continue
+        if name == _URMA_SCATTER_OP:
+            symbol = "pypto_urma_prepare_scatter" if native else "pypto_urma_scatter_get"
+            result = "__gm__ int8_t*" if native else "void"
+            submit = (
+                "  return reinterpret_cast<__gm__ int8_t*>(desc);"
+                if native
+                else "  if (!desc) return;\n"
+                "  AsyncCtx async = get_async_ctx(args);\n"
+                "  session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;\n"
+                "  session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;\n"
+                "  session.batchSize = UINT32_MAX;\n"
+                "  send_request_entry(async, UrmaTget(&desc->destination, 1, &desc->source, 1), session);"
+            )
+            scatter_wrappers.append(
+                f'extern "C" {{ static __aicore__ {result} {symbol}_{suffix}(\n'
+                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
+                f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
+                "    int64_t bytes, int64_t peer) {\n"
+                "  auto* desc = pypto_urma_prepare_scatter(\n"
+                "      args, comm, session, scratch, dst, src, bytes, peer);\n"
+                f"{submit}\n}} }}"
             )
             continue
         is_put = name == _URMA_PUT_ASYNC_OP

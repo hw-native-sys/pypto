@@ -214,6 +214,21 @@ Python future、host callback 或等待信号的 host thread。需要在同一�
 因此该值以单次远程写抵达对端，中间不经过全局内存往返。短形式 `pld.remote_store`
 会按传入的操作数在两者之间分派。
 
+### A5 异步 GET
+
+使用远端源窗口的上下文调用 `pld.system.make_session` 创建 ISA session。`pld.tile.get_async` 的本地目的可以是普通 GM 或任意域的窗口。每次调用可通过 `pld.UrmaCqePolicy` 和 `pld.AsyncSubmitMode` 设置 CQE 和提交策略。
+
+```python
+session = pld.system.make_session(pld.system.get_comm_ctx(window))
+pld.tile.get_async(left, peer, window, session, cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                   submit_mode=pld.AsyncSubmitMode.Defer, batch_size=4)
+right, final = pld.tile.get_async(right, peer, window, session, cqe_policy=pld.UrmaCqePolicy.Final,
+                                  submit_mode=pld.AsyncSubmitMode.DeferAndSubmit)
+ready = pld.system.wait_event(final)
+```
+
+在 `pld.system.wait_event` 成功后使用两个目的张量。调用者负责发布并确认每个 NoCqe 前缀。若要把 GET 完成责任交给 task，省略三个控制参数，在同一分支、同一轮迭代中用 `pld.system.defer_wait_event` 消费 event。
+
 ## Put 和 Get (`pld.tensor.*`)
 
 单边批量传输——rank A 写入或读取 rank B 的 window，rank B 无需参与传输

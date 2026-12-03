@@ -130,9 +130,9 @@ class Op {
         std::is_same_v<T, bool> || std::is_same_v<T, int> || std::is_same_v<T, std::string> ||
             std::is_same_v<T, double> || std::is_same_v<T, DataType> || std::is_same_v<T, MemorySpace> ||
             std::is_same_v<T, TensorLayout> || std::is_same_v<T, TileLayout> || std::is_same_v<T, PadValue> ||
-            std::is_same_v<T, SimtAxis> || std::is_same_v<T, AccPushEpilogue>,
+            std::is_same_v<T, SimtAxis> || std::is_same_v<T, AccPushEpilogue> || std::is_same_v<T, ExprPtr>,
         "SetAttrType only accepts: bool, int, std::string, double, DataType, MemorySpace, TensorLayout, "
-        "TileLayout, PadValue, SimtAxis, AccPushEpilogue");
+        "TileLayout, PadValue, SimtAxis, AccPushEpilogue, ExprPtr");
 
     attrs_.emplace(key, std::type_index(typeid(T)));
   }

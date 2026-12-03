@@ -17,9 +17,10 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AtomicType, Call, Expr, Span
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
+from ..system_ops import _check_enum
 
 
 def put_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Span | None = None) -> Call:
@@ -40,7 +41,17 @@ def put_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Sp
     return _ir_core.create_op_call("pld.tile.put_async", [dst, peer_expr, src, session], {}, actual_span)
 
 
-def get_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Span | None = None) -> Call:
+def get_async(
+    dst: Expr,
+    peer: int | Expr,
+    src: Expr,
+    session: Expr,
+    *,
+    cqe_policy: UrmaCqePolicy | None = None,
+    submit_mode: AsyncSubmitMode | None = None,
+    batch_size: int | None = None,
+    span: Span | None = None,
+) -> Call:
     """Submit a single-peer GET from a remote window into a dense local GM view.
 
     dst may be ordinary device memory or a window in any communication domain.
@@ -51,6 +62,9 @@ def get_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Sp
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
         session: AIV-local URMA session created by pld.system.make_session.
+        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: Native queue publication policy. Wait does not publish deferred work.
+        batch_size: Per-call uint32 publication threshold. Omit all controls to use defer_wait_event.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -58,7 +72,22 @@ def get_async(dst: Expr, peer: int | Expr, src: Expr, session: Expr, *, span: Sp
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
-    return _ir_core.create_op_call("pld.tile.get_async", [dst, peer_expr, src, session], {}, actual_span)
+    controls: dict[str, int] = {}
+    if cqe_policy is not None:
+        controls["cqe_policy"] = int(
+            _check_enum(cqe_policy, UrmaCqePolicy, "cqe_policy", "pld.tile.get_async")
+        )
+    if submit_mode is not None:
+        controls["submit_mode"] = int(
+            _check_enum(submit_mode, AsyncSubmitMode, "submit_mode", "pld.tile.get_async")
+        )
+    if batch_size is not None:
+        if type(batch_size) is not int or not 0 <= batch_size <= 0xFFFFFFFF:
+            raise ValueError("batch_size requires a uint32 literal")
+        controls["batch_size"] = batch_size
+    return _ir_core.create_op_call(
+        "pld.tile.get_async", [dst, peer_expr, src, session], controls, actual_span
+    )
 
 
 def remote_load(
