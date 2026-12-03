@@ -46,15 +46,31 @@ def _build_assert_program(message: str, code: str = "SIMPLER_ERROR_INVALID_ARGS"
     return ir.Program([func], "AssertOnly", SPAN)
 
 
+def _quote_cpp_string(value: str) -> str:
+    """Mirror ``QuoteCppString`` in ``orchestration_stmt_codegen.cpp`` exactly.
+
+    ``"`` and ``\\`` are backslash-escaped; bytes ``< 0x20`` or ``== 0x7f`` are
+    rendered as ``\\xNN`` (the C++ helper encodes per byte of the UTF-8
+    representation); everything else passes through. Keeping this byte-identical
+    to the C++ side means a new tricky-message case won't silently miss.
+    """
+    out = ['"']
+    for byte in value.encode("utf-8"):
+        ch = chr(byte)
+        if ch == '"' or ch == "\\":
+            out.append("\\" + ch)
+        elif byte < 0x20 or byte == 0x7F:
+            out.append(f"\\x{byte:02x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def _assert_guard_pair(code: str, message: str, error_code: str = "SIMPLER_ERROR_INVALID_ARGS") -> None:
     """The fatal call must sit INSIDE the ``if (!(ok))`` block, not beside it."""
-    quoted = message.encode("unicode_escape").decode("ascii").replace('"', r"\"")
-    pattern = re.compile(
-        r"if\s*\(!\(ok\)\)\s*\{\s*"
-        + re.escape(f'rt_report_fatal({error_code}, "%s", "{quoted}");')
-        + r"\s*\}",
-        re.MULTILINE,
-    )
+    expected = f'rt_report_fatal({error_code}, "%s", {_quote_cpp_string(message)});'
+    pattern = re.compile(r"if\s*\(!\(ok\)\)\s*\{\s*" + re.escape(expected) + r"\s*\}", re.MULTILINE)
     assert pattern.search(code), f"expected paired guard+fatal for message={message!r}, got:\n{code}"
 
 

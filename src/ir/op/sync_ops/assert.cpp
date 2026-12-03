@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/core/any_cast.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -42,20 +41,6 @@ bool IsValidCIdentifier(const std::string& s) {
   return true;
 }
 
-const std::string& RequireStringKwarg(const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                      const std::string& key, const char* op_name) {
-  for (const auto& kv : kwargs) {
-    if (kv.first != key) continue;
-    CHECK(kv.second.type() == typeid(std::string))
-        << op_name << ": kwarg '" << key << "' must be a string";
-    return *std::any_cast<std::string>(&kv.second);
-  }
-  CHECK(false) << op_name << ": missing required kwarg '" << key << "'";
-  // Unreachable; silence compilers that don't infer the CHECK as [[noreturn]].
-  static const std::string kEmpty;
-  return kEmpty;
-}
-
 TypePtr DeduceAssertType(const std::vector<ExprPtr>& args,
                          const std::vector<std::pair<std::string, std::any>>& kwargs) {
   CHECK(args.size() == 1) << "system.assert takes exactly one predicate operand";
@@ -64,8 +49,8 @@ TypePtr DeduceAssertType(const std::vector<ExprPtr>& args,
       << "system.assert predicate must be Scalar[BOOL], got " << args[0]->GetType()->TypeName();
   // Both kwargs are required; a missing one would otherwise mean codegen reads a
   // silent default and the printer emits different text than the parser accepts.
-  (void)RequireStringKwarg(kwargs, "message", "system.assert");
-  const std::string& code = RequireStringKwarg(kwargs, "code", "system.assert");
+  (void)GetRequiredKwarg<std::string>(kwargs, "message", "system.assert");
+  const std::string code = GetRequiredKwarg<std::string>(kwargs, "code", "system.assert");
   // The code is interpolated verbatim into the generated C++ as a
   // ``rt_report_fatal(code, ...)`` first argument, so it must name an
   // identifier (typically a ``SIMPLER_ERROR_*`` macro). Reject anything else
