@@ -896,9 +896,12 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
             ExprPtr outer_base = resolve_outer_arg(base_param->second, &base_dir_idx);
             if (base_dir_idx < outer_arg_directions.size()) {
               const ArgDirection outer_direction = outer_arg_directions[base_dir_idx];
-              if (direction != ArgDirection::Input && direction != ArgDirection::NoDep &&
-                  (outer_direction == ArgDirection::InOut || outer_direction == ArgDirection::NoDep)) {
-                direction = outer_direction;
+              if (outer_direction == ArgDirection::NoDep) {
+                // An explicit no-dependency request applies to the materialized
+                // descriptor too, including a read-only view.
+                direction = ArgDirection::NoDep;
+              } else if (direction != ArgDirection::Input && outer_direction == ArgDirection::InOut) {
+                direction = ArgDirection::InOut;
               }
             }
             if (!is_dump && !dump_var_set.empty()) {
