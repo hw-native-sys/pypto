@@ -58,6 +58,15 @@ struct WidthRange {
 /// yields a positive block count for all supported run-local resource counts.
 [[nodiscard]] bool IsSafePositiveLaunchWidth(const ExprPtr& width);
 
+/// Return every boundary scalar parameter of @p graph_func whose host value is
+/// automatically hashed and compared in `<GraphName>Config` whenever host code
+/// inside the Graph body reads it (bool, integer, INDEX, FP32, FP64).
+[[nodiscard]] std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPtr& graph_func);
+
+/// True when @p expr is an integer/INDEX scalar expression that orchestration
+/// codegen's `RenderLaunchCoreNum` can emit directly as a launch block count.
+[[nodiscard]] bool IsRenderableGraphCoreNum(const ExprPtr& expr);
+
 /// The values inside one Graph function that are the same on every replay.
 ///
 /// This is a *weaker* property than the one Step A hoists, and the distinction
@@ -115,7 +124,8 @@ class ReplayInvariantSet {
   /// One forward walk. The body is SSA in definition order, so a name is always
   /// classified before anything that reads it — the same property Step A's own
   /// collector relies on.
-  void Collect(const StmtPtr& body, bool include_constant_trip_indices = true);
+  void Collect(const StmtPtr& body, bool include_constant_trip_indices = true,
+               const ProgramPtr& program = nullptr);
 
   /// True when @p expr evaluates to the same value on every replay.
   [[nodiscard]] bool IsInvariant(const ExprPtr& expr) const;
@@ -139,7 +149,8 @@ class ReplayInvariantSet {
  private:
   /// Record a bare alias or a metadata-only view with a proven invariant
   /// source, complete operand list and result shape.
-  void TrackTensorAlias(const AssignStmtPtr& op);
+  void TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
+                        std::unordered_map<const Var*, CallPtr>& tuple_results);
 
   // The empty set is a locally proven invariant. Nonempty sets record the
   // exact tensor arguments a caller must forward in a Graph's layout key.

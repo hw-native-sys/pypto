@@ -632,10 +632,50 @@ class Before:
                 c = self.layer(a, c, 4)
                 return c
 
-        with pytest.raises(ValueError, match="core_num is not a compile-time constant"):
+        after = _legalize_outlined(Before)
+        assert after.get_function("layer") is not None
+
+    def test_core_num_from_in_graph_tensor_read_is_rejected(self):
+        """A core_num depending on in-graph tensor.read cannot key GraphConfig."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self,
+                x: pl.Tensor[[128, 128], pl.FP32],
+                o: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                t: pl.Tile[[128, 128], pl.FP32] = pl.load(x, [0, 0], [128, 128])
+                o = pl.store(t, [0, 0], o)
+                return o
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                meta: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                blocks = pl.cast(pl.tensor.read(meta, [0]), pl.INDEX)
+                with pl.manual_scope():
+                    c, _ = pl.spmd_submit(self.kernel, a, c, core_num=blocks)
+                return c
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                meta: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                c = self.layer(a, c, meta)
+                return c
+
+        with pytest.raises(ValueError, match="GraphConfig"):
             _legalize_outlined(Before)
 
-    def test_core_num_derived_from_a_boundary_scalar_is_rejected(self):
+    def test_core_num_derived_from_a_boundary_scalar_is_hoisted(self):
         """Step A would hoist `blocks * 2` into a parameter, which makes it a
         replay-patchable *argument* but not a replay-patchable *launch spec*."""
 
@@ -671,8 +711,8 @@ class Before:
                 c = self.layer(a, c, 4)
                 return c
 
-        with pytest.raises(ValueError, match="core_num is not a compile-time constant"):
-            _legalize_outlined(Before)
+        after = _legalize_outlined(Before)
+        assert after.get_function("layer") is not None
 
     def test_constant_core_num_is_accepted(self):
         @pl.program
@@ -1120,8 +1160,9 @@ class TestDerivedSliceHoisting:
                 c = self.layer(w, c, 128)
                 return c
 
-        with pytest.raises(ValueError, match="shape is not a compile-time constant"):
-            _legalize_outlined(Before)
+        after = _legalize_outlined(Before)
+        assert "tensor.slice" not in str(after.get_function("layer"))
+        assert "tensor.slice" in str(after.get_function("main"))
 
 
 # ---------------------------------------------------------------------------
@@ -1600,8 +1641,9 @@ class TestRegionAllocationHoisting:
 
 
 class TestBoundaryLegality:
-    def test_branch_merged_return_with_dynamic_boundary_slice_is_rejected(self):
-        """Graph boundary analyses cannot yet track tensor roots through If merges."""
+    def test_branch_merged_return_with_dynamic_boundary_slice_hoists_view(self):
+        """When both branches yield the same boundary buffer, Graph boundary analyses
+        propagate its buffer identity across the If merge and hoist the slice cleanly."""
 
         @pl.program
         class Before:
@@ -1633,8 +1675,9 @@ class TestBoundaryLegality:
             ) -> pl.Tensor[[256, 128], pl.FP32]:
                 return self.layer(a, c, condition, offset)
 
-        with pytest.raises(ValueError, match="returns a value it computed"):
-            _legalize_outlined(Before)
+        after = _legalize_outlined(Before)
+        assert "tensor.slice" not in str(after.get_function("layer"))
+        assert "tensor.slice" in str(after.get_function("main"))
 
     def test_graph_without_tensor_parameters_is_rejected(self):
         @pl.program
@@ -1911,8 +1954,13 @@ class TestBoundaryLegality:
                 c = self.layer(a, c, d, flag)
                 return c
 
-        with pytest.raises(ValueError, match="inside a conditional"):
+        # With GraphConfig keying, `if flag > 0` is legal; an empty else arm with no
+        # unconditional task after it (before outlining) is rejected by the zero-node guard.
+        with pytest.raises(ValueError, match="launches no tasks"):
             _legalize(Before)
+        # After outlining the unconditional CoreGroup launch, both paths launch >= 1 task
+        # and GraphConfig keys `flag`.
+        assert _legalize_outlined(Before).get_function("layer") is not None
 
     def test_loop_without_a_launch_keeps_runtime_bounds(self):
         """The topology rules bind launches only — plain compute loops are fine."""
@@ -2071,7 +2119,42 @@ class TestBoundaryLegality:
                 c = self.layer(a, c, n)
                 return c
 
-        with pytest.raises(ValueError, match=r"shape is not a compile-time constant\."):
+        # Top-level runtime-shaped create_tensor hoists to the call site (reclaimable heap)
+        # and is keyed via pypto_graph_boundary_layout.
+        after = _legalize_outlined(Before)
+        assert "tensor.create" not in str(after.get_function("layer"))
+        assert "tensor.create" in str(after.get_function("main"))
+
+    def test_allocation_with_in_graph_data_dependent_shape_is_rejected(self):
+        """A create_tensor shaped by in-graph tensor.read cannot hoist or key GraphConfig."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                meta: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                dyn = pl.cast(pl.tensor.read(meta, [0]), pl.INDEX)
+                _s: pl.Tensor[[dyn], pl.FP32] = pl.create_tensor([dyn], pl.FP32)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128])
+                    pl.store(t, [0, 0], c)
+                return c
+
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                meta: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                c = self.layer(a, c, meta)
+                return c
+
+        with pytest.raises(ValueError, match="GraphConfig"):
             _legalize_outlined(Before)
 
     def test_tensor_full_inside_a_graph_is_rejected(self):

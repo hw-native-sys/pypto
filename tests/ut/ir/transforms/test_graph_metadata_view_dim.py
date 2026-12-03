@@ -297,12 +297,11 @@ def test_c1_capacity_uses_constant_trip_view_extent():
     ir.assert_structural_equal(_legalize_outlined(Before), Expected)
 
 
-def test_num_tokens_derived_view_extent_is_rejected():
-    """`graph_rebind_tensor` patches a view's address, never its shape.
+def test_num_tokens_derived_view_extent_is_hoisted():
+    """A top-level view with a boundary-scalar extent hoists to the call site.
 
-    The recorded template's `shapes`/`strides` are replayed as-is, so an
-    extent read from a boundary scalar would apply call one's shape to a
-    later call's buffer.
+    Once hoisted, the sliced view becomes a boundary tensor whose runtime shape
+    is keyed in `GraphConfig.boundary` via `pypto_graph_boundary_layout`.
     """
 
     @pl.program
@@ -329,7 +328,44 @@ def test_num_tokens_derived_view_extent_is_rejected():
             c = self.layer(w, c, 128)
             return c
 
-    with pytest.raises(ValueError, match="shape is not a compile-time constant"):
+    after = _legalize_outlined(Before)
+    assert "tensor.slice" not in str(after.get_function("layer"))
+    assert "tensor.slice" in str(after.get_function("main"))
+
+
+def test_in_place_num_tokens_derived_view_extent_is_rejected():
+    """An unhoistable view (offset depends on a loop index) still rejects a runtime extent."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Graph)
+        def tiled(
+            self,
+            w: pl.Tensor[[512, 128], pl.FP32],
+            c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
+            for i in pl.range(2):
+                wl: pl.Tensor[[num_tokens, 128], pl.FP32] = pl.tensor.slice(
+                    w, [num_tokens, 128], [i * 128, 0]
+                )
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    t: pl.Tile[[128, 128], pl.FP32] = pl.load(wl, [0, 0], [128, 128])
+                    pl.store(t, [0, 0], c)
+            return c
+
+        @pl.function
+        def main(
+            self,
+            w: pl.Tensor[[512, 128], pl.FP32],
+            c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
+            c = self.tiled(w, c, 128)
+            return c
+
+    with pytest.raises(
+        ValueError, match="neither reconstructible at the call site|shape is not a compile-time constant"
+    ):
         _legalize_outlined(Before)
 
 

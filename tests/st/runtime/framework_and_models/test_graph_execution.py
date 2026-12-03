@@ -729,5 +729,70 @@ def test_recorded_direct_alias_keeps_outer_completion(test_config, graph_runtime
     torch.testing.assert_close(c, torch.full_like(c, 1111.0))
 
 
+@pl.jit.graph
+def _auto_config_step(
+    c: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+    slots: pl.Scalar[pl.INDEX],
+    use_double: pl.Scalar[pl.BOOL],
+    blocks: pl.Scalar[pl.INDEX],
+    bias: pl.Scalar[pl.FP32],
+) -> pl.Tensor[[16, 16], pl.FP32]:
+    ws = pl.create_tensor([slots, 16], pl.FP32)
+    workers = pl.max(pl.min(blocks, pl.cast(pl.system.available_cluster_count(), pl.INDEX)), 1)
+    with pl.spmd(workers):
+        if pl.tile.get_block_idx() == 0:
+            t = pl.load(c, [0, 0], [16, 16])
+            t = pl.add(t, bias)
+            pl.store(t, [0, 0], ws)
+    if use_double:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            t2 = pl.load(ws, [0, 0], [16, 16])
+            pl.store(pl.add(t2, t2), [0, 0], c)
+    else:
+        with pl.at(level=pl.Level.CORE_GROUP):
+            t2 = pl.load(ws, [0, 0], [16, 16])
+            pl.store(t2, [0, 0], c)
+    return c
+
+
+@pl.jit
+def auto_config_replay_program(
+    c: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+    slots: pl.Scalar[pl.INDEX],
+    use_double: pl.Scalar[pl.BOOL],
+    blocks: pl.Scalar[pl.INDEX],
+    bias: pl.Scalar[pl.FP32],
+) -> pl.Tensor[[16, 16], pl.FP32]:
+    c = _auto_config_step(c, slots, use_double, blocks, bias)
+    c = _auto_config_step(c, slots, use_double, blocks, bias)
+    return c
+
+
+def test_graph_auto_config_runtime_alloc_branch_and_core_num(test_config, graph_runtime):
+    """Runtime-shaped workspace, IfStmt branch, and core_num auto-key GraphConfig on replay."""
+    auto_config_replay_program._cache.clear()
+    c = torch.zeros((16, 16), dtype=torch.float32)
+    compiled = auto_config_replay_program.compile(c, 16, False, 1, 1.0, config=test_config)
+
+    # Call 1: slots=16, use_double=False, blocks=1, bias=1.0 -> (0+1)+1 = 2.0
+    compiled(c, 16, False, 1, 1.0, config=test_config)
+    torch.testing.assert_close(c, torch.full_like(c, 2.0))
+
+    # Call 2: same structural Config, different forwarded scalar bias=2.5 -> (0+2.5)+2.5 = 5.0
+    c.zero_()
+    compiled(c, 16, False, 1, 2.5, config=test_config)
+    torch.testing.assert_close(c, torch.full_like(c, 5.0))
+
+    # Call 3: different runtime workspace slots=32 and launch width blocks=2, bias=3.0 -> 6.0
+    c.zero_()
+    compiled(c, 32, False, 2, 3.0, config=test_config)
+    torch.testing.assert_close(c, torch.full_like(c, 6.0))
+
+    # Call 4: flip IfStmt branch use_double=True, slots=32, blocks=2, bias=1.5 -> ((0+1.5)*2 + 1.5)*2 = 9.0
+    c.zero_()
+    compiled(c, 32, True, 2, 1.5, config=test_config)
+    torch.testing.assert_close(c, torch.full_like(c, 9.0))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

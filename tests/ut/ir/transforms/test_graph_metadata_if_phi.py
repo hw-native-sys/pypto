@@ -96,6 +96,18 @@ class Expected:
             properties = core_passes.IRPropertySet()
             properties.insert(core_passes.IRProperty.GraphBoundaryLegalized)
             assert core_passes.PropertyVerifierRegistry.verify(properties, legalized) == []
+        elif case == "num_tokens":
+            # A pure derivable scalar IfStmt over boundary scalars and boundary dims
+            # is hoisted to the call site so the Graph receives its merged value as a
+            # boundary scalar parameter.
+            normalized = passes.convert_to_ssa()(program)
+            legalized = passes.legalize_graph_boundary()(normalized)
+            graph = legalized.get_function("graph")
+            assert graph is not None
+            assert "if " not in str(graph)
+            properties = core_passes.IRPropertySet()
+            properties.insert(core_passes.IRProperty.GraphBoundaryLegalized)
+            assert core_passes.PropertyVerifierRegistry.verify(properties, legalized) == []
         else:
             with pytest.raises(ValueError, match="value can differ between calls"):
                 passes.legalize_graph_boundary()(passes.convert_to_ssa()(program))

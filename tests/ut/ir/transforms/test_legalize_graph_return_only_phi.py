@@ -237,7 +237,13 @@ def _legalize(program):
         return passes.legalize_graph_boundary()(_prepare(program))
 
 
-@pytest.mark.parametrize("program", [DifferentCapture, ChangedView, MovingBoundary, NestedTupleCaptures])
+def test_moving_boundary_if_merge_hoists_slice_to_call_site():
+    after = _legalize(MovingBoundary)
+    assert "tensor.slice" not in str(after.get_function("layer"))
+    assert "tensor.slice" in str(after.get_function("main"))
+
+
+@pytest.mark.parametrize("program", [DifferentCapture, ChangedView, NestedTupleCaptures])
 def test_unknown_descriptor_or_nonreturn_phi_remains_rejected(program):
     with pytest.raises(ValueError, match="returns a value it computed"):
         _legalize(program)

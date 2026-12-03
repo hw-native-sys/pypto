@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
+#include "pypto/ir/transforms/utils/var_collectors.h"
 
 namespace pypto {
 namespace ir {
@@ -67,6 +68,18 @@ inline constexpr size_t kAllocTensorsArgs = 16;
     for (const auto& arg : call->args_) {
       if (ExprRefsAnyOf(arg, vars)) return true;
     }
+  }
+  return false;
+}
+
+/// True when a `tensor.create` call's shape references any variable in @p vars.
+[[nodiscard]] inline bool CreateShapeRefsAnyOf(const CallPtr& call,
+                                               const std::unordered_set<const Var*>& vars) {
+  if (!call || vars.empty()) return false;
+  const auto tensor = AsTensorTypeLike(call->GetType());
+  if (!tensor) return false;
+  for (const auto& extent : tensor->shape_) {
+    if (ExprRefsAnyOf(extent, vars)) return true;
   }
   return false;
 }
@@ -121,10 +134,21 @@ class GMPipeConsumerIndex {
       INTERNAL_CHECK_SPAN(concrete_use.has_value() && !use->second.ambiguous, graph_call->span_)
           << "Graph GM pipe parameter '" << graph->params_[i]->name_hint_
           << "' must have one concrete launch consumer (or identical repeated launches)";
-      const auto& candidate = *concrete_use;
+      GMPipeCreateUse candidate = *concrete_use;
+      if (candidate.core_num) {
+        std::unordered_map<const Var*, ExprPtr> arg_map;
+        for (size_t k = 0; k < supplied; ++k) {
+          if (As<ScalarType>(graph->params_[k]->GetType())) {
+            arg_map.emplace(graph->params_[k].get(), graph_call->args_[k]);
+          }
+        }
+        if (!arg_map.empty()) {
+          candidate.core_num = transform_utils::Substitute(candidate.core_num, arg_map);
+        }
+      }
       INTERNAL_CHECK_SPAN(!result || SameUse(*result, candidate), graph_call->span_)
           << "One GM pipe allocation cannot bind incompatible Graph launch consumers";
-      result = candidate;
+      result = std::move(candidate);
     }
     INTERNAL_CHECK_SPAN(result.has_value(), graph_call->span_)
         << "Graph call does not supply the injected GM pipe buffer as a tensor parameter";
@@ -210,14 +234,39 @@ class GMPipeConsumerIndex {
           callee->func_type_ == FunctionType::AIC || callee->func_type_ == FunctionType::AIV;
       auto core = EffectiveCoreNum(call, callee);
       // Reconstruct the query at the caller's allocation site. A Graph-local
-      // alias cannot escape its function even though its value is run-stable.
+      // alias cannot escape its function even though its value is run-stable;
+      // boundary scalar parameters are substituted with caller arguments in
+      // `Resolve`.
       auto width = resource_counts_.Resolve(core, graph_, callee);
+      ExprPtr resolved_core = width;
+      bool width_ok = !core || graph_replay::IsSafePositiveLaunchWidth(width);
+      if (core && !width_ok && graph_replay::IsRenderableGraphCoreNum(core)) {
+        std::unordered_set<const Var*> graph_scalars;
+        for (const auto& p : graph_->params_) {
+          if (p && As<ScalarType>(p->GetType()) && !graph_replay::IsTaskIdScalar(p->GetType())) {
+            graph_scalars.insert(p.get());
+          }
+        }
+        var_collectors::VarDefUseCollector uses;
+        uses.VisitExpr(core);
+        bool only_graph_scalars = true;
+        for (const auto* v : uses.var_uses) {
+          if (graph_scalars.count(v) == 0) {
+            only_graph_scalars = false;
+            break;
+          }
+        }
+        if (only_graph_scalars) {
+          resolved_core = core;
+          width_ok = true;
+        }
+      }
       auto& consumer = found->second;
-      if (!concrete || (core && !graph_replay::IsSafePositiveLaunchWidth(width))) {
+      if (!concrete || !width_ok) {
         consumer.ambiguous = true;
         return;
       }
-      GMPipeCreateUse use{callee, width};
+      GMPipeCreateUse use{callee, resolved_core};
       if (consumer.use && !SameUse(*consumer.use, use)) consumer.ambiguous = true;
       if (!consumer.use) consumer.use = std::move(use);
     }

@@ -696,6 +696,9 @@ std::string OrchestrationStmtCodegen::RenderLaunchCoreNum(const ExprPtr& expr) c
     if (IsOp(call, "system.available_cluster_count") || IsOp(call, "system.available_aiv_count")) {
       return RenderAvailableCoreCount(call);
     }
+    if (IsOp(call, "tensor.dim")) {
+      return GenerateExprString(expr);
+    }
   }
   // Var/IterArg or composite index arithmetic (BinaryExpr/UnaryExpr). Keep a
   // core_num-specific diagnostic here rather than falling through to

@@ -1914,5 +1914,84 @@ def test_calendar_hash_rejected_on_non_graph_calls():
                 return c
 
 
+def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_path):
+    """Runtime create_tensor hoists to caller; IfStmt and core_num auto-key GraphConfig.
+
+    A pure kernel-forwarded scalar (`num_tokens`) must stay out of GraphConfig while
+    structural scalars (`balanced`, `workers`) populate `Config::scalar_*` and the
+    hoisted workspace tensor's runtime extent (`slots`) is keyed via `Config::boundary`.
+    """
+
+    @pl.program
+    class AutoConfigGraph:
+        @pl.function(type=pl.FunctionType.AIV)
+        def work(
+            self,
+            ws: pl.InOut[pl.Tensor[[pl.dynamic("SLOTS"), 16], pl.FP32]],
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+        ) -> tuple[pl.Tensor[[pl.dynamic("SLOTS"), 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            t: pl.Tile[[16, 16], pl.FP32] = pl.load(out, [0, 0], [16, 16])
+            t = pl.add(t, pl.cast(num_tokens, pl.FP32))
+            out = pl.store(t, [0, 0], out)
+            return ws, out
+
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self,
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+            balanced: pl.Scalar[pl.BOOL],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            slots = pl.max(pl.cast(num_tokens, pl.INDEX), 1) * 2
+            ws = pl.create_tensor([slots, 16], pl.FP32)
+            workers = pl.max(
+                pl.min(pl.cast(num_tokens, pl.INDEX), pl.cast(pl.system.available_cluster_count(), pl.INDEX)),
+                1,
+            )
+            if balanced:
+                with pl.manual_scope():
+                    (ws, out), _t0 = pl.spmd_submit(self.work, ws, out, num_tokens, core_num=workers)
+            else:
+                with pl.manual_scope():
+                    (ws, out), _t1 = pl.spmd_submit(self.work, ws, out, num_tokens, core_num=1)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+            balanced: pl.Scalar[pl.BOOL],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            self.layer(out, num_tokens, balanced)
+            return out
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ir_compile(
+            AutoConfigGraph,
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            output_dir=str(tmp_path),
+            dump_passes=False,
+        )
+    source = next(tmp_path.rglob("orchestration/*.cpp"))
+    orch = source.read_text()
+    # Hoisted workspace creation runs in the caller (`main`), not inside the Graph body.
+    graph_def_pos = orch.index("static void pypto_graph_layer(")
+    main_def_pos = orch.index("aicpu_orchestration_entry(")
+    graph_body = orch[graph_def_pos:main_def_pos]
+    main_body = orch[main_def_pos:]
+    assert "alloc_tensors(" not in graph_body, graph_body
+    assert "alloc_tensors(" in main_body, main_body
+    assert "pypto_graph_boundary_layout(" in main_body, main_body
+    # Structural scalars (`balanced` and hoisted `workers`) are keyed in Config.
+    assert "struct pypto_graph_layerConfig : simpler::hbg::ConfigBase" in orch, orch
+    assert "_pypto_graph_config.scalar_" in graph_body, graph_body
+    # Pure kernel-forwarded `num_tokens` (scalar slot 0) must stay out of Config.
+    assert "scalar_0" not in orch, orch
+    _assert_orchestration_compiles(source, runtime_name="host_build_graph")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

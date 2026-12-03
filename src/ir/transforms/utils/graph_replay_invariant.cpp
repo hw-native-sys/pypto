@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -212,6 +213,40 @@ bool IsSafePositiveLaunchWidth(const ExprPtr& width) {
   return range && range->min > 0 && range->max <= std::numeric_limits<int32_t>::max();
 }
 
+std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPtr& graph_func) {
+  std::unordered_set<const Var*> result;
+  if (!graph_func) return result;
+  for (const auto& param : graph_func->params_) {
+    if (!param) continue;
+    const auto scalar = As<ScalarType>(param->GetType());
+    if (!scalar || IsTaskIdScalar(param->GetType())) continue;
+    const auto dtype = scalar->dtype_;
+    if (dtype == DataType::BOOL || dtype.IsInt() || dtype == DataType::INDEX || dtype.IsFloat()) {
+      result.insert(param.get());
+    }
+  }
+  return result;
+}
+
+bool IsRenderableGraphCoreNum(const ExprPtr& expr) {
+  if (!expr) return false;
+  const auto scalar = As<ScalarType>(expr->GetType());
+  if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
+  if (As<ConstInt>(expr) || AsVarLike(expr)) return true;
+  if (auto call = As<Call>(expr)) {
+    if (IsResourceCountQuery(call)) return true;
+    return IsOp(call, "tensor.dim") && call->args_.size() == 2 && AsVarLike(call->args_[0]) != nullptr &&
+           As<ConstInt>(call->args_[1]) != nullptr;
+  }
+  if (auto bin = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
+    return IsRenderableGraphCoreNum(bin->left_) && IsRenderableGraphCoreNum(bin->right_);
+  }
+  if (auto un = std::dynamic_pointer_cast<const UnaryExpr>(expr)) {
+    return IsRenderableGraphCoreNum(un->operand_);
+  }
+  return false;
+}
+
 bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
                                                  std::unordered_map<const Var*, ExprPtr>& used,
                                                  size_t& nodes) {
@@ -327,9 +362,17 @@ void ReplayInvariantSet::SeedBoundaryDimensionSymbols(const FunctionPtr& func) {
   }
 }
 
-void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
+void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
+                                          std::unordered_map<const Var*, CallPtr>& tuple_results) {
   auto var = AsVarLike(op->var_);
-  if (!var || !AsTensorTypeLike(var->GetType())) return;
+  if (!var) return;
+  if (program && As<TupleType>(op->value_->GetType()) != nullptr) {
+    if (auto call_like = transform_utils::AsCallOrSubmitView(op->value_)) {
+      tuple_results[var.get()] = call_like;
+      return;
+    }
+  }
+  if (!AsTensorTypeLike(var->GetType())) return;
   auto aliased = AsVarLike(op->value_);
   if (aliased) {
     auto it = fixed_local_axes_.find(aliased.get());
@@ -387,6 +430,50 @@ void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
     }
   }
 
+  // An in-place kernel writeback rebinds the same boundary tensor to a fresh
+  // SSA name with identical shape; inherit its boundary dim proof.
+  if (program) {
+    auto inherit_from_call = [&](const CallPtr& wb_call, size_t return_pos) -> bool {
+      auto gv = As<GlobalVar>(wb_call->op_);
+      if (!gv) return false;
+      auto callee = program->GetFunction(gv->name_);
+      if (!callee) return false;
+      const auto ret_map = return_lineage::ExplicitReturnedParamIndices(callee);
+      if (return_pos >= ret_map.size() || !ret_map[return_pos].has_value()) return false;
+      auto source = AsVarLike(transform_utils::CallerSuppliedArg(wb_call, callee, *ret_map[return_pos]));
+      if (!source) return false;
+      const auto source_type = AsTensorTypeLike(source->GetType());
+      const auto target_type = AsTensorTypeLike(var->GetType());
+      if (!source_type || !target_type || source_type->shape_.size() != target_type->shape_.size() ||
+          !std::equal(source_type->shape_.begin(), source_type->shape_.end(), target_type->shape_.begin(),
+                      [](const auto& lhs, const auto& rhs) {
+                        return structural_equal(lhs, rhs, /*enable_auto_mapping=*/false);
+                      })) {
+        return false;
+      }
+      bool inherited = false;
+      if (auto root = boundary_tensors_.find(source.get()); root != boundary_tensors_.end()) {
+        boundary_tensors_.try_emplace(var.get(), root->second);
+        inherited = true;
+      }
+      if (auto axes_it = fixed_local_axes_.find(source.get()); axes_it != fixed_local_axes_.end()) {
+        fixed_local_axes_.try_emplace(var.get(), axes_it->second);
+        inherited = true;
+      }
+      return inherited;
+    };
+    if (auto call_like = transform_utils::AsCallOrSubmitView(op->value_)) {
+      if (inherit_from_call(call_like, 0)) return;
+    } else if (auto element = As<TupleGetItemExpr>(op->value_)) {
+      auto tuple_var = AsVarLike(element->tuple_);
+      auto it = tuple_var ? tuple_results.find(tuple_var.get()) : tuple_results.end();
+      if (it != tuple_results.end() && element->index_ >= 0 &&
+          inherit_from_call(it->second, static_cast<size_t>(element->index_))) {
+        return;
+      }
+    }
+  }
+
   // A metadata-only view does not read tensor contents. Its dimensions can be
   // recorded only after its boundary source, every shape/offset operand and
   // every resulting extent are proved invariant in SSA definition order.
@@ -407,13 +494,14 @@ void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
   if (proof) boundary_tensors_.try_emplace(var.get(), std::move(*proof));
 }
 
-void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip_indices) {
+void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip_indices,
+                                 const ProgramPtr& program) {
   if (!body) return;
 
   class Collector : public IRVisitor {
    public:
-    Collector(ReplayInvariantSet* owner, bool include_indices)
-        : owner_(owner), include_indices_(include_indices) {}
+    Collector(ReplayInvariantSet* owner, bool include_indices, const ProgramPtr& program)
+        : owner_(owner), include_indices_(include_indices), program_(program) {}
 
    protected:
     void VisitStmt_(const ForStmtPtr& op) override {
@@ -439,17 +527,60 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
       }
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
         auto var = AsVarLike(op->return_vars_[i]);
-        if (!var || !As<ScalarType>(var->GetType()) || IsTaskIdScalar(var->GetType())) continue;
-        auto proof = condition;
-        MergeProof(proof, owner_->ProveExpr(then_yield->yield_values_[i]));
-        MergeProof(proof, owner_->ProveExpr(else_yield->yield_values_[i]));
-        if (proof) owner_->invariant_.try_emplace(var.get(), std::move(*proof));
+        if (!var) continue;
+        if (As<ScalarType>(var->GetType()) && !IsTaskIdScalar(var->GetType())) {
+          auto proof = condition;
+          MergeProof(proof, owner_->ProveExpr(then_yield->yield_values_[i]));
+          MergeProof(proof, owner_->ProveExpr(else_yield->yield_values_[i]));
+          if (proof) owner_->invariant_.try_emplace(var.get(), std::move(*proof));
+          continue;
+        }
+        const auto target_type = AsTensorTypeLike(var->GetType());
+        if (!target_type) continue;
+        auto then_var = AsVarLike(then_yield->yield_values_[i]);
+        auto else_var = AsVarLike(else_yield->yield_values_[i]);
+        if (!then_var || !else_var) continue;
+        const auto then_type = AsTensorTypeLike(then_var->GetType());
+        const auto else_type = AsTensorTypeLike(else_var->GetType());
+        if (!then_type || !else_type || then_type->shape_.size() != target_type->shape_.size() ||
+            else_type->shape_.size() != target_type->shape_.size()) {
+          continue;
+        }
+        auto shapes_match = [&](const auto& branch_type) {
+          return std::equal(branch_type->shape_.begin(), branch_type->shape_.end(),
+                            target_type->shape_.begin(), [](const auto& lhs, const auto& rhs) {
+                              return structural_equal(lhs, rhs, /*enable_auto_mapping=*/false);
+                            });
+        };
+        if (!shapes_match(then_type) || !shapes_match(else_type)) continue;
+        auto then_bt = owner_->boundary_tensors_.find(then_var.get());
+        auto else_bt = owner_->boundary_tensors_.find(else_var.get());
+        if (then_bt != owner_->boundary_tensors_.end() && else_bt != owner_->boundary_tensors_.end()) {
+          Proof proof = condition;
+          MergeProof(proof, Proof{then_bt->second});
+          MergeProof(proof, Proof{else_bt->second});
+          if (proof) owner_->boundary_tensors_.try_emplace(var.get(), std::move(*proof));
+        }
+        auto then_la = owner_->fixed_local_axes_.find(then_var.get());
+        auto else_la = owner_->fixed_local_axes_.find(else_var.get());
+        if (then_la != owner_->fixed_local_axes_.end() && else_la != owner_->fixed_local_axes_.end() &&
+            then_la->second.size() == target_type->shape_.size() &&
+            else_la->second.size() == target_type->shape_.size()) {
+          std::vector<Proof> axes(target_type->shape_.size());
+          for (size_t a = 0; a < axes.size(); ++a) {
+            Proof proof = condition;
+            MergeProof(proof, then_la->second[a]);
+            MergeProof(proof, else_la->second[a]);
+            axes[a] = std::move(proof);
+          }
+          owner_->fixed_local_axes_[var.get()] = std::move(axes);
+        }
       }
     }
 
     void VisitStmt_(const AssignStmtPtr& op) override {
       IRVisitor::VisitStmt_(op);
-      owner_->TrackTensorAlias(op);
+      owner_->TrackTensorAlias(op, program_, tuple_results_);
       auto var = AsVarLike(op->var_);
       if (!var || As<ScalarType>(var->GetType()) == nullptr) return;
       if (auto proof = owner_->ProveExpr(op->value_)) {
@@ -460,9 +591,11 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
    private:
     ReplayInvariantSet* owner_;
     bool include_indices_;
+    const ProgramPtr& program_;
+    std::unordered_map<const Var*, CallPtr> tuple_results_;
   };
 
-  Collector collector(this, include_constant_trip_indices);
+  Collector collector(this, include_constant_trip_indices, program);
   collector.VisitStmt(body);
 }
 
@@ -530,7 +663,7 @@ ReplayInvariantSet::FixedScalarIndex ReplayInvariantSet::IndexFixedScalarsFromCa
     }
     proof.SeedBoundaryDimensionSymbols(caller);
     // An induction variable in the caller may change between Graph calls.
-    proof.Collect(caller->body_, /*include_constant_trip_indices=*/false);
+    proof.Collect(caller->body_, /*include_constant_trip_indices=*/false, program);
 
     for (const auto& site : calls.sites) {
       const auto* graph = site.graph.get();
