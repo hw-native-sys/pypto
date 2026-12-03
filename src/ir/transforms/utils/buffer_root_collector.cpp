@@ -189,7 +189,7 @@ void BufferRootCollector::VisitStmt_(const AssignStmtPtr& assign) {
       ShareRootCandidates(assign->var_, call->args_[0]);
     } else if (IsOp(call, "tensor.create") || IsOp(call, "tensor.slice")) {
       RecordOwningRoot(assign->var_, /*region_only=*/IsOp(call, "tensor.slice"));
-    } else if (IsOp(call, "tensor.assemble")) {
+    } else if (IsOp(call, "tensor.assemble") || IsOp(call, "tensor.write")) {
       if (call->args_.size() == 3) {
         ShareRootCandidates(assign->var_, call->args_[0]);
       }

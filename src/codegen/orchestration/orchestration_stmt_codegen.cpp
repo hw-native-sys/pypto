@@ -263,13 +263,20 @@ std::string OrchestrationStmtCodegen::GetTensorCreateSizeExpr(const std::string&
 }
 
 void OrchestrationStmtCodegen::VisitStmt_(const AssignStmtPtr& assign) {
-  std::string var_name = ReserveVarEmitName(assign->var_.get());
   // Funnel Submit through the existing Call codepath via the synthetic
   // SubmitToCallView adapter (deps_ → attrs[manual_dep_edges]). The IR
   // still has Submit as the canonical form; only this view is consumed
   // by the Call-shaped codegen logic. Tuple keys are looked up by the
   // binding Var (stable), never this transient view's pointer.
   CallPtr call = AsCallOrSubmitView(assign->value_);
+  // tensor.write keeps the target's descriptor and scope lifetime. Handle it
+  // before reserving a name so the SSA result never becomes a scope-local name.
+  if (IsOp(call, "tensor.write")) {
+    HandleTensorWriteAssign(assign, call);
+    return;
+  }
+
+  std::string var_name = ReserveVarEmitName(assign->var_.get());
   if (call) {
     const std::string& op_name = call->op_->name_;
 

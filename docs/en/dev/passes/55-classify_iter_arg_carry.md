@@ -39,14 +39,13 @@ source, so the edges form a forest and the class query is a memoized chain walk
 
 | Rule | Edge |
 | ---- | ---- |
-| `tensor.assemble` | the result aliases `args[0]` (the write target) |
+| `tensor.assemble` and `tensor.write` | the result aliases `args[0]` (the write target) |
 | output-side call | the result aliases the written arg the callee actually *returns* (traced via `return_lineage`, so a GM-scratch Out param never captures the alias) |
 | `TupleGetItemExpr` | `ret_tuple[i]` aliases the i-th output-side arg of the tuple-producing `Call` / `Submit` |
 | nested `ForStmt` | a carry threaded through a nested loop re-emerges as that loop's `return_var`, which aliases the nested loop's init value |
 
-The assemble rule and the output-side rule can never both fire on one assignment:
-`tensor.assemble` is a builtin op, and `DeriveCallDirections` stamps
-`arg_directions` on non-builtin calls only.
+The in-place update rule applies to builtin ops. The output-side rule depends
+on the `arg_directions` that `DeriveCallDirections` stamps on non-builtin calls.
 
 **Which arg is written is read off the *callee's* `ParamDirection`, never the
 call-site `ArgDirection`** — the same source codegen's own alias

@@ -523,6 +523,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void VisitScopedBranchBody(const ir::StmtPtr& body, const std::vector<ir::VarPtr>& return_vars);
 
   void HandleTensorAssembleAssign(const ir::AssignStmtPtr& assign, const ir::CallPtr& call);
+  void HandleTensorWriteAssign(const ir::AssignStmtPtr& assign, const ir::CallPtr& call);
 
   ir::VarPtr FindClosedScopeTaskId(const ir::ExprPtr& value) const;
 
