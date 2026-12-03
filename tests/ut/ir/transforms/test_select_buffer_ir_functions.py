@@ -137,7 +137,18 @@ class PipelineCopy:
             output = pl.yield_(stored)
         return output
 """)
-    lowered = _lower(program, planner)
+    before_selection: list[ir.Program] = []
+
+    def capture_selection_input(pass_object: passes.Pass, candidate: ir.Program) -> None:
+        if pass_object.get_name() == "SelectBufferIRFunctions":
+            before_selection.append(candidate)
+
+    instrument = passes.CallbackInstrument(before_pass=capture_selection_input)
+    with passes.PassContext([instrument], memory_planner=planner):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    assert len(before_selection) == 1
+    has_origins = "pipeline_origins" in before_selection[0].as_python()
+    assert has_origins is (planner == passes.MemoryPlanner.PYPTO)
     assert _kernel(lowered).ir_stage == ir.FunctionIRStage.Buffer
     assert "pipeline_origins" not in lowered.as_python()
     source = torch.arange(2048, dtype=torch.float32).reshape(64, 32)

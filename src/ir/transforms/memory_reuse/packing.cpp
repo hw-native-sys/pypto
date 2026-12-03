@@ -155,6 +155,20 @@ class PipelineOriginCollector : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
 
+  // Visit initializers once at their binding. Carry references in nested loops
+  // must not re-expand the initializer chains of enclosing loops.
+  void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
+
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
  private:
   std::map<const Var*, MemorySpace> base_spaces_;
   std::map<MemorySpace, PipelineOriginSet> by_space_;

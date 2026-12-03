@@ -211,6 +211,56 @@ def test_tail_reports_requested_stage(capfd):
         passes.allocate_memory_addr()(after)
 
 
+@pytest.mark.parametrize("loop_kind", ["for", "while"])
+def test_loop_carries_preserve_pipeline_diagnostics(loop_kind: str, capfd):
+    """Visiting loop-carry bindings once must preserve nested pipeline origins."""
+    header = (
+        "for outer_out, step in pl.while_(init_values=(out, 0)):\n            pl.cond(step < 2)"
+        if loop_kind == "while"
+        else "for _outer, (outer_out, step) in pl.range(2, init_values=(out, 0)):"
+    )
+    # Both loop kinds carry a tensor and a scalar. The inner initializer refers
+    # to the scalar twice, so body references must not re-expand its binding.
+    program = pl.parse_program(
+        f"""
+@pl.program
+class CarriedReduction:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 2048], pl.FP32],
+               out: pl.Out[pl.Tensor[[64, 8], pl.FP32]]) -> pl.Tensor[[64, 8], pl.FP32]:
+        {header}
+            for k, (out_iter, repeated_step) in pl.pipeline(
+                2, stage=4, init_values=(outer_out, step + step)):
+                a = pl.tile.load(x, [0, k * 256], [64, 256], target_memory=pl.Mem.Vec)
+                b = pl.tile.load(x, [0, 1024 + k * 256], [64, 256], target_memory=pl.Mem.Vec)
+                squared_a = pl.tile.mul(a, a)
+                tmp_a = pl.tile.create([64, 256], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                sum_a = pl.tile.row_sum(squared_a, tmp_a)
+                squared_b = pl.tile.mul(b, b)
+                tmp_b = pl.tile.create([64, 256], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                sum_b = pl.tile.row_sum(squared_b, tmp_b)
+                value = pl.tile.add(sum_a, sum_b)
+                stored = pl.tile.store(value, [0, k], out_iter)
+                inner_result, _inner_step = pl.yield_(stored, repeated_step)
+            result, _final_step = pl.yield_(inner_result, step + 1)
+        return result
+""",
+        filename="pipeline_carry_diagnostics.py",
+    )
+    loop_spans = _pipeline_spans(program)
+    assert len(loop_spans) == 1
+
+    after = _lower_and_reuse(program)
+    warnings = _warnings(capfd.readouterr().err)
+
+    assert len(warnings) == 1
+    assert "Vec reuse plan exceeds capacity in 'kernel'" in warnings[0]
+    assert warnings[0].count("pipeline(stage=4)") == 1
+    assert warnings[0].count(loop_spans[0].to_string()) == 1
+    assert "pipeline_origins" not in str(after)
+    assert "pipeline_membership" not in str(after)
+
+
 def test_nested_pipeline_origins_are_not_overwritten(capfd):
     """Nested cloning retains both original loops rather than only the inner one."""
 
