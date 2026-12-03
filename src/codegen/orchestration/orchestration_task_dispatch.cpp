@@ -130,6 +130,65 @@ bool IsCallSiteMaterializableView(const CallPtr& call) {
          IsOp(call, "tensor.reinterpret_view") || IsOp(call, "tensor.transpose");
 }
 
+// True when the wrapper returns the inner kernel call's result, directly or
+// through variable aliases.
+//
+// The kernel returns one of its Out/InOut parameters. When that argument is a
+// materialized view, the correct orchestration alias is the view descriptor;
+// return lineage deliberately stops at narrowing views, so the alias generator
+// would fall back to the wrapper's parent tensor (offset zero) instead.
+class InnerResultEscapeProbe : public IRVisitor {
+ public:
+  InnerResultEscapeProbe(CallPtr inner_call, FunctionPtr wrapper)
+      : inner_call_(std::move(inner_call)), wrapper_(std::move(wrapper)) {}
+
+  bool Escapes() {
+    if (!wrapper_ || !wrapper_->body_) return false;
+    VisitStmt(wrapper_->body_);
+    std::vector<const Var*> pending = return_vars_ordered_;
+    std::unordered_set<const Var*> seen;
+    while (!pending.empty()) {
+      const auto* var = pending.back();
+      pending.pop_back();
+      if (!seen.insert(var).second) continue;
+      if (result_vars_.count(var) > 0) return true;
+      auto alias = aliases_.find(var);
+      if (alias != aliases_.end()) pending.push_back(alias->second);
+    }
+    return false;
+  }
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (op->value_.get() == inner_call_.get()) result_vars_.insert(op->var_.get());
+    if (auto rhs = AsVarLike(op->value_)) {
+      aliases_.emplace(op->var_.get(), rhs.get());
+    } else if (auto element = As<TupleGetItemExpr>(op->value_)) {
+      if (auto tuple = AsVarLike(element->tuple_)) aliases_.emplace(op->var_.get(), tuple.get());
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ReturnStmtPtr& op) override {
+    for (const auto& value : op->value_) {
+      var_collectors::VarDefUseCollector uses;
+      uses.VisitExpr(value);
+      for (const auto* used : uses.var_uses_ordered) {
+        if (return_vars_.insert(used).second) return_vars_ordered_.push_back(used);
+      }
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+ private:
+  CallPtr inner_call_;
+  FunctionPtr wrapper_;
+  std::unordered_set<const Var*> result_vars_;
+  std::unordered_set<const Var*> return_vars_;
+  std::vector<const Var*> return_vars_ordered_;
+  std::unordered_map<const Var*, const Var*> aliases_;
+};
+
 }  // namespace
 
 int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type,
@@ -691,28 +750,28 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       auto [cached, inserted] = materialized_views.try_emplace(inner_arg_var.get());
       if (inserted) {
         // Base substitution: wrapper parameters -> outer orchestration args.
+        // Values that exist at the dispatch site are every Var inside those
+        // outer arguments; anything else in the emitted descriptor would name
+        // a value the call site never declares (a wrapper-local, including a
+        // control-flow result).
         std::unordered_map<const Var*, ExprPtr> substitution;
         substitution.reserve(wrapper_func->params_.size() + local_definitions.scalars.size());
+        std::unordered_set<const Var*> resolvable;
         for (size_t param_idx = 0; param_idx < wrapper_func->params_.size(); ++param_idx) {
           size_t unused_dir = kNoDir;
-          substitution.emplace(wrapper_func->params_[param_idx].get(),
-                               resolve_outer_arg(param_idx, &unused_dir));
-        }
-        // Values that exist at the dispatch site: every Var inside the outer
-        // arguments substituted for a wrapper parameter. Anything else in the
-        // emitted descriptor would name a value the call site never declares
-        // (a wrapper-local, including a control-flow result).
-        std::unordered_set<const Var*> resolvable;
-        for (const auto& [param, value] : substitution) {
+          ExprPtr value = resolve_outer_arg(param_idx, &unused_dir);
           var_collectors::VarDefUseCollector outer_uses;
           outer_uses.VisitExpr(value);
           resolvable.insert(outer_uses.var_uses_ordered.begin(), outer_uses.var_uses_ordered.end());
+          substitution.emplace(wrapper_func->params_[param_idx].get(), std::move(value));
         }
         // Collect the scalar locals the view needs, transitively. Each is
-        // emitted once, in dependency order, and the descriptor references its
+        // emitted once, in discovery order, and the descriptor references its
         // emitted name: inlining a chain like `a2 = a1 * a1` would double the
-        // expression size at every step.
+        // expression size at every step. `needed_order` keeps emission
+        // deterministic; iterating the pointer set would not.
         std::unordered_set<const Var*> needed;
+        std::vector<const Var*> needed_order;
         std::vector<const Var*> worklist;
         var_collectors::VarDefUseCollector view_uses;
         view_uses.VisitExpr(view_call);
@@ -723,6 +782,7 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           const auto* var = worklist.back();
           worklist.pop_back();
           if (!needed.insert(var).second) continue;
+          needed_order.push_back(var);
           var_collectors::VarDefUseCollector definition_uses;
           definition_uses.VisitExpr(local_definitions.scalars.at(var));
           for (const auto* used : definition_uses.var_uses_ordered) {
@@ -731,18 +791,15 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
         }
         while (!needed.empty()) {
           bool progressed = false;
-          for (auto it = needed.begin(); it != needed.end();) {
-            const Var* var = *it;
+          for (const Var* var : needed_order) {
+            if (needed.count(var) == 0) continue;
             const ExprPtr& defined = local_definitions.scalars.at(var);
             var_collectors::VarDefUseCollector definition_uses;
             definition_uses.VisitExpr(defined);
             const bool ready =
                 std::none_of(definition_uses.var_uses_ordered.begin(), definition_uses.var_uses_ordered.end(),
                              [&](const Var* used) { return needed.count(used) > 0; });
-            if (!ready) {
-              ++it;
-              continue;
-            }
+            if (!ready) continue;
             auto rhs = transform_utils::Substitute(defined, substitution);
             var_collectors::VarDefUseCollector rhs_uses;
             rhs_uses.VisitExpr(rhs);
@@ -762,7 +819,7 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
             EmitIndentedLine("auto " + emit_name + " = " + GenerateExprString(rhs) + ";");
             substitution.emplace(var, handle);
             resolvable.insert(handle.get());
-            it = needed.erase(it);
+            needed.erase(var);
             progressed = true;
           }
           CHECK_SPAN(progressed, view_call->span_)
@@ -872,6 +929,15 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
           << " is neither a variable nor a recognized constant literal "
           << "(unsupported expression kind for orchestration codegen).";
     }
+  }
+
+  // A kernel result written through a materialized view and returned from the
+  // wrapper would alias the parent tensor (offset zero) because return lineage
+  // stops at narrowing views. Reject it before emitting a wrong alias.
+  if (!materialized_views.empty() && InnerResultEscapeProbe(inner_call, wrapper_func).Escapes()) {
+    CHECK_SPAN(false, inner_call->span_)
+        << "Orchestration codegen cannot return a kernel result written through a materialized view; "
+           "bind the view before the pl.spmd scope or return the parent tensor";
   }
 
   INTERNAL_CHECK_SPAN(params.size() == inner_call->args_.size(), inner_call->span_)
