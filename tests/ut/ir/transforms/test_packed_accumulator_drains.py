@@ -94,3 +94,7 @@ def test_packed_accumulator_does_not_discard_explicit_store_partition(layout):
 def test_packed_accumulator_does_not_reuse_an_unsplit_channel_scale():
     with pytest.raises(ValueError, match="window this pass cannot split"):
         passes.flatten_tile_nd_to_2d()(_drain_program("row", "vector"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
