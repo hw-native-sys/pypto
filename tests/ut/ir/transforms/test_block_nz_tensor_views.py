@@ -1693,8 +1693,36 @@ def test_acc_nz_store_uses_valid_window(tile_cols, valid, compact):
 
 
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize(("columns", "offset", "valid"), [(16, 16, True), (32, 16, False), (16, 48, False)])
-def test_acc_nz_store_row_window_in_one_column_block(columns, offset, valid):
+def test_acc_nz_store_row_window_in_one_column_block():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[16, 16], pl.INT32, pl.Mem.Acc],
+            out: pl.Tensor[[48, 64], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)],
+        ) -> pl.Tensor[[48, 64], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            stored = pl.tile.store(acc, [16, 16], out, pre_quant=0.5)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[16, 16], pl.INT32, pl.Mem.Acc],
+            out: pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)],
+        ) -> pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(acc, [0, 1, 1, 0, 0], out, [1, 1, 1, 16, 16], pre_quant=0.5)
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(("columns", "offset"), [(32, 16), (16, 48)])
+def test_rejects_invalid_acc_nz_row_window(columns, offset):
     before = _nz_store_program(
         tile_shape=(16, columns),
         output_shape=(48, 64),
@@ -1703,13 +1731,8 @@ def test_acc_nz_store_row_window_in_one_column_block(columns, offset, valid):
         output_dtype=DataType.FP16,
         kwargs={"pre_quant": 0.5},
     )
-    if valid:
-        store = _store_call(passes.block_nz_tensor_views()(before))
-        assert _values(_elements(store.args[1])) == [0, 1, 1, 0, 0]
-        assert _values(_elements(store.args[3])) == [1, 1, 1, 16, 16]
-    else:
-        with pytest.raises(ValueError, match="row window"):
-            passes.block_nz_tensor_views()(before)
+    with pytest.raises(ValueError, match="row window"):
+        passes.block_nz_tensor_views()(before)
 
 
 @pytest.mark.parametrize(("destination_cols", "column_offset"), [(512, 0), (2048, 512)])
@@ -2491,8 +2514,30 @@ def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_acc_nz_store_on_a5(ascend_backend):
-    store = _store_call(_run(_nz_store_program()))
-    assert _values(_elements(store.args[3])) == [1, 2, 4, 16, 8]
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[64, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)],
+        ) -> pl.Tensor[[64, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            stored = pl.tile.store(acc, [0, 16], out)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Out[pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]],
+        ) -> pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, 2, 4, 16, 8])
+            return stored
+
+    ir.assert_structural_equal(_run(Before), Expected)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
