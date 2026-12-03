@@ -1346,13 +1346,54 @@ def test_vec_fp8_nz_store_backend_capability_is_independent_of_acc_store(backend
 def test_vec_nz_dma_dtype_profiles(arch, source, destination, a2a3, a5):
     reset_for_testing()
     set_backend_type(arch)
-    program = _vec_nz_store_ir(source_dtype=source, output_dtype=destination)
     supported = a2a3 if arch == BackendType.Ascend910 else a5
-    if supported:
-        assert "pl.tile.store" in passes.block_nz_tensor_views()(program).as_python()
-    else:
+    if not supported:
+        program = _vec_nz_store_ir(source_dtype=source, output_dtype=destination)
         with pytest.raises(ValueError, match="supported source and destination types"):
             passes.block_nz_tensor_views()(program)
+        return
+
+    c0 = 256 // destination.get_bit()
+    col_blocks = 256 // c0
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 256],
+                source,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[32, 256], destination, pl.NZ],
+        ) -> pl.Tensor[[32, 256], destination, pl.NZ]:
+            stored = pl.tile.store(tile, [0, 0], out)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 256],
+                source,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ],
+        ) -> pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(tile, [0, 0, 0, 0, 0], out, [1, col_blocks, 2, 16, c0])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.parametrize(

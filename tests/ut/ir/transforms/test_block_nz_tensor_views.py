@@ -2395,15 +2395,41 @@ def test_rejects_unsupported_acc_nz_store(arguments):
 @pytest.mark.parametrize("source,destination", [(pl.INT32, pl.INT32), (pl.FP32, pl.FP16), (pl.FP32, pl.BF16)])
 @pytest.mark.usefixtures("ascend_backend")
 def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, destination):
-    program = _nz_store_program(
-        source_dtype=source,
-        output_dtype=destination,
-        kwargs={"atomic": int(pl.AtomicType.Add), "pre_relu": True},
-    )
-    store = _store_call(passes.block_nz_tensor_views()(program))
-    assert store.kwargs["atomic"] == int(pl.AtomicType.Add) and store.kwargs["pre_relu"]
     c0 = 8 if destination == pl.INT32 else 16
-    assert _values(_elements(store.args[3])) == [1, 16 // c0, 4, 16, c0]
+    output_blocks = 64 // c0
+    tile_blocks = 16 // c0
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
+            out: pl.Tensor[[64, 64], destination, pl.NZ],
+        ) -> pl.Tensor[[64, 64], destination, pl.NZ]:
+            stored = pl.tile.store(tile, [0, 16], out, atomic=pl.AtomicType.Add, pre_relu=True)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
+            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, pl.NZ],
+        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(
+                tile,
+                [0, tile_blocks, 0, 0, 0],
+                out,
+                [1, tile_blocks, 4, 16, c0],
+                atomic=pl.AtomicType.Add,
+                pre_relu=True,
+            )
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
