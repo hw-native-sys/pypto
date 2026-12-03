@@ -2510,6 +2510,10 @@ class DistributedWorker(Worker):
             (buffer.name, buffer.dtype, int(buffer.count), int(buffer.nbytes))
             for buffer in kwargs.get("buffers", ())
         )
+        engines = kwargs.get("workspace_engines", ())
+        engine_spec = (
+            tuple(sorted(engines.items())) if isinstance(engines, Mapping) else tuple(sorted(engines))
+        )
         return (
             tuple(int(worker) for worker in kwargs["workers"]),
             int(kwargs["window_size"]),
@@ -2517,7 +2521,7 @@ class DistributedWorker(Worker):
             str(
                 getattr(kwargs.get("memory_source", "device"), "name", kwargs.get("memory_source", "device"))
             ).lower(),
-            tuple(sorted(kwargs.get("workspace_engines", ()))),
+            engine_spec,
             tuple(getattr(kwargs.get("initializer"), "bindings", ())),
         )
 

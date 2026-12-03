@@ -101,12 +101,16 @@ class DistributedConfig:
             runtime. ``0`` (default) selects the architecture default (a2a3: 4;
             a5: 5). Explicit normal-run values must be at least 2 and are
             validated against the selected platform's limit by the runtime.
+        ccu_mode: AllGather mode baked into the compiled CCU modules and domain
+            allocation. Use ``"sched"`` (default) for direct peer HBM writes or
+            ``"ms"`` to stage the payload in CCU MS before peer writes.
     """
 
     device_ids: list[int] = field(default_factory=lambda: [0])
     num_sub_workers: int = 0
     runtime: str = "tensormap_and_ringbuffer"
     aicpu_thread_num: int = 0
+    ccu_mode: str = "sched"
 
     def __post_init__(self) -> None:
         """Enforce the value constraints the fields above document.
@@ -120,6 +124,8 @@ class DistributedConfig:
         Raises:
             ValueError: a field violates its documented constraint.
         """
+        if self.ccu_mode not in ("ms", "sched"):
+            raise ValueError("DistributedConfig.ccu_mode must be 'ms' or 'sched'")
         if not self.device_ids:
             raise ValueError("DistributedConfig.device_ids must not be empty")
         if any(d < 0 for d in self.device_ids):
@@ -422,8 +428,12 @@ class DistributedCompiledProgram:
         # ``return_types`` contents are never inspected at runtime — only the
         # count matters (has_return = len(...) > 0), so placeholders suffice.
         return_types: list[Any] = [None] * meta["num_return_types"]
-        persisted_dc = _distributed_config_from_dict(meta["raw"], meta_path)
-        dc = persisted_dc if distributed_config is None else _copy_distributed_config(distributed_config)
+        persisted_dc = _distributed_config_from_dict(raw, meta_path)
+        dc = (
+            replace(_copy_distributed_config(distributed_config), ccu_mode=persisted_dc.ccu_mode)
+            if distributed_config is not None
+            else persisted_dc
+        )
         return cls(
             None,
             str(output_dir),

@@ -109,15 +109,15 @@ std::vector<CcuModule> CollectCcuModules(const ProgramPtr& program,
                    nranks <= 64)
         << "Invalid lowered CCU allgather rank specialization: " << value;
     const int id = it->second;
-    // Address/token expansion: nine fixed uint64 words, then one output
-    // address, token and logical rank per domain slot. Match the native ABI.
+    // Address/token expansion: nine fixed words, one address/token/rank
+    // triple per domain slot, and the final segment byte count.
     modules.push_back(CcuModule{id,
                                 template_dir,
                                 std::move(variables),
                                 {func->name_},
                                 "ccu/module_" + std::to_string(id) + ".cpp",
                                 "pypto_ccu_allgather_" + std::to_string(id),
-                                8 * (9 + 3 * nranks),
+                                8 * (10 + 3 * nranks),
                                 64});
   }
   return modules;

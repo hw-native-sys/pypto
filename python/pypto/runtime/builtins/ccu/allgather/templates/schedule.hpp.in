@@ -25,10 +25,17 @@
 #define PYPTO_CCU_INLINE inline
 #endif
 namespace pypto_ccu {
-constexpr uint32_t kChunkBytes = 32768;
-constexpr uint32_t kLanes = 16;
+constexpr bool kDirectHbm = {{ccu_direct_hbm}};
+constexpr uint32_t kMsSize = 4096;
+constexpr uint32_t kMsBankStride = 8;
+// MS fans out one bank at a time using the eight-bank lane stride.
+constexpr uint32_t kChunkBytes = kMsSize * (kDirectHbm ? kMsBankStride : 1);
+constexpr uint32_t kLanes = kDirectHbm ? 8 : 128;
 constexpr uint64_t kMaxIterations = 8191;
-constexpr uint64_t kSegmentBytes = uint64_t{kChunkBytes} * kLanes * (kMaxIterations + 1);
+constexpr uint64_t kStripeBytes = uint64_t{kChunkBytes} * kLanes;
+constexpr uint64_t kMaxLoopBytes = kStripeBytes * (kMaxIterations + 1);
+// Keep each remote write within the validated SCHED request size.
+constexpr uint64_t kSegmentBytes = kDirectHbm ? 64ULL * 1024 * 1024 : kMaxLoopBytes;
 
 PYPTO_CCU_INLINE constexpr uint64_t EncodeLoopParam(uint64_t stride, uint64_t iterations) {
   // Context ID is zero; the low 13 bits hold the bounded iteration count.
@@ -38,35 +45,32 @@ PYPTO_CCU_INLINE constexpr uint64_t EncodeParallelParam(uint64_t repeat, uint64_
   return (repeat << 55) | (index << 48) | (total << 41);
 }
 PYPTO_CCU_INLINE constexpr uint64_t EncodeOffsetParam() {
-  // HBM uses no MS banks: only address and per-lane completion-event strides.
-  return (uint64_t{kChunkBytes} << 21) | 1;
+  // Per-lane strides in bytes, MS banks, and events.
+  return (uint64_t{kChunkBytes} << 21) | (uint64_t{kMsBankStride} << 10) | 1;
 }
 struct GoSize {
-  uint64_t addr_offset, iterations, parallel, residual;
+  uint64_t addr_offset, iterations, parallel, residual, tail_skip;
 };
 PYPTO_CCU_INLINE constexpr GoSize CalcGoSize(uint64_t bytes) {
   // Callers segment at kSegmentBytes before encoding, avoiding silent overflow
-  // of the CCU loop-count field. Match the reference's exact-limit remapping.
-  const uint64_t stripe = uint64_t{kChunkBytes} * kLanes;
-  uint64_t m = bytes / stripe;
-  uint64_t n = (bytes % stripe) / kChunkBytes;
+  // of the 13-bit loop count. The 8192nd stripe uses a remainder wave.
+  uint64_t m = bytes / kStripeBytes;
+  uint64_t n = (bytes % kStripeBytes) / kChunkBytes;
   uint64_t p = bytes % kChunkBytes;
-  if (bytes == kSegmentBytes) {
+  if (bytes == kMaxLoopBytes) {
     m = kMaxIterations;
-    n = kLanes - 1;
-    p = kChunkBytes;
+    n = kLanes;
+    p = 0;
   }
-  GoSize result{stripe * m, m, 0, 0};
-  if (n == 0 && p == 0) return result;
-  if (p == 0) {
+  GoSize result{kStripeBytes * m, m, 0, 0, 0};
+  // tail_skip is the byte offset from addr_offset to the short tail.
+  if (n >= 2) {
     result.parallel = EncodeParallelParam(n - 1, 0, 1);
-    result.residual = kChunkBytes;
-  } else if (n == 0) {
-    result.parallel = EncodeParallelParam(0, 0, 1);
     result.residual = p;
+    result.tail_skip = p == 0 ? 0 : n * kChunkBytes;
   } else {
-    result.parallel = EncodeParallelParam(n - 1, 1, 2);
     result.residual = p;
+    result.tail_skip = n == 1 ? kChunkBytes : 0;
   }
   return result;
 }

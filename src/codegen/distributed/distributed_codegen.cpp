@@ -122,8 +122,11 @@ void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr
 // ========================================================================
 
 std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
-                                         const std::map<std::string, OrchestrationResult>& chip_results) {
+                                         const std::map<std::string, OrchestrationResult>& chip_results,
+                                         const std::string& ccu_mode) {
   CHECK(program != nullptr) << "Cannot generate code for null program";
+  CHECK(ccu_mode == "sched" || ccu_mode == "ms") << "Invalid CCU mode: " << ccu_mode;
+  ccu_mode_ = ccu_mode;
   VerifyDistributedCodegenPreconditions(program);
   // Share recursive HOST return maps across all CHIP entries in this immutable
   // program. RAII clears the cache on normal return and exception unwinding.
@@ -833,6 +836,10 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   if (!initializers.str().empty()) {
     emitter_.EmitLine("from pypto.runtime.window_sources import make_window_initializer");
   }
+  const bool has_ccu = std::find(op->engines_.begin(), op->engines_.end(), "ccu") != op->engines_.end();
+  if (has_ccu) {
+    emitter_.EmitLine("from simpler.workspace_config import CcuConfig, normalize_workspace_configs");
+  }
   emitter_.EmitLine("with (_domain_provider or orch.allocate_domain)(");
   emitter_.IncreaseIndent();
   emitter_.EmitLine(std::string("name=\"") + domain_name + "\",");
@@ -852,9 +859,13 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
   emitter_.EmitLine("window_size=" + window_size_expr.str() + ",");
   if (!op->engines_.empty()) {
     std::ostringstream engines;
-    engines << "workspace_engines=(";
+    engines << "workspace_engines=";
+    if (has_ccu) engines << "dict(normalize_workspace_configs(";
+    engines << "(";
     for (const auto& engine : op->engines_) engines << std::quoted(engine) << ",";
-    engines << "),";
+    engines << ")";
+    if (has_ccu) engines << "), ccu=CcuConfig(mode=" << std::quoted(ccu_mode_) << "))";
+    engines << ",";
     emitter_.EmitLine(engines.str());
   }
   emitter_.EmitLine("buffers=[");

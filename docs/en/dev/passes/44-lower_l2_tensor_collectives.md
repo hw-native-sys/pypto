@@ -296,6 +296,10 @@ pack it. Directions and dependencies are derived before domain materialization.
 all three wrapper windows. These compiler-added contexts are excluded from the
 native algorithm parameter pack; the wrapper has seven parameters in total.
 
+CCU allgather defaults to `sched`, which writes directly to peer HBM.
+Set `DistributedConfig(ccu_mode="ms")` to stage data in CCU MS before writing
+to peer HBM.
+
 ### Domain registration
 
 `MaterializeCommDomainScopes` keeps its existing window/device membership rules.
@@ -370,17 +374,19 @@ including when DFX is enabled. On device,
 by context and the local mission by ID. Task dependencies serialize repeated
 requests that share the mission.
 
-Requests retain `9 + 3 * NR` uint64 words, aligned to 64 bytes: input address/token,
-byte count, source row byte offset, segment count, four GoSize values, then each
-destination's address/token and **domain-logical rank**. Peers use ordinary scalar
+Each request loads `10 + 3 * NR` uint64 words in one batch from a 64-byte-aligned
+parameter buffer. The words describe the input address/token, tail offset, source
+row offset, segment count, four GoSize values, each destination address/token and
+**domain-logical rank**, and the final segment size. Peers use ordinary scalar
 arguments; `PeerRank` conversion is removed. Registration channels are indexed
 in domain-logical order, including local-copy selection. Each destination is
 resolved before constructing the HCOMM LoopGroups because their bodies permit
 transfers and waits but forbid `CCU_IF`.
 
-The HBM algorithm retains 32 KiB chunks, 16 lanes, 4 GiB segmentation, separate
-main/remainder LoopGroups, readiness/completion handshakes and the resident
-trigger loop. After requests complete and become visible, simpler must stop and
+CCU_MS broadcasts 4 KiB chunks with 128 lanes and segments inputs at 4 GiB.
+CCU_SCHED writes directly to remote HBM and uses 32 KiB chunks with eight
+lanes for the local copy. Both use separate main and remainder LoopGroups,
+readiness/completion handshakes and the resident trigger loop. After requests complete and become visible, simpler must stop and
 confirm quiescence before releasing per-run state. No static request count or
 user EXIT request is introduced.
 

@@ -1096,7 +1096,8 @@ def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks:
 @pytest.mark.parametrize(
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
-def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
+@pytest.mark.parametrize("ccu_mode", ["ms", "sched"])
+def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     output = tmp_path / "allgather"
     program = _ccu_allgather_source_program(host=host, ranks=ranks)
     with passes.PassContext(
@@ -1108,16 +1109,14 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
             backend_type=BackendType.Ascend950,
             skip_ptoas=True,
             dump_passes=False,
-            distributed_config=DistributedConfig(device_ids=list(range(ranks)), num_sub_workers=0)
-            if host
-            else None,
+            distributed_config=DistributedConfig(device_ids=list(range(ranks)), ccu_mode=ccu_mode),
         )
     config_paths = list(output.rglob("kernel_config.py"))
     assert len(config_paths) == 1
     config = config_paths[0].read_text()
     assert "CCU_MODULES =" in config
     assert "'ccu_id': 0" in config
-    assert f"'parameter_size': {8 * (9 + 3 * ranks)}" in config
+    assert f"'parameter_size': {8 * (10 + 3 * ranks)}" in config
     assert "'parameter_alignment': 64" in config
     assert "request_count" not in config
     assert "CCU_RUNTIME_SUPPORTED = True" in config
@@ -1135,18 +1134,25 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
     assert "stable_input.addr = words[0]" in module and "stable_input.token = words[1]" in module
     assert "ccu::LoopGroup main_group" in module
     assert "ccu::LoopGroup remainder_group" in module
-    assert (root / "ccu/allgather_schedule.hpp").is_file()
+    schedule = (root / "ccu/allgather_schedule.hpp").read_text()
+    direct_hbm = "true" if ccu_mode == "sched" else "false"
+    assert f"constexpr bool kDirectHbm = {direct_hbm};" in schedule
+    assert "ccu::Write(binding_->channels[peer], destinations[peer], stable_input, bytes" in module
     assert f"constexpr uint32_t kRanks = {ranks}" in module
     assert "stable_output[rank].addr += words[3]" in module
-    assert "ccu::LocalCopy(local_[slot][peer], source_[slot], length_[slot], event, bit)" in module
-    assert "ccu::Write(binding_->channels[peer], remote_[slot][peer], source_[slot]," in module
-    assert "CCU_IF(words[11 + 3 * slot] == peer)" in module
+    assert "ccu::LocalCopy(local_[slot][peer], bank, length_[slot], event, bit)" in module
+    assert "ccu::Write(binding_->channels[peer], remote_[slot][peer], bank," in module
+    assert "remote_[slot][peer].addr = stable_output[peer].addr + offset" in module
+    assert "NotifyWait(binding->channels[peer], kNotifyIndex, mask)" in module
+    assert "CCU_IF(words[" not in module
+    assert module.count("ccu::Load(") == 1
+    assert "ccu::Load(launch[0], words, kWords)" in module
     assert "{{" not in wrapper + module
     orch = _sole_file(root / "orchestration", "*.cpp").read_text()
     assert orch.count("rt_submit_aiv_task") == 2
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
-        assert 'workspace_engines=("ccu",)' in host_source
+        assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
         assert host_source.count(".add_scalar(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index("_submit_chip(")
@@ -1172,7 +1178,8 @@ def test_ccu_allgather_host_rank_count_mismatch(tmp_path, dispatch_ranks):
 
 @pytest.mark.parametrize("ranks", [2, 3, 4, 8, 17, 64])
 @pytest.mark.parametrize("native", [False, True], ids=["aiv-metadata", "native-hbm"])
-def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks):
+@pytest.mark.parametrize("ccu_mode", ["ms", "sched"])
+def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_mode):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler is required for the generated CCU contract test")
@@ -1197,7 +1204,9 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks):
     (tmp_path / output).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "ccu").mkdir(exist_ok=True)
     (tmp_path / "ccu/allgather_schedule.hpp").write_text(
-        _render_builtin_template(templates / "schedule.hpp.in", {})
+        _render_builtin_template(
+            templates / "schedule.hpp.in", {"ccu_direct_hbm": "true" if ccu_mode == "sched" else "false"}
+        )
     )
     (tmp_path / output).write_text(_render_builtin_template(templates / template, variables))
     # CPU primitives execute the actual emitted source. They do not emulate
@@ -1318,7 +1327,7 @@ def test_ccu_entry_ids_follow_first_use_and_are_submit_aware():
     result = codegen.generate_orchestration(program, chip)
     entries = result.ccu_modules
     assert [(e.ccu_id, e.wrappers) for e in entries] == [(0, ["first"]), (1, ["second"])]
-    assert all(e.parameter_size == 8 * (9 + 3 * 2) and e.parameter_alignment == 64 for e in entries)
+    assert all(e.parameter_size == 8 * (10 + 3 * 2) and e.parameter_alignment == 64 for e in entries)
     specs = result.builtin_sources
     assert len({spec.output_path for spec in specs}) == len(specs) == 6
     sources = _render_builtin_kernel_sources(specs)

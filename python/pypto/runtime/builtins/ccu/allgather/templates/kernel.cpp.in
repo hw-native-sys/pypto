@@ -46,9 +46,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   using Arg = simpler::ccu::CcuCallArg;
   // Window expands to address/token. Peers are ordinary domain-logical scalars.
   const auto go = pypto_ccu::CalcGoSize(bytes % pypto_ccu::kSegmentBytes);
-  Arg call_args[8 + 2 * nranks]{};
+  Arg call_args[9 + 2 * nranks]{};
   call_args[0] = {Arg::Kind::Window, rank, input_offset, bytes};
-  call_args[1] = {Arg::Kind::Scalar, 0, bytes, 0};
+  call_args[1] = {Arg::Kind::Scalar, 0, go.tail_skip, 0};
   call_args[2] = {Arg::Kind::Scalar, 0, slot_offset, 0};
   call_args[3] = {Arg::Kind::Scalar, 0, bytes / pypto_ccu::kSegmentBytes, 0};
   call_args[4] = {Arg::Kind::Scalar, 0, go.addr_offset, 0};
@@ -59,6 +59,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     call_args[8 + 2 * peer] = {Arg::Kind::Window, peer, target_offset, nranks * bytes};
     call_args[9 + 2 * peer] = {Arg::Kind::Scalar, 0, peer, 0};
   }
+  call_args[8 + 2 * nranks] = {Arg::Kind::Scalar, 0, bytes % pypto_ccu::kSegmentBytes, 0};
   // Both local and peer payload copies belong to CCU. AIV only submits metadata.
   // The runtime registers done before publishing parameters and trigger.
   // Signal and order retain task dependencies but are not CCU parameters.

@@ -10,11 +10,20 @@
 """Code generation drivers selected by backend architecture family."""
 
 from abc import abstractmethod
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, TypedDict
 
 from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import passes as _passes
+
+if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
+
+class CompileDriverOverrides(TypedDict, total=False):
+    kernel_entry_scalar_count: int
+    sync_strategy: _passes.AutoSyncStrategy | None
+    ccu_mode: str
 
 
 class PartialCodegenError(RuntimeError):
@@ -35,12 +44,11 @@ class BackendCompileDriver(Protocol):
         skip_ptoas: bool = False,
         *,
         memory_planner: _passes.MemoryPlanner | None = None,
-        sync_strategy: _passes.AutoSyncStrategy | None = None,
         emit_source_loc: bool | None = None,
         dump_ptoas_passes: bool = False,
         runtime: _passes.RuntimeKind | None = None,
-        kernel_entry_scalar_count: int = 0,
         allow_reg_spill: bool = True,
+        **overrides: "Unpack[CompileDriverOverrides]",
     ) -> dict[str, str]:
         """Generate backend artifacts and return their contents by relative path."""
 
@@ -57,12 +65,11 @@ class AscendPtoCompileDriver:
         skip_ptoas: bool = False,
         *,
         memory_planner: _passes.MemoryPlanner | None = None,
-        sync_strategy: _passes.AutoSyncStrategy | None = None,
         emit_source_loc: bool | None = None,
         dump_ptoas_passes: bool = False,
         runtime: _passes.RuntimeKind | None = None,
-        kernel_entry_scalar_count: int = 0,
         allow_reg_spill: bool = True,
+        **overrides: "Unpack[CompileDriverOverrides]",
     ) -> dict[str, str]:
         from . import pto_backend  # noqa: PLC0415
 
@@ -71,12 +78,11 @@ class AscendPtoCompileDriver:
             output_dir,
             skip_ptoas=skip_ptoas,
             memory_planner=memory_planner,
-            sync_strategy=sync_strategy,
             emit_source_loc=emit_source_loc,
             dump_ptoas_passes=dump_ptoas_passes,
             runtime=runtime,
-            kernel_entry_scalar_count=kernel_entry_scalar_count,
             allow_reg_spill=allow_reg_spill,
+            **overrides,
         )
 
     def multi_chip_orch_names(self, program: _ir_core.Program) -> set[str]:

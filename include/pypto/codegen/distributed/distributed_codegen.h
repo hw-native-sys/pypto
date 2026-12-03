@@ -67,10 +67,12 @@ class DistributedCodegen : public CodegenBase {
    *
    * @param program IR Program (after OutlineHierarchyScopes)
    * @param chip_results Actual CHIP codegen results, required for CCU registrations
+   * @param ccu_mode Mode of the native CCU modules packaged by the compiler
    * @return Complete Python source code as a string
    */
   [[nodiscard]] std::string Generate(const ir::ProgramPtr& program,
-                                     const std::map<std::string, OrchestrationResult>& chip_results = {});
+                                     const std::map<std::string, OrchestrationResult>& chip_results = {},
+                                     const std::string& ccu_mode = "sched");
 
   // CodegenBase interface
   [[nodiscard]] std::string GetCurrentResultTarget() const override { return current_target_var_; }
@@ -295,6 +297,7 @@ class DistributedCodegen : public CodegenBase {
   /// dispatch outside its enclosing comm-domain scope.
   [[nodiscard]] ir::CommDomainScopeStmtPtr ScopeForWindowBuffer(const ir::WindowBufferPtr& wb) const;
 
+  std::string ccu_mode_;
   std::map<std::pair<std::string, std::string>, int> ccu_definitions_;
   // Worker-indexed dispatch requirements share a Python table for identical registration lists.
   std::map<std::vector<ir::VarPtr>, std::string> ccu_binding_tables_;
