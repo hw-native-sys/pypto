@@ -1510,37 +1510,9 @@ class LaunchSpecChecker : public IRVisitor {
   }
 
   [[nodiscard]] bool IsRenderableConfigWidthSource(const ExprPtr& expr) {
-    if (graph_replay::IsRenderableGraphCoreNum(expr)) return true;
-    if (!expr) return false;
-    const auto scalar = As<ScalarType>(expr->GetType());
-    if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
-    switch (expr->GetKind()) {
-      case ObjectKind::Add:
-      case ObjectKind::Sub:
-      case ObjectKind::Mul:
-      case ObjectKind::Min:
-      case ObjectKind::Max: {
-        auto binary = As<BinaryExpr>(expr);
-        return IsRenderableConfigWidthSource(binary->left_) && IsRenderableConfigWidthSource(binary->right_);
-      }
-      case ObjectKind::FloorDiv:
-      case ObjectKind::FloorMod: {
-        auto binary = As<BinaryExpr>(expr);
-        std::unordered_set<const Var*> active;
-        if (IsProvablyPositiveDivisor(binary->right_, active)) {
-          // A min/max can prove positivity even if one of its operands traps.
-          // Both operands of division still have to be safe to evaluate.
-          return IsRenderableConfigWidthSource(binary->left_) &&
-                 IsRenderableConfigWidthSource(binary->right_);
-        }
-        return false;
-      }
-      case ObjectKind::Neg:
-      case ObjectKind::Cast:
-        return IsRenderableConfigWidthSource(As<UnaryExpr>(expr)->operand_);
-      default:
-        return false;
-    }
+    std::unordered_set<const Var*> active;
+    return graph_replay::IsRenderableGraphCoreNum(
+        expr, [&](const ExprPtr& divisor) { return IsProvablyPositiveDivisor(divisor, active); });
   }
 
   // Follow each source SSA binding at most once, even when a launch or two

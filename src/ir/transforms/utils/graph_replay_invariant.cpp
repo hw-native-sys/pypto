@@ -192,9 +192,11 @@ std::optional<WidthRange> GetBinaryWidthRange(ObjectKind kind, WidthRange a, Wid
   }
 }
 
-}  // namespace
+using WidthRangeCache = std::unordered_map<const Expr*, std::optional<WidthRange>>;
 
-std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+std::optional<WidthRange> GetCachedWidthRange(const ExprPtr& expr, WidthRangeCache& ranges);
+
+std::optional<WidthRange> ComputeWidthRange(const ExprPtr& expr, WidthRangeCache& ranges) {
   if (!expr) return std::nullopt;
   const auto scalar = As<ScalarType>(expr->GetType());
   if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return std::nullopt;
@@ -210,8 +212,8 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     }
     range = WidthRange{1, max, core};
   } else if (auto binary = As<BinaryExpr>(expr)) {
-    auto left = GetSafeWidthRange(binary->left_);
-    auto right = GetSafeWidthRange(binary->right_);
+    auto left = GetCachedWidthRange(binary->left_, ranges);
+    auto right = GetCachedWidthRange(binary->right_, ranges);
     if (!left || !right) return std::nullopt;
     // Host codegen emits std::min<T>/std::max<T>, converting both operands to T
     // before comparing. A conversion that changes either operand invalidates the proof.
@@ -223,9 +225,9 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     }
     range = GetBinaryWidthRange(expr->GetKind(), *left, *right);
   } else if (auto cast = As<Cast>(expr)) {
-    range = GetSafeWidthRange(cast->operand_);
+    range = GetCachedWidthRange(cast->operand_, ranges);
   } else if (auto neg = As<Neg>(expr)) {
-    auto operand = GetSafeWidthRange(neg->operand_);
+    auto operand = GetCachedWidthRange(neg->operand_, ranges);
     if (operand && operand->min != std::numeric_limits<int64_t>::min()) {
       range = WidthRange{-operand->max, -operand->min};
     }
@@ -235,6 +237,22 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     return std::nullopt;
   }
   return range;
+}
+
+std::optional<WidthRange> GetCachedWidthRange(const ExprPtr& expr, WidthRangeCache& ranges) {
+  if (auto it = ranges.find(expr.get()); it != ranges.end()) {
+    return it->second;
+  }
+  auto range = ComputeWidthRange(expr, ranges);
+  ranges.emplace(expr.get(), range);
+  return range;
+}
+
+}  // namespace
+
+std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+  WidthRangeCache ranges;
+  return GetCachedWidthRange(expr, ranges);
 }
 
 bool IsSafePositiveLaunchWidth(const ExprPtr& width) {
@@ -257,42 +275,49 @@ std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPt
   return result;
 }
 
-bool IsRenderableGraphCoreNum(const ExprPtr& expr) {
-  if (!expr) return false;
-  const auto scalar = As<ScalarType>(expr->GetType());
-  if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
-  if (As<ConstInt>(expr) || AsVarLike(expr)) return true;
-  if (auto call = As<Call>(expr)) {
-    if (IsResourceCountQuery(call)) return true;
-    return IsOp(call, "tensor.dim") && call->args_.size() == 2 && AsVarLike(call->args_[0]) != nullptr &&
-           As<ConstInt>(call->args_[1]) != nullptr;
-  }
-  // Keep this set aligned with the integer expressions emitted by CodegenBase.
-  switch (expr->GetKind()) {
-    case ObjectKind::Add:
-    case ObjectKind::Sub:
-    case ObjectKind::Mul:
-    case ObjectKind::Min:
-    case ObjectKind::Max: {
-      auto binary = As<BinaryExpr>(expr);
-      return IsRenderableGraphCoreNum(binary->left_) && IsRenderableGraphCoreNum(binary->right_);
+bool IsRenderableGraphCoreNum(const ExprPtr& expr,
+                              const std::function<bool(const ExprPtr&)>& is_positive_divisor) {
+  WidthRangeCache ranges;
+  const auto check = [&](const auto& recurse, const ExprPtr& node) -> bool {
+    if (!node) return false;
+    const auto scalar = As<ScalarType>(node->GetType());
+    if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
+    if (As<ConstInt>(node) || AsVarLike(node)) return true;
+    if (auto call = As<Call>(node)) {
+      if (IsResourceCountQuery(call)) return true;
+      return IsOp(call, "tensor.dim") && call->args_.size() == 2 && AsVarLike(call->args_[0]) != nullptr &&
+             As<ConstInt>(call->args_[1]) != nullptr;
     }
-    case ObjectKind::FloorDiv:
-    case ObjectKind::FloorMod: {
-      // A positive constant divisor rules out division by zero and INT_MIN / -1,
-      // and CodegenBase emits exact signed floor division / modulo matching IR.
-      auto binary = As<BinaryExpr>(expr);
-      if (auto divisor = As<ConstInt>(binary->right_); divisor && divisor->value_ > 0) {
-        return IsRenderableGraphCoreNum(binary->left_);
+    // Keep this set aligned with the integer expressions emitted by CodegenBase.
+    switch (node->GetKind()) {
+      case ObjectKind::Add:
+      case ObjectKind::Sub:
+      case ObjectKind::Mul:
+      case ObjectKind::Min:
+      case ObjectKind::Max: {
+        auto binary = As<BinaryExpr>(node);
+        return recurse(recurse, binary->left_) && recurse(recurse, binary->right_);
       }
-      return GetSafeWidthRange(expr).has_value();
+      case ObjectKind::FloorDiv:
+      case ObjectKind::FloorMod: {
+        // A positive divisor rules out division by zero and INT_MIN / -1.
+        // Both operands must also be safe to evaluate, even if their result is known positive.
+        auto binary = As<BinaryExpr>(node);
+        const auto divisor = As<ConstInt>(binary->right_);
+        if ((divisor && divisor->value_ > 0) ||
+            (is_positive_divisor && is_positive_divisor(binary->right_))) {
+          return recurse(recurse, binary->left_) && recurse(recurse, binary->right_);
+        }
+        return GetCachedWidthRange(node, ranges).has_value();
+      }
+      case ObjectKind::Neg:
+      case ObjectKind::Cast:
+        return recurse(recurse, As<UnaryExpr>(node)->operand_);
+      default:
+        return false;
     }
-    case ObjectKind::Neg:
-    case ObjectKind::Cast:
-      return IsRenderableGraphCoreNum(As<UnaryExpr>(expr)->operand_);
-    default:
-      return false;
-  }
+  };
+  return check(check, expr);
 }
 
 bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,

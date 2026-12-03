@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -65,7 +66,9 @@ struct WidthRange {
 
 /// True when @p expr is an integer/INDEX scalar expression that orchestration
 /// codegen's `RenderLaunchCoreNum` can emit directly as a launch block count.
-[[nodiscard]] bool IsRenderableGraphCoreNum(const ExprPtr& expr);
+/// The optional proof can establish positive divisors through local SSA bindings.
+[[nodiscard]] bool IsRenderableGraphCoreNum(
+    const ExprPtr& expr, const std::function<bool(const ExprPtr&)>& is_positive_divisor = {});
 
 /// The values inside one Graph function that are the same on every replay.
 ///

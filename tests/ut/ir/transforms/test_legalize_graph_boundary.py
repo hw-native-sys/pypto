@@ -821,11 +821,43 @@ class Before:
         c = self.layer(a, c, blocks)
         return c
 """)
-        after = _legalize_outlined(before)
-        assert after.get_function("layer") is not None
+        width_param = ", width: pl.Scalar[pl.INDEX]" if width_source == "bound" else ""
+        width_arg = ", width" if width_source == "bound" else ""
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [16, 128], [16, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
 
-    @pytest.mark.parametrize("shared_depth", [0, 32], ids=["phi", "shared-ssa"])
-    def test_if_phi_positive_divisor_launch_width_is_accepted(self, shared_depth):
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]{width_param}
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        with pl.manual_scope():
+            submit = pl.spmd_submit(self.work, a, c, core_num={launch})
+            updated = submit[0]
+            done = submit[1]
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+{binding}        updated = self.layer(a, c, blocks{width_arg})
+        return c
+""")
+        ir.assert_structural_equal(_legalize_outlined(before), expected)
+
+    @pytest.mark.parametrize(
+        ("shared_depth", "skew_depth"),
+        [(0, 0), (32, 0), (0, 128)],
+        ids=["phi", "shared-ssa", "skewed-expression"],
+    )
+    def test_if_phi_positive_divisor_launch_width_is_accepted(self, shared_depth, skew_depth):
         bindings = []
         divisor = "row_tile"
         if shared_depth:
@@ -834,6 +866,7 @@ class Before:
                 bindings.append(f"        d{depth} = pl.min(d{depth - 1}, d{depth - 2})")
             divisor = f"d{shared_depth - 1}"
         shared = "\n".join(bindings) + "\n" if bindings else ""
+        chunks = f"(blocks // {divisor})" + " + 1" * skew_depth
         before = pl.parse_program(f"""
 @pl.program
 class Before:
@@ -853,7 +886,7 @@ class Before:
             row_tile = 8
         else:
             row_tile = 16
-{shared}        chunks = blocks // {divisor}
+{shared}        chunks = {chunks}
         workers = pl.max(1, pl.min(chunks, 32))
         with pl.manual_scope():
             _updated, _done = pl.spmd_submit(self.work, a, c, core_num=workers)
@@ -867,8 +900,44 @@ class Before:
         c = self.layer(a, c, blocks, choose)
         return c
 """)
-        after = _legalize_outlined(before)
-        assert after.get_function("layer") is not None
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [16, 128], [16, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+              blocks: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL], workers: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        with pl.manual_scope():
+            submit = pl.spmd_submit(self.work, a, c, core_num=workers)
+            updated = submit[0]
+            done = submit[1]
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+             blocks: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        if choose:
+            small = 8
+            row_tile = pl.yield_(small)
+        else:
+            large = 16
+            row_tile = pl.yield_(large)
+{shared}        chunks = {chunks}
+        workers = pl.max(1, pl.min(chunks, 32))
+        updated = self.layer(a, c, blocks, choose, workers)
+        return c
+""")
+        ir.assert_structural_equal(_legalize_outlined(before), expected)
 
     def test_conditional_local_invariant_feeds_hoisted_task_scalar(self):
         before = pl.parse_program("""
@@ -905,11 +974,43 @@ class Before:
         c = self.layer(a, c, active)
         return c
 """)
-        after = _legalize(before)
-        layer = _graph_func(after, "layer")
-        # `shards` must be hoisted onto the Graph boundary so replay patches it per call.
-        assert len(layer.params) == 4
-        assert any(p.name_hint.startswith("shards") for p in layer.params)
+        expected = pl.parse_program("""
+T = pl.dynamic("T")
+W = pl.dynamic("W")
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[T, W], pl.FP32],
+             c: pl.InOut[pl.Tensor[[T, W], pl.FP32]],
+             shards: pl.Scalar[pl.INT32]) -> pl.Tensor[[T, W], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [16, 128], [16, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return updated
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[T, W], pl.FP32],
+              c: pl.InOut[pl.Tensor[[T, W], pl.FP32]],
+              active: pl.Scalar[pl.INT32], shards: pl.Scalar[pl.INT32]) -> pl.Tensor[[T, W], pl.FP32]:
+        if W > 128:
+            workers = pl.min(32, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+            panels = (W + 255) // 256
+            then_result = self.work(a, c, shards)
+        else:
+            else_result = self.work(a, c, active)
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def entry(self, a: pl.Tensor[[T, W], pl.FP32],
+              c: pl.InOut[pl.Tensor[[T, W], pl.FP32]],
+              active: pl.Scalar[pl.INT32]) -> pl.Tensor[[T, W], pl.FP32]:
+        width = pl._dump.call("tensor.dim", [a, 1], pl.Scalar[pl.INDEX])
+        workers = pl.min(32, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        panels = (width + 255) // 256
+        shards = pl.cast(pl.max(workers, (pl.cast(active, pl.INDEX) * panels + 15) // 16), pl.INT32)
+        updated = self.layer(a, c, active, shards)
+        return updated
+""")
+        ir.assert_structural_equal(_legalize(before), expected)
 
     def test_launch_width_reading_dim_of_hoisted_local_tensor_is_accepted(self):
         before = pl.parse_program("""
@@ -948,8 +1049,69 @@ class Before:
         c = self.layer(a, c, tokens, choose)
         return c
 """)
-        after = _legalize_outlined(before)
-        assert after.get_function("layer") is not None
+        expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [16, 128], [16, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+              tokens: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL],
+              padded: pl.Scalar[pl.INDEX],
+              scratch: pl.InOut[pl.Tensor[[padded, 128], pl.FP32]], workers: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        with pl.manual_scope():
+            submit = pl.spmd_submit(self.work, a, c, core_num=workers)
+            updated = submit[0]
+            done = submit[1]
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
+             tokens: pl.Scalar[pl.INDEX], choose: pl.Scalar[pl.BOOL]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        padded = ((tokens + 15) // 16) * 16
+        scratch = pl.tensor.create([padded, 128], dtype=pl.FP32, layout=pl.TensorLayout.ND)
+        cap = pl._dump.call("tensor.dim", [scratch, 0], pl.Scalar[pl.INDEX])
+        if choose:
+            small = 8
+            row_tile = pl.yield_(small)
+        else:
+            large = 16
+            row_tile = pl.yield_(large)
+        chunks = cap // row_tile
+        workers = pl.max(1, pl.min(chunks, 32))
+        updated = self.layer(a, c, tokens, choose, scratch, padded, workers)
+        return c
+""")
+        # The DSL needs a shape scalar declared before the tensor annotation.
+        # Model the transformed ABI explicitly, with the tensor argument first.
+        layer = _graph_func(expected, "layer")
+        params = list(zip(layer.params, layer.param_directions, strict=True))
+        params[4], params[5] = params[5], params[4]
+        expected_layer = ir.Function(
+            layer.name,
+            params,
+            layer.return_types,
+            layer.body,
+            layer.span,
+            layer.func_type,
+            layer.level,
+            layer.role,
+        )
+        expected = ir.Program(
+            [expected_layer if func.name == layer.name else func for func in expected.functions.values()],
+            expected.name,
+            expected.span,
+        )
+        ir.assert_structural_equal(_legalize_outlined(before), expected)
 
 
 # ---------------------------------------------------------------------------
