@@ -61,6 +61,8 @@ SSA 值而存在。
 PUT 和 GET 均接受形状及数据类型匹配的连续 GM 视图，每次提交指定一个 peer。
 PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `DistributedTensor` 形参及其视图，PUT 和 GET 可跨 peer 复用 session。
 不同的远端窗口形参分别创建 session，即使 HOST 将它们放在同一通信域。
+对于 engine 和来源 window 相同的重复 `make_session` 调用，编译器可以将其合并；
+每次提交仍遵守一个提交对应一个 event 的完成契约。
 Tensor GET 的事件使用 `wait_event(event)` 或 `defer_wait_event(event)`。对于 Tile PUT 和 GET，
 等待和移交也可传入发起该次提交的 session。核内等待返回成功标志；
 移交将完成责任交给 task，依赖方在发起 task 逻辑完成后可以使用目标。A5 TMR 上，接 `wait_event` 的 tile GET 生成 PTOAS 原生 Scatter GET 和 wait，接 `defer_wait_event` 的 tile GET 调用 Simpler 完成提交和登记。每个可等待的 GET 必须在同一分支、同一次循环迭代中完成一次配对。A5 TMR 通过 Simpler Gather PUT 生成接 `defer_wait_event` 的 tile PUT。Tensor 层的事件 GET 目前仅支持前端和 IR。
@@ -788,7 +790,7 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
 `CommBufferSpec.count` 和 `DistributedTensor` 的 shape 保留逻辑范围。这使独立槽位位于不同的 A2/A3 数据缓存行：
 标量写入后的 DCCI 会写回整条 64 字节缓存行，不应覆盖相邻 signal 槽位的 credit。
 该补齐同时满足 32 字节远端传输的对齐和尾部空间要求。
-随后 [`LowerHostTensorCollectives`](passes/51-lower_host_tensor_collectives.md) 会在最终
+随后 [`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) 会在最终
 `Simplify` 之前把 host-level tensor collectives 降为内部 builtin chip dispatch。
 
 ## 测试

@@ -18,6 +18,7 @@ losing the engine or the destination alias.
 
 from textwrap import indent
 
+import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
@@ -437,7 +438,14 @@ class P:
     if session_window == "a":
         default_pass_manager.run_passes(program)
     else:
-        with pytest.raises(ValueError, match="session from the same DistributedTensor parameter"):
+        # Reported by MaterializeAsyncSessions' AsyncSessionsMaterialized property, which now
+        # resolves both the transfer's remote endpoint and its session back to the window they
+        # came from. That is two passes earlier than the MaterializeDistTensorCtx check that
+        # used to catch this ("session from the same DistributedTensor parameter"), and it is
+        # phrased in windows rather than communication contexts. The program is rejected either
+        # way; only the layer that reports it moved.
+        expected = "remote (source|destination).*but its session was built from"
+        with pytest.raises(pypto.Error, match=expected):
             default_pass_manager.run_passes(program)
 
 

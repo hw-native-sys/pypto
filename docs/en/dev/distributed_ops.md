@@ -67,6 +67,9 @@ one peer. PUT takes a remote destination window and GET takes a remote source wi
 Both directions can reuse a session across peers and views of the same InCore
 `DistributedTensor` parameter. Build a separate session for each distinct remote
 window parameter, even when the host places both windows in the same domain.
+The compiler may remove duplicate `make_session` calls for the same engine and
+originating window; this does not change the one-event-per-submission
+completion contract.
 For tensor GET, call `wait_event(event)` or `defer_wait_event(event)`. For tile PUT and GET,
 wait and defer also accept the session that submitted the transfer. An in-kernel wait returns success to the caller. Deferring hands completion
 to the task so its consumers can use the destination after logical completion. On A5 TMR, tile GETs consumed by `wait_event` use native PTOAS Scatter GET and wait. Those consumed by `defer_wait_event` use Simpler's combined submission and completion registration. Each waitable GET requires exactly one completion in its branch and loop iteration. A5 TMR lowers tile PUT with `defer_wait_event` through Simpler Gather PUT. Tensor event GET has frontend and IR support only.
@@ -944,7 +947,7 @@ slots on separate A2/A3 D-cache lines: a scalar store followed by DCCI writes
 back a whole 64-byte line and must not overwrite an adjacent signal slot's
 credits. The padding also covers 32-byte remote-transfer alignment and tails.
 Host-level tensor collectives are then lowered by
-[`LowerHostTensorCollectives`](passes/51-lower_host_tensor_collectives.md) into internal builtin chip
+[`LowerHostTensorCollectives`](passes/52-lower_host_tensor_collectives.md) into internal builtin chip
 dispatches before the final `Simplify`.
 
 ## Testing

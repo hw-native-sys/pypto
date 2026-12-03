@@ -1489,11 +1489,12 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const std::string ptr = "!pto.ptr<" + element + ">";
   const auto suffix = element.rfind("!pto.", 0) == 0 ? element.substr(5) : element;
   const auto mode = op->GetAttr<std::string>(ir::kAttrTileTransferCompletionMode);
-  INTERNAL_CHECK_SPAN(mode == "wait" || mode == "defer", op->span_)
+  INTERNAL_CHECK_SPAN(mode == ir::kCompletionModeWait || mode == ir::kCompletionModeDefer, op->span_)
       << "missing tile transfer completion mode";
   // Simpler registers Gather PUT completion internally and returns no native event.
-  CHECK_SPAN(!is_put || mode == "defer", op->span_) << "Gather PUT requires defer_wait_event on A5";
-  const bool native = mode == "wait";
+  CHECK_SPAN(!is_put || mode == ir::kCompletionModeDefer, op->span_)
+      << "Gather PUT requires defer_wait_event on A5";
+  const bool native = mode == ir::kCompletionModeWait;
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
   const auto name = (native ? "pypto_urma_native_get_" : adapter) + suffix;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +

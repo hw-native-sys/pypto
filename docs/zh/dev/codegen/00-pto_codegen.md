@@ -146,7 +146,7 @@ Mat 到 Left/Right 的 `buffer.copy` 发射为 `pto.tmov`。
 
 ### 共享原生发射
 
-Tile 与 Buffer 共用[原生元数据和格式化器](../passes/58-lower_tile_to_buffer.md#共享原生发射)。
+Tile 与 Buffer 共用[原生元数据和格式化器](../passes/59-lower_tile_to_buffer.md#共享原生发射)。
 
 ### 类结构
 
