@@ -50,14 +50,19 @@ VF 根据 AIV 调用点的实际参数绑定存储。规划的 Tile 共用捕获
 同一接收值上连续、偏移已知的窗口共用该指针。编译器检查局部规划的分配与所捕获
 FIFO 的预留区互不重叠。manifest 的 `capture_base_indices` 记录各捕获项使用的
 指针形参序号（标量为 −1），`capture_byte_offsets` 记录相对该指针的字节偏移。
-VMI 在具体访存指令上再计入一次 Tile view 的元素起点。
+VMI 在具体访存指令上再计入一次 Tile view 的元素起点。对于已规划的本地 Tile，
+`reg.load` 和 `reg.store` 可以使用调用方传入的标量元素偏移，包括外层 `pl.range` 循环的下标。
+抽取 VF 前，PyPTO 会在静态循环的首次和末次迭代校验能算出的元素偏移。例如，
+在 128 个元素的 Tile 上从 `segment * 64` 开始访问 64 个元素，`pl.range(2)`
+合法，`pl.range(3)` 在 `segment = 2` 时越界，编译会报错。无法静态判定时，
+调用方负责保证运行时访问在界内，且读取的元素已初始化。
 
 ## 两层同步边界
 
 | 边界 | PyPTO 提供的信息 | PTOAS 完成的工作 |
 | ---- | ---------------- | ---------------- |
 | Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 为搬运和调用插入 MTE2 → V、V → MTE3 事件 |
-| VF body | 规划的 UB 和 FIFO 指针基址、常量偏移、VMI 内存操作及作用域策略 | 自动模式下为重叠的 WR、RW、WW 访问插入屏障 |
+| VF body | 规划的 UB 和 FIFO 指针基址、捕获项的静态字节偏移、VMI 内存操作及作用域策略 | 自动模式下为重叠的 WR、RW、WW 访问插入屏障 |
 
 Caller adapter 在依赖分析期间保留 Tile，只有 adapter 函数体才通过
 `pto.tile_buf_addr` 取出 UB 指针并调用 helper。Tile 捕获项标记为 `read`；只要有

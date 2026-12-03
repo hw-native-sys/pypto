@@ -17,13 +17,15 @@ from contextlib import ExitStack, nullcontext
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, backend, codegen, ir, passes
+from pypto import CacheConfig, DataType, backend, codegen, ir, passes
 from pypto.backend import pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.language.diagnostics import ParserSyntaxError
 from pypto.language.parser import parse_program
+from pypto.runtime import ExecutionMode, RunConfig
 from pypto.runtime._vpto import ptoas_flags_for_source
 from test_reg_codegen import SPAN, build_kernel
 
@@ -894,10 +896,58 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert "pto.vmi.vstore" in helper.source
 
 
-def test_bundle_rejects_dynamic_register_offset():
+def test_bundle_captures_dynamic_register_offset():
     offset = ir.Var("offset", ir.ScalarType(DataType.INDEX), SPAN)
-    with pytest.raises(ValueError, match="Cannot prove register offset bounds"):
-        codegen.PTOCodegen().generate_bundle(build_kernel(offset=offset), emit_source_loc=False)
+    bundle = codegen.PTOCodegen().generate_bundle(build_kernel(offset=offset), emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.parameter_types == ["!pto.ptr<f32, ub>", "index"]
+    assert helper.parameter_effects == ["read", "readwrite", "none"]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("trips", [2, 3])
+def test_outer_loop_register_offset_compiles(tmp_path, trips):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
+
+    @pl.jit
+    def copy_segments(source: pl.Tensor[[1, 128], pl.FP32], output: pl.InOut[pl.Tensor[[1, 128], pl.FP32]]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            loaded = pl.tile.load(source, [0, 0], [1, 128], target_memory=pl.MemorySpace.Vec)
+            src = pl.reshape(loaded, [128])
+            dst = pl.tile.full([128], dtype=pl.FP32, value=0.0)
+            dst = pl.tile.move(dst, target_memory=pl.MemorySpace.Vec)
+            for segment in pl.range(trips):
+                with pl.reg_scope():
+                    values = pl.reg.load(src, segment * 64, lanes=64)
+                    dst = pl.reg.store(dst, segment * 64, values)
+            output = pl.store(pl.reshape(dst, [1, 128]), [0, 0], output)
+        return output
+
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=False),
+        save_kernels_dir=str(tmp_path),
+    )
+    if trips == 3:
+        with pytest.raises(
+            ParserSyntaxError, match=r"reg\.load at segment = 2: .*offset 128, extent 64, Tile capacity 128"
+        ):
+            copy_segments.compile(config=config)
+        return
+    copy_segments.compile(config=config)
+    # Both iterations call one VF and supply the index used for its element offset.
+    (caller,) = (tmp_path / "ptoas").glob("*.pto")
+    (helper,) = (tmp_path / "vpto").glob("*/*.pto")
+    caller_pto = caller.read_text()
+    (index,) = re.findall(r"scf\.for (%\w+) =", caller_pto)
+    assert re.search(rf"_tile_adapter\([^)]*, {index}\)", caller_pto)
+    helper_pto = helper.read_text()
+    offsets = re.findall(r"(%\w+) = arith.muli %arg1, %c64_index", helper_pto)
+    for op in ("vload", "vstore"):
+        (offset,) = re.findall(rf"pto\.vmi\.{op} [^\n]*?\[(%\w+)\]", helper_pto)
+        assert offset in offsets
 
 
 @pytest.mark.ptoas_compile
@@ -1147,10 +1197,21 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
     assert helper.parameter_effects == ["read", "read"]
 
 
-def test_dynamic_physical_capture_address_is_explicitly_rejected():
+@pytest.mark.parametrize(
+    ("byte_offset", "dynamic_access"),
+    [(None, False), (None, True), (2, True)],
+    ids=["dynamic-base", "dynamic-base-and-access", "unaligned-base-and-dynamic-access"],
+)
+def test_invalid_physical_capture_address_is_rejected(byte_offset, dynamic_access):
     builder = IRBuilder()
     with builder.function("dynamic_address", span=SPAN, type=ir.FunctionType.AIV) as f:
-        address = f.param("address", ir.ScalarType(DataType.INDEX))
+        index_type = ir.ScalarType(DataType.INDEX)
+        address = (
+            f.param("address", index_type)
+            if byte_offset is None
+            else ir.ConstInt(byte_offset, DataType.INDEX, SPAN)
+        )
+        offset = f.param("offset", index_type) if dynamic_access else ir.ConstInt(0, DataType.INDEX, SPAN)
         allocation = ir.MemRef("allocation", 0, 256)
         memref = ir.MemRef(allocation.base_, address, 256, SPAN)
         value = builder.let(
@@ -1159,10 +1220,8 @@ def test_dynamic_physical_capture_address_is_explicitly_rejected():
             type=ir.TileType([64], DataType.FP32, memref, memory_space=ir.MemorySpace.Vec),
         )
         with builder.reg_scope(SPAN):
-            builder.emit_reg(
-                "loaded", "reg.load", [value, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
-            )
-    with pytest.raises(ValueError, match="Cannot prove register offset bounds"):
+            builder.emit_reg("loaded", "reg.load", [value, offset], {"lanes": 64}, SPAN)
+    with pytest.raises(ValueError, match="static VF capture address"):
         codegen.PTOCodegen().generate_bundle(
             ir.Program([f.get_result()], "DynamicAddress", SPAN), emit_source_loc=False
         )

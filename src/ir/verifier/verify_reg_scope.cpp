@@ -15,6 +15,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,6 +46,144 @@
 
 namespace pypto::ir {
 namespace {
+struct LoopAccessFacts {
+  bool has_loop = false;
+  bool has_dynamic_access = false;
+  std::unordered_set<const Stmt*> may_exit;
+  std::unordered_set<const Var*> assigned_scalars;
+  std::unordered_set<const Var*> call_arguments;
+};
+
+// Check actual first/last iterations, without unrolling or treating an interval
+// overapproximation as a reachable index. These two walks cover extrema of an
+// affine offset in one loop and cost the same for two or two billion iterations.
+class RegisterLoopEndpointChecker : public IRVisitor {
+ public:
+  RegisterLoopEndpointChecker(const LoopAccessFacts& index, bool last, std::vector<Diagnostic>& diagnostics)
+      : index_(index), last_(last), diagnostics_(diagnostics) {}
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!diagnostics_.empty()) return;
+    if (auto scope = As<ScopeStmt>(stmt); scope && scope->HasAttr("predicate")) {
+      locals_.clear();
+      return;
+    }
+    IRVisitor::VisitStmt(stmt);
+  }
+
+ protected:
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    const auto start = Evaluate(loop->start_);
+    const auto stop = Evaluate(loop->stop_);
+    const auto step = Evaluate(loop->step_);
+    // A mutable scalar from before the loop can have a different value on a
+    // later iteration. Only enclosing immutable induction variables survive.
+    locals_.clear();
+    const auto* var = loop->loop_var_.get();
+    if (!start || !stop || !step || loop->kind_ != ForKind::Sequential || index_.may_exit.count(loop.get()) ||
+        index_.assigned_scalars.count(var) || index_.call_arguments.count(var) || indices_.count(var) ||
+        GetScalarDtype(loop->loop_var_) != DataType::INDEX) {
+      return;
+    }
+    if (*step == 0 || (*step > 0 && *start >= *stop) || (*step < 0 && *start <= *stop)) return;
+    // Round the inclusive end back to an executed iteration for either
+    // direction. The index difference can be wider than int64_t.
+    const int64_t end = *step > 0 ? *stop - 1 : *stop + 1;
+    const int64_t iteration =
+        last_ ? end - static_cast<int64_t>((static_cast<__int128>(end) - *start) % *step) : *start;
+    indices_[var] = iteration;
+    const auto* enclosing = current_;
+    current_ = var;
+    VisitStmt(loop->body_);
+    current_ = enclosing;
+    indices_.erase(var);
+    locals_.clear();
+  }
+
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    for (const auto& stmt : seq->stmts_) {
+      VisitStmt(stmt);
+      if (index_.may_exit.count(stmt.get())) break;
+    }
+  }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    VisitExpr(branch->condition_);
+    auto condition = As<ConstBool>(branch->condition_);
+    if (auto cmp = As<BinaryExpr>(branch->condition_)) {
+      const auto lhs = Evaluate(cmp->left_);
+      const auto rhs = Evaluate(cmp->right_);
+      if (lhs && rhs) {
+        condition = As<ConstBool>(arith::TryConstFoldBinary(
+            cmp->GetKind(), arith::MakeConstInt(*lhs, GetScalarDtype(cmp->left_)),
+            arith::MakeConstInt(*rhs, GetScalarDtype(cmp->right_)), DataType::BOOL));
+      }
+    }
+    // Only inspect a branch actually taken at this witness. A dynamic
+    // condition can also change local bindings on either path.
+    if (!condition) {
+      locals_.clear();
+    } else if (condition->value_) {
+      VisitStmt(branch->then_body_);
+    } else if (branch->else_body_) {
+      VisitStmt(*branch->else_body_);
+    }
+    for (const auto& result : branch->return_vars_) locals_.erase(result.get());
+  }
+  void VisitStmt_(const WhileStmtPtr&) override { locals_.clear(); }
+
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    VisitExpr(stmt->value_);
+    if (!As<ScalarType>(stmt->var_->GetType()) || index_.call_arguments.count(stmt->var_.get())) return;
+    const auto value = Evaluate(stmt->value_);
+    if (value) {
+      locals_[stmt->var_.get()] = *value;
+    } else {
+      locals_.erase(stmt->var_.get());
+    }
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    IRVisitor::VisitExpr_(call);
+    if (!current_ || !diagnostics_.empty() || !(IsOp(call, "reg.load") || IsOp(call, "reg.store")) ||
+        As<ConstInt>(call->args_[1])) {
+      return;
+    }
+    const auto offset = Evaluate(call->args_[1]);
+    if (!offset) return;
+    auto args = call->args_;
+    args[1] = std::make_shared<ConstInt>(*offset, DataType::INDEX, args[1]->span_);
+    // Apply the same width, stride, view and allocation rules as for a
+    // literal offset, using a temporary argument list only for validation.
+    try {
+      (void)OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
+    } catch (const pypto::ValueError& error) {
+      diagnostics_.emplace_back(DiagnosticSeverity::Error, "RegScopeValid", 0,
+                                call->op_->name_ + " at " + current_->name_hint_ + " = " +
+                                    std::to_string(indices_.at(current_)) + ": " + error.what(),
+                                call->span_);
+    }
+  }
+
+ private:
+  std::optional<int64_t> Evaluate(const ExprPtr& expr) const {
+    return arith::TryEvaluateIntConstant(expr, [this](const VarPtr& var) -> std::optional<int64_t> {
+      if (auto it = indices_.find(var.get()); it != indices_.end()) {
+        return it->second;
+      }
+      if (auto it = locals_.find(var.get()); it != locals_.end()) {
+        return it->second;
+      }
+      return std::nullopt;
+    });
+  }
+  const LoopAccessFacts& index_;
+  bool last_;
+  std::vector<Diagnostic>& diagnostics_;
+  const Var* current_ = nullptr;
+  std::unordered_map<const Var*, int64_t> indices_;
+  std::unordered_map<const Var*, int64_t> locals_;
+};
+
 /// Two linear walks separate ownership from uses, including uses preceding an
 /// illegal definition. Maps use Var identity, never spelling: rebinding a name
 /// to a Tile result must not accidentally authorize an earlier Reg escape.
@@ -68,9 +208,23 @@ class RegionChecker : public IRVisitor {
     VisitStmt(function_->body_);
     collecting_ = false;
     VisitStmt(function_->body_);
+    if (diagnostics_.empty() && loop_facts_.has_loop && loop_facts_.has_dynamic_access) {
+      RegisterLoopEndpointChecker(loop_facts_, false, diagnostics_).VisitStmt(function_->body_);
+      if (diagnostics_.empty()) {
+        RegisterLoopEndpointChecker(loop_facts_, true, diagnostics_).VisitStmt(function_->body_);
+      }
+    }
   }
 
  protected:
+  void VisitStmt(const StmtPtr& stmt) override {
+    if (!collecting_) return IRVisitor::VisitStmt(stmt);
+    const auto before = exits_;
+    if (As<BreakStmt>(stmt) || As<ContinueStmt>(stmt) || As<ReturnStmt>(stmt)) ++exits_;
+    IRVisitor::VisitStmt(stmt);
+    if (exits_ != before) loop_facts_.may_exit.insert(stmt.get());
+  }
+
   void VisitStmt_(const RegScopeStmtPtr& op) override {
     if (collecting_) {
       if (region_) Error("RegScope cannot nest", op->span_);
@@ -120,6 +274,7 @@ class RegionChecker : public IRVisitor {
     }
     if (collecting_) {
       auto type = op->var_->GetType();
+      if (As<ScalarType>(type)) loop_facts_.assigned_scalars.insert(op->var_.get());
       if (ContainsRegionValue(type, true)) {
         auto [it, inserted] = owners_.emplace(op->var_.get(), region_);
         if (!inserted && it->second != region_) {
@@ -169,6 +324,20 @@ class RegionChecker : public IRVisitor {
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const CallPtr& op) override {
+    if (collecting_) {
+      // A non-inlined call can write a scalar Out/InOut argument before SSA.
+      if (As<GlobalVar>(op->op_)) {
+        for (const auto& arg : op->args_) {
+          if (auto var = AsVarLike(arg); var && As<ScalarType>(var->GetType())) {
+            loop_facts_.call_arguments.insert(var.get());
+          }
+        }
+      }
+      if (region_ && (IsOp(op, "reg.load") || IsOp(op, "reg.store")) && op->args_.size() > 1 &&
+          !As<ConstInt>(op->args_[1])) {
+        loop_facts_.has_dynamic_access = true;
+      }
+    }
     if (!collecting_ && IsOp(op, "reg.mem_bar") && op.get() != statement_barrier_) {
       Error("reg.mem_bar is statement-only", op->span_);
     }
@@ -213,6 +382,7 @@ class RegionChecker : public IRVisitor {
     yield_region_ = previous;
   }
   void VisitStmt_(const ForStmtPtr& op) override {
+    loop_facts_.has_loop = true;
     // Require is VF-local intent, including for empty loops. Check containment
     // before visiting the body: a RegScope inside a loop cannot authorize it.
     if (collecting_ && !region_ && op->hardware_loop_policy_ == HardwareLoopPolicy::Require) {
@@ -329,6 +499,7 @@ class RegionChecker : public IRVisitor {
   }
 
   void RecordControlFlowValue(const VarPtr& var) {
+    if (As<ScalarType>(var->GetType())) loop_facts_.assigned_scalars.insert(var.get());
     // Tuple aliases are only lowered within a straight-line block. SCF results
     // and carries must expose individual registers, including nested tuples.
     if (region_ && As<TupleType>(var->GetType()) && ContainsRegionValue(var->GetType(), false)) {
@@ -351,6 +522,8 @@ class RegionChecker : public IRVisitor {
   FunctionPtr function_;
   std::vector<Diagnostic>& diagnostics_;
   bool final_;
+  LoopAccessFacts loop_facts_;
+  size_t exits_ = 0;
   int hardware_loop_depth_ = 0;
   bool empty_hardware_loop_ = false;
   // Inline helpers inherit execution placement from their eventual caller.

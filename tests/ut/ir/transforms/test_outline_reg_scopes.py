@@ -14,6 +14,7 @@ import textwrap
 import pytest
 from pypto import DataType, backend, codegen, ir, passes
 from pypto.ir.pass_manager import PassManager
+from pypto.language.diagnostics import ParserSyntaxError
 from pypto.language.parser import parse_program
 from pypto.language.parser.diagnostics.exceptions import InvalidOperationError
 
@@ -57,6 +58,95 @@ z = pl.tile.add(out, out)
 
 def helpers(prog: ir.Program) -> list[ir.Function]:
     return [f for f in prog.functions.values() if f.func_type == ir.FunctionType.VF]
+
+
+@pytest.mark.parametrize("operation", ["load", "store"])
+@pytest.mark.parametrize(
+    ("loop", "offset", "invalid"),
+    [
+        ("pl.range(2)", "segment * 64", None),
+        ("pl.range(3)", "segment * 64", (2, 128)),
+        ("pl.range(n)", "segment * 64", None),
+        ("pl.range(0, 4, 2)", "segment * 32", None),
+        ("pl.range(2, -1, -1)", "(1 - segment) * 64", (2, -64)),
+        ("pl.range(3, 3)", "segment * 64", None),
+    ],
+)
+def test_loop_register_access_bounds(operation, loop, offset, invalid):
+    load_offset = "offset" if operation == "load" else "0"
+    store_offset = "offset" if operation == "store" else "0"
+    body = f"""
+        for segment in {loop}:
+            offset = {offset}
+            with pl.reg_scope():
+                x = pl.reg.load(src, {load_offset}, lanes=64)
+                dst = pl.reg.store(dst, {store_offset}, x)
+    """
+    if invalid is None:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        iteration, element = invalid
+        with pytest.raises(
+            ParserSyntaxError,
+            match=rf"reg\.{operation} at segment = {iteration}: .*offset {element}, "
+            r"extent 64, Tile capacity 128",
+        ):
+            program(body)
+
+
+def test_guarded_loop_register_access_stays_in_bounds():
+    source = program("""
+        for segment in pl.range(3):
+            if segment < 2:
+                with pl.reg_scope():
+                    x = pl.reg.load(src, segment * 64, lanes=64)
+                    dst = pl.reg.store(dst, segment * 64, x)
+    """)
+    passes.outline_reg_scopes()(source)
+
+
+def test_loop_register_store_bounds_include_block_stride():
+    with pytest.raises(
+        ParserSyntaxError, match=r"reg\.store at segment = 1: .*offset 16, extent 120, Tile capacity 128"
+    ):
+        program("""
+            for segment in pl.range(2):
+                with pl.reg_scope():
+                    x = pl.reg.load(src, lanes=64)
+                    dst = pl.reg.store(dst, segment * 16, x, block_stride=2)
+        """)
+
+
+def test_loop_checks_load_used_directly_by_store():
+    with pytest.raises(ParserSyntaxError, match=r"reg\.load at segment = 2: .*offset 128, extent 64"):
+        program("""
+            for segment in pl.range(3):
+                with pl.reg_scope():
+                    dst = pl.reg.store(dst, 0, pl.reg.load(src, segment * 64, lanes=64))
+        """)
+
+
+def test_codegen_checks_loop_bounds_on_direct_ir():
+    source = program(
+        """
+        for segment in pl.range(2):
+            with pl.reg_scope():
+                x = pl.reg.load(src, segment * 64, lanes=64)
+                dst = pl.reg.store(dst, segment * 64, x)
+        """,
+        kind="AIV",
+    )
+
+    class ExtendLoop(ir.IRMutator):
+        def visit_for_stmt(self, op: ir.ForStmt) -> ir.Stmt:
+            stop = ir.ConstInt(3, DataType.INDEX, op.stop.span)
+            return ir.ForStmt(
+                op.loop_var, op.start, stop, op.step, op.iter_args, op.body, op.return_vars, op.span
+            )
+
+    out_of_bounds = ExtendLoop().visit_program(source)
+    with pytest.raises(ValueError, match=r"reg\.load at segment = 2: .*offset 128, extent 64"):
+        codegen.PTOCodegen().generate_bundle(out_of_bounds)
 
 
 def aiv_payload_stmts(aiv: ir.Function) -> list[ir.Stmt]:

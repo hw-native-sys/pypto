@@ -162,7 +162,9 @@ TileTypePtr Memory(const Args& args, int64_t lanes, bool read, bool linear_desti
   auto offset_const = As<ConstInt>(args[1]);
   int64_t offset = offset_const ? offset_const->value_ : 0;
   CHECK(lanes <= capacity && (!offset_const || (offset >= 0 && offset <= capacity - lanes)))
-      << "Register access exceeds capacity bounds";
+      << "Register access exceeds capacity bounds (offset "
+      << (offset_const ? std::to_string(offset) : "dynamic") << ", extent " << lanes << ", Tile capacity "
+      << capacity << " elements)";
   if (row_plus_one && offset_const) {
     const auto rows = Constant(t->shape_[0], "RowPlusOne rows");
     constexpr int64_t kBf16BlockElements = 16;

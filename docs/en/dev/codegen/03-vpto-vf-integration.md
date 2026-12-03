@@ -57,14 +57,20 @@ windows on the same receive share that pointer. The emitter checks that planned
 allocations fall outside each captured pipe reservation. The manifest records
 the pointer parameter for each capture in `capture_base_indices` (−1 for a
 scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
-view's element origin once at the memory instruction.
+view's element origin once at the memory instruction. For a planned local Tile,
+`reg.load` and `reg.store` can use a scalar element offset from the caller, including
+an index from an enclosing `pl.range` loop. Before outlining the VF, PyPTO checks
+offsets it can evaluate at the first and last iterations of a statically bounded
+loop. For example, a 64-lane access at `segment * 64` fits a 128-element Tile
+for `pl.range(2)`. With `pl.range(3)`, PyPTO reports an error at `segment = 2`. The caller owns
+runtime bounds and initialization when these cannot be resolved statically.
 
 ## Two synchronization boundaries
 
 | Boundary | Information supplied by PyPTO | Work performed by PTOAS |
 | -------- | ----------------------------- | ----------------------- |
 | Caller | Tile operands and `pto.tileop.effects` on a SIMD adapter | Insert MTE2 → V and V → MTE3 events around transfers and the call |
-| VF body | Planned and FIFO pointer bases, constant offsets, VMI memory operations and per-scope policy | In automatic mode, insert barriers for overlapping WR, RW and WW accesses |
+| VF body | Planned and FIFO pointer bases, static capture displacements, VMI memory operations and per-scope policy | In automatic mode, insert barriers for overlapping WR, RW and WW accesses |
 
 The caller adapter keeps Tiles visible during dependency analysis. Only its
 body extracts a UB pointer with `pto.tile_buf_addr` and calls the helper.
