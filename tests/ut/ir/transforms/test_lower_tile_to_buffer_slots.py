@@ -319,6 +319,44 @@ class EqualSize:
     torch.testing.assert_close(output, torch.cat([source, source[:3]]))
 
 
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+@pytest.mark.parametrize("rows", [13, 16])
+def test_ring_placement_after_live_tile(planner, rows):
+    # A 416-byte live allocation can leave the ring at address 416. With 512
+    # bytes every placement order preserves the native 128-byte alignment.
+    program = pl.parse_program(f"""
+@pl.program
+class LiveTileBeforeRing:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[8, 32], pl.FP32], b: pl.Tensor[[{rows}, 8], pl.FP32],
+               out: pl.Out[pl.Tensor[[8, 32], pl.FP32]], out_b: pl.Out[pl.Tensor[[{rows}, 8], pl.FP32]]):
+        live = pl.load(b, [0, 0], [{rows}, 8])
+        for i in pl.range(8):
+            value: pl.Tile[[1, 32], pl.FP32, pl.MemRef("ring", slots=3)[i % 3], pl.Mem.Vec] = (
+                pl.load(a, [i, 0], [1, 32]))
+            out = pl.store(value, [i, 0], out)
+        out_b = pl.store(live, [0, 0], out_b)
+""")
+    addressed = planner != passes.MemoryPlanner.PTOAS
+    tile_native = None
+    for enabled in (False, True):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
+            lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+        kernel = lowered.get_function("kernel")
+        assert kernel is not None
+        expected_buffer = enabled and (rows == 16 or not addressed)
+        assert (kernel.ir_stage == ir.FunctionIRStage.Buffer) == expected_buffer
+        native = codegen.PTOCodegen().generate(lowered, emit_tile_addr=addressed, emit_source_loc=False)
+        if expected_buffer:
+            assert native.count(" = pto.alloc_multi_tile") == 1
+        elif enabled:
+            assert native == tile_native
+        else:
+            tile_native = native
+
+
 def test_addressless_accumulator_ring_is_allocated_before_loop():
     program = pl.parse_program("""
 @pl.program

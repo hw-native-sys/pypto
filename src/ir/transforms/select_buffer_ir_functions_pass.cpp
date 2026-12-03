@@ -51,6 +51,7 @@
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -66,13 +67,20 @@ bool HasSlotStorage(const ExprPtr& expr) {
   return memory && (memory->slot_count_ > 1 || memory->slot_index_);
 }
 
+bool HasDynamicSlot(const ExprPtr& expr) {
+  const auto tile = As<TileType>(expr->GetType());
+  const auto memory = tile ? tile->memref_.value_or(nullptr) : nullptr;
+  return memory && memory->slot_index_ && !As<ConstInt>(*memory->slot_index_);
+}
+
 // Capability is decided before any Buffer-specific storage mutation. This is
 // deliberately narrower than the explicit low-level lowering API. No exception
 // is interpreted as an unsupported capability: malformed selected IR must fail.
 class BufferKernelSupport : public IRVisitor {
  public:
   explicit BufferKernelSupport(const FunctionPtr& function)
-      : return_types_(function->return_types_),
+      : addressed_(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS),
+        return_types_(function->return_types_),
         views_(function->body_),
         indexed_(function->body_),
         tuples_(function->body_) {
@@ -90,6 +98,16 @@ class BufferKernelSupport : public IRVisitor {
   bool has_fill = false;
   bool has_store = false;
   bool HasSlotFamilies() const { return !slot_descriptors_.empty(); }
+
+  // Both addressed planners can start a ring at the end of another allocation
+  // in its pool. Selection precedes placement, so require the pool's allocation
+  // sizes to preserve the native alignment in every placement order.
+  bool HasAlignedSlotBases() const {
+    return std::all_of(slot_alignments_.begin(), slot_alignments_.end(), [&](const auto& requirement) {
+      const auto sizes = allocation_granularity_.find(requirement.first);
+      return sizes != allocation_granularity_.end() && sizes->second % requirement.second == 0;
+    });
+  }
 
   static bool ConstantEquals(const ExprPtr& value, int64_t expected) {
     const auto constant = As<ConstInt>(value);
@@ -241,7 +259,10 @@ class BufferKernelSupport : public IRVisitor {
       const auto result = tuples_.Get(assign->var_);
       supported &= result && result->call == assign->value_;
       if (result) {
-        for (const auto& output : result->outputs) CheckType(output->GetType());
+        for (const auto& output : result->outputs) {
+          CheckType(output->GetType());
+          supported &= !addressed_ || !HasDynamicSlot(output);
+        }
         VisitExpr(result->call);
       }
       return;
@@ -295,7 +316,12 @@ class BufferKernelSupport : public IRVisitor {
     }
     if (auto call = As<Call>(assign->value_); IsOp(call, "tile.alloc") && call->args_.size() == 2) {
       if (auto capacity = As<ConstInt>(call->args_[1]); capacity && capacity->value_ > 0) {
-        allocation_capacities_.emplace(assign->var_.get(), static_cast<uint64_t>(capacity->value_));
+        const auto bytes = static_cast<uint64_t>(capacity->value_);
+        allocation_capacities_.emplace(assign->var_.get(), bytes);
+        if (const auto space = As<ConstInt>(call->args_[0])) {
+          auto& granularity = allocation_granularity_[static_cast<MemorySpace>(space->value_)];
+          granularity = std::gcd(granularity, bytes);
+        }
       }
     }
     IRVisitor::VisitStmt_(assign);
@@ -487,7 +513,8 @@ class BufferKernelSupport : public IRVisitor {
     } else if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       supported &= backend::SupportsLogicalBufferIndexed(*indexed, call) &&
                    (!indexed->scatter || indexed_.HasExclusiveZeroBase(call)) &&
-                   (!indexed->compare || !HasSlotStorage(call->args_[2]));
+                   (!indexed->compare ||
+                    (!HasSlotStorage(call->args_[2]) && (!addressed_ || !HasDynamicSlot(call->args_[0]))));
       for (const auto& arg : call->args_) supported &= !views_.IsWindow(arg);
     } else if (const auto* conversion = backend::FindLogicalBufferConversionRecipe(call->op_->name_)) {
       supported &= backend::SupportsLogicalBufferConversion(*conversion, call);
@@ -642,6 +669,7 @@ class BufferKernelSupport : public IRVisitor {
     for (const auto& value : valid) {
       if (!As<ConstInt>(value) || As<ConstInt>(value)->value_ <= 0) return false;
     }
+    if (addressed_ && memory->slot_count_ > 1) slot_alignments_[*space] = alignment;
     // Earlier shape qualification proves whole dense/fractal boxes. Their
     // physical bytes equal this dense byte count. Keep every layout/valid field
     // identical across the family; later lowering rechecks final placement.
@@ -839,6 +867,10 @@ class BufferKernelSupport : public IRVisitor {
   std::unordered_map<const Var*, uint64_t> allocation_capacities_;
   std::unordered_map<const Var*, TypePtr> slot_descriptors_;
   std::vector<std::unordered_map<const Var*, ExprPtr>> loop_slots_;
+  // Greatest common divisor of allocation sizes (bytes) per memory space.
+  std::unordered_map<MemorySpace, uint64_t> allocation_granularity_;
+  std::unordered_map<MemorySpace, uint64_t> slot_alignments_;
+  bool addressed_;
   Region* region_ = nullptr;
   const std::vector<TypePtr>& return_types_;
   BufferViewAnalysis views_;
@@ -881,7 +913,7 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
     // The selected kernel must have a native representation for every slot.
     CanonicalSlotCollector slots;
     slots.VisitStmt(function->body_);
-    support.supported = slots.unsupported_bases.empty();
+    support.supported = slots.unsupported_bases.empty() && support.HasAlignedSlotBases();
   }
   if (support.supported) support.supported = BufferValidAnalysis(function->body_).supported();
   auto selected = std::make_shared<Function>(*function);

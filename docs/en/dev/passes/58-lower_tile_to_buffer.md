@@ -179,6 +179,10 @@ its loop. The region retains its placed base under PYPTO and DSA_RP. PTOAS recei
 an addressless region. All slots must share their descriptor and static valid extents,
 and each physical slot must satisfy the target alignment. The selector keeps kernels
 with distinct co-live loop slots, partial slot views or loop-carried handles on Tile.
+For addressed rings, allocation sizes in the same memory space must preserve the
+native base alignment under any placement order. A dynamically slotted source or
+result of `tile.gather_compare` also stays on Tile with addressed planners because
+the storage verifier needs concrete bounds for its simultaneous operands.
 
 A5 retains Tile IR until its default rollout has clean runtime acceptance.
 Other reductions, runtime-offset relabels, window region carries, strided relabels,
