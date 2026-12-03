@@ -1492,13 +1492,8 @@ class TestDerivedSliceHoisting:
         idx = [re.sub(r"__ssa_v\d+$", "", p.name_hint) for p in layer.params].index("ov")
         assert layer.param_directions[idx] == ir.ParamDirection.InOut, layer.param_directions[idx]
 
-    def test_a_view_with_a_non_constant_shape_is_rejected(self):
-        """`graph_rebind_tensor` patches a view's address, never its shape.
-
-        The recorded template's `shapes`/`strides` are replayed as-is, so an
-        extent read from a boundary scalar would apply call one's shape to a
-        later call's buffer.
-        """
+    def test_non_constant_view_shape_is_hoisted(self):
+        """The caller resolves the slice shape and passes the view across the boundary."""
 
         @pl.program
         class Before:
@@ -1524,9 +1519,32 @@ class TestDerivedSliceHoisting:
                 c = self.layer(w, c, 128)
                 return c
 
-        after = _legalize_outlined(Before)
-        assert "tensor.slice" not in str(after.get_function("layer"))
-        assert "tensor.slice" in str(after.get_function("main"))
+        expected = pl.parse_program("""
+rows = pl.dynamic("rows")
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, view: pl.Tensor[[rows, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(view, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, w: pl.Tensor[[512, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              rows: pl.Scalar[pl.INDEX], view: pl.Tensor[[rows, 128], pl.FP32]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer_incore_0(view, c)
+        return c
+
+    @pl.function
+    def main(self, w: pl.Tensor[[512, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        view = pl.tensor.slice(w, [128, 128], [0, 0])
+        updated = self.layer(w, c, 128, view)
+        return updated
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
 
 # ---------------------------------------------------------------------------
@@ -1623,8 +1641,36 @@ class TestRegionAllocationHoisting:
                 c = self.layer(a, c, choose)
                 return c
 
-        after = _legalize_outlined(Before)
-        assert _tensor_param_names(_graph_func(after, "layer")) == ["a", "c", "scratch"]
+        expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[128, 128], pl.FP32],
+             out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(a, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(tile, [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              choose: pl.Scalar[pl.BOOL], scratch: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        for _ in pl.range(1023):
+            self.work(a, c)
+        if choose:
+            self.work(a, scratch)
+        else:
+            self.work(a, c)
+        return c
+
+    @pl.function
+    def main(self, a: pl.Tensor[[128, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+             choose: pl.Scalar[pl.BOOL]) -> pl.Tensor[[128, 128], pl.FP32]:
+        scratch = pl.tensor.create([128, 128], dtype=pl.FP32, layout=pl.TensorLayout.ND)
+        updated = self.layer(a, c, choose, scratch)
+        return updated
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
     def test_the_call_site_takes_over_the_allocation(self):
         """The buffer has to be created somewhere; the caller is that somewhere.
@@ -2083,9 +2129,36 @@ class TestBoundaryLegality:
             ) -> pl.Tensor[[256, 128], pl.FP32]:
                 return self.layer(a, c, condition, offset)
 
-        after = _legalize_outlined(Before)
-        assert "tensor.slice" not in str(after.get_function("layer"))
-        assert "tensor.slice" in str(after.get_function("main"))
+        expected = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, view: pl.Tensor[[128, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.tile.load(view, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(tile, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[256, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX], view: pl.Tensor[[128, 128], pl.FP32]
+    ) -> pl.Tensor[[256, 128], pl.FP32]:
+        if condition:
+            then_a = a
+            merged = pl.yield_(then_a)
+        else:
+            else_a = a
+            merged = pl.yield_(else_a)
+        updated = self.layer_incore_0(view, c)
+        return a
+
+    @pl.function
+    def main(self, a: pl.Tensor[[256, 128], pl.FP32], c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+             condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]) -> pl.Tensor[[256, 128], pl.FP32]:
+        view = pl.tensor.slice(a, [128, 128], [offset, 0])
+        return self.layer(a, c, condition, offset, view)
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
     def test_graph_without_tensor_parameters_is_rejected(self):
         @pl.program

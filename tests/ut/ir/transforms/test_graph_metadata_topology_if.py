@@ -183,6 +183,9 @@ def test_boundary_scalar_topology_if_is_accepted_and_keyed_in_graph_config(case)
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         normalized = _lower(_program(case))
         legalized = passes.legalize_graph_boundary()(normalized)
+        # These boundary scalars already key the existing topology. Legalization
+        # should preserve the branches and all caller argument wiring.
+        ir.assert_structural_equal(legalized, normalized)
         assert _diagnostics(legalized) == []
         if case != "no_caller":
             backend.reset_for_testing()
