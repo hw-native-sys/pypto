@@ -714,6 +714,41 @@ class Before:
         after = _legalize_outlined(Before)
         assert after.get_function("layer") is not None
 
+    @pytest.mark.parametrize("expression", ["blocks ** 2 + 1", "blocks % 4 + 4", "blocks // 4 + 4"])
+    @pytest.mark.parametrize("bind_width", [False, True], ids=["inline", "bound"])
+    def test_unrenderable_config_keyed_launch_width_is_rejected(self, expression, bind_width):
+        # The recording must agree with the IR for signed parameters. In
+        # particular, (-1 % 4) + 4 is 7 in IR and 3 under C++ remainder.
+        binding = f"        width = {expression}\n" if bind_width else ""
+        launch = "width" if bind_width else expression
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def work(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
+        t = pl.load(a, [0, 0], [16, 128])
+        c = pl.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, a: pl.Tensor[[16, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+{binding}        with pl.manual_scope():
+            _updated, _done = pl.spmd_submit(self.work, a, c, core_num={launch})
+        return c
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, a: pl.Tensor[[16, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[16, 128], pl.FP32]], blocks: pl.Scalar[pl.INDEX]
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        c = self.layer(a, c, blocks)
+        return c
+""")
+        with pytest.raises(ValueError, match=r"core_num.*(unsupported|GraphConfig-keyable)"):
+            _legalize_outlined(before)
+
     def test_constant_core_num_is_accepted(self):
         @pl.program
         class Before:
@@ -1217,6 +1252,50 @@ class TestRegionAllocationHoisting:
         assert _param_directions(layer)["tmp"] == ir.ParamDirection.InOut
         # The region no longer allocates at all.
         assert "pl.tensor.create" not in python_print(layer), python_print(layer)
+
+    def test_literal_conditional_allocation_does_not_consume_graph_node(self):
+        """Each path launches 1024 tasks, so the true arm's scratch must hoist."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.AIV)
+            def work(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                t = pl.load(a, [0, 0], [128, 128])
+                out = pl.store(t, [0, 0], out)
+                return out
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                choose: pl.Scalar[pl.BOOL],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                for _ in pl.range(1023):
+                    self.work(a, c)
+                if choose:
+                    scratch = pl.create_tensor([128, 128], pl.FP32)
+                    self.work(a, scratch)
+                else:
+                    self.work(a, c)
+                return c
+
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+                choose: pl.Scalar[pl.BOOL],
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
+                c = self.layer(a, c, choose)
+                return c
+
+        after = _legalize_outlined(Before)
+        assert _tensor_param_names(_graph_func(after, "layer")) == ["a", "c", "scratch"]
 
     def test_the_call_site_takes_over_the_allocation(self):
         """The buffer has to be created somewhere; the caller is that somewhere.

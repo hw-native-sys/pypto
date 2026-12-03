@@ -221,7 +221,7 @@ std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPt
     const auto scalar = As<ScalarType>(param->GetType());
     if (!scalar || IsTaskIdScalar(param->GetType())) continue;
     const auto dtype = scalar->dtype_;
-    if (dtype == DataType::BOOL || dtype.IsInt() || dtype == DataType::INDEX || dtype.IsFloat()) {
+    if (dtype == DataType::BOOL || dtype.IsInt() || dtype == DataType::INDEX || dtype == DataType::FP32) {
       result.insert(param.get());
     }
   }
@@ -238,13 +238,27 @@ bool IsRenderableGraphCoreNum(const ExprPtr& expr) {
     return IsOp(call, "tensor.dim") && call->args_.size() == 2 && AsVarLike(call->args_[0]) != nullptr &&
            As<ConstInt>(call->args_[1]) != nullptr;
   }
-  if (auto bin = std::dynamic_pointer_cast<const BinaryExpr>(expr)) {
-    return IsRenderableGraphCoreNum(bin->left_) && IsRenderableGraphCoreNum(bin->right_);
+  // Keep this set aligned with the integer expressions emitted by CodegenBase.
+  switch (expr->GetKind()) {
+    case ObjectKind::Add:
+    case ObjectKind::Sub:
+    case ObjectKind::Mul:
+    case ObjectKind::Min:
+    case ObjectKind::Max: {
+      auto binary = As<BinaryExpr>(expr);
+      return IsRenderableGraphCoreNum(binary->left_) && IsRenderableGraphCoreNum(binary->right_);
+    }
+    case ObjectKind::FloorDiv:
+    case ObjectKind::FloorMod:
+      // Host C++ truncates toward zero. The range proof also rules out
+      // division by zero and proves that truncation agrees with IR floor semantics.
+      return GetSafeWidthRange(expr).has_value();
+    case ObjectKind::Neg:
+    case ObjectKind::Cast:
+      return IsRenderableGraphCoreNum(As<UnaryExpr>(expr)->operand_);
+    default:
+      return false;
   }
-  if (auto un = std::dynamic_pointer_cast<const UnaryExpr>(expr)) {
-    return IsRenderableGraphCoreNum(un->operand_);
-  }
-  return false;
 }
 
 bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,

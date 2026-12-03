@@ -60,7 +60,7 @@ struct WidthRange {
 
 /// Return every boundary scalar parameter of @p graph_func whose host value is
 /// automatically hashed and compared in `<GraphName>Config` whenever host code
-/// inside the Graph body reads it (bool, integer, INDEX, FP32, FP64).
+/// inside the Graph body reads it (bool, integer, INDEX, and FP32).
 [[nodiscard]] std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPtr& graph_func);
 
 /// True when @p expr is an integer/INDEX scalar expression that orchestration

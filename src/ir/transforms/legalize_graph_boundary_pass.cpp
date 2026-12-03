@@ -496,16 +496,17 @@ class DerivedScalarCollector : public IRVisitor {
     //   cross-task edges that would have to re-serialise them were derived by
     //   `AutoDeriveTaskDependencies`, well upstream of here.
     if (IsOp(call, "tensor.create") || IsOp(call, "tensor.full")) {
-      if (loop_depth_ == 0 && !in_conditional_ && IsOp(call, "tensor.create")) {
-        bool shape_hoistable = true;
-        if (auto created_type = AsTensorTypeLike(call->GetType())) {
-          for (const auto& extent : created_type->shape_) {
-            if (!IsDerivable(extent)) {
-              shape_hoistable = false;
-              break;
-            }
-          }
-        }
+      if (loop_depth_ == 0 && IsOp(call, "tensor.create")) {
+        const auto created_type = AsTensorTypeLike(call->GetType());
+        const bool shape_hoistable =
+            created_type && std::all_of(created_type->shape_.begin(), created_type->shape_.end(),
+                                        [this](const ExprPtr& extent) {
+                                          if (!in_conditional_) return IsDerivable(extent);
+                                          // A conditional runtime extent must only be evaluated under its
+                                          // guard.
+                                          auto literal = As<ConstInt>(extent);
+                                          return literal && literal->value_ >= 0;
+                                        });
         if (shape_hoistable) {
           tensor_root_[var.get()] = var.get();
           same_buffer_var_[var.get()] = var;
@@ -1277,10 +1278,9 @@ class GraphNodeCounter : public IRVisitor {
 ///   check here and fails inside codegen as an internal error.
 /// * `tensor.create` is supported, but recording copies the `TensorCreateInfo`
 ///   shape into the node and derives the output's address from it; replay never
-///   re-runs the body. A shape that reads a boundary scalar is therefore frozen
-///   at the first call's value, and a later call with a larger extent gets the
-///   first call's buffer — a wrong address layout, not a fallback. Only a shape
-///   built from literals is replay-invariant.
+///   re-runs the body. GraphConfig selects a recording by its structural inputs,
+///   so a different keyed extent selects a recording with its own buffer layout.
+///   An extent that cannot be derived from recording-time inputs is rejected.
 class TensorFullChecker : public IRVisitor {
  public:
   explicit TensorFullChecker(FunctionPtr func) : func_(std::move(func)) {}
@@ -1339,9 +1339,8 @@ class RegionAllocationChecker : public IRVisitor {
 /// block_num` — and replay copies it straight back (`slot.logical_block_num =
 /// source.logical_block_num`). Only boundary tensors and boundary *scalar slots*
 /// are refreshed; the block count is not. A `core_num` read from a boundary
-/// scalar is therefore frozen at the first call's value, so a later call asking
-/// for more blocks silently schedules the first call's number and leaves the
-/// rest of the work undone.
+/// scalar is frozen within one recording. GraphConfig uses the structural
+/// input to select the recording, so a changed value can select another width.
 ///
 /// The effective core count is resolved the way codegen resolves it — the launch
 /// carries it for a direct `pl.spmd_submit`, the callee for a scope-based
@@ -1398,7 +1397,7 @@ class LaunchSpecChecker : public IRVisitor {
 
   // Follow each source SSA binding at most once, even when a launch or two
   // different widths reuse the same constant.
-  void RecordWidthLocals(const ExprPtr& width) {
+  void RecordWidthLocals(const ExprPtr& width, const Span& span, bool check_config_width = false) {
     var_collectors::VarDefUseCollector uses;
     uses.VisitExpr(width);
     std::vector<const Var*> pending = std::move(uses.var_uses_ordered);
@@ -1407,6 +1406,17 @@ class LaunchSpecChecker : public IRVisitor {
       pending.pop_back();
       auto definition = definitions_.find(var);
       if (definition == definitions_.end() || !width_locals_->insert(var).second) continue;
+      if (check_config_width && !graph_replay::IsRenderableGraphCoreNum(definition->second)) {
+        // An SSA binding can hide an unsupported operation when Step A replaces
+        // it with a new parameter. Check it before that rewrite, preserving
+        // closed resource expressions whose arithmetic is safe after expansion.
+        auto closed = resource_counts_.Resolve(definition->second, func_, nullptr);
+        CHECK_SPAN(graph_replay::GetSafeWidthRange(closed).has_value(), span)
+            << "Graph function '" << func_->name_
+            << "' launches a task whose core_num uses unsupported "
+               "GraphConfig-keyable arithmetic in a local binding. Pass a precomputed integer width to "
+               "the Graph.";
+      }
       var_collectors::VarDefUseCollector inputs;
       inputs.VisitExpr(definition->second);
       pending.insert(pending.end(), inputs.var_uses_ordered.begin(), inputs.var_uses_ordered.end());
@@ -1424,14 +1434,17 @@ class LaunchSpecChecker : public IRVisitor {
           << "' launches a task whose core_num cannot be proven safe and strictly positive for every "
              "available resource count. Use a positive literal or bound the resource expression "
              "without relying on a Graph conditional.";
-      if (width_locals_) RecordWidthLocals(core_num);
+      if (width_locals_) RecordWidthLocals(core_num, span);
       return;
     }
     CHECK_SPAN(!too_large, span)
         << "Graph function '" << func_->name_
         << "' has a resource-width expression that is too large after expanding local bindings. "
            "Use a simpler core_num expression.";
-    if (collect_only_) return;
+    if (collect_only_) {
+      if (width_locals_) RecordWidthLocals(core_num, span, /*check_config_width=*/true);
+      return;
+    }
     if (config_invariant_.IsInvariant(core_num) && graph_replay::IsRenderableGraphCoreNum(core_num)) {
       return;
     }
@@ -1787,6 +1800,10 @@ class GraphCallSiteChecker : public IRVisitor {
     std::unordered_set<const Var*> used;
 
     void VisitTypeExtents(const TypePtr& type) {
+      if (auto tuple = As<TupleType>(type)) {
+        for (const auto& element : tuple->types_) VisitTypeExtents(element);
+        return;
+      }
       if (auto t = AsTensorTypeLike(type)) {
         for (const auto& ext : t->shape_) VisitExpr(ext);
       }
@@ -1974,8 +1991,8 @@ class CallSiteExtender : public IRMutator {
     // so multiple call sites never collide on Var identities.
     class CallerScalarIfCloner : public IRMutator {
      public:
-      CallerScalarIfCloner(std::unordered_map<const Var*, ExprPtr> env, int* next_local)
-          : env_(std::move(env)), next_local_(next_local) {}
+      CallerScalarIfCloner(const std::unordered_map<const Var*, ExprPtr>& env, int* next_local)
+          : env_(env), next_local_(next_local) {}
 
       IfStmtPtr Clone(const IfStmtPtr& op) {
         auto cloned = As<IfStmt>(VisitStmt_(op));
@@ -1985,7 +2002,12 @@ class CallSiteExtender : public IRMutator {
 
      protected:
       ExprPtr VisitExpr_(const VarPtr& op) override {
-        if (auto it = env_.find(op.get()); it != env_.end()) return it->second;
+        if (auto it = locals_.find(op.get()); it != locals_.end()) {
+          return it->second;
+        }
+        if (auto it = env_.find(op.get()); it != env_.end()) {
+          return it->second;
+        }
         return IRMutator::VisitExpr_(op);
       }
 
@@ -1994,26 +2016,25 @@ class CallSiteExtender : public IRMutator {
         auto orig = AsVarLike(op->var_);
         auto fresh = std::make_shared<Var>(
             orig->name_hint_ + "__graph_arg" + std::to_string((*next_local_)++), val->GetType(), orig->span_);
-        env_[orig.get()] = fresh;
+        locals_.emplace(orig.get(), fresh);
         return std::make_shared<AssignStmt>(fresh, val, op->span_);
       }
 
       StmtPtr VisitStmt_(const IfStmtPtr& op) override {
         auto cond = VisitExpr(op->condition_);
-        auto saved_env = env_;
+        // Each branch defines distinct SSA variables. Only the IfStmt results
+        // may be referenced after it, so the clone can share its local map.
         auto then_body = VisitStmt(op->then_body_);
-        env_ = saved_env;
         std::optional<StmtPtr> else_body;
         if (op->else_body_.has_value()) {
           else_body = VisitStmt(*op->else_body_);
         }
-        env_ = std::move(saved_env);
         std::vector<VarPtr> new_returns;
         new_returns.reserve(op->return_vars_.size());
         for (const auto& rv : op->return_vars_) {
           auto fresh = std::make_shared<Var>(
               rv->name_hint_ + "__graph_arg" + std::to_string((*next_local_)++), rv->GetType(), rv->span_);
-          env_[rv.get()] = fresh;
+          locals_.emplace(rv.get(), fresh);
           new_returns.push_back(fresh);
         }
         return std::make_shared<IfStmt>(std::move(cond), std::move(then_body), std::move(else_body),
@@ -2021,7 +2042,8 @@ class CallSiteExtender : public IRMutator {
       }
 
      private:
-      std::unordered_map<const Var*, ExprPtr> env_;
+      const std::unordered_map<const Var*, ExprPtr>& env_;
+      std::unordered_map<const Var*, ExprPtr> locals_;
       int* next_local_;
     };
 

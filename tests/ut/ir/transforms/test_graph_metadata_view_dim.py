@@ -322,15 +322,53 @@ def test_num_tokens_derived_view_extent_is_hoisted():
         @pl.function
         def main(
             self,
+            runtime_tokens: pl.Scalar[pl.INDEX],
             w: pl.Tensor[[512, 128], pl.FP32],
             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
         ) -> pl.Tensor[[128, 128], pl.FP32]:
-            c = self.layer(w, c, 128)
+            c = self.layer(w, c, runtime_tokens)
             return c
 
-    after = _legalize_outlined(Before)
-    assert "tensor.slice" not in str(after.get_function("layer"))
-    assert "tensor.slice" in str(after.get_function("main"))
+    Expected = pl.parse_program("""
+import pypto.language as pl
+rows = pl.dynamic("view_rows")
+
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(
+        self,
+        view: pl.Tensor[[rows, 128], pl.FP32],
+        c: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        t = pl.tile.load(view, [0, 0], [128, 128], [128, 128])
+        _stored = pl.tile.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(
+        self,
+        w: pl.Tensor[[512, 128], pl.FP32],
+        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        num_tokens: pl.Scalar[pl.INDEX],
+        view: pl.Tensor[[num_tokens, 128], pl.FP32],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        _updated = self.layer_incore_0(view, c)
+        return c
+
+    @pl.function
+    def main(
+        self,
+        runtime_tokens: pl.Scalar[pl.INDEX],
+        w: pl.Tensor[[512, 128], pl.FP32],
+        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+    ) -> pl.Tensor[[128, 128], pl.FP32]:
+        view = pl.tensor.slice(w, [runtime_tokens, 128], [0, 0])
+        result = self.layer(w, c, runtime_tokens, view)
+        return result
+""")
+
+    ir.assert_structural_equal(_legalize_outlined(Before), Expected)
 
 
 def test_in_place_num_tokens_derived_view_extent_is_rejected():

@@ -586,9 +586,9 @@ class GraphBodyChecker : public IRVisitor {
   /// A launch spec is frozen into the recorded node, not patched on replay.
   ///
   /// Replay restores `slot.logical_block_num = source.logical_block_num` from the
-  /// Definition and refreshes only boundary tensors and scalar slots, so a
-  /// `core_num` reading a boundary scalar replays the first call's block count
-  /// and silently leaves the rest of the work unscheduled.
+  /// Definition and refreshes only boundary tensors and scalar slots. A
+  /// keyable scalar used by the launch selects the matching recording, whose
+  /// block count remains fixed for its lifetime.
   void CheckLaunchSpec(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) {
     if (!core_num) return;
     bool too_large = false;

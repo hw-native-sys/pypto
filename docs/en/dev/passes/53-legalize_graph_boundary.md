@@ -208,12 +208,7 @@ provenance for every such launch. A parameter in the runtime-allocated gap
 correctly yields nothing: the runtime creates that buffer, so there is no
 caller-side root to inherit.
 
-**A hoisted view must have a compile-time-constant shape.** Replay copies a
-view's `shapes` and `strides` straight from the recorded template and patches
-only `buffer_addr` and `start_offset`, so an extent read from a boundary scalar
-would apply the first call's shape to a later call's buffer. An extent that is
-replay-invariant is accepted for the same reason it is elsewhere: it cannot
-differ, so freezing it changes nothing.
+**The caller must be able to derive a hoisted view's shape.** It computes the view before submission, and the Graph key includes its boundary shape and strides. A view left inside the Graph still needs a replay-invariant extent and offset because replay restores those from the recording.
 
 **A view has three outcomes, not two.** Replay restores a `BOUNDARY_VIEW` as
 `boundary.start_offset + packed_offset`, where `packed_offset` is the delta
@@ -299,12 +294,7 @@ Two allocations are deliberately left where they are:
 | `tensor.full` | Orchestration codegen has no lowering for it at the call site either, so hoisting would only move the failure. Step D rejects it outright |
 | A create under a loop | It is a *fresh* buffer per iteration. Collapsing N buffers into one parameter would make iterations alias, and the cross-task edges that would have to re-serialise them were derived by [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md), well upstream of here |
 
-What recording cannot reproduce either way is a *shape* read from a boundary
-scalar. The extent is copied into the node and the buffer's address derived from
-it, and replay never re-runs the body, so a later call with a larger extent is
-handed the first call's buffer — a wrong address layout rather than a fallback.
-Step D rejects that, before Step C runs, so every allocation Step C hoists has a
-compile-time-constant shape.
+Outside loops and conditionals, Step C can hoist a create whose shape the caller can derive from boundary inputs. Literal-shaped creates can also hoist from conditionals. A conditional create with a runtime shape stays under its guard. Its extent must be replay-invariant or derived from inputs in the Graph key. Each compatible recording retains its own shape and layout.
 
 ### Prerequisite: a Graph's returns name their parameters
 
@@ -359,13 +349,13 @@ which decodes values directly in both supported runtimes.
 | At most 64 scalar parameters | `GRAPH_MAX_SCALAR_ARGS`. Checked after Step A, which *adds* scalar parameters, so a signature that fit before hoisting can stop fitting after |
 | No runtime-allocated boundary output | `Out` describes write-only access and is legal with caller-supplied storage. Call-site `OutputExisting` and `InOut` are supported; `ArgDirection::Output` is rejected because it requests a new allocation |
 | Scalar parameters are `In` | A boundary scalar is passed by value and replayed from the call site |
-| Launch widths can combine integer constants and run-local resource counts | Graph-local `system.available_cluster_count()` and `system.available_aiv_count()` read the orchestration's fixed resource cohort. Integer expressions such as `min(20, available_cluster_count())` and their local aliases give the same width on every replay. Hoisted GM pipe allocations reconstruct the expression at the caller rather than reference a Graph-local alias. Boundary scalar widths remain rejected because recorded launch specifications are not patched between calls. A width must be safe to evaluate and stay positive for all supported resource counts, without relying on a Graph conditional. Floor division and modulo require a nonnegative dividend and a positive divisor. Expanded resource-width expressions are limited to 4096 nodes. |
+| Launch widths must be computable from recording-time inputs | A launch can use a positive literal, a safe run-local resource expression, or supported integer arithmetic over GraphConfig-keyed inputs. Each key retains its own launch width. Closed resource expressions must stay safe and positive on all supported resource counts. Floor division and modulo require a provably nonnegative dividend and positive divisor. Expanded resource expressions are limited to 4096 nodes. Hoisted GM pipe allocations rebuild supported resource expressions in the caller. |
 | Returns only its own parameters | A cached invocation skips the recording body, so its computed return values are unavailable. `return c` for an `InOut` parameter is an alias and is fine. The outer Graph completion is a separate Submit result, valid on cold and cached invocations |
-| Between 1 and 1024 recorded nodes on every path | `graph_execution_storage_layout` refuses a node count of zero as well as one over `GRAPH_MAX_NODES`. For an eligible conditional, the smaller arm supplies the lower bound and the larger arm supplies the upper bound. A launch in a loop counts once per iteration, not once per call site, and `system.task_dummy` counts too — it lowers to `rt_submit_dummy_task`, and `ExpandManualPhaseFence` inserts them automatically. Allocations record nodes too. Codegen collects every eligible create in a statement list — an intervening launch does not close the batch — and packs them at most `kAllocTensorsArgs` (16) to an `alloc_tensors`. Two of its three ineligibility rules cannot fire here (a shape reading a local is already rejected as non-constant; an already-declared var cannot recur under SSA), so those creates are counted exactly. The third can — an injected GM pipe buffer leaves the shared batch when its `core_num` reads a body-local, which only the emitter's use-resolution knows — so each of those is charged its worst case of one node. The batch size and the GM-pipe predicate are shared with the emitter in `utils/alloc_batching.h` rather than restated here. Counted **after** the hoisting steps, unlike every other check in this table: Step C *removes* allocation nodes, so the pre-hoist body would reject a Graph that fits and disagree with the verifier, which re-derives the same count from the rewritten IR |
-| No allocation under a runtime loop or branch | Each records a node, so a count that varies between calls is a topology that varies |
-| Allocation shapes are compile-time constants | Recording copies the shape into the node and derives the buffer address from it; a shape reading a boundary scalar is frozen at the first call's value |
+| Between 1 and 1024 recorded nodes on every path | An eligible conditional is bounded using the smaller and larger branch counts. Loops count every iteration, and dummy tasks and in-Graph allocations also count. Eligible allocations share batches of at most `kAllocTensorsArgs` (16). The pass and verifier count after hoisting with the same helper in `utils/alloc_batching.h`. |
+| Recorded loops have constant trip counts | A runtime-varying loop would change the number of recorded launches or allocations. A keyed `if` may select a different branch for a different recording. |
+| Allocation shapes must be invariant within each recording | A shape may derive from boundary metadata or a keyable scalar. Tensor data and task outputs cannot determine a recorded allocation shape. |
 | No `tensor.full` in the region | Orchestration codegen has no lowering for it and rejects it as a misplaced tensor op |
-| No launch under a runtime loop, `while` or `if` | The recording fixes the topology on the first call and replays it unchanged, so a launch count or branch that can differ between calls would silently replay call one's shape |
+| Launch branches must be invariant within each recording | The condition may use a keyable scalar or boundary metadata. Every branch must satisfy the recorded node bounds. |
 | No *call-varying* scalar computed inline at a task argument | Step A hoists *named* derived values; an expression written inline at the call has no name to hoist and no boundary slot, so it would be frozen at the first call's value. A replay-invariant expression is accepted — the freeze is harmless |
 | No Graph calls a Graph | The runtime cannot record a graph from inside one it is already recording |
 | Every parameter supplied at the call site | A `Submit` may normally pass a prefix and let the runtime allocate the tail `Out` params; a Graph has no such tail |
@@ -403,10 +393,7 @@ pass had just produced.
 ## Not yet handled
 
 Hoisting an allocation made **under a loop** — it is a fresh buffer per
-iteration, so the call site would have to allocate an array of them rather than
-one (see Step C). Hoisting one whose shape reads a boundary scalar, which Step D
-rejects rather than rebuilding at the call site. And packing a boundary of more
-than 128 tensors into a scratch arena.
+iteration. Conditional runtime-shaped allocations also keep their original guard. Automatic packing of more than 128 boundary tensors into a scratch arena is still unsupported.
 
 Neither does anything hoist a call-site allocation out of the caller's own loop:
 a create lands immediately before the launch, so each call still gets its own
