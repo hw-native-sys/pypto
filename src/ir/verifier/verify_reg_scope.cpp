@@ -50,7 +50,8 @@ struct LoopAccessFacts {
   std::unordered_set<const ForStmt*> loops_with_access;
   std::unordered_set<const Stmt*> may_exit;
   std::unordered_set<const Var*> assigned_scalars;
-  std::unordered_set<const Var*> unstable_scalars;
+  std::unordered_set<const Var*> rebound_scalars;
+  std::unordered_set<const Var*> call_arguments;
 };
 
 // A fixed budget across the whole loop nest bounds visits per IR node. Small
@@ -67,6 +68,7 @@ class RegisterLoopBoundsChecker : public IRVisitor {
       last_ = true;
       Restore(0);
       flow_ = kNext;
+      ++binding_generation_;
       VisitStmt(body);
     }
   }
@@ -88,9 +90,14 @@ class RegisterLoopBoundsChecker : public IRVisitor {
 
   void VisitStmt_(const ForStmtPtr& loop) override {
     const auto* var = loop->loop_var_.get();
-    if (!facts_.loops_with_access.count(loop.get()) || loop->kind_ != ForKind::Sequential ||
-        facts_.assigned_scalars.count(var) || facts_.unstable_scalars.count(var) || values_.count(var) ||
+    if (!facts_.loops_with_access.count(loop.get())) {
+      ++binding_generation_;
+      return;
+    }
+    if (loop->kind_ == ForKind::Parallel || loop->kind_ == ForKind::Unroll ||
+        facts_.assigned_scalars.count(var) || facts_.call_arguments.count(var) || Lookup(var) ||
         GetScalarDtype(loop->loop_var_) != DataType::INDEX) {
+      VisitUnknownLoop(loop->body_, var);
       return;
     }
     const auto start = Evaluate(loop->start_);
@@ -98,7 +105,10 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     const auto step = Evaluate(loop->step_);
     const auto bounds = {Classify(loop->start_), Classify(loop->stop_), Classify(loop->step_)};
     for (const auto& form : bounds) {
-      if (form.kind == Kind::Runtime) return;
+      if (form.kind == Kind::Runtime) {
+        VisitUnknownLoop(loop->body_, var);
+        return;
+      }
     }
     for (const auto& form : bounds) {
       if (!form.IsFixed()) {
@@ -125,6 +135,7 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     uncertain_guard_ |= !exact && facts_.may_exit.count(loop.get());
     unsigned exits = 0;
     for (int i = 0; i < visits && diagnostics_.empty(); ++i) {
+      ++binding_generation_;
       flow_ = kNext;
       const __int128 ordinal = !exact && last_ ? trips - 1 : i;
       const auto iteration = static_cast<int64_t>(*start + ordinal * *step);
@@ -141,6 +152,7 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     uncertain_guard_ = outer_guard;
     current_ = enclosing;
     budget_ = saved_budget;
+    ++binding_generation_;
   }
 
   void VisitStmt_(const SeqStmtsPtr& seq) override {
@@ -160,6 +172,7 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     std::vector<Binding> results;
     auto visit_path = [&](const StmtPtr& body) {
       const auto mark = bindings_.size();
+      ++binding_generation_;
       flow_ = kNext;
       if (body) VisitStmt(body);
       if ((flow_ & kNext) && !branch->return_vars_.empty()) {
@@ -180,11 +193,12 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     };
     if (!condition || *condition) visit_path(branch->then_body_);
     if (!condition || !*condition) visit_path(branch->else_body_.value_or(nullptr));
+    ++binding_generation_;
     uncertain_guard_ = outer_guard;
     flow_ = paths;
     for (size_t i = 0; i < results.size(); ++i) {
       const auto& var = branch->return_vars_[i];
-      if (As<ScalarType>(var->GetType()) && !facts_.unstable_scalars.count(var.get())) {
+      if (As<ScalarType>(var->GetType()) && !facts_.call_arguments.count(var.get())) {
         Bind(var.get(), results[i]);
       }
     }
@@ -196,11 +210,11 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
     flow_ = kReturn;
   }
-  void VisitStmt_(const WhileStmtPtr&) override {}
+  void VisitStmt_(const WhileStmtPtr& loop) override { VisitUnknownLoop(loop->body_); }
 
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     VisitExpr(stmt->value_);
-    if (As<ScalarType>(stmt->var_->GetType()) && !facts_.unstable_scalars.count(stmt->var_.get())) {
+    if (As<ScalarType>(stmt->var_->GetType()) && !facts_.call_arguments.count(stmt->var_.get())) {
       Bind(stmt->var_.get(), ScalarBinding(stmt->value_));
     }
   }
@@ -285,8 +299,8 @@ class RegisterLoopBoundsChecker : public IRVisitor {
   Form Classify(const ExprPtr& expr) const {
     if (As<ConstInt>(expr) || As<ConstBool>(expr)) return {Kind::Affine};
     if (auto var = AsVarLike(expr)) {
-      auto it = values_.find(var.get());
-      return it == values_.end() ? Form{Kind::Runtime} : it->second.form;
+      const auto* binding = Lookup(var.get());
+      return binding ? binding->form : Form{Kind::Runtime};
     }
     if (auto unary = As<UnaryExpr>(expr)) {
       const auto input = Classify(unary->operand_);
@@ -313,8 +327,8 @@ class RegisterLoopBoundsChecker : public IRVisitor {
     if (!form.IsFixed()) return std::nullopt;
     if (auto value = As<ConstBool>(expr)) return value->value_;
     if (auto var = AsVarLike(expr)) {
-      const auto& binding = values_.at(var.get());
-      if (binding.value) return *binding.value != 0;
+      const auto* binding = Lookup(var.get());
+      if (binding && binding->value) return *binding->value != 0;
     }
     if (auto cmp = As<BinaryExpr>(expr)) {
       const auto lhs = Evaluate(cmp->left_);
@@ -356,14 +370,43 @@ class RegisterLoopBoundsChecker : public IRVisitor {
 
   std::optional<int64_t> Evaluate(const ExprPtr& expr, bool adjacent = false) const {
     return arith::TryEvaluateIntConstant(expr, [this, adjacent](const VarPtr& var) -> std::optional<int64_t> {
-      auto it = values_.find(var.get());
-      if (it == values_.end()) return std::nullopt;
-      return adjacent ? it->second.adjacent : it->second.value;
+      const auto* binding = Lookup(var.get());
+      if (!binding) return std::nullopt;
+      return adjacent ? binding->adjacent : binding->value;
     });
   }
 
+  void VisitUnknownLoop(const StmtPtr& body, const Var* var = nullptr) {
+    // Use no value for this loop's induction variable. An independent static
+    // child still has known indices whenever the outer loop executes.
+    const auto mark = bindings_.size();
+    const bool masked = var && unknown_indices_.insert(var).second;
+    ++binding_generation_;
+    VisitStmt(body);
+    if (masked) unknown_indices_.erase(var);
+    ++binding_generation_;
+    flow_ = kNext | (flow_ & kReturn);
+    Restore(mark);
+  }
+
+  const Binding* Lookup(const Var* var) const {
+    if (unknown_indices_.count(var)) return nullptr;
+    if (auto it = rebound_values_.find(var);
+        it != rebound_values_.end() && it->second.generation == binding_generation_) {
+      return &it->second.binding;
+    }
+    auto it = values_.find(var);
+    return it == values_.end() ? nullptr : &it->second;
+  }
+
   void Bind(const Var* var, Binding binding) {
-    if (values_.emplace(var, binding).second) bindings_.push_back(var);
+    // A pre-SSA name can be reassigned within a straight-line sequence.
+    // Its reaching definition cannot be carried across an unanalyzed join.
+    if (facts_.rebound_scalars.count(var)) {
+      rebound_values_[var] = {binding, binding_generation_};
+    } else if (values_.emplace(var, binding).second) {
+      bindings_.push_back(var);
+    }
   }
   void Restore(size_t mark) {
     while (bindings_.size() > mark) {
@@ -378,7 +421,14 @@ class RegisterLoopBoundsChecker : public IRVisitor {
 
   const LoopAccessFacts& facts_;
   std::vector<Diagnostic>& diagnostics_;
+  struct ReboundValue {
+    Binding binding;
+    size_t generation;
+  };
   std::unordered_map<const Var*, Binding> values_;
+  std::unordered_map<const Var*, ReboundValue> rebound_values_;
+  std::unordered_set<const Var*> unknown_indices_;
+  size_t binding_generation_ = 0;
   std::vector<const Var*> bindings_;
   const Var* current_ = nullptr;
   unsigned flow_ = kNext;
@@ -476,7 +526,7 @@ class RegionChecker : public IRVisitor {
     if (collecting_) {
       auto type = op->var_->GetType();
       if (As<ScalarType>(type) && !loop_facts_.assigned_scalars.insert(op->var_.get()).second) {
-        loop_facts_.unstable_scalars.insert(op->var_.get());
+        loop_facts_.rebound_scalars.insert(op->var_.get());
       }
       if (ContainsRegionValue(type, true)) {
         auto [it, inserted] = owners_.emplace(op->var_.get(), region_);
@@ -532,7 +582,7 @@ class RegionChecker : public IRVisitor {
       if (As<GlobalVar>(op->op_)) {
         for (const auto& arg : op->args_) {
           if (auto var = AsVarLike(arg); var && As<ScalarType>(var->GetType())) {
-            loop_facts_.unstable_scalars.insert(var.get());
+            loop_facts_.call_arguments.insert(var.get());
           }
         }
       }
@@ -704,7 +754,7 @@ class RegionChecker : public IRVisitor {
 
   void RecordControlFlowValue(const VarPtr& var) {
     if (As<ScalarType>(var->GetType()) && !loop_facts_.assigned_scalars.insert(var.get()).second) {
-      loop_facts_.unstable_scalars.insert(var.get());
+      loop_facts_.rebound_scalars.insert(var.get());
     }
     // Tuple aliases are only lowered within a straight-line block. SCF results
     // and carries must expose individual registers, including nested tuples.

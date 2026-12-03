@@ -53,6 +53,7 @@ FIFO 的预留区互不重叠。manifest 的 `capture_base_indices` 记录各捕
 VMI 在具体访存指令上再计入一次 Tile view 的元素起点。对于已规划的本地 Tile，
 `reg.load` 和 `reg.store` 可以使用调用方传入的标量元素偏移，包括外层 `pl.range` 循环的下标。
 抽取 VF 前，PyPTO 会检查较短静态循环实际执行的每次迭代，嵌套循环共用 64 次迭代的预算。
+静态流水循环以及外层迭代次数由运行时输入决定的静态子循环也会接受检查。
 在 128 个元素的 Tile 上从 `segment * 64` 开始访问 64 个元素，`pl.range(2)` 合法，
 `pl.range(3)` 在 `segment = 2` 时越界。若后者的偏移为 `segment * (2 - segment) * 128`，
 编译器会在 `segment = 1` 时报告越界。迭代空间更大时，若偏移是剩余某一个循环下标的仿射表达式，

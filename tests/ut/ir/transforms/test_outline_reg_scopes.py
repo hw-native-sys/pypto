@@ -99,6 +99,47 @@ def test_loop_register_access_bounds(operation, loop, offset, invalid):
             program(body)
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "for segment in pl.pipeline({trips}, stage=1):",
+        "for outer in pl.range(n):\n    for segment in pl.range({trips}):",
+    ],
+)
+@pytest.mark.parametrize("trips", [2, 3])
+def test_static_register_bounds_before_outlining_pipeline_or_runtime_parent(prefix, trips):
+    loop = prefix.format(trips=trips)
+    indent = "        " if "\n" in loop else "    "
+    scope = textwrap.indent(
+        "with pl.reg_scope():\n    x = pl.reg.load(src, segment * 64, lanes=64)\n"
+        "    dst = pl.reg.store(dst, 0, x)",
+        indent,
+    )
+    body = loop + "\n" + scope
+    if trips == 2:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 2: .*offset 128"):
+            program(body)
+
+
+@pytest.mark.parametrize("last_value", ["segment * 64", "n"])
+def test_static_register_bounds_after_reassigning_offset(last_value):
+    body = f"""
+        for segment in pl.range(3):
+            offset = 0
+            offset = {last_value}
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if last_value == "n":
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=r"reg.load at segment = 2: .*offset 128"):
+            program(body)
+
+
 def test_large_static_loop_rejects_unproven_interior_offset():
     with pytest.raises(ParserSyntaxError, match=r"Cannot prove reg.load offset bounds for every iteration"):
         program("""

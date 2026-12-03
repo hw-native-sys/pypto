@@ -61,7 +61,8 @@ view's element origin once at the memory instruction. For a planned local Tile,
 `reg.load` and `reg.store` can use a scalar element offset from the caller, including
 an index from an enclosing `pl.range` loop. Before outlining the VF, PyPTO checks
 every executed iteration of short static loops, with a budget of 64 iterations
-across a loop nest. A 64-lane access at `segment * 64` fits a 128-element Tile
+across a loop nest. This includes static pipeline loops and static child loops
+whose enclosing trip counts are runtime inputs. A 64-lane access at `segment * 64` fits a 128-element Tile
 for `pl.range(2)` and fails at `segment = 2` for `pl.range(3)`. In the latter
 loop, `segment * (2 - segment) * 128` fails at `segment = 1`.
 For larger iteration spaces, the verifier checks both endpoints when the offset
