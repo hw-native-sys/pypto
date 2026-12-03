@@ -4087,26 +4087,26 @@ std::string PTOCodegen::GetCurrentResultTileBufTypeStringFromTileType() const {
   return "";
 }
 
-std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOperands() {
+std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOperands(
+    bool include_full_extent) {
   if (!fs_.current_result_tile_type) {
     return {"", ""};
   }
 
   const auto& tile_view = fs_.current_result_tile_type->tile_view_;
-  if (!tile_view) {
+  if (!tile_view && !include_full_extent) {
     return {"", ""};
   }
 
-  const auto& valid_shape = tile_view->valid_shape;
   ExprPtr valid_row_expr;
   ExprPtr valid_col_expr;
   bool has_dynamic_valid_shape = false;
-  if (valid_shape.size() >= 1 && valid_shape[0]) {
-    valid_row_expr = valid_shape[0];
+  if (tile_view && !tile_view->valid_shape.empty() && tile_view->valid_shape[0]) {
+    valid_row_expr = tile_view->valid_shape[0];
     has_dynamic_valid_shape = !As<ir::ConstInt>(valid_row_expr);
   }
-  if (valid_shape.size() >= 2 && valid_shape[1]) {
-    valid_col_expr = valid_shape[1];
+  if (tile_view && tile_view->valid_shape.size() >= 2 && tile_view->valid_shape[1]) {
+    valid_col_expr = tile_view->valid_shape[1];
     has_dynamic_valid_shape = has_dynamic_valid_shape || !As<ir::ConstInt>(valid_col_expr);
   }
   bool valid_shape_matches_shape = !valid_row_expr && !valid_col_expr;
@@ -4124,7 +4124,7 @@ std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOp
     valid_shape_matches_shape =
         IsSameDimExpr(valid_row_expr, shape_row_expr) && IsSameDimExpr(valid_col_expr, shape_col_expr);
   }
-  if (!has_dynamic_valid_shape && valid_shape_matches_shape) {
+  if (!include_full_extent && !has_dynamic_valid_shape && valid_shape_matches_shape) {
     return {"", ""};
   }
 

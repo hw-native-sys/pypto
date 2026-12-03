@@ -151,16 +151,18 @@ std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dty
                       operand->span_)
       << "FIXPIPE scalar operand must be an FP32 multiplier or an INT64/UINT64 control word";
   auto value = codegen.GetExprAsCode(operand);
-  // Packed words already include the mode bits. Preserve their full 64-bit pattern.
+  // Packed integer operands already contain the complete control word, including
+  // any signedness bit; preserve their bits rather than re-encoding a coefficient.
   if (type->dtype_ == DataType::INT64) return value;
   if (type->dtype_ == DataType::UINT64) {
     const auto word = codegen.NewTemp();
     codegen.Emit(word + " = builtin.unrealized_conversion_cast " + value + " : ui64 to i64");
     return word;
   }
+  // Zero-extend the unsigned FP32 bit pattern so its sign bit cannot fill the
+  // upper control fields. Only coefficient encoding adds the INT8 signedness bit.
   const auto bits = codegen.NewTemp();
   codegen.Emit(bits + " = arith.bitcast " + value + " : f32 to i32");
-  // Preserve all FP32 bits (including the sign) in the low word. Zero-extension leaves mode bits clear.
   auto wide = codegen.NewTemp();
   codegen.Emit(wide + " = arith.extui " + bits + " : i32 to i64");
   if (dst_dtype != DataType::INT8) return wide;

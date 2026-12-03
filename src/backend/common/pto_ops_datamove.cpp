@@ -1721,29 +1721,64 @@ void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>
       INTERNAL_CHECK_SPAN(lane == 0 || lane == 1, op->span_) << "Invalid direct FixPipe destination lane";
       acc_to_vec_mode = lane == 0 ? "single_mode_vec0" : "single_mode_vec1";
     }
-    const std::string mode = std::string("accToVecMode = #pto.acc_to_vec_mode<") + acc_to_vec_mode + ">";
-    if (single_lane || final) {
-      // The destination dtype selects conversion and Final selects the unit flag on TMOV.
-      const char* phase_attr = final ? ", stPhase = #pto<st_phase final>" : "";
-      codegen.Emit("pto.tmov ins(" + acc_code + " : " + acc_type + ") outs(" + dst_code + " : " + dst_type +
-                   ") {" + mode + phase_attr + "}");
+    std::string attrs = std::string("accToVecMode = #pto.acc_to_vec_mode<") + acc_to_vec_mode + ">";
+    if (final) attrs += ", stPhase = #pto<st_phase final>";
+    if (op->GetKwarg<bool>("pre_relu", false)) attrs += ", reluPreMode = #pto<relu_pre_mode normal_relu>";
+
+    const auto src_offset = op->args_.size() > 3 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
+    const auto scale = ir::GetFixpipeScaleOperand(op);
+    const auto constant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
+    const auto operand = ir::GetFixpipeScalarOperand(op);
+    const bool scalar = constant || operand;
+    const auto dst_tile = As<ir::TileType>(dst->GetType());
+    const auto acc_tile = As<ir::TileType>(acc->GetType());
+    std::string control, control_type;
+    if (scale) {
+      pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
+      control = codegen.GetExprAsCode(scale);
+      control_type = codegen.GetExprTypeAnnotation(scale);
+    } else if (scalar) {
+      control = pto_ops_detail::EmitFixpipeScalarWord(codegen, dst_tile->dtype_, constant, operand);
+      control_type = "i64";
+    }
+    const bool matching = ir::AreExprsEqual(acc_tile->shape_[0], dst_tile->shape_[0]) &&
+                          ir::AreExprsEqual(acc_tile->shape_[1], dst_tile->shape_[1]);
+    const bool whole = final || (single_lane && !src_offset && matching);
+    if (whole) {
+      if (scalar) {
+        // PTOAS 0.79's optional fp and scalar operands have identical delimiters.
+        // Its custom parser treats a lone scalar as fp. Spell the two segments explicitly.
+        codegen.Emit("\"pto.tmov\"(" + acc_code + ", " + dst_code + ", " + control +
+                     ") <{operandSegmentSizes = array<i32: 1, 1, 0, 1>, " + attrs + "}> : (" + acc_type +
+                     ", " + dst_type + ", i64) -> ()");
+      } else {
+        const std::string fp = scale ? ", " + control + " : " + control_type : "";
+        codegen.Emit("pto.tmov ins(" + acc_code + " : " + acc_type + fp + ") outs(" + dst_code + " : " +
+                     dst_type + ") {" + attrs + "}");
+      }
     } else {
-      // This manually addressed primitive has an explicit in-bounds offset
-      // contract. Cast to index without the partition_view helper's runtime
-      // clamp: that would silently redirect an invalid hand-scheduled write
-      // and add scalar work to a known non-negative FIXPIPE offset.
-      auto index_code = [&](const ExprPtr& expr) {
+      // Cast to index without clamping the caller's explicitly addressed window.
+      const auto index_code = [&](const ExprPtr& expr) {
         if (auto value = As<ir::ConstInt>(expr)) {
           return codegen.GetOrEmitConstant(value->value_, DataType::INDEX);
         }
         return codegen.EmitCastToIndex(expr, codegen.GetExprAsCode(expr));
       };
-      auto row = index_code(offset->elements_[0]);
-      auto col = index_code(offset->elements_[1]);
-      // TINSERT, rather than a subview+TMOV, preserves the parent ND row
-      // stride and applies the offsets in each AIV's local address space.
-      codegen.Emit("pto.tinsert ins(" + acc_code + ", " + row + ", " + col + " : " + acc_type +
-                   ", index, index) outs(" + dst_code + " : " + dst_type + ") {" + mode + "}");
+      const auto window = src_offset ? src_offset : offset;
+      std::string inputs =
+          acc_code + ", " + index_code(window->elements_[0]) + ", " + index_code(window->elements_[1]);
+      std::string types = acc_type + ", index, index";
+      if (scale) {
+        types += " fp " + control + " : " + control_type;
+      } else if (scalar && src_offset) {
+        inputs += ", " + control;
+        types += ", i64";
+      } else if (scalar) {
+        types += " pre_quant " + control + " : i64";
+      }
+      const std::string instruction = src_offset ? "pto.textract" : "pto.tinsert";
+      codegen.Emit(instruction + " ins(" + inputs + " : " + types + ") outs(" + dst_code + " : " + dst_type +
+                   ") {" + attrs + "}");
     }
     return std::string("");
   });

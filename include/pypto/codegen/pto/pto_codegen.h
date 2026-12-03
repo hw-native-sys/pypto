@@ -420,9 +420,11 @@ class PTOCodegen : public CodegenBase {
    * PTOAS frontend tpop accepts optional `(valid_row, valid_col)` operands only
    * when the result tile type carries dynamic valid shape (`v_row=?, v_col=?`).
    * Returns empty strings when the current result does not require dynamic
-   * valid_shape operands.
+   * valid_shape operands. Set include_full_extent to initialize a mutable
+   * logical descriptor even when the pop transports its full physical box.
    */
-  std::pair<std::string, std::string> GetCurrentResultTpopValidShapeOperands();
+  std::pair<std::string, std::string> GetCurrentResultTpopValidShapeOperands(
+      bool include_full_extent = false);
 
   /**
    * @brief Get the TileType of the current assignment result, if any.
@@ -858,6 +860,9 @@ class PTOCodegen : public CodegenBase {
    * disjoint byte ranges within that parameter.
    */
   [[nodiscard]] std::string GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask);
+
+  void RecordC2VByteQuantPipe(int pipe_id) { fs_.c2v_byte_quant_pipes.insert(pipe_id); }
+  [[nodiscard]] bool IsC2VByteQuantPipe(int pipe_id) const { return fs_.c2v_byte_quant_pipes.count(pipe_id); }
 
   /// Emitter-only, function-local contract from an explicit pipe initializer.
   /// NoConvert in PTOAS also accepts INT32; retain the declared dtype so a pop
@@ -1363,6 +1368,7 @@ class PTOCodegen : public CodegenBase {
     DataType gm_slot_buffer_dtype = DataType::FP32;
     std::map<std::pair<int, int>, std::string> gm_slot_buffer_region_by_pipe;
     std::map<int, DataType> c2v_payload_dtypes;
+    std::set<int> c2v_byte_quant_pipes;
 
     /// SSA name of the synthetic runtime-owned SDMA workspace pointer param.
     /// Empty when the current function does not use prefetch.make_context.
@@ -1477,6 +1483,7 @@ class PTOCodegen : public CodegenBase {
       gm_slot_buffer_dtype = DataType::FP32;
       gm_slot_buffer_region_by_pipe.clear();
       c2v_payload_dtypes.clear();
+      c2v_byte_quant_pipes.clear();
 
       sdma_workspace_arg_ssa.clear();
       l2_cache_offset_arg.clear();

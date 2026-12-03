@@ -427,8 +427,6 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                                     target_memory_opt);
 }
 
-namespace {
-
 // A5 TMovToFb copies one row of packed 64-bit channel parameters. FPC
 // addresses the buffer in 128-byte units.
 void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const std::string& op_name) {
@@ -450,7 +448,15 @@ void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const 
       << op_name << " requires a row-major FIXPIPE scale tile with one valid row";
 }
 
-}  // namespace
+// A5 Get{Scalar,Vector}PreQuantMode, with the extra FP32 identity
+// scale available only on the GM store overload.
+bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm) {
+  const bool narrow =
+      dst == DataType::INT8 || dst == DataType::UINT8 || dst == DataType::FP16 || dst == DataType::BF16;
+  return (src == DataType::INT32 && narrow) ||
+         (src == DataType::FP32 &&
+          (narrow || dst == DataType::HF8 || dst == DataType::FP8E4M3FN || (to_gm && dst == DataType::FP32)));
+}
 
 void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
                                     bool to_gm, const Span& span, const std::string& op_name,
@@ -480,15 +486,7 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
         << op_name << " requires at least one valid scale word per valid Acc column";
   }
 
-  // PTO-ISA GetVectorPreQuantMode[Gm]. FP32 with a scale is a quantizing
-  // conversion only for the GM overload.
-  const bool byte_output = dtype == DataType::INT8 || dtype == DataType::UINT8;
-  const bool narrow_float = dtype == DataType::FP16 || dtype == DataType::BF16;
-  const bool int32_pair = acc->dtype_ == DataType::INT32 && (byte_output || narrow_float);
-  const bool fp32_pair =
-      acc->dtype_ == DataType::FP32 && (byte_output || narrow_float || dtype == DataType::HF8 ||
-                                        dtype == DataType::FP8E4M3FN || (to_gm && dtype == DataType::FP32));
-  CHECK_SPAN(int32_pair || fp32_pair, span)
+  CHECK_SPAN(SupportsA5FixpipeScale(acc->dtype_, dtype, to_gm), span)
       << op_name << " does not support FIXPIPE vector pre-quantization from " << acc->dtype_.ToString()
       << " to " << dtype.ToString();
 }

@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
+#include "pypto/codegen/pto/pto_type_utils.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
@@ -478,10 +480,21 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
   // metadata. A full-box pto.subview is not equivalent here: PTOAS lowers that
   // path through a disconnected tile handle on A2/A3.
   //
-  // This transport rebind uses a static result type. Dynamic and empty pops
-  // keep their explicit valid operands; later dynamic views initialize their
-  // own descriptor with set_validshape, supported for TPOP roots by PTOAS >= 0.74.
-  std::string transport_buf = use_static_transport ? codegen.NewNamedTemp("tpop_transport") : result_buf;
+  // The static transport optimization rebinds the logical extent. Signed byte
+  // transport also rebinds the element type and needs a mutable logical descriptor.
+  const int c2v_pipe = aiv_side ? op->GetKwarg<int>("id", 0) : -1;
+  // PTOAS uses signedness on the FIFO consumer to pick the FIXPIPE byte controls.
+  // Other PyPTO tile operations use signless i8. Rebind the exact popped bytes.
+  const bool signed_transport =
+      codegen.IsC2VByteQuantPipe(c2v_pipe) && result_tile_type && result_tile_type->dtype_ == DataType::INT8;
+  if (signed_transport) {
+    const auto c = codegen::ExtractTileTypeInfo(*result_tile_type, "si8");
+    result_type = codegen::FormatTileBufTypeString("vec", c.dtype_str, c.rows, c.cols, c.blayout, c.slayout,
+                                                   c.fractal, c.pad, c.compact, c.v_row, c.v_col,
+                                                   c.v_row_dynamic, c.v_col_dynamic);
+  }
+  std::string transport_buf =
+      use_static_transport || signed_transport ? codegen.NewNamedTemp("tpop_transport") : result_buf;
   std::ostringstream oss;
   oss << transport_buf << " = pto.tpop_from_" << target;
   if (!transport_row.empty() || !transport_col.empty()) {
@@ -494,22 +507,33 @@ static std::string MakeTpopCodegenPTO(const char* target, const CallPtr& op,
     oss << " -> " << result_type;
   }
   codegen.Emit(oss.str());
-  const int c2v_pipe = std::string_view(target) == "aic" ? op->GetKwarg<int>("id", 0) : -1;
   if (c2v_pipe >= 0 && result_tile_type) {
     codegen.RegisterTileBufType(transport_buf, result_type, result_tile_type);
   }
   codegen.RegisterTpopTileName(transport_buf, c2v_pipe);
-  if (use_static_transport) {
-    std::string logical_type = codegen.GetViewTileBufTypeStringFromTileType(result_tile_type);
+  if (use_static_transport || signed_transport) {
+    const auto logical_type = signed_transport
+                                  ? codegen.GetTileBufTypeStringFromTileType(result_tile_type)
+                                  : codegen.GetViewTileBufTypeStringFromTileType(result_tile_type);
     INTERNAL_CHECK_SPAN(!logical_type.empty(), op->span_)
-        << "Internal error: static tpop localization requires a logical tile type";
-    std::string logical_buf = codegen.NewNamedTemp("tpop_logical");
+        << "Internal error: tpop localization requires a logical tile type";
+    const auto logical_buf = codegen.NewNamedTemp("tpop_logical");
     codegen.Emit(logical_buf + " = pto.treshape " + transport_buf + " : " + result_type + " -> " +
                  logical_type);
     codegen.RegisterTileBufType(logical_buf, logical_type, result_tile_type);
-    // This descriptor changes validity only, retaining the TPOP's full physical
-    // shape and pitch. Keep its FIFO provenance without marking it as a general
-    // Tile view: SIMT can safely borrow it with the original dense layout.
+    if (signed_transport) {
+      // TRESHAPE rebinds the bytes but does not initialize a mutable descriptor.
+      // Set the full extent too, so subsequent set_validshape calls can narrow it.
+      if (logical_row.empty()) {
+        std::tie(logical_row, logical_col) =
+            codegen.GetCurrentResultTpopValidShapeOperands(/*include_full_extent=*/true);
+      }
+      codegen.RegisterMutableTileName(logical_buf);
+      codegen.Emit("pto.set_validshape " + logical_buf + ", " + logical_row + ", " + logical_col + " : " +
+                   logical_type);
+    }
+    // The descriptor retains the FIFO's dense physical shape and pitch. SIMT can
+    // borrow this payload like an ordinary TPOP, including its signed-byte view.
     codegen.RegisterTpopTileName(logical_buf, c2v_pipe);
     codegen.SetCurrentResultBuf(logical_buf);
   }
@@ -597,6 +621,12 @@ static std::string MakeInitializePipeCodegenPTO(const char* target, const CallPt
   if (std::string_view(target) == "aiv" && (dir_mask == c2v || dir_mask == both)) {
     const auto slots = op->GetKwarg<int>("slot_num", ir::cross_core_pipe::GetPtoasImplicitSlotNum(dir_mask));
     codegen.RecordC2VBuffer(pipe_id, c2v_ssa, slot_size, slots);
+    if (op->HasKwarg("acc_push_epilogue")) {
+      const auto epilogue = op->GetKwarg<ir::AccPushEpilogue>("acc_push_epilogue");
+      if (ir::AccPushQuantModes().at(epilogue.at("quant")).result == DataType::INT8) {
+        codegen.RecordC2VByteQuantPipe(pipe_id);
+      }
+    }
   }
   if (op->HasKwarg("c2v_dtype")) {
     codegen.RecordC2VPipeDtype(pipe_id, op->GetKwarg<DataType>("c2v_dtype"));
