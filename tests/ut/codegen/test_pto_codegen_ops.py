@@ -4619,18 +4619,20 @@ class TestConstDtypeCodegen:
 
 
 class TestLevel3StaticViewCodegen:
-    """Codegen static-view bridges for explicit level-3 tmp forms on Ascend910."""
+    """Codegen static-view bridges for operations with explicit scratch operands."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910, *, emit_tile_addr=True) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
-        pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        optimized = pm.run_passes(program_cls)
+        backend.set_backend_type(backend_type)
+        planner = passes.MemoryPlanner.PYPTO if emit_tile_addr else passes.MemoryPlanner.PTOAS
+        with passes.PassContext([], memory_planner=planner):
+            pm = PassManager.get_strategy(OptimizationStrategy.Default)
+            optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
         funcs = list(optimized.functions.values())
         assert funcs
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
-        return codegen_instance.generate(single)
+        return codegen_instance.generate(single, emit_tile_addr=emit_tile_addr)
 
     def test_tci_emits_static_view_for_explicit_tmp(self):
         @pl.program
@@ -4803,7 +4805,9 @@ class TestLevel3StaticViewCodegen:
         assert "%tcvt_tmp_view" in tcvt_line and "%tcvt_dst_view" in tcvt_line, tcvt_line
         assert "v_row=?" not in tcvt_line and "v_col=?" not in tcvt_line, tcvt_line
 
-    def test_tcolsum_binary_emits_static_view_for_tmp(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    @pytest.mark.parametrize("emit_tile_addr", [True, False], ids=["level3", "level2"])
+    def test_tcolsum_binary_emits_static_view_for_tmp(self, backend_type, emit_tile_addr):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
@@ -4819,18 +4823,21 @@ class TestLevel3StaticViewCodegen:
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type, emit_tile_addr=emit_tile_addr)
+        # Issue #3584: A5 passed dynamic alloc_tile types to the binary verifier before PlanMemory.
         tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "%colsum_src_view" in tcolsum_line, tcolsum_line
         assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
         assert "isBinary = true" in tcolsum_line, tcolsum_line
+        assert "v_row=?" not in tcolsum_line and "v_col=?" not in tcolsum_line, tcolsum_line
 
 
 class TestColReductionCodegen:
     """Tests for column-wise reduction operations codegen (Issue #881)."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
+        backend.set_backend_type(backend_type)
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
         codegen_instance = codegen.PTOCodegen()
@@ -4839,7 +4846,8 @@ class TestColReductionCodegen:
         single = ir.Program([funcs[0]], funcs[0].name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_col_sum_codegen(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_col_sum_codegen(self, backend_type):
         """tile.col_sum without tmp_tile emits pto.tcolsum with no isBinary attribute."""
 
         @pl.program
@@ -4849,17 +4857,21 @@ class TestColReductionCodegen:
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
                 output: pl.Tensor[[1, 16], pl.FP32],
+                cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
-                tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
+                tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
-        assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
-        assert "isBinary" not in mlir, f"Expected no isBinary attribute in codegen output:\n{mlir}"
+        mlir = self._generate_mlir(Prog, backend_type)
+        # The sequential form has no binary scratch operand and accepts runtime validity.
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        assert "isBinary" not in tcolsum_line, tcolsum_line
+        assert "v_col=?" in tcolsum_line, tcolsum_line
 
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
     @pytest.mark.parametrize("is_binary", [False, True])
-    def test_tensor_col_sum_strategy_codegen(self, is_binary):
+    def test_tensor_col_sum_strategy_codegen(self, backend_type, is_binary):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
@@ -4872,11 +4884,19 @@ class TestColReductionCodegen:
                 output[0:1, 0:32] = result
                 return output
 
-        mlir = self._generate_mlir(Prog)
-        assert "pto.tcolsum" in mlir
-        assert ("isBinary = true" in mlir) == is_binary
+        mlir = self._generate_mlir(Prog, backend_type)
+        tcolsum_line = next(line for line in mlir.splitlines() if "pto.tcolsum" in line)
+        if is_binary:
+            # Tensor lowering synthesizes scratch, which also needs the static views from #3584.
+            assert "isBinary = true" in tcolsum_line, tcolsum_line
+            assert "%colsum_src_view" in tcolsum_line, tcolsum_line
+            assert "%colsum_tmp_view" in tcolsum_line and "%colsum_dst_view" in tcolsum_line, tcolsum_line
+            assert "v_row=?" not in tcolsum_line and "v_col=?" not in tcolsum_line, tcolsum_line
+        else:
+            assert "isBinary" not in tcolsum_line, tcolsum_line
 
-    def test_col_sum_codegen_binary(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_col_sum_codegen_binary(self, backend_type):
         """tile.col_sum with tmp_tile emits isBinary = true."""
 
         @pl.program
@@ -4894,9 +4914,29 @@ class TestColReductionCodegen:
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_sum(tile_in, tmp_tile)
                 return pl.store(result, [0, 0], output)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.tcolsum" in mlir, f"Expected pto.tcolsum in codegen output:\n{mlir}"
         assert "isBinary = true" in mlir, f"Expected isBinary = true in codegen output:\n{mlir}"
+
+    def test_a5_binary_col_sum_rejects_dynamic_valid_shape(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                input: pl.Tensor[[16, 16], pl.FP32],
+                output: pl.Tensor[[1, 16], pl.FP32],
+                cols: pl.Scalar[pl.INDEX],
+            ) -> pl.Tensor[[1, 16], pl.FP32]:
+                tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
+                tmp_tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
+                result = pl.tile.col_sum(tile_in, tmp_tile)
+                return pl.store(result, [0, 0], output)
+
+        # Issue #3584: runtime validity cannot satisfy the binary verifier on A5 either.
+        with pytest.raises(ValueError, match="requires compile-time static valid_shape") as exc_info:
+            self._generate_mlir(Prog, BackendType.Ascend950)
+        assert "A2/A3" not in str(exc_info.value)
 
     def test_col_max_codegen(self):
         """tile.col_max emits pto.tcolmax."""

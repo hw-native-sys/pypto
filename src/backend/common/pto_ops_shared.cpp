@@ -540,7 +540,7 @@ bool HasStaticValidShape(const std::shared_ptr<const ir::TileType>& tile_type) {
 void RequireStaticValidShapeForPtoas(const std::shared_ptr<const ir::TileType>& tile_type,
                                      std::string_view op_name, std::string_view role, const ir::Span& span) {
   CHECK_SPAN(HasStaticValidShape(tile_type), span)
-      << op_name << " on A2/A3 requires compile-time static valid_shape on " << role
+      << op_name << " requires compile-time static valid_shape on " << role
       << " for PTOAS scratch sizing or verification";
 }
 
