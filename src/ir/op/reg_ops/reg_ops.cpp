@@ -357,13 +357,11 @@ TypePtr Convert(const Args& args, const Kwargs& kwargs) {
   auto value = Register(args[0], RegKind::VecReg, true);
   const auto src = value->GetDType();
   const auto dst = GetRequiredKwarg<DataType>(kwargs, "dtype", "reg.convert");
+  CHECK_SPAN(src != dst, args[0]->span_) << "reg.convert requires different source and destination dtypes";
   if (args.size() == 2) Mask(args[1], value);
-  const ConversionRule identity{"", Saturation::Forbidden, src, src};
-  const auto* rule = src == dst ? &identity
-                                : std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
-                                               [src, dst](const auto& entry) {
-                                                 return entry.source == src && entry.target == dst;
-                                               });
+  const auto* rule =
+      std::find_if(std::begin(kConversionRules), std::end(kConversionRules),
+                   [src, dst](const auto& entry) { return entry.source == src && entry.target == dst; });
   CHECK(rule != std::end(kConversionRules))
       << "reg.convert: Unsupported convert dtype pair " << src.ToString() << " -> " << dst.ToString();
 

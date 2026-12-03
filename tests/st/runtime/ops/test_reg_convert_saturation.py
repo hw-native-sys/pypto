@@ -359,8 +359,7 @@ def _masked_convert_case(
     _masked_convert_case(pl.INT16, torch.int16, "Z"),
     _masked_convert_case(pl.INT32, torch.int32, "Z"),
     _masked_convert_case(pl.FP32, torch.float32, None, source=pl.FP16, torch_source=torch.float16, sat=None),
-    _masked_convert_case(pl.INT8, torch.int8, None, source=pl.INT32, torch_source=torch.int32, sat=False),
-    _masked_convert_case(pl.FP32, torch.float32, None, sat=None),
+    _masked_convert_case(pl.INT16, torch.int16, None, source=pl.INT32, torch_source=torch.int32),
 )
 def test_reg_convert_source_mask_zeros_inactive_lanes(case_run):
     case_run.assert_passed()

@@ -485,7 +485,7 @@ with pl.reg_scope():
 
 ## Dtype conversion
 
-`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` returns a VecReg with the
+`convert(value, *, dtype, mask=None, rounding=None, saturate=None)` returns a VecReg with the
 destination `dtype` and preserves the lane count for ordinary conversions. Packed FP4 decoding doubles the lane count and encoding halves it. `value` is the source VecReg. `rounding`
 selects rounding for supported narrowing conversions; `saturate` explicitly
 chooses saturation. They are not universal flags: only the pairs below accept them.
@@ -537,10 +537,12 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO passes the predicate to `pto.vmi.vcvt` when the lowering accepts it.
-Same-dtype conversion, integer widening, non-saturating integer narrowing,
-and packed FP4 encoding clear inactive source lanes with a select. Omitting `mask` converts
-all logical lanes. Same-dtype conversion without options returns the source.
+PyPTO passes the source predicate directly to `pto.vmi.vcvt` for ordinary
+cross-dtype conversions. PTOAS v0.79 rejects a predicate on some integer
+unpack layouts and on non-saturating integer narrowing lowered as a bitcast.
+Packed FP4 encoding clears inactive BF16 lanes with a predicated bitwise
+operation before pairing. Omitting `mask` converts all logical lanes.
+`convert` requires different source and destination dtypes.
 FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
 an integer Tile. FP8 and HF8 arithmetic and direct register stores remain unsupported.

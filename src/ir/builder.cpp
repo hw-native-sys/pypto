@@ -350,25 +350,9 @@ VarPtr IRBuilder::EmitReg(const std::string& name, const std::string& op_name,
   }
   CHECK_SPAN(inside, span) << "EmitReg requires RegScope";
   // The registry normalizes defaults for both Builder and raw IR calls.
-  const auto op = OpRegistry::GetInstance().GetOp(op_name);
-  auto has_kwarg = [&kwargs](const std::string& key) {
-    return std::any_of(kwargs.begin(), kwargs.end(), [&key](const auto& item) { return item.first == key; });
-  };
   auto call = OpRegistry::GetInstance().Create(op_name, args, kwargs, span);
   auto var = Var(name, call->GetType(), span);
-  // The DSL treats a same-dtype conversion without modifiers as a no-op and
-  // returns its operand. Preserve that canonical form for raw builder users.
-  bool no_op_convert = false;
-  if (IsOp(op, "reg.convert") && args.size() == 1 && !has_kwarg("rounding") && !has_kwarg("saturate")) {
-    auto source = std::dynamic_pointer_cast<const RegType>(args[0]->GetType());
-    const DataType* dtype = nullptr;
-    for (const auto& [key, value] : kwargs) {
-      if (key == "dtype") dtype = std::any_cast<DataType>(&value);
-    }
-    no_op_convert =
-        source && source->GetRegKind() == RegKind::VecReg && dtype && source->GetDType() == *dtype;
-  }
-  Emit(std::make_shared<AssignStmt>(var, no_op_convert ? args[0] : ExprPtr(call), span));
+  Emit(std::make_shared<AssignStmt>(var, call, span));
   return var;
 }
 
