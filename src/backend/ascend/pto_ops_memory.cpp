@@ -470,7 +470,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     const auto max_columns = ir::ValidateAccNzStoreMode(op, tile_type, tensor_type, &backend);
     const auto facts = As<ir::ConstInt>(valid_shape[1]) ? ir::scalar_offset_facts::ScalarOffsetFacts{}
                                                         : codegen.GetScalarOffsetFacts();
-    ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op->span_);
+    ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op);
     CHECK_SPAN(tile_view.blayout == ir::TileLayout::col_major &&
                    tile_view.slayout == ir::TileLayout::row_major &&
                    tile_view.fractal == ir::tile_view_semantics::kAccFractal,

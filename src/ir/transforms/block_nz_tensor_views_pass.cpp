@@ -456,7 +456,7 @@ class BlockNzMutator : public IRMutator {
       ValidateDmaNzStore(op, tile, tensor, target, facts_);
     } else {
       ValidateAccNzStoreMode(op, tile, tensor, target);
-      ValidateAccNzStoreShape(*tile, view, tensor->dtype_, facts_, op->span_);
+      ValidateAccNzStoreShape(*tile, view, tensor->dtype_, facts_, op);
       CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
                      view.fractal == tile_view_semantics::kAccFractal,
                  op->span_)
