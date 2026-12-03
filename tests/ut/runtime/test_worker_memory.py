@@ -75,6 +75,23 @@ def worker(fake_simpler_worker):
 
 
 class TestMallocFree:
+    def test_selected_device_memory_owns_chip_allocation(self, fake_simpler_worker, worker, monkeypatch):
+        memory = MagicMock()
+        buffer = FakeBuffer(0x4000)
+        memory.malloc.return_value = buffer
+        select = MagicMock(return_value=memory)
+        monkeypatch.setattr(type(fake_simpler_worker), "device_memory", select, raising=False)
+
+        ptr = worker.malloc(256, exportable=True)
+        worker.free(ptr)
+
+        assert select.call_count == 2
+        assert all(call.kwargs == {"worker_id": None} for call in select.call_args_list)
+        memory.malloc.assert_called_once_with(256, exportable=True)
+        memory.free.assert_called_once_with(buffer)
+        fake_simpler_worker.malloc.assert_not_called()
+        fake_simpler_worker.free.assert_not_called()
+
     def test_exportable_malloc_is_explicit(self, fake_simpler_worker, worker):
         fake_simpler_worker.malloc.return_value = FakeBuffer(0x4000)
         assert worker.malloc(1024, exportable=True) == 0x4000

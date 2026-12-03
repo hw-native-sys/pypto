@@ -45,7 +45,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .device_tensor import DeviceTensor, MpiDeviceTensor, alloc_device_tensor, default_init_prep
+from .device_tensor import (
+    DeviceTensor,
+    MpiDeviceTensor,
+    _validate_strides,
+    alloc_device_tensor,
+    default_init_prep,
+)
 
 if TYPE_CHECKING:
     from simpler.buffer_export import BufferExport
@@ -388,6 +394,12 @@ class Worker(ABC):
     ) -> DeviceTensor:
         """Borrow a contiguous subview without transferring or owning the backing."""
         self._require_owned_resident_tensor(source, "view_tensor source", worker_id=worker_id)
+        dense_strides = _validate_strides(source.shape, None)
+        if source.strides is not None and any(
+            dim > 1 and stride != dense_stride
+            for dim, stride, dense_stride in zip(source.shape, source.strides, dense_strides, strict=True)
+        ):
+            raise ValueError("view_tensor requires a contiguous source")
         if type(byte_offset) is not int or byte_offset < 0:
             raise ValueError("view_tensor byte_offset must be a nonnegative int")
         view = DeviceTensor(

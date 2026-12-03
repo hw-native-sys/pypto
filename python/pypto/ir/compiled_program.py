@@ -38,7 +38,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
 
@@ -59,7 +59,7 @@ from pypto.pypto_core.ir import (
     ParamDirection,
     Program,
 )
-from pypto.runtime.device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from pypto.runtime.device_tensor import DeviceTensor, StackedDeviceTensor
 
 # Re-exported: these moved to a leaf module so a consumer of the metadata can
 # depend on it without depending on this module. See ``param_info``.
@@ -106,12 +106,10 @@ from .param_info import arg_shape_as_declared as _arg_shape_as_declared
 
 # Type alias for arguments accepted by CompiledProgram.__call__().
 # Tensor params accept ``torch.Tensor`` (host), :class:`DeviceTensor`
-# (worker-resident — skips H2D/D2H, see ``pypto.runtime.DeviceTensor``), or, for
-# distributed programs, a :class:`StackedDeviceTensor` (per-card resident shards).
+# (worker-resident — skips H2D/D2H, see ``pypto.runtime.DeviceTensor``).
 # Scalar params accept Python primitives or ctypes scalars (which are
 # coerced to the correct ctypes type internally).
-_ResidentTensorArg: TypeAlias = DeviceTensor | MpiDeviceTensor | StackedDeviceTensor
-CallArg: TypeAlias = "torch.Tensor | _ResidentTensorArg | int | float | bool | ctypes._SimpleCData[Any]"
+CallArg: TypeAlias = "torch.Tensor | DeviceTensor | int | float | bool | ctypes._SimpleCData[Any]"
 
 if TYPE_CHECKING:
     from pypto.runtime._artifact_runtime import ArtifactRuntime
@@ -130,9 +128,15 @@ def _validate_fp4_carrier_shape(shape: Sequence[int], info: "_ParamInfo") -> Non
         )
 
 
-def _validate_resident_dtype(
-    arg: DeviceTensor | MpiDeviceTensor | StackedDeviceTensor, info: _ParamInfo
-) -> None:
+class _TensorMetadata(Protocol):
+    @property
+    def shape(self) -> Sequence[int]: ...
+
+    @property
+    def dtype(self) -> torch.dtype: ...
+
+
+def _validate_resident_dtype(arg: _TensorMetadata, info: _ParamInfo) -> None:
     """Check the mapped dtype, or the storage width of an unmapped NZ carrier."""
     expected_dtype = _to_torch_dtype(info.dtype)
     if expected_dtype is not None:
@@ -154,7 +158,7 @@ def _validate_resident_dtype(
             )
 
 
-def _validate_device_tensor(arg: DeviceTensor | MpiDeviceTensor, info: _ParamInfo) -> None:
+def _validate_device_tensor(arg: _TensorMetadata, info: _ParamInfo) -> None:
     """Check a ``DeviceTensor`` arg against IR parameter metadata.
 
     Raises:

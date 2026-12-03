@@ -54,6 +54,7 @@ from pypto.runtime.distributed_runner import (
     _write_dispatch_name_map,
 )
 from pypto.runtime.runner import DfxOptions, _execute_compiled, _write_name_map
+from pypto.runtime.runtime_pin import runtime_pin_status
 
 
 class Direction(Enum):
@@ -147,6 +148,8 @@ def _spec(kind=BuildKind.SINGLE_CHIP):
 
 @pytest.fixture
 def fake_runtime(monkeypatch):
+    # Cache the real pin before replacing the native module with a test double.
+    runtime_pin_status()
     task_interface: Any = ModuleType("simpler.task_interface")
     task_interface.ArgDirection = Direction
     task_interface.CoreCallable = SimpleNamespace(build=Mock(side_effect=lambda **kwargs: kwargs))
@@ -1002,6 +1005,29 @@ def test_distributed_assembly_uses_attached_runtime(tmp_path, fake_runtime):
     assert runtime_name == "test_runtime" and sdma
     assert compiled._artifact_runtime is not None
     assert compiled._artifact_runtime.handle.spec.state is ArtifactState.BINARY_READY
+
+
+def test_distributed_replay_loads_prebuilt_with_ordinary_host_parameters(tmp_path, fake_runtime):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    path = tmp_path / "distributed_meta.json"
+    metadata = json.loads(path.read_text())
+    metadata["params"] = [{"name": "input", "direction": "In", "shape": [4], "dtype": "fp32", "layout": None}]
+    metadata["lowered_params"] = metadata["params"]
+    path.write_text(json.dumps(metadata))
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    compiled = DistributedCompiledProgram.from_dir(tmp_path)
+    (parameter,) = compiled._get_metadata()[0]
+    assert parameter.shape is not None
+    assert (parameter.name, tuple(parameter.shape)) == ("input", (4,))
+    compile_ = fake_runtime.runner._compile_and_assemble
+    compile_.reset_mock()
+    compile_.side_effect = AssertionError("compilation during prebuilt replay")
+
+    chips, runtime_name, sdma = _assemble_chip_callables(compiled)
+
+    assert set(chips) == {"left", "right"}
+    assert runtime_name == "test_runtime" and sdma
+    compile_.assert_not_called()
 
 
 def test_ready_diagnostic_labels_do_not_execute_config(tmp_path, fake_runtime, monkeypatch):
