@@ -1088,11 +1088,11 @@ Pass StampTfreeSplit();
  *     unregistered user function whose body is not analysed here, so it has no
  *     single addressable region): a conservative no-arg (whole-GM)
  *     `system.cacheinvalid` followed by a GM `system.fence`;
- *   - after each **wait** (`pld.system.wait`): a no-arg (whole-GM)
- *     `system.cacheinvalid`.
+ *   - after signal waits: a whole-GM acquire. Completed GETs share an ordered
+ *     whole-GM acquire before the next possibly cached payload access. A5 HBG
+ *     kernels using the scalar D-cache also acquire at entry.
  *
- * The pass carries no control-flow state and is idempotent. Runs last, after all
- * statement-reordering passes, so the markers stay adjacent through codegen.
+ * Idempotent. Runs after statement reordering to preserve cache/fence placement.
  */
 Pass InsertCommFence();
 

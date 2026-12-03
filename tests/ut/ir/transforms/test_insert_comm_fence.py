@@ -22,7 +22,7 @@ The pass enforces the ptoas data-before-signal contract with purely-local rules
 * **After every opaque publishing write** — a ``Submit``, or a call to an
   unregistered user function: a whole-GM ``pl.system.cacheinvalid()`` followed by
   ``pl.system.fence()``.
-* **After every wait**: a whole-GM ``pl.system.cacheinvalid()`` (no args).
+* **After a signal or GET wait**: a whole-GM ``pl.system.cacheinvalid()`` (no args).
 
 Each test builds a ``Before`` program, runs the pass, and structurally compares
 the result against a hand-written ``Expected``. The pass runs inside
@@ -33,7 +33,7 @@ mirroring ``test_stamp_tfree_split.py``.
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-from pypto import ir
+from pypto import backend, ir
 from pypto.pypto_core import passes
 
 N = 8
@@ -993,6 +993,219 @@ def test_idempotent():
     once = _apply(Before)
     twice = _apply(once)
     ir.assert_structural_equal(twice, once)
+
+
+@pytest.mark.parametrize(
+    "ascend_backend,runtime,expected",
+    [
+        (backend.BackendType.Ascend950, passes.RuntimeKind.HOST_BUILD_GRAPH, True),
+        (backend.BackendType.Ascend950, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, False),
+        (backend.BackendType.Ascend910, passes.RuntimeKind.HOST_BUILD_GRAPH, False),
+    ],
+    indirect=["ascend_backend"],
+)
+def test_cached_gm_at_task_entry(ascend_backend, runtime, expected):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIV)
+        def scalar_read(self, data: pl.Tensor[[8], pl.INT32]):
+            if pl.read(data, [0]) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def partial_write(self, data: pl.Out[pl.Tensor[[8], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            pl.write(data, [1], value)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def copy(self, src: pl.Tensor[[1, 8], pl.INT32], dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]]):
+            pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+
+    with passes.PassContext([], runtime=runtime):
+        marked = passes.insert_comm_fence()(P)
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    for name in ("scalar_read", "partial_write"):
+        body = str(marked.get_function(name))
+        if expected:
+            access = "tensor.read(" if name == "scalar_read" else "tensor.write("
+            assert body.index("system.cacheinvalid()") < body.index("system.fence()") < body.index(access)
+        else:
+            assert "cacheinvalid" not in body
+    assert "cacheinvalid" not in str(marked.get_function("copy"))
+
+
+def _cache_trace(body: ir.Stmt, *, include_write=True):
+    names = {"system.cacheinvalid", "system.fence", "tensor.read", "pld.system.wait_event"}
+    if include_write:
+        names.add("tensor.write")
+    result = []
+    for stmt in body.stmts if isinstance(body, ir.SeqStmts) else [body]:
+        if isinstance(stmt, ir.AssignStmt):
+            value = stmt.value
+        elif isinstance(stmt, ir.EvalStmt):
+            value = stmt.expr
+        else:
+            continue
+        if isinstance(value, ir.Call) and value.op.name in names:
+            result.append(value.op.name)
+    return result
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, default_pass_manager):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIV)
+        def send(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            event = pld.tile.put_async(remote, 1, local, session)[1]
+            alias = event
+            pld.system.wait_event(alias)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            local: pl.Tensor[[32], pl.FP32],
+            remote: pld.DistributedTensor[[32], pl.FP32],
+            other_dst: pl.Tensor[[32], pl.FP32],
+            dst: pl.Tensor[[32], pl.FP32],
+            out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            first_put = pld.tile.put_async(remote, 1, local, session)[1]
+            sent = pld.tile.put_async(remote, 1, local, session)[1]
+            first_get = pld.tile.get_async(other_dst, 1, remote, session)[1]
+            fetched = pld.tile.get_async(dst, 1, remote, session)[1]
+            pld.system.wait_event(first_get, session)
+            pld.system.wait_event(first_put, session)
+            pld.system.wait_event(fetched, session)
+            pld.system.wait_event(sent, session)
+            pl.write(out, [0], pl.read(dst, [0]))
+
+    with passes.PassContext([], runtime=runtime):
+        marked = default_pass_manager.run_passes(P)
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    wait = "pld.system.wait_event"
+    acquire = ["system.cacheinvalid", "system.fence"]
+    read = "tensor.read"
+    entry = acquire if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else []
+    assert _cache_trace(marked.get_function("send").body) == [*entry, wait]
+    assert _cache_trace(marked.get_function("exchange").body, include_write=False) == [
+        *entry,
+        wait,
+        wait,
+        wait,
+        wait,
+        *acquire,
+        read,
+    ]
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "middle_read, consumer", [(False, "read"), (True, "read"), (False, "dma"), (False, "write")]
+)
+def test_acquire_at_first_cached_consumer(ascend_backend, default_pass_manager, middle_read, consumer):
+    middle = "pl.write(out, [0], pl.read(first, [0]))" if middle_read else ""
+    final = {
+        "read": "pl.write(out, [1], pl.read(second, [0]))",
+        "dma": "pl.store(pl.load(second, [0], [32]), [0], out)",
+        "write": "pl.write(out, [1], value)",
+    }[consumer]
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.AIV)
+    def exchange(self, first: pl.Tensor[[32], pl.FP32], second: pl.Tensor[[32], pl.FP32],
+                 remote: pld.DistributedTensor[[32], pl.FP32], out: pl.Out[pl.Tensor[[32], pl.FP32]],
+                 value: pl.Scalar[pl.FP32]):
+        session = pld.system.make_session(pld.get_comm_ctx(remote))
+        g1 = pld.tile.get_async(first, 1, remote, session)[1]
+        pld.system.wait_event(g1)
+        {middle}
+        p = pld.tile.put_async(remote, 1, first, session)[1]
+        pld.system.wait_event(p)
+        g2 = pld.tile.get_async(second, 1, remote, session)[1]
+        pld.system.wait_event(g2)
+        {final}
+""")
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        marked = default_pass_manager.run_passes(program)
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    wait = "pld.system.wait_event"
+    acquire = ["system.cacheinvalid", "system.fence"]
+    expected = [wait]
+    if middle_read:
+        expected += [*acquire, "tensor.read", "tensor.write"]
+    expected += [wait, wait]
+    if consumer == "read":
+        expected += [*acquire, "tensor.read", "tensor.write"]
+    elif consumer == "write":
+        expected += [*acquire, "tensor.write"]
+    assert _cache_trace(marked.get_function("exchange").body) == expected
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_get_acquire_reaches_branch_join_and_loop_back_edge(ascend_backend, default_pass_manager):
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIV)
+        def exchange(
+            self,
+            dst: pl.Tensor[[32], pl.FP32],
+            remote: pld.DistributedTensor[[32], pl.FP32],
+            out: pl.Out[pl.Tensor[[32], pl.FP32]],
+            n: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            for i in pl.range(n):
+                pl.write(out, [i], pl.read(dst, [0]))
+                if i > 0:
+                    event = pld.tile.get_async(dst, 1, remote, session)[1]
+                    pld.system.wait_event(event)
+            pl.write(out, [0], pl.read(dst, [0]))
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        marked = default_pass_manager.run_passes(P)
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    func = marked.get_function("exchange")
+    loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.ForStmt))
+    expected = ["system.cacheinvalid", "system.fence", "tensor.read", "tensor.write"]
+    assert _cache_trace(loop.body.stmts) == expected
+    assert _cache_trace(func.body) == expected
+    assert str(func).count("system.cacheinvalid()") == 2
+
+
+def test_cached_while_condition_acquires_on_continue_and_fallthrough():
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.AIV)
+        def poll(
+            self,
+            src: pld.DistributedTensor[[32], pl.INT32],
+            dst: pl.Tensor[[32], pl.INT32],
+            skip: pl.Scalar[pl.BOOL],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            while pl.read(dst, [0]) > 0:
+                event = pld.tile.get_async(dst, 1, src, session)[1]
+                pld.system.wait_event(event)
+                if skip:
+                    continue
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        marked = passes.insert_comm_fence()(passes.convert_to_ssa()(P))
+        ir.assert_structural_equal(passes.insert_comm_fence()(marked), marked)
+    func = marked.get_function("poll")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.WhileStmt))
+    branch = next(stmt for stmt in loop.body.stmts if isinstance(stmt, ir.IfStmt))
+    acquire = ["system.cacheinvalid", "system.fence"]
+    assert _cache_trace(loop.body.stmts) == ["pld.system.wait_event", *acquire]
+    assert _cache_trace(branch.then_body.stmts) == acquire
+    assert isinstance(branch.then_body.stmts.stmts[-1], ir.ContinueStmt)
 
 
 if __name__ == "__main__":

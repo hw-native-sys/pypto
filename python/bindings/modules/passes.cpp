@@ -777,8 +777,10 @@ void BindPass(nb::module_& m) {
              "+ GM system.fence. Remote write (remote_store / put): only system.fence — its\n"
              "peer-region cacheinvalid is emitted by codegen (peer offset not yet\n"
              "IR-expressible). Opaque write (Submit / unregistered call): a conservative\n"
-             "whole-GM system.cacheinvalid + system.fence. After each wait: a whole-GM\n"
-             "system.cacheinvalid. Notify: nothing. Idempotent. Runs last, after all\n"
+             "whole-GM system.cacheinvalid + system.fence. Signal waits acquire local GM.\n"
+             "Completed GETs share one invalidate and fence before the next cached payload access.\n"
+             "A5 HBG also acquires at entry for cached GM accesses.\n"
+             "Notify: nothing. Idempotent. Runs last, after all\n"
              "statement-reordering passes.");
   passes.def("normalize_stmt_structure", &pass::NormalizeStmtStructure,
              "Create a pass that normalizes statement structure");
