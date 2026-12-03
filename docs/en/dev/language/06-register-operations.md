@@ -486,7 +486,7 @@ with pl.reg_scope():
 ## Dtype conversion
 
 `convert(value, *, dtype, rounding=None, saturate=None, mask=None)` returns a VecReg with the
-same lanes and destination `dtype`, except packed FP4 decoding doubles the lane count. `value` is the source VecReg. `rounding`
+destination `dtype` and preserves the lane count for ordinary conversions. Packed FP4 decoding doubles the lane count and encoding halves it. `value` is the source VecReg. `rounding`
 selects rounding for supported narrowing conversions; `saturate` explicitly
 chooses saturation. They are not universal flags: only the pairs below accept them.
 
@@ -521,23 +521,31 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | FP32 | FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | Must be omitted | Must be omitted |
+| HF8 | FP32 / FP16 / BF16 | Must be omitted | Must be omitted |
+| FP32 / FP16 | HF8 | Must be omitted | Required (True or False) |
+| BF16 | FP4E2M1X2 / FP4E1M2X2 | R/A/F/Z/C (DSL default R) | Must be omitted |
+| INT32 | UINT16 / UINT8 | Must be omitted | Required (True or False) |
+| INT16 | UINT8 | Must be omitted | Required (True or False) |
+| UINT32 | INT16 | Must be omitted | Required (True or False) |
+| UINT32 / UINT16 | INT8 | Must be omitted | Required: False |
 
 R rounds to nearest with ties to even; A rounds away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
-For FP32 → FP16, BF16, INT16, or INT32, `mask` accepts a MaskReg with the same
-lane count as the source. The conversion uses the source predicate granularity
-and clears inactive result lanes to zero.
-PyPTO passes the mask to `pto.vmi.vcvt` as its optional second operand.
-Omitting `mask` converts all logical lanes.
-Same-dtype DSL conversion returns the original register when `rounding`,
-`saturate`, and `mask` are omitted. Other dtype pairs are rejected.
-FP8 conversions preserve logical lanes as compact FP8 values.
+Every supported conversion accepts a `mask` with one predicate per source
+lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
+both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
+governs one BF16 value before adjacent lanes are packed.
+PyPTO passes the predicate to `pto.vmi.vcvt` when the lowering accepts it.
+Same-dtype conversion, integer widening, non-saturating integer narrowing,
+and packed FP4 encoding clear inactive source lanes with a select. Omitting `mask` converts
+all logical lanes. Same-dtype conversion without options returns the source.
+FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
-Packed FP4-to-BF16 converts each carrier to a native VMI `bf16x2` element, then
-reinterprets it as two consecutive BF16 lanes; no lookup table is used.
+an integer Tile. FP8 and HF8 arithmetic and direct register stores remain unsupported.
+Packed FP4 conversion uses native VMI `bf16x2` for each pair of adjacent BF16
+lanes. Use `interpret_cast(result, dtype=pl.UINT8)` to store the packed bytes.
 
 Raw IR/Builder calls must supply normalized rounding explicitly
 where required; the defaults above are supplied by the DSL wrapper.

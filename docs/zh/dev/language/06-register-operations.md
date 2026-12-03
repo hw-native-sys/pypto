@@ -327,8 +327,8 @@ with pl.reg_scope():
 
 ## Dtype 转换
 
-`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` 返回与输入同 lane、
-具有目标 `dtype` 的 VecReg；packed FP4 解码后的 lane 数翻倍。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
+`convert(value, *, dtype, rounding=None, saturate=None, mask=None)` 返回具有目标 `dtype` 的 VecReg。
+普通转换保持 lane 数，packed FP4 解码使 lane 数翻倍，编码使 lane 数减半。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
 的舍入策略，`saturate` 显式指定是否饱和。它们不是通用开关，仅下表中的转换对可接受。
 
 | 源类型 | 目标类型 | `rounding` | `saturate` |
@@ -362,21 +362,30 @@ with pl.reg_scope():
 | FP32 | FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | 必须省略 | 必须省略 |
+| HF8 | FP32 / FP16 / BF16 | 必须省略 | 必须省略 |
+| FP32 / FP16 | HF8 | 必须省略 | 必需（True 或 False） |
+| BF16 | FP4E2M1X2 / FP4E1M2X2 | R/A/F/Z/C（DSL 默认 R） | 必须省略 |
+| INT32 | UINT16 / UINT8 | 必须省略 | 必需（True 或 False） |
+| INT16 | UINT8 | 必须省略 | 必需（True 或 False） |
+| UINT32 | INT16 | 必须省略 | 必需（True 或 False） |
+| UINT32 / UINT16 | INT8 | 必须省略 | 必需：False |
 
 R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
-FP32 转为 FP16、BF16、INT16 或 INT32 时，可传入与源 lane 数相同的 MaskReg。
-转换使用源元素的掩码粒度，并将未激活的结果 lane 清零。
-PyPTO 将掩码作为 `pto.vmi.vcvt` 的可选第二个操作数。省略 `mask` 时转换所有逻辑 lane。
-同 dtype 的 DSL 转换在省略 `rounding`、`saturate` 和 `mask` 时返回原寄存器。
-其余 dtype 转换对均拒绝。原始 IR/Builder 调用必须在要求舍入属性
+所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
+packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
+BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
+PTOAS lowering 支持原生谓词时，PyPTO 将掩码传给 `pto.vmi.vcvt`。
+同 dtype 转换、整数扩宽、非饱和整数收窄和 packed FP4 编码通过 select 清零未激活的源 lane。
+省略 `mask` 时转换所有逻辑 lane。同 dtype 转换省略所有选项时返回源寄存器。
+原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
 
-FP8 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
+FP8 和 HF8 转换保留逻辑 lane 数并产生紧凑的字节值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每个载体转换到
-原生 VMI `bf16x2`，再重解释为连续的两个 BF16 lane，无需查表。
+FP8 和 HF8 算术及直接寄存器存储仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
+表示相邻的两个 BF16 lane。使用 `interpret_cast(result, dtype=pl.UINT8)` 写出 packed FP4 字节。
 
 ## 扩展 VMI 操作
 

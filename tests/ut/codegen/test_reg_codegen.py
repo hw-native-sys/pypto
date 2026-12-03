@@ -753,9 +753,12 @@ def test_review_masked_store_preserves_inactive_lanes(tmp_path):
 
 
 _CONVERT_FP8_DTYPES = (DataType.FP8E4M3FN, DataType.FP8E5M2)
+_CONVERT_PACKED_FP4_DTYPES = (DataType.FP4E2M1X2, DataType.FP4E1M2X2)
+_CONVERT_BYTE_DTYPES = (*_CONVERT_FP8_DTYPES, *_CONVERT_PACKED_FP4_DTYPES, DataType.HF8)
 
 
 @pytest.mark.ptoas_compile
+@pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype,attrs",
     [
@@ -776,6 +779,8 @@ _CONVERT_FP8_DTYPES = (DataType.FP8E4M3FN, DataType.FP8E5M2)
         (DataType.INT16, DataType.INT8, {"saturate": False}),
         (DataType.INT8, DataType.INT32, {}),
         (DataType.UINT8, DataType.UINT32, {}),
+        (DataType.UINT32, DataType.INT8, {"saturate": False}),
+        (DataType.UINT16, DataType.INT8, {"saturate": False}),
         (DataType.FP16, DataType.BF16, {"rounding": "H"}),
         (DataType.FP16, DataType.INT32, {"rounding": "Z"}),
         *[
@@ -791,9 +796,20 @@ _CONVERT_FP8_DTYPES = (DataType.FP8E4M3FN, DataType.FP8E5M2)
                 (DataType.UINT32, DataType.UINT16, None),
                 (DataType.UINT32, DataType.UINT8, None),
                 (DataType.UINT16, DataType.UINT8, None),
+                (DataType.INT32, DataType.UINT16, None),
+                (DataType.INT32, DataType.UINT8, None),
+                (DataType.INT16, DataType.UINT8, None),
+                (DataType.UINT32, DataType.INT16, None),
             ]
             for sat in (False, True)
         ],
+        *[(DataType.HF8, fp, {}) for fp in (DataType.FP16, DataType.BF16, DataType.FP32)],
+        *[
+            (fp, DataType.HF8, {"saturate": sat})
+            for fp in (DataType.FP16, DataType.FP32)
+            for sat in (False, True)
+        ],
+        *[(DataType.BF16, fp4, {"rounding": "R"}) for fp4 in _CONVERT_PACKED_FP4_DTYPES],
         *[
             (src, dst, {"saturate": False, "rounding": "R"} if dst in _CONVERT_FP8_DTYPES else {})
             for fp8 in _CONVERT_FP8_DTYPES
@@ -812,37 +828,72 @@ _CONVERT_FP8_DTYPES = (DataType.FP8E4M3FN, DataType.FP8E5M2)
         ],
     ],
 )
-def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, tmp_path):
+def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, masked, tmp_path):
     ib = IRBuilder()
     with ib.function("convert", span=SPAN, type=ir.FunctionType.AIV) as f:
-        storage_dtype = DataType.UINT8 if dst_dtype in _CONVERT_FP8_DTYPES else dst_dtype
+        storage_dtype = DataType.UINT8 if dst_dtype in _CONVERT_BYTE_DTYPES else dst_dtype
         dst = ib.let("dst", tile.create([128], dtype=storage_dtype, target_memory=ir.MemorySpace.Vec))
         with ib.reg_scope(SPAN):
-            seed_dtype = DataType.FP32 if src_dtype in _CONVERT_FP8_DTYPES else src_dtype
+            seed_dtype = DataType.FP32 if src_dtype in _CONVERT_BYTE_DTYPES else src_dtype
             scalar = (
                 ir.ConstFloat(1.0, seed_dtype, SPAN)
                 if seed_dtype.is_float()
                 else ir.ConstInt(1, seed_dtype, SPAN)
             )
-            x = ib.emit_reg("x", "reg.broadcast", [scalar], {"lanes": 64, "dtype": seed_dtype}, SPAN)
-            if src_dtype in _CONVERT_FP8_DTYPES:
+            lanes = 128 if dst_dtype in _CONVERT_PACKED_FP4_DTYPES else 64
+            x = ib.emit_reg("x", "reg.broadcast", [scalar], {"lanes": lanes, "dtype": seed_dtype}, SPAN)
+            if src_dtype in (*_CONVERT_FP8_DTYPES, DataType.HF8):
                 x = ib.emit_reg(
                     "packed",
                     "reg.convert",
                     [x],
-                    {"dtype": src_dtype, "rounding": "R", "saturate": False},
+                    {
+                        "dtype": src_dtype,
+                        "saturate": False,
+                        **({"rounding": "R"} if src_dtype in _CONVERT_FP8_DTYPES else {}),
+                    },
                     SPAN,
                 )
-            y = ib.emit_reg("y", "reg.convert", [x], {"dtype": dst_dtype, **attrs}, SPAN)
-            if dst_dtype in _CONVERT_FP8_DTYPES:
+            args = [x]
+            if masked:
+                args.append(
+                    ib.emit_reg("keep", "reg.active_mask", [integer(lanes // 2 + 1)], {"lanes": lanes}, SPAN)
+                )
+            y = ib.emit_reg("y", "reg.convert", args, {"dtype": dst_dtype, **attrs}, SPAN)
+            if dst_dtype in _CONVERT_BYTE_DTYPES:
                 y = ib.emit_reg("bytes", "reg.interpret_cast", [y], {"dtype": storage_dtype}, SPAN)
             ib.emit_reg_store("out", dst, y, span=SPAN)
     with passes.PassContext([]):
         source = generate(passes.init_mem_ref()(ir.Program([f.get_result()], "Review", SPAN)))
     cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
-    assert "!pto.vmi.mask<" not in cvt
+    source_zeroing = masked and (
+        dst_dtype in _CONVERT_PACKED_FP4_DTYPES
+        or (src_dtype.is_int() and dst_dtype.is_int() and attrs.get("saturate") is not True)
+    )
+    assert ("!pto.vmi.mask<" in cvt) == (masked and not source_zeroing)
+    assert ("pto.vmi.vsel " in source) == source_zeroing
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
+    compile_review_pto(source, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype", [(DataType.INT8, DataType.INT16), (DataType.UINT16, DataType.UINT32)]
+)
+def test_masked_convert_integer_unpack(src_dtype, dst_dtype, tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        dst = pl.tile.create([64], dtype=dst_dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.broadcast(1, dtype=src_dtype, lanes=8)
+            keep = pl.reg.active_mask(5, lanes=8)
+            y = pl.reg.convert(x, dtype=dst_dtype, mask=keep)
+            _out = pl.reg.store(dst, value=y)
+
+    with passes.PassContext([]):
+        source = generate(passes.init_mem_ref()(ir.Program([kernel], "MaskedIntegerUnpack", SPAN)))
+    assert "pto.vmi.vsel %keep" in source
     compile_review_pto(source, tmp_path)
 
 
@@ -866,27 +917,42 @@ def test_review_signed_broadcast(dtype, tmp_path):
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2])
-def test_raw_packed_fp4_identity_conversion_aliases_input(dtype, tmp_path):
+@pytest.mark.parametrize("mask_location", [None, "identity", "decode"])
+def test_raw_packed_fp4_conversion(dtype, mask_location, tmp_path):
     ib = IRBuilder()
     with ib.function("packed_fp4_identity", span=SPAN, type=ir.FunctionType.AIV) as f:
         src = f.param("src", ir.TileType([64], dtype, memory_space=ir.MemorySpace.Vec), SPAN)
         dst = ib.let("dst", tile.create([128], dtype=DataType.BF16, target_memory=ir.MemorySpace.Vec))
         with ib.reg_scope(SPAN):
             raw = ib.emit_reg("raw", "reg.load", [src, integer(0)], {"lanes": 64}, SPAN)
+            args = {}
+            if mask_location:
+                keep = ib.emit_reg("keep", "reg.active_mask", [integer(33)], {"lanes": 64}, SPAN)
+                args[mask_location] = [keep]
             # The public Call constructor can deserialize a same-dtype convert
-            # even though the DSL and emit_reg canonicalize it to an alias.
+            # without the DSL and Builder's unmasked alias folding.
             alias = ib.let(
-                "alias", ir.Call(ir.get_op("reg.convert"), [raw], {"dtype": dtype}, raw.type, SPAN), span=SPAN
+                "alias",
+                ir.Call(
+                    ir.get_op("reg.convert"),
+                    [raw, *args.get("identity", [])],
+                    {"dtype": dtype},
+                    raw.type,
+                    SPAN,
+                ),
+                span=SPAN,
             )
-            decoded = ib.emit_reg("decoded", "reg.convert", [alias], {"dtype": DataType.BF16}, SPAN)
+            decoded = ib.emit_reg(
+                "decoded", "reg.convert", [alias, *args.get("decode", [])], {"dtype": DataType.BF16}, SPAN
+            )
             ib.emit_reg_store("out", dst, decoded, span=SPAN)
     with passes.PassContext([]):
         program = passes.init_mem_ref()(ir.Program([f.get_result()], "PackedIdentity", SPAN))
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_tile_addr=True, emit_source_loc=False)
-    # Only the actual FP4-to-BF16 conversion may emit a vcvt and bitcast.
-    assert source.count("pto.vmi.vcvt ") == 1
-    assert source.count("pto.vmi.vinterpret_cast ") == 1
+    (cvt,) = [line for line in source.splitlines() if " = pto.vmi.vcvt " in line]
+    assert ("!pto.vmi.mask<64xpred>" in cvt) == (mask_location == "decode")
+    assert ("pto.vmi.vsel " in source) == (mask_location == "identity")
     compile_review_pto(source, tmp_path, level="level3")
 
 
