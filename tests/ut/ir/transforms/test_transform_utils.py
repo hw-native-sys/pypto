@@ -704,6 +704,10 @@ class TestSubstituteTypeEmbeddedRefs:
         bindings = [(source, seed), (seed, dependent)] if indirect else [(source, dependent)]
         with pytest.raises(ValueError, match="Cyclic"):
             ir.substitute_expr(dependent, bindings)
+        # Entering the same cycle from the mapped source first must also diagnose it
+        # rather than letting dependent cache a self-referential type.
+        with pytest.raises(ValueError, match="Cyclic"):
+            ir.substitute_expr(ir.MakeTuple([source, dependent], _span()), bindings)
 
     def test_cyclic_substitution_does_not_infinite_recurse(self):
         """A cyclic substitution map (A→B, B→A) must not stack-overflow.
@@ -731,11 +735,14 @@ class TestSubstituteTypeEmbeddedRefs:
     def test_alias_cycle_in_tensor_shape_rebuilds_finitely(self):
         a, b = _index_var("a"), _index_var("b")
         x = ir.Var("x", ir.TensorType([a], DataType.FP32), _span())
-        expr = ir.MakeTuple([x, x], _span())
+        # Repeated uses must reuse the terminal rebuilt variable instead of
+        # re-applying the swap into an O(N)-deep x -> x1 -> x2 -> ... chain.
+        expr = ir.MakeTuple([x] * 256, _span())
         result = ir.substitute_expr(expr, [(a, b), (b, a)])
         assert isinstance(result, ir.MakeTuple)
-        first, second = result.elements
-        assert first is second
+        assert len(result.elements) == 256
+        first = result.elements[0]
+        assert all(elem is first for elem in result.elements)
         assert isinstance(first.type, ir.TensorType)
         assert first.type.shape[0] is b
 

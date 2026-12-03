@@ -1678,7 +1678,9 @@ class CallTypeSubstitution : public IRMutator {
  protected:
   ExprPtr VisitExpr_(const VarPtr& var) override {
     if (!InCallerScope()) {
-      if (auto actual = tensor_args_->find(var.get()); actual != tensor_args_->end()) return actual->second;
+      if (auto actual = tensor_args_->find(var.get()); actual != tensor_args_->end()) {
+        return actual->second;
+      }
     }
     const auto binding = var_remap_.find(var.get());
     if (binding == var_remap_.end()) return var;

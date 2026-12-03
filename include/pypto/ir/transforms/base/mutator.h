@@ -167,18 +167,31 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   /// replacement.
   std::unordered_map<const Expr*, ExprPtr> var_remap_;
 
-  /// Keys currently being resolved by ResolveVarRemapHit. Detects cycles in
-  /// caller-supplied substitution maps (e.g. {A→B, B→A}) and stops recursion
-  /// before a stack overflow.
-  std::unordered_set<const Expr*> remap_resolving_;
+  /// Keys currently being resolved by ResolveVarRemapHit, mapped to their
+  /// 1-based depth in `active_lowlink_`. Detects cycles in caller-supplied
+  /// substitution maps (e.g. {A→B, B→A}) and stops recursion before stack overflow.
+  std::unordered_map<const Expr*, std::size_t> remap_resolving_;
 
-  /// Active visits on a remap miss, including a carry's seed and storage operands.
-  std::unordered_set<const Expr*> vars_rebuilding_;
-  /// Back-edge counters tracked separately so an alias swap (a->b, b->a) does
-  /// not invalidate a finite enclosing variable rebuild while still keeping
-  /// partial alias resolutions out of `var_remap_`.
+  /// Active visits on a remap miss (Var/IterArg/MemRef/WindowBuffer), mapped
+  /// to their 1-based depth in `active_lowlink_`.
+  std::unordered_map<const Expr*, std::size_t> vars_rebuilding_;
+
+  /// Per-frame Tarjan lowlink stack shared across `remap_resolving_` and
+  /// `vars_rebuilding_`. A frame at depth `d` participates in a cycle iff its
+  /// lowlink is `<= d`, so a closed alias swap (a->b, b->a) nested inside a
+  /// variable rebuild does not invalidate the enclosing rebuild while any cycle
+  /// crossing `vars_rebuilding_` is diagnosed regardless of entry order.
+  std::vector<std::size_t> active_lowlink_;
+
+  /// Count of back edges observed in `remap_resolving_` or `vars_rebuilding_`,
+  /// used to skip path-compression writes in `ResolveVarRemapHit` when an
+  /// alias swap occurred below it.
   std::size_t remap_cycles_ = 0;
-  std::size_t rebuild_cycles_ = 0;
+
+  /// Fresh variables minted by this mutator during remap-miss rebuilds. They
+  /// are terminal post-substitution results and must not be re-walked through
+  /// `ResolveVarRemapHit` (which would re-apply alias swaps on repeated uses).
+  std::unordered_set<const Expr*> rebuilt_vars_;
 };
 
 }  // namespace ir

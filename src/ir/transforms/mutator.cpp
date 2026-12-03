@@ -11,8 +11,10 @@
 
 #include "pypto/ir/transforms/base/mutator.h"
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -45,46 +47,62 @@ namespace ir {
 
 namespace {
 
-// A substitution can follow both replacement expressions and the operands of
-// an unmapped variable. A back edge cuts the walk short. Only visits completed
-// without such a cut may publish a replacement for later def/use sites.
+// A substitution can follow both replacement expressions (`remap_resolving_`)
+// and the type/operands of an unmapped variable (`vars_rebuilding_`). Tracking
+// a shared Tarjan lowlink stack determines exactly which active frames lie on
+// a cycle: a closed alias swap (a->b, b->a) inside a tensor shape closes below
+// the enclosing variable rebuild, whereas any cycle traversing a rebuilding
+// variable propagates back through it regardless of whether entry began at a
+// mapped or unmapped node.
 class ActiveVarRemap {
  public:
-  ActiveVarRemap(std::unordered_set<const Expr*>& active, size_t& own_cycles, const size_t* extra_cycles,
-                 const Expr* key)
-      : active_(active),
-        own_cycles_(own_cycles),
-        extra_cycles_(extra_cycles),
-        initial_own_cycles_(own_cycles),
-        initial_extra_cycles_(extra_cycles ? *extra_cycles : 0),
-        key_(key),
-        entered_(active.insert(key).second) {
-    if (!entered_) ++own_cycles;
+  ActiveVarRemap(std::unordered_map<const Expr*, size_t>& active, std::vector<size_t>& lowlinks,
+                 size_t& cycles, const Expr* key)
+      : active_(active), lowlinks_(lowlinks), cycles_(cycles), initial_cycles_(cycles), key_(key) {
+    auto it = active.find(key);
+    if (it != active.end()) {
+      ++cycles;
+      if (!lowlinks.empty()) {
+        lowlinks.back() = std::min(lowlinks.back(), it->second);
+      }
+      return;
+    }
+    entered_ = true;
+    entry_depth_ = lowlinks.size() + 1;
+    lowlinks.push_back(std::numeric_limits<size_t>::max());
+    active.emplace(key, entry_depth_);
   }
   ~ActiveVarRemap() {
-    if (entered_) active_.erase(key_);
+    if (!entered_) return;
+    const size_t lowlink = lowlinks_.back();
+    lowlinks_.pop_back();
+    active_.erase(key_);
+    if (!lowlinks_.empty() && lowlink < entry_depth_) {
+      lowlinks_.back() = std::min(lowlinks_.back(), lowlink);
+    }
   }
   [[nodiscard]] bool Entered() const { return entered_; }
-  [[nodiscard]] bool Complete() const {
-    return own_cycles_ == initial_own_cycles_ && (!extra_cycles_ || *extra_cycles_ == initial_extra_cycles_);
-  }
+  [[nodiscard]] bool OnCycle() const { return entered_ && lowlinks_.back() <= entry_depth_; }
+  [[nodiscard]] bool SawAnyCycle() const { return cycles_ != initial_cycles_; }
 
-  ExprPtr RecordFresh(std::unordered_map<const Expr*, ExprPtr>& remap, const VarPtr& fresh) const {
-    CHECK_SPAN(Complete(), key_->span_)
+  ExprPtr RecordFresh(std::unordered_map<const Expr*, ExprPtr>& remap,
+                      std::unordered_set<const Expr*>& rebuilt_vars, const VarPtr& fresh) const {
+    CHECK_SPAN(!OnCycle(), key_->span_)
         << "Cyclic substitution while rebuilding variable '" << fresh->name_hint_
         << "': its type or operands depend on the variable being replaced";
     remap[key_] = fresh;
+    rebuilt_vars.insert(fresh.get());
     return fresh;
   }
 
  private:
-  std::unordered_set<const Expr*>& active_;
-  const size_t& own_cycles_;
-  const size_t* extra_cycles_;
-  size_t initial_own_cycles_;
-  size_t initial_extra_cycles_;
+  std::unordered_map<const Expr*, size_t>& active_;
+  std::vector<size_t>& lowlinks_;
+  const size_t& cycles_;
+  size_t initial_cycles_;
   const Expr* key_;
-  bool entered_;
+  size_t entry_depth_ = 0;
+  bool entered_ = false;
 };
 
 /// Reconstruct a binary expression with new children, preserving the concrete type.
@@ -293,15 +311,15 @@ TypePtr IRMutator::RemapTypeViaVisitor(const TypePtr& type) {
 }
 
 ExprPtr IRMutator::ResolveVarRemapHit(const Expr* key, ExprPtr remapped) {
-  if (!remapped || remapped.get() == key) return remapped;
+  if (!remapped || remapped.get() == key || rebuilt_vars_.count(remapped.get()) != 0) return remapped;
   // Cycle guard: if `key` is already being resolved on the stack, the user's
   // substitution map has a cycle (e.g. A→B, B→A). Return the unresolved value
   // rather than recursing forever.
-  ActiveVarRemap visit(remap_resolving_, remap_cycles_, &rebuild_cycles_, key);
+  ActiveVarRemap visit(remap_resolving_, active_lowlink_, remap_cycles_, key);
   if (!visit.Entered()) return remapped;
   auto resolved = ExprFunctor<ExprPtr>::VisitExpr(remapped);
-  if (!visit.Complete()) return remapped;
-  if (resolved.get() != remapped.get()) {
+  if (visit.OnCycle()) return remapped;
+  if (!visit.SawAnyCycle() && resolved.get() != remapped.get()) {
     var_remap_[key] = resolved;
   }
   return resolved;
@@ -313,7 +331,8 @@ ExprPtr IRMutator::VisitExpr_(const VarPtr& op) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
   if (As<ScalarType>(op->GetType())) return op;
-  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
+  if (rebuilt_vars_.count(op.get()) != 0) return op;
+  ActiveVarRemap visit(vars_rebuilding_, active_lowlink_, remap_cycles_, op.get());
   if (!visit.Entered()) return op;
   // Walk the type because shape dims, TileView/TensorView fields, and any
   // embedded MemRef may embed Vars in var_remap_. Identity-bearing — must
@@ -323,7 +342,7 @@ ExprPtr IRMutator::VisitExpr_(const VarPtr& op) {
     return op;
   }
   auto fresh = std::make_shared<const Var>(op->name_hint_, std::move(new_type), op->span_);
-  return visit.RecordFresh(var_remap_, fresh);
+  return visit.RecordFresh(var_remap_, rebuilt_vars_, fresh);
 }
 
 ExprPtr IRMutator::VisitExpr_(const IterArgPtr& op) {
@@ -331,7 +350,8 @@ ExprPtr IRMutator::VisitExpr_(const IterArgPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
+  if (rebuilt_vars_.count(op.get()) != 0) return op;
+  ActiveVarRemap visit(vars_rebuilding_, active_lowlink_, remap_cycles_, op.get());
   if (!visit.Entered()) return op;
   INTERNAL_CHECK_SPAN(op->initValue_, op->span_) << "IterArg has null initValue";
   auto new_init_value = ExprFunctor<ExprPtr>::VisitExpr(op->initValue_);
@@ -342,7 +362,7 @@ ExprPtr IRMutator::VisitExpr_(const IterArgPtr& op) {
   }
   auto fresh = std::make_shared<const IterArg>(op->name_hint_, std::move(new_type), std::move(new_init_value),
                                                op->span_);
-  return visit.RecordFresh(var_remap_, fresh);
+  return visit.RecordFresh(var_remap_, rebuilt_vars_, fresh);
 }
 
 ExprPtr IRMutator::VisitExpr_(const MemRefPtr& op) {
@@ -350,7 +370,8 @@ ExprPtr IRMutator::VisitExpr_(const MemRefPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
+  if (rebuilt_vars_.count(op.get()) != 0) return op;
+  ActiveVarRemap visit(vars_rebuilding_, active_lowlink_, remap_cycles_, op.get());
   if (!visit.Entered()) return op;
   // MemRef's own type_ is the singleton MemRefType (no embedded exprs); only
   // base_/byte_offset_ need remapping.
@@ -386,7 +407,7 @@ ExprPtr IRMutator::VisitExpr_(const MemRefPtr& op) {
   auto fresh =
       std::make_shared<const MemRef>(op->name_hint_, std::move(new_base), std::move(new_offset), op->size_,
                                      op->span_, op->is_pinned_, op->slot_count_, std::move(new_slot_index));
-  return visit.RecordFresh(var_remap_, fresh);
+  return visit.RecordFresh(var_remap_, rebuilt_vars_, fresh);
 }
 
 ExprPtr IRMutator::VisitExpr_(const WindowBufferPtr& op) {
@@ -394,7 +415,8 @@ ExprPtr IRMutator::VisitExpr_(const WindowBufferPtr& op) {
   if (it != var_remap_.end()) {
     return ResolveVarRemapHit(op.get(), it->second);
   }
-  ActiveVarRemap visit(vars_rebuilding_, rebuild_cycles_, nullptr, op.get());
+  if (rebuilt_vars_.count(op.get()) != 0) return op;
+  ActiveVarRemap visit(vars_rebuilding_, active_lowlink_, remap_cycles_, op.get());
   if (!visit.Entered()) return op;
   // WindowBuffer's own type_ is the singleton WindowBufferType (no embedded
   // exprs); only base_/size_ need remapping. Mirror MemRef's pattern.
@@ -416,7 +438,7 @@ ExprPtr IRMutator::VisitExpr_(const WindowBufferPtr& op) {
   auto fresh =
       std::make_shared<const WindowBuffer>(std::move(new_base), std::move(new_size), op->load_from_host_,
                                            op->store_to_host_, op->span_, op->memory_source_, op->init_);
-  return visit.RecordFresh(var_remap_, fresh);
+  return visit.RecordFresh(var_remap_, rebuilt_vars_, fresh);
 }
 
 ExprPtr IRMutator::VisitExpr_(const ConstIntPtr& op) { return op; }
