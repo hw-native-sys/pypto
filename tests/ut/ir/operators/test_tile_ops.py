@@ -3185,7 +3185,7 @@ class TestTileMatMulOps:
         assert int(ir.AccPhase.Final) == 3
         assert int(ir.STPhase.Unspecified) == 0
         assert int(ir.STPhase.Final) == 3
-        assert int(ir.STPhase.Partial) == 0x2
+        assert int(ir.STPhase.Partial) == 2
         assert dict(default_call.kwargs) == {"acc_phase": int(ir.AccPhase.Unspecified)}
         assert dict(partial_call.kwargs) == {"acc_phase": int(ir.AccPhase.Partial)}
 

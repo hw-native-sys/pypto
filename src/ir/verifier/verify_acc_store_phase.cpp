@@ -374,7 +374,8 @@ class AccStorePhaseVisitor : public IRVisitor {
         IsOp(store, "tile.tpush_to_aiv_direct") ? "tile.tpush_to_aiv" : store->op_->name_;
     const int st_phase = store->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified));
     const bool check_only = st_phase == static_cast<int>(STPhase::kPartial);
-    if (!IsValidSTPhase(st_phase) || (check_only && !IsOp(store, "tile.move"))) {
+    const bool supports_partial = IsOp(store, "tile.move") || IsOp(store, "tile.tpush_to_aiv_direct");
+    if (!IsValidSTPhase(st_phase) || (check_only && !supports_partial)) {
       if (source_token.has_value() && ConsumePending(*source_token)) {
         reported_.insert(*source_token);
       }

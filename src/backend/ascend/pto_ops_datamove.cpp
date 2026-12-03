@@ -1861,15 +1861,17 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     auto dst_type = codegen.GetExprTypeAnnotation(dst);
     auto acc_type = codegen.GetExprTypeAnnotation(acc);
     const bool single_lane = op->GetKwarg<int>("split", 0) == 0;
-    const bool final = op->GetKwarg<int>("st_phase", 0) == static_cast<int>(ir::STPhase::kFinal);
-    const char* acc_to_vec_mode = "dual_mode_split_m";
+    const auto phase = static_cast<ir::STPhase>(op->GetKwarg<int>("st_phase", 0));
+    const char* acc_to_vec_mode =
+        op->GetKwarg<int>("split", 0) == 2 ? "dual_mode_split_n" : "dual_mode_split_m";
     if (single_lane) {
       const int lane = op->GetKwarg<int>("aiv_subblockid");
       INTERNAL_CHECK_SPAN(lane == 0 || lane == 1, op->span_) << "Invalid direct FixPipe destination lane";
       acc_to_vec_mode = lane == 0 ? "single_mode_vec0" : "single_mode_vec1";
     }
     std::string attrs = std::string("accToVecMode = #pto.acc_to_vec_mode<") + acc_to_vec_mode + ">";
-    if (final) attrs += ", stPhase = #pto<st_phase final>";
+    if (phase != ir::STPhase::kUnspecified)
+      attrs += ", stPhase = #pto<st_phase " + ir::STPhaseToPTOString(phase) + ">";
     if (op->GetKwarg<bool>("pre_relu", false)) attrs += ", reluPreMode = #pto<relu_pre_mode normal_relu>";
 
     const auto src_offset = op->args_.size() > 3 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
@@ -1888,9 +1890,16 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
       control = pto_ops_detail::EmitFixpipeScalarWord(codegen, dst_tile->dtype_, constant, operand);
       control_type = "i64";
     }
-    const bool matching = ir::AreExprsEqual(acc_tile->shape_[0], dst_tile->shape_[0]) &&
-                          ir::AreExprsEqual(acc_tile->shape_[1], dst_tile->shape_[1]);
-    const bool whole = final || (single_lane && !src_offset && matching);
+    const auto active = ir::tile_view_semantics::GetEffectiveTileView(*acc_tile).valid_shape;
+    bool whole = !src_offset;
+    for (size_t axis = 0; axis < 2; ++axis) {
+      const auto start = As<ir::ConstInt>(offset->elements_[axis]);
+      const auto src_extent = As<ir::ConstInt>(active[axis]);
+      const auto dst_extent = As<ir::ConstInt>(dst_tile->shape_[axis]);
+      const int divisor = op->GetKwarg<int>("split", 0) == static_cast<int>(axis + 1) ? 2 : 1;
+      whole &= start && start->value_ == 0 && src_extent && dst_extent &&
+               src_extent->value_ / divisor == dst_extent->value_;
+    }
     if (whole) {
       if (scalar) {
         // PTOAS 0.79's optional fp and scalar operands have identical delimiters.

@@ -446,14 +446,15 @@ def tpush_to_aiv(  # noqa: PLR0913
     a compact FP32 Acc row tail with full columns at half its positive even
     valid row count. Each AIV reads half the rows from its physical half-slot.
 
-    With ``dst``, A5 writes directly to a caller-addressed ND Vec mailbox in
-    peer UB. ``split=1`` sends half the FP32 Acc rows to each AIV in FP32.
-    ``offset`` addresses the local destination and preserves the mailbox row
-    pitch. With ``split=0``, select AIV 0 or 1. A plain transfer converts a
-    complete FP32 Acc to BF16. A FIXPIPE epilogue can write a complete mailbox,
-    extract a source window into the mailbox, or insert the Acc into a larger
-    mailbox at a destination offset. The destination pitch and slice base must
-    be 32-byte aligned.
+    With ``dst``, A5 writes to a caller-addressed peer Vec mailbox. Declare the
+    same shape, dtype, physical layout and UB address on the AIC and AIV.
+    A whole-tile TMOV accepts ND, DN and NZ. A destination-window TINSERT
+    accepts ND or NZ; a source-window TEXTRACT requires ND. A5 converts FP32
+    to FP32, FP16 or BF16 without a scale, and supports INT32 to INT32 on TMOV
+    and TINSERT. Split 1 or 2 partitions equal unconverted rows or columns
+    across both peers in ND or NZ; split 0 selects one lane for conversion
+    and optional scaling. NZ transfers use all physical Acc rows and complete
+    column blocks. ND and DN accept static valid source rectangles.
 
     Direct mode uses caller-managed peer addresses and synchronization. After
     waiting for the write, the consumer calls ``tile.mark_remote_written`` on
@@ -465,8 +466,7 @@ def tpush_to_aiv(  # noqa: PLR0913
         tile: Tile to send. In FIFO mode its Cube-side buffer stays live
             until the consumer frees the slot.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
-            axes over an odd extent). Direct mode supports 1 for FP32 and
-            0 for single-lane writeback.
+            axes over an odd extent). Direct writeback supports 0, 1 and 2.
         lane_stride: FIFO partition stride for a ragged boundary or existing box partition.
         id: Optional frontend FIFO pipe id. Omit to use PTOAS default id 0.
         dst: Explicit direct peer Vec mailbox; incompatible with id/lane_stride.
@@ -484,7 +484,8 @@ def tpush_to_aiv(  # noqa: PLR0913
             FP32 also supports FP8E4M3FN and, for whole or destination-window
             transfers, HF8.
         pre_relu: Apply ReLU before the optional scale and dtype conversion.
-        st_phase: Direct FIXPIPE writeback phase. With ``STPhase.Final``, the exact
+        st_phase: On whole-tile TMOV, ``STPhase.Partial`` checks the same live
+            Final accumulator before its final write. With ``STPhase.Final``, the exact
             Final accumulator is drained to a complete destination at offset
             [0, 0], checking and clearing its hardware unit flag.
         span: Optional source span.

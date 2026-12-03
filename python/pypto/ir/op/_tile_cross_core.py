@@ -130,21 +130,20 @@ def tpush_to_aiv(  # noqa: PLR0913
     Args:
         tile: Tile data to push.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
-            axes over an odd extent). Direct destinations support 1 for FP32 and
-            0 for single-lane writeback.
+            axes over an odd extent). Direct destinations support 0, 1 and 2.
         lane_stride: FIFO partition stride when a ragged boundary was balanced
             across the two AIV lanes, or to preserve an existing box partition.
         id: Optional frontend pipe id. Omit to use PTOAS default id 0.
-        dst: Optional explicit peer ND Vec mailbox. On A5, selects direct
-            FIXPIPE instead of TPipe; the author manages addresses and events.
+        dst: Optional peer Vec mailbox (TMOV: ND/DN/NZ, TINSERT: ND/NZ, TEXTRACT: ND).
+            Selects direct A5 FIXPIPE with caller-managed addresses and events.
         offset: Local destination row and column of this fragment. Defaults
             to [0, 0] in direct mode; unsupported with FIFO.
         aiv_subblockid: Compile-time Python int (0 or 1) selecting a single peer.
         src_offset: Optional source origin of a single-lane Acc extraction.
         pre_quant: FP32 coefficient, packed INT64/UINT64 control word or per-column Mem.Scaling tile.
         pre_relu: Apply ReLU before conversion.
-        st_phase: Unit-flag-aware direct FIXPIPE phase. Final requires a complete
-            destination at zero offset. FIFO mode does not accept Final.
+        st_phase: Partial checks the final accumulator and Final clears its flag.
+            Both require the complete destination at zero offset.
         span: Optional source span.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)

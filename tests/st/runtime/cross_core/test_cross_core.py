@@ -1453,5 +1453,138 @@ def test_quantized_direct_tpush_windows(case_run):
     case_run.assert_passed()
 
 
+def _layout_writeback(layout: str, split: int = 0, fractal: int = 512, partial_source: bool = False):
+    rows = 16 if split == 1 or partial_source else 32
+    cols = 32 if split == 2 or partial_source else 64
+    dtype = pl.FP32 if split else pl.FP16
+    patch_nz = layout == "nz"
+    blayout = pl.TileLayout.row_major if layout == "nd" else pl.TileLayout.col_major
+    slayout = pl.TileLayout.row_major if layout == "nz" else pl.TileLayout.none_box
+
+    @pl.jit.incore(level=pl.Level.AIC)
+    def produce(a: pl.Tensor[[32, 32], pl.FP16], b: pl.Tensor[[32, 64], pl.FP16]):
+        mailbox: pl.Tile[
+            [rows, cols],
+            dtype,
+            pl.MemRef("ub"),
+            pl.Mem.Vec,
+            pl.TileView(blayout=blayout, slayout=slayout, fractal=fractal),
+        ] = pl.tile.create([rows, cols], dtype, target_memory=pl.Mem.Vec)
+        left = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        right = pl.tile.load(b, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        if partial_source:
+            full = pl.tile.matmul(left, right)
+            rectangle = pl.tile.set_validshape(full, 16, 32)
+            pl.tpush_to_aiv(rectangle, split=0, dst=mailbox, aiv_subblockid=0)
+            pl.tpush_to_aiv(rectangle, split=0, dst=mailbox, aiv_subblockid=1, pre_quant=0.5)
+        elif split:
+            product = pl.tile.matmul(left, right)
+            pl.tpush_to_aiv(product, split=split, dst=mailbox, pre_relu=True)
+        else:
+            acc = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Partial)
+            acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Final)
+            pl.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid=0, st_phase=pl.STPhase.Partial)
+            pl.tpush_to_aiv(
+                acc,
+                split=0,
+                dst=mailbox,
+                aiv_subblockid=1,
+                pre_quant=pl.const(0x3F000000, pl.UINT64),
+                st_phase=pl.STPhase.Final,
+            )
+            if patch_nz:
+                lhs = pl.tile.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                patch = pl.tile.matmul(lhs, rhs)
+                pl.tpush_to_aiv(patch, split=0, dst=mailbox, aiv_subblockid=0, offset=[16, 32])
+        pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+        pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def consume(out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]]):
+        pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+        mailbox: pl.Tile[
+            [rows, cols],
+            dtype,
+            pl.MemRef("ub"),
+            pl.Mem.Vec,
+            pl.TileView(blayout=blayout, slayout=slayout, fractal=fractal),
+        ] = pl.tile.create([rows, cols], dtype, target_memory=pl.Mem.Vec)
+        pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
+        pl.tile.mark_remote_written(mailbox)
+        # Read the exact bytes at the named mailbox. A logical layout
+        # conversion here would mask a producer using the wrong physical pitch.
+        raw: pl.Tile[[rows, cols], dtype, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+            [rows, cols], dtype, target_memory=pl.Mem.Vec
+        )
+        return pl.tile.store(raw, [pl.tile.get_subblock_idx() * rows, 0], out)
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def group(
+        a: pl.Tensor[[32, 32], pl.FP16],
+        b: pl.Tensor[[32, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]],
+    ):
+        produce(a, b)
+        return consume(out)
+
+    @pl.jit(auto_scope=False)
+    def main(
+        a: pl.Tensor[[32, 32], pl.FP16],
+        b: pl.Tensor[[32, 64], pl.FP16],
+        out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]],
+    ):
+        with pl.spmd(1):
+            out = group(a, b, out)
+        return out
+
+    generator = torch.Generator().manual_seed(369)
+    a = torch.randint(-4, 5, (32, 32), generator=generator).half()
+    b = torch.randint(-4, 5, (32, 64), generator=generator).half()
+    product = a.float() @ b.float()
+    if partial_source:
+        lane0, lane1 = product[:16, :32].half(), (product[:16, :32] * 0.5).half()
+    elif split:
+        lane0, lane1 = product.relu().chunk(2, dim=split - 1)
+    else:
+        lane0, lane1 = (2 * product).half(), product.half()
+        if layout == "nz":
+            lane0[16:, 32:] = product[:16, :32]
+
+    def packed(values):
+        if layout == "dn":
+            return values.T.contiguous().reshape(rows, cols)
+        if layout == "nz":
+            c0 = fractal // (16 * values.element_size())
+            return values.reshape(rows, cols // c0, c0).permute(1, 0, 2).contiguous().reshape(rows, cols)
+        return values
+
+    expected = torch.cat((packed(lane0), packed(lane1)))
+    return st.case(
+        main,
+        a,
+        b,
+        torch.zeros_like(expected),
+        name=f"direct_{layout}_split{split}_f{fractal}_partial{int(partial_source)}",
+        golden=lambda _: expected,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5", reason="Reads the physical UB of each A5 AIV after a peer FIXPIPE write")
+@st.cases(
+    *[
+        _layout_writeback(layout, split)
+        for layout, split in (("nd", 0), ("dn", 0), ("nz", 0), ("nd", 1), ("nd", 2), ("nz", 1), ("nz", 2))
+    ],
+    _layout_writeback("nz", 2, fractal=1024),
+    _layout_writeback("nd", partial_source=True),
+    _layout_writeback("dn", partial_source=True),
+)
+def test_direct_writeback_layout(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))

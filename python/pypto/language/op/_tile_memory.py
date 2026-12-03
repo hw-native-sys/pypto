@@ -389,8 +389,8 @@ def mark_remote_written(tile: Tile) -> Call:
     Place this annotation after the explicit peer synchronization that makes
     the data available. It emits no instruction or synchronization; it only
     records the author's externally established initialized-memory contract for
-    register-scope analysis. The tile's address and valid region must match
-    the peer write, not the capacity of a larger backing allocation.
+    register-scope analysis. Match the sender's address, dtype and physical
+    ND, DN or NZ layout. DN and NZ require a fully valid contiguous mailbox.
     """
     return _ir_ops.mark_remote_written(tile.unwrap())
 

@@ -144,7 +144,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
  public:
   void Check(const StmtPtr& body) {
     VisitStmt(body);
-    if (!launches_.empty()) Propagate(views_);
+    if (!launches_.empty() || !peer_writebacks_.empty()) Propagate(views_);
     for (const auto& launch : launches_) {
       for (const auto& arg : launch->args_) {
         if (!As<TileType>(arg->GetType())) continue;
@@ -154,9 +154,17 @@ class TileProvenanceChecker : public ir::IRVisitor {
                "materialize the window with tile.extract before launching";
       }
     }
-    if (!single_lane_writebacks_.empty()) Propagate(non_packed_slices_);
-    for (const auto& fixpipe_call : single_lane_writebacks_) {
+    if (!peer_writebacks_.empty()) Propagate(non_packed_slices_);
+    for (const auto& fixpipe_call : peer_writebacks_) {
       const auto mailbox = ir::AsVarLike(fixpipe_call->args_[1]);
+      const auto tile = As<TileType>(fixpipe_call->args_[1]->GetType());
+      const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+      // Row-pitch proofs below apply to ND. For other layouts a declared
+      // mailbox owns its pitch; an affine slice cannot establish an NZ panel
+      // or DN column pitch after reshape/drop_dims has erased the layout.
+      CHECK_SPAN(layout.blayout == ir::TileLayout::row_major || (mailbox && !views_.count(mailbox.get())),
+                 fixpipe_call->span_)
+          << "DN and NZ peer writes require the contiguous mailbox parent";
       CHECK_SPAN(mailbox && !non_packed_slices_.count(mailbox.get()), fixpipe_call->span_)
           << "Single-lane tpush_to_aiv requires a contiguous destination with its full physical row pitch";
     }
@@ -170,7 +178,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     const auto call = As<ir::Call>(op->value_);
     // Binding the result of a side-effecting writeback gives it UnknownType.
-    RecordSingleLaneWriteback(call);
+    RecordPeerWriteback(call);
     const auto tile_type = As<TileType>(op->var_->GetType());
     if (!tile_type) return;
     if (call) {
@@ -206,7 +214,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
     if (auto source = ir::op_predicates::GetBufferAliasSource(op->value_)) AddEdge(source, op->var_);
   }
 
-  void VisitStmt_(const EvalStmtPtr& op) override { RecordSingleLaneWriteback(As<ir::Call>(op->expr_)); }
+  void VisitStmt_(const EvalStmtPtr& op) override { RecordPeerWriteback(As<ir::Call>(op->expr_)); }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     yield_targets_.push_back(op->return_vars_);
@@ -235,9 +243,9 @@ class TileProvenanceChecker : public ir::IRVisitor {
   }
 
  private:
-  void RecordSingleLaneWriteback(const CallPtr& call) {
-    if (call && ir::IsOp(call, "tile.tpush_to_aiv_direct") && call->GetKwarg<int>("split", 0) == 0) {
-      single_lane_writebacks_.push_back(call);
+  void RecordPeerWriteback(const CallPtr& call) {
+    if (call && ir::IsOp(call, "tile.tpush_to_aiv_direct")) {
+      peer_writebacks_.push_back(call);
     }
   }
 
@@ -275,7 +283,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
   std::set<const ir::Var*> non_packed_slices_;
   std::vector<std::vector<VarPtr>> yield_targets_;
   std::vector<ir::SimtLaunchStmtPtr> launches_;
-  std::vector<CallPtr> single_lane_writebacks_;
+  std::vector<CallPtr> peer_writebacks_;
 };
 
 // Implemented by the generated kernel wrapper rather than by PTO MLIR. Keep
