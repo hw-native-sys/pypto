@@ -355,6 +355,28 @@ class Before:
             initialize(program)
 
 
+def test_tuple_join_initializes_fields_in_nested_literal_yields():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        if condition:
+            left = pl.tile.full([64], pl.FP32, 0.0)
+            merged = pl.yield_(((left, 1), left))
+        else:
+            right = pl.tile.full([64], pl.FP32, 1.0)
+            merged = pl.yield_(((right, 2), right))
+        inner = merged[0]
+        field = inner[0]
+        with pl.reg_scope():
+            loaded = pl.reg.load(field, lanes=64)
+""")
+    initialize(program)
+
+
 @pytest.mark.parametrize("alternate", [0, 64])
 @pytest.mark.parametrize("full_tail", [False, True])
 def test_tuple_join_checks_each_view_origin(alternate, full_tail):
@@ -843,7 +865,9 @@ class Before:
 
 
 @pytest.mark.parametrize("preinitialized, active", [(True, 32), (False, 64), (False, 32)])
-def test_loop_carry_uses_writeback_destination_prefix(preinitialized, active):
+@pytest.mark.parametrize("yield_destination", [False, True])
+def test_loop_carry_uses_writeback_destination_prefix(preinitialized, active, yield_destination):
+    backedge = "scratch" if yield_destination else "updated"
     scratch = (
         "pl.tile.full([64], pl.FP32, 1.0)" if preinitialized else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
     )
@@ -861,7 +885,7 @@ class Before:
                 value = pl.reg.load(carry, lanes=64)
                 mask = pl.reg.active_mask({active}, lanes=64)
                 updated = pl.reg.store(scratch, value=value, mask=mask)
-            result = pl.yield_(updated)
+            result = pl.yield_({backedge})
 """)
     if preinitialized or active == 64:
         initialize(program)
