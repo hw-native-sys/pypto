@@ -754,6 +754,12 @@ coordinator to initialize WORLD and model-parallel groups with Gloo. It uses Glo
 WORLD directly to bootstrap SHMEM, synchronize workers and
 broadcast the sampled token. Device kernels move model tensors through SHMEM.
 The validation worker rejects HCCL process group creation and device-time compilation.
+Both artifact metadata records must match the requested runtime before device setup in
+the runner. On shutdown, the worker fences the NPU before resetting graphs and closing
+the runtime. If the fence reports an error, it retries once and reports the error
+after successful cleanup. If the retry or graph reset fails, admission stops and the
+worker retains the graph and buffer owners until process exit. The probe's
+`--inject-shutdown-sync-error` flag exercises recovery on each rank after generation.
 
 The launcher disables `VLLM_ASCEND_APPLY_DSV4_PATCH` before importing vLLM for
 this backend: Ascend's native DeepSeek hybrid cache coordinator requires multiple

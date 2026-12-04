@@ -28,6 +28,8 @@ def remaining_worker_pids(workers: list[dict]) -> list[int]:
 
 
 def build_model_config(args, devices, parser) -> dict:
+    if args.inject_shutdown_sync_error and (args.backend != "pypto" or args.expect_prepare_failure):
+        parser.error("Shutdown fault injection requires successful PyPTO generation")
     config = {
         "model": str(args.model),
         "dtype": "bfloat16",
@@ -110,6 +112,7 @@ def main() -> None:
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--reuse-prompts", action="store_true")
     parser.add_argument("--expect-prepare-failure", action="store_true")
+    parser.add_argument("--inject-shutdown-sync-error", action="store_true")
     args = parser.parse_args()
     if args.expect_prepare_failure and (args.backend != "pypto" or args.runtime != "hbg"):
         parser.error("Preparation-failure validation requires the PyPTO HBG backend")
@@ -213,6 +216,10 @@ def main() -> None:
             assert all(w["captured_graphs"] == (2 if args.capture else 0) for w in workers)
             assert all(w["graph_replays"] == (steps if args.capture else 0) for w in workers)
             report["workers"] = workers
+            if args.inject_shutdown_sync_error:
+                ranks = sorted(llm.collective_rpc("validate_shutdown_sync_error"))
+                assert ranks == list(range(8))
+                report["shutdown_sync_error_verified_ranks"] = ranks
             args.output.write_text(json.dumps(report, indent=2) + "\n")
     finally:
         llm.llm_engine.engine_core.shutdown()

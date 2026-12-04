@@ -276,12 +276,14 @@ class DeepSeekPyPTOAscendWorker(NPUWorker):
             req_ids=[request_id], req_id_to_index={request_id: 0}, sampled_token_ids=[[token]]
         )
 
+    def _reset_acl_graphs(self) -> None:
+        for wrapper in self._acl_graphs.values():
+            self._reset_acl_graph(wrapper)
+        self._acl_graphs.clear()
+
     def shutdown(self) -> None:
         runner = getattr(self, "_runner", None)
         if runner is not None:
-            runner.npu.synchronize()
-            for wrapper in self._acl_graphs.values():
-                self._reset_acl_graph(wrapper)
-            self._acl_graphs.clear()
-            runner.close()
+            # Stop further forwards and make repeated worker shutdown idempotent.
             self._runner = None
+            runner.close(self._reset_acl_graphs)

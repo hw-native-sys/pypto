@@ -605,6 +605,10 @@ worker，用于 43 层 DeepSeek-V4-Flash W8A8 模型。它自行持有压缩 KV 
 和模型并行组的后端，直接使用 Gloo WORLD
 引导 SHMEM、同步各 worker 并广播采样得到的 token。设备内核通过 SHMEM 传输模型张量。
 验证 worker 会拒绝创建 HCCL 进程组，也会拒绝上卡过程中的编译。
+Runner 在初始化设备资源前检查 prefill 和 decode 两个产物的运行时是否都与请求一致。
+退出时先同步 NPU，再销毁图并关闭运行时。同步报错会重试一次，清理成功后仍向调用方
+报告原始错误。若重试或销毁图失败，worker 停止接受新任务，并将图和缓冲区保留到进程退出。
+验证脚本的 `--inject-shutdown-sync-error` 参数可在生成结束后逐 rank 验证同步错误恢复。
 
 该后端的启动入口在导入 vLLM 前关闭 `VLLM_ASCEND_APPLY_DSV4_PATCH`：
 Ascend 原生 DeepSeek 混合缓存管理器要求多个 vLLM 缓存组，而此 worker 自持

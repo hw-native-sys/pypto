@@ -15,6 +15,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pypto.language as pl
 import pytest
@@ -244,6 +245,64 @@ def test_runner_close_retires_failed_submissions_before_reporting_error(runner_c
     assert events[0] == "sync"
     if runner_class is qwen_runner.Runner:
         assert events.index("reset") < events.index("close")
+
+
+@pytest.mark.parametrize(
+    "requested,prefill,decode,phase",
+    [
+        ("hbg", "tensormap_and_ringbuffer", "tensormap_and_ringbuffer", "prefill"),
+        ("tmr", "host_build_graph", "host_build_graph", "prefill"),
+        ("hbg", "host_build_graph", "tensormap_and_ringbuffer", "decode"),
+    ],
+)
+def test_deepseek_rejects_mismatched_artifacts_before_device_setup(
+    monkeypatch, tmp_path, requested, prefill, decode, phase
+):
+    names = {f"kernel-{requested}-prefill-head": prefill, f"kernel-{requested}-decode": decode}
+    monkeypatch.setattr(
+        deepseek_runner, "load_eager_kernel", lambda path: SimpleNamespace(runtime_name=names[path.name])
+    )
+    with pytest.raises(ValueError, match=rf"{phase} artifact uses .* for requested runtime '{requested}'"):
+        deepseek_runner.Runner(
+            tmp_path, tmp_path, tmp_path, 0, 0, runtime=requested, capture=False, gloo_group=Mock()
+        )
+
+
+def test_deepseek_close_retries_fence_before_destroying_graphs():
+    runner = deepseek_runner.Runner.__new__(deepseek_runner.Runner)
+    events = Mock()
+    runner.npu, runner.state = events.npu, events.state
+    error = RuntimeError("asynchronous error")
+    runner.npu.synchronize.side_effect = [error, None]
+    with pytest.raises(RuntimeError) as raised:
+        runner.close(events.reset_graphs)
+    assert raised.value is error
+    assert [call[0] for call in events.mock_calls] == [
+        "npu.synchronize",
+        "npu.synchronize",
+        "reset_graphs",
+        "state.close",
+    ]
+
+
+@pytest.mark.parametrize("failure", ["fence", "reset"])
+def test_deepseek_close_retains_owners_when_teardown_is_unsafe(monkeypatch, failure):
+    runner = deepseek_runner.Runner.__new__(deepseek_runner.Runner)
+    runner.npu, runner.state = Mock(), Mock()
+    reset, native = Mock(), Mock()
+    monkeypatch.setattr(deepseek_runner, "_load_native", lambda: native)
+    error = RuntimeError(failure)
+    if failure == "fence":
+        runner.npu.synchronize.side_effect = [RuntimeError("first fence failed"), error]
+    else:
+        reset.side_effect = error
+    with pytest.raises(RuntimeError) as raised:
+        runner.close(reset)
+    assert raised.value is error
+    assert reset.call_count == (0 if failure == "fence" else 1)
+    native.retain_until_exit.assert_called_once_with((runner, reset))
+    runner.state.retain_shutdown_failure.assert_called_once_with(error)
+    runner.state.close.assert_not_called()
 
 
 if __name__ == "__main__":

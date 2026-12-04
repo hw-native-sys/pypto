@@ -16,6 +16,7 @@ import pypto.torch
 import torch.distributed as dist
 from pypto.jit.decorator import JITFunction
 from pypto.runtime import ChipWorker
+from pypto.runtime.kernel.context import KernelState
 from pypto.runtime.kernel_compiler import KernelCompiler
 
 from examples.models.deepseek_v4_flash.runner import Runner
@@ -63,6 +64,33 @@ class ValidationWorker(DeepSeekPyPTOAscendWorker):
         token = super()._forward(runner, tokens)
         self._forward_steps += 1
         return token
+
+    def validate_shutdown_sync_error(self) -> int:
+        runner = self._runner
+        assert runner is not None and runner.state is not None
+        synchronize = runner.npu.synchronize
+        fault = RuntimeError("injected DeepSeek shutdown synchronization error")
+        first = True
+
+        def synchronize_once_failed(*args, **kwargs):
+            nonlocal first
+            if first:
+                first = False
+                raise fault
+            return synchronize(*args, **kwargs)
+
+        with patch.object(runner.npu, "synchronize", synchronize_once_failed):
+            try:
+                self.shutdown()
+            except RuntimeError as exc:
+                if exc is not fault:
+                    raise
+            else:
+                raise AssertionError("Worker did not report the injected shutdown error")
+        assert self._runner is None and not self._acl_graphs
+        assert runner.state.state is KernelState.CLOSED
+        self.shutdown()
+        return self.rank
 
     def validation_result(self) -> dict[str, int | str]:
         assert self._runner is not None

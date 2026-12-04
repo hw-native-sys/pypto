@@ -11,6 +11,7 @@
 
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import pypto.torch
@@ -20,6 +21,7 @@ from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.param_info import _to_torch_dtype
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
+from pypto.torch.launch import _load_native
 from safetensors import safe_open
 
 from examples.distributed.gloo_shmem_utils import load_eager_kernel, run_eager_kernel
@@ -64,11 +66,13 @@ class Runner:
         self.sidecar = sidecar
         self.rank = rank
         self.local_rank = local_rank
+        runtime_names = {"hbg": "host_build_graph", "tmr": "tensormap_and_ringbuffer"}
+        if runtime not in runtime_names:
+            raise ValueError(f"Unknown DeepSeek runtime {runtime!r}; expected hbg or tmr")
         self.runtime = runtime
+        self.runtime_name = runtime_names[runtime]
         self.capture = capture
         self.gloo_group = gloo_group
-        self.device = torch.device(f"npu:{local_rank}")
-        self.npu = torch.npu
         self.position = 0
         self.state = None
         self.windows = []
@@ -77,11 +81,15 @@ class Runner:
             "prefill": load_eager_kernel(artifacts / f"kernel-{runtime}-prefill-head"),
             "decode": load_eager_kernel(artifacts / f"kernel-{runtime}-decode"),
         }
-        runtimes = {p.runtime_name for p in self.programs.values()}
-        if len(runtimes) != 1:
-            raise ValueError("All full-network entries must use the requested runtime")
-        self.runtime_name = runtimes.pop()
+        for phase, artifact in self.programs.items():
+            if artifact.runtime_name != self.runtime_name:
+                raise ValueError(
+                    f"{phase} artifact uses {artifact.runtime_name!r}, expected {self.runtime_name!r} "
+                    f"for requested runtime {runtime!r}"
+                )
         self.window_templates = {phase: communication_templates(p) for phase, p in self.programs.items()}
+        self.device = torch.device(f"npu:{local_rank}")
+        self.npu = torch.npu
         self.stream = self.npu.Stream(device=local_rank)
 
     def load(self) -> None:
@@ -247,8 +255,27 @@ class Runner:
             self.submit_forward(n_tok, prefill)
         return self.finish_step(n_tok)
 
-    def close(self) -> None:
-        self.npu.synchronize()
+    def close(self, reset_graphs: Callable[[], None] | None = None) -> None:
+        sync_error = None
+        try:
+            try:
+                self.npu.synchronize()
+            except RuntimeError as exc:
+                # A fence can report an earlier asynchronous error. Require a
+                # successful device-wide fence before destroying replayable graphs.
+                sync_error = exc
+                self.npu.synchronize()
+            if reset_graphs is not None:
+                reset_graphs()
+        except BaseException as exc:
+            # The worker process is exiting. Pin both the buffers and the graph
+            # owner across Python finalization if use or destruction is unresolved.
+            _load_native().retain_until_exit((self, reset_graphs))
+            if self.state is not None:
+                self.state.retain_shutdown_failure(exc)
+            raise
         if self.state is not None:
             # close() also retires failed submissions before closing the worker.
             self.state.close()
+        if sync_error is not None:
+            raise sync_error
