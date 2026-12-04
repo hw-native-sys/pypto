@@ -327,6 +327,10 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
   using Dest = b::BackendHandler::FixpipeDest;
   assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm) == !is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, scaled), !is_910);
+  assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kGm) == !is_910);
+  assert(!handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kMat));
+  assert(!handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kExtractMat));
   ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
                 !is_910);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), true);
@@ -334,9 +338,10 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
 
   for (DataType src : {DataType::INT32, DataType::FP32}) {
     auto mat = Tile(DataType::FP16, MemorySpace::Mat);
+    const bool supported = src == DataType::INT32 || !is_910;
     ExpectSupport(backend, Call("tile.assemble", {mat, Tile(src, MemorySpace::Acc), offsets}, scaled),
-                  src == DataType::INT32);
-    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == (src == DataType::INT32));
+                  supported);
+    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == supported);
   }
   for (DataType src : {DataType::FP16, DataType::BF16, DataType::INT32}) {
     const bool allowed = src == DataType::FP16 || (src == DataType::BF16 && !is_910);

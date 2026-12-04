@@ -510,7 +510,7 @@ whose unit flags the MAD did not set. Use a matching accumulator window, or
 keep the update partial until the whole valid rectangle is finalized.
 
 On a unit-flag-aware path, the final accumulator producer must be paired with
-`pl.store(..., st_phase=pl.STPhase.Final)`, or on A5
+a GM store or whole Acc-to-Mat move with `st_phase=pl.STPhase.Final`, or on A5
 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`. The final producer sets the unit flag
 and the final store checks and clears it; a plain store intentionally keeps the
 default `pl.STPhase.Unspecified` behavior. A check-only peer TMOV may
@@ -519,7 +519,7 @@ bind the final producer's result and store that exact value in the same
 straight-line control-flow region. A missing or mismatched pair is rejected
 before code generation because it can otherwise stall device execution.
 Before its matching store clears the flag, a final result may be
-forwarded through a plain SSA alias or read by a check-only peer writeback or a Partial GM store.
+forwarded through a plain SSA alias or read by a GM, Mat, or supported peer writeback with `st_phase=pl.STPhase.Partial`.
 Each Partial store may write another output region and leaves the flag set. This
 also prevents a view or copy from hiding an unsafe accumulator reuse. A complete pair inside a branch or loop body is supported; carrying a
 pending final result across a branch, loop, or scope boundary is rejected.

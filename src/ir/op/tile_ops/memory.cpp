@@ -717,7 +717,7 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         cache != static_cast<int>(CachePolicy::kNotAllocDrop))
       << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";
   const int st_phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
-  CHECK(st_phase == static_cast<int>(STPhase::kUnspecified) || st_phase == static_cast<int>(STPhase::kFinal))
+  CHECK(IsValidSTPhase(st_phase))
       << "The operator " << op_name
       << " requires st_phase to be STPhase.Unspecified, STPhase.Partial, or STPhase.Final, but got int "
       << st_phase;

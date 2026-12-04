@@ -1857,7 +1857,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     CHECK_SPAN(pto_target == AscendPtoTarget::kA5 && codegen.IsAICFunction(), op->span_)
         << "Direct tpush_to_aiv requires an explicit A5 AIC function";
     const auto& acc = op->args_[0];
-    codegen.RequireFixpipeWritebackShape(acc, op->span_);
+    codegen.RequireFixpipeMoveShape(acc, op->span_);
     const auto& dst = op->args_[1];
     const auto offset = As<ir::MakeTuple>(op->args_[2]);
     auto dst_code = codegen.GetExprAsCode(dst);
@@ -2014,7 +2014,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
             const auto expected = scale ? pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen)
                                         : entry.GetDeduceType()(op->args_, op->kwargs_);
             const auto acc = As<ir::TileType>(src->GetType());
-            codegen.RequireFixpipeWritebackShape(src, op->span_);
+            codegen.RequireFixpipeMoveShape(src, op->span_);
             CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
                 << "tile.move with FIXPIPE requires the deduced Mat destination";
             const auto* handler = codegen.GetBackendHandler();
