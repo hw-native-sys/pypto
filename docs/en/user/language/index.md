@@ -29,6 +29,7 @@ through that alias.
 | [Scopes and Placement](04-scopes.md) | `at` / `cluster` / `spmd` / `split_aiv` — where work runs |
 | [Compile-Time Directives](05-directives.md) | `static_print` / `static_assert`, `const` |
 | [Language Syntax](06-syntax.md) | Subscript sugar, Python operators, closure capture |
+| [RegScope User Manual](07-reg-scope.md) | A5 register programming, synchronization, and the register operation reference |
 
 ## Reading order
 

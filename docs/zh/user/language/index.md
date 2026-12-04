@@ -21,6 +21,7 @@
 | [作用域与放置](04-scopes.md) | `at` / `cluster` / `spmd` / `split_aiv` —— 代码在哪里执行 |
 | [编译期指令](05-directives.md) | `static_print` / `static_assert`、`const` |
 | [语言语法](06-syntax.md) | 下标语法糖、Python 运算符、闭包捕获 |
+| [寄存器作用域用户手册](07-reg-scope.md) | A5 寄存器编程、同步与寄存器算子参考 |
 
 ## 阅读顺序
 
