@@ -151,12 +151,19 @@ class GraphReferenceChecker : public IRVisitor {
                 "' carries calendar_hash; calendar_hash is only valid on FunctionType.Graph calls/submits.",
             op->span_);
       }
+      if (op->HasAttr(kAttrPrestageRoots)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
+            "Non-Graph dispatch in '" + caller_->name_ +
+                "' carries prestage_roots; prestage_roots is only valid on FunctionType.Graph calls/submits.",
+            op->span_);
+      }
       return;
     }
     CheckCaller(callee, op->span_);
     CheckLaunchArity(callee, op->args_.size(), op->span_);
     CheckDirections(callee, op->GetArgDirections(), op->span_);
-    CheckCalendarHash(callee, op);
+    CheckGraphHints(callee, op);
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
@@ -171,12 +178,19 @@ class GraphReferenceChecker : public IRVisitor {
                 "' carries calendar_hash; calendar_hash is only valid on FunctionType.Graph calls/submits.",
             op->span_);
       }
+      if (op->HasAttr(kAttrPrestageRoots)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
+            "Non-Graph dispatch in '" + caller_->name_ +
+                "' carries prestage_roots; prestage_roots is only valid on FunctionType.Graph calls/submits.",
+            op->span_);
+      }
       return;
     }
     CheckCaller(callee, op->span_);
     CheckLaunchArity(callee, op->args_.size(), op->span_);
     CheckDirections(callee, op->GetArgDirections(), op->span_);
-    CheckCalendarHash(callee, op);
+    CheckGraphHints(callee, op);
 
     // Graph replay expands a recorded sub-DAG, not one SPMD kernel launch.
     if (op->core_num_.has_value() || op->sync_start_) {
@@ -194,7 +208,12 @@ class GraphReferenceChecker : public IRVisitor {
 
  private:
   template <typename CallT>
-  void CheckCalendarHash(const FunctionPtr& callee, const std::shared_ptr<const CallT>& op) const {
+  void CheckGraphHints(const FunctionPtr& callee, const std::shared_ptr<const CallT>& op) const {
+    for (const auto& [key, value] : op->attrs_) {
+      if (key == kAttrPrestageRoots && std::any_cast<bool>(&value) == nullptr) {
+        Report(callee, op->span_, "has invalid prestage_roots; expected bool.");
+      }
+    }
     if (!op->HasAttr(kAttrCalendarHash)) return;
     auto expr = op->template GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
     if (!IsValidCalendarHashExpr(expr)) {

@@ -978,6 +978,9 @@ inline constexpr const char* kAttrTaskTimingSlot = "task_timing_slot";
  */
 inline constexpr const char* kAttrCalendarHash = "calendar_hash";
 
+/// Boolean, per-invocation HBG root-preparation hint on Graph scopes and dispatches.
+inline constexpr const char* kAttrPrestageRoots = "prestage_roots";
+
 [[nodiscard]] inline bool IsValidCalendarHashExpr(const ExprPtr& expr) {
   if (!expr) return false;
   auto scalar = std::dynamic_pointer_cast<const ScalarType>(expr->GetType());

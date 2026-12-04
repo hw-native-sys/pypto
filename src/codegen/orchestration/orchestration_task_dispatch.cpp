@@ -1185,6 +1185,13 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
   INTERNAL_CHECK_SPAN(callee_func != nullptr, call->span_)
       << "Internal error: function '" << callee_name << "' not found after validation.";
 
+  if (callee_func->func_type_ != FunctionType::Graph) {
+    CHECK_SPAN(!call->HasAttr(kAttrCalendarHash), call->span_)
+        << "calendar_hash is only valid on FunctionType.Graph dispatches, not '" << callee_name << "'";
+    CHECK_SPAN(!call->HasAttr(kAttrPrestageRoots), call->span_)
+        << "prestage_roots is only valid on FunctionType.Graph dispatches, not '" << callee_name << "'";
+  }
+
   if (callee_func->func_type_ == FunctionType::Spmd) {
     GenerateSpmdCallCode(call, callee_func, capture_plain_task_id);
     return;
@@ -1203,9 +1210,6 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
     GenerateGraphCallCode(call, callee_func, capture_plain_task_id);
     return;
   }
-
-  CHECK_SPAN(!call->HasAttr(kAttrCalendarHash), call->span_)
-      << "calendar_hash is only valid on FunctionType.Graph dispatches, not '" << callee_name << "'";
 
   CoreType core_type = InferFunctionCoreType(callee_func);
 
@@ -1235,6 +1239,9 @@ void OrchestrationStmtCodegen::GenerateGraphCallCode(const CallPtr& call, const 
   // `rt_submit_graph(GraphFunction, const GraphTaskArgs&)` — the boundary
   // container is its own `Arg` instantiation, sized by GRAPH_MAX_*_ARGS.
   EmitTaskParamsDecl(task_var, "GraphTaskArgs");
+  if (!require_task_completion_ && call->GetAttr<bool>(kAttrPrestageRoots, false)) {
+    EmitIndentedLine(task_var + ".set_prestage_roots(true);");
+  }
   const auto slots_it = graph_configs_.find(callee_func->name_);
   INTERNAL_CHECK_SPAN(slots_it != graph_configs_.end(), call->span_)
       << "Internal error: Graph scalar usage was not collected for '" << callee_func->name_ << "'";
