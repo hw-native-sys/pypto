@@ -140,6 +140,51 @@ def test_static_register_bounds_after_reassigning_offset(last_value):
             program(body)
 
 
+@pytest.mark.parametrize(
+    ("trips", "seed", "update", "diagnostic"),
+    [
+        (2, "0", "offset + 64", None),
+        (3, "0", "offset + 64", r"reg.load at segment = 2: .*offset 128"),
+        (3, "n", "offset + 64", None),
+        (65, "0", "offset", None),
+        (65, "0", "offset + 64", r"Cannot prove reg.load offset bounds"),
+    ],
+)
+def test_static_register_bounds_with_loop_carry(trips, seed, update, diagnostic):
+    body = f"""
+        for segment, (offset,) in pl.range({trips}, init_values=({seed},)):
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+            offset = pl.yield_({update})
+    """
+    if diagnostic is None:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=diagnostic):
+            program(body)
+
+
+@pytest.mark.parametrize(
+    ("trips", "assign_first", "diagnostic"),
+    [(2, False, None), (3, False, r"reg.load at segment = 2: .*offset 128"), (3, True, None)],
+)
+def test_static_register_bounds_with_reassigned_induction_variable(trips, assign_first, diagnostic):
+    access = (
+        "with pl.reg_scope():\n"
+        "    x = pl.reg.load(src, segment * 64, lanes=64)\n"
+        "    dst = pl.reg.store(dst, 0, x)\n"
+    )
+    assignment = "segment = n\n"
+    statements = assignment + access if assign_first else access + assignment
+    body = f"for segment in pl.range({trips}):\n" + textwrap.indent(statements, "    ")
+    if diagnostic is None:
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(ParserSyntaxError, match=diagnostic):
+            program(body)
+
+
 @pytest.mark.parametrize("middle", [64, 128])
 def test_static_register_bounds_from_plain_branch_assignment(middle):
     body = f"""
@@ -174,6 +219,30 @@ def test_large_static_register_bounds_from_plain_branch_assignment(first):
                 dst = pl.reg.store(dst, 0, x)
     """
     if first == "n":
+        passes.outline_reg_scopes()(program(body))
+    else:
+        with pytest.raises(
+            ParserSyntaxError, match=r"Cannot prove reg.load offset bounds for every iteration"
+        ):
+            program(body)
+
+
+@pytest.mark.parametrize("assignments", [("n", "segment * 0 + 128"), ("segment * 0", "n")])
+def test_large_static_register_bounds_use_last_assignment_per_branch(assignments):
+    first, last = assignments
+    body = f"""
+        for segment in pl.range(65):
+            offset = 0
+            if segment == 1:
+                offset = {first}
+                offset = {last}
+            else:
+                offset = segment * 0
+            with pl.reg_scope():
+                x = pl.reg.load(src, offset, lanes=64)
+                dst = pl.reg.store(dst, 0, x)
+    """
+    if last == "n":
         passes.outline_reg_scopes()(program(body))
     else:
         with pytest.raises(

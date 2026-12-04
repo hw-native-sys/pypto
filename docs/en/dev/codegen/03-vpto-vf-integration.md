@@ -62,15 +62,18 @@ view's element origin once at the memory instruction. For a planned local Tile,
 an index from an enclosing `pl.range` loop. Before outlining the VF, PyPTO checks
 every executed iteration of short static loops, with a budget of 64 iterations
 across a loop nest. This includes static pipeline loops and static child loops
-whose enclosing trip counts are runtime inputs. A 64-lane access at `segment * 64` fits a 128-element Tile
+whose enclosing trip counts are runtime inputs. For an enumerated loop, the
+checker starts scalar carries at `init_values` and uses the values from
+`pl.yield_` for the following iteration. It checks each access using the
+assignments that reach it. A 64-lane access at `segment * 64` fits a 128-element Tile
 for `pl.range(2)` and fails at `segment = 2` for `pl.range(3)`. In the latter
 loop, `segment * (2 - segment) * 128` fails at `segment = 1`.
 For larger iteration spaces, the verifier checks both endpoints when the offset
 is affine in one remaining loop index. For stores to RowPlusOne Tiles and reads
 from partially initialized inner dimensions, it also checks that the address
-stride preserves the position within each relevant layout period.
-It reports a compile error when it cannot
-prove a statically determined offset safe. The caller owns bounds and initialization
+stride preserves the position within each relevant layout period. Changing
+static carries beyond the iteration budget require a bounds proof, just like
+other statically determined offsets. The caller owns bounds and initialization
 for runtime-dependent offsets and trip counts.
 
 ## Two synchronization boundaries
