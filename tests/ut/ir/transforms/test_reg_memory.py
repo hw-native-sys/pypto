@@ -312,8 +312,17 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected,
 
 
 @pytest.mark.parametrize("written", [False, True])
-def test_branch_result_preserves_dynamic_write_contract(written):
+@pytest.mark.parametrize("dynamic_first", [False, True])
+def test_branch_result_preserves_dynamic_write_contract(written, dynamic_first):
     full = "pl.tile.full([128], pl.FP32, 0.0)" if written else "pl.tile.create([128], pl.FP32, pl.Mem.Vec)"
+    static_arm = f"""            full = {full}
+            selected = pl.yield_(full)"""
+    dynamic_arm = """            buffer = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                written = pl.reg.store(buffer, offset, value)
+            selected = pl.yield_(written)"""
+    then_arm, else_arm = (dynamic_arm, static_arm) if dynamic_first else (static_arm, dynamic_arm)
     program = parse_program(f"""
 import pypto.language as pl
 
@@ -322,18 +331,80 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
         if condition:
-            full = {full}
-            selected = pl.yield_(full)
+{then_arm}
         else:
-            buffer = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
-            with pl.reg_scope():
-                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-                written = pl.reg.store(buffer, offset, value)
-            selected = pl.yield_(written)
+{else_arm}
         with pl.reg_scope():
             _ = pl.reg.load(selected, 0, lanes=64)
 """)
     if written:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
+def test_vf_loop_carry_uses_backedge_written_prefix(offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.VF)
+    def read(
+        self,
+        full: pl.Tile[[128], pl.FP32, pl.Mem.Vec],
+        partial: pl.Tile[[128], pl.FP32, pl.Mem.Vec],
+        condition: pl.Scalar[pl.BOOL],
+    ):
+        with pl.reg_scope():
+            for i, (carry,) in pl.range(2, init_values=(full,)):
+                value = pl.reg.load(carry, {offset}, lanes=64)
+                if condition:
+                    next_value = pl.yield_(full)
+                else:
+                    next_value = pl.yield_(partial)
+                result = pl.yield_(next_value)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        full = pl.tile.full([128], pl.FP32, 0.0)
+        partial = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            partial = pl.reg.store(partial, value=value)
+        self.read(full, partial, condition)
+""")
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("producer", ["full", "create"])
+def test_loop_carry_can_read_initialized_backedge_producer(producer):
+    replacement = (
+        "pl.tile.full([128], pl.FP32, 1.0)"
+        if producer == "full"
+        else "pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        initial = pl.tile.full([128], pl.FP32, 0.0)
+        for i, (carry,) in pl.range(2, init_values=(initial,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, 64, lanes=64)
+            fresh = {replacement}
+            result = pl.yield_(fresh)
+""")
+    if producer == "full":
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
@@ -387,6 +458,25 @@ class Before:
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+def test_loop_carry_preserves_existing_writeback_destination_prefix():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, count: pl.Scalar[pl.INDEX]):
+        initial = pl.tile.full([64], pl.FP32, 0.0)
+        scratch = pl.tile.full([64], pl.FP32, 1.0)
+        for i, (carry,) in pl.range(count, init_values=(initial,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                updated = pl.reg.store(scratch, value=value)
+            result = pl.yield_(updated)
+""")
+    initialize(program)
 
 
 @pytest.mark.parametrize("conditional", [False, True])
@@ -466,7 +556,8 @@ class Before:
                     field = initial_pair[1]
                     with pl.reg_scope():
                         carried = pl.reg.load(field, lanes=64)
-                    replacement = self.write(selected, other)
+                    alias = selected
+                    replacement = self.write(alias, other)
                     rebound = pl.yield_(replacement)
                 final_copy = pl.yield_(rebound)
             else:
