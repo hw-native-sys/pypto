@@ -390,8 +390,9 @@ class DerivedScalarCollector : public IRVisitor {
     if (!op->HasElse() || op->return_vars_.empty()) return;
     const auto& then_values = op->then_body_->yield_values_;
     const auto& else_values = op->else_body_->yield_values_;
-    if (then_values.size() != op->return_vars_.size() || else_values.size() != op->return_vars_.size())
+    if (then_values.size() != op->return_vars_.size() || else_values.size() != op->return_vars_.size()) {
       return;
+    }
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       auto rv = AsVarLike(op->return_vars_[i]);
       if (!rv || !AsTensorTypeLike(rv->GetType())) continue;
