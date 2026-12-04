@@ -60,7 +60,7 @@ Walk each InCore-variant body. For every `tile.matmul_mx` / `tile.matmul_mx_acc`
 
 ### Conservative binding reuse
 
-`tget_scale_addr` mutates the physical scale buffer address in place (`dst_addr = src_addr >> SHIFT_MX_ADDR`). Repeating an unchanged binding after a scale consumer makes PTOAS attempt to hoist it across that consumer to the original Mat→Scale fill, which PTOAS 0.70 rejects. The pass therefore retains only the latest scale/data binding for each of the Left and Right sides within straight-line code.
+The internal binding records the scale/payload relationship for address allocation. The pass reuses the latest identical binding on each L0 side within straight-line code.
 
 SSA identity alone is insufficient because aliases may share a mutable buffer. A different pair replaces that side's state; any non-MX operation taking or producing a Left/LeftScale or Right/RightScale tile invalidates the corresponding side. Unknown calls and control-flow boundaries clear both sides. Mat loads and Acc stores do not invalidate these bindings. State tracking takes constant space and preserves the pass's linear traversal.
 
@@ -70,7 +70,7 @@ An explicit earlier `tget_scale_addr` also invalidates the state. Consequently, 
 
 For a scale tile produced directly by `tile.extract`, codegen associates its
 destination with the corresponding MX data operand before emitting `textract`.
-At level3 the scale destination for both `tmov` and `textract` is allocated at
+MX Cube programs select PyPTO addressing even when the caller requests the PTOAS planner. At level3 the scale destination for both `tmov` and `textract` is allocated at
 `payload_byte_address >> 4`. A fixed payload address folds to a constant.
 For a dynamic payload address codegen emits `arith.shrui`. Boxed L0 slices
 use the physical pointer from the live tile descriptor because their logical
@@ -92,4 +92,3 @@ view is also valid when its descriptor dominates the extraction.
 
 - Op registration / type checks: `src/ir/op/tile_ops/matmul_mx.cpp`
 - Memory-space solving for MX operands: [`InferTileMemorySpace`](22-infer_tile_memory_space.md)
-- PTOAS may reorder `tget_scale_addr` before Mat→Scale `tmov` (`PTOA5NormalizeTMovPass`)

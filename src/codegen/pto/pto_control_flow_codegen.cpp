@@ -329,6 +329,13 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           returns_via_scf[i] = true;
           continue;
         }
+        if (fs_.mx_scale_payloads.count(return_var.get())) {
+          // Both arms fill the payload-derived address. Define the result handle
+          // here, where a runtime slot address can depend on enclosing values.
+          BindVarToMlir(return_var, NewNamedTemp(return_var->name_hint_));
+          EmitAllocTileForVar(return_var, tile_type);
+          continue;
+        }
         // A tile phi handle is declared in the function head so it dominates
         // both branches and every post-if read. A dynamic valid_shape may be
         // computed only in the surrounding loop/body, however, and therefore

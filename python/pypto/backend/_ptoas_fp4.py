@@ -22,9 +22,12 @@ from pypto.pypto_core import DataType, ir
 from ._ptoas_config import get_ptoas_timeout
 from ._ptoas_locate import PTOAS_MIN_VERSION, check_ptoas_version, find_ptoas_binary
 
-_MX_OPS = frozenset(
+_MX_CUBE_OPS = frozenset(
     ir.get_op(name).name
     for name in (
+        "tensor.matmul_mx",
+        "tile.bind_scale_addr",
+        "tile.tget_scale_addr",
         "tile.matmul_mx",
         "tile.matmul_mx_acc",
         "tile.matmul_mx_bias",
@@ -66,24 +69,31 @@ _PROBE = (
 )
 
 
-def uses_native_fp4_mx(program: ir.Program) -> bool:
-    """Find MX Cube operators whose inputs use native packed FP4."""
+def uses_mx_cube(program: ir.Program, *, packed_fp4_only: bool = False) -> bool:
+    """Find MX Cube consumers before or after tensor-to-tile lowering."""
 
     class Finder(ir.IRVisitor):
         found = False
 
         def visit_call(self, op: ir.Call) -> None:
             ir_op = getattr(op, "op", None)
-            if isinstance(ir_op, ir.Op) and ir_op.name in _MX_OPS:
-                self.found |= any(
+            if isinstance(ir_op, ir.Op) and ir_op.name in _MX_CUBE_OPS:
+                self.found |= not packed_fp4_only or any(
                     isinstance(arg.type, ir.TileType) and arg.type.dtype in _PACKED_DTYPES for arg in op.args
                 )
-            super().visit_call(op)
+            if not self.found:
+                super().visit_call(op)
 
     finder = Finder()
     for func in program.functions.values():
         finder.visit_stmt(func.body)
-    return finder.found
+        if finder.found:
+            return True
+    return False
+
+
+def uses_native_fp4_mx(program: ir.Program) -> bool:
+    return uses_mx_cube(program, packed_fp4_only=True)
 
 
 def check_native_fp4_mx_support() -> None:
