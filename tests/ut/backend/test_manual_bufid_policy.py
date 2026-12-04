@@ -79,7 +79,10 @@ def test_compile_and_edited_replay_share_manual_ownership_policy(tmp_path, monke
         pto_rebuild._run_ptoas("ptoas", path, path.with_suffix(".cpp"))
         assert invocations[-1] == expected
     path.write_text(_DYNAMIC + _AUTO)
-    with pytest.raises(ValueError, match="dynamic manual"):
+    with pytest.raises(
+        ValueError,
+        match=r"dynamic manual.*sync_strategy=passes\.AutoSyncStrategy\.EVENT.*ptoas_buffer_id_sync=False",
+    ):
         pto_rebuild._run_ptoas("ptoas", path, path.with_suffix(".cpp"))
     assert len(invocations) == 4
 

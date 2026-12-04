@@ -333,6 +333,8 @@ its IDs, PyPTO omits automatic insertion. For a mixed unit, PTOAS v0.79 skips
 functions containing a static manual token and allocates IDs for their automatic
 siblings. If a manual function in that unit uses only dynamic IDs, v0.79 can
 allocate a conflicting ID. PyPTO diagnoses this combination at compile and replay.
+To use EVENT instead, recompile with `sync_strategy=passes.AutoSyncStrategy.EVENT` and leave
+`ptoas_buffer_id_sync=False` on both peers.
 The reproducer is in [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804).
 
 ## Which way the layers point
