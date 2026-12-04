@@ -141,7 +141,7 @@ def test_async_transfer_unpacks_one_submission_and_aliases_dst(
 @pl.program
 class P:
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, dst: {dst_type}[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
+    def kernel(self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.InOut[{dst_type}[[32], pl.FP32]]
     ) -> {dst_type}[[32], pl.FP32]:
         {make_session}
         out, event = {op}({submit})
@@ -150,9 +150,9 @@ class P:
 """)
     call = _find_async_call(program, op)
     assert isinstance(call.type, ir.TupleType)
-    ir.assert_structural_equal(call.type.types[0], _get_func(program, "kernel").params[0].type)
+    ir.assert_structural_equal(call.type.types[0], _get_func(program, "kernel").params[1].type)
     assert isinstance(call.type.types[1], ir.AsyncEventType)
-    assert ir.returned_param_indices(_get_func(program, "kernel"), program) == [0]
+    assert ir.returned_param_indices(_get_func(program, "kernel"), program) == [1]
     assert str(program).count(f"{op}(") == 1
     _verify_async_handles(program)
     ir.assert_structural_equal(program, pl.parse_program(str(program)))
@@ -166,7 +166,7 @@ class P:
         and isinstance(stmt.value, ir.TupleGetItemExpr)
         and stmt.value.index == 0
     ]
-    dst_type = kernel.params[0].type
+    dst_type = kernel.params[1].type
     assert isinstance(dst_type, ir.TensorType) and dst_type.memref is not None
     assert isinstance(out.type, ir.TensorType) and out.type.memref is dst_type.memref
 

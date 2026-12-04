@@ -77,7 +77,7 @@ def _program(
     dst = "BF16" if output_dtype == pl.BF16 else str(output_dtype).upper()
     signature = (
         f"a: pl.Tensor[[32, 32], pl.{src}], b: pl.Tensor[[16, 32], pl.{src}], "
-        f"out: pl.Out[pl.Tensor[[32, 16], pl.{dst}]], control_words: pl.Tensor[[1, 32], pl.UINT64]"
+        f"control_words: pl.Tensor[[1, 32], pl.UINT64], out: pl.Out[pl.Tensor[[32, 16], pl.{dst}]]"
     )
     return pl.parse_program(f"""
 from types import SimpleNamespace
@@ -308,7 +308,7 @@ def test_fixpipe_requires_matching_pop_endpoints_and_result(bare_pop):
 @pytest.mark.ptoas_compile
 def test_fixpipe_endpoint_counts(binding, tmp_path):
     """Compile balanced literal and conditioned launches; reject proven endpoint mismatches."""
-    source = ir.python_print(_program()).replace("pl.UINT64]):", "pl.UINT64], enabled: pl.Scalar[pl.BOOL]):")
+    source = ir.python_print(_program()).replace("pl.FP32]]):", "pl.FP32]], enabled: pl.Scalar[pl.BOOL]):")
     literals = isinstance(binding, str) and binding.startswith("literal_")
     partial = binding in {"literal_same", "literal_partial", "literal_shared", "literal_condition"}
     extra = ", other: pl.Scalar[pl.BOOL]" if literals or binding in {"shared", "shared_twice"} else ""
@@ -338,7 +338,7 @@ def test_fixpipe_endpoint_counts(binding, tmp_path):
         arg += (", other" if literals else ", enabled") if extra else ""
         group_source = f"\n    @pl.function(type=pl.FunctionType.Group)\n{group}\n"
         for callee in ("producer",) if binding == "wrong_group" else ("producer", "consumer"):
-            group_source += f"        self.{callee}(a, b, out, control_words, {arg})\n"
+            group_source += f"        self.{callee}(a, b, control_words, out, {arg})\n"
         source += group_source
         if binding == "shared_twice":
             source += group_source.replace("def group(", "def other_group(")
@@ -352,9 +352,9 @@ def test_fixpipe_endpoint_counts(binding, tmp_path):
         target = "group" if binding in {"literal_same", "literal_crossed"} else "wrapper"
         if target == "wrapper":
             args = (
-                "a, b, out, control_words, enabled, other"
+                "a, b, control_words, out, enabled, other"
                 if literals
-                else "enabled, a, b, out, control_words"
+                else "enabled, a, b, control_words, out"
             )
             wrapper = f"\n    @pl.function(type=pl.FunctionType.Spmd)\n{group.replace('group(', 'wrapper(')}"
             wrapper += f"\n        self.group({args})\n"
@@ -368,9 +368,9 @@ def test_fixpipe_endpoint_counts(binding, tmp_path):
                 actuals = runtime_arguments if partial and not enabled else f"{enabled}, {other}"
                 actuals = "True, alias" if prefix else actuals
                 callee = "second_wrapper" if fan_in and not enabled else target
-                source += f"        {prefix}self.{callee}(a, b, {out}, control_words, {actuals})\n"
+                source += f"        {prefix}self.{callee}(a, b, control_words, {out}, {actuals})\n"
         else:
-            source += f"        self.wrapper({binding}, a, b, out, control_words)\n"
+            source += f"        self.wrapper({binding}, a, b, control_words, out)\n"
     program = pl.parse_program(source)
     if binding is True or literal_member or binding in {"literal_same", "literal_condition"}:
         _assemble(_generate(program)[1], tmp_path)

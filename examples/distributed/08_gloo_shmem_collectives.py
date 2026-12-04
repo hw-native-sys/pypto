@@ -87,7 +87,7 @@ def tput_step(
     src = pl.store(local, [0, 0], src)
     peer = (my_rank + 1) % nranks
     pld.tensor.put(dst, peer=peer, src=src, atomic=pld.AtomicType.None_)
-    return dst
+    return src, dst
 
 
 @pl.jit
@@ -95,9 +95,8 @@ def tput_chip(
     x: pl.Tensor[[1, SIZE], pl.FP16],
     src: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP16]],
     dst: pl.Out[pld.DistributedTensor[[1, SIZE], pl.FP16]],
-):
-    dst = tput_step(x, src, dst)
-    return dst
+) -> None:
+    src, dst = tput_step(x, src, dst)
 
 
 @pl.jit.incore

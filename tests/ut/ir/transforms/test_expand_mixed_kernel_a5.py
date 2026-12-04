@@ -1709,8 +1709,10 @@ class TestPassthrough:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(destination, x, [0])
 
         Inferred = passes.infer_tile_memory_space()(Before)
         After = passes.expand_mixed_kernel()(Inferred)
@@ -6656,7 +6658,7 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
             b: pl.Tensor[[32, 32], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
             out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-        ) -> pl.Tensor[[32, 32], pl.FP32]:
+        ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
             lhs_mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
             rhs_mat = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
@@ -6666,7 +6668,7 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
             value = pl.load(scratch, offset, shape, valid_shape=valid)
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
-            return out
+            return scratch, out
 
     @pl.program
     class Expected:
@@ -6677,7 +6679,7 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
             b: pl.Tensor[[32, 32], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
             out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-        ) -> pl.Tensor[[32, 32], pl.FP32]:
+        ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
             lhs_mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
             rhs_mat = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
@@ -6698,7 +6700,7 @@ def test_direct_c2v_padded_tail(offset, shape, valid):
             value = pl.set_validshape(copied, valid_rows, valid_cols)
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
-            return out
+            return scratch, out
 
     after = _expand_raw(Before)
     ir.assert_structural_equal(after, _expand_raw(Expected), enable_auto_mapping=True)
@@ -6756,7 +6758,7 @@ def test_direct_c2v_column_copy():
             b: pl.Tensor[[32, 32], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
             out: pl.Out[pl.Tensor[[32, 1], pl.FP32]],
-        ) -> pl.Tensor[[32, 1], pl.FP32]:
+        ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 1], pl.FP32]]:
             lhs_mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
             rhs_mat = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
@@ -6766,7 +6768,7 @@ def test_direct_c2v_column_copy():
             value = pl.load(scratch, [0, 7], [32, 1])
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
-            return out
+            return scratch, out
 
     @pl.program
     class Expected:
@@ -6777,7 +6779,7 @@ def test_direct_c2v_column_copy():
             b: pl.Tensor[[32, 32], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[32, 32], pl.FP32]],
             out: pl.Out[pl.Tensor[[32, 1], pl.FP32]],
-        ) -> pl.Tensor[[32, 1], pl.FP32]:
+        ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 1], pl.FP32]]:
             lhs_mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, target_memory=pl.Mem.Left)
             rhs_mat = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
@@ -6801,7 +6803,7 @@ def test_direct_c2v_column_copy():
             )
             result = pl.add(value, 1.0)
             out = pl.store(result, [0, 0], out)
-            return out
+            return scratch, out
 
     ir.assert_structural_equal(_expand_raw(Before), _expand_raw(Expected), enable_auto_mapping=True)
 

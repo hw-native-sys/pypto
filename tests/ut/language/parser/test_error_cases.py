@@ -103,8 +103,8 @@ class TestErrorCases:
         with pytest.raises(ParserTypeError):
 
             @pl.function
-            def invalid_type(x: pl.Tensor) -> pl.Tensor[[64], pl.FP32]:  # type: ignore
-                return x
+            def invalid_type(x: pl.Tensor):  # type: ignore
+                pass
 
     def test_iter_arg_init_values_mismatch(self):
         """Test error when iter_args don't match init_values count."""
@@ -219,13 +219,12 @@ class TestSSAValidation:
         # Note: This test demonstrates the expected behavior
         # The current implementation tracks yields, so this should work correctly
         @pl.function
-        def scope_test(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
-            init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-
+        def scope_test(init: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
             for i, (acc,) in pl.range(5, init_values=(init,)):
                 temp: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
                 # temp is yielded, so it's accessible as 'result'
-                result = pl.yield_(temp)
+                updated = pl.assemble(acc, temp, [0])
+                result = pl.yield_(updated)
 
             # Can return result because it was yielded from loop
             return result
@@ -249,7 +248,7 @@ class TestEdgeCases:
         """Test function with minimal body (just return)."""
 
         @pl.function
-        def minimal(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def minimal(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
             return x
 
         # A bare `return x` body is a single ReturnStmt handing back the parameter
@@ -263,9 +262,9 @@ class TestEdgeCases:
         """Test tensor with single dimension."""
 
         @pl.function
-        def single_dim(x: pl.Tensor[[128], pl.FP32]) -> pl.Tensor[[128], pl.FP32]:
-            result: pl.Tensor[[128], pl.FP32] = pl.mul(x, 2.0)
-            return result
+        def single_dim(x: pl.Tensor[[128], pl.FP32]):
+            _result: pl.Tensor[[128], pl.FP32] = pl.mul(x, 2.0)
+            return  # noqa: PLR1711 - assert the explicit IR terminator below
 
         assert _shape_of(single_dim.params[0]) == [128]
         assert _stmt_kinds(single_dim.body) == [pypto.ir.AssignStmt, pypto.ir.ReturnStmt]
@@ -276,8 +275,8 @@ class TestEdgeCases:
         @pl.function
         def three_dim(
             x: pl.Tensor[[64, 128, 256], pl.FP32],
-        ) -> pl.Tensor[[64, 128, 256], pl.FP32]:
-            return x
+        ):
+            return
 
         assert _shape_of(three_dim.params[0]) == [64, 128, 256]
         assert _stmt_kinds(three_dim.body) == [pypto.ir.ReturnStmt]
@@ -286,11 +285,9 @@ class TestEdgeCases:
         """Test loop that executes only once."""
 
         @pl.function
-        def one_iteration(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def one_iteration(x: pl.Tensor[[64], pl.FP32]):
             for i, (acc,) in pl.range(1, init_values=(x,)):
-                result = pl.yield_(acc)
-
-            return result
+                _result = pl.yield_(acc)
 
         # pl.range(1) means start=0, stop=1, step=1 — a single iteration
         for_stmt = _find_for_stmt(one_iteration)
@@ -302,12 +299,10 @@ class TestEdgeCases:
         """Test loop with start, stop, and step parameters."""
 
         @pl.function
-        def custom_range(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def custom_range(x: pl.Tensor[[64], pl.FP32]):
             for i, (acc,) in pl.range(2, 10, 2, init_values=(x,)):
                 new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
-                result = pl.yield_(new_acc)
-
-            return result
+                _result = pl.yield_(new_acc)
 
         # pl.range(2, 10, 2) must keep all three bounds distinct
         for_stmt = _find_for_stmt(custom_range)
@@ -319,7 +314,7 @@ class TestEdgeCases:
         """Test function with many local variables."""
 
         @pl.function
-        def many_vars(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def many_vars(x: pl.Tensor[[64], pl.FP32]):
             v1: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
             v2: pl.Tensor[[64], pl.FP32] = pl.add(v1, 2.0)
             v3: pl.Tensor[[64], pl.FP32] = pl.add(v2, 3.0)
@@ -329,8 +324,8 @@ class TestEdgeCases:
             v7: pl.Tensor[[64], pl.FP32] = pl.add(v6, 7.0)
             v8: pl.Tensor[[64], pl.FP32] = pl.add(v7, 8.0)
             v9: pl.Tensor[[64], pl.FP32] = pl.add(v8, 9.0)
-            v10: pl.Tensor[[64], pl.FP32] = pl.add(v9, 10.0)
-            return v10
+            _v10: pl.Tensor[[64], pl.FP32] = pl.add(v9, 10.0)
+            return  # noqa: PLR1711 - assert the explicit IR terminator below
 
         # All ten bindings survive as distinct statements — none collapsed or dropped
         assert _stmt_kinds(many_vars.body) == [pypto.ir.AssignStmt] * 10 + [pypto.ir.ReturnStmt]
@@ -343,8 +338,8 @@ class TestEdgeCases:
             a: pl.Tensor[[64], pl.FP32],
             b: pl.Tensor[[128], pl.FP32],
             c: pl.Tensor[[256], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            return a
+        ):
+            return
 
         assert isinstance(diff_shapes, pypto.ir.Function)
         assert len(diff_shapes.params) == 3
@@ -375,7 +370,7 @@ class TestAnnotationConsistency:
         """Correct annotation passes (regression test)."""
 
         @pl.function
-        def correct(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def correct(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
             x_tile: pl.Tile[[64], pl.FP32] = pl.tile.load(x, [0], [64])
             result: pl.Tensor[[64], pl.FP32] = pl.tile.store(x_tile, [0], output_tensor=x)
             return result
@@ -400,8 +395,8 @@ class TestScalarTypeErrors:
         with pytest.raises(pl.parser.ParserError):
 
             @pl.function
-            def bad_scalar(x: pl.Scalar) -> pl.Scalar:  # Missing [dtype]
-                return x
+            def bad_scalar(x: pl.Scalar):  # Missing [dtype]
+                pass
 
 
 class TestConditionMustBeBool:
@@ -433,12 +428,11 @@ class TestConditionMustBeBool:
         """Test that `if True:` is accepted."""
 
         @pl.function
-        def ok_if(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def ok_if(x: pl.Tensor[[64], pl.FP32]):
             if True:
-                result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
+                _result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
             else:
-                result: pl.Tensor[[64], pl.FP32] = x
-            return result
+                _result: pl.Tensor[[64], pl.FP32] = x
 
         # `True` is accepted and preserved as a BOOL constant condition
         if_stmt = _find_if_stmt(ok_if.body)
@@ -450,7 +444,7 @@ class TestConditionMustBeBool:
         """Test that comparison condition (BOOL-typed) is accepted."""
 
         @pl.function
-        def ok_cmp(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def ok_cmp(x: pl.Tensor[[64], pl.FP32]):
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             for i, (acc,) in pl.range(5, init_values=(init,)):
                 if i > 0:
@@ -458,8 +452,7 @@ class TestConditionMustBeBool:
                     val: pl.Tensor[[64], pl.FP32] = pl.yield_(new_val)
                 else:
                     val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
-                result = pl.yield_(val)
-            return result
+                _result = pl.yield_(val)
 
         # `i > 0` is BOOL-typed and reaches the IR as a Gt comparison
         for_stmt = _find_for_stmt(ok_cmp)
@@ -531,8 +524,8 @@ class TestSourceLocationPreservation:
         with pytest.raises(ParserTypeError) as excinfo:
 
             @pl.function
-            def bad(x: ([64, 128], pl.FP32)) -> pl.Tensor[[64], pl.FP32]:  # type: ignore
-                return x  # type: ignore
+            def bad(x: ([64, 128], pl.FP32)):  # type: ignore
+                pass  # type: ignore
 
         self._assert_span_populated(excinfo.value)
 
@@ -541,8 +534,8 @@ class TestSourceLocationPreservation:
         with pytest.raises(ParserTypeError) as excinfo:
 
             @pl.function
-            def bad(x: pl.Tensor) -> pl.Tensor[[64], pl.FP32]:  # type: ignore
-                return x
+            def bad(x: pl.Tensor):  # type: ignore
+                pass
 
         self._assert_span_populated(excinfo.value)
 
@@ -557,8 +550,8 @@ class TestSourceLocationPreservation:
             @pl.function
             def bad(  # type: ignore
                 x: tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                return x  # type: ignore
+            ):
+                pass  # type: ignore
 
         self._assert_span_populated(excinfo.value)
 
@@ -568,8 +561,8 @@ class TestSourceLocationPreservation:
         with pytest.raises(ParserTypeError) as excinfo:
 
             @pl.function
-            def bad(x: ([64, 128], pl.FP32)) -> pl.Tensor[[64], pl.FP32]:  # type: ignore
-                return x  # type: ignore
+            def bad(x: ([64, 128], pl.FP32)):  # type: ignore
+                pass  # type: ignore
 
         err = excinfo.value
         # `@pl.function` attaches source_lines via its except handler before

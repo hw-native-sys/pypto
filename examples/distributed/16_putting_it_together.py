@@ -69,15 +69,15 @@ def build_compose(nr: int):
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
             w_in: pl.Tensor[[1, SIZE], pl.FP32],
-            allred: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
-            gathered: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
             w_data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             ar_data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             ag_data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             sig_bcast: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             sig_ar: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             sig_ag: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, nr * SIZE], pl.FP32]:
+            allred: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+            gathered: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
+        ):
             """Chip kernel: broadcast weights, allreduce, allgather, scale locally."""
             ctx = pld.get_comm_ctx(w_data)
             my_rank = pld.rank(ctx)
@@ -109,34 +109,33 @@ def build_compose(nr: int):
                 chunk = pl.load(ag_data, [src, 0], [1, SIZE])
                 chunk = pl.mul(chunk, w)
                 gathered = pl.store(chunk, [0, src * SIZE], gathered)
-            return gathered
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def per_rank(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
             w_in: pl.Tensor[[1, SIZE], pl.FP32],
-            allred: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
-            gathered: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
             w_data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             ar_data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             ag_data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             sig_bcast: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             sig_ar: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             sig_ag: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, nr * SIZE], pl.FP32]:
+            allred: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+            gathered: pl.Out[pl.Tensor[[1, nr * SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: one incore call, on this device."""
-            return self.compose_step(
+            self.compose_step(
                 x,
                 w_in,
-                allred,
-                gathered,
                 w_data,
                 ar_data,
                 ag_data,
                 sig_bcast,
                 sig_ar,
                 sig_ag,
+                allred,
+                gathered,
             )
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -146,7 +145,7 @@ def build_compose(nr: int):
             weights: pl.Tensor[[1, SIZE], pl.FP32],
             allred_out: pl.Out[pl.Tensor[[nr, 1, SIZE], pl.FP32]],
             gathered_out: pl.Out[pl.Tensor[[nr, 1, nr * SIZE], pl.FP32]],
-        ) -> pl.Tensor[[nr, 1, nr * SIZE], pl.FP32]:
+        ):
             """Host orchestrator: one shared set of windows, one dispatch per rank."""
             w_buf = pld.alloc_window_buffer([1, SIZE], dtype=pl.FP32)
             ar_buf = pld.alloc_window_buffer([1, SIZE], dtype=pl.FP32)
@@ -165,17 +164,16 @@ def build_compose(nr: int):
                 self.per_rank(
                     inputs[r],
                     weights,
-                    allred_out[r],
-                    gathered_out[r],
                     w_data,
                     ar_data,
                     ag_data,
                     sig_bcast,
                     sig_ar,
                     sig_ag,
+                    allred_out[r],
+                    gathered_out[r],
                     device=r,
                 )
-            return gathered_out
 
     return PuttingItTogether
 

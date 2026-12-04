@@ -107,10 +107,10 @@ def build_indexed_program(nr: int, capacity: int, width: int, cores: int, payloa
         signal: pl.InOut[pld.DistributedTensor[[nr, cores], pl.INT32]],
         out: pl.Out[pl.Tensor[[total, width], dtype]],
         rc: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, width], dtype], pl.Tensor[[nr, 1], pl.INT32]]:
+    ) -> None:
         recv: pl.Tensor[[nr, 1], pl.INT32] = pl.create_tensor([nr, 1], dtype=pl.INT32)
         target = pld.tensor.indexed_all_to_all_v(x, target, signal, counts, recv, index, core_num=cores)
-        return consume_step(target, recv, out, rc)
+        consume_step(target, recv, out, rc)
 
     @pl.jit.host
     def main(

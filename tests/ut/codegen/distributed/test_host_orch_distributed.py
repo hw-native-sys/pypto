@@ -104,7 +104,7 @@ def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self, out: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+        def host_orch(self, out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]) -> pl.Tensor[[8, 32], pl.FP32]:
             tmp = pl.create_tensor([4, 16], dtype=pl.FP32)
             out = pl.assemble(out, tmp, [3, 7])
             return out
@@ -125,7 +125,7 @@ def test_host_orch_tensor_assemble_right_aligns_lower_rank_source():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self, out: pl.Tensor[[2, 8, 32], pl.FP32]) -> pl.Tensor[[2, 8, 32], pl.FP32]:
+        def host_orch(self, out: pl.Out[pl.Tensor[[2, 8, 32], pl.FP32]]) -> pl.Tensor[[2, 8, 32], pl.FP32]:
             tmp = pl.create_tensor([4, 16], dtype=pl.FP32)
             out = pl.assemble(out, tmp, [1, 3, 7])
             return out
@@ -144,7 +144,7 @@ def test_host_orch_tensor_assemble_uses_source_valid_shape():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self, out: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+        def host_orch(self, out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]) -> pl.Tensor[[8, 32], pl.FP32]:
             tmp = pl.create_tensor([4, 16], dtype=pl.FP32)
             narrowed = pl.slice(tmp, [4, 16], [0, 0], valid_shape=[3, 9])
             out = pl.assemble(out, narrowed, [2, 5])
@@ -164,7 +164,7 @@ def test_host_orch_atomic_tensor_assemble_is_rejected():
     @pl.program
     class Prog:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self, out: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+        def host_orch(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
             tmp = pl.create_tensor([8], dtype=pl.FP32)
             out = pl.assemble(out, tmp, [0], atomic=pl.AtomicType.Add)
             return out
@@ -199,8 +199,8 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
         def chip_orch(
             self,
             inp: pl.Tensor[[SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
             data: pld.DistributedTensor[[SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
         ) -> pl.Tensor[[SIZE], pl.FP32]:
             return out
 
@@ -218,7 +218,7 @@ def test_dist_tensor_formal_emits_continuous_tensor_make():
                 # this hoisting is done by FlattenCallExpr).
                 inp_r = inputs[r]
                 out_r = outputs[r]
-                self.chip_orch(inp_r, out_r, data, device=r)
+                self.chip_orch(inp_r, data, out_r, device=r)
             return outputs
 
     code = _lower(Prog)
@@ -274,8 +274,8 @@ def test_symbolic_window_slot_emits_capacity_guard():
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
-            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
             data: pld.DistributedTensor[[SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
         ) -> pl.Tensor[[SIZE], pl.FP32]:
             return out
 
@@ -288,7 +288,7 @@ def test_symbolic_window_slot_emits_capacity_guard():
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
                 out_r = outputs[r]
-                self.chip_orch(out_r, data, device=r)
+                self.chip_orch(data, out_r, device=r)
             return outputs
 
     code = _lower(Prog)
@@ -323,8 +323,8 @@ def test_symbolic_window_guard_is_emitted_once_for_multiple_dispatches():
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
-            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
             data: pld.DistributedTensor[[SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
         ) -> pl.Tensor[[SIZE], pl.FP32]:
             return out
 
@@ -337,8 +337,8 @@ def test_symbolic_window_guard_is_emitted_once_for_multiple_dispatches():
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             out0 = outputs[0]
             out1 = outputs[1]
-            self.chip_orch(out0, data, device=0)
-            self.chip_orch(out1, data, device=1)
+            self.chip_orch(data, out0, device=0)
+            self.chip_orch(data, out1, device=1)
             return outputs
 
     code = _lower(Prog)
@@ -357,18 +357,18 @@ def test_two_dist_tensor_formals_emit_two_explicit_ctx_scalars():
             self,
             data: pld.DistributedTensor[[SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1], pl.INT32],
-        ) -> pl.Tensor[[1], pl.INT32]:
-            return signal  # type: ignore[return-value]
+        ):
+            pass  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[1], pl.INT32]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[1], pl.INT32]]) -> pl.Tensor[[1], pl.INT32]:
             data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
             signal_buf = pld.alloc_window_buffer(pl.INT32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             signal = pld.window(signal_buf, [1], dtype=pl.INT32)
             for r in pl.range(pld.world_size()):
                 self.chip_orch(data, signal, device=r)
-            return signal  # type: ignore[return-value]
+            return pl.assemble(destination, signal, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
 
@@ -394,20 +394,20 @@ def test_wrapper_forwards_explicit_comm_ctx_param_as_scalar_name():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_inner(self, data: pld.DistributedTensor[[SIZE], pl.FP32]) -> pl.Tensor[[SIZE], pl.FP32]:
-            return data  # type: ignore[return-value]
+        def chip_inner(self, data: pld.DistributedTensor[[SIZE], pl.FP32]):
+            pass  # type: ignore[return-value]
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_wrapper(self, data: pld.DistributedTensor[[SIZE], pl.FP32]) -> pl.Tensor[[SIZE], pl.FP32]:
-            return self.chip_inner(data)  # type: ignore[return-value]
+        def chip_wrapper(self, data: pld.DistributedTensor[[SIZE], pl.FP32]):
+            self.chip_inner(data)  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[SIZE], pl.FP32]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[SIZE], pl.FP32]]) -> pl.Tensor[[SIZE], pl.FP32]:
             data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
                 self.chip_wrapper(data, device=r)
-            return data  # type: ignore[return-value]
+            return pl.assemble(destination, data, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
 
@@ -430,8 +430,8 @@ def test_const_device_kwarg_renders_literal_worker():
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
-            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
             data: pld.DistributedTensor[[SIZE], pl.FP32],
+            out: pl.Out[pl.Tensor[[SIZE], pl.FP32]],
         ) -> pl.Tensor[[SIZE], pl.FP32]:
             return out
 
@@ -439,7 +439,7 @@ def test_const_device_kwarg_renders_literal_worker():
         def host_orch(self, out: pl.Out[pl.Tensor[[SIZE], pl.FP32]]) -> pl.Tensor[[SIZE], pl.FP32]:
             data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
-            result: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(out, data, device=0)
+            result: pl.Tensor[[SIZE], pl.FP32] = self.chip_orch(data, out, device=0)
             return result
 
     code = _lower(Prog)
@@ -458,16 +458,16 @@ def test_comm_group_program_emits_domain_provider_with_block():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_orch(self, data: pld.DistributedTensor[[SIZE], pl.FP32]) -> pl.Tensor[[SIZE], pl.FP32]:
-            return data  # type: ignore[return-value]
+        def chip_orch(self, data: pld.DistributedTensor[[SIZE], pl.FP32]):
+            pass  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[SIZE], pl.FP32]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[SIZE], pl.FP32]]) -> pl.Tensor[[SIZE], pl.FP32]:
             data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
             for r in pl.range(pld.world_size()):
                 self.chip_orch(data, device=r)
-            return data  # type: ignore[return-value]
+            return pl.assemble(destination, data, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
     # The with-block opens with the literal spec list and binds the handle.
@@ -510,12 +510,12 @@ def test_comm_buffer_specs_align_each_physical_allocation():
             return data  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[17], pl.FP16]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[17], pl.FP16]]) -> pl.Tensor[[17], pl.FP16]:
             data_buf = pld.alloc_window_buffer(17 * pl.FP16.get_byte())
             signal_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
             data = pld.window(data_buf, [17], dtype=pl.FP16)
             signal = pld.window(signal_buf, [2], dtype=pl.INT32)
-            return self.chip_orch(data, signal, device=0)
+            return pl.assemble(destination, self.chip_orch(data, signal, device=0), [0])
 
     code = _lower(Prog)
     data_logical = r"\(17 \* 2\)"
@@ -712,18 +712,18 @@ def test_world_size_lowers_to_kwarg_in_expression_context():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_orch(self, signal: pld.DistributedTensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-            return signal  # type: ignore[return-value]
+        def chip_orch(self, signal: pld.DistributedTensor[[1], pl.INT32]):
+            pass  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[1], pl.INT32]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[1], pl.INT32]]) -> pl.Tensor[[1], pl.INT32]:
             # alloc size threading pld.world_size() — exercises the alloc-arg path.
             buf = pld.alloc_window_buffer(pld.world_size() * pl.INT32.get_byte())
             signal = pld.window(buf, [1], dtype=pl.INT32)
             # loop bound — exercises the for-stop path.
             for r in pl.range(pld.world_size()):
                 self.chip_orch(signal, device=r)
-            return signal  # type: ignore[return-value]
+            return pl.assemble(destination, signal, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
     # The literal ``pld.system.world_size()`` call must NOT survive into the
@@ -753,17 +753,17 @@ def test_hoisted_world_size_temp_in_alloc_size_lowers_to_kwarg():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_orch(self, signal: pld.DistributedTensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-            return signal  # type: ignore[return-value]
+        def chip_orch(self, signal: pld.DistributedTensor[[1], pl.INT32]):
+            pass  # type: ignore[return-value]
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self) -> pl.Tensor[[1], pl.INT32]:
+        def host_orch(self, destination: pl.Out[pl.Tensor[[1], pl.INT32]]) -> pl.Tensor[[1], pl.INT32]:
             n = pld.world_size()
             buf = pld.alloc_window_buffer(n * pl.INT32.get_byte())
             signal = pld.window(buf, [1], dtype=pl.INT32)
             for r in pl.range(n):
                 self.chip_orch(signal, device=r)
-            return signal  # type: ignore[return-value]
+            return pl.assemble(destination, signal, [0])  # type: ignore[return-value]
 
     code = _lower(Prog)
     assert re.search(r"window_size=\(.*\bworld_size\b.*\),", code), code
@@ -2325,16 +2325,13 @@ def test_if_cross_branch_phi_yields_tensors() -> None:
             return self.identity(x)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(
-            self, x: pl.Tensor[[SIZE, SIZE], pl.FP32], zero: pl.Tensor[[SIZE, SIZE], pl.FP32]
-        ) -> pl.Scalar[pl.INT32]:
+        def host_orch(self, x: pl.Tensor[[SIZE, SIZE], pl.FP32], zero: pl.Tensor[[SIZE, SIZE], pl.FP32]):
             for r in pl.range(P):
                 if r == 0:
                     boundary = zero
                 else:
                     boundary = self.chip_run(x)
                 self.chip_run(boundary)
-            return 0  # pyright: ignore[reportReturnType]
 
     code = _lower(Prog, convert_to_ssa=True)
 
@@ -2385,15 +2382,14 @@ def test_host_window_without_urma_uses_domain_context():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, x: pld.DistributedTensor[[64], pl.FP32]) -> pld.DistributedTensor[[64], pl.FP32]:
-            return x
+        def chip(self, x: pld.DistributedTensor[[64], pl.FP32]):
+            pass
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host(self) -> pld.DistributedTensor[[64], pl.FP32]:
+        def host(self):
             buf = pld.alloc_window_buffer(256, memory_source="host")
             table = pld.window(buf, [64], dtype=pl.FP32)
             self.chip(table, device=0)
-            return table
 
     code = _lower(Prog)
     compile(code, "host_domain.py", "exec")
@@ -2413,15 +2409,14 @@ def test_host_window_initializer_is_only_a_runtime_binding(key, monkeypatch):
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, x: pld.DistributedTensor[[17], pl.FP32]) -> pld.DistributedTensor[[17], pl.FP32]:
-            return x
+        def chip(self, x: pld.DistributedTensor[[17], pl.FP32]):
+            pass
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host(self) -> pld.DistributedTensor[[17], pl.FP32]:
+        def host(self):
             buf = pld.alloc_window_buffer(68, memory_source="host", init=key)
             table = pld.window(buf, [17], dtype=pl.FP32)
             self.chip(table, device=0)
-            return table
 
     code = _lower(Prog)
     compile(code, "host_init.py", "exec")
@@ -2553,17 +2548,16 @@ def test_l2_collective_allows_host_peer_access_after_builtin_lowering(indexed, h
         def chip(
             self,
             inp: pld.DistributedTensor[[8, 64], pl.FP32],
+            counts: pld.DistributedTensor[[2, 1], pl.INT32],
+            index: pl.Tensor[[2, 4], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-            counts: pld.DistributedTensor[[2, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-            index: pl.Tensor[[2, 4], pl.INT32],
-        ) -> pld.DistributedTensor[[8, 64], pl.FP32]:
+        ):
             if indexed:
-                result = pld.tensor.indexed_all_to_all_v(inp, target, signal, counts, recv, index, core_num=1)
+                pld.tensor.indexed_all_to_all_v(inp, target, signal, counts, recv, index, core_num=1)
             else:
-                result = pld.tensor.all_to_all_v(inp, target, signal, counts, recv, core_num=1)
-            return result
+                pld.tensor.all_to_all_v(inp, target, signal, counts, recv, core_num=1)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host(self, index: pl.Tensor[[2, 4], pl.INT32]):
@@ -2578,7 +2572,7 @@ def test_l2_collective_allows_host_peer_access_after_builtin_lowering(indexed, h
                 signal = pld.window(signal_buf, [2, 1], dtype=pl.INT32)
                 counts = pld.window(counts_buf, [2, 1], dtype=pl.INT32)
                 recv = pld.window(recv_buf, [2, 1], dtype=pl.INT32)
-                self.chip(inp, target, signal, counts, recv, index, device=rank)
+                self.chip(inp, counts, index, target, signal, recv, device=rank)
 
     # Fold the captured variant selector, then reproduce the production ordering:
     # L2 collectives become builtins before domains and context are materialized.
@@ -2757,16 +2751,20 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
             dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]],
             external_dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]],
-        ) -> pld.DistributedTensor[[32], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[32], pl.FP32],
+            pld.DistributedTensor[[32], pl.FP32],
+            pld.DistributedTensor[[1], pl.INT32],
+        ]:
             ctx = pld.get_comm_ctx(src)
             peer = 1 - pld.rank(ctx)
             session = pld.system.make_session(ctx)
-            _after, event = pld.tile.get_async(dst, peer, src, session)
+            after, event = pld.tile.get_async(dst, peer, src, session)
             pld.system.defer_wait_event(event)
-            after, external_event = pld.tile.get_async(external_dst, peer, src, session)
+            external, external_event = pld.tile.get_async(external_dst, peer, src, session)
             pld.system.defer_wait_event(external_event)
             pld.system.notify(signal, peer=peer, offsets=[0], value=1, op=pld.NotifyOp.Set)
-            return after
+            return after, external, signal
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip(
@@ -2775,7 +2773,11 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
             dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]],
             external_dst: pl.InOut[pld.DistributedTensor[[32], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[1], pl.INT32]],
-        ) -> pld.DistributedTensor[[32], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[32], pl.FP32],
+            pld.DistributedTensor[[32], pl.FP32],
+            pld.DistributedTensor[[1], pl.INT32],
+        ]:
             return self.fetch(src, dst, external_dst, signal)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -2787,7 +2789,7 @@ def test_scatter_get_requires_urma_only_on_source(tmp_path):
                 src = pld.window(src_buf, [32], dtype=pl.FP32)
                 dst = pld.window(dst_buf, [32], dtype=pl.FP32)
                 signal = pld.window(sig_buf, [1], dtype=pl.INT32)
-                external_dst = self.chip(src, dst, external_dst, signal, worker=rank)
+                _dst, external_dst, _signal = self.chip(src, dst, external_dst, signal, worker=rank)
 
     result = ir.compile(P, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
     code = (result.output_dir / "orchestration" / "host_orch.py").read_text()
@@ -2818,8 +2820,8 @@ def test_external_window_session_without_transfer(tmp_path, local_scratch, mixed
         def kernel(
             self,
             src: pld.DistributedTensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             window: pld.DistributedTensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             ctx = pld.get_comm_ctx(window)
             _session = pld.system.make_session(ctx)
@@ -2833,17 +2835,17 @@ def test_external_window_session_without_transfer(tmp_path, local_scratch, mixed
         def chip(
             self,
             src: pld.DistributedTensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             window: pld.DistributedTensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
-            return self.kernel(src, out, window)
+            return self.kernel(src, window, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host(
             self,
             window: pld.DistributedTensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[2, 1, 64], pl.FP32]],
             other: pld.DistributedTensor[[1, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 1, 64], pl.FP32]],
         ):
             if local_scratch:
                 buf = pld.alloc_window_buffer(256)
@@ -2851,7 +2853,7 @@ def test_external_window_session_without_transfer(tmp_path, local_scratch, mixed
             else:
                 src = other
             for rank in pl.range(2):
-                self.chip(src, out[rank], window, worker=rank)
+                self.chip(src, window, out[rank], worker=rank)
 
     if mixed_engines:
         # The domain pass must reject this before codegen inspects the HOST entry.
@@ -2869,7 +2871,7 @@ def test_external_window_session_without_transfer(tmp_path, local_scratch, mixed
         entry = next(line for line in host.splitlines() if line.startswith("_PYPTO_WINDOW_REQUIREMENTS = "))
         requirements = ast.literal_eval(entry.split(" = ", 1)[1])
         assert requirements[0] == (False, (0, 1), "urma")
-        assert requirements[2][2] is None
+        assert requirements[1][2] is None
 
 
 @pytest.mark.parametrize("async_op", ["get", "put"])

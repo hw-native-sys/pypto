@@ -97,14 +97,13 @@ def test_graph_fresh_result_does_not_alias_input_view():
     @pl.program
     class Before:
         @pl.function
-        def main(self, buffer: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+        def main(self, buffer: pl.Tensor[[16, 128], pl.FP32]):
             with pl.graph("layer"):
                 view = pl.reshape(buffer, [32, 64])
                 fresh = pl.add(view, view)
                 with pl.at(level=pl.Level.CORE_GROUP):
                     value = pl.load(fresh, [0, 0], [8, 64])
                     fresh = pl.store(value, [0, 0], fresh)
-            return buffer
 
     after = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
     assert list(_graph_funcs(after)[0].param_directions) == [ir.ParamDirection.In]
@@ -169,10 +168,12 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -182,9 +183,11 @@ class TestOutlineGraphScopes:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = self.layer(x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -209,11 +212,13 @@ class TestOutlineGraphScopes:
         @pl.program
         class ScopeForm:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     with pl.at(level=pl.Level.CORE_GROUP):
                         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class DecoratorForm:
@@ -224,9 +229,11 @@ class TestOutlineGraphScopes:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = self.layer(x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         outlined = passes.outline_graph_scopes()(passes.convert_to_ssa()(ScopeForm))
         reference = passes.convert_to_ssa()(DecoratorForm)
@@ -244,10 +251,12 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
         graphs = _graph_funcs(After)
@@ -268,10 +277,12 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
         main = After.get_function("main")
@@ -284,11 +295,13 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     with pl.at(level=pl.Level.CORE_GROUP):
                         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
         main = After.get_function("main")
@@ -307,11 +320,13 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     with pl.at(level=pl.Level.CORE_GROUP):
                         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         ssa = passes.convert_to_ssa()(Before)
         After = passes.outline_incore_scopes()(passes.outline_graph_scopes()(ssa))
@@ -427,12 +442,14 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer"):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.graph("layer"):
                     z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
         names = [f.name for f in _graph_funcs(After)]
@@ -445,11 +462,13 @@ class TestOutlineGraphScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for _ in pl.range(4):
                     with pl.graph("layer"):
                         x = pl.add(x, x)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
         assert len(_graph_funcs(After)) == 1
@@ -520,9 +539,11 @@ class TestOutlineGraphScopesRejections:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = self.helper(x)
-                return z
+                return pl.assemble(destination, z, [0])
 
         return passes.convert_to_ssa()(Prog)
 
@@ -591,10 +612,12 @@ class TestGraphScopeParsing:
             @pl.program
             class Bad:
                 @pl.function
-                def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+                ) -> pl.Tensor[[64], pl.FP32]:
                     with pl.graph():
                         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                    return y
+                    return pl.assemble(destination, y, [0])
 
     def test_region_name_must_be_a_string_literal(self):
         with pytest.raises(ParserSyntaxError, match=r"must be a string literal"):
@@ -602,11 +625,13 @@ class TestGraphScopeParsing:
             @pl.program
             class Bad:
                 @pl.function
-                def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+                ) -> pl.Tensor[[64], pl.FP32]:
                     # A non-string literal is exactly what this test feeds the parser.
                     with pl.graph(4):  # type: ignore[arg-type]
                         y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                    return y
+                    return pl.assemble(destination, y, [0])
 
     def test_rejected_inside_an_incore_scope(self):
         """A device scope is one task; a Graph region is a topology of them."""
@@ -667,10 +692,12 @@ class TestGraphScopeParsing:
         @pl.program
         class Captured:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("layer") as _tid:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         text = python_print(Captured)
         assert 'with pl.graph("layer") as _tid:' in text
@@ -781,11 +808,12 @@ def test_graph_scope_captures_caller_allocated_write_only_buffer():
         def main(
             self,
             a: pl.Tensor[[16, 128], pl.FP32],
+            destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
         ) -> pl.Tensor[[16, 128], pl.FP32]:
             out = pl.create_tensor([16, 128], dtype=pl.FP32)
             with pl.graph("layer"):
                 result = self.copy(a, out)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
     outlined = passes.outline_graph_scopes()(passes.convert_to_ssa()(Scope))
     graph = _graph_funcs(outlined)[0]

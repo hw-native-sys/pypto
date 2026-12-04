@@ -362,10 +362,13 @@ def test_repeated_computed_producer_calls_have_distinct_group_storage():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
-            self, x: pl.Tensor[[16, 16], pl.FP16], y: pl.Tensor[[16, 16], pl.FP16]
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            y: pl.Tensor[[16, 16], pl.FP16],
+            destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             result = self.mixed(x, y)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
     @pl.program
     class Expected:
@@ -403,13 +406,16 @@ def test_repeated_computed_producer_calls_have_distinct_group_storage():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
-            self, x: pl.Tensor[[16, 16], pl.FP16], y: pl.Tensor[[16, 16], pl.FP16]
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            y: pl.Tensor[[16, 16], pl.FP16],
+            destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             left_out = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             right_out = pl.tensor.create([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
             result_out = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
             result = self.mixed(x, y, left_out, right_out, result_out)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
     after = _lower(Before)
     for name in ("mixed", "main"):
@@ -1039,9 +1045,10 @@ def test_scalar_updated_tensor_source_assemble_reaches_vector_expansion():
             x: pl.Tensor[[1, 32], pl.FP32],
             index: pl.Scalar[pl.INDEX],
             value: pl.Scalar[pl.FP32],
+            destination: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             result = self.kernel(x, index, value)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
     @pl.program
     class Expected:
@@ -1067,10 +1074,11 @@ def test_scalar_updated_tensor_source_assemble_reaches_vector_expansion():
             x: pl.Tensor[[1, 32], pl.FP32],
             index: pl.Scalar[pl.INDEX],
             value: pl.Scalar[pl.FP32],
+            destination: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             out = pl.tensor.create([1, 32], dtype=pl.FP32, layout=pl.TensorLayout.ND)
             result = self.kernel(x, index, value, out)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
     lowered = _lower(Before)
     ir.assert_structural_equal(lowered, Expected)

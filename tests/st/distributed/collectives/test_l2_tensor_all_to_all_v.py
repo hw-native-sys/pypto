@@ -138,7 +138,7 @@ def _build_l2_all_to_all_v_program(
         recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         out: pl.Out[pl.Tensor[[total, SIZE], payload_dtype]],
         recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], payload_dtype], pl.Tensor[[nr, 1], pl.INT32]]:
+    ) -> None:
         """Read back each source's block, bounded by its published count.
 
         Both loops target ``out`` and their row ranges partition each
@@ -162,20 +162,19 @@ def _build_l2_all_to_all_v_program(
                 flat_row = base + r
                 chunk = pl.load(data, [flat_row, 0], [1, SIZE])
                 out = pl.store(chunk, [flat_row, 0], out)
-        return out, recv_out
 
     @pl.jit
     def chip_pipeline(
         inp: pl.Tensor[[total, SIZE], payload_dtype],
         counts_row: pl.Tensor[[nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, SIZE], payload_dtype]],
-        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         stage: pl.InOut[pld.DistributedTensor[[total, SIZE], payload_dtype]],
         data: pl.InOut[pld.DistributedTensor[[total, SIZE], payload_dtype]],
         signal: pl.InOut[pld.DistributedTensor[[nr, stride], pl.INT32]],
         counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], payload_dtype], pl.Tensor[[nr, 1], pl.INT32]]:
+        out: pl.Out[pl.Tensor[[total, SIZE], payload_dtype]],
+        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
+    ) -> None:
         """One per-rank pipeline: stage -> collective -> consume.
 
         The three tasks are ordered by real TensorMap dependencies —
@@ -185,7 +184,7 @@ def _build_l2_all_to_all_v_program(
         """
         stage, counts = stage_step(inp, counts_row, stage, counts)
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
-        return consume_step(data, recv, out, recv_out)
+        consume_step(data, recv, out, recv_out)
 
     @pl.jit.host
     def host_orch(
@@ -213,13 +212,13 @@ def _build_l2_all_to_all_v_program(
             chip_pipeline(
                 inputs[r],
                 send_counts[r],
-                outputs[r],
-                recv_outputs[r],
                 stage,
                 data,
                 sig,
                 counts,
                 recv,
+                outputs[r],
+                recv_outputs[r],
                 device=r,
             )
         return outputs, recv_outputs

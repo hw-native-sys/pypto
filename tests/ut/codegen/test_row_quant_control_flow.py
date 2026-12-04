@@ -37,10 +37,11 @@ class Program:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, src: pl.Tensor[[5, 64], pl.FP32],
                left: pl.Tensor[[5, 1], pl.FP32], right: pl.Tensor[[5, 1], pl.FP32],
-               factor: pl.Tensor[[5, 1], pl.FP32], n: pl.Scalar[pl.INDEX]) -> pl.Tensor[[5, 64], pl.INT8]:
+               factor: pl.Tensor[[5, 1], pl.FP32], n: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[5, 64], pl.INT8]]) -> pl.Tensor[[5, 64], pl.INT8]:
 {bodies[control]}
         scale = pl.mul(merged, factor)
-        return pl.quant(src, scale)
+        return pl.assemble(out, pl.quant(src, scale), [0, 0])
 """)
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)

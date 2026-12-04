@@ -73,11 +73,11 @@ def _build_two_group_swap_program():
         def swap_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             # Phase 1: stage-in — local input → this rank's scratch slot.
             local = pl.load(inp, [0, 0], [1, SIZE])
             pl.store(local, [0, 0], scratch)
@@ -99,18 +99,18 @@ def _build_two_group_swap_program():
 
             # Phase 3: remote_load — read peer's scratch slice into out.
             recv = pld.tile.remote_load(scratch, peer=peer, offsets=[0, 0], shape=[1, SIZE])
-            return pl.store(recv, [0, 0], out)
+            pl.store(recv, [0, 0], out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.swap_step(inp, out, scratch, signal, peer)
+        ):
+            self.swap_step(inp, scratch, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -118,7 +118,7 @@ def _build_two_group_swap_program():
             inputs: pl.Tensor[[3, 1, SIZE], pl.FP32],
             outputs_a: pl.Out[pl.Tensor[[3, 1, SIZE], pl.FP32]],
             outputs_b: pl.Out[pl.Tensor[[3, 1, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[3, 1, SIZE], pl.FP32]:
+        ):
             # Per-group window buffers land in distinct CommGroups because
             # MaterializeCommDomainScopes clusters by dispatch device subset.
             scratch_a_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
@@ -130,15 +130,14 @@ def _build_two_group_swap_program():
             for r in pl.range(2):
                 scratch = pld.window(scratch_a_buf, [SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_a_buf, [1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs_a[r], scratch, signal, 1 - r, device=r)
+                self.chip_orch(inputs[r], scratch, signal, outputs_a[r], 1 - r, device=r)
 
             # Group B: devices {1, 2} — overlaps group A on device 1.
             # Within-group rank = r - 1, peer = 2 - r.
             for r in pl.range(1, 3):
                 scratch = pld.window(scratch_b_buf, [SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_b_buf, [1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs_b[r], scratch, signal, 2 - r, device=r)
-            return outputs_a
+                self.chip_orch(inputs[r], scratch, signal, outputs_b[r], 2 - r, device=r)
 
     return TwoGroupSwap
 

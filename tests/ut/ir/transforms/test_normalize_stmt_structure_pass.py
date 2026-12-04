@@ -39,8 +39,10 @@ def test_normalize_simple_function():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return pl.tensor.adds(x, 1.0)
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, pl.tensor.adds(x, 1.0), [0])
 
     After = passes.normalize_stmt_structure()(Before)
     ir.assert_structural_equal(After, Before)
@@ -56,10 +58,12 @@ def test_normalize_seqstmts_with_bare_assigns():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             a = pl.tensor.adds(x, 1.0)
             b = pl.tensor.muls(a, 2.0)
-            return b
+            return pl.assemble(destination, b, [0])
 
     After = passes.normalize_stmt_structure()(Before)
     ir.assert_structural_equal(After, Before)
@@ -71,8 +75,10 @@ def test_idempotence():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return pl.tensor.adds(x, 1.0)
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, pl.tensor.adds(x, 1.0), [0])
 
     After = passes.normalize_stmt_structure()(Before)
     ir.assert_structural_equal(After, Before)

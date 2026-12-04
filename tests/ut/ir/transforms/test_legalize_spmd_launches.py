@@ -30,18 +30,16 @@ def _program():
             return b, a
 
         @pl.function(type=pl.FunctionType.InCore)
-        def consumer(
-            self, a: pl.Tensor[[16], pl.FP32], b: pl.Tensor[[16], pl.FP32]
-        ) -> pl.Tensor[[16], pl.FP32]:
-            return a
+        def consumer(self, a: pl.Tensor[[16], pl.FP32], b: pl.Tensor[[16], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
-            a: pl.Tensor[[16], pl.FP32],
-            b: pl.Tensor[[16], pl.FP32],
+            a: pl.Out[pl.Tensor[[16], pl.FP32]],
+            b: pl.Out[pl.Tensor[[16], pl.FP32]],
             n: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[16], pl.FP32]:
+        ):
             with pl.manual_scope():
                 prior = pl.system.task_dummy(deps=[])
                 (ob, oa), tid = pl.spmd_submit(
@@ -53,8 +51,7 @@ def _program():
                     sync_start=True,
                     allow_early_resolve=True,
                 )
-                result, _ = pl.submit(self.consumer, oa, ob, deps=[tid])
-            return result
+                _ = pl.submit(self.consumer, oa, ob, deps=[tid])
 
     return Program
 
@@ -217,7 +214,8 @@ def test_arith_positive_expression_and_loop_range_need_no_guard():
             with pl.manual_scope():
                 for i in pl.range(0, 4):
                     n = i + 1
-                    out, tid = pl.spmd_submit(self.kernel, core_num=n)
+                    out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.spmd_submit(self.kernel, out, core_num=n)
 
     after = passes.legalize_spmd_launches()(_prepare(Program))
     assert not _nodes(after, ir.IfStmt)
@@ -300,7 +298,8 @@ def test_composite_scalar_binding_keeps_existing_positive_proof():
             n = size * 3 // 4
             with pl.manual_scope():
                 if n > 0:
-                    out, tid = pl.spmd_submit(self.kernel, core_num=n)
+                    out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.spmd_submit(self.kernel, out, core_num=n)
 
     after = passes.legalize_spmd_launches()(_prepare(Program))
     assert len(_nodes(after, ir.IfStmt)) == 1

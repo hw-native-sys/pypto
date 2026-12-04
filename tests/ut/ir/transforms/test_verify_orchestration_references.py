@@ -37,9 +37,8 @@ class TestOrchestrationReferencesResolvedVerifier:
                 return x
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.kernel(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = self.kernel(x)
 
         diagnostics = passes.PropertyVerifierRegistry.verify(_orch_refs_props(), P)
         errors = [d for d in diagnostics if d.severity == passes.DiagnosticSeverity.Error]

@@ -443,25 +443,23 @@ class TestMemRefSharing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self):
                 t: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.tpop_from_aic(split=0)
                 a: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = t
-                out: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a, 1.0)
-                return out
+                _out: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.muls(a, 1.0)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self):
                 mem_vec_0: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
                 # `t` (tpop result) and its alias `a` stay MemRef-less; only the
                 # ordinary consumer `out` is given a buffer.
                 t: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.tpop_from_aic(split=0)
                 a: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = t
-                out: pl.Tile[
+                _out: pl.Tile[
                     [16, 16], pl.FP32, pl.MemRef(mem_vec_0, pl.const(0, pl.INT64), 1024), pl.Mem.Vec
                 ] = pl.tile.muls(a, 1.0)
-                return out
 
         with passes.PassContext(
             [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
@@ -475,7 +473,7 @@ class TestMemRefSharing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self):
                 received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 flat = pl.reshape(received, [256])
                 with pl.reg_scope():
@@ -485,14 +483,13 @@ class TestMemRefSharing:
                     offsets = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
                     scattered = pl.reg.scatter(updated, offsets, value, mask)
                 view = pl.reshape(scattered, [16, 16])
-                out = pl.mul(view, 2.0)
+                _out = pl.mul(view, 2.0)
                 pl.tfree_to_aic(received)
-                return out
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self):
                 # Only the independent multiply result owns an allocation.
                 mem_vec_0: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
                 received: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
@@ -504,9 +501,10 @@ class TestMemRefSharing:
                     offsets = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
                     scattered = pl.reg.scatter(updated, offsets, value, mask)
                 view = pl.reshape(scattered, [16, 16])
-                out: pl.Tile[[16, 16], pl.FP32, pl.MemRef(mem_vec_0, 0, 1024), pl.Mem.Vec] = pl.mul(view, 2.0)
+                _out: pl.Tile[[16, 16], pl.FP32, pl.MemRef(mem_vec_0, 0, 1024), pl.Mem.Vec] = pl.mul(
+                    view, 2.0
+                )
                 pl.tfree_to_aic(received)
-                return out
 
         with passes.PassContext(
             [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
@@ -520,7 +518,7 @@ class TestMemRefSharing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, count: pl.Scalar[pl.INDEX]) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self, count: pl.Scalar[pl.INDEX]):
                 received: pl.Tile[[256], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 for _, (carried,) in pl.range(count, init_values=(received,)):
                     with pl.reg_scope():
@@ -528,14 +526,13 @@ class TestMemRefSharing:
                         updated = pl.reg.store(carried, value=value)
                     result = pl.yield_(updated)
                 view = pl.reshape(result, [16, 16])
-                out = pl.mul(view, 2.0)
+                _out = pl.mul(view, 2.0)
                 pl.tfree_to_aic(received)
-                return out
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, count: pl.Scalar[pl.INDEX]) -> pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec]:
+            def main(self, count: pl.Scalar[pl.INDEX]):
                 storage: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
                 received: pl.Tile[[256], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 for _, (carried,) in pl.range(count, init_values=(received,)):
@@ -544,9 +541,8 @@ class TestMemRefSharing:
                         updated = pl.reg.store(carried, value=value)
                     result = pl.yield_(updated)
                 view = pl.reshape(result, [16, 16])
-                out: pl.Tile[[16, 16], pl.FP32, pl.MemRef(storage, 0, 1024), pl.Mem.Vec] = pl.mul(view, 2.0)
+                _out: pl.Tile[[16, 16], pl.FP32, pl.MemRef(storage, 0, 1024), pl.Mem.Vec] = pl.mul(view, 2.0)
                 pl.tfree_to_aic(received)
-                return out
 
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
             after = passes.init_mem_ref()(Before)
@@ -558,7 +554,7 @@ class TestMemRefSharing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, condition: pl.Scalar[pl.BOOL]) -> pl.Tile[[256], pl.FP32, pl.Mem.Vec]:
+            def main(self, condition: pl.Scalar[pl.BOOL]):
                 received: pl.Tile[[256], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 if condition:
                     with pl.reg_scope():
@@ -567,14 +563,13 @@ class TestMemRefSharing:
                     selected = pl.yield_(updated)
                 else:
                     selected = pl.yield_(received)
-                out = pl.mul(selected, 2.0)
+                _out = pl.mul(selected, 2.0)
                 pl.tfree_to_aic(received)
-                return out
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, condition: pl.Scalar[pl.BOOL]) -> pl.Tile[[256], pl.FP32, pl.Mem.Vec]:
+            def main(self, condition: pl.Scalar[pl.BOOL]):
                 storage: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 1024)
                 received: pl.Tile[[256], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
                 if condition:
@@ -584,9 +579,8 @@ class TestMemRefSharing:
                     selected = pl.yield_(updated)
                 else:
                     selected = pl.yield_(received)
-                out: pl.Tile[[256], pl.FP32, pl.MemRef(storage, 0, 1024), pl.Mem.Vec] = pl.mul(selected, 2.0)
+                _out: pl.Tile[[256], pl.FP32, pl.MemRef(storage, 0, 1024), pl.Mem.Vec] = pl.mul(selected, 2.0)
                 pl.tfree_to_aic(received)
-                return out
 
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
             after = passes.init_mem_ref()(Before)
@@ -926,7 +920,7 @@ class TestSliceView:
                 input_a: pl.Tensor[[8, 16], pl.FP32],
                 out0: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[1, 16], pl.FP32], pl.Tensor[[1, 16], pl.FP32]]:
                 tile_a: pl.Tile[[8, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0], [8, 16], target_memory=pl.Mem.Vec
                 )
@@ -934,7 +928,7 @@ class TestSliceView:
                 s1: pl.Tile[[1, 16], pl.FP32, pl.MemorySpace.Vec] = pl.tile.slice(tile_a, [1, 16], [1, 0])
                 r0: pl.Tensor[[1, 16], pl.FP32] = pl.store(s0, [0, 0], out0)
                 _r1: pl.Tensor[[1, 16], pl.FP32] = pl.store(s1, [0, 0], out1)
-                return r0
+                return r0, _r1
 
         @pl.program
         class Expected:
@@ -944,7 +938,7 @@ class TestSliceView:
                 input_a: pl.Tensor[[8, 16], pl.FP32, pl.MemRef("mem_ddr_0", 0, 512)],
                 out0: pl.Out[pl.Tensor[[1, 16], pl.FP32, pl.MemRef("mem_ddr_1", 0, 64)]],
                 out1: pl.Out[pl.Tensor[[1, 16], pl.FP32, pl.MemRef("mem_ddr_2", 0, 64)]],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[1, 16], pl.FP32], pl.Tensor[[1, 16], pl.FP32]]:
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 512)
                 tile_a: pl.Tile[[8, 16], pl.FP32, pl.MemRef(mem_vec_3, 0, 512), pl.Mem.Vec] = pl.tile.load(
                     input_a, [0, 0], [8, 16], [8, 16], target_memory=pl.Mem.Vec
@@ -961,7 +955,7 @@ class TestSliceView:
                 _r1: pl.Tensor[[1, 16], pl.FP32, pl.MemRef("mem_ddr_2", 0, 64)] = pl.tile.store(
                     s1, [0, 0], out1
                 )
-                return r0
+                return r0, _r1
 
         After = passes.init_mem_ref()(Before)
         ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
@@ -1131,7 +1125,7 @@ class TestSliceView:
                 input_b: pl.Tensor[[128, 256], pl.BF16],
                 out0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32]]:
                 a_mat: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     input_a, [0, 0], [16, 128], target_memory=pl.Mem.Mat
                 )
@@ -1149,7 +1143,7 @@ class TestSliceView:
                 w1: pl.Tile[[16, 128], pl.FP32, pl.Mem.Acc] = pl.tile.slice(acc, [16, 128], [0, 128])
                 r0: pl.Tensor[[16, 128], pl.FP32] = pl.tile.store(w0, [0, 0], out0)
                 _r1: pl.Tensor[[16, 128], pl.FP32] = pl.tile.store(w1, [0, 0], out1)
-                return r0
+                return r0, _r1
 
         printed = ir.python_print(passes.init_mem_ref()(Before))
         ranges = {}
@@ -1803,12 +1797,11 @@ class TestPtoLevel3Scratch:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self) -> pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec]:
+            def kernel(self):
                 tmp: pl.Tile[[1, 192], pl.FP32, pl.Mem.Vec] = pl.tile.create(
                     [1, 192], dtype=pl.FP32, target_memory=pl.Mem.Vec
                 )
-                seq: pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec] = pl.tile.ci(0, [1, 64], dtype=pl.INT32, tmp=tmp)
-                return seq
+                _seq: pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec] = pl.tile.ci(0, [1, 64], dtype=pl.INT32, tmp=tmp)
 
         after = self._run(Before, BackendType.Ascend910)
         ci = self._calls(after, ir.get_op("tile.ci").name)[0]

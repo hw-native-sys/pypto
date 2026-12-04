@@ -58,7 +58,7 @@ def _build_multicore_broadcast_program(n_ranks: int, size: int, core_num: int, s
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
+    ) -> None:
         ctx = pld.get_comm_ctx(signal)
         my_rank = pld.rank(ctx)
         for peer in pl.range(nr):
@@ -74,7 +74,6 @@ def _build_multicore_broadcast_program(n_ranks: int, size: int, core_num: int, s
         out = pl.store(reduced, [0, 0], out)
         signal_values = pl.load(signal, [0, 0], [nr, signal_stage_cols], valid_shape=[nr, stride])
         pl.store(signal_values, [0, 0], signal_out)
-        return out
 
     @pl.jit
     def consume_orch(
@@ -82,15 +81,15 @@ def _build_multicore_broadcast_program(n_ranks: int, size: int, core_num: int, s
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
-        return consume_step(data, signal, out, signal_out)
+    ) -> None:
+        consume_step(data, signal, out, signal_out)
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[nr, 1, sz], pl.FP32],
         outputs: pl.Out[pl.Tensor[[nr, 1, sz], pl.FP32]],
         signal_outputs: pl.Out[pl.Tensor[[nr, nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[nr, 1, sz], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(sz * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(pld.world_size() * stride * pl.INT32.get_byte())
 
@@ -104,7 +103,6 @@ def _build_multicore_broadcast_program(n_ranks: int, size: int, core_num: int, s
 
         for rank in pl.range(pld.world_size()):
             consume_orch(data, signal, outputs[rank], signal_outputs[rank], device=rank)
-        return outputs
 
     return host_orch
 
@@ -144,7 +142,7 @@ def _build_multicore_reduce_scatter_program(n_ranks: int, size: int, core_num: i
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
+    ) -> None:
         ctx = pld.get_comm_ctx(signal)
         my_rank = pld.rank(ctx)
         for peer in pl.range(nr):
@@ -160,7 +158,6 @@ def _build_multicore_reduce_scatter_program(n_ranks: int, size: int, core_num: i
         out = pl.store(reduced, [0, 0], out)
         signal_values = pl.load(signal, [0, 0], [nr, signal_stage_cols], valid_shape=[nr, stride])
         pl.store(signal_values, [0, 0], signal_out)
-        return out
 
     @pl.jit
     def consume_orch(
@@ -168,15 +165,15 @@ def _build_multicore_reduce_scatter_program(n_ranks: int, size: int, core_num: i
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
-        return consume_step(data, signal, out, signal_out)
+    ) -> None:
+        consume_step(data, signal, out, signal_out)
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[nr, nr, sz], pl.FP32],
         outputs: pl.Out[pl.Tensor[[nr, 1, sz], pl.FP32]],
         signal_outputs: pl.Out[pl.Tensor[[nr, nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[nr, 1, sz], pl.FP32]:
+    ) -> None:
         target_buf = pld.alloc_window_buffer(nr * sz * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(pld.world_size() * stride * pl.INT32.get_byte())
 
@@ -190,7 +187,6 @@ def _build_multicore_reduce_scatter_program(n_ranks: int, size: int, core_num: i
 
         for rank in pl.range(pld.world_size()):
             consume_orch(target, signal, outputs[rank], signal_outputs[rank], device=rank)
-        return outputs
 
     return host_orch
 

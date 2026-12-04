@@ -234,11 +234,12 @@ class TestOrchestration:
             def orch_internal_read(
                 self,
                 src_count: pl.Tensor[[8, 1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[8, 1], pl.INT32]],
             ) -> pl.Tensor[[8, 1], pl.INT32]:
                 cnt: pl.Tensor[[8, 1], pl.INT32] = pl.create_tensor([8, 1], dtype=pl.INT32)
                 cnt = self.kernel_copy(src_count, cnt)
                 n_rows: pl.Scalar[pl.INT32] = pl.tensor.read(cnt, [0, 0])  # noqa: F841
-                return cnt
+                return pl.assemble(destination, cnt, [0, 0])
 
         code = _generate_orch_code(InternalReadProgram)
 
@@ -1255,7 +1256,7 @@ class TestOrchestration:
                 x: pl.Tensor[[N, M], pl.FP32],
                 side: pl.Out[pl.Tensor[[N, M], pl.FP32]],
                 out: pl.Out[pl.Tensor[[N, M], pl.FP32]],
-            ) -> pl.Tensor[[N, M], pl.FP32]:
+            ) -> tuple[pl.Tensor[[N, M], pl.FP32], pl.Tensor[[N, M], pl.FP32]]:
                 acc: pl.Tensor[[N, M], pl.FP32] = pl.create_tensor([N, M], dtype=pl.FP32)
                 with pl.manual_scope():
                     for col, (acc_iter,) in pl.range(0, M, W, init_values=(acc,)):
@@ -1266,7 +1267,7 @@ class TestOrchestration:
                         (acc_rv,) = pl.yield_(acc_next)
                     acc = acc_rv
                 out = self.consume(acc, out)
-                return out
+                return side, out
 
         code = next(
             codegen.generate_orchestration(program, f).code

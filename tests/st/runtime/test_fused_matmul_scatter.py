@@ -306,7 +306,8 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
             valid_shape=[pl.const(valid_rows, pl.INT32), pl.const(valid_cols, pl.INT32)],
         )
         result = pl.add(value, 1.0)
-        return pl.store(result, [0, 0], out)
+        out = pl.store(result, [0, 0], out)
+        return scratch, out
 
     @pl.jit
     def entry(
@@ -317,7 +318,7 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
         col_offset: pl.Scalar[pl.INT32],
     ):
         scratch = pl.create_tensor([32, 32], dtype=pl.FP32)
-        out = kernel(a, b, scratch, out, row_offset, col_offset)
+        scratch, out = kernel(a, b, scratch, out, row_offset, col_offset)
         return out
 
     # Distinct rows and columns expose offset mistakes and invalid padding

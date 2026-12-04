@@ -695,9 +695,8 @@ def test_tensor_col_sum_strategy_roundtrip(is_binary):
     @pl.program
     class Program:
         @pl.function
-        def main(self, x: pl.Tensor[[63, 192], pl.FP32]) -> pl.Tensor[[1, 192], pl.FP32]:
-            result = pl.col_sum(x, is_binary=is_binary)
-            return result
+        def main(self, x: pl.Tensor[[63, 192], pl.FP32]):
+            _result = pl.col_sum(x, is_binary=is_binary)
 
     reparsed = pl.parse(ir.python_print(Program))
     ir.assert_structural_equal(reparsed, Program)
@@ -4971,8 +4970,8 @@ def test_tensor_gather_axis_form_roundtrips_through_printer():
             self,
             x: pl.Tensor[[8, 16], pl.FP32],
             idx: pl.Tensor[[8, 4], pl.INT32],
-        ) -> pl.Tensor[[8, 4], pl.FP32]:
-            return pl.tensor.gather(x, index=idx, dim=-1)
+        ):
+            pl.tensor.gather(x, index=idx, dim=-1)
 
     printed = Before.as_python()
     assert "index=" in printed, f"expected `index=` keyword in printed gather call:\n{printed}"
@@ -5272,8 +5271,9 @@ class TestTensorCiOp:
                 self,
                 src: pl.Tensor[[8, 32], pl.FP32],
                 idx: pl.Tensor[[8, 32], pl.UINT32],
+                destination: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
-                return pl.sort32(src, idx)
+                return pl.assemble(destination, pl.sort32(src, idx), [0, 0])
 
         @pl.program
         class TileProgram:
@@ -5282,7 +5282,7 @@ class TestTensorCiOp:
                 self,
                 src: pl.Tensor[[8, 32], pl.FP32],
                 idx: pl.Tensor[[8, 32], pl.UINT32],
-                output: pl.Tensor[[8, 64], pl.FP32],
+                output: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
                 src_tile: pl.Tile[[8, 32], pl.FP32] = pl.load(src, [0, 0], [8, 32])
                 idx_tile: pl.Tile[[8, 32], pl.UINT32] = pl.load(idx, [0, 0], [8, 32])
@@ -5299,8 +5299,10 @@ class TestTensorCiOp:
         @pl.program
         class TensorProgram:
             @pl.function
-            def main(self, src: pl.Tensor[[1, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-                return pl.mrgsort(src, block_len=64)
+            def main(
+                self, src: pl.Tensor[[1, 128], pl.FP32], destination: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+            ) -> pl.Tensor[[1, 128], pl.FP32]:
+                return pl.assemble(destination, pl.mrgsort(src, block_len=64), [0, 0])
 
         @pl.program
         class TileProgram:
@@ -5308,7 +5310,7 @@ class TestTensorCiOp:
             def main(
                 self,
                 src: pl.Tensor[[1, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 src_tile: pl.Tile[[1, 128], pl.FP32] = pl.load(src, [0, 0], [1, 128])
                 out_tile: pl.Tile[[1, 128], pl.FP32] = pl.mrgsort(src_tile, block_len=64)
@@ -5951,8 +5953,9 @@ def test_tensor_bitwise_unified_dispatch_by_operand_kind():
             self,
             x: pl.Tensor[[128, 128], pl.INT32],
             mask: pl.Tensor[[128, 128], pl.INT32],
+            destination: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
         ) -> pl.Tensor[[128, 128], pl.INT32]:
-            return pl.and_(x, mask)
+            return pl.assemble(destination, pl.and_(x, mask), [0, 0])
 
     assert "tensor.and_(" in str(Program)
 
@@ -5967,7 +5970,7 @@ def test_tile_bitwise_unified_dispatch_still_reaches_tile_ops():
             self,
             a: pl.Tensor[[128, 128], pl.INT32],
             b: pl.Tensor[[128, 128], pl.INT32],
-            output: pl.Tensor[[128, 128], pl.INT32],
+            output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
         ) -> pl.Tensor[[128, 128], pl.INT32]:
             tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
             tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -6018,7 +6021,7 @@ def test_unified_xor_keeps_three_arg_tile_form():
             self,
             a: pl.Tensor[[128, 128], pl.INT32],
             b: pl.Tensor[[128, 128], pl.INT32],
-            output: pl.Tensor[[128, 128], pl.INT32],
+            output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
         ) -> pl.Tensor[[128, 128], pl.INT32]:
             tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
             tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])

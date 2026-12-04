@@ -1916,17 +1916,11 @@ class Expected:
         assert "pl.tensor.slice" not in python_print(layer), python_print(layer)
 
     def test_a_view_of_a_prefix_submit_result_moves_out_with_it(self):
-        """A `Submit` may omit a runtime-allocated `Out` tail, and still writes back.
+        """Keep writeback provenance for a legacy submit with an omitted Out.
 
-        `pl.submit(self.kernel, a, w)` against a callee declaring a trailing
-        `pl.Out` is ordinary DSL: the runtime allocates the omitted parameter.
-        The caller-supplied prefix still maps positionally, so the returned `w`
-        is the boundary tensor the callee wrote through.
-
-        Demanding full arity before reading that mapping would drop provenance
-        for every such submit — the exact shape `Submit::args_` in `ir/expr.h`
-        documents as legal — and the dynamic view below would stay in the
-        region with the first invocation's window frozen.
+        Stage 2A accepts a caller-supplied prefix. The returned `w` still
+        identifies the boundary tensor written by the callee. Losing that
+        mapping would freeze the dynamic view at the first invocation's window.
         """
 
         @pl.program
@@ -1937,13 +1931,13 @@ class Expected:
                 a: pl.Tensor[[512, 128], pl.FP32],
                 w: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
                 scratch: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-            ) -> pl.Tensor[[512, 128], pl.FP32]:
+            ) -> tuple[pl.Tensor[[512, 128], pl.FP32], pl.Tensor[[512, 128], pl.FP32]]:
                 t: pl.Tile[[128, 128], pl.FP32] = pl.load(
                     a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec
                 )
                 scratch = pl.store(t, [0, 0], scratch)
                 w = pl.store(t, [0, 0], w)
-                return w
+                return w, scratch
 
             @pl.function(type=pl.FunctionType.Graph)
             def layer(
@@ -1955,7 +1949,7 @@ class Expected:
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 with pl.manual_scope():
                     # `scratch` omitted — the runtime allocates it.
-                    w, _tid = pl.submit(self.kernel, a, w)
+                    (w, _kernel_scratch), _tid = pl.submit(self.kernel, a, w)
                 wl: pl.Tensor[[128, 128], pl.FP32] = pl.tensor.slice(w, [128, 128], [n, 0])
                 with pl.at(level=pl.Level.CORE_GROUP):
                     t: pl.Tile[[128, 128], pl.FP32] = pl.load(wl, [0, 0], [128, 128])

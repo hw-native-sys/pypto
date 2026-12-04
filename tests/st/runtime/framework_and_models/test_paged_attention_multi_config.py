@@ -70,15 +70,15 @@ class SoftmaxPrepareTestCase(PTOTestCase):
         return [
             TensorSpec("sij_buf", [N_UNROLL_Q, BLOCK_SIZE], DataType.FP32, init_value=torch.randn),
             TensorSpec("config", [2], DataType.FP32, init_value=torch.tensor([self.scale, 0.0])),
-            TensorSpec("pij_buf", [N_UNROLL_Q, BLOCK_SIZE], DataType.BF16, is_output=True),
-            TensorSpec("mi_out", [Q_TILE, 1], DataType.FP32, is_output=True),
-            TensorSpec("li_out", [Q_TILE, 1], DataType.FP32, is_output=True),
             TensorSpec(
                 "n_blocks_cfg",
                 [1],
                 DataType.INT64,
                 init_value=torch.tensor([self.n_blocks], dtype=torch.int64),
             ),
+            TensorSpec("mi_out", [Q_TILE, 1], DataType.FP32, is_output=True),
+            TensorSpec("li_out", [Q_TILE, 1], DataType.FP32, is_output=True),
+            TensorSpec("pij_buf", [N_UNROLL_Q, BLOCK_SIZE], DataType.BF16, is_output=True),
         ]
 
     def get_program(self) -> Any:
@@ -89,14 +89,14 @@ class SoftmaxPrepareTestCase(PTOTestCase):
                 self,
                 sij_buf: pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.FP32],
                 config: pl.Tensor[[2], pl.FP32],
-                pij_buf: pl.Out[pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.BF16]],
+                n_blocks_cfg: pl.Tensor[[1], pl.INT64],
                 mi_out: pl.InOut[pl.Tensor[[Q_TILE, 1], pl.FP32]],
                 li_out: pl.InOut[pl.Tensor[[Q_TILE, 1], pl.FP32]],
-                n_blocks_cfg: pl.Tensor[[1], pl.INT64],
+                pij_buf: pl.Out[pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.BF16]],
             ) -> tuple[
+                pl.Tensor[[Q_TILE, 1], pl.FP32],
+                pl.Tensor[[Q_TILE, 1], pl.FP32],
                 pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.BF16],
-                pl.Tensor[[Q_TILE, 1], pl.FP32],
-                pl.Tensor[[Q_TILE, 1], pl.FP32],
             ]:
                 scale: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 n_blocks: pl.Scalar[pl.INT64] = pl.tensor.read(n_blocks_cfg, [0])
@@ -109,7 +109,7 @@ class SoftmaxPrepareTestCase(PTOTestCase):
                     n_blocks,
                     BLOCK_SIZE,
                 )
-                return pij_buf, mi_out, li_out
+                return mi_out, li_out, pij_buf
 
         return SoftmaxPrepareProgram
 
@@ -183,7 +183,6 @@ class QKMatmulTestCase(PTOTestCase):
                 DataType.BF16,
                 init_value=torch.randn,
             ),
-            TensorSpec("sij_buf", [N_UNROLL_Q, BLOCK_SIZE], DataType.FP32, is_output=True),
             TensorSpec("block_indices", [N_UNROLL], DataType.INT32, init_value=block_indices),
             TensorSpec(
                 "n_blocks_cfg",
@@ -191,6 +190,7 @@ class QKMatmulTestCase(PTOTestCase):
                 DataType.INT64,
                 init_value=torch.tensor([self.n_blocks], dtype=torch.int64),
             ),
+            TensorSpec("sij_buf", [N_UNROLL_Q, BLOCK_SIZE], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:
@@ -204,12 +204,12 @@ class QKMatmulTestCase(PTOTestCase):
                 self,
                 qi: pl.Tensor[[Q_TILE, HEAD_DIM], pl.BF16],
                 key_cache: pl.Tensor[[key_cache_rows, HEAD_DIM], pl.BF16],
-                sij_buf: pl.Out[pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.FP32]],
                 block_indices: pl.Tensor[[N_UNROLL], pl.INT32],
                 n_blocks_cfg: pl.Tensor[[1], pl.INT64],
+                sij_buf: pl.Out[pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.FP32]],
             ) -> pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.FP32]:
                 n_blocks: pl.Scalar[pl.INT64] = pl.tensor.read(n_blocks_cfg, [0])
-                sij_buf = kernel_qk(qi, key_cache, sij_buf, block_indices, n_blocks)
+                sij_buf = kernel_qk(qi, key_cache, block_indices, sij_buf, n_blocks)
                 return sij_buf
 
         return QKMatmulProgram
@@ -262,7 +262,6 @@ class PVMatmulTestCase(PTOTestCase):
                 DataType.BF16,
                 init_value=torch.randn,
             ),
-            TensorSpec("oi_new", [Q_TILE, HEAD_DIM], DataType.FP32, is_output=True),
             TensorSpec("block_indices", [N_UNROLL], DataType.INT32, init_value=block_indices),
             TensorSpec(
                 "n_blocks_cfg",
@@ -270,6 +269,7 @@ class PVMatmulTestCase(PTOTestCase):
                 DataType.INT64,
                 init_value=torch.tensor([self.n_blocks], dtype=torch.int64),
             ),
+            TensorSpec("oi_new", [Q_TILE, HEAD_DIM], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:
@@ -283,12 +283,12 @@ class PVMatmulTestCase(PTOTestCase):
                 self,
                 pij_buf: pl.Tensor[[N_UNROLL_Q, BLOCK_SIZE], pl.BF16],
                 value_cache: pl.Tensor[[key_cache_rows, HEAD_DIM], pl.BF16],
-                oi_new: pl.Out[pl.Tensor[[Q_TILE, HEAD_DIM], pl.FP32]],
                 block_indices: pl.Tensor[[N_UNROLL], pl.INT32],
                 n_blocks_cfg: pl.Tensor[[1], pl.INT64],
+                oi_new: pl.Out[pl.Tensor[[Q_TILE, HEAD_DIM], pl.FP32]],
             ) -> pl.Tensor[[Q_TILE, HEAD_DIM], pl.FP32]:
                 n_blocks: pl.Scalar[pl.INT64] = pl.tensor.read(n_blocks_cfg, [0])
-                oi_new = kernel_pv(pij_buf, value_cache, oi_new, block_indices, n_blocks)
+                oi_new = kernel_pv(pij_buf, value_cache, block_indices, oi_new, n_blocks)
                 return oi_new
 
         return PVMatmulProgram

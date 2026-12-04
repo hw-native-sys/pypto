@@ -874,7 +874,7 @@ def test_group_rebinds_dynamic_internal_workspace_extents(clustered, tmp_path):
         right: pl.Tensor[[16, 16], pl.BF16],
         cube_out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         vec_out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
-    ):
+    ) -> None:
         t = pl.tensor.dim(size, 0)
         work = pl.create_tensor([8, t + 32], dtype=pl.FP32)
         work, cube_out, vec_out = mixed_group(work, left, right, cube_out, vec_out)
@@ -886,7 +886,7 @@ def test_group_rebinds_dynamic_internal_workspace_extents(clustered, tmp_path):
         right: pl.Tensor[[16, 16], pl.BF16],
         cube_out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         vec_out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
-    ):
+    ) -> None:
         t = pl.tensor.dim(size, 0)
         work = pl.create_tensor([8, t + 32], dtype=pl.FP32)
         with pl.spmd(1):

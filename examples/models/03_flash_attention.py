@@ -31,7 +31,7 @@ import pypto.language as pl
 
 
 @pl.jit
-def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor):
+def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor, out: pl.Out[pl.Tensor]):
     with pl.at(level=pl.Level.CORE_GROUP):
         attn_initial = pl.create_tensor([64, 128], dtype=pl.FP32)
         oi_update_initial = pl.create_tensor([64, 128], dtype=pl.FP32)
@@ -115,15 +115,20 @@ def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor):
             mi_final, li_final, attn_final, oi_final = pl.yield_(
                 miUpdate_126, liUpdate_127, attn_128, oiUpdate_129
             )
-    return attn_final
+        out = pl.assemble(out, attn_final, [0, 0])
+    return out
 
 
 if __name__ == "__main__":
-    # The body currently fails IR verification at pipeline_input due to a
-    # pre-existing IfStmt yield/return_vars structural mismatch in the original
-    # @pl.function example (which only ever called print() and never went
-    # through the pass pipeline).  See KNOWN_ISSUES.md for the tracking entry.
-    # Until that is fixed, this entry only verifies that the JIT decorator
-    # wraps and the Python parser accepts the source -- it does NOT execute.
-    print(flash_attention)
-    print("SKIPPED: flash_attention body fails IR verification (see KNOWN_ISSUES.md)")
+    import torch
+    from pypto.backend import BackendType
+    from pypto.runtime import RunConfig
+
+    query = torch.empty((64, 128), dtype=torch.float16)
+    key = torch.empty((1024, 128), dtype=torch.float16)
+    value = torch.empty_like(key)
+    output = torch.empty((64, 128), dtype=torch.float32)
+    program = flash_attention.lower(
+        query, key, value, output, config=RunConfig(backend_type=BackendType.Ascend950)
+    )
+    print(f"Lowered {program.name}")

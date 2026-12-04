@@ -237,11 +237,10 @@ def test_submit_omitting_out_param_that_declares_symbol_is_a_user_error():
             return pl.store(pl.tile.add(xt, xt), [0], ret0__out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             with pl.manual_scope():
                 # ``ret0__out`` deliberately not supplied.
-                a, _a_tid = pl.submit(self.kernel, x)
-            return a
+                _a, _a_tid = pl.submit(self.kernel, x)
 
     with pytest.raises(ValueError, match="VALID") as exc_info:
         passes.materialize_valid_shape_symbols()(Prog)

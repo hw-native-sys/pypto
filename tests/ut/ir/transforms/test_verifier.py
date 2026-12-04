@@ -28,10 +28,10 @@ def _make_ssa_violating_program() -> ir.Program:
     # Assign to the same Var pointer twice — genuine SSA violation
     assign1 = ir.AssignStmt(x, a, span)
     assign2 = ir.AssignStmt(x, a, span)
-    return_stmt = ir.ReturnStmt([x], span)
+    return_stmt = ir.ReturnStmt([], span)
     body = ir.SeqStmts([assign1, assign2, return_stmt], span)
 
-    func = ir.Function("test_ssa_error", [a], [scalar_type], body, span)
+    func = ir.Function("test_ssa_error", [a], [], body, span)
     return ir.Program([func], "test_program", span)
 
 
@@ -42,13 +42,12 @@ def test_registry_verify_valid_program():
     with ib.function("test_valid") as f:
         a = f.param("a", ir.ScalarType(DataType.INT64))
         b = f.param("b", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
 
         x = ib.let("x", a)
         ib.let("y", b)
-        z = ib.let("z", x)
+        ib.let("z", x)
 
-        ib.return_stmt(z)
+        ib.return_stmt()
 
     func = f.get_result()
     program = ir.Program([func], "test_program", ir.Span.unknown())
@@ -87,10 +86,9 @@ def test_registry_verify_or_throw_no_error():
 
     with ib.function("test_no_throw") as f:
         a = f.param("a", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
 
-        x = ib.let("x", a)
-        ib.return_stmt(x)
+        ib.let("x", a)
+        ib.return_stmt()
 
     func = f.get_result()
     program = ir.Program([func], "test_program", ir.Span.unknown())
@@ -127,10 +125,9 @@ def test_verifier_as_pass():
 
     with ib.function("test_pass") as f:
         a = f.param("a", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
 
-        x = ib.let("x", a)
-        ib.return_stmt(x)
+        ib.let("x", a)
+        ib.return_stmt()
 
     func = f.get_result()
     program = ir.Program([func], "test_program", ir.Span.unknown())
@@ -226,10 +223,10 @@ def test_verifier_if_condition_scalar_type_invalid():
     # Create IfStmt with TensorType condition
     if_stmt = ir.IfStmt(cond_var, then_body, else_body, [return_var], ir.Span.unknown())
 
-    return_stmt = ir.ReturnStmt([return_var], ir.Span.unknown())
+    return_stmt = ir.ReturnStmt([], ir.Span.unknown())
     body = ir.SeqStmts([assign_cond, if_stmt, return_stmt], ir.Span.unknown())
 
-    func = ir.Function("test_if_invalid", [a_var, b_var], [scalar_type], body, ir.Span.unknown())
+    func = ir.Function("test_if_invalid", [a_var, b_var], [], body, ir.Span.unknown())
     program = ir.Program([func], "test_program", ir.Span.unknown())
 
     props = passes.IRPropertySet()
@@ -279,12 +276,12 @@ def test_verifier_for_range_scalar_type_invalid():
         i_var, start_var, stop_var, step_var, [iter_arg], loop_body, [result_var], ir.Span.unknown()
     )
 
-    return_stmt = ir.ReturnStmt([result_var], ir.Span.unknown())
+    return_stmt = ir.ReturnStmt([], ir.Span.unknown())
     func_body = ir.SeqStmts(
         [assign_start, assign_stop, assign_step, assign_sum, for_stmt, return_stmt], ir.Span.unknown()
     )
 
-    func = ir.Function("test_for_invalid", [n_var], [scalar_type], func_body, ir.Span.unknown())
+    func = ir.Function("test_for_invalid", [n_var], [], func_body, ir.Span.unknown())
     program = ir.Program([func], "test_program", ir.Span.unknown())
 
     props = passes.IRPropertySet()
@@ -312,7 +309,7 @@ def _make_nested_seq_stmt_program(nested: bool) -> ir.Program:
     x = ir.Var("x", scalar_type, span)
 
     assign = ir.AssignStmt(x, a, span)
-    return_stmt = ir.ReturnStmt([x], span)
+    return_stmt = ir.ReturnStmt([], span)
 
     if nested:
         inner_seq = ir.SeqStmts([assign], span)
@@ -320,7 +317,7 @@ def _make_nested_seq_stmt_program(nested: bool) -> ir.Program:
     else:
         body = ir.SeqStmts([assign, return_stmt], span)
 
-    func = ir.Function("test_func", [a], [scalar_type], body, span)
+    func = ir.Function("test_func", [a], [], body, span)
     return ir.Program([func], "test_program", span)
 
 
@@ -384,9 +381,8 @@ def test_verification_instrument_checks_structural_after_pass():
 
     with ib.function("test_after") as f:
         a = f.param("a", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
-        x = ib.let("x", a)
-        ib.return_stmt(x)
+        ib.let("x", a)
+        ib.return_stmt()
 
     func = f.get_result()
     program = ir.Program([func], "test_program", ir.Span.unknown())

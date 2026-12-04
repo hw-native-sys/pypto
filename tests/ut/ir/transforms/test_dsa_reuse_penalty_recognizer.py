@@ -94,7 +94,7 @@ def test_dsa_rp_recognizes_cross_pipe_war(ascend_backend):
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             _consumed = pl.add(prior, prior)
@@ -119,7 +119,7 @@ def test_dsa_rp_recognizes_cross_pipe_waw(ascend_backend):
         def main(
             self,
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             _prior = pl.tile.full([64, 64], dtype=pl.FP32, value=0.0)
             next_value = pl.load(input_b, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -138,7 +138,7 @@ def test_dsa_rp_does_not_penalize_same_pipe_handoff(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def main(
             self,
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             _prior = pl.tile.full([64, 64], dtype=pl.FP32, value=0.0)
             next_value = pl.tile.full([64, 64], dtype=pl.FP32, value=1.0)
@@ -158,7 +158,7 @@ def test_dsa_rp_preserves_not_inplace_safe_semantic_separation():
         def main(
             self,
             input_a: pl.Tensor[[32, 32], pl.FP32],
-            output: pl.Tensor[[32, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
         ) -> pl.Tensor[[32, 32], pl.FP32]:
             source = pl.load(input_a, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
             result = pl.recip(source)
@@ -177,7 +177,7 @@ def test_dsa_rp_preserves_tile_move_semantic_separation():
         def main(
             self,
             input_a: pl.Tensor[[32, 32], pl.FP32],
-            output: pl.Tensor[[32, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
         ) -> pl.Tensor[[32, 32], pl.FP32]:
             source = pl.load(input_a, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
             moved = pl.tile.move(source, target_memory=pl.Mem.Vec)
@@ -197,7 +197,7 @@ def test_dsa_rp_preserves_tuple_result_not_inplace_safe_separation():
             self,
             source_tensor: pl.Tensor[[16, 64], pl.INT32],
             kvalue: pl.Scalar[pl.INT32],
-            output: pl.Tensor[[16, 8], pl.INT32],
+            output: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
         ) -> pl.Tensor[[16, 8], pl.INT32]:
             source = pl.load(source_tensor, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
             temporary = pl.tile.create([16, 64], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -227,7 +227,7 @@ def test_dsa_rp_does_not_promote_partial_handoff_endpoint(ascend_backend):
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             upper = prior[0:32, 0:64]
@@ -250,7 +250,7 @@ def test_dsa_rp_vec_to_vec_tile_move_uses_vector_resource(ascend_backend):
             self,
             input_a: pl.Tensor[[32, 32], pl.FP32],
             input_b: pl.Tensor[[32, 32], pl.FP32],
-            output: pl.Tensor[[32, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
         ) -> pl.Tensor[[32, 32], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
             _moved = pl.tile.move(prior, target_memory=pl.Mem.Vec)
@@ -272,7 +272,7 @@ def test_dsa_rp_acc_to_acc_tile_move_uses_vector_resource(ascend_backend):
             self,
             lhs_input: pl.Tensor[[16, 64], pl.BF16],
             rhs_input: pl.Tensor[[64, 64], pl.BF16],
-            output: pl.Tensor[[16, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
         ) -> pl.Tensor[[16, 64], pl.FP32]:
             lhs_l1 = pl.load(lhs_input, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
             rhs_l1 = pl.load(rhs_input, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
@@ -436,7 +436,7 @@ def test_dsa_rp_tile_create_is_not_an_execution_write():
         def main(
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             _declaration = pl.tile.create([64, 64], pl.FP32, target_memory=pl.Mem.Vec)
             actual = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -456,7 +456,7 @@ def test_dsa_rp_tile_assemble_is_an_execution_write():
             self,
             source_input: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             target = pl.tile.create([64, 64], pl.FP32, target_memory=pl.Mem.Vec)
             source = pl.load(source_input, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -479,7 +479,7 @@ def test_dsa_rp_partial_assemble_poisons_touched_allocations():
             target_input: pl.Tensor[[64, 64], pl.FP32],
             source_input: pl.Tensor[[32, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             target = pl.load(target_input, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             source = pl.load(source_input, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
@@ -503,7 +503,7 @@ def test_dsa_rp_unknown_tuple_operation_poisons_all_results():
             next_destination_tensor: pl.Tensor[[16, 8], pl.INT32],
             next_count_tensor: pl.Tensor[[1, 16], pl.INT32],
             kvalue: pl.Scalar[pl.INT32],
-            output: pl.Tensor[[16, 8], pl.INT32],
+            output: pl.Out[pl.Tensor[[16, 8], pl.INT32]],
         ) -> pl.Tensor[[16, 8], pl.INT32]:
             source = pl.load(source_tensor, [0, 0], [16, 64], target_memory=pl.Mem.Vec)
             temporary = pl.tile.create([16, 64], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -534,7 +534,7 @@ def test_dsa_rp_unknown_mutating_operand_stays_unpenalized():
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
             value: pl.Scalar[pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             _written = pl.tile.write(prior, [0, 0], value)
@@ -557,7 +557,7 @@ def test_dsa_rp_extract_into_unknown_access_poisons_source(ascend_backend):
             input_a: pl.Tensor[[16, 16], pl.BF16],
             input_b: pl.Tensor[[16, 16], pl.BF16],
             rhs_input: pl.Tensor[[16, 16], pl.BF16],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             left = pl.tile.create([16, 16], pl.BF16, target_memory=pl.Mem.Left)
@@ -583,7 +583,7 @@ def test_dsa_rp_scalar_subrange_read_stays_unpenalized():
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             _scalar = pl.tile.read(prior, [0, 0])
@@ -604,7 +604,7 @@ def test_dsa_rp_recognizes_nested_cross_pipe_handoff(ascend_backend):
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             for _i in pl.range(1):
                 prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -627,7 +627,7 @@ def test_dsa_rp_recognizes_true_distance_one_handoff():
         def main(
             self,
             scratch: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             for _i in pl.range(2):
                 _first = pl.tile.full([64, 64], dtype=pl.FP32, value=0.0)
@@ -651,7 +651,7 @@ def test_dsa_rp_rejects_mutually_exclusive_branch_handoff():
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
             condition: pl.Scalar[pl.INT64],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             if condition < 1:
                 branch_prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
@@ -675,7 +675,7 @@ def test_dsa_rp_keeps_logically_ordered_cross_pipe_handoff():
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             scratch: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             updated = pl.store(prior, [0, 0], scratch)
@@ -696,10 +696,11 @@ def test_no_access_operation_has_no_exact_pipe(ascend_backend, op_name):
         def main(
             self,
             output: pl.Tensor[[16, 16], pl.FP32],
+            destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             created = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             viewed = pl.tensor.view(output, [16, 16])
-            return pl.store(created, [0, 0], viewed)
+            return pl.assemble(destination, pl.store(created, [0, 0], viewed), [0, 0])
 
     call = _find_call(Before, op_name)
     assert testing.get_execution_memory_access_evidence(op_name) == "no_access"
@@ -726,7 +727,7 @@ def test_dsa_rp_tracks_tmov_x2zz_write_workspace(ascend_backend):
             self,
             input_a: pl.Tensor[[1, 32], pl.UINT8],
             input_b: pl.Tensor[[1, 96], pl.UINT8],
-            output: pl.Tensor[[16, 2], pl.UINT8],
+            output: pl.Out[pl.Tensor[[16, 2], pl.UINT8]],
         ) -> pl.Tensor[[16, 2], pl.UINT8]:
             source = pl.load(input_a, [0, 0], [1, 32], target_memory=pl.Mem.Vec)
             temporary = pl.tile.create([1, 96], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -752,7 +753,7 @@ def test_matmul_acc_functional_access_does_not_poison_allocation(ascend_backend)
             target_input: pl.Tensor[[16, 16], pl.FP32],
             lhs_input: pl.Tensor[[16, 16], pl.BF16],
             rhs_input: pl.Tensor[[16, 16], pl.BF16],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             target = pl.load(target_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             lhs_l1 = pl.load(lhs_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
@@ -797,7 +798,7 @@ def test_dsa_rp_recognizes_l1_to_l0_route(ascend_backend):
             input_a: pl.Tensor[[16, 16], pl.BF16],
             input_b: pl.Tensor[[16, 16], pl.BF16],
             rhs_input: pl.Tensor[[16, 16], pl.BF16],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             prior_l0 = pl.tile.move(prior, target_memory=pl.Mem.Left)
@@ -824,7 +825,7 @@ def test_dsa_rp_recognizes_l0_to_l1_route(ascend_backend):
             lhs_input: pl.Tensor[[16, 16], pl.BF16],
             rhs_input: pl.Tensor[[16, 16], pl.BF16],
             later_input: pl.Tensor[[16, 16], pl.FP32],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             target = pl.load(target_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             lhs_l1 = pl.load(lhs_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
@@ -859,7 +860,7 @@ def test_dsa_rp_uses_backend_memory_graph_for_acc_to_vec_route(ascend_backend, e
             lhs_input: pl.Tensor[[16, 16], pl.BF16],
             rhs_input: pl.Tensor[[16, 16], pl.BF16],
             later_input: pl.Tensor[[16, 16], pl.FP32],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             lhs_l1 = pl.load(lhs_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
             rhs_l1 = pl.load(rhs_input, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
@@ -886,7 +887,7 @@ def test_dsa_rp_reinterpret_view_is_metadata_only(consume_view):
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             viewed: pl.Tile[[64, 64], pl.INT32] = pl.tile.reinterpret_view(prior, dtype=pl.INT32)
@@ -901,7 +902,7 @@ def test_dsa_rp_reinterpret_view_is_metadata_only(consume_view):
             self,
             input_a: pl.Tensor[[64, 64], pl.FP32],
             input_b: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             _viewed: pl.Tile[[64, 64], pl.INT32] = pl.tile.reinterpret_view(prior, dtype=pl.INT32)
@@ -926,7 +927,7 @@ def test_dsa_rp_unit_edges_and_placement_are_deterministic():
             input_b: pl.Tensor[[64, 64], pl.FP32],
             input_c: pl.Tensor[[64, 64], pl.FP32],
             input_d: pl.Tensor[[64, 64], pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             prior_a = pl.load(input_a, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             _used_a = pl.add(prior_a, prior_a)

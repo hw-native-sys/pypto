@@ -71,10 +71,10 @@ class AllGatherMesh:
     def gather_step(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, GATHERED], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, GATHERED], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, GATHERED], pl.FP32]],
+    ):
         """Monolithic allgather: stage, barrier, gather all peers in one kernel."""
         ctx = pld.get_comm_ctx(scratch)
         my_rank = pld.rank(ctx)
@@ -107,18 +107,17 @@ class AllGatherMesh:
         for peer in pl.range(nranks):
             recv = pld.tile.remote_load(scratch, peer=peer, offsets=[0, 0], shape=[1, SIZE])
             pl.store(recv, [0, peer * SIZE], out)
-        return out
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_orch(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, GATHERED], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, GATHERED], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, GATHERED], pl.FP32]],
+    ):
         """Per-device orchestration wrapper around ``gather_step``."""
-        return self.gather_step(inp, out, scratch, signal)
+        self.gather_step(inp, scratch, signal, out)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(
@@ -135,9 +134,9 @@ class AllGatherMesh:
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
             self.chip_orch(
                 inputs[r],
-                outputs[r],
                 scratch,
                 signal,
+                outputs[r],
                 device=r,
             )
         return outputs

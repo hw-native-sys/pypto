@@ -65,10 +65,12 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 # annotate
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["annotate"]
@@ -77,9 +79,11 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 y = x  # trailing
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["trailing"]
@@ -88,10 +92,12 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 """hello world"""
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["hello world"]
@@ -100,11 +106,13 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 """doc"""
                 # hash
                 y = x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         assert stmts[0].leading_comments == ["doc", "hash"]
@@ -113,13 +121,15 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 y = x
                 # main loop
                 for i in pl.range(16):  # tiles
                     # body
                     y = y + 1.0
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         # stmts: [AssignStmt y=x, ForStmt, ReturnStmt]
@@ -142,7 +152,9 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 # check positivity
                 if x > 0.0:  # positive
                     # print x
@@ -150,7 +162,7 @@ class TestAttachInParsedProgram:
                 # fallback
                 else:
                     y = -x
-                return y
+                return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         if_stmt = next(s for s in stmts if isinstance(s, ir.IfStmt))
@@ -177,11 +189,13 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(
+                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+                ) -> pl.Tensor[[1], pl.FP32]:
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail
-                    return x
+                    return pl.write(destination, [0], x)
 
         # The tail comment must NOT attach to the outer return stmt.
         stmts = _body_stmts(P)
@@ -194,9 +208,11 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(
+                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+                ) -> pl.Tensor[[1], pl.FP32]:
                     y = x
-                    return y
+                    return pl.write(destination, [0], y)
                     # trailing after return
 
     def test_tail_in_if_then_branch_warns(self):
@@ -205,13 +221,15 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(
+                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+                ) -> pl.Tensor[[1], pl.FP32]:
                     if x > 0.0:
                         y = x
                         # tail in then
                     else:
                         y = -x
-                    return y
+                    return pl.write(destination, [0], y)
 
 
 class TestSiblingBlockAttribution:
@@ -224,14 +242,16 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(
+                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+                ) -> pl.Tensor[[1], pl.FP32]:
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail of first for
                     for j in pl.range(4):
                         # leading for y
                         y = x * 2.0
-                    return y
+                    return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         # The second for-loop's first body stmt should carry the leading comment.
@@ -249,14 +269,16 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+                def main(
+                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+                ) -> pl.Tensor[[1], pl.FP32]:
                     if x > 0.0:
                         y = x
                         # tail in first if
                     if x < 0.0:
                         # leading in second if
                         y = -x
-                    return y
+                    return pl.write(destination, [0], y)
 
         stmts = _body_stmts(P)
         if_stmts = [s for s in stmts if isinstance(s, ir.IfStmt)]
@@ -275,13 +297,15 @@ class TestWrappedHeaderComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 for i in pl.range(
                     4,
                     # wrap comment
                 ):
                     x = x + 1.0
-                return x
+                return pl.write(destination, [0], x)
 
         stmts = _body_stmts(P)
         for_stmt = next(s for s in stmts if isinstance(s, ir.ForStmt))
@@ -297,10 +321,12 @@ class TestRoundTripIdempotency:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(
+                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 # outer
                 y = x  # trailing
-                return y
+                return pl.write(destination, [0], y)
 
         src1 = ir.python_print(P)
         P2 = pl.parse_program(src1)

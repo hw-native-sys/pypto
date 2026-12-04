@@ -67,10 +67,10 @@ class AllToAllMesh:
     def exchange_step(
         self,
         inp: pl.Tensor[[NR, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[NR, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
+    ):
         """Push-based mesh all-to-all on window-bound ``data`` / ``signal``."""
         ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
@@ -108,17 +108,15 @@ class AllToAllMesh:
             chunk = pl.load(data, [src, 0], [1, SIZE])
             pl.store(chunk, [src, 0], out)
 
-        return out
-
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_orch(
         self,
         inp: pl.Tensor[[NR, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[NR, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[NR, SIZE], pl.FP32]:
-        return self.exchange_step(inp, out, data, signal)
+        out: pl.Out[pl.Tensor[[NR, SIZE], pl.FP32]],
+    ):
+        self.exchange_step(inp, data, signal, out)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(
@@ -132,7 +130,7 @@ class AllToAllMesh:
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [NR, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [NR, 1], dtype=pl.INT32)
-            self.chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            self.chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
 

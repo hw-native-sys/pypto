@@ -402,12 +402,12 @@ class Before:
         pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
 
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, dst: pl.Tensor[[8, 8], pl.FP32]) -> pl.Tensor[[8, 8], pl.FP32]:
+    def kernel(self, dst: pl.InOut[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
         updated = pl.simt.launch(self.update, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
         return updated
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, dst: pl.Tensor[[8, 8], pl.FP32]) -> pl.Tensor[[8, 8], pl.FP32]:
+    def main(self, dst: pl.InOut[pl.Tensor[[8, 8], pl.FP32]]) -> pl.Tensor[[8, 8], pl.FP32]:
         {first}
         {second}
         return second

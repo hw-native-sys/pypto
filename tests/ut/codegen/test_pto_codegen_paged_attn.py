@@ -64,7 +64,7 @@ class PagedAttention:
         self,
         qi: pl.Tensor[[16, 128], pl.BF16],
         kj: pl.Tensor[[128, 128], pl.BF16],
-        s_ij: pl.Tensor[[16, 128], pl.FP32],
+        s_ij: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
     ) -> pl.Tensor[[16, 128], pl.FP32]:
         q_tile: pl.Tile[[16, 128], pl.BF16] = pl.load(qi, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat)
         k_nat: pl.Tile[[128, 128], pl.BF16] = pl.load(
@@ -80,7 +80,7 @@ class PagedAttention:
         self,
         pij: pl.Tensor[[16, 128], pl.BF16],
         vj: pl.Tensor[[128, 128], pl.BF16],
-        oij: pl.Tensor[[16, 128], pl.FP32],
+        oij: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
     ) -> pl.Tensor[[16, 128], pl.FP32]:
         p_tile: pl.Tile[[16, 128], pl.BF16] = pl.load(
             pij, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat

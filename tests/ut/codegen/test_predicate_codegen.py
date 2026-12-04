@@ -42,7 +42,7 @@ class _WithPredicate:
         x: pl.Tensor[[512, 128], pl.FP32],
         out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         rc: pl.Out[pl.Tensor[[512, 128], pl.INT32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
+    ):
         with pl.manual_scope():
             rc, g_tid = pl.spmd_submit(self.gate, rc, core_num=1)
             out, _ = pl.spmd_submit(
@@ -53,7 +53,6 @@ class _WithPredicate:
                 deps=[g_tid],
                 predicate=(rc[0, 0] > 0),
             )
-        return out
 
 
 @pl.program
@@ -141,13 +140,12 @@ class Prog:
         x: pl.Tensor[[512, 128], pl.FP32],
         out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         rc: pl.Out[pl.Tensor[[512, 128], pl.INT32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
+    ):
         with pl.manual_scope():
             rc, g_tid = pl.spmd_submit(self.gate, rc, core_num=1)
             out, _ = pl.spmd_submit(
                 self.expert, x, out, core_num=1, deps=[g_tid], predicate=({PRED})
             )
-        return out
 """
 
 
@@ -243,12 +241,11 @@ class Prog:
         x: pl.Tensor[[512, 128], pl.FP32],
         out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         rc: pl.Out[pl.Tensor[[512, 128], pl.INT32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
+    ):
         with pl.spmd(1) as g_tid:
             rc = self.gate(rc)
         with pl.spmd(1, deps=[g_tid], predicate=({PRED})) as t:
             out = self.expert(x, out)
-        return out
 """
 
 
@@ -331,14 +328,13 @@ class Prog:
         x: pl.Tensor[[512, 128], pl.FP32],
         out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         rc: pl.Out[pl.Tensor[[512, 128], pl.INT32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
+    ):
         with pl.at(level=pl.Level.CORE_GROUP) as g_tid:
             g = pl.load(rc, [0, 0], [128, 128])
             rc = pl.store(g, [0, 0], rc)
         with pl.at(level=pl.Level.CORE_GROUP, deps=[g_tid], predicate=({PRED}){WINDOWIZE}) as t:
             v = pl.load(x, [0, 0], [128, 128])
             out = pl.store(v, [0, 0], out)
-        return out
 """
 
 

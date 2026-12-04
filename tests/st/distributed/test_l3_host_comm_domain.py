@@ -43,11 +43,11 @@ def read_host(
 @pl.jit
 def host_table_chip(
     inp: pl.Tensor[[1, 64], pl.FP32],
-    out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
     table: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
-) -> pl.Tensor[[1, 64], pl.FP32]:
+    out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+) -> None:
     table = fill_host(inp, table)
-    return read_host(table, out)
+    read_host(table, out)
 
 
 @pl.jit.host
@@ -58,7 +58,7 @@ def host_table_program(
     buf = pld.alloc_window_buffer([1, 64], dtype=pl.FP32, memory_source="host")
     for r in pl.range(2):
         table = pld.window(buf, [1, 64], dtype=pl.FP32)
-        host_table_chip(inputs[r], outputs[r], table, device=r)
+        host_table_chip(inputs[r], table, outputs[r], device=r)
     return outputs
 
 

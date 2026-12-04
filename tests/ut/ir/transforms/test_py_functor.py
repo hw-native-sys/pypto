@@ -42,10 +42,12 @@ class TestIRVisitor:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(0, 64):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         class Counter(ir.IRVisitor):
             def __init__(self):
@@ -66,10 +68,12 @@ class TestIRVisitor:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y = pl.add(x, 1.0)
                 z = pl.mul(y, 2.0)
-                return z
+                return pl.assemble(destination, z, [0])
 
         class CallCollector(ir.IRVisitor):
             def __init__(self):
@@ -162,10 +166,12 @@ class TestIRVisitor:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(0, 64):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         visitor = ir.IRVisitor()
         visitor.visit_program(Prog)  # Should not raise
@@ -216,10 +222,12 @@ class TestIRMutator:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(0, 64):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         mutator = ir.IRMutator()
         result = mutator.visit_program(Prog)
@@ -236,9 +244,8 @@ class TestPipelineIntegration:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y = pl.add(x, 1.0)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y = pl.add(x, 1.0)
 
         # Identity mutator wrapped as a pass
         my_pass = passes.create_program_pass(
@@ -274,10 +281,12 @@ class TestPipelineIntegration:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y = pl.add(x, 1.0)
                 z = pl.mul(y, 2.0)
-                return z
+                return pl.assemble(destination, z, [0])
 
         my_pass = passes.create_program_pass(analysis_transform, "AnalysisPass")
         my_pass(Prog)

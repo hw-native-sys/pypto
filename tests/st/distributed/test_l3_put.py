@@ -59,10 +59,10 @@ def _build_ring_put_program():
         def ring_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             src: pld.DistributedTensor[[1, SIZE], pl.FP32],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
             # Phase 1: stage-in — local input → this rank's own src window slice.
@@ -98,13 +98,13 @@ def _build_ring_put_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             src: pld.DistributedTensor[[1, SIZE], pl.FP32],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.ring_step(inp, out, src, dst, signal, peer)
+            return self.ring_step(inp, src, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -121,7 +121,7 @@ def _build_ring_put_program():
                 dst = pld.window(dst_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
                 # Ring partner: rank r pushes to peer = (r + 1) % nranks.
-                self.chip_orch(inputs[r], outputs[r], src, dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], src, dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return RingPut
@@ -146,10 +146,10 @@ def _build_ring_put_pipeline_program():
         def ring_step(
             self,
             inp: pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
-            out: pl.Out[pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]],
             src: pld.DistributedTensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
             dst: pld.DistributedTensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]:
             local = pl.load(inp, [0, 0], [PIPE_ROWS, PIPE_COLS])
@@ -177,13 +177,13 @@ def _build_ring_put_pipeline_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
-            out: pl.Out[pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]],
             src: pld.DistributedTensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
             dst: pld.DistributedTensor[[PIPE_ROWS, PIPE_COLS], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[PIPE_ROWS, PIPE_COLS], pl.FP32]:
-            return self.ring_step(inp, out, src, dst, signal, peer)
+            return self.ring_step(inp, src, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -200,7 +200,7 @@ def _build_ring_put_pipeline_program():
                 src = pld.window(src_buf, [PIPE_ROWS, PIPE_COLS], dtype=pl.FP32)
                 dst = pld.window(dst_buf, [PIPE_ROWS, PIPE_COLS], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs[r], src, dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], src, dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return RingPutPipeline
@@ -220,10 +220,10 @@ def _build_atomic_add_program():
         def add_step(
             self,
             inp: pl.Tensor[[16, 16], pl.INT32],
-            out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             src: pld.DistributedTensor[[16, 16], pl.INT32],
             acc: pld.DistributedTensor[[16, 16], pl.INT32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             root: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[16, 16], pl.INT32]:
             ctx = pld.get_comm_ctx(acc)
@@ -269,13 +269,13 @@ def _build_atomic_add_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[16, 16], pl.INT32],
-            out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             src: pld.DistributedTensor[[16, 16], pl.INT32],
             acc: pld.DistributedTensor[[16, 16], pl.INT32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             root: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[16, 16], pl.INT32]:
-            return self.add_step(inp, out, src, acc, signal, root)
+            return self.add_step(inp, src, acc, signal, out, root)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -292,7 +292,7 @@ def _build_atomic_add_program():
                 acc = pld.window(acc_buf, [16, 16], dtype=pl.INT32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
                 # All ranks accumulate into root rank 0.
-                self.chip_orch(inputs[r], outputs[r], src, acc, signal, 0, device=r)
+                self.chip_orch(inputs[r], src, acc, signal, outputs[r], 0, device=r)
             return outputs
 
     return AtomicAddReduce
@@ -412,10 +412,10 @@ def _build_row_put_program():
         def row_step(
             self,
             inp: pl.Tensor[[2, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             src: pld.DistributedTensor[[2, SIZE], pl.FP32],
             dst: pld.DistributedTensor[[2, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
             local = pl.load(inp, [0, 0], [2, SIZE])
@@ -440,13 +440,13 @@ def _build_row_put_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[2, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             src: pld.DistributedTensor[[2, SIZE], pl.FP32],
             dst: pld.DistributedTensor[[2, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.row_step(inp, out, src, dst, signal, peer)
+            return self.row_step(inp, src, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -462,7 +462,7 @@ def _build_row_put_program():
                 src = pld.window(src_buf, [2, SIZE], dtype=pl.FP32)
                 dst = pld.window(dst_buf, [2, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs[r], src, dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], src, dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return RowPut
@@ -533,10 +533,10 @@ def _build_chunked_ring_put_program():
         def ring_step(
             self,
             inp: pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
-            out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
             src: pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
             dst: pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]:
             # Phase 1: stage-in — local input → this rank's own src window slice.
@@ -566,13 +566,13 @@ def _build_chunked_ring_put_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
-            out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
             src: pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
             dst: pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]:
-            return self.ring_step(inp, out, src, dst, signal, peer)
+            return self.ring_step(inp, src, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -588,7 +588,7 @@ def _build_chunked_ring_put_program():
                 src = pld.window(src_buf, [CHUNK_ROWS, CHUNK_COLS], dtype=pl.FP32)
                 dst = pld.window(dst_buf, [CHUNK_ROWS, CHUNK_COLS], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs[r], src, dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], src, dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return ChunkedRingPut

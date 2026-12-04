@@ -62,7 +62,7 @@ def matmul_slot_pingpong(
     b: pl.Tensor[[K, N], pl.FP32],
     out1: pl.Out[pl.Tensor[[M, N], pl.FP32]],
     out2: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-):
+) -> None:
     """Two matmuls per iteration into the two L0C slots, co-live until drained."""
     for _ in pl.spmd(1, name_hint="memref_slots_acc"):
         la: pl.Tile[[M, K], pl.FP32, pl.Mem.Mat] = pl.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)

@@ -90,8 +90,8 @@ def BuildBatchPagedAttentionProgram(
             self,
             query: pl.Tensor[[query_rows, head_dim], pl.BF16],
             key_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
-            sij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.FP32]],
             block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
+            sij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.FP32]],
             batch_count: pl.Scalar[pl.INT64],
             block_idx: pl.Scalar[pl.INT64],
             q_offset: pl.Scalar[pl.INT64],
@@ -135,11 +135,11 @@ def BuildBatchPagedAttentionProgram(
         def KernelSoftmaxPrepare(
             self,
             sij_batch: pl.Tensor[[batch_q_tile, block_size], pl.FP32],
+            context_lens: pl.Tensor[[batch], pl.INT32],
             pij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.BF16]],
             mij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
-            lij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
             scale_value: pl.Scalar[pl.FP32],
-            context_lens: pl.Tensor[[batch], pl.INT32],
+            lij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
             batch_count: pl.Scalar[pl.INT64],
             block_idx: pl.Scalar[pl.INT64],
         ) -> tuple[
@@ -194,8 +194,8 @@ def BuildBatchPagedAttentionProgram(
             self,
             pij_batch: pl.Tensor[[batch_q_tile, block_size], pl.BF16],
             value_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
-            oi_new_batch: pl.Out[pl.Tensor[[batch_q_tile, head_dim], pl.FP32]],
             block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
+            oi_new_batch: pl.Out[pl.Tensor[[batch_q_tile, head_dim], pl.FP32]],
             batch_count: pl.Scalar[pl.INT64],
             block_idx: pl.Scalar[pl.INT64],
             block_num: pl.Scalar[pl.INT64],
@@ -378,11 +378,11 @@ def BuildBatchPagedAttentionProgram(
             value_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
             block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
             context_lens: pl.Tensor[[batch], pl.INT32],
-            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
             config: pl.Tensor[[7], pl.INT64],
             size_query: pl.Tensor[[1], pl.INT64],
             size_key_cache: pl.Tensor[[1], pl.INT64],
             size_value_cache: pl.Tensor[[1], pl.INT64],
+            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
         ) -> pl.Tensor[[out_rows, head_dim], pl.FP32]:
             """Batch paged attention orchestration.
 
@@ -427,8 +427,8 @@ def BuildBatchPagedAttentionProgram(
                     sij_b = self.KernelQkMatmul(
                         query,
                         key_cache,
-                        sij_b,
                         block_table,
+                        sij_b,
                         batch_cfg,
                         bn,
                         q_offset,
@@ -439,11 +439,11 @@ def BuildBatchPagedAttentionProgram(
                     # Stage 2: Softmax prepare (FUNC_SOFTMAX_PREPARE, AIV / VECTOR)
                     pij_b, mij_b, lij_b = self.KernelSoftmaxPrepare(
                         sij_b,
+                        context_lens,
                         pij_b,
                         mij_b,
-                        lij_b,
                         1.0,
-                        context_lens,
+                        lij_b,
                         batch_cfg,
                         bn,
                     )
@@ -452,8 +452,8 @@ def BuildBatchPagedAttentionProgram(
                     oi_new_b = self.KernelPvMatmul(
                         pij_b,
                         value_cache,
-                        oi_new_b,
                         block_table,
+                        oi_new_b,
                         batch_cfg,
                         bn,
                         block_num_cfg,

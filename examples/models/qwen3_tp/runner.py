@@ -235,14 +235,14 @@ class Runner:
                 rows = slice(i * k.MAX_CACHE, (i + 1) * k.MAX_CACHE)
                 self.run(
                     f"tp_{mode}_attention_batch_chip",
-                    self.q_bf,
                     self.k_bf if prefill else self.k_cache[rows],
                     self.v_bf if prefill else self.v_cache[rows],
+                    mask,
+                    self.q_bf,
                     self.q,
                     self.key if prefill else self.k_ctx,
                     self.value if prefill else self.v_ctx,
                     scores,
-                    mask,
                     probs,
                     self.context,
                 )
@@ -281,14 +281,14 @@ class Runner:
                 self.hidden,
                 self.reduced,
                 w["post_norm"],
-                self.residual,
-                self.xn,
                 w["gate"],
                 w["up"],
+                w["down"],
+                self.residual,
+                self.xn,
                 self.gate,
                 self.up,
                 self.act,
-                w["down"],
                 self.partial,
             )
             self.allreduce()
@@ -297,20 +297,22 @@ class Runner:
     def _compute_grouped_layers(self, n_tok: int, prefill: bool) -> None:
         scores, probs, mask = self.attention[prefill]
         for i, w in enumerate(self.layers):
-            qkv = (
+            qkv_inputs = (
                 self.hidden,
                 w["input_norm"],
-                self.xn,
                 w["wq"],
                 w["wk"],
                 w["wv"],
-                self.q,
-                self.key,
-                self.value,
                 w["q_norm"],
                 w["k_norm"],
                 self.cos,
                 self.sin,
+            )
+            qkv_buffers = (
+                self.xn,
+                self.q,
+                self.key,
+                self.value,
                 self.k_cache,
                 self.v_cache,
                 self.q_bf,
@@ -320,12 +322,13 @@ class Runner:
             if prefill:
                 run_eager_kernel(
                     self.programs["tp_prefill_attention_reduce_chip"],
-                    *qkv,
-                    scores,
+                    *qkv_inputs,
                     mask,
+                    w["wo"],
+                    *qkv_buffers,
+                    scores,
                     probs,
                     self.context,
-                    w["wo"],
                     self.partial,
                     self.shared,
                     self.signal,
@@ -336,21 +339,21 @@ class Runner:
                 )
             else:
                 # Submit the full KV write before passing a read-only layer view.
-                self.run("tp_qkv_batch_chip", *qkv, i, self.position, n_tok)
+                self.run("tp_qkv_batch_chip", *qkv_inputs, *qkv_buffers, i, self.position, n_tok)
                 rows = slice(i * k.MAX_CACHE, (i + 1) * k.MAX_CACHE)
                 run_eager_kernel(
                     self.programs["tp_decode_attention_reduce_chip"],
-                    self.q_bf,
                     self.k_cache[rows],
                     self.v_cache[rows],
+                    mask,
+                    w["wo"],
+                    self.q_bf,
                     self.q,
                     self.k_ctx,
                     self.v_ctx,
                     scores,
-                    mask,
                     probs,
                     self.context,
-                    w["wo"],
                     self.partial,
                     self.shared,
                     self.signal,
@@ -358,17 +361,17 @@ class Runner:
                 )
             run_eager_kernel(
                 self.programs["tp_ffn_reduce_chip"],
-                self.hidden,
-                self.reduced,
                 w["post_norm"],
-                self.residual,
-                self.xn,
                 w["gate"],
                 w["up"],
+                w["down"],
+                self.hidden,
+                self.reduced,
+                self.residual,
+                self.xn,
                 self.gate,
                 self.up,
                 self.act,
-                w["down"],
                 self.partial,
                 self.shared,
                 self.signal,

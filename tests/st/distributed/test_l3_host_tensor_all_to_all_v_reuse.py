@@ -130,7 +130,7 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         scratch: pl.Out[pl.Tensor[[SCRATCH_ROWS + 1, 1], pl.INT32]],
         out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
         recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
+    ) -> None:
         # Rank-skewed slow consumer: burn the GM-store loop BEFORE reading
         # the window, so a fast rank genuinely overlaps this consumption.
         # The trailing marker row keeps `n_spin` itself observable even if
@@ -158,7 +158,6 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
                 flat_row = base + r
                 chunk = pl.load(data, [flat_row, 0], [1, SIZE])
                 out = pl.store(chunk, [flat_row, 0], out)
-        return out, recv_out
 
     @pl.jit
     def consume_orch(
@@ -168,8 +167,8 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         scratch: pl.Out[pl.Tensor[[SCRATCH_ROWS + 1, 1], pl.INT32]],
         out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
         recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
-        return consume_step(data, recv_counts, n_spin, scratch, out, recv_out)
+    ) -> None:
+        consume_step(data, recv_counts, n_spin, scratch, out, recv_out)
 
     @pl.jit.host
     def host_orch(
@@ -178,7 +177,7 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         scratch: pl.Out[pl.Tensor[[N_CALLS, nr, SCRATCH_ROWS + 1, 1], pl.INT32]],
         outputs: pl.Out[pl.Tensor[[N_CALLS, nr, total, SIZE], pl.FP32]],
         recv_outputs: pl.Out[pl.Tensor[[N_CALLS, nr, nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[N_CALLS, nr, total, SIZE], pl.FP32], pl.Tensor[[N_CALLS, nr, nr, 1], pl.INT32]]:
+    ) -> None:
         input_buf = pld.alloc_window_buffer(total * SIZE * pl.FP32.get_byte())
         data_buf = pld.alloc_window_buffer(total * SIZE * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(nr * pl.INT32.get_byte())
@@ -246,8 +245,6 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         for r in pl.range(pld.world_size()):
             spin = (pld.world_size() - 1 - r) * _SKEW_PER_CALL[2]
             consume_orch(data, recv, spin, scratch[2, r], outputs[2, r], recv_outputs[2, r], device=r)
-
-        return outputs, recv_outputs
 
     return host_orch
 

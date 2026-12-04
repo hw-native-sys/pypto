@@ -98,11 +98,10 @@ def _run_full_pipeline(program: ir.Program, last_pass: str) -> ir.Program:
     manager = PassManager(OptimizationStrategy.Default)
     names = manager.pass_names
     stop = names.index(last_pass)
+    pipeline = passes.PassPipeline()
     for pass_obj in manager.passes[: stop + 1]:
-        pipeline = passes.PassPipeline()
         pipeline.add_pass(pass_obj)
-        program = pipeline.run(program)
-    return program
+    return pipeline.run(program)
 
 
 def _allocated_branch(program: ir.Program) -> tuple[ir.IfStmt, list[ir.Stmt]]:

@@ -86,9 +86,10 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, dst)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -107,9 +108,10 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.kernel(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -127,9 +129,11 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -141,9 +145,11 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.kernel(x, attrs={"arg_directions": [pl.adir.inout]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -168,9 +174,10 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, dst)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -189,9 +196,10 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.kernel(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -220,10 +228,12 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, local)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -238,10 +248,12 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 r = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -267,11 +279,13 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 local = self.kernel(x, local)
                 local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -286,13 +300,15 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 local = self.kernel(
                     x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                 )
                 local = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -319,11 +335,13 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for _i in pl.parallel(4):
                     local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -338,13 +356,15 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for _i in pl.parallel(4):
                     local = self.kernel(
                         x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                     )
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -371,14 +391,16 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 initial: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for _i, (carried,) in pl.range(0, 4, 1, init_values=(initial,)):
                     fresh: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                     fresh_result: pl.Tensor[[64], pl.FP32] = self.kernel(x, fresh)
                     (carried_rv,) = pl.yield_(fresh_result)
                 result: pl.Tensor[[64], pl.FP32] = self.kernel(x, carried_rv)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
@@ -393,7 +415,9 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 initial = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for _i, (carried,) in pl.range(0, 4, 1, init_values=(initial,)):
                     fresh = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
@@ -402,7 +426,7 @@ class TestDeriveDirectionMatrix:
                     )
                     (carried_rv,) = pl.yield_(fresh_result)
                 result = self.kernel(x, carried_rv, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -427,6 +451,7 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 keep_going: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 initial: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for (carried,) in pl.while_(init_values=(initial,)):
@@ -435,7 +460,7 @@ class TestDeriveDirectionMatrix:
                     fresh_result: pl.Tensor[[64], pl.FP32] = self.kernel(x, fresh)
                     (carried_rv,) = pl.yield_(fresh_result)
                 result: pl.Tensor[[64], pl.FP32] = self.kernel(x, carried_rv)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
@@ -454,6 +479,7 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 keep_going: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 initial = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for (carried,) in pl.while_(init_values=(initial,)):
@@ -464,7 +490,7 @@ class TestDeriveDirectionMatrix:
                     )
                     (carried_rv,) = pl.yield_(fresh_result)
                 result = self.kernel(x, carried_rv, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -489,7 +515,9 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 initial: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (carried,) in pl.range(0, 4, 1, init_values=(initial,)):
                     lhs: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
@@ -502,7 +530,7 @@ class TestDeriveDirectionMatrix:
                         selected: pl.Tensor[[64], pl.FP32] = pl.yield_(rhs_result)
                     (carried_rv,) = pl.yield_(selected)
                 result: pl.Tensor[[64], pl.FP32] = self.kernel(x, carried_rv)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
@@ -517,7 +545,9 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 initial = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for i, (carried,) in pl.range(0, 4, 1, init_values=(initial,)):
                     lhs = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
@@ -530,7 +560,7 @@ class TestDeriveDirectionMatrix:
                         selected = pl.yield_(rhs_result)
                     (carried_rv,) = pl.yield_(selected)
                 result = self.kernel(x, carried_rv, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -556,13 +586,15 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for _i in pl.parallel(4):
                     local = self.kernel(x, local)
                 for _j in pl.parallel(4):
                     local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -577,7 +609,9 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for _i in pl.parallel(4):
                     local = self.kernel(
@@ -585,7 +619,7 @@ class TestDeriveDirectionMatrix:
                     )
                 for _j in pl.parallel(4):
                     local = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -611,12 +645,14 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for _i in pl.parallel(4):
                     for _j in pl.range(4):
                         local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -631,14 +667,16 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for _i in pl.parallel(4):
                     for _j in pl.range(4):
                         local = self.kernel(
                             x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]}
                         )
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -663,12 +701,14 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for _i in pl.range(4):
                     for _j in pl.parallel(4):
                         local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -683,14 +723,16 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 for _i in pl.range(4):
                     for _j in pl.parallel(4):
                         local = self.kernel(
                             x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]}
                         )
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -716,12 +758,14 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 local = self.kernel(x, local)
                 for _i in pl.parallel(4):
                     local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -736,14 +780,16 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 local = self.kernel(
                     x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                 )
                 for _i in pl.parallel(4):
                     local = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -773,13 +819,14 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 i: pl.Scalar[pl.INDEX] = 0
                 while i < n:
                     local = self.kernel(x, local)
                     i = i + 1
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -798,13 +845,14 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 i: pl.Scalar[pl.INDEX] = 0
                 while i < n:
                     local = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
                     i = i + 1
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -834,11 +882,12 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 flag: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 if flag:
                     local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -857,13 +906,14 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 flag: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 if flag:
                     local = self.kernel(
                         x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
                     )
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -893,12 +943,13 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 flag: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 local = self.kernel(x, local)
                 if flag:
                     local = self.kernel(x, local)
-                return local
+                return pl.assemble(destination, local, [0])
 
         @pl.program
         class Expected:
@@ -917,6 +968,7 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 flag: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 local = self.kernel(
@@ -924,7 +976,7 @@ class TestDeriveDirectionMatrix:
                 )
                 if flag:
                     local = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return local
+                return pl.assemble(destination, local, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -954,10 +1006,11 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for _i in pl.range(4):
                     dst = self.kernel(x, dst)
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         @pl.program
         class Expected:
@@ -976,10 +1029,11 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for _i in pl.range(4):
                     dst = self.kernel(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1015,10 +1069,11 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[256], pl.FP32],
+                destination: pl.Out[pl.Tensor[[256], pl.FP32]],
             ) -> pl.Tensor[[256], pl.FP32]:
                 for _i in pl.range(4):
                     dst = self.kernel(x, _i * 64, dst)
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         @pl.program
         class Expected:
@@ -1038,6 +1093,7 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[256], pl.FP32],
+                destination: pl.Out[pl.Tensor[[256], pl.FP32]],
             ) -> pl.Tensor[[256], pl.FP32]:
                 for _i in pl.range(4):
                     dst = self.kernel(
@@ -1046,7 +1102,7 @@ class TestDeriveDirectionMatrix:
                         dst,
                         attrs={"arg_directions": [pl.adir.input, pl.adir.scalar, pl.adir.inout]},
                     )
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1077,10 +1133,11 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 dst = self.kernel(x, dst)
                 dst = self.kernel(x, dst)
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         @pl.program
         class Expected:
@@ -1099,10 +1156,11 @@ class TestDeriveDirectionMatrix:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 dst = self.kernel(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
                 dst = self.kernel(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]})
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1383,10 +1441,12 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, local)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -1401,10 +1461,12 @@ class TestDeriveDirectionMatrix:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = pl.tensor.create([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
                 r = self.kernel(x, local, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1432,10 +1494,12 @@ class TestDeriveIdempotent:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, local)
-                return r
+                return pl.assemble(destination, r, [0])
 
         once = passes.derive_call_directions()(Prog)
         twice = passes.derive_call_directions()(once)
@@ -1473,11 +1537,12 @@ class TestDerivePreservesExplicit:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(
                     x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output]}
                 )
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         # Explicit directions survive untouched: After is structurally Before.
@@ -1885,10 +1950,12 @@ class TestVerifyPositive:
                 return ret
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, local)
-                return r
+                return pl.assemble(destination, r, [0])
 
         out = passes.derive_call_directions()(Prog)
         # Should not raise.
@@ -1948,9 +2015,10 @@ class TestVerifyNegative:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x, dst)
-                return r
+                return pl.assemble(destination, r, [0])
 
         return _RewriteUserCall(call_dirs).run(Prog)
 
@@ -1978,9 +2046,11 @@ class TestVerifyAutoDepsPositive:
                 return x
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(x)
-                return r
+                return pl.assemble(destination, r, [0])
 
         prog = _RewriteUserCall([ir.ArgDirection.OutputExisting]).run(Prog)
         _verify_call_directions(prog)
@@ -2259,9 +2329,10 @@ class TestNoDepOverride:
                 self,
                 a: pl.Tensor[[16, 16], pl.FP32],
                 b: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 b = self.kernel(a, pl.no_dep(b))
-                return b
+                return pl.assemble(destination, b, [0, 0])
 
         @pl.program
         class Expected:
@@ -2278,6 +2349,7 @@ class TestNoDepOverride:
                 self,
                 a: pl.Tensor[[16, 16], pl.FP32],
                 b: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 # 0=a Input; 1=b marked NoDep, overriding the auto-derived
                 # OutputExisting.
@@ -2289,7 +2361,7 @@ class TestNoDepOverride:
                         "arg_direction_overrides": [1],
                     },
                 )
-                return b
+                return pl.assemble(destination, b, [0, 0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2340,9 +2412,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.group(x, dst)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -2371,11 +2444,12 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # `dst` resolves to OutputExisting because the Group's `out` is
                 # now Out; a stale `In` would have left this as Input.
                 r = self.group(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2402,9 +2476,11 @@ class TestMaterializeWrapperDirections:
                 return r
 
             @pl.function
-            def main(self, acc: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, acc: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.shard(acc)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -2423,9 +2499,11 @@ class TestMaterializeWrapperDirections:
                 return r
 
             @pl.function
-            def main(self, acc: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, acc: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.shard(acc, attrs={"arg_directions": [pl.adir.inout]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2469,9 +2547,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.outer(x, dst)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -2510,9 +2589,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.outer(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2543,8 +2623,8 @@ class TestMaterializeWrapperDirections:
             @pl.function(type=pl.FunctionType.Group)
             def group(
                 self,
-                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out: pl.Tensor[[64], pl.FP32],
+                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # `scratch` is only ever read by the inner call.
                 r: pl.Tensor[[64], pl.FP32] = self.kernel(scratch, out)
@@ -2555,9 +2635,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 a: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                r: pl.Tensor[[64], pl.FP32] = self.group(a, dst)
-                return r
+                r: pl.Tensor[[64], pl.FP32] = self.group(dst, a)
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
@@ -2576,8 +2657,8 @@ class TestMaterializeWrapperDirections:
             @pl.function(type=pl.FunctionType.Group, level=pl.Level.CORE_GROUP, role=pl.Role.SubWorker)
             def group(
                 self,
-                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
+                scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.kernel(
                     scratch, out, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]}
@@ -2589,14 +2670,15 @@ class TestMaterializeWrapperDirections:
                 self,
                 a: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # `a` resolves to OutputExisting *because* group's `scratch`
                 # survived as Out — the monotone-merge guarantee, observable at
                 # the call site.
                 r = self.group(
-                    a, dst, attrs={"arg_directions": [pl.adir.output_existing, pl.adir.output_existing]}
+                    dst, a, attrs={"arg_directions": [pl.adir.output_existing, pl.adir.output_existing]}
                 )
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.derive_call_directions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2645,9 +2727,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 d: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.a(x, d)
-                return r
+                return pl.assemble(destination, r, [0])
 
             @pl.function(type=pl.FunctionType.Group)
             def z(
@@ -2694,9 +2777,10 @@ class TestMaterializeWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 d: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.a(x, d, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
             @pl.function(type=pl.FunctionType.Group, level=pl.Level.CORE_GROUP, role=pl.Role.SubWorker)
             def z(
@@ -2780,9 +2864,10 @@ class TestVerifyWrapperDirections:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 dst: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 r = self.group(x, dst, attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing]})
-                return r
+                return pl.assemble(destination, r, [0])
 
         _verify_call_directions(Fresh)
 

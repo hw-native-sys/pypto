@@ -109,8 +109,8 @@ def test_graph_type_on_the_standalone_path():
 
 def test_plain_function_is_unaffected():
     @pl.function
-    def plain(x: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
-        return x
+    def plain(x: pl.Scalar[pl.INT32]):
+        pass
 
     assert plain.func_type == ir.FunctionType.Opaque
 

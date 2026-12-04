@@ -63,9 +63,11 @@ class TestBinopConstantFolding:
         ROPE_DIM = 8
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, ROPE_DIM // 2)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -82,9 +84,11 @@ class TestBinopConstantFolding:
         B = 20
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, A + B)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -101,9 +105,11 @@ class TestBinopConstantFolding:
         FACTOR = 2
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, BASE * FACTOR)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -118,9 +124,11 @@ class TestBinopConstantFolding:
         M = 5
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, N % M)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -136,9 +144,11 @@ class TestBinopConstantFolding:
         C = 4
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, (A + B) // C)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -153,9 +163,11 @@ class TestBinopConstantFolding:
         B = 4.0
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result = pl.mul(x, A / B)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -175,9 +187,11 @@ class TestUnaryopConstantFolding:
         VAL = 42
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+        def func(
+            x: pl.Tensor[[64], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.INT32]]
+        ) -> pl.Tensor[[64], pl.INT32]:
             result = pl.mul(x, -VAL)
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -203,11 +217,12 @@ class TestMixedExpressionFallback:
         def func(
             x: pl.Tensor[[64], pl.FP32],
             cfg: pl.Tensor[[1], pl.INT32],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             idx: pl.Scalar[pl.INT32] = pl.tensor.read(cfg, [0])
             shifted: pl.Scalar[pl.INT32] = idx + OFFSET
             result = pl.mul(x, shifted)
-            return result
+            return pl.assemble(destination, result, [0])
 
         # The `idx + OFFSET` must remain an Add node, not folded
         body = func.body
@@ -239,10 +254,12 @@ class TestMixedExpressionFallback:
         """Operations on DSL-defined variables should not attempt folding."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             a = pl.add(x, x)
             b = pl.sub(a, x)
-            return b
+            return pl.assemble(destination, b, [0])
 
         assert isinstance(func, ir.Function)
         body = func.body
@@ -271,7 +288,7 @@ class TestDimensionEqualityAfterFolding:
             def main(
                 self,
                 src: pl.Tensor[[16, 8], pl.FP32],
-                out: pl.Tensor[[1, 4], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 4], pl.FP32]],
             ) -> pl.Tensor[[1, 4], pl.FP32]:
                 lo = pl.slice(src, [1, ROPE_DIM // 2], [0, 0])
                 hi = pl.slice(src, [1, ROPE_DIM // 2], [0, ROPE_DIM // 2])
@@ -298,7 +315,7 @@ class TestDimensionEqualityAfterFolding:
         @pl.function
         def func(
             src: pl.Tensor[[16, 8], pl.FP32],
-            out: pl.Tensor[[1, 8], pl.FP32],
+            out: pl.Out[pl.Tensor[[1, 8], pl.FP32]],
         ) -> pl.Tensor[[1, 8], pl.FP32]:
             lo = pl.slice(src, [1, A // 2], [0, 0])
             hi = pl.slice(src, [1, B * 1], [0, 0])
@@ -323,12 +340,13 @@ class TestScopeShadowingSafety:
         def func(
             x: pl.Tensor[[64], pl.FP32],
             cfg: pl.Tensor[[1], pl.INDEX],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             N: pl.Scalar[pl.INDEX] = pl.tensor.read(cfg, [0])
             # ``N // 2`` is an INDEX scalar; a tensor scalar operand may not carry
             # `index`, so cast it explicitly (folding behaviour is unaffected).
             result = pl.mul(x, pl.cast(N // 2, pl.INT32))
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         body = func.body
@@ -352,12 +370,13 @@ class TestScopeShadowingSafety:
         def func(
             x: pl.Tensor[[64], pl.FP32],
             cfg: pl.Tensor[[1], pl.INDEX],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             idx: pl.Scalar[pl.INDEX] = pl.tensor.read(cfg, [0])
             # ``idx + M`` is an INDEX scalar; a tensor scalar operand may not carry
             # `index`, so cast it explicitly (folding behaviour is unaffected).
             result = pl.mul(x, pl.cast(idx + M, pl.INT32))
-            return result
+            return pl.assemble(destination, result, [0])
 
         assert isinstance(func, ir.Function)
         mul_calls = _collect_call_args(func, _OP_TENSOR_MULS)
@@ -397,11 +416,13 @@ class TestSymbolicShapeEquality:
         C = 64
 
         @pl.function
-        def func(a: pl.Tensor[[8, 256], pl.BF16]) -> pl.Tensor[[8, 64], pl.BF16]:
+        def func(
+            a: pl.Tensor[[8, 256], pl.BF16], destination: pl.Out[pl.Tensor[[8, 64], pl.BF16]]
+        ) -> pl.Tensor[[8, 64], pl.BF16]:
             out = a[:, 0:C]
             for k in pl.range(C, 256, C):
                 out = a[:, k : k + C]
-            return out
+            return pl.assemble(destination, out, [0, 0])
 
         assert isinstance(func, ir.Function)
         _assert_all_slice_extents_are_constint(func, [8, C])
@@ -411,11 +432,13 @@ class TestSymbolicShapeEquality:
         S = 32
 
         @pl.function
-        def func(a: pl.Tensor[[8, 256], pl.BF16]) -> pl.Tensor[[8, 32], pl.BF16]:
+        def func(
+            a: pl.Tensor[[8, 256], pl.BF16], destination: pl.Out[pl.Tensor[[8, 32], pl.BF16]]
+        ) -> pl.Tensor[[8, 32], pl.BF16]:
             out = a[:, 0:S]
             for i in pl.range(8):
                 out = a[:, i * S : (i + 1) * S]
-            return out
+            return pl.assemble(destination, out, [0, 0])
 
         assert isinstance(func, ir.Function)
         _assert_all_slice_extents_are_constint(func, [8, S])
@@ -428,11 +451,13 @@ class TestSymbolicShapeEquality:
         C = 64
 
         @pl.function
-        def func(a: pl.Tensor[[8, 256], pl.BF16]) -> pl.Tensor[[8, 64], pl.BF16]:
+        def func(
+            a: pl.Tensor[[8, 256], pl.BF16], destination: pl.Out[pl.Tensor[[8, 64], pl.BF16]]
+        ) -> pl.Tensor[[8, 64], pl.BF16]:
             chunk = a[:, 0:C]
             for k in pl.range(C, 256, C):
                 chunk = a[:, k : k + C]
-            return chunk
+            return pl.assemble(destination, chunk, [0, 0])
 
         # `k + C - k` simplifies to the literal C, so both slices keep shape [8, 64]
         _assert_all_slice_extents_are_constint(func, [8, C])
@@ -447,12 +472,13 @@ class TestSymbolicShapeEquality:
         def func(
             src: pl.Tensor[[1, 128], pl.FP32],
             out: pl.Tensor[[1, 32], pl.FP32],
+            destination: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             for k in pl.range(0, 64, HALF):
                 lo = src[:, k : k + HALF]
                 hi = src[:, k + HALF : k + HALF + HALF]
                 out = pl.sub(lo, hi)
-            return out
+            return pl.assemble(destination, out, [0, 0])
 
         # Both extents cancel to the literal HALF, so the operands broadcast
         _assert_all_slice_extents_are_constint(func, [1, HALF])

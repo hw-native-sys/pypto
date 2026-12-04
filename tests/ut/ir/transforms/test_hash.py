@@ -670,10 +670,8 @@ class TestHashTypeLadderParity:
                     pl.Mem.Vec,
                     pl.TileView(valid_shape=[32, 32], pad=pl.PadValue.zero),
                 ],
-            ) -> pl.Tile[
-                [64, 32], pl.FP32, pl.Mem.Vec, pl.TileView(valid_shape=[32, 32], pad=pl.PadValue.zero)
-            ]:
-                return x
+            ):
+                pass
 
         main = Mod["main"]
         assert main is not None

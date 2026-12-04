@@ -33,7 +33,7 @@ class AddKernelDynamic:
         self,
         a: pl.Tensor[[M, N], pl.FP32],
         b: pl.Tensor[[M, N], pl.FP32],
-        output: pl.Tensor[[M, N], pl.FP32],
+        output: pl.Out[pl.Tensor[[M, N], pl.FP32]],
     ) -> pl.Tensor[[M, N], pl.FP32]:
         """Adds two tensors element-wise with dynamic shapes: result = a + b"""
         a_tile = pl.load(a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec)
@@ -52,7 +52,7 @@ class AddKernelValidShape:
         self,
         a: pl.Tensor[[128, 128], pl.FP32],
         b: pl.Tensor[[128, 128], pl.FP32],
-        output: pl.Tensor[[128, 128], pl.FP32],
+        output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         M: pl.Scalar[pl.INDEX],
         N: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
@@ -73,7 +73,7 @@ class AddKernelValidShapeExpr:
         self,
         a: pl.Tensor[[128, 128], pl.FP32],
         b: pl.Tensor[[128, 128], pl.FP32],
-        output: pl.Tensor[[128, 128], pl.FP32],
+        output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         M: pl.Scalar[pl.INDEX],
         N: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
@@ -95,7 +95,7 @@ class AddKernelLoopDynamic:
         self,
         a: pl.Tensor[[M, 128], pl.FP32],
         b: pl.Tensor[[M, 128], pl.FP32],
-        output: pl.Tensor[[M, 128], pl.FP32],
+        output: pl.Out[pl.Tensor[[M, 128], pl.FP32]],
     ) -> pl.Tensor[[M, 128], pl.FP32]:
         """Adds two tensors element-wise with dynamic shapes: result = a + b"""
         M = pl.tensor.dim(a, 0)
@@ -118,7 +118,7 @@ class AddKernelCompositeDim:
         self,
         a: pl.Tensor[[M * 2, N], pl.FP32],
         b: pl.Tensor[[M * 2, N], pl.FP32],
-        output: pl.Tensor[[M * 2, N], pl.FP32],
+        output: pl.Out[pl.Tensor[[M * 2, N], pl.FP32]],
     ) -> pl.Tensor[[M * 2, N], pl.FP32]:
         """The ``2`` factor appears only inside the parameter shape expression."""
         a_tile = pl.load(a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec)
@@ -293,7 +293,7 @@ class AddKernelTypeOnlyValidShape:
             pl.FP32,
             pl.TensorView(valid_shape=[M, VALID_ONLY], layout=pl.TensorLayout.ND),
         ],
-        output: pl.Tensor[[M, N], pl.FP32],
+        output: pl.Out[pl.Tensor[[M, N], pl.FP32]],
     ) -> pl.Tensor[[M, N], pl.FP32]:
         """Loads the full tile; the load intersects with the source valid region."""
         a_tile = pl.load(a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec)
@@ -346,7 +346,7 @@ def test_valid_shape_symbol_only_in_compound_slot_is_rejected():
                 pl.FP32,
                 pl.TensorView(valid_shape=[M, scaled * 2], layout=pl.TensorLayout.ND),
             ],
-            output: pl.Tensor[[M, N], pl.FP32],
+            output: pl.Out[pl.Tensor[[M, N], pl.FP32]],
         ) -> pl.Tensor[[M, N], pl.FP32]:
             a_tile = pl.load(a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec)
             return pl.store(a_tile, [0, 0], output)

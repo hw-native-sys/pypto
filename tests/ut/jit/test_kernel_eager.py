@@ -48,7 +48,7 @@ def copy_kernel(monkeypatch, tmp_path):
     @pl.jit
     def copy(x: pl.Tensor, step: pl.Scalar[pl.INT32], out: pl.Out[pl.Tensor]):
         out = copy_core(x, out)
-        return out, out
+        return out
 
     return copy
 
@@ -81,12 +81,12 @@ def test_real_compiler_cache_callback_and_retirement(eager_env, copy_kernel, stu
     env = eager_env
     env.init()
     x, out = env.tensor(), env.tensor()
-    assert copy_kernel(x, 3, out) == (out, out)
+    assert copy_kernel(x, 3, out) is out
     assert not env.runs and len(env.state._submissions) == 1
     artifact = next(iter(copy_kernel._cache.values()))
     assert isinstance(artifact, CompiledArtifact)
     assert artifact.execution_capabilities.modes == (ArtifactExecutionMode.KERNEL,)
-    assert artifact.metadata is not None and artifact.metadata.return_aliases == (2, 2)
+    assert artifact.metadata is not None and artifact.metadata.return_aliases == (2,)
     metadata = json.loads((artifact.output_dir / "compiled_meta.json").read_text())
     assert metadata["supported_execution_modes"] == ["kernel"]
     config_source = (artifact.output_dir / "kernel_config.py").read_text()
@@ -145,7 +145,7 @@ def test_capture_uses_only_eager_warmed_entries(eager_env, copy_kernel, stub_dev
     monkeypatch.setattr(
         env.state, "ensure_callable", lambda *a: pytest.fail("registered or loaded during capture")
     )
-    assert copy_kernel(x, 2, out) == (out, out)
+    assert copy_kernel(x, 2, out) is out
     with pytest.raises(RuntimeError, match="not prepared"):
         copy_kernel(env.tensor((32, 16)), 2, env.tensor((32, 16)))
     registrations = env.state._registrations.copy()
@@ -507,7 +507,7 @@ def test_default_compile_target_uses_initialized_config(
     kwargs = {"config": options} if default_options else {}
     x, out = env.tensor(), env.tensor()
     assert passes.PassContext.current() is None
-    assert copy_kernel(x, 1, out, **kwargs) == (out, out)
+    assert copy_kernel(x, 1, out, **kwargs) is out
     key, artifact = next(iter(copy_kernel._cache.items()))
     assert key.platform == artifact.platform == "a2a3"
     assert dict(key.compile_opts)["runtime"] == runtime

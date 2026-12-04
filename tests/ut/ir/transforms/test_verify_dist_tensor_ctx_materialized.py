@@ -89,8 +89,8 @@ def test_program_without_get_comm_ctx_passes():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def kernel(self, x: pl.Tensor[[64], pl.FP32]):
+            pass
 
     assert _errors(P) == []
 

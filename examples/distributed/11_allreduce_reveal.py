@@ -75,10 +75,10 @@ def build_reveal_allreduce(nr: int, mode: str):
         def reduce_step(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[sig_rows, sig_cols], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Chip kernel: stage-in, one builtin call, stage-out."""
 
             # Phase 1 — stage this rank's slice into its window slot.
@@ -91,18 +91,18 @@ def build_reveal_allreduce(nr: int, mode: str):
 
             # Phase 3 — stage-out: the reduced slice back to the local output.
             recv = pl.load(data, [0, 0], [1, SIZE])
-            return pl.store(recv, [0, 0], y)
+            pl.store(recv, [0, 0], y)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def per_rank(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[sig_rows, sig_cols], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: one incore call, on this device."""
-            return self.reduce_step(x, y, data, signal)
+            self.reduce_step(x, data, signal, y)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def allreduce_reveal(
@@ -116,7 +116,7 @@ def build_reveal_allreduce(nr: int, mode: str):
             for r in pl.range(pld.world_size()):
                 data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [sig_rows, sig_cols], dtype=pl.INT32)
-                self.per_rank(x[r], y[r], data, signal, device=r)
+                self.per_rank(x[r], data, signal, y[r], device=r)
             return y
 
     return AllreduceReveal

@@ -525,7 +525,7 @@ def test_scope_nonallocating_policies_reject_written_tensors(policy):
 @pl.program
 class ReadWritePolicy:
     @pl.function
-    def main(self, x: pl.Tensor[[32, 32], pl.FP32]) -> pl.Tensor[[32, 32], pl.FP32]:
+    def main(self, x: pl.InOut[pl.Tensor[[32, 32], pl.FP32]]) -> pl.Tensor[[32, 32], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="read_write"):
             pl.set_cache_policy(x, pl.{type(policy).__name__}.{policy.name})
             value = pl.load(x, [0, 0], [32, 32])

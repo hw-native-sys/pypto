@@ -39,8 +39,10 @@ def test_plain_tensor_param_is_not_distributed_type():
     @pl.program
     class P:
         @pl.function
-        def f(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, x, [0])
 
     gvar = P.get_global_var("f")
     assert gvar is not None
@@ -56,8 +58,8 @@ def test_distributed_tensor_with_layout():
     @pl.program
     class P:
         @pl.function
-        def f(self, x: pld.DistributedTensor[[64], pl.FP32, pl.NZ]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(self, x: pld.DistributedTensor[[64], pl.FP32, pl.NZ]):
+            pass
 
     gvar = P.get_global_var("f")
     assert gvar is not None
@@ -83,10 +85,8 @@ def test_distributed_tensor_ignores_explicit_layout_window_buffer_marker():
     @pl.program
     class P:
         @pl.function
-        def f(
-            self, x: pld.DistributedTensor[[256], pl.FP32, "window_buffer=wbuf"]
-        ) -> pld.DistributedTensor[[256], pl.FP32]:
-            return x
+        def f(self, x: pld.DistributedTensor[[256], pl.FP32, "window_buffer=wbuf"]):
+            pass
 
     gvar = P.get_global_var("f")
     assert gvar is not None

@@ -124,7 +124,7 @@ class TestBackendCheckMessageSanitized:
         def bad(
             t1: pl.Tensor[[64, 64], pl.FP16],
             t2: pl.Tensor[[64, 64], pl.FP32],
-            out: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP16] = pl.tile.load(t1, offsets=[0, 0], shapes=[64, 64])
             b: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t2, offsets=[0, 0], shapes=[64, 64])

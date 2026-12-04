@@ -141,7 +141,7 @@ class BidirectionalCrossCorProgram:
         self,
         a: pl.Tensor[[16, 16], pl.FP16],
         b: pl.Tensor[[16, 16], pl.FP16],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         # C2V consumer: reserve buffer for incoming data from Cube (explicit base)
         c2v_buf = pl.reserve_buffer(name="c2v_slot_buffer", size=2048, base=0x2000)
@@ -1834,7 +1834,7 @@ class TestExpandMixedKernelCodegen:
                             pl.system.cacheinvalid()
                             received = pl.load(scratch, [0, 0], [16, 16], target_memory=pl.MemorySpace.Vec)
                             pl.store(pl.mul(received, 2.0), [0, 0], vector_out)
-            return cube_out, vector_out
+            return scratch, flags, cube_out, vector_out
 
         mixed_while_poll.compile(
             TILE_POLLING=tile_polling,
@@ -1952,8 +1952,8 @@ class TestExpandMixedKernelCodegen:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
+                out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
-                out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
                 z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
                 return z
 
@@ -2025,8 +2025,8 @@ class TestExpandMixedKernelCodegen:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
+                out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                out_0: pl.Tensor[[1, 128], pl.FP32] = pl.create_tensor([1, 128], dtype=pl.FP32)
                 z: pl.Tensor[[1, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
                 return z
 
@@ -2112,8 +2112,8 @@ class TestExpandMixedKernelCodegen:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 64], pl.BF16],
+                out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
-                out_0: pl.Tensor[[16, 64], pl.FP32] = pl.create_tensor([16, 64], dtype=pl.FP32)
                 z: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(x, y, out_0)
                 return z
 

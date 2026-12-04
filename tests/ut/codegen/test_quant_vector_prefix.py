@@ -34,11 +34,15 @@ class Program:
         table: pl.Tensor[[8, 1], pl.FP32],
         data: pl.Tensor[[8, 64], pl.FP32],
         coeff: pl.Tensor[[8, 1], pl.FP32],
+        column_out: pl.Out[pl.Tensor[[5, 1], pl.FP32]],
+        codes_out: pl.Out[pl.Tensor[[8, 64], pl.INT8]],
     ) -> tuple[pl.Tensor[[5, 1], pl.FP32], pl.Tensor[[8, 64], pl.INT8]]:
         parent = pl.mul(table, 1.5)
         bias = {producer}
         ordinary = pl.mul(bias, 3.0)
-        return ordinary, pl.quant(data, coeff)
+        column_out = pl.assemble(column_out, ordinary, [0, 0])
+        codes_out = pl.assemble(codes_out, pl.quant(data, coeff), [0, 0])
+        return column_out, codes_out
 """)
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)

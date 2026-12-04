@@ -74,10 +74,10 @@ class ReduceScatterMesh:
     def reduce_scatter_step(
         self,
         inp: pl.Tensor[[1, STAGED], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, STAGED], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Monolithic reduce-scatter: stage all data, barrier, reduce own chunk."""
         ctx = pld.get_comm_ctx(scratch)
         my_rank = pld.rank(ctx)
@@ -116,18 +116,18 @@ class ReduceScatterMesh:
                 acc = pl.add(acc, recv)
 
         # Phase 4: stage-out — reduced chunk → local output.
-        return pl.store(acc, [0, 0], out)
+        pl.store(acc, [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_orch(
         self,
         inp: pl.Tensor[[1, STAGED], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, STAGED], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Per-device orchestration wrapper around ``reduce_scatter_step``."""
-        return self.reduce_scatter_step(inp, out, scratch, signal)
+        self.reduce_scatter_step(inp, scratch, signal, out)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(
@@ -144,9 +144,9 @@ class ReduceScatterMesh:
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
             self.chip_orch(
                 inputs[r],
-                outputs[r],
                 scratch,
                 signal,
+                outputs[r],
                 device=r,
             )
         return outputs

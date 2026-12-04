@@ -73,9 +73,11 @@ def test_a5_int32_to_fp16_becomes_fp32_bridge():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -432,9 +434,11 @@ def test_a2a3_int32_to_fp16_stays_native():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend910)
     pairs = _cast_pairs(after)
@@ -458,9 +462,11 @@ def test_a5_fp16_to_bf16_via_fp32():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP16]) -> pl.Tensor[[16, 16], pl.BF16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP16], destination: pl.Out[pl.Tensor[[16, 16], pl.BF16]]
+        ) -> pl.Tensor[[16, 16], pl.BF16]:
             o: pl.Tensor[[16, 16], pl.BF16] = pl.create_tensor([16, 16], dtype=pl.BF16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -484,9 +490,11 @@ def test_native_fp32_to_fp16_unchanged_on_a5():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -512,9 +520,11 @@ def test_idempotent_on_already_bridged_chain():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     assert _cast_pairs(after) == [("int32", "fp32"), ("fp32", "fp16")]

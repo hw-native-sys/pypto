@@ -36,11 +36,9 @@ def top_level_calls(func: ir.Function) -> list[ir.Call]:
     Returns:
         The bound ``Call`` expressions, in statement order.
     """
-    body = func.body
-    assert isinstance(body, ir.SeqStmts)
     return [
         stmt.value
-        for stmt in body.stmts
+        for stmt in ir.flatten_to_stmts(func.body)
         if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call)
     ]
 
@@ -117,9 +115,8 @@ class TestParserSpanPassing:
         def test_func(
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            z: pl.Tensor[[64], pl.FP32] = pl.add(x, y)  # Line current_line + 7
-            return z
+        ):
+            _: pl.Tensor[[64], pl.FP32] = pl.add(x, y)  # Line current_line + 7
 
         # Function should be created successfully
         assert isinstance(test_func, ir.Function)
@@ -134,9 +131,8 @@ class TestParserSpanPassing:
         current_line = get_current_line()
 
         @pl.function
-        def test_mul(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            y: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)  # Line current_line + 4
-            return y
+        def test_mul(x: pl.Tensor[[64], pl.FP32]):
+            _: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)  # Line current_line + 4
 
         assert isinstance(test_mul, ir.Function)
 
@@ -150,9 +146,8 @@ class TestParserSpanPassing:
         current_line = get_current_line()
 
         @pl.function
-        def test_create() -> pl.Tensor[[64, 32], pl.FP32]:
-            x: pl.Tensor[[64, 32], pl.FP32] = pl.create_tensor([64, 32], dtype=pl.FP32)  # current_line + 4
-            return x
+        def test_create():
+            _: pl.Tensor[[64, 32], pl.FP32] = pl.create_tensor([64, 32], dtype=pl.FP32)  # current_line + 4
 
         assert isinstance(test_create, ir.Function)
 
@@ -166,10 +161,9 @@ class TestParserSpanPassing:
         current_line = get_current_line()
 
         @pl.function
-        def test_multi(x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+        def test_multi(x: pl.Tensor[[32], pl.FP32]):
             y: pl.Tensor[[32], pl.FP32] = pl.mul(x, 2.0)  # current_line + 4
-            z: pl.Tensor[[32], pl.FP32] = pl.add(y, 1.0)  # current_line + 5
-            return z
+            _: pl.Tensor[[32], pl.FP32] = pl.add(y, 1.0)  # current_line + 5
 
         assert isinstance(test_multi, ir.Function)
 
@@ -191,9 +185,8 @@ class TestParserSpanPassing:
         def test_matmul(
             a: pl.Tensor[[64, 32], pl.FP32],
             b: pl.Tensor[[32, 16], pl.FP32],
-        ) -> pl.Tensor[[64, 16], pl.FP32]:
-            c: pl.Tensor[[64, 16], pl.FP32] = pl.matmul(a, b)  # current_line + 7
-            return c
+        ):
+            _: pl.Tensor[[64, 16], pl.FP32] = pl.matmul(a, b)  # current_line + 7
 
         assert isinstance(test_matmul, ir.Function)
 
@@ -206,9 +199,8 @@ class TestParserSpanPassing:
         current_line = get_current_line()
 
         @pl.function
-        def test_cast(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP16]:
-            y: pl.Tensor[[64], pl.FP16] = pl.cast(x, target_type=pl.FP16)  # current_line + 4
-            return y
+        def test_cast(x: pl.Tensor[[64], pl.FP32]):
+            _: pl.Tensor[[64], pl.FP16] = pl.cast(x, target_type=pl.FP16)  # current_line + 4
 
         assert isinstance(test_cast, ir.Function)
 
@@ -221,9 +213,8 @@ class TestParserSpanPassing:
         current_line = get_current_line()
 
         @pl.function
-        def test_exp(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            y: pl.Tensor[[64], pl.FP32] = pl.exp(x)  # current_line + 4
-            return y
+        def test_exp(x: pl.Tensor[[64], pl.FP32]):
+            _: pl.Tensor[[64], pl.FP32] = pl.exp(x)  # current_line + 4
 
         assert isinstance(test_exp, ir.Function)
 
@@ -239,13 +230,12 @@ class TestParserSpanPassing:
         def test_comprehensive(
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             a: pl.Tensor[[64], pl.FP32] = pl.add(x, y)  # current_line + 7
             b: pl.Tensor[[64], pl.FP32] = pl.sub(a, 1.0)  # current_line + 8
             c: pl.Tensor[[64], pl.FP32] = pl.mul(b, 2.0)  # current_line + 9
             d: pl.Tensor[[64], pl.FP32] = pl.div(c, 3.0)  # current_line + 10
-            e: pl.Tensor[[64], pl.FP32] = pl.exp(d)  # current_line + 11
-            return e
+            _: pl.Tensor[[64], pl.FP32] = pl.exp(d)  # current_line + 11
 
         assert isinstance(test_comprehensive, ir.Function)
 

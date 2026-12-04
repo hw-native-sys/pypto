@@ -68,8 +68,10 @@ class TestFunctionAttrsDSL:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.UP_DOWN})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         func = Prog["main"]
         assert func is not None
@@ -80,8 +82,10 @@ class TestFunctionAttrsDSL:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIC)
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         func = Prog["main"]
         assert func is not None
@@ -90,8 +94,10 @@ class TestFunctionAttrsDSL:
 
     def test_standalone_function_attrs(self):
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.LEFT_RIGHT})
-        def my_func(x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-            return x
+        def my_func(
+            x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+        ) -> pl.Tensor[[16, 128], pl.FP16]:
+            return pl.assemble(destination, x, [0, 0])
 
         assert my_func.split == ir.SplitMode.LEFT_RIGHT
         assert my_func.attrs["split"] == 2
@@ -105,8 +111,8 @@ class TestFunctionAttrsPrinterRoundtrip:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.UP_DOWN})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(self, x: pl.Tensor[[16, 128], pl.FP16]):
+                pass
 
         printed = ir.python_print(Before)
         After = pl.program_from_string(printed)  # type: ignore[attr-defined]
@@ -117,14 +123,18 @@ class TestFunctionAttrsPrinterRoundtrip:
         @pl.program
         class A:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.UP_DOWN})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         @pl.program
         class B:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.UP_DOWN})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         ir.assert_structural_equal(A, B)
 
@@ -132,14 +142,18 @@ class TestFunctionAttrsPrinterRoundtrip:
         @pl.program
         class A:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.UP_DOWN})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         @pl.program
         class B:
             @pl.function(type=pl.FunctionType.AIC, attrs={"split": pl.SplitMode.LEFT_RIGHT})
-            def main(self, x: pl.Tensor[[16, 128], pl.FP16]) -> pl.Tensor[[16, 128], pl.FP16]:
-                return x
+            def main(
+                self, x: pl.Tensor[[16, 128], pl.FP16], destination: pl.Out[pl.Tensor[[16, 128], pl.FP16]]
+            ) -> pl.Tensor[[16, 128], pl.FP16]:
+                return pl.assemble(destination, x, [0, 0])
 
         with pytest.raises(ValueError):
             ir.assert_structural_equal(A, B)

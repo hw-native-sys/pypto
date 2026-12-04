@@ -198,10 +198,12 @@ class TwoWrittenTensorDivSites:
         self,
         a: pl.Tensor[[N, N], pl.FP32],
         b: pl.Tensor[[N, N], pl.FP32],
+        second_out: pl.Out[pl.Tensor[[N, N], pl.FP32]],
     ) -> pl.Tensor[[N, N], pl.FP32]:
         first: pl.Tensor[[N, N], pl.FP32] = pl.div(a, b, high_precision=True)
         second: pl.Tensor[[N, N], pl.FP32] = pl.div(first, b, high_precision=True)
-        return second
+        second_out = pl.assemble(second_out, second, [0, 0])
+        return second_out
 
 
 # ---------------------------------------------------------------------------

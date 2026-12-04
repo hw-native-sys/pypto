@@ -99,10 +99,10 @@ def staged_quant_matmul_mx(
     a_quant: pl.Out[pl.Tensor[[M, K], pl.FP8E4M3FN]],
     a_scale: pl.Out[pl.Tensor[[1, M * GROUPS], pl.FP8E8M0]],
     out: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-) -> pl.Tensor[[M, N], pl.FP32]:
+) -> None:
     """Run quant_mx on AIV and matmul_mx on AIC with GM staging."""
     a_quant, a_scale = staged_vector_quantize(a, a_quant, a_scale)
-    return staged_cube_matmul(a_quant, a_scale, b, b_scale, out)
+    staged_cube_matmul(a_quant, a_scale, b, b_scale, out)
 
 
 class GmCase(PTOTestCase):

@@ -75,8 +75,8 @@ def test_paged_attention_codegen_vs_golden():
         tensors["value_cache"],
         tensors["block_table"],
         tensors["context_lens"],
-        codegen_out,
         tensors["config"],
+        codegen_out,
     )
 
     assert torch.allclose(codegen_out, golden_out, rtol=5e-2, atol=5e-2), (

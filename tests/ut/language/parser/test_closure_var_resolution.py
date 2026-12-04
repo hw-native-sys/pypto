@@ -166,7 +166,7 @@ class TestClosureVarAsPositionalArg:
 
         @pl.function
         def func(
-            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
         ) -> pl.Tensor[[128, 128], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, OFFSET, TILE_SHAPE)
             result: pl.Tensor[[128, 128], pl.FP32] = pl.tile.store(a, OFFSET, output_tensor=out)
@@ -183,9 +183,11 @@ class TestClosureVarAsPositionalArg:
         AXIS = 1
 
         @pl.function
-        def func(x: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[128, 64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64, 128], pl.FP32], destination: pl.Out[pl.Tensor[[128, 64], pl.FP32]]
+        ) -> pl.Tensor[[128, 64], pl.FP32]:
             result: pl.Tensor[[128, 64], pl.FP32] = pl.transpose(x, axis1=0, axis2=AXIS)
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
         transpose = _first_call(func)
         assert transpose.op.name == ir.get_op("tensor.transpose").name
@@ -199,9 +201,11 @@ class TestClosureVarAsPositionalArg:
         SCALE = 2.0
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, SCALE)
-            return result
+            return pl.assemble(destination, result, [0])
 
         scale_arg = _first_call(func).args[1]
         assert isinstance(scale_arg, ir.ConstFloat)
@@ -212,9 +216,11 @@ class TestClosureVarAsPositionalArg:
         FLAG = True
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, FLAG)
-            return result
+            return pl.assemble(destination, result, [0])
 
         flag_arg = _first_call(func).args[1]
         # Must stay a ConstBool — not silently widened to ConstInt(1)
@@ -228,7 +234,7 @@ class TestClosureVarAsPositionalArg:
 
         @pl.function
         def func(
-            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
         ) -> pl.Tensor[[128, 128], pl.FP32]:
             a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(t, OFFSET, TILE_SHAPE)
             result: pl.Tensor[[128, 128], pl.FP32] = pl.tile.store(a, OFFSET, output_tensor=out)
@@ -266,10 +272,12 @@ class TestClosureVarAsPositionalArg:
         M = pl.dynamic("M")
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             # ``M`` is a DynVar (INDEX); cast before use as a tensor scalar operand.
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, pl.cast(M, pl.INT32))  # type: ignore[arg-type]
-            return result
+            return pl.assemble(destination, result, [0])
 
         cast = _first_call(func).args[1]
         assert isinstance(cast, ir.Cast)
@@ -289,10 +297,12 @@ class TestClosureVarShadowing:
         x_scale = 999.0  # noqa: F841 — deliberately shadowed by DSL assignment
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             x_scale: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x_scale, x)
-            return result
+            return pl.assemble(destination, result, [0])
 
         body = func.body
         assert isinstance(body, ir.SeqStmts)

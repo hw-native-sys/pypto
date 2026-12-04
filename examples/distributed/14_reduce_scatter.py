@@ -68,10 +68,10 @@ def build_reduce_scatter(nr: int, use_builtin: bool):
         def hand_step(
             self,
             x: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Chip kernel: stage every chunk, barrier, sum your chunk across peers."""
             ctx = pld.get_comm_ctx(data)
             my_rank = pld.rank(ctx)
@@ -108,16 +108,16 @@ def build_reduce_scatter(nr: int, use_builtin: bool):
                     recv = pld.tile.remote_load(data, peer=peer, offsets=[my_rank, 0], shape=[1, SIZE])
                     acc = pl.add(acc, recv)
 
-            return pl.store(acc, [0, 0], y)
+            pl.store(acc, [0, 0], y)
 
         @pl.function(type=pl.FunctionType.InCore)
         def builtin_step(
             self,
             x: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Chip kernel: the reveal — one call reduces and scatters."""
             ctx = pld.get_comm_ctx(data)
             my_rank = pld.rank(ctx)
@@ -133,29 +133,29 @@ def build_reduce_scatter(nr: int, use_builtin: bool):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
 
             acc = pl.load(data, [my_rank, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], y)
+            pl.store(acc, [0, 0], y)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch_hand(
             self,
             x: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: the hand-rolled reduce-scatter kernel."""
-            return self.hand_step(x, y, data, signal)
+            self.hand_step(x, data, signal, y)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch_builtin(
             self,
             x: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: the reveal kernel."""
-            return self.builtin_step(x, y, data, signal)
+            self.builtin_step(x, data, signal, y)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -171,9 +171,9 @@ def build_reduce_scatter(nr: int, use_builtin: bool):
                 data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
                 if use_builtin:
-                    self.chip_orch_builtin(inputs[r], outputs[r], data, signal, device=r)
+                    self.chip_orch_builtin(inputs[r], data, signal, outputs[r], device=r)
                 else:
-                    self.chip_orch_hand(inputs[r], outputs[r], data, signal, device=r)
+                    self.chip_orch_hand(inputs[r], data, signal, outputs[r], device=r)
             return outputs
 
     return ReduceScatter

@@ -1989,9 +1989,9 @@ def test_mixed_cube_vector_kernel_emits_no_module_level_offset_helper():
             self,
             a: pl.Tensor[[16, 256], pl.BF16],
             w: pl.Tensor[[256, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             acc = pl.matmul(a, w, b_trans=True, out_dtype=pl.FP32)
@@ -2068,9 +2068,9 @@ def test_split_aiv_region_keeps_notify_off_the_cube_lane():
             self,
             a: pl.Tensor[[16, 64], pl.BF16],
             w: pl.Tensor[[64, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             with pl.at(level=pl.Level.CORE_GROUP):
@@ -2566,10 +2566,9 @@ def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
             return result
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]):
             with pl.manual_scope():
                 result, _tid = pl.submit(self.fetch, src)
-            return result
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)

@@ -30,8 +30,8 @@ class TestDistributedCodegen:
         @pl.program
         class Input:
             @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
-            def chip(self, x: pl.Tensor[[4], pl.FP32]) -> pl.Tensor[[4], pl.FP32]:
-                return x
+            def chip(self, x: pl.Tensor[[4], pl.FP32]):
+                pass
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
             def host(self, x: pl.Tensor[[2, 4], pl.FP32]):
@@ -84,8 +84,8 @@ class TestDistributedCodegen:
         @pl.program
         class Input:
             @pl.function(level=pl.Level.CHIP, role=pl.Role.Orchestrator)
-            def chip(self, x: pl.Tensor[[4], pl.FP32]) -> pl.Tensor[[4], pl.FP32]:
-                return x
+            def chip(self, x: pl.Tensor[[4], pl.FP32]):
+                pass
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
             def host(self, x: pl.Tensor[[2, 4], pl.FP32], window: pld.DistributedTensor[[4], pl.FP32]):
@@ -187,9 +187,11 @@ class TestDistributedCodegen:
                 pass
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 self.verify(x)
-                return x
+                return pl.assemble(destination, x, [0])
 
         program = passes.convert_to_ssa()(Input)
         cg = codegen.DistributedCodegen()
@@ -257,10 +259,12 @@ class TestDistributedCodegen:
                 pass
 
             @pl.function(level=pl.Level.POD, role=pl.Role.Orchestrator)
-            def orch_with_loop(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def orch_with_loop(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(0, 4):
                     self.worker(x)
-                return x
+                return pl.assemble(destination, x, [0])
 
         program = passes.convert_to_ssa()(Input)
         cg = codegen.DistributedCodegen()
@@ -358,9 +362,11 @@ class TestDistributedCodegen:
                 assert torch.allclose(f, expected)  # pyright: ignore[reportArgumentType]
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[128, 128], pl.FP32], destination: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
+            ) -> pl.Tensor[[128, 128], pl.FP32]:
                 self.verify(x)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         # Should not raise — pure Python body is skipped during DSL parsing
         program = passes.convert_to_ssa()(Input)
@@ -380,9 +386,11 @@ class TestDistributedCodegen:
                 pass
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 self.verify(x)
-                return x
+                return pl.assemble(destination, x, [0])
 
         verify_fn = Input.get_function("verify")
         assert verify_fn is not None
@@ -401,9 +409,11 @@ class TestDistributedCodegen:
             def sample(logits: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8], pl.INT32]: ...
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8, 16], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[8, 16], pl.FP32], destination: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
                 self.sample(x)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         sample_fn = Input.get_function("sample")
         assert sample_fn is not None
@@ -421,9 +431,11 @@ class TestDistributedCodegen:
             def sample(logits: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8], pl.INT32]: ...
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8, 16], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[8, 16], pl.FP32], destination: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
                 self.sample(x)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         printed = str(Input)
         assert "def sample(" in printed
@@ -445,9 +457,11 @@ class TestDistributedCodegen:
             def sample(logits: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8], pl.INT32]: ...
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8, 16], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[8, 16], pl.FP32], destination: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
                 self.sample(x)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         sample_fn = Input.get_function("sample")
         assert sample_fn is not None
@@ -467,9 +481,11 @@ class TestDistributedCodegen:
             def sample(logits: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8], pl.INT32]: ...
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, x: pl.Tensor[[8, 16], pl.FP32]) -> pl.Tensor[[8, 16], pl.FP32]:
+            def host_orch(
+                self, x: pl.Tensor[[8, 16], pl.FP32], destination: pl.Out[pl.Tensor[[8, 16], pl.FP32]]
+            ) -> pl.Tensor[[8, 16], pl.FP32]:
                 self.sample(x)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         restored = ir.deserialize(ir.serialize(Input))
         assert isinstance(restored, ir.Program)
@@ -504,10 +520,11 @@ class TestDistributedCodegen:
             def host_orch(
                 self,
                 a: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 buf: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf)
-                return result
+                return pl.assemble(destination, result, [0])
 
         program = passes.convert_to_ssa()(Input)
         cg = codegen.DistributedCodegen()
@@ -569,10 +586,12 @@ class TestDistributedCodegen:
                 return result
 
             @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-            def host_orch(self, a: pl.Tensor[[size], dtype]) -> pl.Tensor[[size], dtype]:
+            def host_orch(
+                self, a: pl.Tensor[[size], dtype], destination: pl.Out[pl.Tensor[[size], dtype]]
+            ) -> pl.Tensor[[size], dtype]:
                 buf: pl.Tensor[[size], dtype] = pl.create_tensor([size], dtype=dtype)
                 result: pl.Tensor[[size], dtype] = self.chip_orch(a, buf)
-                return result
+                return pl.assemble(destination, result, [0])
 
         code = codegen.DistributedCodegen().generate(passes.convert_to_ssa()(Input))
         create_lines = [line for line in code.splitlines() if "torch.zeros(" in line]
@@ -706,10 +725,11 @@ class TestDistributedCodegen:
             def host_orch(
                 self,
                 a: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 buf: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 result: pl.Tensor[[64], pl.FP32] = self.chip_orch(a, buf)
-                return result
+                return pl.assemble(destination, result, [0])
 
         program = passes.convert_to_ssa()(Input)
         cg = codegen.DistributedCodegen()
@@ -854,13 +874,15 @@ def test_distributed_loop_yields_update_scalar_carries():
     @pl.program
     class Program:
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def main(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tensor[[1], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[1], pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+        ) -> pl.Tensor[[1], pl.FP32]:
             for _, (first, second) in pl.range(3, init_values=(1, 2)):
                 left, right = pl.yield_(second, first)
             for (count,) in pl.while_(init_values=(left,)):
                 pl.cond(count < right)
                 result = pl.yield_(count + 1)  # noqa: F841
-            return x
+            return pl.assemble(destination, x, [0])
 
     emitted = codegen.DistributedCodegen().generate(Program)
     assert "first, second = 1, 2" in emitted
@@ -925,15 +947,20 @@ class TestChipTaskCollection:
         @pl.program
         class Input:
             @pl.function(type=pl.FunctionType.InCore)
-            def down_seed(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def down_seed(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(out, y, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def decode_fwd(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def decode_fwd(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
-                    a, _a_tid = pl.submit(self.down_seed, x)
-                return a
+                    down_seed_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, _a_tid = pl.submit(self.down_seed, x, down_seed_out)
+                return pl.assemble(destination, a, [0])
 
         orch = Input.get_function("decode_fwd")
         assert orch is not None
@@ -1122,15 +1149,15 @@ def test_raw_typed_callee_does_not_trust_rebound_formal_identity(normalized):
         @pl.function(type=pl.FunctionType.Orchestration, level=pl.Level.CHIP, role=pl.Role.Orchestrator)
         def chip(
             self, first: pl.Out[pl.Tensor[[64], pl.FP32]], second: pl.Out[pl.Tensor[[64], pl.FP32]]
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
             second = first
-            return second
+            return second, second
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def main(
             self, first: pl.Out[pl.Tensor[[64], pl.FP32]], second: pl.Out[pl.Tensor[[64], pl.FP32]]
         ) -> pl.Tensor[[64], pl.FP32]:
-            result = self.chip(first, second)
+            result, _chip_second = self.chip(first, second)
             return result
 
     if not normalized:

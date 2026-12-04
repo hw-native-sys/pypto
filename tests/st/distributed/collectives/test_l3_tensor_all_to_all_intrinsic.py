@@ -59,10 +59,10 @@ def _build_all_to_all_program(n_ranks: int, size: int):
     @pl.jit.incore
     def exchange_step(
         inp: pl.Tensor[[nr, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+    ) -> None:
         # Push-based all_to_all — intrinsic pushes chunks to peers and
         # returns data in-place (window-as-result).
         result = pld.tensor.all_to_all(inp, data, signal)
@@ -76,16 +76,15 @@ def _build_all_to_all_program(n_ranks: int, size: int):
                 valid = pl.min(STAGE_CHUNK, SIZE - col)
                 chunk = pl.load(result, [src, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
                 pl.store(chunk, [src, col], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[nr, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
-        return exchange_step(inp, out, data, signal)
+        out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+    ) -> None:
+        exchange_step(inp, data, signal, out)
 
     @pl.jit.host
     def host_orch(
@@ -98,7 +97,7 @@ def _build_all_to_all_program(n_ranks: int, size: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch

@@ -74,7 +74,7 @@ class _DynKernel:
         self,
         a: pl.Tensor[[_TH, _TW], pl.FP32],
         b: pl.Tensor[[_TH, _TW], pl.FP32],
-        output: pl.Tensor[[_TH, _TW], pl.FP32],
+        output: pl.Out[pl.Tensor[[_TH, _TW], pl.FP32]],
     ) -> pl.Tensor[[_TH, _TW], pl.FP32]:
         a_tile = pl.load(a, [0, 0], [128, 128])
         b_tile = pl.load(b, [0, 0], [128, 128])
@@ -424,7 +424,7 @@ def test_pto_codegen_matmul_accepts_rhs_valid_k_containment():
             self,
             lhs: pl.Tensor[[16, 256], pl.FP16],
             rhs: pl.Tensor[[256, 16], pl.FP16],
-            output: pl.Tensor[[16, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             lhs_mat: pl.Tile[
                 [16, 256],
@@ -466,7 +466,7 @@ def test_pto_codegen_matmul_acc_accepts_acc_valid_shape_containment():
             lhs: pl.Tensor[[16, 16], pl.FP16],
             seed_rhs: pl.Tensor[[16, 32], pl.FP16],
             partial_rhs: pl.Tensor[[16, 32], pl.FP16],
-            output: pl.Tensor[[16, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
         ) -> pl.Tensor[[16, 32], pl.FP32]:
             lhs_mat: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.load(
                 lhs, [0, 0], [16, 16], target_memory=pl.MemorySpace.Mat
@@ -810,7 +810,7 @@ def test_pto_codegen_dynamic_valid_shape_scalar_defined_in_body(enabled):
             self,
             input: pl.Tensor[[1, 120], pl.FP32],
             ctx_len: pl.Scalar[pl.INDEX],
-            output: pl.Tensor[[1, 120], pl.FP32],
+            output: pl.Out[pl.Tensor[[1, 120], pl.FP32]],
         ) -> pl.Tensor[[1, 120], pl.FP32]:
             valid_len: pl.Scalar[pl.INDEX] = ctx_len + 0
             tile: pl.Tile[[1, 120], pl.FP32] = pl.tile.load(
@@ -856,7 +856,7 @@ def test_pto_codegen_dynamic_valid_shape_row_defined_in_body(enabled):
             self,
             input: pl.Tensor[[120, 16], pl.FP32],
             ctx_rows: pl.Scalar[pl.INDEX],
-            output: pl.Tensor[[120, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[120, 16], pl.FP32]],
         ) -> pl.Tensor[[120, 16], pl.FP32]:
             valid_rows: pl.Scalar[pl.INDEX] = ctx_rows + 0
             tile: pl.Tile[[120, 16], pl.FP32] = pl.tile.load(
@@ -1809,7 +1809,7 @@ def test_pto_codegen_tile_shift_scalar_index_operand_is_cast_to_i32(op_name, pto
     ib = IRBuilder()
     with ib.function(f"{op_name.removeprefix('tile.')}_index_operand", type=ir.FunctionType.InCore) as f:
         input_tensor = f.param("input", tensor_type)
-        output_tensor = f.param("output", tensor_type)
+        output_tensor = f.param("output", tensor_type, direction=ir.ParamDirection.Out)
         input_tile = ib.let("input_tile", tile.load(input_tensor, [0, 0], [32, 32]))
         scalar = ir.ConstInt(5, DataType.INDEX, span)
         args = [input_tile, scalar]
@@ -1857,9 +1857,11 @@ def test_pto_codegen_tensor_bitwise_unsigned_ssa_scalar_keeps_i16():
             self,
             src: pl.Tensor[[32, 32], pl.UINT16],
             scalar_src: pl.Tensor[[1], pl.INT16],
+            out: pl.Out[pl.Tensor[[32, 32], pl.UINT16]],
         ) -> pl.Tensor[[32, 32], pl.UINT16]:
             scalar: pl.Scalar[pl.INT16] = pl.read(scalar_src, [0])
-            return pl.tensor.ors(src, scalar)
+            out = pl.assemble(out, pl.tensor.ors(src, scalar), [0, 0])
+            return out
 
     lines = _get_mlir_lines(_generate_default_mlir(UIntOrsSSAProgram))
     tors = _single_line(lines, "pto.tors")
@@ -1877,8 +1879,11 @@ def test_pto_codegen_tensor_int_literal_scalar_is_not_index():
     @pl.program
     class TensorIntAddsProgram:
         @pl.function(type=pl.FunctionType.InCore)
-        def adds_test(self, a: pl.Tensor[[32, 32], pl.INT32]) -> pl.Tensor[[32, 32], pl.INT32]:
-            return pl.tensor.adds(a, 5)
+        def adds_test(
+            self, a: pl.Tensor[[32, 32], pl.INT32], out: pl.Out[pl.Tensor[[32, 32], pl.INT32]]
+        ) -> pl.Tensor[[32, 32], pl.INT32]:
+            out = pl.assemble(out, pl.tensor.adds(a, 5), [0, 0])
+            return out
 
     lines = _get_mlir_lines(_generate_default_mlir(TensorIntAddsProgram))
     tadds = _find_lines(lines, "pto.tadds")
@@ -3348,7 +3353,7 @@ class TestGenerateSkipPtoas:
         class SkipPtoasProgram:
             @pl.function(type=pl.FunctionType.InCore)
             def skip_test(
-                self, a: pl.Tensor[[32, 32], pl.FP32], b: pl.Tensor[[32, 32], pl.FP32]
+                self, a: pl.Tensor[[32, 32], pl.FP32], b: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 tile = pl.load(a, offsets=[0, 0], shapes=[32, 32])
                 out = pl.store(tile, offsets=[0, 0], output_tensor=b)
@@ -3398,8 +3403,9 @@ def test_compile_writes_orchestration_on_partial_codegen_failure(tmp_path, monke
             return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            out = pl.create_tensor([16, 16], dtype=pl.FP32)
+        def orch(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out = self.good_kernel(a, out)
             return out
 
@@ -3507,7 +3513,7 @@ def test_pto_codegen_for_loop_tensor_iter_arg():
         def loop_store(
             self,
             a: pl.Tensor[[128, 64], pl.FP32],
-            output: pl.Tensor[[128, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
         ) -> pl.Tensor[[128, 64], pl.FP32]:
             for i, (out_iter,) in pl.range(2, init_values=(output,)):
                 offset_i: pl.Scalar[pl.INDEX] = i * 64
@@ -4276,7 +4282,7 @@ def test_pto_codegen_constant_indent_consistency():
         def nested_const(
             self,
             a: pl.Tensor[[128, 128], pl.FP32],
-            output: pl.Tensor[[128, 128], pl.FP32],
+            output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         ) -> pl.Tensor[[128, 128], pl.FP32]:
             for i, (out_iter,) in pl.range(2, init_values=(output,)):
                 offset_i: pl.Scalar[pl.INDEX] = i * 64
@@ -4800,7 +4806,7 @@ def test_pto_codegen_tensor_view_with_tile_scalar_shape_default_pipeline():
             self,
             x: pl.Tensor[[4, 512], pl.BF16],
             indices: pl.Tensor[[1, 16], pl.INT32],
-            out: pl.Tensor[[2, 512], pl.BF16],
+            out: pl.Out[pl.Tensor[[2, 512], pl.BF16]],
         ) -> pl.Tensor[[2, 512], pl.BF16]:
             ids = pl.tile.load(indices, [0, 0], [1, 16])
             pitch = pl.cast(pl.tile.read(ids, [0, 0]), pl.INDEX)
@@ -4831,7 +4837,7 @@ def test_pto_codegen_tensor_write_dynamic_view_default_pipeline():
             self,
             x: pl.Tensor[[4, 512], pl.FP32],
             indices: pl.Tensor[[1, 16], pl.INT32],
-            out: pl.Tensor[[2, 512], pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 512], pl.FP32]],
         ) -> pl.Tensor[[2, 512], pl.FP32]:
             ids = pl.tile.load(indices, [0, 0], [1, 16])
             pitch = pl.cast(pl.tile.read(ids, [0, 0]), pl.INDEX)
