@@ -225,7 +225,10 @@ void CheckCollectiveCoreCapacity(const CallPtr& call, int64_t core_num, const ch
 /// layout and rank-count checks are skipped when the device set is dynamic.
 void CheckAllReduceSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size,
                                   bool world_size_known) {
-  const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num"));
+  // Default to 1 so a direct-IR caller (hand-built or deserialised `.pto`) that
+  // omits the kwarg lowers identically to an explicit `core_num=1` — matches the
+  // DSL default and the op-definition default.
+  const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num", 1));
   if (ShouldLowerAllReduceAsRing(call)) {
     // The ring builtin runs a single block per rank; multicore is mesh-only.
     CHECK_SPAN(core_num == 1, call->span_)
@@ -253,7 +256,10 @@ void CheckAllReduceSignalCapacity(const CallPtr& call, const ExprPtr& signal_exp
 /// ``CheckAllReduceSignalCapacity`` above, which this mirrors).
 void CheckMulticoreHostCollectiveCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size,
                                           bool /*world_size_known*/, const char* op_name) {
-  const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num"));
+  // Default to 1 so a direct-IR caller (hand-built or deserialised `.pto`) that
+  // omits the kwarg lowers identically to an explicit `core_num=1` — matches the
+  // DSL default and the op-definition default.
+  const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num", 1));
   CheckCollectiveCoreCapacity(call, core_num, op_name);
   CheckStaticSignalCapacity(call, signal_expr, world_size, core_num, /*allow_wider_lanes=*/true);
 }
@@ -301,9 +307,10 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"dtype", src_type->dtype_},
   };
   // Only the mesh builtin launches an SPMD grid, so only it declares `core_num`.
-  // The ring builtin runs a single block per rank.
+  // The ring builtin runs a single block per rank. Default to 1 to match the
+  // DSL and op-definition default for direct-IR callers that omit the kwarg.
   if (!as_ring) {
-    const auto core_num = call->GetKwarg<int>("core_num");
+    const auto core_num = call->GetKwarg<int>("core_num", 1);
     kwargs.emplace_back("core_num", core_num);
     attrs.emplace_back("core_num", core_num);
   }
@@ -389,8 +396,7 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.allgather", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      kwargs, device, std::move(attrs),
-      {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
+      kwargs, device, std::move(attrs), {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
 [[nodiscard]] CallPtr MakeBuiltinAllToAll(const CallPtr& call, const ExprPtr& device) {
@@ -408,8 +414,7 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.all_to_all", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      kwargs, device, std::move(attrs),
-      {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
+      kwargs, device, std::move(attrs), {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
 [[nodiscard]] CallPtr MakeBuiltinAllToAllV(const CallPtr& call, const ExprPtr& device) {

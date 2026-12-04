@@ -839,16 +839,20 @@ parameter; a type-metadata-only symbol is rejected during PTO codegen.
 what either needs: `local_data` may be a plain `Tensor` **or** a
 `DistributedTensor` (the HOST builtin stages through a `[1, SIZE]
 DistributedTensor` window, while InCore passes the plain chunk); `target` must be
-a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` may be **`[NR]` or
-`[NR, 1]`** INT32; and `local_data` and `target` must be different buffers —
-aliasing them is a cross-process data race.
+a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` must be INT32 and
+one of **`[NR]`** or **`[NR, signal_stride]`** with `signal_stride` a positive
+constant — the path-specific restrictions above still apply (HOST rank-2 needs
+`signal_stride >= core_num`, InCore requires `[NR, 1]`); and `local_data` and
+`target` must be different buffers — aliasing them is a cross-process data race.
 
 The InCore lowering is stricter than the deducer on one point: its barrier
 indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
 (`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
 while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
-`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on either
-path; give it its own window.
+`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on the
+InCore path. On the HOST path it also cannot be shared when `NR != 2`; at
+`NR = 2` that shape equals `[NR, 2]`, which HOST admits only when
+`core_num <= 2`.
 
 ### `pld.tensor.reduce_scatter`
 

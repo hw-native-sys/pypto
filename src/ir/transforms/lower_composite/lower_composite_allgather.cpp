@@ -92,6 +92,13 @@ ExprPtr LowerTensorAllGatherRule(const CallPtr& call, const std::vector<ExprPtr>
   auto signal_type = As<DistributedTensorType>(signal->GetType());
   ValidateMeshSignalShape(signal_type, "pld.tensor.allgather", span);
 
+  // core_num > 1 is a HOST-builtin-only multicore knob — this composite path is
+  // single-block by construction and has no block_idx to partition across.
+  auto core_num = GetKwargOr<int>(call->kwargs_, "core_num", 1);
+  CHECK_SPAN(core_num == 1, span)
+      << "pld.tensor.allgather core_num > 1 is supported only in a HOST orchestrator; "
+         "InCore composite calls must use core_num=1";
+
   auto& reg = OpRegistry::GetInstance();
   auto comm = b.EmitCommSetup(target, span);
 
