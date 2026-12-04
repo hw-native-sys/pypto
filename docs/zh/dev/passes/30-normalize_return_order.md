@@ -91,6 +91,23 @@ from pypto import passes
 result = passes.normalize_return_order()(program)
 ```
 
+## 只读交付值来源分析
+
+`ir.delivered_param_indices(func, program)` 复用严格返回来源分析 (return-lineage
+analysis)，用于前端结果绑定。只有一个 `pl.Tuple[T, T]` 声明返回值的函数，在普通
+`ir.returned_param_indices` 中保留一个位置，在交付值映射中则有两个位置。
+仅展开最外层元组，嵌套元组元素保持完整。没有声明返回类型的函数保留现有的推导
+返回映射；返回顺序和重复参数身份均保留。
+`Submit` 的完成句柄保留未知位置，运行时分配的省略输出不会错误地指向调用方参数。
+未知值也保留位置：`None` 表示尚未证明完整参数身份，并不代表存储一定是新分配的。
+视图改变和新分配的缓冲区都可能产生 `None`。
+
+直接张量调用和赋值后的张量调用使用同一严格分析。被访问的宿主辅助函数必须具有规范化的
+终止返回，设备分支则要求参数身份一致。此查询不修改 IR，也不能用于表达式替换：
+将直接调用替换为参数会丢失副作用。现有 `returned_param_indices` 保持其规范化策略，
+并将单个声明元组视为一个返回位置。规范化之后，消费 `ReturnParamsExplicit` 的代码
+仍应读取显式结构返回契约。
+
 ## Pass 属性
 
 | 属性 | 取值 |

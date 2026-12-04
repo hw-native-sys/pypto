@@ -112,6 +112,28 @@ from pypto import passes
 result = passes.normalize_return_order()(program)
 ```
 
+## Read-only delivered-value provenance
+
+`ir.delivered_param_indices(func, program)` reuses strict return-lineage analysis
+for frontend result binding. A function with one declared `pl.Tuple[T, T]` has
+one ordinary `ir.returned_param_indices` slot, but two delivered-value slots.
+Only that outer tuple is expanded; nested tuple elements remain whole. Functions
+without declared return types retain the existing inferred return map. Return
+order and duplicate parameter identities are preserved. A `Submit` completion
+handle retains an unknown slot, and omitted runtime outputs never alias a caller
+argument. Unknown values retain their positions: `None` means that a complete
+parameter identity is unproven, not that storage is definitely fresh. Changed
+views and newly allocated buffers can both produce `None`.
+
+Direct and assigned tensor calls use the same strict analysis. Reached host helpers
+require normalized terminal returns; device branches require consensus. This
+query does not mutate IR and must not drive expression substitution: replacing
+a direct call with its parameter would erase side effects. The existing
+`returned_param_indices` query retains its normalization policy and treats a
+single declared tuple as one return position. After normalization, consumers of
+`ReturnParamsExplicit` should continue reading the explicit structural return
+contract.
+
 ## Pass Properties
 
 | Property | Value |

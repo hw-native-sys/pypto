@@ -1115,6 +1115,23 @@ std::vector<std::optional<size_t>> ReturnedTupleElementParamIndices(const Functi
   return CachedReturnedParamIndices(func, program, /*project_tuple=*/true);
 }
 
+std::vector<std::optional<size_t>> DeliveredParamIndices(const FunctionPtr& func, const ProgramPtr& program) {
+  if (!func) return {};
+  // Strict queries may inspect inline calls because this API never rewrites
+  // their expressions. Keep that policy separate from normalization queries.
+  ScopedTraceCache guard(/*require_terminal_returns=*/true);
+  const bool project_tuple = HasSingleTupleReturn(func);
+  const size_t arity =
+      project_tuple ? As<TupleType>(func->return_types_.front())->types_.size() : func->return_types_.size();
+  auto result = CachedReturnedParamIndices(func, program, project_tuple);
+  // A missing proof (including no recognizable return) does not remove a value
+  // from the declared caller-visible result. Preserve its unknown position.
+  // Annotationless functions have no declared arity; retain the existing
+  // inferred return map instead of truncating proven values to zero slots.
+  if (!func->return_types_.empty()) result.resize(arity);
+  return result;
+}
+
 // Locate the topmost ReturnStmt. Fast path: a function body is normally a
 // SeqStmts whose last statement is the return. Split AIV kernels keep theirs
 // nested inside the split body, so fall back to a walk.
