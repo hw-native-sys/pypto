@@ -128,8 +128,21 @@ class RegisterRoots : public IRVisitor {
       RecordYields(stmt->else_body_);
     }
     IRVisitor::VisitStmt_(stmt);
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto* left = StorageSource(stmt->then_body_->yield_values_[i]);
+      const auto* right = StorageSource(stmt->else_body_->yield_values_[i]);
+      if (left && left == right) storage_aliases.emplace(stmt->return_vars_[i].get(), left);
+    }
   }
 
+ public:
+  [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
+    auto var = AsVarLike(value);
+    auto alias = storage_aliases.find(var.get());
+    return alias == storage_aliases.end() ? var.get() : alias->second;
+  }
+
+ protected:
   void VisitStmt_(const ForStmtPtr& stmt) override {
     RecordYields(stmt->body_);
     IRVisitor::VisitStmt_(stmt);
@@ -418,6 +431,7 @@ class InitializationChecker : public IRVisitor {
     auto changed = BindLoopSelections(stmt, trips);
     IRVisitor::VisitStmt_(stmt);
     auto exits = ReadLoopExits(stmt, changed);
+    BindLoopTupleResults(stmt, trips);
     if (!trips || *trips == 0) Undo(checkpoint);
     PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, trips.value_or(0) > 0);
   }
@@ -427,6 +441,7 @@ class InitializationChecker : public IRVisitor {
     auto changed = BindLoopSelections(stmt, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
     auto exits = ReadLoopExits(stmt, changed);
+    BindLoopTupleResults(stmt, std::nullopt);
     Undo(checkpoint);
     PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, false);
   }
@@ -497,9 +512,7 @@ class InitializationChecker : public IRVisitor {
     for (size_t i = 0; i < changed.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
       const auto& backedge = stmt->body_->yield_values_[i];
-      auto backedge_var = AsVarLike(backedge);
-      const auto alias = roots_.storage_aliases.find(backedge_var.get());
-      const auto* source = alias == roots_.storage_aliases.end() ? backedge_var.get() : alias->second;
+      const auto* source = roots_.StorageSource(backedge);
       if (trips == 0 || source == carry.get() || backedge == carry->initValue_) {
         BindSelectionAlias(carry, carry->initValue_);
         BindSelectionAlias(stmt->return_vars_[i], carry);
@@ -518,6 +531,20 @@ class InitializationChecker : public IRVisitor {
       }
     }
     return changed;
+  }
+
+  template <typename LoopPtr>
+  void BindLoopTupleResults(const LoopPtr& stmt, std::optional<int64_t> trips) {
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto& result = stmt->return_vars_[i];
+      if (!As<TupleType>(result->GetType())) continue;
+      const auto& backedge = stmt->body_->yield_values_[i];
+      if (trips == 1) {
+        BindSelectionAlias(result, backedge);
+      } else {
+        MergeTupleFields(result, stmt->iter_args_[i]->initValue_, backedge);
+      }
+    }
   }
 
   template <typename LoopPtr>
@@ -547,25 +574,28 @@ class InitializationChecker : public IRVisitor {
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       const auto& result = stmt->return_vars_[i];
       if (!As<TupleType>(result->GetType())) continue;
-      auto then_var = AsVarLike(then_body->yield_values_[i]);
-      auto else_var = AsVarLike(else_body->yield_values_[i]);
-      auto then_fields = tuple_selection_roots_.find(then_var.get());
-      auto else_fields = tuple_selection_roots_.find(else_var.get());
-      if (then_fields == tuple_selection_roots_.end() || else_fields == tuple_selection_roots_.end()) {
-        continue;
-      }
-      const auto& left = *then_fields->second;
-      const auto& right = *else_fields->second;
-      if (left.size() != right.size()) continue;
-      // The join retains a field's identity when both incoming tuples select
-      // the same storage. Each field is independent of the other results.
-      std::vector<const Var*> common(left.size());
-      for (size_t field = 0; field < common.size(); ++field) {
-        if (left[field] == right[field]) common[field] = left[field];
-      }
-      tuple_selection_roots_[result.get()] =
-          std::make_shared<const std::vector<const Var*>>(std::move(common));
+      MergeTupleFields(result, then_body->yield_values_[i], else_body->yield_values_[i]);
     }
+  }
+
+  void MergeTupleFields(const VarPtr& result, const ExprPtr& then_value, const ExprPtr& else_value) {
+    auto then_var = AsVarLike(then_value);
+    auto else_var = AsVarLike(else_value);
+    auto then_fields = tuple_selection_roots_.find(then_var.get());
+    auto else_fields = tuple_selection_roots_.find(else_var.get());
+    if (then_fields == tuple_selection_roots_.end() || else_fields == tuple_selection_roots_.end()) {
+      return;
+    }
+    const auto& left = *then_fields->second;
+    const auto& right = *else_fields->second;
+    if (left.size() != right.size()) return;
+    // The join retains a field's identity when both incoming tuples select
+    // the same storage. Each field is independent of the other results.
+    std::vector<const Var*> common(left.size());
+    for (size_t field = 0; field < common.size(); ++field) {
+      if (left[field] == right[field]) common[field] = left[field];
+    }
+    tuple_selection_roots_[result.get()] = std::make_shared<const std::vector<const Var*>>(std::move(common));
   }
 
   [[nodiscard]] std::vector<YieldRegion> ReadYields(const IfStmtPtr& stmt,
