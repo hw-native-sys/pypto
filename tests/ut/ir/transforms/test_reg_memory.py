@@ -13,6 +13,7 @@ import pytest
 from pypto import DataType, backend, ir, passes
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.language.parser import parse_program
 
 SPAN = ir.Span("register_memory.py", 7, 1, 7, 70)
 
@@ -197,6 +198,219 @@ def test_exhaustive_branches_preserve_only_common_initialized_bytes(branches, of
     # Reads after a dynamic if are safe exactly where both paths wrote bytes.
     program = memory_program(branch_writes=branches, read_offset=offset, read_lanes=lanes)
     if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "else_store,offset,valid",
+    [(True, 0, True), (True, 32, False), (False, 0, False)],
+)
+def test_branch_result_preserves_common_written_prefix(nested, else_store, offset, valid):
+    ib = IRBuilder()
+    with ib.function("conditional_memory", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL), SPAN)
+        inner_condition = f.param("inner_condition", ir.ScalarType(DataType.BOOL), SPAN)
+        # Each incoming value has its own allocation. The fallback is only
+        # partly written by the store, even though its valid shape is [128].
+        fallback = ib.let(
+            "fallback", tile.create([128], dtype=DataType.FP32, target_memory=ir.MemorySpace.Vec)
+        )
+        if else_store:
+            with ib.reg_scope(SPAN):
+                value = ib.emit_reg(
+                    "value",
+                    "reg.broadcast",
+                    [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                    {"lanes": 64, "dtype": DataType.FP32},
+                    SPAN,
+                )
+                ib.emit_reg_store("written", fallback, value, span=SPAN)
+        with ib.if_stmt(condition, SPAN) as branch:
+            branch.return_var("selected", fallback.type, SPAN)
+            full = ib.let("full", tile.full([128], dtype=DataType.FP32, value=1.0))
+            if nested:
+                with ib.if_stmt(inner_condition, SPAN) as inner:
+                    inner.return_var("inner_selected", fallback.type, SPAN)
+                    ib.set_yield([full], SPAN)
+                    inner.else_(SPAN)
+                    second = ib.let("second", tile.full([128], dtype=DataType.FP32, value=2.0))
+                    ib.set_yield([second], SPAN)
+                full = inner.output(0)
+            ib.set_yield([full], SPAN)
+            branch.else_(SPAN)
+            ib.set_yield([fallback], SPAN)
+        view = ib.let("view", tile.slice(branch.output(0), [64], [offset]))
+        with ib.reg_scope(SPAN):
+            ib.emit_reg("read", "reg.load", [view, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN)
+    program = ir.Program([f.get_result()], "RegisterMemory", SPAN)
+    if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("read_selected", [False, True])
+@pytest.mark.parametrize("write_kind", ["store", "remote", "loop"])
+def test_branch_result_does_not_initialize_its_provisional_memref(read_selected, write_kind):
+    ib = IRBuilder()
+    with ib.function("conditional_alias", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL), SPAN)
+        storage = ib.let("storage", tile.create([64], dtype=DataType.FP32, target_memory=ir.MemorySpace.Vec))
+        fallback = ib.let("fallback", tile.full([64], dtype=DataType.FP32, value=2.0))
+        with ib.if_stmt(condition, SPAN) as branch:
+            branch.return_var("selected", storage.type, SPAN)
+            if write_kind != "remote":
+                with ib.reg_scope(SPAN):
+                    value = ib.emit_reg(
+                        "value",
+                        "reg.broadcast",
+                        [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                        {"lanes": 64, "dtype": DataType.FP32},
+                        SPAN,
+                    )
+                    ib.emit_reg_store("updated", storage, value, span=SPAN)
+            ib.set_yield([storage], SPAN)
+            branch.else_(SPAN)
+            ib.set_yield([fallback], SPAN)
+        selected = branch.output(0)
+        if write_kind == "remote":
+            ib.emit(ir.EvalStmt(tile.mark_remote_written(selected, span=SPAN), SPAN))
+        if write_kind == "loop":
+            stop = ib.let("stop", ir.Cast(condition, DataType.INDEX, SPAN))
+            i = ib.var("i", ir.ScalarType(DataType.INDEX), SPAN)
+            with ib.for_loop(i, 0, stop, 1, span=SPAN) as loop:
+                carried = loop.iter_arg("carried", selected, span=SPAN)
+                loop.return_var("loop_result", span=SPAN)
+                with ib.reg_scope(SPAN):
+                    ib.emit_reg(
+                        "inside",
+                        "reg.load",
+                        [carried, ir.ConstInt(0, DataType.INDEX, SPAN)],
+                        {"lanes": 64},
+                        SPAN,
+                    )
+                alias = ib.let("alias", carried)
+                ib.set_yield([alias], SPAN)
+            selected = loop.output(0)
+        # Only the selected value is guaranteed initialized on both paths.
+        source = selected if read_selected else storage
+        with ib.reg_scope(SPAN):
+            ib.emit_reg(
+                "read", "reg.load", [source, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+    program = ir.Program([f.get_result()], "RegisterMemory", SPAN)
+    if read_selected:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("writes", ["always", "one_arm", "both_arms"])
+def test_dynamic_store_contract_follows_control_flow_after_tile_join(writes):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
+        first = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        second = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(first)
+        else:
+            selected = pl.yield_(second)
+        if {writes == "always"}:
+            with pl.reg_scope():
+                direct_value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                direct = pl.reg.store(selected, offset, direct_value)
+            output = pl.yield_(direct)
+        else:
+            if condition:
+                with pl.reg_scope():
+                    left_value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                    left = pl.reg.store(selected, offset, left_value)
+            else:
+                if {writes == "both_arms"}:
+                    with pl.reg_scope():
+                        right_value = pl.reg.broadcast(2.0, lanes=64, dtype=pl.FP32)
+                        right = pl.reg.store(selected, offset, right_value)
+            output = pl.yield_(selected)
+        with pl.reg_scope():
+            loaded = pl.reg.load(output, lanes=64)
+""")
+    if writes == "one_arm":
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+    else:
+        initialize(program)
+
+
+@pytest.mark.parametrize("both_dynamic", [False, True])
+def test_branch_result_uses_each_arms_dynamic_valid_extent(both_dynamic):
+    other = (
+        "pl.tile.load(x, [0, 128], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)"
+        if both_dynamic
+        else "pl.tile.create([1, 128], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, x: pl.Tensor[[1, 256], pl.FP32], condition: pl.Scalar[pl.BOOL], valid: pl.Scalar[pl.INDEX]
+    ):
+        if condition:
+            left = pl.tile.load(x, [0, 0], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)
+            selected = pl.yield_(left)
+        else:
+            right = {other}
+            selected = pl.yield_(right)
+        with pl.reg_scope():
+            loaded = pl.reg.load(selected, lanes=64)
+""")
+    if both_dynamic:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("written", [False, True])
+@pytest.mark.parametrize("dynamic_first", [False, True])
+def test_branch_result_preserves_dynamic_write_contract(written, dynamic_first):
+    full = "pl.tile.full([128], pl.FP32, 0.0)" if written else "pl.tile.create([128], pl.FP32, pl.Mem.Vec)"
+    static_arm = f"""            full = {full}
+            selected = pl.yield_(full)"""
+    dynamic_arm = """            buffer = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                written = pl.reg.store(buffer, offset, value)
+            selected = pl.yield_(written)"""
+    then_arm, else_arm = (dynamic_arm, static_arm) if dynamic_first else (static_arm, dynamic_arm)
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
+        if condition:
+{then_arm}
+        else:
+{else_arm}
+        with pl.reg_scope():
+            _ = pl.reg.load(selected, 0, lanes=64)
+""")
+    if written:
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):

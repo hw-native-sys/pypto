@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -40,43 +41,181 @@ namespace {
 // coalesces adjacent intervals as well as overlaps, so each range is maximal.
 using Intervals = std::map<int64_t, int64_t>;
 
-// Restrict state tracking to allocations touched by Reg memory operations.
-// Views and store-result versions meet at their shared MemRef base identity.
+// A VF carry can have only a logical Tile type before physical allocation.
+std::optional<int64_t> TileByteOrigin(const TileTypePtr& tile, bool logical = false) {
+  if (!tile || (!logical && !tile->memref_)) return std::nullopt;
+  int64_t offset = 0;
+  if (tile->memref_) {
+    auto physical = As<ConstInt>((*tile->memref_)->byte_offset_);
+    if (!physical || physical->value_ < 0) return std::nullopt;
+    offset = physical->value_;
+  }
+  const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+  if (bytes <= 0) return std::nullopt;
+  if (!tile->tile_view_ || !tile->tile_view_->start_offset) return offset;
+  auto start = As<ConstInt>(tile->tile_view_->start_offset);
+  if (!start || start->value_ < 0 || start->value_ > (std::numeric_limits<int64_t>::max() - offset) / bytes) {
+    return std::nullopt;
+  }
+  return offset + start->value_ * bytes;
+}
+
+// A join can translate contiguous byte ranges between origins only when both
+// value layouts are dense row-major. Use the Tile extent to bound a view of a
+// larger allocation.
+int64_t DenseTileBytes(const TileTypePtr& tile) {
+  if (!tile) return 0;
+  if (tile->tile_view_) {
+    const auto& view = *tile->tile_view_;
+    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
+        view.compact != CompactMode::null ||
+        (!view.stride.empty() && view.stride.size() != tile->shape_.size())) {
+      return 0;
+    }
+  }
+  const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+  if (bytes <= 0) return 0;
+  int64_t elements = 1;
+  for (size_t i = tile->shape_.size(); i > 0; --i) {
+    auto extent = As<ConstInt>(tile->shape_[i - 1]);
+    if (!extent || extent->value_ <= 0 || elements > std::numeric_limits<int64_t>::max() / extent->value_) {
+      return 0;
+    }
+    if (tile->tile_view_ && !tile->tile_view_->stride.empty()) {
+      auto stride = As<ConstInt>(tile->tile_view_->stride[i - 1]);
+      if (!stride || stride->value_ != elements) return 0;
+    }
+    elements *= extent->value_;
+  }
+  return elements <= std::numeric_limits<int64_t>::max() / bytes ? elements * bytes : 0;
+}
+
+// A producer initializes the contiguous prefix of its valid region.
+int64_t InitializedTilePrefix(const TileTypePtr& tile) {
+  const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+  int64_t count = 1;
+  const auto& valid_shape = tile->tile_view_ ? tile->tile_view_->valid_shape : tile->shape_;
+  if (!valid_shape.empty() && valid_shape.size() != tile->shape_.size()) return 0;
+  // Validate every dimension first: a zero outer valid extent means no bytes
+  // are initialized, even if a partial inner extent would stop prefix growth.
+  for (size_t i = 0; i < tile->shape_.size(); ++i) {
+    auto shape = As<ConstInt>(tile->shape_[i]);
+    auto valid = valid_shape.empty() ? shape : As<ConstInt>(valid_shape[i]);
+    if (!shape || !valid || valid->value_ <= 0 || shape->value_ < valid->value_) return 0;
+  }
+  // Credit the contiguous initialized prefix. A partial innermost dimension
+  // still initializes its first row (e.g. [1,128] valid [1,64] initializes 64
+  // elements). Stop extending at the first physical gap, rather than losing
+  // that prefix or claiming the padding between rows as initialized.
+  // TODO(reg-vmi-generalize): represent rectangular strided initialization
+  // symbolically so later valid rows can be proved without enumerating rows.
+  for (size_t i = tile->shape_.size(); i > 0; --i) {
+    auto shape = As<ConstInt>(tile->shape_[i - 1]);
+    auto valid = tile->tile_view_ && !tile->tile_view_->valid_shape.empty()
+                     ? As<ConstInt>(tile->tile_view_->valid_shape[i - 1])
+                     : shape;
+    if (!shape || !valid || valid->value_ < 0 || shape->value_ < valid->value_) return 0;
+    if (valid->value_ && count > std::numeric_limits<int64_t>::max() / valid->value_) return 0;
+    count *= valid->value_;
+    if (valid->value_ != shape->value_) break;
+  }
+  return bytes > 0 && count <= std::numeric_limits<int64_t>::max() / bytes ? count * bytes : 0;
+}
+
+bool HasDynamicExtents(const TileTypePtr& tile) {
+  if (!tile) return false;
+  auto is_dynamic = [](const std::vector<ExprPtr>& shape) {
+    return std::any_of(shape.begin(), shape.end(),
+                       [](const ExprPtr& dim) { return As<ConstInt>(dim) == nullptr; });
+  };
+  return is_dynamic(tile->shape_) || (tile->tile_view_ && is_dynamic(tile->tile_view_->valid_shape));
+}
+
+bool WritesTileResult(const CallPtr& call) {
+  return !IsOp(call, "tile.create") && !op_predicates::IsMxScaleGather(call) && !IsOp(call, "reg.store") &&
+         !IsOp(call, "reg.scatter") && !IsOp(call, "reg.squeeze_store_flush") &&
+         !op_predicates::IsBufferAliasingViewOp(call->op_->name_);
+}
+
+// Track register accesses and the incoming allocations of Tile-valued if
+// results. An incoming allocation may only be read through the selected value.
 class RegisterRoots : public IRVisitor {
  public:
+  struct BoundVF {
+    RegScopeStmtPtr region;
+    std::vector<std::pair<VarPtr, ExprPtr>> borrowed;
+  };
+
   ProgramPtr program;
+  bool has_accesses = false;
+  // Keep the indexed Var identities and their borrowed arguments alive for checking.
+  std::map<const Call*, BoundVF> bound_calls;
   std::set<const Var*> roots;
+  std::set<const Var*> yielded_roots;
   // A dynamic write makes the allocation user-managed. Excluding the
   // whole alias group avoids rejecting a static read after a dynamic write.
   std::set<const Var*> dynamic_roots;
 
+  [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
+    auto var = AsVarLike(value);
+    auto found = aliases_.find(var.get());
+    return found == aliases_.end() ? var.get() : found->second;
+  }
+
  protected:
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    auto source = op_predicates::GetBufferAliasSource(stmt->value_);
+    if (auto var = AsVarLike(source)) {
+      auto from = TileByteOrigin(As<TileType>(var->GetType()), /*logical=*/true);
+      auto to = TileByteOrigin(As<TileType>(stmt->var_->GetType()), /*logical=*/true);
+      if (AsVarLike(stmt->value_) || (from && from == to)) {
+        aliases_.emplace(stmt->var_.get(), StorageSource(var));
+      }
+    }
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const IfStmtPtr& stmt) override {
+    RecordYields(stmt->then_body_);
+    RecordYields(stmt->else_body_);
+    IRVisitor::VisitStmt_(stmt);
+  }
+
   void VisitExpr_(const CallPtr& call) override {
     if (auto helper = ResolveVFCall(call, program)) {
-      VisitStmt(BindVFRegion(helper, call));
+      auto [bound, inserted] = bound_calls.try_emplace(call.get());
+      auto& vf = bound->second;
+      if (inserted) vf.region = BindVFRegion(helper, call, &vf.borrowed);
+      VisitStmt(vf.region);
       return;
     }
     if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
         IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
         IsOp(call, "reg.squeeze_store_flush")) {
+      has_accesses = true;
       auto effect = GetRegMemoryEffect(call);
       auto tile = As<TileType>(effect.target->GetType());
       if (effect.root) {
         roots.insert(effect.root.get());
-        auto is_static = [](const std::vector<ExprPtr>& shape) {
-          return std::all_of(shape.begin(), shape.end(),
-                             [](const ExprPtr& dim) { return As<ConstInt>(dim) != nullptr; });
-        };
         // Unknown reads establish no initialization facts and must not hide
         // known uninitialized reads elsewhere on the same allocation.
         const bool dynamic_write = effect.access != ArgEffect::Read && (!effect.begin || !effect.end);
-        if (dynamic_write || !is_static(tile->shape_) ||
-            (tile->tile_view_ && !is_static(tile->tile_view_->valid_shape))) {
+        if (dynamic_write || HasDynamicExtents(tile)) {
           dynamic_roots.insert(effect.root.get());
         }
       }
     }
     IRVisitor::VisitExpr_(call);
+  }
+
+ private:
+  std::map<const Var*, const Var*> aliases_;
+
+  void RecordYields(const ControlFlowBodyPtr& body) {
+    for (const auto& value : body->yield_values_) {
+      auto tile = As<TileType>(value->GetType());
+      if (tile && tile->memref_) yielded_roots.insert((*tile->memref_)->base_.get());
+    }
   }
 };
 
@@ -87,56 +226,18 @@ class RegisterRoots : public IRVisitor {
 // possibly-empty loop establishes no new definite initialization.
 class InitializationChecker : public IRVisitor {
  public:
-  explicit InitializationChecker(const std::set<const Var*>& roots, ProgramPtr program)
+  explicit InitializationChecker(const RegisterRoots& roots, ProgramPtr program)
       : roots_(roots), program_(std::move(program)) {}
   // Credit an input parameter or data-producing Tile result's valid region.
   // Unknown geometry contributes no proof; this never changes Tile metadata.
   void Initialize(const ExprPtr& expr) {
     auto tile = As<TileType>(expr->GetType());
-    if (!tile || !tile->memref_.has_value()) return;
-    const auto memref = tile->memref_.value();
-    if (!roots_.count(memref->base_.get())) return;
-    auto offset = As<ConstInt>(memref->byte_offset_);
-    if (!offset || offset->value_ < 0) return;
-    const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
-    if (bytes <= 0) return;
-    int64_t begin = offset->value_, count = 1;
-    // A missing start_offset is the canonical zero origin, not an unknown address.
-    if (tile->tile_view_ && tile->tile_view_->start_offset) {
-      auto start = As<ConstInt>(tile->tile_view_->start_offset);
-      if (!start || start->value_ < 0 ||
-          start->value_ > (std::numeric_limits<int64_t>::max() - begin) / bytes) {
-        return;
-      }
-      begin += start->value_ * bytes;
-    }
-    const auto& valid_shape = tile->tile_view_ ? tile->tile_view_->valid_shape : tile->shape_;
-    if (!valid_shape.empty() && valid_shape.size() != tile->shape_.size()) return;
-    // Validate every dimension first: a zero outer valid extent means no bytes
-    // are initialized, even if a partial inner extent would stop prefix growth.
-    for (size_t i = 0; i < tile->shape_.size(); ++i) {
-      auto shape = As<ConstInt>(tile->shape_[i]);
-      auto valid = valid_shape.empty() ? shape : As<ConstInt>(valid_shape[i]);
-      if (!shape || !valid || valid->value_ <= 0 || shape->value_ < valid->value_) return;
-    }
-    // Credit the contiguous initialized prefix. A partial innermost dimension
-    // still initializes its first row (e.g. [1,128] valid [1,64] initializes 64
-    // elements). Stop extending at the first physical gap, rather than losing
-    // that prefix or claiming the padding between rows as initialized.
-    // TODO(reg-vmi-generalize): represent rectangular strided initialization
-    // symbolically so later valid rows can be proved without enumerating rows.
-    for (size_t i = tile->shape_.size(); i > 0; --i) {
-      auto shape = As<ConstInt>(tile->shape_[i - 1]);
-      auto valid = tile->tile_view_ && !tile->tile_view_->valid_shape.empty()
-                       ? As<ConstInt>(tile->tile_view_->valid_shape[i - 1])
-                       : shape;
-      if (!shape || !valid || valid->value_ < 0 || shape->value_ < valid->value_) return;
-      if (valid->value_ && count > std::numeric_limits<int64_t>::max() / valid->value_) return;
-      count *= valid->value_;
-      if (valid->value_ != shape->value_) break;
-    }
-    if (count > (std::numeric_limits<int64_t>::max() - begin) / bytes) return;
-    Add(memref->base_.get(), begin, begin + count * bytes);
+    auto root = Root(expr);
+    if (!TracksWrites(expr, root)) return;
+    auto begin = TileByteOrigin(tile, SelectionRoot(expr) != nullptr);
+    if (!begin) return;
+    const auto prefix = InitializedTilePrefix(tile);
+    if (prefix <= std::numeric_limits<int64_t>::max() - *begin) Add(root, *begin, *begin + prefix);
   }
 
  protected:
@@ -144,7 +245,17 @@ class InitializationChecker : public IRVisitor {
     // Check RHS reads before crediting the assignment's produced output.
     IRVisitor::VisitStmt_(stmt);
     auto call = As<Call>(stmt->value_);
-    if (!call || ResolveVFCall(call, program_)) return;  // Alias returns establish no new initialization.
+    if (!call) {
+      BindSelectionAlias(stmt->var_, stmt->value_);
+      return;
+    }
+    if (auto helper = ResolveVFCall(call, program_)) {
+      auto returned = VFReturnedArguments(helper, call);
+      if (As<TileType>(stmt->var_->GetType())) {
+        if (returned.size() == 1) BindSelectionAlias(stmt->var_, returned.front());
+      }
+      return;
+    }
     if (IsOp(call, "reg.full_mask")) {
       masks_[stmt->var_.get()] = As<RegType>(stmt->var_->GetType())->GetShape();
     } else if (IsOp(call, "reg.active_mask")) {
@@ -154,9 +265,11 @@ class InitializationChecker : public IRVisitor {
         masks_[stmt->var_.get()] = active->value_;
       }
     }
-    if (IsOp(call, "tile.create") || op_predicates::IsMxScaleGather(call) || IsOp(call, "reg.store") ||
-        IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_flush") ||
-        op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+    if (!WritesTileResult(call)) {
+      if (!call->args_.empty() && !IsOp(call, "tile.create")) {
+        const size_t source = IsOp(call, "reg.squeeze_store_flush") ? 1 : 0;
+        BindSelectionAlias(stmt->var_, call->args_[source]);
+      }
       return;
     }
     // An actual Tile-producing operation initializes its valid output region.
@@ -169,41 +282,42 @@ class InitializationChecker : public IRVisitor {
       Initialize(call->args_[0]);
       return;
     }
-    if (auto helper = ResolveVFCall(call, program_)) {
+    if (auto bound = roots_.bound_calls.find(call.get()); bound != roots_.bound_calls.end()) {
       // Borrow the caller's current initialized intervals. InOut denotes a
-      // memory effect, not proof that the entire argument was initialized.
-      // Mask facts are keyed by local Var identity, so keep instantiated
-      // regions alive until this analysis ends to prevent pointer reuse.
-      bound_regions_.push_back(BindVFRegion(helper, call));
-      VisitStmt(bound_regions_.back());
+      // memory effect, so binding alone establishes no initialized bytes.
+      for (const auto& [parameter, argument] : bound->second.borrowed) {
+        BindSelectionAlias(parameter, argument);
+      }
+      VisitStmt(bound->second.region);
       return;
     }
     if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
         IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
         IsOp(call, "reg.squeeze_store_flush")) {
       auto effect = GetRegMemoryEffect(call);
-      if (!effect.root || !roots_.count(effect.root.get())) {
+      const auto* selection = SelectionRoot(effect.target);
+      if (!effect.root && !selection) {
         IRVisitor::VisitExpr_(call);
         return;
       }
-      if (effect.access == ArgEffect::Read && (!effect.begin || !effect.end)) {
-        // The caller owns indexed/dynamic read safety; keep checking all other
-        // accesses on this root, without crediting the read as a write.
+      if (!effect.begin || !effect.end) {
+        // Unknown writes delegate initialization to the caller on this path.
+        if (selection && effect.access != ArgEffect::Read) MarkDynamicWrite(selection);
         IRVisitor::VisitExpr_(call);
         return;
       }
-      INTERNAL_CHECK_SPAN(effect.begin && effect.end, call->span_)
-          << "Static register analysis requires known endpoints";
       auto tile = As<TileType>(effect.target->GetType());
       const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
       INTERNAL_CHECK_SPAN(bytes > 0, call->span_) << "Register element must occupy at least one byte";
       CHECK_SPAN(*effect.end <= std::numeric_limits<int64_t>::max() / bytes, call->span_)
           << "Register byte interval overflows";
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
+      auto root = Root(effect.target);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(Contains(effect.root.get(), begin, end), call->span_)
+        const bool tracked = selection || roots_.roots.count(effect.root.get());
+        CHECK_SPAN(!tracked || IsCallerManaged(root) || Contains(root, begin, end), call->span_)
             << "reg.load reads an uninitialized interval";
-      } else {
+      } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
         int64_t active = reg->GetShape();
         if (effect.mask) {
@@ -218,7 +332,7 @@ class InitializationChecker : public IRVisitor {
         // Credit only written blocks; the enclosing interval contains gaps.
         // Bounds inference has already checked this arithmetic for all lanes.
         if (stride == 1) {
-          Add(effect.root.get(), begin, begin + active * bytes);
+          Add(root, begin, begin + active * bytes);
         } else {
           // Lane counts are numeric IR attributes, not IR nodes. Expanding an
           // arbitrary count would violate the pass's O(N log N) budget. Keep
@@ -227,7 +341,7 @@ class InitializationChecker : public IRVisitor {
           const int64_t tracked_lanes = std::min(active, kMaxTrackedStoreBlocks * block);
           for (int64_t lane = 0; lane < tracked_lanes; lane += block) {
             const int64_t start = begin + (lane / block) * stride * 32;
-            Add(effect.root.get(), start, start + std::min(block, active - lane) * bytes);
+            Add(root, start, start + std::min(block, active - lane) * bytes);
           }
         }
       }
@@ -237,15 +351,18 @@ class InitializationChecker : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& stmt) override {
     VisitExpr(stmt->condition_);
     if (auto condition = As<ConstBool>(stmt->condition_)) {
-      if (condition->value_) {
-        VisitControlFlowBody(stmt->then_body_);
-      } else if (stmt->HasElse()) {
-        VisitControlFlowBody(stmt->else_body_);
+      auto body = condition->value_ ? stmt->then_body_ : stmt->else_body_;
+      if (!body->IsEmpty()) {
+        VisitControlFlowBody(body);
+        auto exits = ReadYields(stmt, body);
+        MergeYields(stmt, exits, exits);
       }
       return;
     }
     const auto checkpoint = journal_.size();
+    const auto dynamic_checkpoint = dynamic_writes_.size();
     VisitControlFlowBody(stmt->then_body_);
+    auto then_exits = ReadYields(stmt, stmt->then_body_);
     // Snapshot only final intervals changed by this arm, not the entire state.
     // Merged-away insertions need no entry: their surviving interval covers
     // them. Incoming facts already survive Undo without being intersected.
@@ -259,9 +376,11 @@ class InitializationChecker : public IRVisitor {
         if (it != state.end()) then_changes[change.root].emplace(*it);
       }
     }
+    auto then_dynamic = RollbackDynamicWrites(dynamic_checkpoint);
     Undo(checkpoint);
     if (stmt->HasElse()) {
       VisitControlFlowBody(stmt->else_body_);
+      auto else_exits = ReadYields(stmt, stmt->else_body_);
       // Ordered disjoint intervals allow a linear overlap walk per changed
       // range, with logarithmic entry lookup. Include partial overlaps, not
       // just identical store boundaries, and leave else-only bytes unproved.
@@ -279,8 +398,15 @@ class InitializationChecker : public IRVisitor {
           }
         }
       }
+      std::vector<const Var*> common_dynamic;
+      for (const auto* root : then_dynamic) {
+        if (dynamic_selection_roots_.count(root)) common_dynamic.push_back(root);
+      }
+      RollbackDynamicWrites(dynamic_checkpoint);
+      for (const auto* root : common_dynamic) MarkDynamicWrite(root);
       Undo(checkpoint);
       for (const auto& change : common) Add(change.root, change.begin, change.end);
+      MergeYields(stmt, then_exits, else_exits);
     }
   }
   void VisitStmt_(const ForStmtPtr& stmt) override {
@@ -289,26 +415,172 @@ class InitializationChecker : public IRVisitor {
     if (start && stop && step &&
         ((step->value_ > 0 && start->value_ >= stop->value_) ||
          (step->value_ < 0 && start->value_ <= stop->value_))) {
+      BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_, /*zero_trips=*/true);
       return;
     }
+    BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_);
     auto checkpoint = journal_.size();
+    auto dynamic_checkpoint = dynamic_writes_.size();
     // Static nonempty loops execute the body at least once; one traversal is
     // sufficient for the currently supported static access intervals. Unknown
     // trip counts may be zero, so their writes cannot establish outgoing facts.
     IRVisitor::VisitStmt_(stmt);
-    if (!(start && stop && step && step->value_ != 0)) Undo(checkpoint);
+    if (!(start && stop && step && step->value_ != 0)) {
+      Undo(checkpoint);
+      RollbackDynamicWrites(dynamic_checkpoint);
+    }
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
     // Validate reads inside the body, but assume no guaranteed iteration.
+    BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_);
     auto checkpoint = journal_.size();
+    auto dynamic_checkpoint = dynamic_writes_.size();
     IRVisitor::VisitStmt_(stmt);
     Undo(checkpoint);
+    RollbackDynamicWrites(dynamic_checkpoint);
   }
 
  private:
   // Analysis budget only, not a hardware/API lane limit. Large stores remain
   // legal; preinitialized destinations retain their complete incoming proof.
   static constexpr int64_t kMaxTrackedStoreBlocks = 256;
+
+  // A selection between distinct allocations has its own analysis key.
+  // Its MemRef is provisional and cannot prove writes to either source.
+  std::map<const Var*, const Var*> selection_roots_;
+  std::set<const Var*> caller_managed_;
+  std::set<const Var*> dynamic_selection_roots_;
+  std::vector<const Var*> dynamic_writes_;
+
+  [[nodiscard]] bool IsCallerManaged(const Var* root) const {
+    return caller_managed_.count(root) || roots_.dynamic_roots.count(root) ||
+           dynamic_selection_roots_.count(root);
+  }
+
+  void MarkDynamicWrite(const Var* root) {
+    if (dynamic_selection_roots_.insert(root).second) dynamic_writes_.push_back(root);
+  }
+
+  std::vector<const Var*> RollbackDynamicWrites(size_t checkpoint) {
+    auto begin = std::next(dynamic_writes_.begin(), static_cast<std::ptrdiff_t>(checkpoint));
+    std::vector<const Var*> removed(begin, dynamic_writes_.end());
+    for (const auto* root : removed) dynamic_selection_roots_.erase(root);
+    dynamic_writes_.erase(begin, dynamic_writes_.end());
+    return removed;
+  }
+
+  [[nodiscard]] bool TracksWrites(const ExprPtr& expr, const Var* root) const {
+    return SelectionRoot(expr) || roots_.roots.count(root) || roots_.yielded_roots.count(root);
+  }
+
+  struct YieldRegion {
+    const Var* root = nullptr;
+    std::optional<int64_t> origin;
+    int64_t prefix = 0;
+    bool caller_managed = false;
+  };
+
+  [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
+    if (auto var = AsVarLike(expr)) {
+      auto found = selection_roots_.find(var.get());
+      if (found != selection_roots_.end()) return found->second;
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] const Var* Root(const ExprPtr& expr) const {
+    if (auto root = SelectionRoot(expr)) return root;
+    auto tile = As<TileType>(expr->GetType());
+    return tile && tile->memref_ ? (*tile->memref_)->base_.get() : nullptr;
+  }
+
+  void BindSelectionAlias(const VarPtr& result, const ExprPtr& source) {
+    if (auto root = SelectionRoot(source)) selection_roots_[result.get()] = root;
+  }
+
+  void BindLoopAliases(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
+                       const ControlFlowBodyPtr& body, bool zero_trips = false) {
+    for (size_t i = 0; i < results.size(); ++i) {
+      // Reuse the selection only for a storage-preserving backedge.
+      if (zero_trips || roots_.StorageSource(body->yield_values_[i]) == carries[i].get()) {
+        BindSelectionAlias(carries[i], carries[i]->initValue_);
+        BindSelectionAlias(results[i], carries[i]);
+      }
+    }
+  }
+
+  [[nodiscard]] std::vector<YieldRegion> ReadYields(const IfStmtPtr& stmt,
+                                                    const ControlFlowBodyPtr& body) const {
+    std::vector<YieldRegion> regions(stmt->return_vars_.size());
+    if (regions.empty()) return regions;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      regions[i] = ReadRegion(body->yield_values_[i]);
+    }
+    return regions;
+  }
+
+  [[nodiscard]] YieldRegion ReadRegion(const ExprPtr& value) const {
+    if (!value) return {};
+    auto tile = As<TileType>(value->GetType());
+    auto root = Root(value);
+    YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr), 0,
+                       IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile))};
+    if (!region.root || !region.origin) return region;
+    region.prefix = InitializedPrefix(region.root, *region.origin, tile);
+    return region;
+  }
+
+  [[nodiscard]] int64_t InitializedPrefix(const Var* root, int64_t origin, const TileTypePtr& tile) const {
+    auto state = initialized_.find(root);
+    if (state == initialized_.end()) return 0;
+    auto it = state->second.upper_bound(origin);
+    if (it == state->second.begin()) return 0;
+    return std::min(DenseTileBytes(tile), std::max(int64_t{0}, std::prev(it)->second - origin));
+  }
+
+  // A caller-managed path imposes no static limit. Statically checked
+  // paths still constrain the common prefix, including an unwritten path.
+  static int64_t CommonPrefix(const YieldRegion& left, const YieldRegion& right) {
+    if (left.caller_managed) return right.prefix;
+    if (right.caller_managed) return left.prefix;
+    return std::min(left.prefix, right.prefix);
+  }
+
+  void RecordJoinedSelection(const VarPtr& result, const YieldRegion& left, const YieldRegion& right) {
+    RecordSelection(result, CommonPrefix(left, right), left.caller_managed && right.caller_managed);
+  }
+
+  void RecordSelection(const VarPtr& result, int64_t prefix, bool caller_managed) {
+    selection_roots_[result.get()] = result.get();
+    if (caller_managed) caller_managed_.insert(result.get());
+    auto tile = As<TileType>(result->GetType());
+    auto begin = TileByteOrigin(tile, /*logical=*/true);
+    if (!begin) return;
+    prefix = std::min(prefix, DenseTileBytes(tile));
+    if (prefix <= std::numeric_limits<int64_t>::max() - *begin) {
+      Add(result.get(), *begin, *begin + prefix);
+    }
+  }
+
+  void MergeYields(const IfStmtPtr& stmt, const std::vector<YieldRegion>& then_exits,
+                   const std::vector<YieldRegion>& else_exits) {
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto& result = stmt->return_vars_[i];
+      auto tile = As<TileType>(result->GetType());
+      if (!tile) continue;
+      const auto& then_exit = then_exits[i];
+      const auto& else_exit = else_exits[i];
+      auto begin = TileByteOrigin(tile, /*logical=*/true);
+      if (then_exit.root && then_exit.root == else_exit.root && then_exit.origin == begin &&
+          else_exit.origin == begin && begin && then_exit.caller_managed == else_exit.caller_managed) {
+        if (!tile->memref_ || then_exit.root != (*tile->memref_)->base_.get()) {
+          selection_roots_[result.get()] = then_exit.root;
+        }
+        continue;
+      }
+      RecordJoinedSelection(result, then_exit, else_exit);
+    }
+  }
 
   struct Change {
     const Var* root;
@@ -317,9 +589,8 @@ class InitializationChecker : public IRVisitor {
     bool inserted;
   };
   // Borrowed from the collector, which outlives this function-local checker.
-  const std::set<const Var*>& roots_;
+  const RegisterRoots& roots_;
   ProgramPtr program_;
-  std::vector<RegScopeStmtPtr> bound_regions_;
   // Definite initialization, shared by all Tile aliases of a MemRef base.
   std::map<const Var*, Intervals> initialized_;
   // Known true-prefix lane counts for direct full_mask/active_mask results.
@@ -377,8 +648,8 @@ void VerifyRegMemoryInitialization(const FunctionPtr& function, const ProgramPtr
   collector.program = program;
   collector.VisitStmt(function->body_);
   for (auto root : collector.dynamic_roots) collector.roots.erase(root);
-  if (collector.roots.empty()) return;
-  InitializationChecker checker(collector.roots, program);
+  if (!collector.has_accesses) return;
+  InitializationChecker checker(collector, program);
   // In/InOut contents come from the caller. Out parameters supply storage only
   // and must be written before a Reg load can consume their contents.
   for (size_t i = 0; i < function->params_.size(); ++i) {
