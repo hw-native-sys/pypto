@@ -380,10 +380,16 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   // scope_buffers). All chips must run concurrently — the host orchestrator
   // submits asynchronously.
   auto target_type = As<DistributedTensorType>(call->args_[1]->GetType());
+  std::vector<std::pair<std::string, std::any>> kwargs = {{"dtype", target_type->dtype_}};
+  std::vector<std::pair<std::string, std::any>> attrs = {{"dtype", target_type->dtype_}};
+  // carry core_num through to the builtin + kernel template.
+  // Defaults to 1 for direct-IR callers who constructed the composite without
+  // the kwarg (same convention as broadcast / reduce_scatter).
+  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.allgather", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      {{"dtype", target_type->dtype_}}, device, {{"dtype", target_type->dtype_}},
+      kwargs, device, std::move(attrs),
       {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
@@ -395,10 +401,14 @@ void CheckHostWindowBoundArg(const ExprPtr& expr, const char* op_name, const cha
   // scope_buffers). All chips must run concurrently — the host orchestrator
   // submits asynchronously.
   auto target_type = As<DistributedTensorType>(call->args_[1]->GetType());
+  std::vector<std::pair<std::string, std::any>> kwargs = {{"dtype", target_type->dtype_}};
+  std::vector<std::pair<std::string, std::any>> attrs = {{"dtype", target_type->dtype_}};
+  // same core_num propagation as allgather.
+  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num", 1));
   return MakeBuiltinCallWithAttrs(
       "builtin.tensor.all_to_all", call,
       {call->args_[0], call->args_[1], call->args_[2]},  // (input, target, signal)
-      {{"dtype", target_type->dtype_}}, device, {{"dtype", target_type->dtype_}},
+      kwargs, device, std::move(attrs),
       {ArgDirection::Input, ArgDirection::InOut, ArgDirection::InOut});
 }
 
@@ -547,6 +557,15 @@ struct HostCollectiveRule {
           [](const CallPtr& call) -> std::optional<ExprPtr> { return call->args_[1]; },
           {},              // extra_static_check: none
           {{0, "input"}},  // host_bound_args: local_data must be window-bound on HOST
+          // multicore signal-capacity check (same helper
+          // broadcast / reduce_scatter use). Lane semantic differs
+          // (per-block end barrier on a destination-slice partition, not
+          // per-tile), but the capacity contract is identical:
+          // signal shape must cover `core_num` lanes.
+          [](const CallPtr& call, const ExprPtr& signal_expr, size_t world_size, bool world_size_known) {
+            CheckMulticoreHostCollectiveCapacity(call, signal_expr, world_size, world_size_known,
+                                                 "pld.tensor.allgather");
+          },
       },
       {
           "pld.tensor.all_to_all",
@@ -562,6 +581,14 @@ struct HostCollectiveRule {
           [](const CallPtr& call) -> std::optional<ExprPtr> { return call->args_[1]; },
           {},              // extra_static_check: none
           {{0, "input"}},  // host_bound_args: input must be window-bound on HOST
+          // same multicore signal-capacity check as allgather —
+          // per-destination-slice partition means the barrier uses a
+          // block-indexed lane (peer * signal_stride + block_idx), so the
+          // stride contract is identical to broadcast / reduce_scatter.
+          [](const CallPtr& call, const ExprPtr& signal_expr, size_t world_size, bool world_size_known) {
+            CheckMulticoreHostCollectiveCapacity(call, signal_expr, world_size, world_size_known,
+                                                 "pld.tensor.all_to_all");
+          },
       },
       {
           "pld.tensor.all_to_all_v",
