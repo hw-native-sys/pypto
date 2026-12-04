@@ -11,9 +11,9 @@
 
 import pytest
 from pypto import DataType, backend, ir, passes
-from pypto import language as pl
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
+from pypto.language.parser import parse_program
 
 SPAN = ir.Span("register_memory.py", 7, 1, 7, 70)
 
@@ -310,34 +310,49 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected,
             initialize(program)
 
 
-def test_vf_tuple_projection_preserves_selected_tile_write():
-    @pl.program
-    class Before:
-        @pl.function(type=pl.FunctionType.VF)
-        def write(
-            self, x: pl.InOut[pl.Tile[[64], pl.FP32, pl.Mem.Vec]], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
-        ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
-            with pl.reg_scope():
-                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-                _ = pl.reg.store(x, value=value)
-            return y, x
+@pytest.mark.parametrize("join", [False, True])
+def test_vf_tuple_projection_preserves_selected_tile_write(join):
+    program = parse_program(f"""
+import pypto.language as pl
 
-        @pl.function(type=pl.FunctionType.AIV)
-        def kernel(self, condition: pl.Scalar[pl.BOOL]):
-            left = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
-            right = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.VF)
+    def write(
+        self, x: pl.InOut[pl.Tile[[64], pl.FP32, pl.Mem.Vec]], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
+    ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            _ = pl.reg.store(x, value=value)
+        return y, x
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        left = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        right = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(left)
+        else:
+            selected = pl.yield_(right)
+        other = pl.tile.full([64], pl.FP32, 0.0)
+        if {join}:
             if condition:
-                selected = pl.yield_(left)
+                then_pair = self.write(selected, other)
+                joined = pl.yield_(then_pair)
             else:
-                selected = pl.yield_(right)
-            other = pl.tile.full([64], pl.FP32, 0.0)
-            pair = self.write(selected, other)
-            copy = pair
-            written = copy[1]
-            with pl.reg_scope():
-                _ = pl.reg.load(written, lanes=64)
-
-    initialize(Before)
+                another = pl.tile.full([64], pl.FP32, 1.0)
+                else_pair = self.write(selected, another)
+                joined = pl.yield_(else_pair)
+            pair = pl.yield_(joined)
+        else:
+            direct_pair = self.write(selected, other)
+            pair = pl.yield_(direct_pair)
+        copy = pair
+        written = copy[1]
+        with pl.reg_scope():
+            _ = pl.reg.load(written, lanes=64)
+""")
+    initialize(program)
 
 
 @pytest.mark.parametrize("read_kind", ["gather", "dynamic_load"])
