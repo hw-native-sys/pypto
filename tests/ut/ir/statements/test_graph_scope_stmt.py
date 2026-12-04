@@ -220,5 +220,35 @@ def test_external_non_graph_call_rejects_calendar_hash():
             kernel(c, calendar_hash=0)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_prestage_roots_round_trips_boolean_hint(enabled):
+    src = (
+        "@pl.function(type=pl.FunctionType.Orchestration)\n"
+        "def main(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:\n"
+        f'    with pl.graph("layer", prestage_roots={enabled}):\n'
+        "        with pl.at(level=pl.Level.CORE_GROUP):\n"
+        "            y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, x)\n"
+        "    return y"
+    )
+    parsed = pl.parse(src)
+    text = python_print(parsed, format=False)
+    assert ("prestage_roots=True" in text) is enabled
+    assert text == python_print(pl.parse(text), format=False)
+
+
+@pytest.mark.parametrize("value", ["1", "None", "x"])
+def test_prestage_roots_rejects_non_boolean_literal(value):
+    src = (
+        "@pl.function(type=pl.FunctionType.Orchestration)\n"
+        "def main(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:\n"
+        f'    with pl.graph("layer", prestage_roots={value}):\n'
+        "        with pl.at(level=pl.Level.CORE_GROUP):\n"
+        "            y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, x)\n"
+        "    return y"
+    )
+    with pytest.raises(ParserTypeError, match="prestage_roots must be a boolean literal"):
+        pl.parse(src)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

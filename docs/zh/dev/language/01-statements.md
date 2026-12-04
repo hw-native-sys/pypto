@@ -109,12 +109,14 @@ for (x,) in pl.while_(init_values=(x_init,)):
 | `pl.at(level=pl.Level.CORE_GROUP, optimizations=[pl.cross_core_slot(slot_num=N)])` | `InCore` | InCore + 跨核 pipe 槽位数 |
 | `pl.at(level=pl.Level.HOST)`（或任意非 `CORE_GROUP` 级别） | `Hierarchy` | 分布式层级作用域 |
 | `pl.cluster()` | `Cluster` | AIC+AIV 协同调度组 |
-| `pl.graph("name", deps=[...], calendar_hash=...) as done` | `Graph` | 编排区域。HBG 用必填名字标识提取函数，`deps`/捕获描述外层任务，可选整数 `calendar_hash` 指定 A5 Graph Calendar PGO 分桶。TMR 会[就地展开](../passes/01-lower_graph_for_runtime.md)该区域 |
+| `pl.graph("name", deps=[...], calendar_hash=..., prestage_roots=True) as done` | `Graph` | 编排区域。HBG 用必填名字标识提取函数，`deps`/捕获描述外层任务，可选整数 `calendar_hash` 指定 A5 Graph Calendar PGO 分桶。TMR 会[就地展开](../passes/01-lower_graph_for_runtime.md)该区域 |
 | `with pl.spmd(N)` / `for i in pl.spmd(N)` | `Spmd`（for-form 内嵌 `InCore`） | SPMD 多 block 派发——见 [pl.spmd](#plspmd-多-block-派发) |
 | `pl.spmd(N, optimizations=[pl.split(MODE)])` | `Spmd(InCore(split=MODE))` | 旧式 split 元数据作用于内层 InCore；混合 kernel 的非 NONE 分片会被拒绝 |
 | `pl.spmd(N, optimizations=[pl.cross_core_slot(slot_num=N)])` | `Spmd(InCore(slot_num=N))` | 槽位数作用于内层 InCore（两种形式均适用），可与显式 `pl.split_aiv` 区域组合 |
 | `pl.scope(mode=pl.ScopeMode.MANUAL)` / `pl.manual_scope()` | `Runtime(manual=true)` | orchestrator 的 MANUAL scope——由用户管理任务排序。两种 `auto_scope` 模式下都可用（它是依赖语义选择）。见[手工依赖原语](02-manual_dependencies.md#手工依赖原语) |
 | `pl.scope()` | `Runtime(manual=false)` | orchestrator 的 AUTO scope（`SIMPLER_SCOPE()`）。手写它需要 `@pl.function(auto_scope=False)`（默认 `auto_scope=True` 下由编译器决定 AUTO 放置）。见 [MaterializeRuntimeScopes](../passes/54-materialize_runtime_scopes.md) |
+
+可选的布尔字面量 `prestage_roots=True` 允许 A3 HBG 在图体完整接纳且直接前驱完成全部 block 放置后准备根任务。更早工作保留其所需核类型的资源优先权。实际计算仍等待外部依赖；A5 忽略该提示，TMR 展开时丢弃它。
 
 `pl.scope(..., name_hint="label")` 和 `pl.manual_scope(name_hint="label")`
 接受可选的字符串字面量，默认值为 `""`。print/parse 精确保留该标签，包括空白和转义字符。
