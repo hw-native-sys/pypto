@@ -154,7 +154,8 @@ REGISTER_OP("pld.system.make_session")
 REGISTER_OP("pld.tile.put_async")
     .set_description(
         "Submit one URMA write to the given peer and return (destination, completion event). "
-        "The local source may be ordinary device GM or a window in the destination domain.")
+        "The local source may be ordinary device GM or a locally readable window in any communication "
+        "domain.")
     .set_op_category("DistributedOp")
     .add_argument("dst", "Remote window-bound GM destination")
     .add_argument("peer", "Remote rank for this submission")
