@@ -2723,6 +2723,13 @@ void BindIR(nb::module_& m) {
   ir.def("returned_param_indices", &return_lineage::ReturnedParamIndices, nb::arg("func"), nb::arg("program"),
          "Trace each return to its external parameter.");
 
+  ir.def("delivered_param_indices", &return_lineage::DeliveredParamIndices, nb::arg("func"),
+         nb::arg("program"),
+         "Read-only parameter provenance for delivered values, expanding one declared tuple.\n\n"
+         "None means unknown complete-parameter identity, not necessarily fresh storage.\n"
+         "Host helpers require terminal returns; device return paths require consensus.\n"
+         "This analysis must not be used to remove or replace effectful expressions.");
+
   // Cross-function call return type deduction
   ir.def("make_call_result_type", &MakeCallResultType, nb::arg("return_types"), nb::arg("is_submit") = false,
          "Pack declared results into a Call or Submit type without flattening nested tuples.");
