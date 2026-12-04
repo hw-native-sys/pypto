@@ -304,6 +304,21 @@ def test_strided_load_preserves_later_row_proofs_through_slice():
     initialize(ir.Program([kernel], "SlicedPartialRows", SPAN))
 
 
+def test_strided_load_preserves_later_row_proofs_through_if_result():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[512, 16], pl.FP32], condition: pl.Scalar[pl.BOOL]):
+        loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
+        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        if condition:
+            selected = view
+        else:
+            selected = view
+        with pl.reg_scope():
+            _value = pl.reg.load(selected, lanes=16, block_stride=2)
+
+    initialize(ir.Program([kernel], "ConditionalPartialRows", SPAN))
+
+
 def test_strided_load_rejects_an_uninitialized_last_block():
     program = memory_program(
         writes=(0,), active=56, block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2
