@@ -64,6 +64,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
 
 namespace pypto {
@@ -1376,8 +1377,10 @@ bool DisjointStoreRegions(const CallPtr& first, const CallPtr& second) {
   auto bounds = [](const CallPtr& store, size_t axis) -> std::optional<std::pair<int64_t, int64_t>> {
     const auto offsets = As<MakeTuple>(store->args_[1]);
     const auto tile = As<TileType>(store->args_[0]->GetType());
-    if (store->args_.size() != 3 || !offsets || offsets->elements_.size() != 2 || !tile ||
-        tile->shape_.size() != 2) {
+    // A trailing FIXPIPE control changes the stored values, not the written region.
+    const bool has_control = GetFixpipeScaleOperand(store) || GetFixpipeScalarOperand(store);
+    if (store->args_.size() != 3 + static_cast<size_t>(has_control) || !offsets ||
+        offsets->elements_.size() != 2 || !tile || tile->shape_.size() != 2) {
       return std::nullopt;
     }
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);

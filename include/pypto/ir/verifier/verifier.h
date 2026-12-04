@@ -194,10 +194,9 @@ PropertyVerifierPtr CreateInParamWrittenWarningVerifier();
  * ``acc_phase=pl.AccPhase.Final`` and
  * ``tile.store(..., st_phase=pl.STPhase.Final)``. A final producer must be
  * consumed exactly once, using that exact SSA value (or a plain SSA alias), in
- * the same straight-line control-flow region; a final store must have a live
- * matching producer. Produced by ``InlineFunctions``, so an Inline helper that
- * returns a final accumulator value is expanded before the producer/store pair
- * is verified.
+ * the same straight-line control-flow region. Earlier partial stores of the same
+ * value leave the producer live for the final store. Produced by ``InlineFunctions``, so an Inline helper
+ * that returns a final accumulator value is expanded before the producer/store pair is verified.
  *
  * @return Shared pointer to AccStorePhaseValid PropertyVerifier
  */

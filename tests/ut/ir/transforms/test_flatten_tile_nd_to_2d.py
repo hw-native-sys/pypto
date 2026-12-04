@@ -3311,6 +3311,33 @@ class TestFlattenTileNdTo2DBatchMatmul:
         tup = cast(ir.MakeTuple, expr)
         return [cast(ir.ConstInt, elem).value for elem in tup.elements]
 
+    @pytest.mark.parametrize("scale_dtype", [pl.FP32, pl.INT64, pl.UINT64])
+    def test_fused_batch_store_keeps_fixpipe_operand_on_every_page(self, scale_dtype):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                lhs: pl.Tensor[[2, 16, 32], pl.FP16],
+                rhs: pl.Tensor[[2, 32, 32], pl.FP16],
+                scale: pl.Scalar[scale_dtype],
+                out: pl.InOut[pl.Tensor[[3, 16, 32], pl.FP16]],
+            ) -> pl.Tensor[[3, 16, 32], pl.FP16]:
+                a = pl.tile.load(lhs, [0, 0, 0], [2, 16, 32], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0, 0], [2, 32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.batch_matmul(a, b)
+                out = pl.tile.store(acc, [1, 0, 0], out, pre_quant=scale)
+                return out
+
+        func = self._flattened_incore(Before)
+        stores = [call for call in self._top_level_calls(func) if call.op.name == _OP_TILE_STORE]
+        assert len(stores) == 2
+        for page, store in enumerate(stores, start=1):
+            assert self._tuple_const_values(store.args[1]) == [page, 0, 0]
+            assert self._tuple_const_values(store.args[3]) == [1, 16, 32]
+            assert len(store.args) == 5
+            ir.assert_structural_equal(store.args[4], func.params[2])
+
     def test_batch_matmul_default_load_keeps_whole_fit_path(self):
         """Batch-matmul-only default loads use whole-load slicing in the fit path, staged in Mat.
 

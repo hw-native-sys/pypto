@@ -94,7 +94,7 @@ void CheckExplicitL0OperandCapacity(const VarPtr& operand, const TileTypePtr& ti
 /// so which L0 tile shape to use.  Returns the tiling plan on success;
 /// otherwise nullopt and (when useful) appends a PerfHint.  The caller
 /// dispatches K-only vs M/N tiling on ``MatmulTiling::needs_mn_tiling()``.
-/// A nonzero fixed_output_m is the NZ direct-store constraint: preserve all
+/// A direct store with nonzero full_m is the NZ constraint: preserve all
 /// parent rows and limit each emitted N tile to the NZ FIXPIPE field width.
 std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
@@ -507,9 +507,11 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     // solver before selection, rather than rejecting its unconstrained M/N
     // optimum and overlooking a legal N/K-only plan. All regimes share these
     // bounds, including operand-stationary and double-buffered-C candidates.
-    INTERNAL_CHECK_SPAN(fixed_output_m == M && cfg.M == M, assign->span_)
-        << "Internal error: NZ output tiling must preserve the complete physical M extent";
-    cfg.min_m = static_cast<int>(M);
+    // Every emitted panel must span all valid destination rows. A padded
+    // matmul may use the smaller aligned work grid already chosen above.
+    INTERNAL_CHECK_SPAN(fixed_output_m <= M && fixed_output_m <= cfg.M, assign->span_)
+        << "Internal error: NZ output tiling must preserve the complete valid M extent";
+    cfg.min_m = cfg.M;
     cfg.bw_drain = cost_model.bw_drain_nz.value_or(cost_model.bw_drain);
     // For the full static FP32 rectangles covered by the 910B2 calibration, both
     // buffering modes use the NZ width penalty. Only single-C schedules price
@@ -519,9 +521,10 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     }
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
+    cfg.align_n = std::max(cfg.align_n, static_cast<int>(direct_store->c0));
     const int max_nz_store_columns = l0.acc_to_nz_gm_store_max_cols;
     CHECK_SPAN(max_nz_store_columns > 0, assign->span_)
-        << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
+        << "NZ Acc tile.store is unsupported on this backend.";
     cfg.max_n = cfg.max_n == 0 ? max_nz_store_columns : std::min(cfg.max_n, max_nz_store_columns);
     if (cfg.max_n_pipelined != 0) cfg.max_n_pipelined = std::min(cfg.max_n_pipelined, cfg.max_n);
     if (cfg.max_n_nested_pipelined != 0) {
@@ -572,7 +575,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
                        assign->span_);
     return std::nullopt;
   }
-  INTERNAL_CHECK_SPAN(fixed_output_m == 0 || res.m == M, assign->span_)
+  INTERNAL_CHECK_SPAN(fixed_output_m == 0 || res.m == cfg.M, assign->span_)
       << "Internal error: NZ output tiling selected a partial M tile";
   INTERNAL_CHECK_SPAN(!full_output_reason || (res.m == M && res.n == N), assign->span_)
       << "Internal error: storage-preserving selection changed the physical output shape";

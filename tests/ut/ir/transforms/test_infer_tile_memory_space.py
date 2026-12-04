@@ -124,13 +124,7 @@ class TestInferTileMemorySpaceKwargOps:
                 x_tile: pl.Tile[[16, 128], pl.BF16, pl.MemorySpace.Mat] = pl.load(
                     x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat
                 )
-                x_tile_V: pl.Tile[
-                    [16, 128],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(x_tile, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(x_tile_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(x_tile, [0, 0], out_0)
                 return out_0
 
             @pl.function
@@ -998,14 +992,7 @@ class TestInferTileMemorySpaceInheritOps:
                 # Mat-implicit reshape result (col_major / row_major) — printer elides.
                 reshaped: pl.Tile[[2048], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(x_tile, [2048])
                 flat: pl.Tile[[16, 128], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(reshaped, [16, 128])
-                # Move preserves Mat layout into Vec — non-Vec-implicit, so surfaced.
-                flat_V: pl.Tile[
-                    [16, 128],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(flat, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(flat_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 128], pl.BF16] = pl.store(flat, [0, 0], out_0)
                 return out_0
 
             @pl.function
@@ -1056,16 +1043,7 @@ class TestInferTileMemorySpaceInheritOps:
                 sliced: pl.Tile[[16, 64], pl.BF16, pl.MemorySpace.Mat] = pl.tile.slice(
                     x_tile, [16, 64], [0, 0]
                 )
-                # The move into Vec preserves the slice's Mat-style layout
-                # (col_major / row_major) on the destination buffer; the printer
-                # surfaces this because it differs from the Vec-implicit defaults.
-                sliced_V: pl.Tile[
-                    [16, 64],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(sliced, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(sliced_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(sliced, [0, 0], out_0)
                 return out_0
 
             @pl.function
@@ -1116,14 +1094,7 @@ class TestInferTileMemorySpaceInheritOps:
                     x_tile, [16, 64], [0, 0]
                 )
                 reshaped: pl.Tile[[1024], pl.BF16, pl.MemorySpace.Mat] = pl.tile.reshape(sliced, [1024])
-                # Move preserves Mat layout into Vec — non-Vec-implicit, so surfaced.
-                reshaped_V: pl.Tile[
-                    [1024],
-                    pl.BF16,
-                    pl.MemorySpace.Vec,
-                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
-                ] = pl.move(reshaped, target_memory=pl.MemorySpace.Vec)
-                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(reshaped_V, [0, 0], out_0)
+                out_0: pl.Tensor[[16, 64], pl.BF16] = pl.store(reshaped, [0, 0], out_0)
                 return out_0
 
             @pl.function

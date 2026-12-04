@@ -294,6 +294,66 @@ def nz_store_column_panels(
 
 
 @pl.jit
+def nz_store_narrowed_acc(
+    x: pl.Tensor[[64, 64], pl.FP16],
+    w: pl.Tensor[[64, 64], pl.FP16],
+    out: pl.InOut[pl.Tensor[[32, 64], pl.FP32, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(a, b)
+        window = pl.tile.set_validshape(product, 32, 32)
+        out = pl.tile.store(window, [0, 8], out)
+    return out
+
+
+@pl.jit
+def nz_store_runtime_column_extent(
+    x: pl.Tensor[[64, 64], pl.FP16],
+    w: pl.Tensor[[64, 64], pl.FP16],
+    blocks: pl.Tensor[[1], pl.INT64],
+    out: pl.InOut[pl.Tensor[[32, 64], pl.FP32, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        product = pl.tile.matmul(a, b)
+        valid_cols = pl.min(pl.max(pl.tensor.read(blocks, [0]), 0), 3) * 16
+        window = pl.tile.set_validshape(product, 32, valid_cols)
+        out = pl.tile.store(window, [0, 8], out)
+    return out
+
+
+@pl.jit
+def nz_store_compact_acc(
+    x: pl.Tensor[[64, 64], pl.FP16],
+    w: pl.Tensor[[64, 64], pl.FP16],
+    out: pl.InOut[pl.Tensor[[32, 64], pl.FP32, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [64, 64], valid_shape=[32, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [64, 64], valid_shape=[64, 32], target_memory=pl.Mem.Mat)
+        out = pl.tile.store(pl.tile.matmul(a, b), [0, 8], out)
+    return out
+
+
+@pl.jit
+def nz_extracted_compact_acc(
+    x: pl.Tensor[[64, 64], pl.FP16],
+    w: pl.Tensor[[64, 64], pl.FP16],
+    out: pl.InOut[pl.Tensor[[32, 64], pl.FP32, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [64, 64], valid_shape=[32, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [64, 64], valid_shape=[64, 32], target_memory=pl.Mem.Mat)
+        left = pl.tile.extract(a, 0, 0, [64, 64], target_memory=pl.Mem.Left)
+        right = pl.tile.extract(b, 0, 0, [64, 64], target_memory=pl.Mem.Right)
+        out = pl.tile.store(pl.tile.matmul(left, right), [0, 8], out)
+    return out
+
+
+@pl.jit
 def nz_store_batch_panels(
     x: pl.Tensor[[STORE_PANELS * STORE_M, STORE_K], pl.FP16],
     w: pl.Tensor[[STORE_K, STORE_N], pl.FP16],
@@ -515,6 +575,38 @@ def _nz_store_cases():
         compare=_assert_nz_store_bytes_equal,
     )
 
+    x, w = _nz_store_inputs(64, 64, 64)
+    guards = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) + 100_000
+    expected = guards.clone()
+    expected[:, 8:40] = x[:32].float() @ w[:, :32].float()
+    for kernel in (nz_store_narrowed_acc, nz_store_compact_acc, nz_extracted_compact_acc):
+        yield st.case(
+            kernel,
+            x,
+            w,
+            _pack_nz(guards),
+            golden=lambda _: _pack_nz(expected),
+            compare=_assert_nz_store_bytes_equal,
+        )
+
+    def dynamic_golden(tensors):
+        result = _unpack_nz(tensors["out"]).clone()
+        width = int(tensors["blocks"].item()) * 16
+        result[:, 8 : 8 + width] = tensors["x"][:32].float() @ tensors["w"][:, :width].float()
+        return _pack_nz(result)
+
+    for count in (0, 1, 2, 3):
+        yield st.case(
+            nz_store_runtime_column_extent,
+            x,
+            w,
+            torch.tensor([count]),
+            _pack_nz(guards),
+            name=f"nz_store_runtime_column_extent_{count * 16}",
+            golden=dynamic_golden,
+            compare=_assert_nz_store_bytes_equal,
+        )
+
     x, w = _nz_store_inputs(STORE_PANELS * STORE_M, STORE_N)
     logical = torch.arange(STORE_GUARDED_PANELS * STORE_M * STORE_N, dtype=torch.float32).reshape(
         STORE_GUARDED_PANELS, STORE_M, STORE_N
@@ -630,10 +722,337 @@ def test_matmul_nz(case_run):
     case_run.assert_passed()
 
 
-@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(*_nz_store_cases(), *_nz_auto_store_cases())
 def test_matmul_nz_store(case_run):
     """FP32 Acc writes native C0=8 NZ bytes and preserves all guard regions."""
+    case_run.assert_passed()
+
+
+@pl.jit
+def quantized_nz_scalar(
+    a: pl.Tensor[[32, 64], pl.INT8],
+    b: pl.Tensor[[64, 32], pl.INT8],
+    multiplier: pl.Tensor[[1], pl.FP32],
+    out: pl.InOut[pl.Tensor[[32, 96], pl.FP16, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        scale = pl.tensor.read(multiplier, [0])
+        out = pl.tile.store(acc, [0, 32], out, pre_quant=scale)
+    return out
+
+
+@pl.jit
+def nz_store_single_column_block(
+    x: pl.Tensor[[16, 64], pl.INT8],
+    w: pl.Tensor[[64, 32], pl.INT8],
+    out: pl.InOut[pl.Tensor[[48, 48], pl.FP16, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(w, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(a, b)
+        active = pl.tile.set_validshape(acc, 16, 16)
+        out = pl.tile.store(active, [16, 16], out, pre_quant=0.5)
+    return out
+
+
+def _nz_single_column_block_case():
+    gen = torch.Generator().manual_seed(220)
+    x = torch.randint(-4, 5, (16, 64), generator=gen, dtype=torch.int8)
+    w = torch.randint(-4, 5, (64, 32), generator=gen, dtype=torch.int8)
+    guards = (torch.arange(48 * 48).reshape(48, 48) % 2048).to(torch.float16)
+    expected = guards.clone()
+    expected[16:32, 16:32] = (x.float() @ w[:, :16].float()) * 0.5
+    return st.case(
+        nz_store_single_column_block,
+        x,
+        w,
+        _pack_nz(guards),
+        golden=lambda _: _pack_nz(expected),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pl.jit
+def quantized_nz_channels(
+    a: pl.Tensor[[32, 64], pl.BF16],
+    b: pl.Tensor[[64, 32], pl.BF16],
+    words: pl.Tensor[[1, 32], pl.INT64],
+    out: pl.InOut[pl.Tensor[[32, 96], pl.FP32, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        controls = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        scale = pl.tile.move(controls, pl.Mem.Scaling)
+        out = pl.tile.store(
+            acc,
+            [0, 32],
+            out,
+            pre_quant=scale,
+            atomic=pl.AtomicType.Add,
+            cache=pl.CachePolicy.NORMAL_PERSISTENT,
+        )
+    return out
+
+
+@pl.jit
+def quantized_nz_wide(
+    a: pl.Tensor[[32, 16], pl.FP16],
+    b: pl.Tensor[[16, 2048], pl.FP16],
+    multiplier: pl.Tensor[[1], pl.FP32],
+    out: pl.InOut[pl.Tensor[[32, 2112], pl.INT8, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [16, 2048], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        scale = pl.tensor.read(multiplier, [0])
+        out = pl.tile.store(acc, [0, 32], out, pre_quant=scale)
+    return out
+
+
+def _wide_quantized_nz_case():
+    # The FP32 accumulator exceeds the A2/A3 L0C capacity and needs N tiling.
+    gen = torch.Generator().manual_seed(83)
+    a = torch.randint(-8, 9, (32, 16), generator=gen).half()
+    b = torch.randint(-8, 9, (16, 2048), generator=gen).half()
+    scale = torch.tensor([-0.5])
+    output = torch.full((32, 2112), 49, dtype=torch.int8)
+    expected = output.clone()
+    expected[:, 32:2080] = ((a.float() @ b.float()) * scale).round().clamp(-128, 127).to(torch.int8)
+    return st.case(
+        quantized_nz_wide, a, b, scale, _pack_nz(output), golden=lambda _: _pack_nz(expected), rtol=0, atol=0
+    )
+
+
+def _quantized_nz_case(channel: bool):
+    gen = torch.Generator().manual_seed(79)
+    src_dtype = torch.bfloat16 if channel else torch.int8
+    a = torch.randint(-4, 5, (32, 64), dtype=torch.int8, generator=gen).to(src_dtype)
+    b = torch.randint(-4, 5, (64, 32), dtype=torch.int8, generator=gen).to(src_dtype)
+    scale = ((torch.arange(32) % 7).float() - 3).reshape(1, 32) / 8 if channel else torch.tensor([-0.5])
+    controls = scale.view(torch.int32).long() & 0xFFFFFFFF if channel else scale
+    output = torch.full((32, 96), 49.0, dtype=torch.float32 if channel else torch.float16)
+    expected = output.clone()
+    expected[:, 32:64] = (a.float() @ b.float()) * scale + (49.0 if channel else 0.0)
+    return st.case(
+        quantized_nz_channels if channel else quantized_nz_scalar,
+        a,
+        b,
+        controls,
+        _pack_nz(output),
+        golden=lambda _: _pack_nz(expected),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(_quantized_nz_case(False), _wide_quantized_nz_case(), _nz_single_column_block_case())
+def test_quantized_nz_scalar(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a5")
+@st.cases(_quantized_nz_case(True))
+def test_quantized_nz_channels(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def unscaled_nz_bf16(
+    a: pl.Tensor[[32, 32], pl.FP16],
+    b: pl.Tensor[[32, 32], pl.FP16],
+    out: pl.InOut[pl.Tensor[[32, 96], pl.BF16, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        out = pl.store(acc, [0, 32], out, pre_relu=True, atomic=pl.AtomicType.Add)
+    return out
+
+
+def _make_vec_nz_atomic(source_dtype):
+    @pl.jit
+    def vec_nz_atomic(
+        source: pl.Tensor[[32, 32], source_dtype],
+        out: pl.InOut[pl.Tensor[[64, 96], pl.BF16, pl.NZ]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            # The input contains one pre-packed panel. TLOAD copies its bytes into
+            # a named Vec allocation; TSTORE reads that same storage in NZ order.
+            _bytes: pl.Tile[[32, 32], source_dtype, pl.MemRef("panel"), pl.Mem.Vec] = pl.load(
+                source, [0, 0], [32, 32], target_memory=pl.Mem.Vec
+            )
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+            tile: pl.Tile[
+                [32, 32],
+                source_dtype,
+                pl.MemRef("panel"),
+                pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+            ] = pl.tile.create([32, 32], source_dtype, target_memory=pl.Mem.Vec)
+            out = pl.store(tile, [16, 32], out, atomic=pl.AtomicType.Add)
+        return out
+
+    return vec_nz_atomic
+
+
+@pl.jit
+def vec_nz_dynamic_window(
+    source: pl.Tensor[[32, 32], pl.INT16],
+    blocks: pl.Tensor[[4], pl.INT64],
+    out: pl.InOut[pl.Tensor[[64, 64], pl.INT16, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        raw_rows = pl.tensor.read(blocks, [0])
+        raw_cols = pl.tensor.read(blocks, [1])
+        raw_row_offset = pl.tensor.read(blocks, [2])
+        raw_col_offset = pl.tensor.read(blocks, [3])
+        rows = pl.min(pl.max(raw_rows, 0), 2) * 16
+        cols = pl.min(pl.max(raw_cols, 0), 2) * 16
+        row_offset = pl.min(pl.max(raw_row_offset, 0), 2) * 16
+        col_offset = pl.min(pl.max(raw_col_offset, 0), 2) * 16
+        _bytes: pl.Tile[[32, 32], pl.INT16, pl.MemRef("panel"), pl.Mem.Vec] = pl.load(
+            source, [0, 0], [32, 32], target_memory=pl.Mem.Vec
+        )
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+        tile: pl.Tile[
+            [32, 32],
+            pl.INT16,
+            pl.MemRef("panel"),
+            pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+        ] = pl.tile.create([32, 32], pl.INT16, target_memory=pl.Mem.Vec)
+        active = pl.tile.set_validshape(tile, rows, cols)
+        out = pl.store(active, [row_offset, col_offset], out)
+    return out
+
+
+@pl.jit
+def per_column_nd_window(
+    a: pl.Tensor[[32, 32], pl.INT8],
+    b: pl.Tensor[[32, 32], pl.INT8],
+    words: pl.Tensor[[1, 32], pl.INT64],
+    out: pl.InOut[pl.Tensor[[2, 64, 96], pl.FP16]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        controls = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        scale = pl.tile.move(controls, pl.Mem.Scaling)
+        out = pl.store(acc, [1, 16, 32], out, shapes=[1, 32, 32], pre_quant=scale, pre_relu=True)
+    return out
+
+
+def _unscaled_bf16_nz_case():
+    gen = torch.Generator().manual_seed(219)
+    a = torch.randint(-8, 9, (32, 32), generator=gen).half()
+    b = torch.randint(-8, 9, (32, 32), generator=gen).half()
+    seed = torch.full((32, 96), 17, dtype=torch.bfloat16)
+    expected = seed.clone()
+    expected[:, 32:64] += (a.float() @ b.float()).relu().bfloat16()
+    return st.case(
+        unscaled_nz_bf16, a, b, _pack_nz(seed), golden=lambda _: _pack_nz(expected), rtol=0, atol=0
+    )
+
+
+def _vec_nz_reinterpret_case(*, reinterpret):
+    values = (torch.arange(64 * 64).reshape(64, 64) % 33 - 16).bfloat16()
+    seed = torch.full((64, 96), 23, dtype=torch.bfloat16)
+    expected = seed.clone()
+    expected[16:48, 32:64] += values[16:48, 16:48]
+    return st.case(
+        _make_vec_nz_atomic(pl.INT16 if reinterpret else pl.BF16),
+        _pack_nz(values[16:48, 16:48].contiguous().view(torch.int16 if reinterpret else torch.bfloat16)),
+        _pack_nz(seed),
+        name="vec_nz_reinterpret_atomic" if reinterpret else "vec_nz_bf16_atomic",
+        golden=lambda _: _pack_nz(expected),
+        rtol=0,
+        atol=0,
+    )
+
+
+def _vec_nz_dynamic_case(rows, cols, row_offset, col_offset):
+    values = (torch.arange(32)[:, None] * 193 + torch.arange(32)[None, :]).short()
+    seed = torch.full((64, 64), -22000, dtype=torch.int16)
+    expected = seed.clone()
+    i, j = row_offset * 16, col_offset * 16
+    height, width = rows * 16, cols * 16
+    expected[i : i + height, j : j + width] = values[:height, :width]
+    return st.case(
+        vec_nz_dynamic_window,
+        _pack_nz(values),
+        torch.tensor([rows, cols, row_offset, col_offset]),
+        _pack_nz(seed),
+        name=f"vec_nz_dynamic_{rows}x{cols}_at_{row_offset}_{col_offset}",
+        golden=lambda _: _pack_nz(expected),
+        rtol=0,
+        atol=0,
+    )
+
+
+def _per_column_nd_case(*, signed_scale):
+    gen = torch.Generator().manual_seed(221)
+    a = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    b = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    scale = ((torch.arange(32) % 7).float() - 3).reshape(1, 32) / 8
+    if not signed_scale:
+        scale = scale.abs()
+    words = scale.view(torch.int32).long() & 0xFFFFFFFF
+    seed = torch.full((2, 64, 96), 71, dtype=torch.float16)
+    expected = seed.clone()
+    expected[1, 16:48, 32:64] = (a.float() @ b.float()).relu() * scale
+    return st.case(
+        per_column_nd_window,
+        a,
+        b,
+        words,
+        seed,
+        name="per_column_nd_signed_scale" if signed_scale else "per_column_nd_positive_scale",
+        golden=lambda _: expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+@st.cases(
+    pytest.param(_unscaled_bf16_nz_case(), marks=pytest.mark.platforms("a2a3", "a2a3sim", "a5")),
+    pytest.param(
+        _vec_nz_reinterpret_case(reinterpret=False), marks=pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+    ),
+    pytest.param(
+        _per_column_nd_case(signed_scale=False), marks=pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+    ),
+    # cpu/TStore.hpp numerically casts DMA input, and cpu/common.hpp applies
+    # ReLU after scaling. Device tests verify the DMA bits and pre-ReLU order.
+    pytest.param(_vec_nz_reinterpret_case(reinterpret=True), marks=pytest.mark.platforms("a2a3", "a5")),
+    pytest.param(_per_column_nd_case(signed_scale=True), marks=pytest.mark.platforms("a2a3", "a5")),
+)
+def test_tstore_matrix_windows(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(
+    _vec_nz_dynamic_case(1, 1, 1, 1),
+    _vec_nz_dynamic_case(1, 2, 2, 2),
+    _vec_nz_dynamic_case(2, 1, 2, 0),
+    _vec_nz_dynamic_case(0, 2, 1, 0),
+    _vec_nz_dynamic_case(2, 0, 0, 2),
+)
+def test_tstore_dynamic_nz_window(case_run):
     case_run.assert_passed()
 
 

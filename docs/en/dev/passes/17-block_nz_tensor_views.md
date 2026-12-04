@@ -115,22 +115,24 @@ wt: pl.Tile[[256, 512], pl.INT8, pl.Mem.Mat] =
     pl.tile.load(w, [1, 16, 16, 0, 0], [1, 16, 16, 16, 32], target_memory=pl.Mem.Mat)
 ```
 
-### A5 vector FP8 stores
+### NZ DMA stores
 
-A5 also supports plain FP8E4M3FN Vec NZ stores to matching `pl.NZ` GM tensors.
-The source uses standard 512-byte NZ panels with `compact=null` and static
-positive valid extents covering complete 16x32 boxes.
-Blocking uses FP8 C0=32: logical `[32,256]` becomes `[1,8,2,16,32]`.
-The store preserves the NZ box order and signed-zero FP8 bytes.
-Atomic, FIXPIPE epilogue, and explicit `st_phase` options are rejected. This
-path does not convert NZ into ND or enable Acc NZ stores on A5. See [FP4](../fp4.md).
+`pl.store(tile, offsets, out)` copies standard 512-byte NZ boxes from Vec on A2/A3 and A5
+and from Mat on A2/A3. Physical and valid extents cover complete 16-by-C0 boxes.
+Vec valid rows and columns can be symbolic when each is provably a whole number of boxes
+within the physical tile and the destination window. An empty valid window leaves GM untouched.
+Boxed Vec sources preserve the producer's panel pitch, including the extra row in
+`CompactMode.row_plus_one` BF16 and FP8E4M3FN tiles. The DMA accepts equal-width source
+and destination types and preserves their bits. A2/A3 supports signed and unsigned 8-, 16-, and 32-bit integers, FP16, BF16
+and FP32. A5 Vec additionally supports 64-bit integers, FP8 and HF8. Atomic add combines
+in the destination dtype. Packed FP4 DMA stores use ND or DN.
 
 ### Accumulator stores
 
-On A2/A3, `pl.store(acc, offsets, out)` can write a fully valid, static 2-D
-FP32 Acc tile directly to FP32 `pl.NZ` GM. It preserves the logical tile and
-mathematical values; FP32 NZ uses `c0 = 8`, while the Acc tile keeps its own
-on-chip layout. No extra GM layout-conversion kernel is inserted.
+On A2/A3 and A5, `pl.store(acc, offsets, out)` can write the valid rectangle from a 2-D
+Acc tile directly to `pl.NZ` GM. Unscaled stores preserve INT32 and FP32 or narrow
+FP32 to FP16/BF16. FP32 NZ uses `c0 = 8`, while the Acc tile keeps its own on-chip
+layout. The store performs the conversion directly in FIXPIPE.
 
 For a `64 x 16` tile and a logical `[64, 16]` destination, the store's offsets
 become `[0, 0, 0, 0, 0]`, and its fourth IR argument becomes the explicit
@@ -154,19 +156,20 @@ The supported write scope is narrower than the read scope:
 
 | Condition | Store behavior |
 | --------- | -------------- |
-| Backend and dtypes | A2/A3, FP32 Acc to FP32 GM only |
-| Tile shape and valid region | Static, positive, 2-D, fully valid; rows and columns are multiples of 16 |
+| Backend and dtypes | A2/A3 and A5. Unscaled INT32→INT32 or FP32→FP32/FP16/BF16, or a backend-supported FIXPIPE pre-quantization pair |
+| Tile shape and valid region | Physical extents and valid rows are static positive multiples of 16. Valid columns may be a bounded runtime multiple of both 16 and C0. The rectangle must fit both the tile and destination. A zero runtime width skips the store |
 | Emitted-store extent limits | Rows at most 65535, columns at most 4095; alignment makes the effective maxima 65520 and 4080 |
 | Emitted-source allocation | Each physical Acc tile must fit the backend's L0C capacity (currently 128 KiB on A2/A3) |
-| Destination row window | Entire parent row axis, at row offset 0 |
+| Destination row window | One C0 block permits an in-bounds row window starting on a 16-row boundary. Multiple C0 blocks require all parent rows at offset zero |
 | Leading axes | Exactly one panel per store; a nonzero batch offset is allowed |
-| Column offset | Non-negative and provably a multiple of `c0 = 8` |
+| Column offset | Non-negative and provably a multiple of `c0 = 32 / sizeof(output element)` |
 | Unknown alignment or sign | Rejected; existing offset facts are reused rather than assuming validity |
-| Atomic, `pre_quant`, `pre_relu`, or dtype conversion | Rejected |
-| A5, Vec/Mat sources, dynamic or partially valid tiles | Rejected |
+| FIXPIPE controls | A Python factor, runtime FP32 factor, or INT64/UINT64 packed word selects a quantizing store. A packed Scaling tile supplies one word per active Acc column. Fused ReLU, supported atomic add and target cache settings apply to both scaled and unscaled stores. A packed Scaling tile requires the default store phase. |
+| Mutable Acc descriptors | The valid shape reaching the store must match its partition on every branch and loop iteration. Use the handle returned by the most recent `pl.tile.set_validshape` |
+| Source pitch | Ordinary Acc tiles use the physical row pitch. Compact Acc tiles use the valid row pitch rounded up to 16 |
 
 The initial logical source may exceed L0C or the store instruction's column
-field. `BlockNzTensorViews` validates its static, fully valid shape, attributes,
+field. `BlockNzTensorViews` validates its physical and valid shapes, attributes,
 and complete-parent-row geometry without requiring that one logical value
 already be a physical allocation. It still runs before `AutoTileMatmulL0`.
 
@@ -366,7 +369,7 @@ never be silently mis-addressed.
 | `tensor.slice` windowing the trailing `[R, C]` pair | rejected — the window is not contiguous |
 | `tensor.reshape` flattening the whole tensor to `[N]` | kept as written — see [Flattening an NZ tensor](#flattening-an-nz-tensor) |
 | `tensor.reshape` to any other shape | rejected — it reinterprets coordinates the blocked form does not carry |
-| `tile.store` to an NZ destination | supported under [Accumulator stores](#accumulator-stores) or [A5 vector FP8 stores](#a5-vector-fp8-stores) |
+| `tile.store` to an NZ destination | supported under [Accumulator stores](#accumulator-stores) or [NZ DMA stores](#nz-dma-stores) |
 | consumer other than a supported load, store, slice, or whole-tensor flatten | rejected — unsupported NZ coordinates must not pass through unchanged |
 | explicit tensor stride or partial tensor `valid_shape` | rejected |
 | `tile.load` dynamic `valid_shape[-2]` provably a multiple of 16 (a ragged last tile) | blocked — the row-fractal count becomes `FloorDiv(rows, 16)` |

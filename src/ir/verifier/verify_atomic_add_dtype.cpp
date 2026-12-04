@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
@@ -44,16 +46,8 @@ namespace {
 /// Flags every atomic-add write into a global tensor whose dtype the target
 /// backend's store pipe cannot combine.
 ///
-/// A bf16 atomic-add lowers to pto-isa `SetAtomicAdd<bfloat16_t>` ->
-/// `set_atomic_bf16`, honoured on the A2/A3 store path and not on A5
-/// (checked by the registered store rules). The distributed remote-put path
-/// is the *same* mechanism rather than a parallel one: pto-isa's comm `TPut`
-/// streams the transfer through its VEC staging tile and lands each chunk with
-/// `TSTORE_IMPL<..., AtomicAdd>`, and `remote_store` emits a `pto.tstore`
-/// directly, so one predicate governs every atomic site. ptoas carries no
-/// atomic dtype rule of its own (`TPutOp::verify` checks element-type agreement
-/// and shapes only), so without this check the program reaches a pto-isa
-/// `static_assert` in generated code the user never wrote.
+/// Local TSTORE and distributed writes have independent BF16 capabilities.
+/// The GM destination type determines the combine mode after FIXPIPE conversion.
 ///
 /// Unlike `AccToGmStoreValid`, nothing here depends on lowering: the atomic
 /// kwarg and the destination dtype are present in the user's own IR, so this
@@ -127,21 +121,19 @@ class AtomicAddDtypeVisitor : public IRVisitor {
         "atomic-add into a bf16 global tensor is not supported on the '" +
             backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
             "' backend (function '" + func_name_ +
-            "'). bf16 atomic-add requires the Ascend910 (A2/A3) profile, whose store pipe honours "
-            "set_atomic_bf16. Accumulate into an fp32 tensor and cast to bf16 after the reduction "
+            "'). This write requires the Ascend910 (A2/A3) profile for bf16 atomic-add. "
+            "Accumulate into an fp32 tensor and cast to bf16 after the reduction "
             "instead.",
         call->span_);
   }
 
   [[nodiscard]] bool RejectsAtomicAdd(const CallPtr& call, const TensorTypePtr& dest) const {
-    const bool remote_store = IsOp(call, "pld.tile.remote_store");
-    if (remote_store || IsOp(call, "tile.store")) {
-      if (backend_->CheckOpSupport(call).status != backend::OpSupportStatus::Unsupported) return false;
-      if (remote_store) return true;
+    if (!IsOp(call, "tile.store") && !IsOp(call, "pld.tile.remote_store")) {
+      return !backend::SupportsAscendBf16AtomicAdd(backend_->RequireExtension<backend::AscendFixpipeSpec>().target);
     }
-    // Tensor-level operations lower to the same atomic store pipe. For local
-    // stores, isolate the atomic rule from any simultaneous FIXPIPE or NZ
-    // failure. This representative Vec store depends only on the destination dtype.
+    if (backend_->CheckOpSupport(call).status != backend::OpSupportStatus::Unsupported) return false;
+    if (IsOp(call, "pld.tile.remote_store")) return true;
+    // Isolate the local atomic rule from simultaneous FIXPIPE or NZ failures.
     const auto& span = call->span_;
     const std::vector<int64_t> shape{1, 1};
     auto src = std::make_shared<Var>(

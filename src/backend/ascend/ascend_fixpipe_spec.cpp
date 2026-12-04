@@ -31,9 +31,8 @@ bool AscendFixpipeSpec::SupportsFixpipePreQuant(DataType src, DataType dst, Fixp
     if (src == DataType::FP32) return dst == DataType::INT8;
   }
   if (target == AscendPtoTarget::kA5) {
-    if (dest == FixpipeDest::kGm && packed_control && src == DataType::FP32 && dst == DataType::FP32) {
-      return true;
-    }
+    // Scaled FP32-to-FP32 is supported by TSTORE, not TMOV/TINSERT/TEXTRACT.
+    if (dst == DataType::FP32 && dest != FixpipeDest::kGm) return false;
     if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
   }
   return SupportsAscendGmPreQuant(target, src, dst);

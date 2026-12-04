@@ -33,6 +33,15 @@ OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec, c
                           "4-bit load/store and carrier ABI are unavailable")};
 }
 
+bool AscendMemorySpec::SupportsNzDmaDataType(DataType dtype) const {
+  if (dtype.IsInt()) {
+    return dtype.GetBit() >= 8 && (dtype.GetBit() <= 32 || supports_extended_nz_dma_types);
+  }
+  if (dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16) return true;
+  return supports_extended_nz_dma_types && (dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2 ||
+                                            dtype == DataType::FP8E8M0 || dtype == DataType::HF8);
+}
+
 // Function-local statics let backend registration query the specs during
 // static initialization in any translation unit.
 const AscendTargetSpec& GetAscend910TargetSpec() {
@@ -54,7 +63,7 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
           /*requires_hbg_entry_dcache_invalidation=*/false,
       },
       {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
-       /*recommended_innermost_dim_bytes=*/512},
+       /*recommended_innermost_dim_bytes=*/512, /*supports_extended_nz_dma_types=*/false},
   };
   return spec;
 }
@@ -79,7 +88,7 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
           /*requires_hbg_entry_dcache_invalidation=*/true,
       },
       {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
-       /*recommended_innermost_dim_bytes=*/128},
+       /*recommended_innermost_dim_bytes=*/128, /*supports_extended_nz_dma_types=*/true},
   };
   return spec;
 }

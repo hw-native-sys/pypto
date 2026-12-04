@@ -268,7 +268,7 @@ void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supp
 void TestStorageRules(const b::Backend& backend, bool is_910) {
   using ir::MemorySpace;
   const auto& l0 = backend.RequireExtension<b::AscendL0Spec>();
-  assert(l0.acc_to_nz_gm_store_max_cols == (is_910 ? 4095 : 0));
+  assert(l0.acc_to_nz_gm_store_max_cols == 4095);
   const Kwargs atomic{{"atomic", static_cast<int>(ir::AtomicType::kAdd)}};
   const Kwargs scaled{{"pre_quant", 0.5}};
   const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{}, ir::Span::unknown());
@@ -280,7 +280,7 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
     return Call("tile.store", {Tile(src, space), offsets, out}, kwargs);
   };
   auto atomic_store = store(DataType::BF16, MemorySpace::Vec, DataType::BF16, atomic);
-  ExpectSupport(backend, atomic_store, is_910);
+  ExpectSupport(backend, atomic_store, true);
   ExpectSupport(backend,
                 Call("pld.tile.remote_store", {atomic_store->args_[0], atomic_store->args_[2]}, atomic),
                 is_910);
@@ -296,7 +296,7 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
   ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
                 !is_910);
-  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), true);
 
   for (DataType src : {DataType::INT32, DataType::FP32}) {
     auto mat = Tile(DataType::FP16, MemorySpace::Mat);

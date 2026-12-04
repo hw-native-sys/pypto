@@ -1502,7 +1502,7 @@ def _nz_store_program(
             valid_shape=valid_shape,
             blayout=ir.TileLayout.col_major,
             slayout=ir.TileLayout.row_major,
-            fractal=1024,
+            fractal=1024 if memory_space == ir.MemorySpace.Acc else 512,
             compact=compact,
         )
     source = ir.Var(
@@ -1532,7 +1532,13 @@ def _nz_store_program(
     body = ir.SeqStmts([ir.AssignStmt(result, call, span), ir.ReturnStmt([result], span)], span)
     # Unknown offsets are legal scalar inputs. Keeping them bound ensures a
     # rejection tests the NZ proof requirement rather than malformed SSA.
-    parameters = [source, output, *(value for value in offsets if isinstance(value, ir.Var))]
+    scalars = dict.fromkeys(
+        var
+        for value in (*offsets, *(valid_shape or ()))
+        if isinstance(value, ir.Expr)
+        for var in codegen.collect_vars_from_shape_expr(value)
+    )
+    parameters = [*scalars, source, output]
     function = ir.Function("main", parameters, [output_type], body, span, ir.FunctionType.InCore)
     return ir.Program([function], "NzStore", span)
 
@@ -1654,6 +1660,39 @@ def test_acc_nz_store_accepts_compact_full_tiles():
     assert _values(_elements(store.args[3])) == [1, 2, 4, 16, 8]
 
 
+@pytest.mark.parametrize("compact", [ir.CompactMode.null, ir.CompactMode.normal])
+@pytest.mark.parametrize("valid", [(64, 16), (32, 32), (32, 16)])
+@pytest.mark.usefixtures("ascend_backend")
+def test_acc_nz_store_uses_valid_window(compact, valid):
+    rows, cols = valid
+    before = _nz_store_program(
+        tile_shape=(64, 32), valid_shape=valid, output_shape=(rows, 64), compact=compact
+    )
+    store = _store_call(passes.block_nz_tensor_views()(before))
+    assert _shape_values(store.args[0]) == [64, 32]
+    assert _values(_elements(store.args[3])) == [1, cols // 8, rows // 16, 16, 8]
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(("columns", "offset", "valid"), [(16, 16, True), (32, 16, False), (16, 48, False)])
+def test_acc_nz_store_row_window_in_one_column_block(columns, offset, valid):
+    before = _nz_store_program(
+        tile_shape=(16, columns),
+        output_shape=(48, 64),
+        offsets=(offset, 16),
+        source_dtype=DataType.INT32,
+        output_dtype=DataType.FP16,
+        kwargs={"pre_quant": 0.5},
+    )
+    if valid:
+        store = _store_call(passes.block_nz_tensor_views()(before))
+        assert _values(_elements(store.args[1])) == [0, 1, 1, 0, 0]
+        assert _values(_elements(store.args[3])) == [1, 1, 1, 16, 16]
+    else:
+        with pytest.raises(ValueError, match="row window"):
+            passes.block_nz_tensor_views()(before)
+
+
 @pytest.mark.parametrize(("destination_cols", "column_offset"), [(512, 0), (2048, 512)])
 @pytest.mark.usefixtures("ascend_backend")
 def test_acc_nz_store_accepts_exact_l0c_capacity(destination_cols, column_offset):
@@ -1741,7 +1780,7 @@ def _wide_acc_nz_program(
     return FullK
 
 
-def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
+def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0, *, l0c_bytes=128 * 1024):
     """Enumerate the generated static grid to check coverage without fixing its tile N.
 
     These kernels have constant loop bounds. Evaluating only index arithmetic
@@ -1777,7 +1816,7 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
         valid = _values(source.get_effective_tile_view().valid_shape)
         assert shape == valid
         assert shape[0] == rows and shape[1] % 16 == 0
-        assert shape[1] <= 4095 and shape[0] * shape[1] * 4 <= 131072
+        assert shape[1] <= 4095 and shape[0] * shape[1] * 4 <= l0c_bytes
         offsets = [value(expr) for expr in _elements(op.args[1])]
         sizes = _values(_elements(op.args[3]))
         assert offsets[0] == batch and offsets[2:] == [0, 0, 0]
@@ -2359,34 +2398,28 @@ def test_acc_nz_store_accepts_provably_aligned_loop_columns():
     [
         {"memory_space": ir.MemorySpace.Vec},
         {"source_dtype": DataType.INT32},
-        {"output_dtype": DataType.FP16},
         {"valid_shape": (48, 16)},
-        {"tile_shape": (64, 32), "valid_shape": (64, 16)},
+        {"tile_shape": (64, 32), "valid_shape": (64, 24)},
         {"tile_shape": (64, 8)},  # C0=8 alone does not satisfy the ISA's N%16 contract.
         {"tile_shape": (32, 16)},  # A row window has a FIXPIPE destination stride the ISA cannot express.
         {"output_shape": (128, 64), "offsets": (64, 16)},
         {"output_shape": (3, 64, 64), "offsets": (0, 0, 16), "partition_shape": (2, 64, 16)},
         {"offsets": (0, 3)},
         {"offsets": (0, -16)},
-        {"kwargs": {"atomic": int(pl.AtomicType.Add)}},
         {"kwargs": {"pre_quant": 1.0}},
-        {"kwargs": {"pre_relu": True}},
     ],
     ids=[
         "vec",
         "int32-source",
-        "dtype-conversion",
         "partial-valid",
-        "partial-valid-columns",
+        "non-fractal-valid-columns",
         "eight-cols",
         "partial-parent-rows",
         "nonzero-row-offset",
         "multiple-panels",
         "unaligned-cols",
         "negative-cols",
-        "atomic",
         "pre-quant",
-        "pre-relu",
     ],
 )
 @pytest.mark.usefixtures("ascend_backend")
@@ -2397,20 +2430,34 @@ def test_rejects_unsupported_acc_nz_store(arguments):
         passes.block_nz_tensor_views()(before)
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_rejects_acc_nz_store_on_a5(ascend_backend):
-    with pytest.raises(ValueError, match="NZ"):
-        passes.block_nz_tensor_views()(_nz_store_program())
+@pytest.mark.parametrize("source,destination", [(pl.INT32, pl.INT32), (pl.FP32, pl.FP16), (pl.FP32, pl.BF16)])
+@pytest.mark.usefixtures("ascend_backend")
+def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, destination):
+    program = _nz_store_program(
+        source_dtype=source,
+        output_dtype=destination,
+        kwargs={"atomic": int(pl.AtomicType.Add), "pre_relu": True},
+    )
+    store = _store_call(passes.block_nz_tensor_views()(program))
+    assert store.kwargs["atomic"] == int(pl.AtomicType.Add) and store.kwargs["pre_relu"]
+    c0 = 8 if destination == pl.INT32 else 16
+    assert _values(_elements(store.args[3])) == [1, 16 // c0, 4, 16, c0]
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_isolated_auto_tiling_rejects_unsupported_nz_store_backend(ascend_backend):
-    """The isolated logical-NZ entry must diagnose an unsupported backend too."""
+def test_acc_nz_store_on_a5(ascend_backend):
+    store = _store_call(_run(_nz_store_program()))
+    assert _values(_elements(store.args[3])) == [1, 2, 4, 16, 8]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_isolated_auto_tiling_preserves_nz_row_axis_on_a5(ascend_backend):
     before = _wide_acc_nz_program()
     for factory in _PREFIX[:-1]:
         before = factory()(before)
-    with pytest.raises(ValueError, match="NZ tile.store is supported only on A2/A3"):
-        passes.auto_tile_matmul_l0()(before)
+    after = passes.auto_tile_matmul_l0()(before)
+    blocked = passes.block_nz_tensor_views()(after)
+    _assert_nz_column_grid(blocked, 64, 2048, l0c_bytes=256 * 1024)
 
 
 @pytest.mark.usefixtures("ascend_backend")
@@ -2489,6 +2536,134 @@ def test_nz_accepts_uint64_max_batch_within_signed_index_range():
     with passes.PassContext([]):
         after = passes.block_nz_tensor_views()(program)
     ir.assert_structural_equal(_elements(_store_call(after).args[1])[0], batch)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("axis", [0, 1], ids=["rows", "cols"])
+@pytest.mark.parametrize("window", ["valid", "unaligned", "unbounded", "outside_destination"])
+def test_dynamic_vec_nz_valid_extent_requires_aligned_bounded_window(axis, window):
+    span = ir.Span.unknown()
+    index = DataType.INDEX
+    count = ir.Var("count", ir.ScalarType(index), span)
+    zero, two, block = (ir.ConstInt(v, index, span) for v in (0, 2, 16))
+    nonnegative = ir.Max(count, zero, index, span)
+    bounded = ir.Min(nonnegative, two, index, span)
+    extent = ir.Mul(nonnegative if window == "unbounded" else bounded, block, index, span)
+    if window == "unaligned":
+        extent = ir.Add(extent, ir.ConstInt(1, index, span), index, span)
+    valid: list[ir.Expr] = [block, block]
+    valid[axis] = extent
+    offsets = [16, 16]
+    if window == "outside_destination":
+        offsets[axis] = 48
+    prog = _nz_store_program(
+        tile_shape=(32, 32),
+        valid_shape=valid,
+        memory_space=ir.MemorySpace.Vec,
+        source_dtype=DataType.INT16,
+        output_dtype=DataType.INT16,
+        output_shape=(64, 64),
+        offsets=offsets,
+        partition_shape=valid,
+    )
+    if window == "valid":
+        blocked = _elements(_store_call(passes.block_nz_tensor_views()(prog)).args[3])
+        assert isinstance(blocked[2 - axis], ir.FloorDiv)
+    else:
+        match = "fit the GM destination" if window == "outside_destination" else "complete NZ boxes"
+        with pytest.raises(ValueError, match=match):
+            passes.block_nz_tensor_views()(prog)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("mode", ["valid", "unaligned", "negative", "unbounded", "outside_destination"])
+def test_dynamic_acc_nz_columns_require_a_bounded_whole_box(mode):
+    span = ir.Span.unknown()
+    idx = DataType.INDEX
+    raw = ir.Var("count", ir.ScalarType(idx), span)
+    zero, two, block, rows = (ir.ConstInt(i, idx, span) for i in (0, 2, 16, 32))
+    count = ir.Min(raw, two, idx, span)
+    if mode != "negative":
+        count = ir.Max(raw if mode == "unbounded" else count, zero, idx, span)
+    width = ir.Mul(count, block, idx, span)
+    if mode == "unaligned":
+        width = ir.Add(width, ir.ConstInt(8, idx, span), idx, span)
+    program = _nz_store_program(
+        tile_shape=(32, 64),
+        valid_shape=(rows, width),
+        output_shape=(32, 64),
+        offsets=(0, 48 if mode == "outside_destination" else 8),
+    )
+    if mode == "valid":
+        partition = _elements(_store_call(passes.block_nz_tensor_views()(program)).args[3])
+        assert isinstance(partition[1], ir.FloorDiv)
+    else:
+        with pytest.raises(ValueError, match="fit the GM destination|aligned, bounded valid columns"):
+            passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("stale", [False, True])
+def test_acc_nz_store_observes_reaching_descriptor_extent(stale):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP16],
+            w: pl.Tensor[[64, 64], pl.FP16],
+            out: pl.Tensor[[32, 96], pl.FP32, pl.NZ],
+            raw: pl.Scalar[pl.INDEX],
+        ):
+            a = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            b = pl.tile.load(w, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            product = pl.tile.matmul(a, b)
+            width = pl.min(pl.max(raw, 0), 3) * 16
+            window = pl.tile.set_validshape(product, 32, width)
+            if stale:
+                wide = pl.tile.set_validshape(product, 32, 32)
+                out = pl.tile.store(wide, [0, 56], out)
+            out = pl.tile.store(window, [0, 8], out)
+            if not stale:
+                wide = pl.tile.set_validshape(product, 32, 32)
+                out = pl.tile.store(wide, [0, 56], out)
+            return out
+
+    if stale:
+        with pytest.raises(ValueError, match="live Acc valid shape"):
+            _emit_pto(Program, BackendType.Ascend910)
+    else:
+        assert "!pto.partition_tensor_view<1x?x2x16x8xf32>" in _emit_pto(Program, BackendType.Ascend910)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("reset", [False, True])
+def test_acc_nz_store_checks_loop_carried_descriptor_updates(reset):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP16],
+            out: pl.Tensor[[32, 96], pl.FP32, pl.NZ],
+            trips: pl.Scalar[pl.INDEX],
+        ):
+            operand = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            product = pl.tile.matmul(operand, operand)
+            narrow = pl.tile.set_validshape(product, 32, 16)
+            for _ in pl.range(trips):
+                if reset:
+                    narrow = pl.tile.set_validshape(product, 32, 16)
+                out = pl.tile.store(narrow, [0, 8], out)
+                wide = pl.tile.set_validshape(product, 32, 32)
+                out = pl.tile.store(wide, [0, 56], out)
+            return out
+
+    if reset:
+        assert "pto.tstore" in _emit_pto(Program, BackendType.Ascend910)
+    else:
+        with pytest.raises(ValueError, match="live Acc valid shape"):
+            _emit_pto(Program, BackendType.Ascend910)
 
 
 @pytest.mark.usefixtures("ascend_backend")

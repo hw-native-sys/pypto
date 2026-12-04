@@ -8985,18 +8985,17 @@ class TestWriteValidRegionUnion:
             "st_phase": int(ir.STPhase.Final),
         }
 
-    def test_store_rejects_unsupported_check_only_phase(self):
-        """PTO-ISA's check-only store phase is outside PyPTO's public protocol."""
+    def test_store_rejects_unknown_phase(self):
         span = ir.Span.unknown()
         out = ir.Var("out", ir.TensorType([64, 128], DataType.FP32), span)
         src = self._partial_tile([16, 128], [12, 128], name="src")
 
-        with pytest.raises(ValueError, match="STPhase.Unspecified or STPhase.Final"):
+        with pytest.raises(ValueError, match="STPhase.Unspecified, STPhase.Partial, or STPhase.Final"):
             tile.store(
                 src,
                 [8, 0],
                 out,
-                st_phase=2,  # pyright: ignore[reportArgumentType]
+                st_phase=1,  # pyright: ignore[reportArgumentType]
             )
 
     def test_store_rejects_string_phase(self):
@@ -10133,15 +10132,29 @@ def test_fixpipe_move_checks_scale_coverage_and_dtype_pair():
     assert out.type.memory_space == ir.MemorySpace.Mat
 
 
-def test_store_channel_scale_excludes_partition_shapes_and_atomic():
+def test_store_channel_scale_partition_and_transfer_options():
     span = ir.Span.unknown()
     acc = ir.Var("acc", ir.TileType([32, 64], DataType.INT32, memory_space=ir.MemorySpace.Acc), span)
     scale = ir.Var("scale", ir.TileType([1, 64], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), span)
     out = ir.Var("out", ir.TensorType([32, 64], DataType.FP16), span)
-    with pytest.raises(ValueError, match="partition shapes"):
-        tile.store(acc, [0, 0], out, shapes=[32, 64], pre_quant=scale)
-    with pytest.raises((TypeError, ValueError), match="cannot combine.*atomic"):
-        tile.store(acc, [0, 0], out, atomic=1, pre_quant=scale)
+    assert tile.store(acc, [0, 0], out, shapes=[32, 64], pre_quant=scale).args[-1] is scale
+    with pytest.raises(ValueError, match="one matrix matching"):
+        tile.store(acc, [0, 0], out, shapes=[16, 64], pre_quant=scale)
+    with pytest.raises((TypeError, ValueError), match="non-default st_phase"):
+        tile.store(acc, [0, 0], out, st_phase=ir.STPhase.Final, pre_quant=scale)
+    combined = tile.store(acc, [0, 0], out, atomic=1, cache=4, pre_quant=scale)
+    assert combined.kwargs["atomic"] == 1 and combined.kwargs["cache"] == 4
+
+
+@pytest.mark.parametrize("dst_dtype", [DataType.UINT8, DataType.HF8, DataType.FP8E4M3FN])
+def test_fixpipe_atomic_add_checks_converted_destination_dtype(dst_dtype):
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([32, 64], DataType.FP32, memory_space=ir.MemorySpace.Acc), span)
+    scale = ir.Var("scale", ir.TileType([1, 64], DataType.INT64, memory_space=ir.MemorySpace.Scaling), span)
+    out = ir.Var("out", ir.TensorType([32, 64], dst_dtype), span)
+    tile.store(acc, [0, 0], out, pre_quant=scale)
+    with pytest.raises(ValueError, match="destination tensor .*hardware atomic-add dtypes"):
+        tile.store(acc, [0, 0], out, pre_quant=scale, atomic=int(ir.AtomicType.Add))
 
 
 if __name__ == "__main__":

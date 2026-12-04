@@ -185,6 +185,50 @@ class Expected:
     ir.assert_structural_equal(_expand_raw(before), expected)
 
 
+@pytest.mark.parametrize("column", [16, 32], ids=["overlap", "disjoint"])
+@pytest.mark.parametrize("control", ["factor", "words"])
+def test_scaled_cube_store_seeds_vector_output_loop(column, control):
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[32, 32], pl.BF16], factor: pl.Scalar[pl.FP32],
+             raw: pl.Tensor[[1, 32], pl.INT64],
+             y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]) -> pl.Tensor[[32, 64], pl.BF16]:
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        packed = pl.load(raw, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        words = pl.move(packed, target_memory=pl.Mem.Scaling)
+        written = pl.store(acc, [0, 0], y, pre_quant={control})
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        for half in pl.range(2):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            written = pl.store(chunk, [half * 16, {column}], written)
+        return written
+""")
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(before)
+        return
+
+    after = _expand_raw(before)
+    aic = after.get_function("main_aic")
+    assert aic is not None and after.get_function("main_aiv") is not None
+    store_op = ir.get_op("tile.store").name
+    stores = [
+        stmt.value
+        for stmt in _flatten_top_level_stmts(aic.body)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == store_op
+    ]
+    assert len(stores) == 1 and len(stores[0].args) == 4
+    scale = stores[0].args[-1]
+    assert isinstance(scale, ir.Var) and scale.name_hint.startswith(control)
+
+
 @pytest.mark.parametrize(
     ("earlier_tile", "earlier_column", "cube_dest", "loop_seed", "supported"),
     [

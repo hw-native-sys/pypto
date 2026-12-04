@@ -437,6 +437,27 @@ class TestAccToGmPreQuant:
         assert "no scale-bearing fp32 -> fp16 mode" in message, message
         assert "Supported destinations from a 'fp32' accumulator here are int8/uint8" in message, message
 
+    def test_a2a3_rejects_a5_only_per_column_fp32_to_fp16(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[M, K], pl.FP16],
+                b: pl.Tensor[[K, N], pl.FP16],
+                words: pl.Tensor[[1, N], pl.UINT64],
+                out: pl.Out[pl.Tensor[[M, N], pl.FP16]],
+            ):
+                left = pl.tile.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)
+                right = pl.tile.load(b, [0, 0], [K, N], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(left, pl.Mem.Left), pl.tile.move(right, pl.Mem.Right))
+                packed = pl.tile.load(words, [0, 0], [1, N], target_memory=pl.Mem.Mat)
+                return pl.tile.store(acc, [0, 0], out, pre_quant=pl.tile.move(packed, pl.Mem.Scaling))
+
+        with pytest.raises(pypto.Error, match="AccToGmStoreValid"):
+            _run(Prog, BackendType.Ascend910)
+        _run(Prog, BackendType.Ascend950)
+
     @pytest.mark.parametrize("kwarg", ["pre_quant", "pre_relu"])
     def test_epilogue_on_a_vec_source_store_is_rejected(self, kwarg):
         """A store from the vector unit is an MTE3 DMA with no fix-pipe in the

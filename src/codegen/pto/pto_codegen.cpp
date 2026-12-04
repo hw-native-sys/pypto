@@ -69,6 +69,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -919,6 +920,13 @@ PTOCodegen::PTOCodegen(const backend::Backend* backend) : backend_(backend) {
   CHECK(backend != nullptr) << "Backend cannot be null";
 }
 
+ir::scalar_offset_facts::ScalarOffsetFacts PTOCodegen::GetScalarOffsetFacts() {
+  if (!scalar_offset_facts_) {
+    scalar_offset_facts_ = std::make_shared<ir::scalar_offset_facts::ScalarOffsetFactStore>(vf_program_);
+  }
+  return scalar_offset_facts_->Facts();
+}
+
 void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const std::string& pto_op_name,
                                             const ir::Span& span) {
   const auto& toolchain = backend_->RequireExtension<backend::AscendTargetSpec>().toolchain;
@@ -970,6 +978,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   vf_helpers_.clear();
   c2v_release_symbols_.clear();
   vf_program_ = program;
+  scalar_offset_facts_.reset();
   bound_vf_regions_.clear();
   vf_return_aliases_.clear();
   entry_helpers_.clear();
@@ -1900,7 +1909,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     VisitStmt(func->body_);
   }
 
-  ValidateFixpipeMoveShapes();
+  ValidateFixpipeWritebackShapes();
   ValidateFixpipeInsertShapes();
 
   // A later textual update may execute before an insertion on a loop backedge.
@@ -2889,8 +2898,8 @@ void PTOCodegen::RecordTileShapeDefinition(const std::string& descriptor, std::v
   fs_.shape_position = fs_.shape_nodes.size() - 1;
 }
 
-void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span) {
-  fs_.scaled_move_shapes.push_back(
+void PTOCodegen::RequireFixpipeWritebackShape(const ir::ExprPtr& acc, const ir::Span& span) {
+  fs_.writeback_shapes.push_back(
       {GetExprAsCode(acc), ir::GetValidShape(As<ir::TileType>(acc->GetType())), span, fs_.shape_position});
 }
 
@@ -2914,8 +2923,8 @@ std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::strin
   return definitions;
 }
 
-void PTOCodegen::ValidateFixpipeMoveShapes() const {
-  for (const auto& move : fs_.scaled_move_shapes) {
+void PTOCodegen::ValidateFixpipeWritebackShapes() const {
+  for (const auto& move : fs_.writeback_shapes) {
     for (const size_t pos : GetReachingTileShapeDefinitions(move.descriptor, move.position)) {
       CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, move.expected),
                  move.span)
@@ -3239,14 +3248,14 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
     const size_t entry = fs_.shape_position;
     const size_t header = fs_.shape_nodes.size();
-    const size_t first_move = fs_.scaled_move_shapes.size();
+    const size_t first_writeback = fs_.writeback_shapes.size();
     const size_t first_insert = fs_.scaled_insert_shapes.size();
     fs_.shape_nodes.push_back({{}, {}, {entry}});
     fs_.shape_position = header;
     ir::IRVisitor::VisitStmt(stmt);
     if (trip_count == 0) {
       fs_.shape_position = entry;
-      while (fs_.scaled_move_shapes.size() > first_move) fs_.scaled_move_shapes.pop_back();
+      while (fs_.writeback_shapes.size() > first_writeback) fs_.writeback_shapes.pop_back();
       while (fs_.scaled_insert_shapes.size() > first_insert) fs_.scaled_insert_shapes.pop_back();
     } else {
       if ((!trip_count || *trip_count > 1) && fs_.shape_position != header) {

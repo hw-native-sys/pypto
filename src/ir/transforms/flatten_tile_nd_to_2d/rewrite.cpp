@@ -41,6 +41,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/flatten_tile_nd_to_2d/internal.h"
 #include "src/ir/transforms/flatten_tile_nd_to_2d/rewrite_internal.h"
 
@@ -318,7 +319,7 @@ VarPtr TryFlattenRankRaisingView(const CallPtr& call, const AssignStmtPtr& assig
  * with no Vec staging (a store whose source is an Acc tile classifies CUBE, so
  * it needs no cross-core move).
  *
- * `BuildAccPackingMap` has already verified the store is the 3-arg form with
+ * `BuildAccPackingMap` has already verified the store has an implicit window with
  * tensor-rank offsets, so the checks below guard a pass invariant, not user
  * input.
  *
@@ -345,6 +346,8 @@ VarPtr EmitPackedAccumulatorDrain(const AccPackingPlan& plan, const CallPtr& cal
   partition_shape.push_back(std::make_shared<ConstInt>(plan.cols, DataType::INDEX, span));
 
   auto page_shape = MakeShapeTupleFromInts({plan.rows, plan.cols}, span);
+  const auto scalar = GetFixpipeScalarOperand(call);
+  const auto page_scale = scalar ? Substitute(scalar, ctx.var_map) : nullptr;
   VarPtr last_store;
   for (int64_t batch = 0; batch < plan.batch_count; ++batch) {
     const std::string suffix = std::to_string(batch);
@@ -353,27 +356,19 @@ VarPtr EmitPackedAccumulatorDrain(const AccPackingPlan& plan, const CallPtr& cal
     auto page_var = std::make_shared<Var>("acc_drain_" + suffix, page->GetType(), span);
     result->push_back(std::make_shared<AssignStmt>(page_var, page, assign->span_));
 
+    std::vector<ExprPtr> page_args{page_var, nullptr, out_tensor};
     if (plan.row_windows) {
       auto row = MakeCanonicalIndexAdd(
           offsets->elements_[0], std::make_shared<ConstInt>(batch * plan.rows, DataType::INDEX, span), span);
-      auto store_offsets =
-          std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, offsets->elements_[1]}, span);
-      auto page_store =
-          op_registry.Create("tile.store", {page_var, store_offsets, out_tensor}, call->kwargs_, span);
-      page_store = WithRemappedCallAttrs(call, page_store, ctx);
-      last_store = std::make_shared<Var>(assign->var_->name_hint_ + "_" + suffix, page_store->GetType(),
-                                         assign->var_->span_);
-      result->push_back(std::make_shared<AssignStmt>(last_store, page_store, assign->span_));
-      out_tensor = last_store;
-      continue;
+      page_args[1] = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, offsets->elements_[1]}, span);
+    } else {
+      auto batch_indices = BuildBatchIndices(batch, plan.batch_dims);
+      page_args[1] = std::make_shared<MakeTuple>(
+          BuildBatchAdjustedOffsets(offsets->elements_, batch_indices, batch_rank, span), span);
+      page_args.push_back(std::make_shared<MakeTuple>(partition_shape, span));
     }
-    auto batch_indices = BuildBatchIndices(batch, plan.batch_dims);
-    auto store_offsets = std::make_shared<MakeTuple>(
-        BuildBatchAdjustedOffsets(offsets->elements_, batch_indices, batch_rank, span), span);
-    auto page_store = op_registry.Create(
-        "tile.store",
-        {page_var, store_offsets, out_tensor, std::make_shared<MakeTuple>(partition_shape, span)},
-        call->kwargs_, span);
+    if (page_scale) page_args.push_back(page_scale);
+    auto page_store = op_registry.Create("tile.store", page_args, call->kwargs_, span);
     page_store = WithRemappedCallAttrs(call, page_store, ctx);
     last_store = std::make_shared<Var>(assign->var_->name_hint_ + "_" + suffix, page_store->GetType(),
                                        assign->var_->span_);
@@ -1053,7 +1048,8 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       auto out_tensor_type = As<TensorType>(new_args[2]->GetType());
       const bool conv_store = out_tensor_type && out_tensor_type->tensor_view_ &&
                               IsConvTensorLayout(out_tensor_type->tensor_view_->layout);
-      if (!conv_store && orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2) {
+      if (!conv_store && orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2 &&
+          (new_args.size() == 3 || !As<MakeTuple>(new_args[3]))) {
         // Inject the tensor-rank partition shape tuple as the 4th argument. It
         // must be a box the destination actually contains, and the offsets are
         // part of deciding that — see ComputeStorePartitionShape for why
@@ -1072,10 +1068,11 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         const auto store_tile_view = tile_view_semantics::GetEffectiveTileView(*orig_tile_type);
         auto store_offsets = As<MakeTuple>(new_args[1]);
         INTERNAL_CHECK_SPAN(store_offsets, span) << "Internal error: tile.store offsets must be a tuple";
-        new_args.push_back(std::make_shared<MakeTuple>(
-            ComputeStorePartitionShape(store_tile_view.valid_shape, out_tensor_type->shape_,
-                                       store_offsets->elements_, span),
-            span));
+        new_args.insert(new_args.begin() + 3,
+                        std::make_shared<MakeTuple>(
+                            ComputeStorePartitionShape(store_tile_view.valid_shape, out_tensor_type->shape_,
+                                                       store_offsets->elements_, span),
+                            span));
       }
 
       // Construct call directly: store result type = output tensor type (args[2])
