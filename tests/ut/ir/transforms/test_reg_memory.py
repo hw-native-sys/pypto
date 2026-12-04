@@ -311,6 +311,50 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected,
             initialize(program)
 
 
+@pytest.mark.parametrize("offset", [0, 64])
+@pytest.mark.parametrize("tail_written", [False, True])
+def test_tuple_join_preserves_vf_common_view_coordinates(offset, tail_written):
+    tail_write = "written = pl.reg.store(written, 64, value)" if tail_written else ""
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.VF)
+    def pair(
+        self, x: pl.Tile[[64], pl.FP32, pl.Mem.Vec], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
+    ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
+        with pl.reg_scope():
+            unused = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        return x, y
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        storage = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            written = pl.reg.store(storage, value=value)
+            {tail_write}
+        view = pl.tile.slice(written, [64], [{offset}])
+        left = pl.tile.full([64], pl.FP32, 0.0)
+        right = pl.tile.full([64], pl.FP32, 1.0)
+        if condition:
+            left_pair = self.pair(view, left)
+            merged = pl.yield_(left_pair)
+        else:
+            right_pair = self.pair(view, right)
+            merged = pl.yield_(right_pair)
+        field = merged[0]
+        with pl.reg_scope():
+            loaded = pl.reg.load(field, lanes=64)
+""")
+    if offset == 0 or tail_written:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("alternate", [0, 64])
 @pytest.mark.parametrize("full_tail", [False, True])
 def test_tuple_join_checks_each_view_origin(alternate, full_tail):
@@ -441,6 +485,30 @@ class Before:
     def kernel(self, count: pl.Scalar[pl.INDEX]):
         seed = pl.tile.full([64], pl.FP32, 0.0)
         self.read(seed, count)
+""")
+    initialize(program)
+
+
+@pytest.mark.parametrize("inner_stop", ["0", "2", "count"])
+def test_nested_identity_loop_keeps_outer_carry_initialization(inner_stop):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, count: pl.Scalar[pl.INDEX]):
+        seed = pl.tile.full([64], pl.FP32, 0.0)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                _ = pl.reg.store(carry, value=value)
+            for j, (inner,) in pl.range({inner_stop}, init_values=(carry,)):
+                alias = inner
+                replacement = pl.yield_(alias)
+            result = pl.yield_(replacement)
+        with pl.reg_scope():
+            loaded = pl.reg.load(result, lanes=64)
 """)
     initialize(program)
 
