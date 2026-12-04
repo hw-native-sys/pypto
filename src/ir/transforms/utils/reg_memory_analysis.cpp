@@ -97,14 +97,27 @@ class RegisterRoots : public IRVisitor {
   // A dynamic write makes the allocation user-managed. Excluding the
   // whole alias group avoids rejecting a static read after a dynamic write.
   std::set<const Var*> dynamic_roots;
-  std::map<const Var*, const Var*> plain_aliases;
+  std::map<const Var*, const Var*> storage_aliases;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& stmt) override {
-    if (auto source = AsVarLike(stmt->value_)) {
-      auto binding = plain_aliases.find(source.get());
-      plain_aliases.emplace(stmt->var_.get(),
-                            binding == plain_aliases.end() ? source.get() : binding->second);
+    ExprPtr source = op_predicates::GetBufferAliasSource(stmt->value_);
+    if (auto call = As<Call>(stmt->value_)) {
+      if (auto helper = ResolveVFCall(call, program); helper && As<TileType>(stmt->var_->GetType())) {
+        auto returned = VFReturnedArguments(helper, call);
+        if (returned.size() == 1) source = returned.front();
+      }
+    }
+    if (auto var = AsVarLike(source)) {
+      const auto from = TileByteOrigin(As<TileType>(var->GetType()));
+      const auto to = TileByteOrigin(As<TileType>(stmt->var_->GetType()));
+      // Writebacks and views preserve the carry's identity only at the
+      // same byte origin. Plain SSA copies preserve it by construction.
+      if (AsVarLike(stmt->value_) || (from.has_value() && from == to)) {
+        auto binding = storage_aliases.find(var.get());
+        storage_aliases.emplace(stmt->var_.get(),
+                                binding == storage_aliases.end() ? var.get() : binding->second);
+      }
     }
     IRVisitor::VisitStmt_(stmt);
   }
@@ -485,8 +498,8 @@ class InitializationChecker : public IRVisitor {
       const auto& carry = stmt->iter_args_[i];
       const auto& backedge = stmt->body_->yield_values_[i];
       auto backedge_var = AsVarLike(backedge);
-      const auto alias = roots_.plain_aliases.find(backedge_var.get());
-      const auto* source = alias == roots_.plain_aliases.end() ? backedge_var.get() : alias->second;
+      const auto alias = roots_.storage_aliases.find(backedge_var.get());
+      const auto* source = alias == roots_.storage_aliases.end() ? backedge_var.get() : alias->second;
       if (trips == 0 || source == carry.get() || backedge == carry->initValue_) {
         BindSelectionAlias(carry, carry->initValue_);
         BindSelectionAlias(stmt->return_vars_[i], carry);
