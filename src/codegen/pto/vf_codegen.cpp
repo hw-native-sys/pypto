@@ -203,7 +203,8 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   // effects to surrounding transfers and aliases. Only the adapter extracts UB
   // pointers, after sync analysis has modeled its annotated Tile call.
   for (const auto& call : operands.memory) {
-    auto target = ir::AsVarLike(ir::GetRegMemoryEffect(call).target);
+    const auto effect = ir::GetRegMemoryEffect(call);
+    auto target = ir::AsVarLike(effect.target);
     CHECK_SPAN(target, call->span_) << "VF memory capture requires an external Tile variable";
     auto root = resolve(target);
     auto tile = ir::As<ir::TileType>(root->GetType());
@@ -218,15 +219,16 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     const auto fifo = fs_.c2v_views.find(handle);
     const bool borrowed = fifo != fs_.c2v_views.end();
     const auto allocation = tile->memref_.value_or(nullptr);
-    CHECK_SPAN(borrowed || allocation, call->span_)
+    CHECK_SPAN(borrowed || (allocation && effect.root), call->span_)
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
-    auto effect = ir::GetRegMemoryEffect(call);
-    CHECK_SPAN(
-        (borrowed || effect.root) && (effect.begin || !operands.loops.empty() || IsOp(call, "reg.gather") ||
-                                      IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-                                      IsOp(call, "reg.squeeze_store_flush")),
-        call->span_)
-        << "Cannot prove register offset bounds or static VF capture address";
+    if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
+      // The captured pointer identifies the planned allocation. VMI evaluates the
+      // element offset at each access, including offsets supplied by the caller.
+      // Borrowed FIFO windows keep their existing interval check.
+      const bool dynamic_local_offset = !borrowed && !ir::As<ir::ConstInt>(call->args_[1]);
+      CHECK_SPAN(effect.begin || dynamic_local_offset || !operands.loops.empty(), call->span_)
+          << "Cannot prove register offset bounds or static VF capture address";
+    }
     if (borrowed) {
       const auto& view = fifo->second;
       const auto pipe = fs_.c2v_buffers.find(view.pipe);
@@ -264,8 +266,10 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
         artifact.caller_parameter_types.push_back(GetSSATileBufType(view.received));
       } else {
         const auto origin = ir::As<ir::ConstInt>(allocation->byte_offset_);
-        CHECK_SPAN(origin && origin->value_ >= 0, call->span_)
-            << "Cannot prove register offset bounds or static VF capture address";
+        const auto element_bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+        CHECK_SPAN(origin && origin->value_ >= 0 && element_bytes > 0 && origin->value_ % element_bytes == 0,
+                   call->span_)
+            << "Planned UB requires a nonnegative, element-aligned static VF capture address";
         capture.offset = origin->value_;
         capture.planned_bytes = allocation->size_;
         arguments.push_back(handle);

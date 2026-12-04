@@ -519,7 +519,9 @@ inline ExprPtr TryConstFold(const ExprPtr& expr) {
 
 /// Evaluate a constant integer expression without rewriting the IR.
 /// Return no value when the result cannot be proved in the int64_t domain.
-inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
+/// A lookup may supply exact variable values known at this program point.
+inline std::optional<int64_t> TryEvaluateIntConstant(
+    const ExprPtr& expr, const std::function<std::optional<int64_t>(const VarPtr&)>& lookup) {
   const auto type = As<ScalarType>(expr->GetType());
   if (!type || !(type->dtype_.IsInt() || type->dtype_ == DataType::INDEX)) return std::nullopt;
   const auto dtype = type->dtype_;
@@ -527,8 +529,14 @@ inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
     return detail::ConstIntFitsDtype(value->value_, dtype) ? std::optional<int64_t>(value->value_)
                                                            : std::nullopt;
   }
+  if (lookup) {
+    if (auto var = AsVarLike(expr)) {
+      const auto value = lookup(var);
+      return value && detail::ConstIntFitsDtype(*value, dtype) ? value : std::nullopt;
+    }
+  }
   if (auto cast = As<Cast>(expr)) {
-    const auto operand = TryEvaluateIntConstant(cast->operand_);
+    const auto operand = TryEvaluateIntConstant(cast->operand_, lookup);
     if (!operand) return std::nullopt;
     if (detail::ConstIntFitsDtype(*operand, dtype)) return operand;
     const auto bits = dtype.GetBit();
@@ -545,8 +553,8 @@ inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
   }
   ExprPtr folded;
   if (auto binary = As<BinaryExpr>(expr)) {
-    const auto lhs = TryEvaluateIntConstant(binary->left_);
-    const auto rhs = TryEvaluateIntConstant(binary->right_);
+    const auto lhs = TryEvaluateIntConstant(binary->left_, lookup);
+    const auto rhs = TryEvaluateIntConstant(binary->right_, lookup);
     if (!lhs || !rhs || !detail::ConstIntFitsDtype(*lhs, dtype) || !detail::ConstIntFitsDtype(*rhs, dtype)) {
       return std::nullopt;
     }
@@ -566,7 +574,7 @@ inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
     }
     folded = TryConstFoldBinary(kind, MakeConstInt(*lhs, dtype), MakeConstInt(*rhs, dtype), dtype);
   } else if (auto unary = As<UnaryExpr>(expr)) {
-    const auto operand = TryEvaluateIntConstant(unary->operand_);
+    const auto operand = TryEvaluateIntConstant(unary->operand_, lookup);
     if (!operand) return std::nullopt;
     folded = TryConstFoldUnary(expr->GetKind(), MakeConstInt(*operand, dtype));
   }
@@ -580,6 +588,10 @@ inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
     }
   }
   return std::nullopt;
+}
+
+inline std::optional<int64_t> TryEvaluateIntConstant(const ExprPtr& expr) {
+  return TryEvaluateIntConstant(expr, {});
 }
 
 }  // namespace arith
