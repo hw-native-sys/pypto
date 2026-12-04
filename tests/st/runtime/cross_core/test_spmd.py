@@ -225,8 +225,6 @@ class SPMDEscalating5Program:
         return out
 
 
-# MixedKernel SPMD: InCore with split=UP_DOWN containing matmul + add
-# 4 blocks, each processes a [64, 64] row slice: out[i] = a[i] @ b + bias[i]
 MIX_M_PER_BLOCK = 64
 MIX_K = 64
 MIX_N = 64
@@ -234,50 +232,26 @@ MIX_BLOCKS = 4
 MIX_TOTAL_M = MIX_BLOCKS * MIX_M_PER_BLOCK  # 256
 
 
-@pl.program
-class SPMDMixedKernelProgram:
-    """SPMD MixedKernel: 4 blocks each compute a [64, 64] matmul + bias add.
+@pl.jit
+def spmd_mixed_kernel(
+    a: pl.Tensor[[MIX_TOTAL_M, MIX_K], pl.FP32],
+    b: pl.Tensor[[MIX_K, MIX_N], pl.FP32],
+    bias: pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32],
+    out: pl.Out[pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32]],
+) -> pl.Tensor[[MIX_TOTAL_M, MIX_N], pl.FP32]:
+    """Launch four blocks that each compute a row slice of a @ b + bias."""
+    for block in pl.spmd(MIX_BLOCKS):
+        row_offset = block * MIX_M_PER_BLOCK
+        a_tile = pl.slice(a, [MIX_M_PER_BLOCK, MIX_K], [row_offset, 0])
+        accumulator = pl.matmul(a_tile, b)
 
-    Uses InCore with split=UP_DOWN to enable AIC/AIV mixed kernel split
-    under SPMD dispatch. Each block computes:
-        out[block_slice] = a[block_slice] @ b + bias[block_slice]
-    """
-
-    @pl.function(type=pl.FunctionType.InCore, attrs={"split": pl.SplitMode.UP_DOWN})
-    def matmul_bias(
-        self,
-        a: pl.Tensor[[256, 64], pl.FP32],
-        b: pl.Tensor[[64, 64], pl.FP32],
-        bias: pl.Tensor[[256, 64], pl.FP32],
-        out: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
-    ) -> pl.Tensor[[256, 64], pl.FP32]:
-        block_idx = pl.tile.get_block_idx()
-        row_offset = block_idx * 64
-
-        # Cube: matmul → AIC
-        tile_a_l1 = pl.load(a, [row_offset, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
-        tile_b_l1 = pl.load(b, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
-        tile_a_l0a = pl.move(tile_a_l1, target_memory=pl.MemorySpace.Left)
-        tile_b_l0b = pl.move(tile_b_l1, target_memory=pl.MemorySpace.Right)
-        tile_mm = pl.matmul(tile_a_l0a, tile_b_l0b)
-
-        # Vector: add bias → AIV
-        tile_bias = pl.load(bias, [row_offset, 0], [64, 64])
-        tile_out = pl.add(tile_mm, tile_bias)
-        out = pl.store(tile_out, [row_offset, 0], out)
-        return out
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def orchestrator(
-        self,
-        a: pl.Tensor[[256, 64], pl.FP32],
-        b: pl.Tensor[[64, 64], pl.FP32],
-        bias: pl.Tensor[[256, 64], pl.FP32],
-        out: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
-    ) -> pl.Tensor[[256, 64], pl.FP32]:
-        with pl.spmd(4):
-            out = self.matmul_bias(a, b, bias, out)
-        return out
+        # Each AIV lane's bias and output rows match its half of the cube accumulator.
+        for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+            lane_row = row_offset + lane * (MIX_M_PER_BLOCK // 2)
+            shard = pl.aiv_shard(accumulator)
+            bias_tile = pl.slice(bias, [MIX_M_PER_BLOCK // 2, MIX_N], [lane_row, 0])
+            out = pl.assemble(out, pl.add(shard, bias_tile), [lane_row, 0])
+    return out
 
 
 # sync_start test: mirrors simpler spmd_sync_start test pattern
@@ -361,6 +335,42 @@ class SPMDSyncStartMixedProgram:
             out = self.kernel_add(a, b, out, 10)
         with pl.spmd(12, sync_start=True):  # T3
             out = self.kernel_add(a, b, out, 12)
+        return out
+
+
+@pl.program
+class SPMDEarlyResolveProgram:
+    """Single SPMD submission with allow_early_resolve=True: elementwise add over 4 blocks.
+
+    Executes the speculative-dispatch hint end to end. This proves the flag survives
+    lowering and does not change the computed result; it does not observe whether the
+    dispatch was staged early, which needs a swimlane / L2 record.
+    """
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def spmd_add(
+        self,
+        a: pl.Tensor[[512, 128], pl.FP32],
+        b: pl.Tensor[[512, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
+    ) -> pl.Tensor[[512, 128], pl.FP32]:
+        block_idx = pl.tile.get_block_idx()
+        offset = block_idx * 128
+        tile_a = pl.load(a, [offset, 0], [128, 128])
+        tile_b = pl.load(b, [offset, 0], [128, 128])
+        tile_c = pl.add(tile_a, tile_b)
+        out = pl.store(tile_c, [offset, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def orchestrator(
+        self,
+        a: pl.Tensor[[512, 128], pl.FP32],
+        b: pl.Tensor[[512, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
+    ) -> pl.Tensor[[512, 128], pl.FP32]:
+        with pl.spmd(4, allow_early_resolve=True):
+            out = self.spmd_add(a, b, out)
         return out
 
 
@@ -518,7 +528,7 @@ class SPMDMixedKernelTestCase(_BaseSPMDTestCase):
         ]
 
     def get_program(self) -> Any:
-        return SPMDMixedKernelProgram
+        return spmd_mixed_kernel.specialize()
 
     def compute_expected(self, tensors, params=None):
         tensors["out"][:] = torch.matmul(tensors["a"], tensors["b"]) + tensors["bias"]
@@ -563,6 +573,26 @@ class SPMDSyncStartMixedTestCase(_BaseSPMDTestCase):
 
     def get_program(self) -> Any:
         return SPMDSyncStartMixedProgram
+
+    def compute_expected(self, tensors, params=None):
+        tensors["out"][:] = tensors["a"] + tensors["b"]
+
+
+class SPMDEarlyResolveTestCase(_BaseSPMDTestCase):
+    """SPMD single submit with allow_early_resolve=True: elementwise add, 4 blocks x [128, 128]."""
+
+    def get_name(self) -> str:
+        return "spmd_early_resolve_512x128"
+
+    def define_tensors(self) -> list[TensorSpec]:
+        return [
+            TensorSpec("a", [TOTAL_ROWS, TILE_COLS], DataType.FP32, init_value=torch.randn),
+            TensorSpec("b", [TOTAL_ROWS, TILE_COLS], DataType.FP32, init_value=torch.randn),
+            TensorSpec("out", [TOTAL_ROWS, TILE_COLS], DataType.FP32, is_output=True),
+        ]
+
+    def get_program(self) -> Any:
+        return SPMDEarlyResolveProgram
 
     def compute_expected(self, tensors, params=None):
         tensors["out"][:] = tensors["a"] + tensors["b"]
@@ -622,7 +652,6 @@ class TestSPMDOperations:
         """Wide escalating dispatch covers the smaller 3-submit escalating case."""
         self._run_case(test_runner, SPMDEscalating5TestCase(platform=platform))
 
-    @pytest.mark.xfail(reason="SPMD+MixedKernel precision issue under investigation")
     @pytest.mark.parametrize("platform", PLATFORMS)
     def test_spmd_mixed_kernel(self, test_runner, platform):
         """SPMD MixedKernel: matmul + bias (cube + vector → AIC + AIV split)."""
@@ -637,6 +666,11 @@ class TestSPMDOperations:
     def test_spmd_sync_start_mixed(self, test_runner, platform):
         """4 submissions: T0 baseline + T1/T2/T3 with sync_start=True, mirroring the sync_start test."""
         self._run_case(test_runner, SPMDSyncStartMixedTestCase(platform=platform))
+
+    @pytest.mark.parametrize("platform", PLATFORMS)
+    def test_spmd_early_resolve(self, test_runner, platform):
+        """allow_early_resolve=True on a pl.spmd dispatch executes and matches the golden."""
+        self._run_case(test_runner, SPMDEarlyResolveTestCase(platform=platform))
 
     @pytest.mark.parametrize("platform", PLATFORMS)
     def test_spmd_gm_pipe_buffer_golden(self, test_runner, platform):
