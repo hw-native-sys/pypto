@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -245,6 +244,13 @@ class HostBindings : public IRVisitor {
   std::set<const CommDomainScopeStmt*> used_domains;
   std::set<std::string> names;
 
+  void CheckWorkerCoverage() const {
+    for (const auto& [dispatch, table] : binding_tables_) {
+      CHECK_SPAN(table.unused.empty(), dispatch->span_)
+          << "CCU binding table includes a worker not reached by this dispatch";
+    }
+  }
+
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override {
     for (const auto& slot : op->slots_) {
       auto base = AsVarLike(slot->base_);
@@ -399,6 +405,57 @@ class HostBindings : public IRVisitor {
                span)
         << "CCU device is outside the registration domain";
   }
+  using BindingSet = std::set<RegistrationKey>;
+  struct BindingTable {
+    std::map<int64_t, BindingSet> rows;
+    std::set<int64_t> unused;
+  };
+
+  const RegistrationKey& LiveRegistration(const VarPtr& ref, const Span& span) const {
+    auto reg = live_registrations_.find(ref.get());
+    CHECK_SPAN(reg != live_registrations_.end(), span)
+        << "CCU binding must dominate dispatch in a live domain";
+    return reg->second;
+  }
+  template <typename T>
+  bool HasRequiredBindings(const T& call, int64_t worker, const BindingSet& required) {
+    if (!call->HasAttr(kAttrCcuBindingsByWorker)) {
+      BindingSet provided;
+      for (const auto& ref : call->template GetAttr<std::vector<VarPtr>>(kAttrCcuBindings)) {
+        provided.insert(LiveRegistration(ref, call->span_));
+      }
+      return provided == required;
+    }
+    CHECK_SPAN(!call->HasAttr(kAttrCcuBindings), call->span_)
+        << "CCU dispatch cannot mix direct and worker-indexed bindings";
+    const auto device = AsVarLike(origins.Root(call->template GetAttr<ExprPtr>(kAttrWorker)));
+    CHECK_SPAN(device && device.get() == rank_var_, call->span_)
+        << "CCU worker-indexed bindings require a rank-loop device";
+
+    // The verifier revisits a static rank loop once per worker. Index a dispatch's
+    // invariant registrations once, then compare only its current worker's row.
+    auto [it, inserted] = binding_tables_.try_emplace(call.get());
+    auto& table = it->second;
+    if (inserted) {
+      for (const auto& ref : call->template GetAttr<std::vector<VarPtr>>(kAttrCcuBindingsByWorker)) {
+        const auto& reg = LiveRegistration(ref, call->span_);
+        // A loop-local alias or phi could be live at submission but unavailable
+        // before the loop where HOST code constructs this dictionary.
+        const auto def = origins.defs.find(ref.get());
+        CallPtr invoke = def == origins.defs.end() ? nullptr : As<Call>(def->second);
+        CHECK_SPAN(
+            IsOp(invoke, "pld.system.register_ccu") && As<ConstInt>(invoke->GetAttr<ExprPtr>(kAttrWorker)),
+            call->span_)
+            << "CCU binding table requires direct registrations with literal workers";
+        const auto owning_worker = std::get<3>(reg);
+        table.rows[owning_worker].insert(reg);
+        table.unused.insert(owning_worker);
+      }
+    }
+    table.unused.erase(worker);
+    const auto row = table.rows.find(worker);
+    return row != table.rows.end() && row->second == required;
+  }
   template <typename T>
   void Record(const T& call) {
     for (const auto& arg : call->args_) {
@@ -408,19 +465,15 @@ class HostBindings : public IRVisitor {
     auto callee = As<GlobalVar>(call->op_) ? program_->GetFunction(call->op_->name_) : nullptr;
     if (callee && callee->level_ != Level::HOST) submitted_ = true;
     auto uses = uses_.find(call->op_->name_);
-    if (uses == uses_.end()) return;
+    if (uses == uses_.end()) {
+      CHECK_SPAN(!call->HasAttr(kAttrCcuBindingsByWorker), call->span_)
+          << "CCU binding table requires a CHIP callable with CCU requests";
+      return;
+    }
     auto device = ResolveDevice(call->template GetAttr<ExprPtr>(kAttrWorker), call->span_);
     std::vector<VarPtr> handles;
-    const auto refs =
-        verify_ ? call->template GetAttr<std::vector<VarPtr>>(kAttrCcuBindings) : std::vector<VarPtr>{};
     // Bindings are an unordered requirement set, not positional call-site IDs.
-    std::set<RegistrationKey> provided, required;
-    for (const auto& ref : refs) {
-      auto reg = live_registrations_.find(ref.get());
-      CHECK_SPAN(reg != live_registrations_.end(), call->span_)
-          << "CCU binding must dominate dispatch in a live domain";
-      provided.insert(reg->second);
-    }
+    std::set<RegistrationKey> required;
     for (const auto& use : uses->second.requirements) {
       CommDomainScopeStmtPtr domain;
       VarPtr allocation;
@@ -461,7 +514,7 @@ class HostBindings : public IRVisitor {
       handles.push_back(it->second);
     }
     if (!verify_) bindings[call.get()][device.constant] = std::move(handles);
-    CHECK_SPAN(!verify_ || provided == required, call->span_)
+    CHECK_SPAN(!verify_ || HasRequiredBindings(call, device.constant, required), call->span_)
         << "CCU bindings must match the required callable, domain and definition on the same device";
   }
 
@@ -470,6 +523,7 @@ class HostBindings : public IRVisitor {
   bool verify_;
   std::map<RegistrationKey, VarPtr> registrations_;
   std::map<const Var*, RegistrationKey> live_registrations_;
+  std::map<const Expr*, BindingTable> binding_tables_;
   std::map<const CommDomainScopeStmt*, std::vector<const Var*>> scope_registrations_;
   std::unordered_map<const Var*, CommDomainScopeStmtPtr> domains_;
   std::set<const Var*> allocations_;
@@ -484,7 +538,7 @@ class HostBindings : public IRVisitor {
 
 class Rewrite : public IRMutator {
  public:
-  explicit Rewrite(const HostBindings& plan) : plan_(plan), names_(plan.names) {}
+  explicit Rewrite(const HostBindings& plan) : plan_(plan) {}
   StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override {
     auto scope = As<CommDomainScopeStmt>(IRMutator::VisitStmt_(op));
     // Dispatch operands identify their owning domain after URMA/MTE grouping.
@@ -499,7 +553,6 @@ class Rewrite : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    if (auto dispatch = Dispatch(op->value_, op->var_)) return dispatch;
     auto result = IRMutator::VisitStmt_(op);
     auto it = plan_.after_alloc.find(op->var_.get());
     if (it == plan_.after_alloc.end()) return result;
@@ -507,77 +560,32 @@ class Rewrite : public IRMutator {
     stmts.insert(stmts.end(), it->second.begin(), it->second.end());
     return SeqStmts::Flatten(std::move(stmts), op->span_);
   }
-  StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
-    if (auto dispatch = Dispatch(op->expr_, nullptr)) return dispatch;
-    return IRMutator::VisitStmt_(op);
-  }
+  ExprPtr VisitExpr_(const CallPtr& op) override { return BindDispatch(op); }
+  ExprPtr VisitExpr_(const SubmitPtr& op) override { return BindDispatch(op); }
 
  private:
-  VarPtr Fresh(const Span& span) {
-    std::string name;
-    do {
-      name = "_ccu_binding_" + std::to_string(next_name_++);
-    } while (!names_.insert(name).second);
-    return std::make_shared<Var>(name, GetCcuRegistrationType(), span);
-  }
   template <typename T>
-  ExprPtr Bind(const T& op, const std::vector<VarPtr>& handles) {
+  ExprPtr BindDispatch(const T& op) {
+    auto it = plan_.bindings.find(op.get());
+    if (it == plan_.bindings.end()) return IRMutator::VisitExpr_(op);
+    const auto& choices = it->second;
     auto updated = MutableCopy(op);
     auto& attrs = updated->attrs_;
     attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
-                               [](const auto& attr) { return attr.first == kAttrCcuBindings; }),
+                               [](const auto& attr) {
+                                 return attr.first == kAttrCcuBindings ||
+                                        attr.first == kAttrCcuBindingsByWorker;
+                               }),
                 attrs.end());
-    attrs.emplace_back(kAttrCcuBindings, handles);
+    // Every registration has an explicit worker. Keep the original SSA uses so
+    // the HOST emitter can group by that worker without introducing a selector
+    // or copying the dispatch and its TaskId/dependencies into separate branches.
+    std::vector<VarPtr> handles;
+    for (const auto& [worker, refs] : choices) handles.insert(handles.end(), refs.begin(), refs.end());
+    attrs.emplace_back(choices.size() == 1 ? kAttrCcuBindings : kAttrCcuBindingsByWorker, std::move(handles));
     return updated;
   }
-  using Choices = std::map<int64_t, std::vector<VarPtr>>;
-  StmtPtr Select(const ExprPtr& device, Choices::const_iterator it, Choices::const_iterator end,
-                 const std::vector<VarPtr>& results, const Span& span) {
-    auto then_body = std::make_shared<ControlFlowBody>(
-        std::vector<StmtPtr>{}, std::vector<ExprPtr>(it->second.begin(), it->second.end()), span, span);
-    auto next = std::next(it);
-    ControlFlowBodyPtr else_body;
-    if (std::next(next) == end) {
-      else_body = std::make_shared<ControlFlowBody>(
-          std::vector<StmtPtr>{}, std::vector<ExprPtr>(next->second.begin(), next->second.end()), span, span);
-    } else {
-      std::vector<VarPtr> nested;
-      nested.reserve(results.size());
-      for (size_t i = 0; i < results.size(); ++i) nested.push_back(Fresh(span));
-      else_body =
-          std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{Select(device, next, end, nested, span)},
-                                            std::vector<ExprPtr>(nested.begin(), nested.end()), span, span);
-    }
-    auto condition = std::make_shared<Eq>(
-        device, std::make_shared<ConstInt>(it->first, DataType::INDEX, span), DataType::BOOL, span);
-    return std::make_shared<IfStmt>(condition, then_body, else_body, results, span);
-  }
-  StmtPtr Dispatch(const ExprPtr& expr, const VarPtr& result) {
-    auto it = plan_.bindings.find(expr.get());
-    if (it == plan_.bindings.end()) return nullptr;
-    auto call = As<Call>(expr);
-    auto device =
-        call ? call->GetAttr<ExprPtr>(kAttrWorker) : As<Submit>(expr)->GetAttr<ExprPtr>(kAttrWorker);
-    auto handles = it->second.begin()->second;
-    StmtPtr select;
-    if (it->second.size() > 1) {
-      for (const auto& [rank, refs] : it->second) {
-        CHECK_SPAN(refs.size() == handles.size(), expr->span_)
-            << "CCU rank selection requires a fixed number of local registration handles";
-      }
-      for (auto& handle : handles) handle = Fresh(expr->span_);
-      select = Select(device, it->second.begin(), it->second.end(), handles, expr->span_);
-    }
-    auto bound = call ? Bind(call, handles) : Bind(As<Submit>(expr), handles);
-    StmtPtr dispatch = result ? StmtPtr(std::make_shared<AssignStmt>(result, bound, expr->span_))
-                              : StmtPtr(std::make_shared<EvalStmt>(bound, expr->span_));
-    // Only handles are selected. Keep the original dispatch, return aliases,
-    // Submit dependencies and TaskId definitions outside the selector branches.
-    return select ? SeqStmts::Flatten({select, dispatch}, expr->span_) : dispatch;
-  }
   const HostBindings& plan_;
-  std::set<std::string> names_;
-  size_t next_name_ = 0;
 };
 
 ProgramPtr ProcessCcuBindings(const ProgramPtr& program, bool verify_only) {
@@ -605,6 +613,7 @@ ProgramPtr ProcessCcuBindings(const ProgramPtr& program, bool verify_only) {
     for (const auto& [var, value] : plan.origins.defs) plan.names.insert(var->name_hint_);
     plan.VisitStmt(func->body_);
     if (bound.found || verify_only) {
+      plan.CheckWorkerCoverage();
       for (const auto* domain : plan.used_domains) {
         CHECK_SPAN(
             std::find(domain->engines_.begin(), domain->engines_.end(), "ccu") != domain->engines_.end(),

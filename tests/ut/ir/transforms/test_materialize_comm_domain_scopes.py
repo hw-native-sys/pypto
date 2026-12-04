@@ -442,11 +442,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                             pld.DistributedTensor[[2, 1], pl.INT32, pl._dump.window_ref("c__ssa_v0_window")],
                             kwargs={"dtype": pl.INT32},
                         )
-                        if r == 0:
-                            binding = pl.yield_(reg0)
-                        else:
-                            binding = pl.yield_(reg1)
-                        self.gather(src, dst, sig, device=r, attrs={"ccu_bindings": [binding]})
+                        self.gather(src, dst, sig, device=r, attrs={"ccu_bindings_by_worker": [reg0, reg1]})
                     remote = pl._dump.call(
                         "pld.tensor.window",
                         [d, [1, 16]],
@@ -460,6 +456,35 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     after = materialize(lowered)
     ir.assert_structural_equal(after, Expected)
     ir.assert_structural_equal(after, materialize(after))
+    ir.assert_structural_equal(after, ir.deserialize(ir.serialize(after)))
+    ir.assert_structural_equal(after, pl.parse_program(ir.python_print(after)))
+
+    class LegacyRankSelection(ir.IRMutator):
+        """Reconstruct the explicit SSA selection in previously saved HOST IR."""
+
+        def visit_eval_stmt(self, op):
+            call = op.expr
+            if not isinstance(call, ir.Call) or call.op.name != "gather":
+                return super().visit_eval_stmt(op)
+            attrs = dict(call.attrs)
+            reg0, reg1 = attrs.pop("ccu_bindings_by_worker")
+            span = op.span
+            result = ir.Var("binding", reg0.type, span)
+            condition = ir.Eq(attrs["worker"], ir.ConstInt(0, pl.INDEX, span), pl.BOOL, span)
+            select = ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([], [reg0], span, span),
+                ir.ControlFlowBody([], [reg1], span, span),
+                [result],
+                span,
+            )
+            attrs["ccu_bindings"] = [result]
+            dispatch = ir.Call(call.op, call.args, call.kwargs, attrs, call.type, span)
+            return ir.SeqStmts([select, ir.EvalStmt(dispatch, span)], span)
+
+    legacy = LegacyRankSelection().visit_program(after)
+    assert "ccu_bindings_by_worker" not in ir.python_print(legacy)
+    ir.assert_structural_equal(legacy, materialize(legacy))
 
 
 def test_uncalled_put_async_does_not_request_engines():

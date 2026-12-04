@@ -258,20 +258,21 @@ InOut 调度效果，即使 native allgather 不打包它。方向和依赖先�
 沿 SSA 别名、Tensor 视图和函数返回参数别名，在每个 HOST dispatch 解析窗口。
 同一次请求的所有窗口（包括 signal）必须同域；一个 CHIP 的不同请求可以使用不同域。
 
-每个被使用的 `(worker, domain, CHIP callable, 原生 CCU 模块)` 组合，在代表 allocation 之后、
-所属域内插入 HOST 内部操作：
+对于每个用到的 `(worker, domain, CHIP callable, 原生 CCU 模块)` 组合，pass 在所属域内、
+代表该域的 allocation 之后插入 HOST 注册操作。如果同一提交点可以选择多个 worker，
+其 `ccu_bindings_by_worker` 属性引用所有可达 worker 所需的注册。每个注册操作给出自己的
+逻辑 worker ID。生成的 HOST Python 在取得最后一个所需句柄时构建字典。
 
-```text
-reg0 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=0}
-reg1 = pld.system.register_ccu(buffer, callee="ccu_definition", chip_callee="chip") {worker=1}
+```python
+reg0 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=0)
+reg1 = domain.get_or_register_ccu(callables["chip"], ccu_id=0, worker=1)
+bindings = {0: [reg0], 1: [reg1]}
 for rank in range(2):
-    window = pld.tensor.window(buffer, ...)
-    if rank == 0:
-        reg = reg0
-    else:
-        reg = reg1
-    chip(window, ..., worker=rank, ccu_bindings=[reg])
+    # Construct this rank's task_args from its windows.
+    _submit_chip(orch, callables["chip"], task_args, config, rank, ccu_bindings=bindings[rank])
 ```
+
+提交点只对应单个 worker 时直接传递句柄列表。调用方编写的按 rank 分支在生成的 HOST 中保留。
 
 `worker` 必填，每次注册返回该 worker 的本地 handle。所有可能首次创建的注册必须先于
 本轮第一次任务提交，即使 HOST 有多个 rank 提交循环。窗口创建与 rank 循环保留，
@@ -294,22 +295,23 @@ register 通过 `chip_callee` 显式指定消费它的 callable。CCU 编号与 
 
 ### Native 源码契约与验证边界
 
-此次迁移只支持 codegen。产物标记 `CCU_DOMAIN_ABI_VERSION = 2` 和
-`CCU_RUNTIME_SUPPORTED = False`。runtime builder 在编译/注册 native module 前
-拒绝执行；`_submit_chip` 也拒绝带绑定的提交，等待 PyPTO 集成与端到端验证。
-当前 pin 的 simpler runtime 已包含 PR #3093 的域注册与协调 prepare/激活接口，
-包括 `ChipCallable.build(..., ccu_modules=...)`。
+包含原生 CCU 模块的 CHIP 产物声明 `CCU_DOMAIN_ABI_VERSION = 2` 和
+`CCU_RUNTIME_SUPPORTED = True`。编译前，构建器检查平台为 `a5`、ABI 版本为 2，
+且模块 ID 自 0 起连续有序。Simpler 的 `ccu_compile_cache_token()` 提供主机编译器、
+参数、头文件和库路径，以及原生 manifest 所用的 SDK/PTO-ISA 标识头文件。PyPTO 为
+每个模块的编译设置超时，按 ID 顺序将完整的主机 ELF 交给
+`ChipCallable.build(..., ccu_modules=...)`。加载预编译产物时按原顺序恢复这些二进制，无需编译。
 
-设备调用采用已核对的 simpler PR #3093 接口：
-`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)`。ctx 选择域，定义编号选择该域
-唯一的本地 mission；相同组合的重复请求复用 mission，并通过任务完成依赖串行化。
-不再使用独立的 CHIP execution accessor。当前 runtime pin 尚待联调验证，保留 wrapper/native
-ABI guard 和运行时执行保护。
+HOST 在首次提交任务前将各模块注册到对应的通信域。`_submit_chip` 通过 `ccu_bindings`
+传递注册句柄，启用 DFX 时也沿用此路径。在设备端，
+`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` 通过上下文选择域，
+通过 ID 选择该域内的 mission。任务依赖保证共享同一 mission 的重复请求串行执行。
 
 请求保留 `9 + 3 * NR` 个 uint64 word，64 字节对齐：input 地址/token、字节数、
 来源行字节偏移、segment 数、四个 GoSize 值，再为每个目标保存地址/token 和
 域逻辑 rank。peer 使用普通 scalar，删除 `PeerRank` 转换；注册 channel 按域逻辑
-rank 索引，包括自 rank 的 LocalCopy 选择。
+rank 索引，包括自 rank 的 LocalCopy 选择。构造 HCOMM LoopGroup 前先解析每个目标
+所对应的 peer，因为循环体只能执行传输和等待，不允许使用 `CCU_IF`。
 
 HBM 算法保留 32 KiB chunk、16 lane、4 GiB 分段、独立 main/remainder LoopGroup、
 ready/completion 握手和常驻 trigger 循环。所有请求完成且结果可见后，simpler 必须
@@ -320,6 +322,6 @@ peer 握手统一使用 notify index `0`，ready 使用 mask `1`，completion �
 callable 局部的 `ccu_id` 仅用于选择 mission，不用于选择 peer notify index，
 不同 rank 上的值可以不同。
 
-CPU 测试覆盖完整 lowering/codegen、重叠域、注册复用、定义编号一致性、普通 ctx 转发、
-源码打包，以及通过模拟 primitive 执行生成的 wrapper/native 源码。
-这些测试不验证硬件调度、资源生命周期或 HCOMM 指令生成。
+CPU 测试覆盖重叠域的 lowering 和代码生成、注册复用、callable 内的模块 ID、编译参数、
+预编译产物重放和绑定转发。A5 双 rank 系统测试在每次调用中执行两次 BF16 allgather，
+并在一次性和持久化模式下重复调用，检查两个 rank 上收集到的各行数据。
