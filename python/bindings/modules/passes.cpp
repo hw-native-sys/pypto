@@ -973,6 +973,7 @@ void BindPass(nb::module_& m) {
       .def_rw("align_m", &utils::L0TileConfig::align_m)
       .def_rw("align_n", &utils::L0TileConfig::align_n)
       .def_rw("align_k", &utils::L0TileConfig::align_k)
+      .def_rw("n_origin_alignment", &utils::L0TileConfig::n_origin_alignment)
       .def_rw("l0c_align_m", &utils::L0TileConfig::l0c_align_m)
       .def_rw("box_align_m", &utils::L0TileConfig::box_align_m)
       .def_rw("box_align_n", &utils::L0TileConfig::box_align_n)

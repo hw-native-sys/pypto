@@ -87,6 +87,27 @@ def test_exposed_direct_store_prices_each_valid_window(rows, cols):
     assert costs == [int(compute + drain(edges) + 0.5) for edges in (False, True)]
 
 
+@pytest.mark.parametrize(("width", "max_tile"), [(32, 16), (64, 16), (96, 48)])
+def test_int8_transposed_rhs_rejects_misaligned_n_step(width, max_tile):
+    cfg = _default_config(16, width, 32)
+    cfg.bytes_a = cfg.bytes_b = 1
+    cfg.min_n = cfg.max_n = max_tile
+    cfg.allow_a_stationary = cfg.allow_b_stationary = cfg.allow_double_buffer_c = True
+    assert passes.l0_tile_chooser.choose_l0_tile(cfg).n == max_tile
+    cfg.n_origin_alignment = 32
+    with pytest.raises(ValueError, match="no legal"):
+        passes.l0_tile_chooser.choose_l0_tile(cfg)
+
+
+@pytest.mark.parametrize(("width", "step"), [(16, 16), (48, 48), (48, 32), (64, 32)])
+def test_int8_transposed_rhs_preserves_whole_and_aligned_tail_windows(width, step):
+    cfg = _default_config(16, width, 32)
+    cfg.bytes_a = cfg.bytes_b = 1
+    cfg.min_n = cfg.max_n = step
+    cfg.n_origin_alignment = 32
+    assert passes.l0_tile_chooser.choose_l0_tile(cfg).n == step
+
+
 def test_buffered_store_retains_overlap_cost_on_partial_grid():
     cfg = _default_config(16, 272, 128)
     cfg.allow_double_buffer_c = True

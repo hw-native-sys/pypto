@@ -517,6 +517,7 @@ std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& re
     if (physical_m > C0 / static_cast<int64_t>(*boxed_min_n)) break;
     const int64_t n_max = std::min<int64_t>(n_hi, C0 / physical_m);
     for (int64_t n = n_min; n <= n_max; n += cfg.align_n) {
+      if (n < cfg.N && n % cfg.n_origin_alignment != 0) continue;
       if (require_inner_pair &&
           PipelinedInnerFullTiles(static_cast<int>(m), static_cast<int>(n), cfg, regime.stat) < 2) {
         continue;
@@ -596,6 +597,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   CHECK(cfg.align_m > 0 && cfg.align_n > 0 && cfg.align_k > 0 && cfg.l0c_align_m > 0 && cfg.box_align_m > 0 &&
         cfg.box_align_n > 0)
       << "ChooseL0Tile: tile and physical L0C alignments must be positive";
+  CHECK(cfg.n_origin_alignment > 0) << "ChooseL0Tile: N extraction origin alignment must be positive";
   CHECK(cfg.bw_a > 0.0 && cfg.bw_b > 0.0 && cfg.bw_drain > 0.0)
       << "ChooseL0Tile: roofline bandwidths must be strictly positive (got bw_a=" << cfg.bw_a
       << ", bw_b=" << cfg.bw_b << ", bw_drain=" << cfg.bw_drain << ") -- they divide the load/drain cost.";

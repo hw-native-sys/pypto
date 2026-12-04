@@ -1103,6 +1103,7 @@ class l0_tile_chooser:
         align_m: int
         align_n: int
         align_k: int
+        n_origin_alignment: int
         l0c_align_m: int
         box_align_m: int
         box_align_n: int

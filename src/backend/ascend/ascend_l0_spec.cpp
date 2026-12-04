@@ -77,6 +77,7 @@ const AscendL0Spec& GetAscend910L0Spec() {
   static const AscendL0Spec spec{
       /*fractal_alignment=*/16,
       /*int32_l0c_m_alignment=*/32,
+      /*int8_transposed_rhs_n_alignment=*/32,
       /*min_l0_tile_dim=*/16,
       /*requires_low_precision_mat_scratch=*/true,
       /*acc_to_nz_gm_store_max_cols=*/(1 << 12) - 1,
@@ -93,7 +94,7 @@ const AscendL0Spec& GetAscend910L0Spec() {
           /*mad_head_cycles=*/21,
           /*mad_k_fractal_bytes=*/32,
           /*mad_fp32_passes=*/2,
-          /*bw_drain_nz=*/122.0,  // Initial A2/A3 estimate for the direct FP32 NZ store.
+          /*bw_drain_nz=*/AscendL0CostModel::kInitialNzDrainBytesPerCycle,
           /*price_direct_store_edges=*/true,
       },
   };
@@ -104,6 +105,7 @@ const AscendL0Spec& GetAscend950L0Spec() {
   static const AscendL0Spec spec{
       /*fractal_alignment=*/16,
       /*int32_l0c_m_alignment=*/16,
+      /*int8_transposed_rhs_n_alignment=*/16,
       /*min_l0_tile_dim=*/16,
       /*requires_low_precision_mat_scratch=*/false,
       /*acc_to_nz_gm_store_max_cols=*/0,

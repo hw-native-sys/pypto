@@ -1827,10 +1827,10 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
 @pytest.mark.parametrize(("layout", "tile_n"), [(pl.ND, 128), (pl.NZ, 256)], ids=["nd", "nz"])
 @pytest.mark.usefixtures("ascend_backend")
 def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
-    # At M=96, N=528, K=16 the per-row issue floor dominates a 128-column
+    # At M=96, N=672, K=16 the per-row issue floor dominates a 128-column
     # store, whereas throughput dominates a 256-column store. The generic
     # drain estimate picks 128; the A2/A3 direct NZ estimate picks 256.
-    program = _wide_acc_nz_program(rows=96, cols=528, layout=layout)
+    program = _wide_acc_nz_program(rows=96, cols=672, layout=layout)
     text = _emit_pto(program)
     assert f"loc=acc, dtype=f32, rows=96, cols={tile_n}," in text
     assert "pto.tstore" in text
@@ -1838,8 +1838,9 @@ def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
 
 @pytest.mark.parametrize("layout", [pl.ND, pl.NZ], ids=["nd", "nz"])
 @pytest.mark.usefixtures("ascend_backend")
-def test_bf16_direct_store_prices_the_16_column_tail(layout):
-    program = _wide_acc_nz_program(rows=96, cols=528, layout=layout, dtype=pl.BF16)
+@pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16, pl.FP32], ids=["bf16", "fp16", "fp32"])
+def test_direct_store_prices_the_16_column_tail(layout, dtype):
+    program = _wide_acc_nz_program(rows=96, cols=528, layout=layout, dtype=dtype)
     text = _emit_pto(program)
     stores = [line for line in text.splitlines() if "pto.tstore " in line]
     assert any("loc=acc, dtype=f32, rows=96, cols=256," in line for line in stores)

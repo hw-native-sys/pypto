@@ -216,7 +216,7 @@ K-schedule emission preserves the rebuilt MAD attributes, including seed referen
 
 For a direct FP32 accumulator store to NZ global memory, AutoTile takes the write bandwidth from the target’s NZ store estimate (initially 122 B/cycle on A2/A3). Other destinations use the target’s general drain rate (118 B/cycle on A2/A3). Only the byte-throughput term changes. The row floor, issue overhead, and overlap with the next tile still follow the formula above. The operand traffic in this score starts at Mat (L1). A GM layout change that produces the same Mat tiles before the L0 loop adds the same input cost to every candidate schedule.
 
-For A2/A3 BF16 matmuls with a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. The double-buffered overlap estimate continues to use uniform tile sizes.
+For A2/A3 matmuls with matching BF16, FP16, or FP32 inputs and a full static FP32 output stored directly to ND or NZ GM, a single-buffered schedule sums this cost over the actual store windows. Each boundary window pays one issue overhead, with its valid row count and column width determining its row and fractal costs. The double-buffered overlap estimate continues to use uniform tile sizes.
 
 The search ranges over the **design space** `P = (m, n, k, stationarity, dbC)`:
 
@@ -394,7 +394,9 @@ for ko, (c_iter,) in pl.pipeline(0, 512, 32, init_values=(c_t1_init,), stage=2):
 out_t1 = pl.store(c_t1, [256, 0], out_t0)  # store sub-tile to out[256:512, 0:256]
 ```
 
-Boundary sub-tiles (when `m`/`n` do not divide `M`/`N`) have logical extents `[min(m, M-mi), min(n, N-ni)]` — e.g. a 256×256 FP32 matmul on Ascend910 (chooser picks `m = 192, n = 160`) tiles into logical sub-tiles of `192×160`, `192×96`, `64×160`, `64×96`. For the canonical split-K rewrite, each operand's physical Mat shape is rounded up to the effective boxed-layout granularity while `valid_shape` retains the logical extent. This granularity is part of chooser capacity legality, including when a full logical tile such as INT8 N=80 boxes to physical N=96. `tile.matmul` / `tile.matmul_acc` propagate the same physical/valid distinction to the loop-carried Acc, and `tile.store` transfers only the valid rectangle at the original logical offset. For example, an INT8 Right tile with a 16-column N tail is represented physically as `[K, 32]` with `valid_shape=[K, 16]`, producing an Acc with physical N=32 and valid N=16.
+On A2/A3, transposing an INT8 Mat tile into Right requires each N window to start on a 32-column boundary. The chooser enforces this on the step between windows. A whole 16-column tile at offset zero and a 16-column tail at offset 32 are both legal.
+
+Boundary sub-tiles (when `m`/`n` do not divide `M`/`N`) have logical extents `[min(m, M-mi), min(n, N-ni)]` — e.g. a 96×528 FP32 output with K=16 on Ascend910 (PYPTO planner) splits into two `96×256` stores and a `96×16` tail. For the canonical split-K rewrite, each operand's physical Mat shape is rounded up to the effective boxed-layout granularity while `valid_shape` retains the logical extent. This granularity is part of chooser capacity legality, including when a full logical tile such as INT8 N=80 boxes to physical N=96. `tile.matmul` / `tile.matmul_acc` propagate the same physical/valid distinction to the loop-carried Acc, and `tile.store` transfers only the valid rectangle at the original logical offset. For example, an INT8 Right tile with a 16-column N tail is represented physically as `[K, 32]` with `valid_shape=[K, 16]`, producing an Acc with physical N=32 and valid N=16.
 
 For a canonical split-K chain, the same grid encloses the **source** reduction rather than slicing its final Acc. In issue #2232, the logical INT32 `[16, 1152]` result occupies `32 × 1152 × 4 = 144 KiB` physically on Ascend910, so it is split along N. Each generated N tile runs all eight source K blocks and stores its result before the next N tile starts.
 
@@ -569,3 +571,28 @@ The pass emits `PerfHint` diagnostics rather than failing when it declines to re
 - [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) — upstream pass; produces the static-2D Mat-resident tile shapes this pass consumes
 - [`InferTileMemorySpace`](22-infer_tile_memory_space.md) — downstream pass; bridges Vec/Acc accumulators that this pass deliberately leaves alone
 - [`LowerPipelineLoops`](33-lower_pipeline_loops.md) — consumes the `ForKind::Pipeline` + `pipeline_stages=2` produced here
+
+## A2/A3 device sweep
+
+Use an Ascend 910B2 and the PYPTO memory planner. Record the checked-out revision, runtime and ISA pins, PTOAS version and loaded object hashes. Build this revision with its pinned dependencies and PTOAS 0.79. From the repository root, set up the sweep as follows:
+
+```bash
+SWEEP=tests/benchmarks/a2a3_autotile
+OUT="$PWD/build/a2a3-sweep"
+mkdir -p "$OUT"
+python "$SWEEP/sweep.py" manifest > "$OUT/contracts.tsv"
+python "$SWEEP/sweep.py" stock --contract 0 --out "$OUT/stock-0"
+```
+
+Build the stock artifacts for all chosen contracts first. Then apply the benchmark instrumentation with `git apply tests/benchmarks/a2a3_autotile/catalogue.patch` and rebuild. Run the following for each contract, substituting a selected index for INDEX:
+
+```bash
+python "$SWEEP/sweep.py" plan --contract 0 --out "$OUT/plan-0"
+python "$SWEEP/select_schedules.py" "$OUT/plan-0/chooser.txt"
+python "$SWEEP/sweep.py" force --contract 0 --index INDEX --out "$OUT/force-0-INDEX"
+```
+
+- Use six fitting shapes in M × N × K order: 32×32×32, 16×64×512, 256×128×256, 96×512×16, 192×400×16 and 128×128×128. Reserve 16×128×256, 64×512×64 and 96×528×16 for retrospective validation. Freeze the formula before examining them. At each shape test the dtype and layout combinations from the manifest. Three of the 95 primary contracts (INT8 IDs 59, 66 and 94) exceed accumulator capacity in the stock build. Record these as compile exclusions. The remaining 92 contracts have up to eight schedules each. Add 96×496×16 and 96×544×16 only if the aligned/tail comparison changes the preferred schedule beyond control noise or the model misses the transition.
+- Compare the automatic instrumented kernel with the stock code. Match physical schedule tuples across input layouts where legal and deduplicate identical device objects within each contract. Reuse archived paired measurements only when the contract, planner, schedule tuple, loaded code and protocol match. Count a refused schedule or an emitter fallback separately.
+- On an idle exclusive card, check each device-built artifact against the independent CPU reference. Create a two-column, tab-separated arm list with a label and artifact directory per line. Include `auto` and `repeat` pointing to the same directory. Run `python "$SWEEP/measure.py" arms.tsv "$OUT/0.jsonl" --device 0` with a fresh log per contract. Defaults are four counterbalanced blocks, ten warmups and ten timed dispatches. Quarantine panels with a paired median repeat/auto outside [0.94, 1.06]. Label differences overlapping parity or the control band unresolved. Confirm at most two changed choices with seed 4111 and 12 blocks.
+- Limit the first booking to four card-hours total, covering the primary shapes first. Report coverage, exclusions, pending contracts, paired timings and automatic regret relative to the fastest measured legal schedule for each contract. Timing includes the initial GM-to-Mat loads. The local schedule score starts with operands in Mat.

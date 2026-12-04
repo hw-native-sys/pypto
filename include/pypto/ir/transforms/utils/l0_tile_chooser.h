@@ -87,6 +87,10 @@ struct L0TileConfig {
   int align_n = 16;
   int align_k = 16;
 
+  // Alignment of successive RHS extraction origins along N. A single window
+  // starts at zero and a peeled tail inherits the aligned interior step.
+  int n_origin_alignment = 1;
+
   // Physical row alignment of one L0C accumulator allocation. This is
   // deliberately separate from align_m: align_m constrains legal cube work
   // shapes, while l0c_align_m accounts for rows that occupy SRAM outside the

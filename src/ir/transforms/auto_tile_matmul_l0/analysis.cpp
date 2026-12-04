@@ -298,6 +298,12 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.align_n = l0.fractal_alignment;
   cfg.align_k = l0.fractal_alignment;
   cfg.l0c_align_m = l0.GetL0cMAlignment(out_tile->dtype_);
+  if (rhs_tile->dtype_ == DataType::INT8 &&
+      tile_view_semantics::GetEffectiveTileView(*rhs_tile).slayout == TileLayout::row_major) {
+    // The Right tile has a column-major sublayout. A2/A3 TExtractToBCompact
+    // transposes this source in 32-column units, including for 16-column tails.
+    cfg.n_origin_alignment = l0.int8_transposed_rhs_n_alignment;
+  }
   // Extracts/moves materialize the implicit Left/Right layouts, even when
   // the input lives in Mat or Vec. Their packed K axes are dtype-dependent:
   // INT8 requires 32 elements, not the backend's generic 16-element grid.
@@ -485,8 +491,11 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   }
 
   const int64_t fixed_output_m = direct_store ? direct_store->full_m : 0;
-  if (cost_model.price_direct_store_edges && direct_store && lhs_tile->dtype_ == DataType::BF16 &&
-      rhs_tile->dtype_ == DataType::BF16 && out_tile->dtype_ == DataType::FP32) {
+  const auto input_dtype = lhs_tile->dtype_;
+  const bool has_fp32_drain =
+      out_tile->dtype_ == DataType::FP32 && rhs_tile->dtype_ == input_dtype &&
+      (input_dtype == DataType::BF16 || input_dtype == DataType::FP16 || input_dtype == DataType::FP32);
+  if (cost_model.price_direct_store_edges && direct_store && has_fp32_drain) {
     const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
     const auto rows = As<ConstInt>(output_valid_shape[0]);
     const auto cols = As<ConstInt>(output_valid_shape[1]);

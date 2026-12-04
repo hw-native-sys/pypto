@@ -199,7 +199,7 @@ K 调度生成保留重建的 MAD 属性，包括重映射到各规范输出 til
 
 对于从 FP32 累加器直接写入 NZ 全局内存的路径，AutoTile 使用目标平台的 NZ 写入带宽估计（A2/A3 的初始值为 122 B/周期）。其他目的地沿用目标平台的通用排出带宽（A2/A3 为 118 B/周期）。只有按字节计算的吞吐项发生变化。每行开销下限、指令发射开销以及与下一分块的重叠仍按上式计算。操作数流量从 Mat（L1）开始计费。如果不同的 GM 布局在 L0 循环前生成相同的 Mat 分块，则输入加载成本的变化对所有候选调度相同。
 
-对于 A2/A3 上直接写入 ND 或 NZ 全局内存、有效形状等于完整静态形状的 BF16 矩阵乘 FP32 输出，单累加器缓冲调度按实际写回窗口累加代价。每个边界窗口计一次指令开销，行代价和分形代价按该窗口的实际行数和列宽计算。双缓冲的重叠估算仍使用统一分块尺寸。
+在 A2/A3 上，当矩阵乘的两个输入同为 BF16、FP16 或 FP32，且 FP32 输出的有效形状等于完整静态形状并直接写入 ND 或 NZ 全局内存时，单累加器缓冲调度按实际写回窗口累加代价。每个边界窗口计一次指令开销，行代价和分形代价按该窗口的实际行数和列宽计算。双缓冲的重叠估算仍使用统一分块尺寸。
 
 搜索覆盖**设计空间（design space）** `P = (m, n, k, stationarity, dbC)`：
 
@@ -366,7 +366,9 @@ for ko, (c_iter,) in pl.pipeline(0, 512, 32, init_values=(c_t1_init,), stage=2):
 out_t1 = pl.store(c_t1, [256, 0], out_t0)  # 子块 store 到 out[256:512, 0:256]
 ```
 
-边界子块（当 `m`/`n` 不整除 `M`/`N`）的逻辑尺寸为 `[min(m, M-mi), min(n, N-ni)]` —— 例如 Ascend910 上的 256×256 FP32 matmul（chooser 选 `m = 192, n = 160`）会切成逻辑尺寸为 `192×160`、`192×96`、`64×160`、`64×96` 的四个子块。对于规范 split-K 改写，每个操作数的物理 Mat shape 会按其有效 boxed layout 粒度向上对齐，而 `valid_shape` 保留逻辑尺寸。该粒度属于 chooser 的容量合法性判断，包括逻辑整块 INT8 N=80 被补齐为物理 N=96 的情况。`tile.matmul` / `tile.matmul_acc` 将相同的物理/有效尺寸区别传播到循环携带的 Acc，`tile.store` 则仍在原逻辑偏移处只传输有效矩形。例如，N 尾块为 16 列的 INT8 Right tile 会以物理 `[K, 32]`、`valid_shape=[K, 16]` 表示，并产生物理 N=32、有效 N=16 的 Acc。
+在 A2/A3 上，将 INT8 Mat tile 转置并提取到 Right 时，每个 N 窗口的起始列必须按 32 对齐。chooser 对窗口间的步长施加此约束。起始列为 0 的完整 16 列 tile 和起始列为 32 的 16 列尾块均合法。
+
+边界子块（当 `m`/`n` 不整除 `M`/`N`）的逻辑尺寸为 `[min(m, M-mi), min(n, N-ni)]` —— 例如 在 Ascend910 上使用 PYPTO 规划器时，K=16、输出为 96×528 的 FP32 矩阵乘会生成两个 `96×256` 写回窗口和一个 `96×16` 尾块。对于规范 split-K 改写，每个操作数的物理 Mat shape 会按其有效 boxed layout 粒度向上对齐，而 `valid_shape` 保留逻辑尺寸。该粒度属于 chooser 的容量合法性判断，包括逻辑整块 INT8 N=80 被补齐为物理 N=96 的情况。`tile.matmul` / `tile.matmul_acc` 将相同的物理/有效尺寸区别传播到循环携带的 Acc，`tile.store` 则仍在原逻辑偏移处只传输有效矩形。例如，N 尾块为 16 列的 INT8 Right tile 会以物理 `[K, 32]`、`valid_shape=[K, 16]` 表示，并产生物理 N=32、有效 N=16 的 Acc。
 
 对于规范 split-K 链，同一输出网格包围的是完整的**源 K 归约**，而不是切片最终 Acc。Issue #2232 中，逻辑 INT32 `[16, 1152]` 结果在 Ascend910 上的物理占用为 `32 × 1152 × 4 = 144 KiB`，因此需要沿 N 切分。每个生成的 N 子块都会运行全部八个源 K block 并 store 结果，然后才开始下一个 N 子块。
 
@@ -530,3 +532,28 @@ L0/Mat 容量与 fractal 对齐都来自当前 `BackendHandler`。Pass 优先从
 - [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md) —— 上游 pass；产生本 pass 所需的静态 2D Mat-resident tile 形状
 - [`InferTileMemorySpace`](22-infer_tile_memory_space.md) —— 下游 pass；负责桥接本 pass 故意保留下来的 Vec/Acc 累加器
 - [`LowerPipelineLoops`](33-lower_pipeline_loops.md) —— 消费本 pass 产生的 `ForKind::Pipeline` + `pipeline_stages=2`
+
+## A2/A3 设备扫描
+
+在 Ascend 910B2 上使用 PYPTO 内存规划器。记录编译器版本、运行时和 ISA 版本、PTOAS 版本及实际加载的设备目标文件哈希。使用当前提交固定的依赖和 PTOAS 0.79 构建。从仓库根目录生成配置清单及基线：
+
+```bash
+SWEEP=tests/benchmarks/a2a3_autotile
+OUT="$PWD/build/a2a3-sweep"
+mkdir -p "$OUT"
+python "$SWEEP/sweep.py" manifest > "$OUT/contracts.tsv"
+python "$SWEEP/sweep.py" stock --contract 0 --out "$OUT/stock-0"
+```
+
+先为全部选定配置生成基线，然后运行 `git apply tests/benchmarks/a2a3_autotile/catalogue.patch` 并重新构建。对每个配置执行以下命令，将 INDEX 替换为选中的调度编号：
+
+```bash
+python "$SWEEP/sweep.py" plan --contract 0 --out "$OUT/plan-0"
+python "$SWEEP/select_schedules.py" "$OUT/plan-0/chooser.txt"
+python "$SWEEP/sweep.py" force --contract 0 --index INDEX --out "$OUT/force-0-INDEX"
+```
+
+- 按 M × N × K 顺序，拟合使用 32×32×32、16×64×512、256×128×256、96×512×16、192×400×16 和 128×128×128。冻结公式后，以 16×128×256、64×512×64 和 96×528×16 做回顾性验证。每个形状按清单测试数据类型和布局。95 个主配置中有 3 个 INT8 配置（编号 59、66、94）在基线构建中超过累加器容量，记为编译排除项。其余 92 个配置各测最多八种调度。仅当对齐与尾块的最优调度差异超过对照噪声，或模型未能预测变化时，增加 96×496×16 和 96×544×16。
+- 对比插桩版本与基线自动选择的内核。比较不同输入布局时使用相同的合法物理调度，并在每个配置内对相同目标文件去重。只复用配置、规划器、调度、加载代码及协议均匹配的既有配对数据。单列被拒绝或回退的调度。
+- 在独占空闲设备上用独立 CPU 参考结果验证设备产物。每行填写标签及产物目录，以制表符分隔。`auto` 和 `repeat` 指向同一目录。每个配置使用独立日志，运行 `python "$SWEEP/measure.py" arms.tsv "$OUT/0.jsonl" --device 0`。默认四个顺序均衡的区组，各十次预热和十次计时。若 repeat/auto 配对中位数超出 [0.94, 1.06]，隔离该组。与平局或对照噪声重叠的差异标为未定。最多复验两个变化的选择，使用种子 4111 和 12 个区组。
+- 首次预约总计最多四卡时，优先覆盖主形状。报告覆盖率、排除项、待测配置、配对计时及自动选择相对各配置中实测最快合法调度的差距。计时包含首次从 GM 到 Mat 的加载，局部调度成本从 Mat 起算。
