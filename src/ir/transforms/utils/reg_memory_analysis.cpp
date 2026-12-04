@@ -831,7 +831,7 @@ class InitializationChecker : public IRVisitor {
       auto definition = roots_.definitions.find(var.get());
       if (definition == roots_.definitions.end()) break;
       if (IsOp(As<Call>(definition->second), "tile.set_validshape")) return true;
-      var = AsVarLike(definition->second);
+      var = AsVarLike(op_predicates::GetBufferAliasSource(definition->second));
     }
     return false;
   }
@@ -879,6 +879,7 @@ class InitializationChecker : public IRVisitor {
     auto var = AsVarLike(value);
     if (!var) return {};
     if (SelectionRoot(value) || visited_values_.count(var.get())) return ReadRegion(value);
+    auto tile = As<TileType>(var->GetType());
     auto branch = roots_.branch_inputs.find(var.get());
     if (branch != roots_.branch_inputs.end()) {
       auto left = ReadBackedge(branch->second.first, budget);
@@ -886,6 +887,8 @@ class InitializationChecker : public IRVisitor {
       YieldRegion result;
       result.prefix = CommonPrefix(left, right);
       result.caller_managed = left.caller_managed && right.caller_managed;
+      result.tile = tile;
+      result.origin = TileByteOrigin(tile, /*logical=*/true);
       return result;
     }
     auto loop = roots_.loop_results.find(var.get());
@@ -896,19 +899,19 @@ class InitializationChecker : public IRVisitor {
       }
       if (trips == 0) return ReadBackedge(carry->initValue_, budget);
       auto exit = ReadBackedge(backedge, budget);
-      if (trips.value_or(0) > 0) return exit;
-      auto seed = ReadBackedge(carry->initValue_, budget);
-      return {nullptr,
-              std::nullopt,
-              CommonPrefix(seed, exit),
-              seed.caller_managed && exit.caller_managed,
-              nullptr,
-              {}};
+      if (!trips) {
+        auto seed = ReadBackedge(carry->initValue_, budget);
+        exit.prefix = CommonPrefix(seed, exit);
+        exit.caller_managed = seed.caller_managed && exit.caller_managed;
+      }
+      exit.root = nullptr;
+      exit.origin = TileByteOrigin(tile, /*logical=*/true);
+      exit.tile = tile;
+      return exit;
     }
     if (roots_.loop_carries.count(var.get())) return {};
     auto assigned = roots_.definitions.find(var.get());
     if (assigned == roots_.definitions.end()) return ReadRegion(value);
-    auto tile = As<TileType>(var->GetType());
     auto call = As<Call>(assigned->second);
     if (tile && IsOp(call, "reg.store")) return ReadBackedgeStore(call, tile, budget);
     if (AsVarLike(assigned->second)) return ReadBackedge(assigned->second, budget);
