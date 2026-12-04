@@ -563,8 +563,13 @@ In-process SHMEM kernels use the ordinary `@pl.jit` call interface after
 example, `tput_chip(x, src, dst)` passes only the declared arguments. The
 compiler records which tensor supplies each generated `CommContext`; the
 runtime checks the backing window, fills the context slots and retains its
-owner until asynchronous work or graph replay retires. Use Gloo for the default
-WORLD group because the NPU backend allocates symmetric memory across WORLD.
+owner until asynchronous work or graph replay retires. Use Gloo WORLD directly
+when available. For a vLLM Ascend worker with HCCL WORLD, supply its TP CPU
+group as `gloo_group=get_tp_group().cpu_group` to `acquire_gloo_shmem_window`.
+It must use Gloo and match WORLD membership and rank order. This gives
+NPUSHMEM the Gloo Store for its process-wide heap and preserves vLLM's HCCL
+WORLD. All members must create windows in the same order. The worker owns
+the window and launches PyPTO kernels against its views in the same process.
 
 Use `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` to warm
 the JIT artifact cache on the CPU. Use the same PTOAS, CANN and SHMEM
@@ -658,3 +663,199 @@ The standalone runner copies logits to CPU before greedy sampling; vLLM has its
 own scheduling, sampling and KV-cache implementation. Save raw samples and tokens,
 and validate saved logits with `tests/st/distributed/test_qwen3_tp_reference.py`
 on CPU before treating a timing as a successful model result.
+
+### Generate with vLLM Ascend
+
+The Qwen3 example provides `examples.models.qwen3_tp.vllm_ascend_worker.Qwen3PyPTOAscendWorker`
+for vLLM Ascend V1. vLLM schedules and returns requests through `LLM.generate()`.
+Each worker loads its BF16 shard, owns a PyPTO KV cache, and invokes PyPTO for the
+model forward and TP collectives. The worker retires device work before releasing
+its SHMEM mapping. This example supports greedy text generation with one active
+sequence, prompts of at most 32 tokens, and a 128-token context.
+
+Use vLLM 0.20.2 and vLLM Ascend 0.20.2rc1 with two Ascend devices. Prepare the
+Qwen3 HBG artifacts and TP2 weight shards on the CPU as described above. Give the
+two prepared directories to the worker under `additional_config["pypto_qwen3_tp"]`.
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model=checkpoint_dir,
+    worker_cls="examples.models.qwen3_tp.vllm_ascend_worker.Qwen3PyPTOAscendWorker",
+    additional_config={"pypto_qwen3_tp": {"artifacts": artifacts_dir, "weights": weights_dir}},
+    distributed_executor_backend="mp",
+    dtype="bfloat16",
+    tensor_parallel_size=2,
+    max_model_len=128,
+    max_num_seqs=1,
+    enforce_eager=False,
+    compilation_config={"mode": 0, "cudagraph_mode": "FULL"},
+    enable_prefix_caching=False,
+    enable_chunked_prefill=False,
+    async_scheduling=False,
+    block_size=128,
+)
+output = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=8))
+```
+
+With `--reference`, `tests/st/runtime/kernel/vllm_ascend_shmem_probe.py` checks
+two requests scheduled on the same worker pair, comparing every prefill and
+decode result against a saved standalone PyPTO reference on both ranks.
+
+Set `enforce_eager=True` for eager execution. With the configuration above,
+vLLM Ascend's `ACLGraphWrapper` captures the PyPTO device forward, including
+TP communication. Input updates and CPU sampling remain outside the graph.
+Weights, KV, inputs and SHMEM windows retain their addresses across requests.
+The worker caches a graph per `(position, token_count)` because these kernel
+scalars are fixed during capture; it reuses graphs for different input contents
+at the same position and length. Graphs and retained runtime submissions are
+released on worker shutdown. Only compilation mode `NONE` (0) with graph mode
+`FULL` is supported for capture; PyPTO artifacts are already compiled.
+
+For an end-to-end comparison, prepare a JSON list of prompt token-ID lists on
+CPU and run `vllm_ascend_shmem_probe.py` twice with the same model, artifacts,
+weights and `--prompts` file: once with `--mode eager --output eager.json`, then
+with `--mode capture --output capture.json`. Keep `--max-tokens` identical and
+compare the complete `requests` token-ID lists in the two JSON files. Include
+different prompts of the same length and repeated requests to exercise graph
+reuse. The probe checks each rank's graph count and replay count; `--reference`
+remains available for optional per-step logits diagnostics.
+
+Process exit must also allow framework finalization after the worker's model
+cleanup returns. Stock vLLM 0.20.2 waits only 5 seconds for EngineCore while its
+executor allows 4+4 seconds for workers; this can interrupt cleanup and leave
+Host RPC shared memory for Python's resource tracker. The local vLLM
+process-management fix (not included in stock 0.20.2) uses a 30-second worker
+grace period, a 5-second SIGTERM grace period, and a
+60-second default outer timeout. These are bounded deadlines, not mandatory
+delays: already-exited workers return immediately. Explicit outer timeouts retain
+their existing semantics and must cover the intended teardown budget. This fix
+belongs in vLLM; the PyPTO worker does not patch global process management.
+
+Fatal-error cleanup also needs explicit IPC ownership and signal handling. The
+creator unlinks its host RPC shared-memory name when its queue shuts down;
+existing reader mappings remain valid while they unwind. Worker cleanup always
+destroys distributed groups even if model teardown reports a retired submission
+error. EngineCore ignores repeated SIGTERM/SIGINT during its final cleanup so a
+client reacting to `ENGINE_CORE_DEAD` cannot interrupt worker joins. The parent
+retains its timeout and SIGKILL escalation. These changes are local vLLM fixes,
+not part of upstream vLLM 0.20.2.
+
+### DeepSeek full-network validation
+
+`examples/models/deepseek_v4_flash/vllm_ascend_worker.py` provides an experimental
+eight-rank worker for the 43-layer DeepSeek-V4-Flash W8A8 model. It owns compressed
+KV buffers and accepts one greedy sequence with exactly 128 prompt tokens and
+one token per decode step. Prepare weights, inputs, and prefill-with-LM-head and
+decode artifacts on CPU before running `tests/st/runtime/kernel/vllm_native_deepseek_probe.py`
+with `--backend pypto`. The worker uses the standard vLLM Ascend 0.20.2rc1 group
+coordinator to initialize WORLD and model-parallel groups with Gloo. It uses Gloo
+WORLD directly to bootstrap SHMEM, synchronize workers and
+broadcast the sampled token. Device kernels move model tensors through SHMEM.
+The validation worker rejects HCCL process group creation and device-time compilation.
+Both artifact metadata records must match the requested runtime before device setup in
+the runner. On shutdown, the worker fences the NPU before resetting graphs and closing
+the runtime. If the fence reports an error, it retries once and reports the error
+after successful cleanup. If the retry or graph reset fails, admission stops and the
+worker retains the graph and buffer owners until process exit. The probe's
+`--inject-shutdown-sync-error` flag exercises recovery on each rank after generation.
+
+The launcher disables `VLLM_ASCEND_APPLY_DSV4_PATCH` before importing vLLM for
+this backend: Ascend's native DeepSeek hybrid cache coordinator requires multiple
+vLLM cache groups, whereas this worker owns its cache and advertises no groups.
+It also disables native FlashComm1, whose sequence-parallel graph-size constraints
+do not describe the PyPTO model's parallel layout. Native baseline runs retain
+their native configuration. The experimental HBG prefill path uses explicit
+request geometry and device-side predicates for expert counts, avoiding Host
+reads of device-generated control data. Its CPU preparation specializes CP
+storage to the fixed 128-token request and bounds compact expert storage by the
+request's total routes. HBG retains the whole forward's intermediates, so its
+heap budget must not be inferred from TMR's live-buffer peak. CPU compilation
+and ABI checks alone do not establish HBG full-network correctness. The fixed
+128-input/16-output workload has passed eight-rank device validation for PROGRAM,
+KERNEL eager, and KERNEL ACL Graph with both HBG and TMR. Complete greedy token
+sequences match the native vLLM Ascend baseline. Eager and Capture also match on
+different-input and repeated-input requests; Capture reuses two graphs per rank
+(prefill and decode). These results cover the fixed single-sequence workload,
+not arbitrary prompt lengths or concurrent requests.
+
+The prefill compilation uses `deepseek_fullnet_compile_probe.py --phase prefill
+--execution kernel --fuse-head` and produces `kernel-<runtime>-prefill-head`.
+Combining the two stages in one entry avoids retaining a separate full-size
+runtime arena for LM head during ACL graph capture.
+
+For standalone persistent PROGRAM validation, `deepseek_fullnet_probe.py run`
+uses an 8-GiB HBG heap or TMR per-depth heaps of 2/2/4/2 GiB for this fixed
+workload. Override them with `--ring-heap-gib`; the result records the budget.
+These are workload-specific validation settings, not general runtime defaults.
+
+#### CPU preparation prerequisites and commands
+
+Use the PyPTO/PyPTO-Lib integration revisions together. The preparation helper
+also requires [pypto-serving](https://github.com/hw-native-sys/pypto-serving) at
+`9e16e45098cc324e9aa48f904906ca5fcc58b810`, which supplies the weight loader,
+W8A8 converter and `pypto-deepseek-v4-stacked-v3-nz` sidecar writer. This is an
+optional preparation dependency, not a PyPTO runtime dependency. The following
+uses its source checkout through `PYTHONPATH`; alternatively install that
+checkout with `python -m pip install -e ../pypto-serving --no-deps`. Use the same
+Python environment as PyPTO, with CPU-capable Torch and `safetensors` installed.
+
+Set the checkpoint paths and model source below to your local inputs. `PROMPT`
+is a JSON array of exactly 128 token IDs from the checkpoint's tokenizer.
+Conversion and packing run on CPU and require space for both the converted
+checkpoint and the stacked sidecar. Prepack refuses to overwrite an existing
+sidecar without `--force`. Rebuild it when the checkpoint or packing version
+changes; `prepare` checks both its format and source fingerprint.
+
+```bash
+# Run from the PyPTO checkout in its configured Python/compiler environment.
+git clone https://github.com/hw-native-sys/pypto-serving.git ../pypto-serving
+git -C ../pypto-serving checkout 9e16e45098cc324e9aa48f904906ca5fcc58b810
+export SERVING_SOURCE="$(realpath ../pypto-serving)"
+export PYTHONPATH="$SERVING_SOURCE:$PWD:$PWD/python:$PWD/runtime/python:$PWD/runtime:${PYTHONPATH:-}"
+python -c 'from pypto_serving.model.deepseek.weight_loader import DeepSeekV4WeightStore'
+
+export MODEL_SOURCE="$(realpath ../pypto-lib/models/deepseek_v4_flash_mtp)"
+export ORIGINAL_MODEL=/path/to/DeepSeek-V4-Flash
+export W8A8_MODEL=/path/to/DeepSeek-V4-Flash-W8A8
+export PROMPT=/path/to/prompt-128.json
+export PREPARED="$PWD/build/deepseek-prepared"
+export ARTIFACTS="$PWD/build/deepseek-artifacts"
+export SIDECAR="$PREPARED/stacked-v3-nz.safetensors"
+
+# Skip conversion only if W8A8_MODEL is already converted by this tool.
+python "$SERVING_SOURCE/scripts/convert_deepseek_v4_to_w8a8.py" \
+  --input-dir "$ORIGINAL_MODEL" --output-dir "$W8A8_MODEL"
+python -m pypto_serving.tools.prepack_deepseek_v4 "$W8A8_MODEL" \
+  --ranks 8 --output "$SIDECAR"
+for phase in prefill decode; do
+  python tests/st/runtime/kernel/deepseek_fullnet_probe.py prepare \
+    --phase "$phase" --model-source "$MODEL_SOURCE" --model "$W8A8_MODEL" \
+    --sidecar "$SIDECAR" --prompt "$PROMPT" --output "$PREPARED" || break
+done
+```
+
+Run prefill preparation successfully before decode: it writes `global.pt`,
+`global-metadata.json`, `prefill.pt` and `cache-zero.pt`; decode reuses these and
+writes `decode.pt` into the same directory. Do not proceed after a failed step.
+Compile the KERNEL pair and check its ABI entirely on CPU before allocating
+any devices:
+
+```bash
+source .claude/skills/testing/load-env.sh
+export DEEPSEEK_RUNTIME=hbg  # Or tmr; prepare a separate artifact pair for each.
+python tests/st/runtime/kernel/deepseek_fullnet_compile_probe.py \
+  --model-source "$MODEL_SOURCE" --output "$ARTIFACTS/kernel-$DEEPSEEK_RUNTIME-prefill-head" \
+  --phase prefill --runtime "$DEEPSEEK_RUNTIME" --execution kernel --fuse-head --jobs "$PYPTO_BUILD_JOBS"
+python tests/st/runtime/kernel/deepseek_fullnet_compile_probe.py \
+  --model-source "$MODEL_SOURCE" --output "$ARTIFACTS/kernel-$DEEPSEEK_RUNTIME-decode" \
+  --phase decode --runtime "$DEEPSEEK_RUNTIME" --execution kernel --jobs "$PYPTO_BUILD_JOBS"
+python tests/st/runtime/kernel/deepseek_fullnet_probe.py check-abi \
+  --sidecar "$SIDECAR" --output "$PREPARED" --artifacts "$ARTIFACTS" \
+  --runtime "$DEEPSEEK_RUNTIME" --abi-execution kernel
+```
+
+The ABI check establishes shape/binding compatibility only. Device numerical
+validation still uses the prepared inputs, matching artifact pair and native
+baseline described above.

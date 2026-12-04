@@ -997,5 +997,24 @@ def test_host_preserves_metadata_for_qualified_chip_writeback(op):
     assert extent.value == 64
 
 
+@pytest.mark.parametrize("use_workspace", [False, True])
+def test_static_workspace_branch_preserves_live_tensor_metadata(use_workspace):
+    @pl.jit.inline
+    def consume(y: pl.Tensor):
+        return pl.add(y, 1.0)
+
+    @pl.jit
+    def entry(workspace: pl.Tensor):
+        if use_workspace:
+            y = workspace
+        else:
+            y = pl.create_tensor([16, 16], dtype=pl.FP32)
+        return consume(y)
+
+    program = entry.specialize(torch.empty(1, 16))
+    callee = next(f for f in program.functions.values() if f.name == "consume")
+    assert [d.value for d in callee.params[0].type.shape] == [1 if use_workspace else 16, 16]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

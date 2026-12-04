@@ -447,7 +447,11 @@ runtime 完整编译测试 kernel，但不验证设备执行。执行用例被�
 每个 `pld.DistributedTensor` 参数使用 `ShmemWindow.as_torch_tensor()` 返回的连续视图。
 例如 `tput_chip(x, src, dst)` 只传声明中的参数。编译器记录每个生成的 `CommContext`
 对应的张量。运行时校验视图所属窗口，填充上下文槽，并保留窗口直到异步任务或图回放退役。
-默认 WORLD 组使用 Gloo，NPU 后端在 WORLD 内集合分配对称内存。
+已有 Gloo WORLD 时可直接使用。对于使用 HCCL WORLD 的 vLLM Ascend worker，可给 `acquire_gloo_shmem_window`
+传入 `gloo_group=get_tp_group().cpu_group`。该组必须使用 Gloo，且成员和 rank
+顺序与 WORLD 一致。NPUSHMEM 使用该组的 Store 引导进程内的共享堆，vLLM 的 HCCL
+WORLD 保持原样。各 rank 必须以相同顺序建窗。worker 在同一进程持有窗口并将视图传给
+PyPTO 内核。
 
 可用 `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` 在 CPU 上准备 JIT
 缓存。双 rank 设备运行使用同一套 PTOAS、CANN 和 SHMEM 环境及同一产物目录。图和模型基准也支持预构建产物，参数同样
@@ -519,3 +523,178 @@ capture 按 `(position, token_count)` 缓存图，固定张量地址和标量绑
 PyPTO 产物则提前准备。独立 runner 在贪心采样前将 logits 拷贝至 CPU；vLLM
 使用自己的调度、采样与 KV 缓存实现。保留原始样本及 token，并在 CPU 上运行
 `tests/st/distributed/test_qwen3_tp_reference.py` 验证 logits 后，再将计时视为有效模型结果。
+
+### 通过 vLLM Ascend 生成
+
+Qwen3 示例为 vLLM Ascend V1 提供
+`examples.models.qwen3_tp.vllm_ascend_worker.Qwen3PyPTOAscendWorker`。
+vLLM 通过 `LLM.generate()` 调度请求并返回结果。每个 worker 加载对应的 BF16
+权重分片，持有 PyPTO KV cache，并用 PyPTO 执行模型前向和 TP 集合通信。
+worker 在释放 SHMEM 映射前先回收设备任务。示例支持单活跃序列的贪心文本生成，
+提示词最多 32 个 token，上下文最多 128 个 token。
+
+在两张 Ascend 卡上使用 vLLM 0.20.2 和 vLLM Ascend 0.20.2rc1。按上一节先在
+CPU 上准备 Qwen3 HBG 产物和 TP2 权重分片，再通过
+`additional_config["pypto_qwen3_tp"]` 将两个准备目录传给 worker。
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model=checkpoint_dir,
+    worker_cls="examples.models.qwen3_tp.vllm_ascend_worker.Qwen3PyPTOAscendWorker",
+    additional_config={"pypto_qwen3_tp": {"artifacts": artifacts_dir, "weights": weights_dir}},
+    distributed_executor_backend="mp",
+    dtype="bfloat16",
+    tensor_parallel_size=2,
+    max_model_len=128,
+    max_num_seqs=1,
+    enforce_eager=False,
+    compilation_config={"mode": 0, "cudagraph_mode": "FULL"},
+    enable_prefix_caching=False,
+    enable_chunked_prefill=False,
+    async_scheduling=False,
+    block_size=128,
+)
+output = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=8))
+```
+
+指定 `--reference` 时，`tests/st/runtime/kernel/vllm_ascend_shmem_probe.py`
+验证同一对 worker 依次处理两个请求，并将两个 rank 的每次 prefill 和 decode
+输出与独立 PyPTO 参考逐步比较。
+
+设置 `enforce_eager=True` 可使用 Eager 执行。上述配置由 vLLM Ascend 的
+`ACLGraphWrapper` 捕获 PyPTO 设备前向，包括 TP 通信；输入更新和 CPU 采样留在
+图外。权重、KV、输入及 SHMEM 窗口在请求之间保持地址不变。由于 kernel 的位置和
+有效 token 数在录图时固定，worker 按 `(position, token_count)` 缓存图；相同位置
+和长度的新输入可复用图。worker 退出时先销毁图，再回收保留的运行时提交。
+Capture 仅支持编译模式 `NONE`（0）与图模式 `FULL`；PyPTO 产物已经预编译。
+
+进行端到端对照时，先在 CPU 上准备由多组 prompt token ID 列表组成的 JSON，
+再使用相同模型、产物、权重和 `--prompts` 文件运行两次
+`vllm_ascend_shmem_probe.py`：分别指定 `--mode eager --output eager.json` 和
+`--mode capture --output capture.json`，保持 `--max-tokens` 一致，比较两份 JSON
+的完整 `requests` token ID 列表。输入应包含同长度不同内容的 prompt 和重复请求，
+以覆盖图复用。探针检查每个 rank 的录图数量和回放次数；`--reference` 仍可用于
+可选的逐步 logits 定位。
+
+进程退出还必须给 worker 模型清理返回后的框架最终回收留出时间。原版 vLLM 0.20.2
+对 EngineCore 只等待 5 秒，内部 executor 却允许 worker 等待 4+4 秒，可能打断
+清理并使 Host RPC 共享内存依赖 Python resource tracker 兜底。本地 vLLM 进程管理
+修复（原版 0.20.2 不包含）
+采用 30 秒 worker 正常退出期限、5 秒 SIGTERM 退出期限和 60 秒默认外层期限。
+这些是等待上限，不是固定延时；worker 已退出时立即返回。显式外层超时保留原有
+语义，需要覆盖预期的完整退出预算。该修复属于 vLLM，PyPTO worker 不修改全局
+进程管理行为。
+
+异常退出还需要明确 IPC 所有权和信号处理顺序：Host RPC 队列关闭时，由创建者
+删除共享内存名称；已有 reader 映射在退出期间仍有效。即使模型清理报告已退休
+提交的错误，worker 也继续销毁分布式组。EngineCore 在最终清理期间忽略重复的
+SIGTERM/SIGINT，避免客户端收到 `ENGINE_CORE_DEAD` 后发出的信号打断 worker
+等待。父进程仍保留超时及 SIGKILL 兜底。这些属于本地 vLLM 修复，原版
+vLLM 0.20.2 不包含。
+
+### DeepSeek 整网验证
+
+`examples/models/deepseek_v4_flash/vllm_ascend_worker.py` 提供实验性的八 rank
+worker，用于 43 层 DeepSeek-V4-Flash W8A8 模型。它自行持有压缩 KV 缓冲区，
+支持单序列 greedy，要求 prompt 恰好为 128 token，每步 decode 为一个 token。
+先在 CPU 上准备权重、输入、包含 LM head 的 prefill 产物及 decode 产物，再运行
+`tests/st/runtime/kernel/vllm_native_deepseek_probe.py --backend pypto`。
+该 worker 复用 vLLM Ascend 0.20.2rc1 原有的建组逻辑，指定 Gloo 作为 WORLD
+和模型并行组的后端，直接使用 Gloo WORLD
+引导 SHMEM、同步各 worker 并广播采样得到的 token。设备内核通过 SHMEM 传输模型张量。
+验证 worker 会拒绝创建 HCCL 进程组，也会拒绝上卡过程中的编译。
+Runner 在初始化设备资源前检查 prefill 和 decode 两个产物的运行时是否都与请求一致。
+退出时先同步 NPU，再销毁图并关闭运行时。同步报错会重试一次，清理成功后仍向调用方
+报告原始错误。若重试或销毁图失败，worker 停止接受新任务，并将图和缓冲区保留到进程退出。
+验证脚本的 `--inject-shutdown-sync-error` 参数可在生成结束后逐 rank 验证同步错误恢复。
+
+该后端的启动入口在导入 vLLM 前关闭 `VLLM_ASCEND_APPLY_DSV4_PATCH`：
+Ascend 原生 DeepSeek 混合缓存管理器要求多个 vLLM 缓存组，而此 worker 自持
+缓存，对 vLLM 声明空缓存组。同时关闭原生 FlashComm1，其序列并行录图尺寸
+约束不适用于 PyPTO 模型的并行布局。原生基线保留原生配置。实验性 HBG prefill
+路径使用显式请求几何信息和专家计数的设备谓词，避免 Host 读取 Device 生成的
+控制数据。CPU 准备将 CP 存储特化到固定 128-token 请求，并按请求总路由数限制
+紧凑专家区容量。HBG 保留整个前向的中间张量，不能直接使用 TMR 活跃缓冲区峰值
+来确定堆预算。仅通过 CPU 编译和 ABI 检查不能证明 HBG 整网正确。目前固定
+128 输入、16 输出 token 的用例已通过八 rank 设备验证，覆盖 HBG/TMR 的 PROGRAM、
+KERNEL eager 和 KERNEL ACL Graph，完整 greedy token 序列与原生 vLLM Ascend
+一致。不同输入和重复输入的请求也通过 eager/Capture 对照；Capture 每个 rank
+复用两张图（prefill 和 decode）。该结果限于固定单序列用例，不代表任意 prompt
+长度或并发请求均已验证。
+
+Prefill 编译使用 `deepseek_fullnet_compile_probe.py --phase prefill
+--execution kernel --fuse-head`，生成 `kernel-<runtime>-prefill-head`。
+将两阶段合为一个入口，可避免 ACL Graph 录图时为 LM head 单独保留完整大小的
+运行时 arena。
+
+独立 persistent PROGRAM 验证中，`deepseek_fullnet_probe.py run` 为该固定用例
+设置 HBG 堆为 8 GiB，TMR 各深度堆为 2/2/4/2 GiB。可通过 `--ring-heap-gib`
+覆盖，结果文件记录实际预算。这些是该用例的验证配置，并非通用运行时默认值。
+
+#### CPU 准备依赖与命令
+
+PyPTO 与 PyPTO-Lib 应使用配套的集成版本。准备脚本另外依赖
+[pypto-serving](https://github.com/hw-native-sys/pypto-serving) 的
+`9e16e45098cc324e9aa48f904906ca5fcc58b810`，其中提供权重加载器、W8A8 转换器
+及 `pypto-deepseek-v4-stacked-v3-nz` sidecar 写入器。这是可选的准备依赖，
+不是 PyPTO 运行时依赖。以下通过 `PYTHONPATH` 使用源码；也可执行
+`python -m pip install -e ../pypto-serving --no-deps` 安装该 checkout。
+使用 PyPTO 的同一 Python 环境，并安装支持 CPU 的 Torch 和 `safetensors`。
+
+将下列路径替换为本地 checkpoint 和模型源码。`PROMPT` 是包含恰好 128 个
+整数 token ID 的 JSON 数组，由该 checkpoint 的 tokenizer 生成。
+转换与打包均在 CPU 执行，需要容纳转换后 checkpoint 和 stacked sidecar 的
+磁盘空间。Prepack 默认拒绝覆盖已有文件，覆盖需显式传入 `--force`。
+checkpoint 或打包版本变化后应重新生成；`prepare` 检查格式及来源指纹。
+
+```bash
+# Run from the PyPTO checkout in its configured Python/compiler environment.
+git clone https://github.com/hw-native-sys/pypto-serving.git ../pypto-serving
+git -C ../pypto-serving checkout 9e16e45098cc324e9aa48f904906ca5fcc58b810
+export SERVING_SOURCE="$(realpath ../pypto-serving)"
+export PYTHONPATH="$SERVING_SOURCE:$PWD:$PWD/python:$PWD/runtime/python:$PWD/runtime:${PYTHONPATH:-}"
+python -c 'from pypto_serving.model.deepseek.weight_loader import DeepSeekV4WeightStore'
+
+export MODEL_SOURCE="$(realpath ../pypto-lib/models/deepseek_v4_flash_mtp)"
+export ORIGINAL_MODEL=/path/to/DeepSeek-V4-Flash
+export W8A8_MODEL=/path/to/DeepSeek-V4-Flash-W8A8
+export PROMPT=/path/to/prompt-128.json
+export PREPARED="$PWD/build/deepseek-prepared"
+export ARTIFACTS="$PWD/build/deepseek-artifacts"
+export SIDECAR="$PREPARED/stacked-v3-nz.safetensors"
+
+# Skip conversion only if W8A8_MODEL is already converted by this tool.
+python "$SERVING_SOURCE/scripts/convert_deepseek_v4_to_w8a8.py" \
+  --input-dir "$ORIGINAL_MODEL" --output-dir "$W8A8_MODEL"
+python -m pypto_serving.tools.prepack_deepseek_v4 "$W8A8_MODEL" \
+  --ranks 8 --output "$SIDECAR"
+for phase in prefill decode; do
+  python tests/st/runtime/kernel/deepseek_fullnet_probe.py prepare \
+    --phase "$phase" --model-source "$MODEL_SOURCE" --model "$W8A8_MODEL" \
+    --sidecar "$SIDECAR" --prompt "$PROMPT" --output "$PREPARED" || break
+done
+```
+
+必须先成功准备 prefill，再准备 decode：前者生成 `global.pt`、
+`global-metadata.json`、`prefill.pt` 和 `cache-zero.pt`；后者复用这些文件，
+在同一目录写入 `decode.pt`。任何步骤失败后均不应继续。分配设备前，
+在 CPU 完成 KERNEL 产物对的编译和 ABI 检查：
+
+```bash
+source .claude/skills/testing/load-env.sh
+export DEEPSEEK_RUNTIME=hbg  # Or tmr; prepare a separate artifact pair for each.
+python tests/st/runtime/kernel/deepseek_fullnet_compile_probe.py \
+  --model-source "$MODEL_SOURCE" --output "$ARTIFACTS/kernel-$DEEPSEEK_RUNTIME-prefill-head" \
+  --phase prefill --runtime "$DEEPSEEK_RUNTIME" --execution kernel --fuse-head --jobs "$PYPTO_BUILD_JOBS"
+python tests/st/runtime/kernel/deepseek_fullnet_compile_probe.py \
+  --model-source "$MODEL_SOURCE" --output "$ARTIFACTS/kernel-$DEEPSEEK_RUNTIME-decode" \
+  --phase decode --runtime "$DEEPSEEK_RUNTIME" --execution kernel --jobs "$PYPTO_BUILD_JOBS"
+python tests/st/runtime/kernel/deepseek_fullnet_probe.py check-abi \
+  --sidecar "$SIDECAR" --output "$PREPARED" --artifacts "$ARTIFACTS" \
+  --runtime "$DEEPSEEK_RUNTIME" --abi-execution kernel
+```
+
+ABI 检查仅证明形状与绑定兼容。设备数值验证仍需使用上述准备输入、
+对应产物对及原生基线。
