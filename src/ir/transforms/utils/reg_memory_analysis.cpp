@@ -318,6 +318,7 @@ class InitializationChecker : public IRVisitor {
         VisitControlFlowBody(body);
         auto exits = ReadYields(stmt, body);
         MergeYields(stmt, exits, exits);
+        MergeTupleSelections(stmt, body, body);
       }
       return;
     }
@@ -361,6 +362,7 @@ class InitializationChecker : public IRVisitor {
       Undo(checkpoint);
       for (const auto& change : common) Add(change.root, change.begin, change.end);
       MergeYields(stmt, then_exits, else_exits);
+      MergeTupleSelections(stmt, stmt->then_body_, stmt->else_body_);
     }
   }
   void VisitStmt_(const ForStmtPtr& stmt) override {
@@ -451,6 +453,32 @@ class InitializationChecker : public IRVisitor {
     for (size_t i = 0; i < carries.size(); ++i) {
       BindSelectionAlias(carries[i], carries[i]->initValue_);
       if (i < results.size()) BindSelectionAlias(results[i], carries[i]);
+    }
+  }
+
+  void MergeTupleSelections(const IfStmtPtr& stmt, const ControlFlowBodyPtr& then_body,
+                            const ControlFlowBodyPtr& else_body) {
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto& result = stmt->return_vars_[i];
+      if (!As<TupleType>(result->GetType())) continue;
+      auto then_var = AsVarLike(then_body->yield_values_[i]);
+      auto else_var = AsVarLike(else_body->yield_values_[i]);
+      auto then_fields = tuple_selection_roots_.find(then_var.get());
+      auto else_fields = tuple_selection_roots_.find(else_var.get());
+      if (then_fields == tuple_selection_roots_.end() || else_fields == tuple_selection_roots_.end()) {
+        continue;
+      }
+      const auto& left = *then_fields->second;
+      const auto& right = *else_fields->second;
+      if (left.size() != right.size()) continue;
+      // The join retains a field's identity when both incoming tuples select
+      // the same storage. Each field is independent of the other results.
+      std::vector<const Var*> common(left.size());
+      for (size_t field = 0; field < common.size(); ++field) {
+        if (left[field] == right[field]) common[field] = left[field];
+      }
+      tuple_selection_roots_[result.get()] =
+          std::make_shared<const std::vector<const Var*>>(std::move(common));
     }
   }
 
