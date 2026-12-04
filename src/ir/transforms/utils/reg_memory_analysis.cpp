@@ -501,9 +501,10 @@ class InitializationChecker : public IRVisitor {
   void PublishLoopExits(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
                         const std::vector<std::optional<int64_t>>& exits, bool nonempty) {
     for (size_t i = 0; i < results.size(); ++i) {
-      if (!exits[i]) continue;
+      const auto exit = exits[i];
+      if (!exit.has_value()) continue;
       // After rollback, the seed represents the zero-trip path.
-      auto prefix = nonempty ? *exits[i] : std::min(*exits[i], ReadRegion(carries[i]->initValue_).prefix);
+      auto prefix = nonempty ? *exit : std::min(*exit, ReadRegion(carries[i]->initValue_).prefix);
       RecordSelection(results[i], prefix);
     }
   }
