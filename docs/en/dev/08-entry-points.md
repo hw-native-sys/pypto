@@ -199,7 +199,7 @@ Its fields split three ways, and each way is a type:
 
 | Read by | Type | Fields |
 | ------- | ---- | ------ |
-| `ir.compile` | `CompileOptions` | `backend_type`, `execution_mode` (legacy `platform`), `strategy`, `dump_passes`, `dump_ptoas_passes`, `profiling` (`compile_profiling`), `diagnostic_phase`, `disabled_diagnostics`, `analyze_auto_scopes_for_deps`, `output_dir` (`save_kernels_dir`), `memory_planner`, `distributed_config`, `allow_reg_spill` |
+| `ir.compile` | `CompileOptions` | `backend_type`, `execution_mode` (legacy `platform`), `strategy`, `dump_passes`, `dump_ptoas_passes`, `profiling` (`compile_profiling`), `diagnostic_phase`, `disabled_diagnostics`, `analyze_auto_scopes_for_deps`, `output_dir` (`save_kernels_dir`), `memory_planner`, `sync_strategy`, `distributed_config`, `allow_reg_spill` |
 | Dispatch | `RunOptions` | `platform`, `device_id`, `aicpu_thread_num`, the `ring_*` overrides ([Ring sizing](05-runtime-ring-sizing.md)), and a nested `DfxOptions` |
 | A dispatch's diagnostics | `DfxOptions` | `enable_chip_swimlane`, `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, `enable_scope_stats` ([DFX](03-runtime-dfx.md)) |
 | The system-test harness only | — | `rtol`, `atol`, `golden_data_dir`, `save_kernels`, `codegen_only` |
@@ -294,6 +294,46 @@ Moving those five out to the harness is the step this does not take: they reach
 `compile_kwargs()` like every other caller, so a knob added to one is not
 silently missing from the other. `lower()` still has its own narrower mapping —
 it stops before codegen and targets the pass pipeline, not `ir.compile`.
+
+## Automatic synchronization with `sync_strategy`
+
+`passes.AutoSyncStrategy.EVENT` is the default on all targets and preserves
+`--enable-insert-sync`. `BUFID` selects PTOAS Buffer-ID analysis, allocation
+and insertion through `--enable-bufid_sync`, replacing the event flag. It is
+available on `BackendType.Ascend950` (A5). A2/A3 requests fail before lowering.
+
+```python
+from pypto import ir, passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode
+
+with passes.PassContext([], sync_strategy=passes.AutoSyncStrategy.BUFID):
+    compiled = ir.compile(program, backend_type=BackendType.Ascend950,
+                          execution_mode=ExecutionMode.ONBOARD)
+```
+
+Without an active context, `ir.compile(..., sync_strategy=...)`,
+`CompileOptions(sync_strategy=...)` and `RunConfig(sync_strategy=...)` also
+accept the enum. An explicit compile option alongside an active `PassContext`
+raises an error. Set the policy on the active context when dumping or profiling.
+All three memory planners accept either policy on A5. The JIT cache includes the effective policy, including context selection.
+
+Every compiled `ptoas/<unit>.pto` has a sibling `<unit>.json` recording
+`sync_strategy` (`event` or `bufid`) and `ptoas_flags` (requested flags including
+level and target, without dump paths). Debug replay restores these flags for
+root and per-rank units. For mixed kernels, `ptoas_buffer_id_sync=True` on
+both peers selects BUFID for their compilation unit, including under EVENT.
+On replay, legacy PTO files with the `// pypto.ptoas_buffer_id_sync` marker
+retain BUFID. Unmarked legacy PTO files use EVENT. Keep each sidecar alongside
+its PTO file. Recompile to change the policy or allocation level.
+
+Under BUFID, a function with hand-written `get_buf` or `rls_buf` operations
+owns all its local dependencies. If every function in a compilation unit owns
+its IDs, PyPTO omits automatic insertion. For a mixed unit, PTOAS v0.79 skips
+functions containing a static manual token and allocates IDs for their automatic
+siblings. If a manual function in that unit uses only dynamic IDs, v0.79 can
+allocate a conflicting ID. PyPTO diagnoses this combination at compile and replay.
+The reproducer is in [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804).
 
 ## Which way the layers point
 
