@@ -17,8 +17,8 @@
 namespace pypto::backend {
 
 struct AscendMxSpec {
-  /// Ratio between the operand address and its associated scale address.
-  int64_t scale_addr_ratio = 16;
+  /// Right shift from an L0 payload byte address to its MX scale bank address.
+  int64_t scale_addr_shift = 4;
 };
 
 [[nodiscard]] const AscendMxSpec& GetAscend950MxSpec();

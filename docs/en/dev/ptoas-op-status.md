@@ -293,7 +293,6 @@ output elements outside the valid rectangle.
 | pto.tgetval | .GetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.read` |
 | pto.tsetval | .SetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.write` |
 | **MX Quantization (6)** |  |  |  |  |  |  |  |  |
-| pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen; Mat→scale `tmov` emitted in source order, PTOAS `PTOA5NormalizeTMovPass` reorders bind-before-fill; see [operators MX constraints](ir/05-operators.md#mx--ascend950-ptoas-constraints) |
 | pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 support packed per-column controls and Partial/Final store phases. A5 also supports ND/DN Mat output. |
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |

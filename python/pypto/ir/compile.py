@@ -28,6 +28,7 @@ from pypto._target import (
     runtime_implementation_name,
 )
 from pypto.backend import BackendType
+from pypto.backend._ptoas_fp4 import uses_mx_cube
 from pypto.backend.pto_backend import PartialCodegenError, generate, multi_chip_orch_names
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import backend as _backend_core
@@ -285,6 +286,11 @@ def _run_pass_pipeline(  # noqa: PLR0913
         # Software pipelining currently lowers Tile IR; leave the default Buffer
         # IR selection enabled for compilations that do not request this opt-in.
         buffer_ir = not software_pipeline
+    if mplan == _passes.MemoryPlanner.PTOAS and uses_mx_cube(program):
+        # The A5 Cube derives scale addresses from physical payload byte addresses.
+        # Select the level3 recipe before MemoryReuse and AllocateMemoryAddr.
+        mplan = _passes.MemoryPlanner.PYPTO
+        logger.info("Using the PyPTO memory planner for MX Cube scale addresses")
     ctx = _passes.PassContext(
         instruments, vlevel, dphase, disabled, mplan, dbc_flag, rt, buffer_ir, software_pipeline
     )
@@ -425,9 +431,10 @@ def compile(  # noqa: PLR0913
             ``MemoryPlanner.PTOAS`` skips the opportunistic lifetime reuse
             (MemoryReuse) and address assignment (AllocateMemoryAddr), emits no
             ``pto.alloc_tile addr``, and lets the ptoas PlanMemory pass do both at
-            ``--pto-level=level2``. MaterializeSemanticAliases still runs, so
-            semantics-required aliasing (loop-carried accumulators, in-place ops)
-            is preserved as a shared ``tile_buf`` handle that ptoas keeps as one
+            ``--pto-level=level2``. Programs with MX Cube consumers use the PyPTO
+            planner so their scale addresses follow the payload addresses.
+            MaterializeSemanticAliases preserves required aliasing (loop-carried accumulators, in-place ops)
+            as a shared ``tile_buf`` handle that ptoas keeps as one
             buffer.
         enable_pypto_l0c_double_buffer: Legacy compatibility flag. ``None``
             inherits the stored setting from an outer ``PassContext`` (else

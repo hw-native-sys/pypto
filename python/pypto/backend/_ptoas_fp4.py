@@ -22,9 +22,12 @@ from pypto.pypto_core import DataType, ir
 from ._ptoas_config import get_ptoas_timeout
 from ._ptoas_locate import PTOAS_MIN_VERSION, check_ptoas_version, find_ptoas_binary
 
-_MX_OPS = frozenset(
+_MX_CUBE_OPS = frozenset(
     ir.get_op(name).name
     for name in (
+        "tensor.matmul_mx",
+        "tile.bind_scale_addr",
+        "tile.tget_scale_addr",
         "tile.matmul_mx",
         "tile.matmul_mx_acc",
         "tile.matmul_mx_bias",
@@ -39,7 +42,7 @@ _verified_binaries: set[tuple[str, int, int]] = set()
 
 # Cube tile operands describe logical [32,128] @ [128,64], while PyPTO
 # keeps carrier dimensions internally. Older assemblers doubled those logical
-# dimensions in EmitC. Probe both formats, scale binding, and all MX instructions.
+# dimensions in EmitC. Probe both formats and the scale geometry of all three MX matmul instructions.
 _PROBE = (
     "!A = !pto.tile_buf<loc=left, dtype=!pto.f4E2M1x2, rows=32, cols=128, "
     "v_row=32, v_col=128, blayout=col_major, slayout=row_major, fractal=512, pad=0>\n"
@@ -59,8 +62,6 @@ _PROBE = (
     "    %as = pto.alloc_tile : !AS\n"
     "    %bs = pto.alloc_tile : !BS\n"
     "    %c = pto.alloc_tile : !C\n"
-    "    pto.tget_scale_addr ins(%a : !A) outs(%as : !AS)\n"
-    "    pto.tget_scale_addr ins(%b : !B) outs(%bs : !BS)\n"
     "    pto.tmatmul.mx ins(%a, %as, %b, %bs : !A, !AS, !B, !BS) outs(%c : !C)\n"
     "    pto.tmatmul.mx.acc ins(%c, %a, %as, %b, %bs : !C, !A, !AS, !B, !BS) outs(%c : !C)\n"
     "    pto.tmatmul.mx.bias ins(%a, %as, %b, %bs, %bias : !A, !AS, !B, !BS, !Bias) outs(%c : !C)\n"
@@ -68,24 +69,37 @@ _PROBE = (
 )
 
 
-def uses_native_fp4_mx(program: ir.Program) -> bool:
-    """Find MX Cube operators whose inputs use native packed FP4."""
+def uses_mx_cube(program: ir.Program, *, packed_fp4_only: bool = False) -> bool:
+    """Find MX Cube consumers before or after tensor-to-tile lowering."""
+
+    pending: list[ir.Call] = []
 
     class Finder(ir.IRVisitor):
         found = False
 
         def visit_call(self, op: ir.Call) -> None:
             ir_op = getattr(op, "op", None)
-            if isinstance(ir_op, ir.Op) and ir_op.name in _MX_OPS:
-                self.found |= any(
+            if isinstance(ir_op, ir.Op) and ir_op.name in _MX_CUBE_OPS:
+                self.found |= not packed_fp4_only or any(
                     isinstance(arg.type, ir.TileType) and arg.type.dtype in _PACKED_DTYPES for arg in op.args
                 )
-            super().visit_call(op)
+            if not self.found:
+                pending.append(op)
 
     finder = Finder()
     for func in program.functions.values():
         finder.visit_stmt(func.body)
-    return finder.found
+        # Expand each call outside its Python visitor callback so the native
+        # dispatcher invokes the override again for nested calls, e.g. store(matmul_mx(...)).
+        while pending and not finder.found:
+            ir.IRVisitor.visit_call(finder, pending.pop())
+        if finder.found:
+            return True
+    return False
+
+
+def uses_native_fp4_mx(program: ir.Program) -> bool:
+    return uses_mx_cube(program, packed_fp4_only=True)
 
 
 def check_native_fp4_mx_support() -> None:

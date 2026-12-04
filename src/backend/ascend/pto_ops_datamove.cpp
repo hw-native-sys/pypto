@@ -1012,31 +1012,6 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op, codegen::Codeg
   return "";
 }
 
-static std::string EmitScaleAddressBinding(codegen::PTOCodegen& codegen, const ir::ExprPtr& payload) {
-  const auto src = codegen.GetExprAsCode(payload);
-  const auto src_type = codegen.GetExprTypeAnnotation(payload);
-  codegen.Emit("pto.tget_scale_addr ins(" + src + " : " + src_type + ") outs(" +
-               codegen.GetCurrentResultTarget() + " : " + codegen.GetCurrentResultTileBufTypeString() + ")");
-  return "";
-}
-
-// Helper for compiler-generated tile.tget_scale_addr (DPS, A5):
-//   pto.tget_scale_addr ins(%src : src_ty) outs(%dst_scale : dst_ty)
-//
-// IR surface: (dst_scale, src) with set_output_reuses_input(0). ISA / PTOAS take
-// only src in ins(); dst is the outs() scale tile (address = src_addr >> SHIFT).
-static std::string MakeTGetScaleAddrCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
-  auto& codegen = AsPto(codegen_base);
-  INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
-      << op->op_->name_ << " requires 2 arguments (dst_scale, src), but got " << op->args_.size();
-
-  const auto dst = codegen.GetCurrentResultTarget();
-  INTERNAL_CHECK_SPAN(!dst.empty() && dst == codegen.GetExprAsCode(op->args_[0]), op->span_)
-      << "tile.tget_scale_addr result must alias its dst_scale input";
-  if (codegen.HasEarlyMxScaleExtractBinding(op->args_[0], op->args_[1])) return "";
-  return EmitScaleAddressBinding(codegen, op->args_[1]);
-}
-
 // Helper for tile.scatter (TSCATTER index form, DPS):
 //   pto.tscatter ins(%src, %indexes : src_ty, idx_ty) outs(%dst : dst_ty)
 //
@@ -1537,12 +1512,11 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.gather_compare", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeGatherCompareCodegenPTO(op, codegen);
   });
-  reg("tile.bind_scale_addr", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return EmitScaleAddressBinding(AsPto(codegen), op->args_[0]);
-  });
-  reg("tile.tget_scale_addr", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTGetScaleAddrCodegenPTO(op, codegen);
-  });
+  // Both IR bindings describe the payload/scale pairing consumed by alloc_tile.
+  // The in-place result of tile.tget_scale_addr already aliases its scale operand.
+  for (const auto* name : {"tile.bind_scale_addr", "tile.tget_scale_addr"}) {
+    reg(name, [](const ir::CallPtr&, codegen::CodegenBase&) -> std::string { return {}; });
+  }
   // tile.scatter (TSCATTER index form, DPS): 3-input op (dst, src, indexes).
   reg("tile.scatter", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeScatterCodegenPTO(op, codegen);
@@ -2183,7 +2157,6 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
       codegen.RegisterTileBufType(result_target, result_type, codegen.GetCurrentResultTileType());
     }
 
-    codegen.EmitMxScaleExtractBinding(result_target, result_type, op->span_);
     const auto scale = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
     const bool relu = op->GetKwarg<bool>("pre_relu", false);
     const auto result_tile = codegen.GetCurrentResultTileType();
