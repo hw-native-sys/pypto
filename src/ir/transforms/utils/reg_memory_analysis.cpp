@@ -17,7 +17,9 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,46 @@ namespace {
 // Half-open [begin, end) byte intervals relative to one MemRef base. Add()
 // coalesces adjacent intervals as well as overlaps, so each range is maximal.
 using Intervals = std::map<int64_t, int64_t>;
+
+// Identify a dense rectangular proof by allocation, origin, row pitch and
+// initialized bytes per row. The map value is the number of initialized rows.
+using Rectangle = std::tuple<const Var*, int64_t, int64_t, int64_t>;
+
+std::optional<Rectangle> GetRectangle(const TileTypePtr& tile) {
+  if (!tile->memref_ || !tile->tile_view_ || tile->shape_.size() != 2) return std::nullopt;
+  const auto& view = *tile->tile_view_;
+  if (view.valid_shape.size() != 2 || view.blayout != TileLayout::row_major ||
+      view.slayout != TileLayout::none_box || view.compact != CompactMode::null) {
+    return std::nullopt;
+  }
+  auto cols = As<ConstInt>(tile->shape_[1]);
+  auto valid_cols = As<ConstInt>(view.valid_shape[1]);
+  const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+  const auto& memref = *tile->memref_;
+  auto offset = As<ConstInt>(memref->byte_offset_);
+  if (!cols || !valid_cols || valid_cols->value_ <= 0 || valid_cols->value_ >= cols->value_ || bytes <= 0 ||
+      cols->value_ > std::numeric_limits<int64_t>::max() / bytes || !offset || offset->value_ < 0) {
+    return std::nullopt;
+  }
+  if (!view.stride.empty()) {
+    if (view.stride.size() != 2) return std::nullopt;
+    auto row_stride = As<ConstInt>(view.stride[0]);
+    auto col_stride = As<ConstInt>(view.stride[1]);
+    if (!row_stride || !col_stride || row_stride->value_ != cols->value_ || col_stride->value_ != 1) {
+      return std::nullopt;
+    }
+  }
+  int64_t origin = offset->value_;
+  if (view.start_offset) {
+    auto start = As<ConstInt>(view.start_offset);
+    if (!start || start->value_ < 0 ||
+        start->value_ > (std::numeric_limits<int64_t>::max() - origin) / bytes) {
+      return std::nullopt;
+    }
+    origin += start->value_ * bytes;
+  }
+  return Rectangle{memref->base_.get(), origin, cols->value_ * bytes, valid_cols->value_ * bytes};
+}
 
 // Restrict state tracking to allocations touched by Reg memory operations.
 // Views and store-result versions meet at their shared MemRef base identity.
@@ -134,28 +176,18 @@ class InitializationChecker : public IRVisitor {
     const auto* root = memref->base_.get();
     Add(root, begin, begin + count * bytes);
 
-    // A dense row-major tile with a partial column extent initializes the
-    // same prefix of each valid row. Keep the padding between rows uncredited.
-    // Bound interval insertions independently of the tile's logical size.
-    if (!tile->tile_view_ || tile->shape_.size() != 2 || valid_shape.empty()) return;
-    const auto& view = *tile->tile_view_;
-    if (view.blayout != TileLayout::row_major || view.slayout != TileLayout::none_box ||
-        view.compact != CompactMode::null) {
-      return;
-    }
-    const auto cols = As<ConstInt>(tile->shape_[1])->value_;
-    if (count >= cols) return;
-    if (!view.stride.empty()) {
-      if (view.stride.size() != 2) return;
-      const auto row_stride = As<ConstInt>(view.stride[0]);
-      const auto col_stride = As<ConstInt>(view.stride[1]);
-      if (!row_stride || !col_stride || row_stride->value_ != cols || col_stride->value_ != 1) return;
-    }
-    const auto rows = std::min(As<ConstInt>(valid_shape[0])->value_, kMaxTrackedRegStrideBlocks);
-    const auto available_elements = (std::numeric_limits<int64_t>::max() - begin) / bytes;
-    for (int64_t row = 1; row < rows && row <= (available_elements - count) / cols; ++row) {
-      const int64_t row_begin = begin + row * cols * bytes;
-      Add(root, row_begin, row_begin + count * bytes);
+    // Preserve the entire rectangle without expanding its row count. Keep
+    // bounded interval proofs for combining writes and differently shaped aliases.
+    auto rectangle = GetRectangle(tile);
+    if (!rectangle) return;
+    const auto [base, origin, pitch, width] = *rectangle;
+    const auto valid_rows = As<ConstInt>(valid_shape[0])->value_;
+    const auto rows =
+        1 + std::min(valid_rows - 1, (std::numeric_limits<int64_t>::max() - origin - width) / pitch);
+    AddRectangle(*rectangle, rows);
+    for (int64_t row = 1; row < std::min(rows, kMaxTrackedRegStrideBlocks); ++row) {
+      const int64_t row_begin = origin + row * pitch;
+      Add(base, row_begin, row_begin + width);
     }
   }
 
@@ -222,7 +254,7 @@ class InitializationChecker : public IRVisitor {
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
       const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(Contains(effect.root.get(), begin, end, stride), call->span_)
+        CHECK_SPAN(Contains(effect.root.get(), tile, begin, end, stride), call->span_)
             << "reg.load reads an uninitialized interval";
       } else {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -265,11 +297,13 @@ class InitializationChecker : public IRVisitor {
       return;
     }
     const auto checkpoint = journal_.size();
+    const auto rectangle_checkpoint = rectangle_journal_.size();
     VisitControlFlowBody(stmt->then_body_);
     // Snapshot only final intervals changed by this arm, not the entire state.
     // Merged-away insertions need no entry: their surviving interval covers
     // them. Incoming facts already survive Undo without being intersected.
     std::map<const Var*, Intervals> then_changes;
+    std::map<Rectangle, int64_t> then_rectangles;
     if (stmt->HasElse()) {
       for (size_t i = checkpoint; i < journal_.size(); ++i) {
         const auto& change = journal_[i];
@@ -278,8 +312,12 @@ class InitializationChecker : public IRVisitor {
         auto it = state.find(change.begin);
         if (it != state.end()) then_changes[change.root].emplace(*it);
       }
+      for (size_t i = rectangle_checkpoint; i < rectangle_journal_.size(); ++i) {
+        const auto& rectangle = rectangle_journal_[i].first;
+        then_rectangles.emplace(rectangle, rectangles_.at(rectangle));
+      }
     }
-    Undo(checkpoint);
+    Undo(checkpoint, rectangle_checkpoint);
     if (stmt->HasElse()) {
       VisitControlFlowBody(stmt->else_body_);
       // Ordered disjoint intervals allow a linear overlap walk per changed
@@ -299,7 +337,12 @@ class InitializationChecker : public IRVisitor {
           }
         }
       }
-      Undo(checkpoint);
+      for (auto& [rectangle, rows] : then_rectangles) {
+        auto other = rectangles_.find(rectangle);
+        rows = other == rectangles_.end() ? 0 : std::min(rows, other->second);
+      }
+      Undo(checkpoint, rectangle_checkpoint);
+      for (const auto& [rectangle, rows] : then_rectangles) AddRectangle(rectangle, rows);
       for (const auto& change : common) Add(change.root, change.begin, change.end);
     }
   }
@@ -311,18 +354,20 @@ class InitializationChecker : public IRVisitor {
          (step->value_ < 0 && start->value_ <= stop->value_))) {
       return;
     }
-    auto checkpoint = journal_.size();
+    const auto checkpoint = journal_.size();
+    const auto rectangle_checkpoint = rectangle_journal_.size();
     // Static nonempty loops execute the body at least once; one traversal is
     // sufficient for the currently supported static access intervals. Unknown
     // trip counts may be zero, so their writes cannot establish outgoing facts.
     IRVisitor::VisitStmt_(stmt);
-    if (!(start && stop && step && step->value_ != 0)) Undo(checkpoint);
+    if (!(start && stop && step && step->value_ != 0)) Undo(checkpoint, rectangle_checkpoint);
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
     // Validate reads inside the body, but assume no guaranteed iteration.
-    auto checkpoint = journal_.size();
+    const auto checkpoint = journal_.size();
+    const auto rectangle_checkpoint = rectangle_journal_.size();
     IRVisitor::VisitStmt_(stmt);
-    Undo(checkpoint);
+    Undo(checkpoint, rectangle_checkpoint);
   }
 
  private:
@@ -345,24 +390,49 @@ class InitializationChecker : public IRVisitor {
   std::map<const Var*, int64_t> masks_;
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
+  std::map<Rectangle, int64_t> rectangles_;
+  std::vector<std::pair<Rectangle, int64_t>> rectangle_journal_;
+
+  void AddRectangle(const Rectangle& rectangle, int64_t rows) {
+    if (rows == 0) return;
+    auto& current = rectangles_[rectangle];
+    if (rows <= current) return;
+    rectangle_journal_.emplace_back(rectangle, current);
+    current = rows;
+  }
 
   // A contiguous load needs one initialized interval. A strided load may skip
   // gaps. Advance across all whole blocks covered by each initialized interval
   // so checking a large load costs work per interval, not per lane or block.
-  bool Contains(const Var* root, int64_t begin, int64_t end, int64_t stride) const {
+  bool Contains(const Var* root, const TileTypePtr& tile, int64_t begin, int64_t end, int64_t stride) const {
     auto state = initialized_.find(root);
     if (state == initialized_.end()) return false;
+    auto rectangle = GetRectangle(tile);
+    const auto proof = rectangle ? rectangles_.find(*rectangle) : rectangles_.end();
     const int64_t block_bytes = 32;
     const int64_t step = stride * block_bytes;
     for (int64_t checked = 0; checked < kMaxTrackedRegStrideBlocks; ++checked) {
       auto it = state->second.upper_bound(begin);
-      if (it == state->second.begin()) return false;
-      const int64_t initialized_end = std::prev(it)->second;
+      int64_t initialized_end = it == state->second.begin() ? begin : std::prev(it)->second;
+      if (proof != rectangles_.end()) {
+        const auto [base, origin, pitch, width] = proof->first;
+        if (begin >= origin && (begin - origin) / pitch < proof->second) {
+          const int64_t column = (begin - origin) % pitch;
+          if (column < width) {
+            initialized_end = std::max(initialized_end, begin + (width - column));
+            // A whole number of rows between blocks preserves the column.
+            // Check the last block at once when the rectangle covers it.
+            if (stride > 1 && step % pitch == 0 && width - column >= block_bytes &&
+                (end - block_bytes - origin) / pitch < proof->second) {
+              return true;
+            }
+          }
+        }
+      }
       if (initialized_end >= end) return true;
       if (stride == 1 || initialized_end - begin < block_bytes) return false;
       const int64_t advance = ((initialized_end - begin - block_bytes) / step + 1) * step;
-      // The requested end lies in a whole block beyond initialized_end.
-      // A further block therefore exists and its start is bounded by end.
+      // A further block exists and its start is bounded by end.
       begin += advance;
     }
     return false;
@@ -384,7 +454,16 @@ class InitializationChecker : public IRVisitor {
     journal_.push_back({root, begin, end, true});
   }
   // Reverse edits in LIFO order, including merges that removed old intervals.
-  void Undo(size_t checkpoint) {
+  void Undo(size_t checkpoint, size_t rectangle_checkpoint) {
+    while (rectangle_journal_.size() > rectangle_checkpoint) {
+      const auto& [rectangle, previous_rows] = rectangle_journal_.back();
+      if (previous_rows > 0) {
+        rectangles_.at(rectangle) = previous_rows;
+      } else {
+        rectangles_.erase(rectangle);
+      }
+      rectangle_journal_.pop_back();
+    }
     while (journal_.size() > checkpoint) {
       auto change = journal_.back();
       journal_.pop_back();
