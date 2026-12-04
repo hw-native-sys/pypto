@@ -125,9 +125,10 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 Mixed Group 的 VF 可以直接在 AIV 的 FIFO 槽位上修改 Cube 结果。调用方让槽位跨
 VF 调用和后续 Tile 消费者保持有效。在 `tfree` 前，调用方通过一个 SIMD 适配器将
 归还槽位建模为 PIPE_V 对该 Tile 的 `readwrite`。当 GM store 还在读取槽位时，
-PTOAS 据此插入 MTE3 → V 事件对。调用方手写 `get_buf` / `rls_buf` 时，可以在默认
-EVENT 策略下借用该槽位。此时两端都应保留 `ptoas_buffer_id_sync=False`。开启自动
-Buffer-ID 分配后，分配器会跳过手写令牌的调用方，无法保证 GM 写完再归还槽位。
+PTOAS 据此插入 MTE3 → V 事件对。调用方手写 `get_buf` / `rls_buf` 时，需要使用
+`sync_strategy=passes.AutoSyncStrategy.EVENT` 并在两端保留 `ptoas_buffer_id_sync=False`。使用 BUFID 时，
+分配器会跳过该调用方，无法保证 GM 写完再归还槽位。PyPTO 在编译和回放编辑过的 PTO
+时都会检查这一点。若只有另一端手写静态令牌，FIFO 调用方仍可自动插入同步。
 调用方显式使用 `set_flag` / `wait_flag` 时，PTOAS 可能跳过自动事件插入，因此 PyPTO 也会拒绝这种组合。
 参数支持的 Tile、跨行不连续或动态起点的 FIFO 窗口、
 未分组 peer、更广泛的 Group 组合、grouped SIMT、设备对象的 CPU 模拟执行、

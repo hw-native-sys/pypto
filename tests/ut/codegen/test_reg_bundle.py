@@ -26,6 +26,7 @@ from pypto.ir.op import tile
 from pypto.language.parser import parse_program
 from pypto.runtime import ExecutionMode
 from pypto.runtime._vpto import ptoas_flags_for_source
+from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel
 
 
@@ -568,10 +569,7 @@ def test_fifo_writeback_and_reshape_pass_the_same_receive_to_both_adapters():
         assert helper.parameter_effects == ["readwrite"]
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("buffer_id_sync", [False, True], ids=["event", "bufid"])
-@pytest.mark.parametrize("manual_tokens", [False, True], ids=["automatic", "manual"])
-def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sync, manual_tokens):
+def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, manual_tokens=False):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is required to verify FIFO release ordering")
 
@@ -608,15 +606,40 @@ def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sy
             pl.store(pl.reshape(written, [16, 16]), [0, 0], out)
             pl.tfree_to_aic(received)
 
-    # Buffer-ID insertion skips a caller with manual tokens, so it cannot protect the FIFO credit.
-    unsupported = buffer_id_sync and manual_tokens
-    with pytest.raises(RuntimeError, match="ptoas_buffer_id_sync=False") if unsupported else nullcontext():
+    with passes.PassContext(instruments, sync_strategy=strategy):
         ir.compile(
             WithTokens,
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             execution_mode=ExecutionMode.ONBOARD,
             dump_passes=False,
+        )
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("strategy", "buffer_id_sync"),
+    [
+        pytest.param(passes.AutoSyncStrategy.EVENT, False, id="event"),
+        pytest.param(passes.AutoSyncStrategy.EVENT, True, id="peer-bufid"),
+        pytest.param(passes.AutoSyncStrategy.BUFID, False, id="global-bufid"),
+    ],
+)
+@pytest.mark.parametrize("manual_tokens", [False, True], ids=["automatic", "manual"])
+def test_ptoas_orders_store_completion_before_fifo_credit(
+    tmp_path, pass_verification_instruments, strategy, buffer_id_sync, manual_tokens
+):
+    # Buffer-ID insertion skips a caller with manual tokens, so it cannot protect the FIFO credit.
+    uses_bufid = strategy == passes.AutoSyncStrategy.BUFID or buffer_id_sync
+    unsupported = uses_bufid and manual_tokens
+    message = r"sync_strategy=passes\.AutoSyncStrategy\.EVENT"
+    with pytest.raises(RuntimeError, match=message) if unsupported else nullcontext():
+        _compile_fifo_vf(
+            tmp_path,
+            pass_verification_instruments,
+            strategy,
+            buffer_id_sync=buffer_id_sync,
+            manual_tokens=manual_tokens,
         )
     if unsupported:
         return
@@ -627,7 +650,7 @@ def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sy
     vf, store = body.index("_tile_adapter("), body.index("TSTORE(")
     if manual_tokens:
         assert body.index("get_buf(PIPE_V, 7, 0)") < vf < body.index("rls_buf(PIPE_V, 7, 0)") < store
-    if buffer_id_sync:
+    if uses_bufid:
         assert re.search(
             r"rls_buf\(PIPE_MTE3, (\d+), 0\);.*?get_buf\(PIPE_V, \1, 0\);", body[store:], re.DOTALL
         )
@@ -638,6 +661,35 @@ def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sy
             body[store:],
             re.DOTALL,
         )
+
+
+@pytest.mark.ptoas_compile
+def test_bufid_replay_checks_manual_tokens_in_the_fifo_caller(tmp_path, pass_verification_instruments):
+    _compile_fifo_vf(tmp_path, pass_verification_instruments, passes.AutoSyncStrategy.BUFID)
+    (pto,) = (tmp_path / "ptoas").glob("*.pto")
+    source = pto.read_text()
+
+    def add_tokens(operation, pipe):
+        (line,) = [line for line in source.splitlines() if operation in line]
+        pto.write_text(
+            source.replace(line, f'    pto.get_buf "{pipe}", 7, 0\n{line}\n    pto.rls_buf "{pipe}", 7, 0')
+        )
+        pto.with_suffix(".cpp").unlink(missing_ok=True)
+
+    add_tokens("pto.tmatmul ", "TMATMUL")
+    (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
+    assert str(wrapper.relative_to(tmp_path)) in rebuild_kernel_cpp_from_pto(tmp_path)
+    cpp = wrapper.read_text()
+    store_to_free = cpp[cpp.index("TSTORE(") : cpp.index("TFREE<")]
+    assert re.search(r"rls_buf\(PIPE_MTE3, (\d+), 0\);.*?get_buf\(PIPE_V, \1, 0\);", store_to_free, re.DOTALL)
+
+    add_tokens("func.call @__pypto_vf_transfer_aiv_0_tile_adapter(", "TVEC")
+    with pytest.raises(
+        ValueError,
+        match=r"manual buffer tokens requires sync_strategy=passes\.AutoSyncStrategy\.EVENT",
+    ):
+        rebuild_kernel_cpp_from_pto(tmp_path)
+    assert wrapper.read_text() == cpp
 
 
 def fifo_program(body, *, slot_size=1024, reserved=2048):

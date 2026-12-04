@@ -2064,8 +2064,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     CHECK_SPAN(!fs_.has_manual_buffer_tokens ||
                    !func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false),
                func->span_)
-        << "VF C2V capture with manual buffer tokens requires ptoas_buffer_id_sync=False "
-           "on both peers so PTOAS can order the FIFO release";
+        << "VF C2V capture with manual buffer tokens requires sync_strategy=passes.AutoSyncStrategy.EVENT "
+           "and ptoas_buffer_id_sync=False on both peers so PTOAS can order the FIFO release";
   }
   std::string body_content = stream_.str();
 

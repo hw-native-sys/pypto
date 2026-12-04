@@ -297,7 +297,8 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。若单元中还有使用自动
 ID 的函数，PTOAS v0.79 会跳过含静态手动 ID 的函数，继续为其他自动函数分配 ID。
 此时，若某个手动函数只含动态 ID，v0.79 可能分配与其冲突的 ID。PyPTO 会在编译
-和回放时对这种组合报错。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。
+和回放时对这种组合报错。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
+并在两端保留 `ptoas_buffer_id_sync=False`。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。
 
 ## 层与层之间的箭头朝哪
 
