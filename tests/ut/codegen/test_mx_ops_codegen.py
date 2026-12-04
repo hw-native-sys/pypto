@@ -231,12 +231,12 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
             bm = pl.load(b, [0, 0], [256, 256], target_memory=pl.Mem.Mat)
             sam = pl.load(sa, [0, 0], [64, 8], target_memory=pl.Mem.Mat)
             sbm = pl.load(sb, [0, 0], [8, 256], target_memory=pl.Mem.Mat)
-            a0: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[0], pl.Mem.Left] = (
-                pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+            a0: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[0], pl.Mem.Left] = pl.tile.extract(
+                am, 0, 0, [64, 128], target_memory=pl.Mem.Left
             )
             b0 = pl.tile.extract(bm, 0, 0, [128, 256], target_memory=pl.Mem.Right)
-            a1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[1], pl.Mem.Left] = (
-                pl.tile.extract(am, 0, 128, [64, 128], target_memory=pl.Mem.Left)
+            a1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[1], pl.Mem.Left] = pl.tile.extract(
+                am, 0, 128, [64, 128], target_memory=pl.Mem.Left
             )
             b1 = pl.tile.extract(bm, 128, 0, [128, 256], target_memory=pl.Mem.Right)
             sa0 = pl.tile.extract(sam, 0, 0, [64, 4], target_memory=pl.Mem.LeftScale)
@@ -262,6 +262,7 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("slot", ["1", "slot % 2"])
 def test_mx_scale_move_uses_payload_slot(tmp_path, slot):
+    other = "0" if slot == "1" else "(slot + 1) % 2"
     program = pl.parse_program(f"""
 @pl.program
 class Program:
@@ -270,7 +271,7 @@ class Program:
         self,
         a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
         b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
-        sa: pl.Tensor[[64, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+        sa: pl.Tensor[[64, 8], pl.FP8E8M0, pl.MX_A_ZZ],
         sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
         out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         slot: pl.Scalar[pl.INDEX],
@@ -278,16 +279,22 @@ class Program:
         am = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
         bm = pl.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
         sam = pl.load(sa, [0, 0], [64, 4], target_memory=pl.Mem.Mat)
+        sam1 = pl.load(sa, [0, 4], [64, 4], target_memory=pl.Mem.Mat)
         sbm = pl.load(sb, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
         lhs: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("a_slots", slots=2)[{slot}], pl.Mem.Left] = (
             pl.move(am, pl.Mem.Left)
         )
+        lhs1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("a_slots", slots=2)[{other}], pl.Mem.Left] = (
+            pl.move(am, pl.Mem.Left)
+        )
         rhs = pl.move(bm, pl.Mem.Right)
         scale = pl.move(sam, pl.Mem.LeftScale)
+        scale1 = pl.move(sam1, pl.Mem.LeftScale)
         right_scale = pl.move(sbm, pl.Mem.RightScale)
         result = pl.matmul_mx(lhs, scale, rhs, right_scale)
         alias = pl.set_validshape(lhs, 64, 128)
         result = pl.matmul_mx_acc(result, alias, scale, rhs, right_scale)
+        result = pl.matmul_mx_acc(result, lhs1, scale1, rhs, right_scale)
         pl.store(result, [0, 0], out)
 """)
     pipeline = _run_default_pipeline(program, planner=passes.MemoryPlanner.PTOAS)

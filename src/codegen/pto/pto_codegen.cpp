@@ -502,6 +502,26 @@ class CoLiveSlotCollector : public ir::IRVisitor {
   std::set<const ir::Var*> per_loop_seen_;
 };
 
+// Equal-sized slots in the same region are disjoint when their indices have
+// different residues. For a power-of-two period the proof also holds on wraparound.
+bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b) {
+  if (a->base_ != b->base_ || a->size_ != b->size_ || a->slot_count_ != b->slot_count_) return false;
+  const auto lhs = As<ir::FloorMod>(a->slot_index_.value_or(nullptr));
+  const auto rhs = As<ir::FloorMod>(b->slot_index_.value_or(nullptr));
+  if (!lhs || !rhs) return false;
+  const auto period = As<ir::ConstInt>(lhs->right_);
+  if (!period || period->value_ <= 1 || (period->value_ & (period->value_ - 1)) != 0 ||
+      static_cast<uint64_t>(period->value_) > a->slot_count_ ||
+      !ir::AreExprsEqual(lhs->right_, rhs->right_)) {
+    return false;
+  }
+  const auto base = FixedMultiBufferBase(a);
+  if (!base || base != FixedMultiBufferBase(b)) return false;
+  auto difference = std::make_shared<ir::Sub>(lhs->left_, rhs->left_, DataType::INDEX, a->span_);
+  const auto delta = As<ir::ConstInt>(ir::arith::Analyzer().Simplify(difference));
+  return delta && delta->value_ % period->value_ != 0;
+}
+
 // The (valid_row, valid_col) extents a tile declares, when both are compile-time.
 //
 // Same source of truth as ComputeAllocTileFields — the author's valid_shape when
@@ -1524,17 +1544,13 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
             for (const auto& b_ref : b_footprint.refs) {
               auto a_off = As<ir::ConstInt>(a_ref->byte_offset_);
               auto b_off = As<ir::ConstInt>(b_ref->byte_offset_);
-              // Fixed offsets are absolute within each L0 address space.
-              // PTOAS offsets are relative to the planner's allocation identity.
-              if ((emit_tile_addr_ && a_off && b_off) || a_ref->base_ == b_ref->base_) {
-                bool ranges_overlap = true;
-                // Fixed slot selections already include the slot displacement in byte_offset_.
-                if (a_off && b_off) {
-                  ranges_overlap = a_off->value_ <= b_off->value_
-                                       ? static_cast<uint64_t>(b_off->value_ - a_off->value_) < a_ref->size_
-                                       : static_cast<uint64_t>(a_off->value_ - b_off->value_) < b_ref->size_;
-                }
-                overlaps |= ranges_overlap;
+              if (a_off && b_off) {
+                // Fixed byte addresses already include the selected slot's displacement.
+                overlaps |= a_off->value_ <= b_off->value_
+                                ? static_cast<uint64_t>(b_off->value_ - a_off->value_) < a_ref->size_
+                                : static_cast<uint64_t>(a_off->value_ - b_off->value_) < b_ref->size_;
+              } else if (a_ref->base_ == b_ref->base_) {
+                overlaps |= !DisjointRotatingSlots(a_ref, b_ref);
               }
             }
           }
