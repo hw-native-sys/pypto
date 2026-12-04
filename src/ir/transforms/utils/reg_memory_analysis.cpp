@@ -289,6 +289,7 @@ class RegisterRoots : public IRVisitor {
   void RecordYields(const std::vector<ExprPtr>& values) {
     for (const auto& value : values) {
       if (!value) continue;
+      if (auto tuple = As<MakeTuple>(value)) RecordYields(tuple->elements_);
       auto tile = As<TileType>(value->GetType());
       if (tile && tile->memref_) yielded_roots.insert((*tile->memref_)->base_.get());
     }
@@ -679,6 +680,9 @@ class InitializationChecker : public IRVisitor {
         auto seed = ReadRegion(carry->initValue_);
         size_t budget = kMaxBackedgeLookups;
         auto next = ReadBackedge(backedge, budget);
+        if (auto target = roots_.StorageSource(backedge); target && target != carry) {
+          ApplyBackedgeWrites(stmt->body_->stmts_, target, next, budget);
+        }
         RecordJoinedSelection(carry, seed, next);
       }
     }
@@ -826,31 +830,85 @@ class InitializationChecker : public IRVisitor {
 
   [[nodiscard]] bool ExplicitDynamicView(const ExprPtr& value) const {
     if (!HasDynamicExtents(As<TileType>(value->GetType()))) return false;
-    auto var = AsVarLike(value);
-    for (size_t i = 0; var && i < kMaxBackedgeLookups; ++i) {
-      auto definition = roots_.definitions.find(var.get());
+    auto operand = value;
+    for (size_t i = 0; operand && i < kMaxBackedgeLookups; ++i) {
+      if (auto field = ProjectedField(operand)) {
+        operand = std::move(field);
+        continue;
+      }
+      auto definition = roots_.definitions.find(AsVarLike(operand).get());
       if (definition == roots_.definitions.end()) break;
       if (IsOp(As<Call>(definition->second), "tile.set_validshape")) return true;
-      var = AsVarLike(op_predicates::GetBufferAliasSource(definition->second));
+      if (As<TupleGetItemExpr>(definition->second)) {
+        operand = definition->second;
+      } else {
+        operand = op_predicates::GetBufferAliasSource(definition->second);
+      }
     }
     return false;
+  }
+
+  // Follow writes to a stable yielded destination along each path to the
+  // backedge, including stores whose SSA result is discarded.
+  void ApplyBackedgeWrites(const StmtPtr& stmt, const VarPtr& target, YieldRegion& region,
+                           size_t& budget) const {
+    if (budget == 0) return;
+    --budget;
+    if (auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) ApplyBackedgeWrites(child, target, region, budget);
+      return;
+    }
+    if (auto scope = As<RegScopeStmt>(stmt)) {
+      ApplyBackedgeWrites(scope->body_, target, region, budget);
+      return;
+    }
+    if (auto branch = As<IfStmt>(stmt)) {
+      if (auto condition = As<ConstBool>(branch->condition_)) {
+        ApplyBackedgeWrites((condition->value_ ? branch->then_body_ : branch->else_body_)->stmts_, target,
+                            region, budget);
+      } else {
+        auto left = region;
+        auto right = region;
+        ApplyBackedgeWrites(branch->then_body_->stmts_, target, left, budget);
+        ApplyBackedgeWrites(branch->else_body_->stmts_, target, right, budget);
+        region.prefix = CommonPrefix(left, right);
+        region.caller_managed = left.caller_managed && right.caller_managed;
+      }
+      return;
+    }
+    CallPtr call;
+    if (auto assigned = As<AssignStmt>(stmt)) call = As<Call>(assigned->value_);
+    if (auto eval = As<EvalStmt>(stmt)) call = As<Call>(eval->expr_);
+    if (IsOp(call, "reg.store") && roots_.StorageSource(call->args_[0]) == target) {
+      auto tile = As<TileType>(target->GetType());
+      if (TileByteOrigin(tile, /*logical=*/true) ==
+          TileByteOrigin(As<TileType>(call->args_[0]->GetType()), /*logical=*/true)) {
+        ApplyBackedgeStore(call, GetRegMemoryEffect(call), tile, region);
+      }
+    }
   }
 
   [[nodiscard]] YieldRegion ReadBackedgeStore(const CallPtr& call, const TileTypePtr& tile,
                                               size_t& budget) const {
     auto effect = GetRegMemoryEffect(call);
     auto region = ReadBackedge(effect.target, budget);
+    ApplyBackedgeStore(call, effect, tile, region);
+    return region;
+  }
+
+  void ApplyBackedgeStore(const CallPtr& call, const RegMemoryEffect& effect, const TileTypePtr& tile,
+                          YieldRegion& region) const {
     region.tile = tile;
     auto origin = TileByteOrigin(tile, /*logical=*/true);
     if (!effect.begin || !effect.end) {
       region.caller_managed = true;
-      return region;
+      return;
     }
-    if (!origin || GetKwargOr<int>(call->kwargs_, "block_stride", 1) != 1) return region;
+    if (!origin || GetKwargOr<int>(call->kwargs_, "block_stride", 1) != 1) return;
     const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
-    if (bytes <= 0 || *effect.end > std::numeric_limits<int64_t>::max() / bytes) return region;
+    if (bytes <= 0 || *effect.end > std::numeric_limits<int64_t>::max() / bytes) return;
     if (!region.origin) region.origin = origin;
-    if (region.origin != origin) return {};
+    if (region.origin != origin) return;
     auto active = As<RegType>(call->args_[2]->GetType())->GetShape();
     if (effect.mask) {
       active = 0;
@@ -869,7 +927,7 @@ class InitializationChecker : public IRVisitor {
       const auto end = (std::min(*effect.end - *effect.begin, active) + *effect.begin) * bytes;
       region.prefix = std::min(DenseTileBytes(tile), std::max(region.prefix, end - *origin));
     }
-    return region;
+    return;
   }
 
   [[nodiscard]] YieldRegion ReadBackedge(const ExprPtr& value, size_t& budget) const {
