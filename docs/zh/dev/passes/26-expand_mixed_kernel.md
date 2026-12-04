@@ -461,10 +461,17 @@ program_expanded = expand_pass(program)
 | CUBE 或 VECTOR | `tile.move`（同侧） | 按源 tile 的 `memory_space` |
 | VECTOR | 所有其他 `tile.*` 操作（`tile.add`、`tile.exp`、`tile.sub` 等） | 始终为 VECTOR（按操作名） |
 | VECTOR | `pld.tile.put`、`pld.tile.get`、`pld.tensor.put`、`pld.tensor.get` | 显式声明 `set_core_affinity(VECTOR)` —— TPUT/TGET 经由 VEC 暂存 tile 中转，ptoas 强制校验该约束 |
-| SHARED | 非 tile 操作、函数调用、控制流、标量操作 | — |
+| CUBE | `M`、`MTE1` 或 `FIX` 上的 `system.get_buf`、`system.rls_buf` | 这些流水归 AIC |
+| VECTOR | `V` 或 `MTE3` 上的 `system.get_buf`、`system.rls_buf` | 这些流水归 AIV |
+| 放置前为 SHARED | `MTE2` 上的 `system.get_buf`、`system.rls_buf` | 两种核都有该流水，每个令牌必须归属一个核 |
+| SHARED | 其他非 tile 操作、函数调用、控制流、标量操作 | 没有更具体的亲和性规则时使用此默认值 |
 | SHARED | `pld.system.notify`、`pld.system.wait` | 按 ISA 属于核无关操作（纯标量/GM），因此不声明亲和性。`notify` 额外声明了 `set_no_duplicate()`（对两种 `NotifyOp` 形式都生效）—— cube 侧的副本可能在向量 lane 的 TPUT 落盘数据之前就释放对端。`wait` 则不声明：它会*阻塞*，其 cube 侧副本是有实际作用的 |
 | MIXED | 包含 CUBE 和 VECTOR 子语句的复合语句 | — |
 | VECTOR | 区域内、固有亲和性为 SHARED、未声明 lane 的 no-duplicate 调用 | pass 内的区域放置 |
+
+在 A5 上，将函数显式声明为 AIC 或 AIV 即可确定 `MTE2` 令牌的所属核。在混合 `InCore`
+核函数中，将 `get_buf` 和 `rls_buf` 都放入 `pl.split_aiv` 区域即可指定 AIV。该 pass 在拆核前
+会拒绝位于该区域之外的 `MTE2` 令牌。[A5 手动缓冲区令牌](../../api/system.md#a5-manual-buffer-tokens)
 
 区域将 notify 放在 AIV，保留 wait 的双侧行为、显式 lane 声明和边界两端。
 放置映射只存在于本 pass 内，不写入调用属性。共享契约见
