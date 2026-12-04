@@ -189,6 +189,11 @@ the source pitch includes padding while the Mat pitch does not.
 | [16, 512] | 17,408 | 17 |
 | [32, 128] | 8,448 | 33 |
 
+When an `if` yields Tiles from different allocations, static initialization
+analysis retains the contiguous written prefix common to the incoming values.
+The proof follows the selected Tile through its views and does not credit a
+write to any of the source allocations.
+
 Dynamic offsets and valid extents pass through when static checks cannot prove a
 violation. The caller owns their runtime bounds and initialization. A store does
 not enlarge `valid_shape`, allocate storage or create a snapshot: its result
