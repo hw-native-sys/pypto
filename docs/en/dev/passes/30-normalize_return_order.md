@@ -115,8 +115,9 @@ result = passes.normalize_return_order()(program)
 ## Read-only delivered-value provenance
 
 `ir.delivered_param_indices(func, program)` reuses strict return-lineage analysis
-for frontend result binding. A function with one declared `pl.Tuple[T, T]` has
-one ordinary `ir.returned_param_indices` slot, but two delivered-value slots.
+for frontend result binding. One declared `pl.Tuple[T, T]` signature result has
+two delivered-value slots. With that signature, a packed tuple keeps one ordinary
+`ir.returned_param_indices` slot; that existing rewrite query is unchanged.
 Only that outer tuple is expanded; nested tuple elements remain whole. Functions
 without declared return types retain the existing inferred return map. Return
 order and duplicate parameter identities are preserved. A `Submit` completion
@@ -129,10 +130,14 @@ Direct and assigned tensor calls use the same strict analysis. Reached host help
 require normalized terminal returns; device branches require consensus. Tuple
 elements at every device return site use the same per-position consensus as flat
 returns: an unknown or conflicting element leaves other proven elements intact.
+Each strict return site can supply flat operands or one packed tuple, independently
+of other sites. Declared logical slot types preserve nested tuple boundaries;
+incompatible arity or nested tuple types remain unknown. This does not infer new
+return layouts for annotationless functions or add projections to rewrite queries.
 This query does not mutate IR and must not drive expression substitution: replacing
 a direct call with its parameter would erase side effects. The existing
-`returned_param_indices` query retains its normalization policy and treats a
-single declared tuple as one return position. After normalization, consumers of
+`returned_param_indices` query retains its normalization policy and existing
+operand representation. After normalization, consumers of
 `ReturnParamsExplicit` should continue reading the explicit structural return
 contract.
 
