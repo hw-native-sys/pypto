@@ -24,6 +24,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto.backend import BackendType
 from pypto.backend.pto_backend import PartialCodegenError
+from pypto.ir import compile as compile_program
 from pypto.ir import python_print
 from pypto.jit._specialize_body import BodyTransformer
 from pypto.jit._specialize_values import layout_str, render_free_value
@@ -43,8 +44,9 @@ from pypto.jit.specializer import (
     specialize,
     tile_annotation_fingerprints,
 )
-from pypto.language.parser.diagnostics import UndefinedVariableError
-from pypto.pypto_core import DataType, ir, passes
+from pypto.language.diagnostics import ParserTypeError
+from pypto.language.parser.diagnostics import ParserSyntaxError, UndefinedVariableError
+from pypto.pypto_core import DataType, Error, ir, passes
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
 # ---------------------------------------------------------------------------
@@ -1511,6 +1513,332 @@ class TestVariableRebinding:
         ast.fix_missing_locations(new_func)
         return ast.unparse(new_func)
 
+    @pytest.mark.parametrize("cond", [True, False])
+    @pytest.mark.parametrize("repeat_then, repeat_else", [(True, False), (False, True), (True, True)])
+    def test_tuple_rebinding_runtime_branch_exit(self, cond, repeat_then, repeat_else):
+        # A branch's second unpack must reach the post-if use on either path.
+        then_rebind = "x, y = b, a" if repeat_then else "pass"
+        else_rebind = "x, y = a, b" if repeat_else else "pass"
+        source = f"""
+            def f(a, b, cond):
+                if cond:
+                    x, y = a, b
+                    {then_rebind}
+                else:
+                    x, y = b, a
+                    {else_rebind}
+                return x, y
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        expected = ((2, 1) if repeat_then else (1, 2)) if cond else ((1, 2) if repeat_else else (2, 1))
+        assert namespace["f"](1, 2, cond) == expected
+
+    def test_conflicting_branch_tensor_metadata_stays_unknown(self):
+        source = """
+            def f(a, b, cond):
+                x, y = [a, b]
+                if cond:
+                    x, y = [b, a]
+                else:
+                    x, y = [a, b]
+                return x.shape, x.dtype
+        """
+        transformed = self._transform(
+            source,
+            {
+                "a": TensorMeta((64, 32), DataType.FP32),
+                "b": TensorMeta((16, 8), DataType.BF16),
+            },
+        )
+        assert "return (x.shape, x.dtype)" in transformed
+
+    @pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+    @pytest.mark.parametrize("trips", [0, 2])
+    @pytest.mark.parametrize("flag", [False, True])
+    @pytest.mark.parametrize("early_exit", [False, True])
+    def test_loop_exit_keeps_unknown_tensor_metadata(self, loop, trips, flag, early_exit):
+        setup = "pass" if early_exit else "if flag:\n    y, z = a, a"
+        body = "if flag:\n    y, z = a, a\n    break\n" if early_exit else ""
+        source = (
+            "def f(a, b, flag, trips):\n"
+            "    y, z = b, b\n"
+            + textwrap.indent(setup, "    ")
+            + "\n    i = 0\n    "
+            + loop
+            + "\n"
+            + textwrap.indent(body + "y, z = b, b\ni = i + 1", "        ")
+            + "\n    return y.shape, y.dtype\n"
+        )
+        transformed = self._transform(
+            source,
+            {"a": TensorMeta((64, 32), DataType.FP32), "b": TensorMeta((16, 8), DataType.BF16)},
+        )
+        namespace: dict[str, Any] = {"pl": SimpleNamespace(range=range, FP32="fp32", BF16="bf16")}
+        exec(transformed, namespace)
+        a = SimpleNamespace(shape=(64, 32), dtype="fp32")
+        b = SimpleNamespace(shape=(16, 8), dtype="bf16")
+        expected = a if flag and (bool(trips) if early_exit else not trips) else b
+        assert namespace["f"](a, b, flag, trips) == (expected.shape, expected.dtype)
+
+    @pytest.mark.parametrize("shape_write", ["n = a.shape[0]", "n, m = a.shape"])
+    def test_invariant_shape_loop_retains_unroll_bound(self, shape_write):
+        source = f"""
+            def f(a):
+                n = a.shape[0]
+                for i in pl.range(2):
+                    {shape_write}
+                    for j in pl.unroll(n):
+                        use(j)
+        """
+        transformed = self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)})
+        assert "pl.unroll(64)" in transformed
+
+    @pytest.mark.parametrize("dead_condition", ["False", "True == False", "not True"])
+    @pytest.mark.parametrize("wrapper", ["if cond:", "for i in pl.range(2):", "while cond:"])
+    def test_dead_shape_write_does_not_materialize_bound(self, dead_condition, wrapper):
+        source = f"""
+            def f(a, cond):
+                n = a.shape[0]
+                {wrapper}
+                    if {dead_condition}:
+                        n, unused = 1, 2
+                for j in pl.unroll(n):
+                    use(j)
+        """
+        transformed = self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)})
+        assert "pl.unroll(64)" in transformed
+
+    @pytest.mark.parametrize("cond", [True, False])
+    def test_nested_runtime_branch_publishes_latest_tuple(self, cond):
+        source = """
+            def f(a, b, cond):
+                if cond:
+                    if cond:
+                        x, y = a, b
+                        x, y = b, a
+                    else:
+                        x, y = a, b
+                else:
+                    x, y = a, b
+                return x, y
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](1, 2, cond) == ((2, 1) if cond else (1, 2))
+
+    @pytest.mark.parametrize("cond", [True, False])
+    def test_shape_and_runtime_branch_values_join(self, cond):
+        source = """
+            def f(a, cond):
+                if cond:
+                    n = a.shape[0]
+                else:
+                    n, unused = 3, 4
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, cond) == (64 if cond else 3)
+
+    @pytest.mark.parametrize("cond", [True, False])
+    def test_pending_branch_value_survives_unrelated_if(self, cond):
+        source = """
+            def f(cond):
+                if cond:
+                    x, y = 1, 2
+                    x, y = y, x
+                else:
+                    x, y = 3, 4
+                if cond:
+                    z = 5
+                else:
+                    z = 6
+                return x, y, z
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](cond) == ((2, 1, 5) if cond else (3, 4, 6))
+
+    @pytest.mark.parametrize("shape_write", ["n = a.shape[0]", "n, m = a.shape"])
+    def test_shape_write_replaces_pending_branch_value(self, shape_write):
+        source = f"""
+            def f(a, cond):
+                if cond:
+                    n, m = 1, 2
+                    n, m = m, n
+                else:
+                    n, m = 3, 4
+                {shape_write}
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, True) == 64
+        assert namespace["f"](None, False) == 64
+
+    @pytest.mark.parametrize("read", ["return x.shape[0]", "n = x.shape[0]; return n"])
+    def test_branch_shape_subscript_reads_latest_binding(self, read):
+        source = f"""
+            def f(a, b, cond):
+                if cond:
+                    x, y = a, b
+                    x, y = b, a
+                else:
+                    x, y = a, b
+                {read}
+        """
+        transformed = self._transform(
+            source,
+            {"a": TensorMeta((64, 32), DataType.FP32), "b": TensorMeta((16, 8), DataType.FP32)},
+        )
+        namespace: dict[str, Any] = {
+            "pl": SimpleNamespace(tensor=SimpleNamespace(dim=lambda tensor, index: tensor.shape[index]))
+        }
+        exec(transformed, namespace)
+        a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 8))
+        assert namespace["f"](a, b, True) == 16
+        assert namespace["f"](a, b, False) == 64
+
+    @pytest.mark.parametrize("cond", [False, True])
+    @pytest.mark.parametrize("trips", [0, 2])
+    def test_branch_join_survives_zero_trip_overwrite(self, cond, trips):
+        source = """
+            def f(cond, trips):
+                if cond:
+                    x, y = 1, 2
+                    x, y = y, x
+                else:
+                    x, y = 3, 4
+                for i in range(trips):
+                    x, y = 5, 6
+                return x, y
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](cond, trips) == ((5, 6) if trips else ((2, 1) if cond else (3, 4)))
+
+    @pytest.mark.parametrize("cond", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_single_arm_keeps_latest_binding_after_guard(self, cond, nested):
+        assignment = "x, y = b, a"
+        if nested:
+            assignment = (
+                "if cond:\n                        x, y = a, b\n"
+                "                    else:\n                        x, y = b, a"
+            )
+        source = f"""
+            def f(a, b, cond):
+                if cond:
+                    return a, b
+                else:
+                    x, y = a, b
+                    {assignment}
+                return x, y
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](1, 2, cond) == ((1, 2) if cond else (2, 1))
+
+    def test_single_arm_shape_survives_guard_return(self):
+        source = """
+            def f(a, cond):
+                if cond:
+                    return 0
+                else:
+                    n = a.shape[0]
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, False) == 64
+
+    @pytest.mark.parametrize("inner", [False, True])
+    def test_single_arm_preserves_pending_nested_join(self, inner):
+        source = """
+            def f(a, b, cond, inner):
+                if cond:
+                    return a, b
+                else:
+                    if inner:
+                        x, y = a, b
+                        x, y = b, a
+                    else:
+                        x, y = a, b
+                return x, y
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source), namespace)
+        assert namespace["f"](1, 2, False, inner) == ((2, 1) if inner else (1, 2))
+
+    @pytest.mark.parametrize("tombstone", [False, True])
+    def test_nested_branch_metadata_uses_current_value(self, tombstone):
+        source = """
+            def f(a, b, cond1, cond2):
+                if cond1:
+                    if cond2:
+                        x, y = a, b
+                        x, y = b, a
+                    else:
+                        x, y = a, b
+                else:
+                    x = a
+                return x.dtype
+        """
+        if tombstone:
+            source = """
+                def f(a, b, cond1, cond2):
+                    if cond1:
+                        x, y = a, b
+                        x, y = a, b
+                    else:
+                        x = a
+                        if cond2:
+                            x = b
+                    return x.dtype
+            """
+        transformed = self._transform(
+            source,
+            {"a": TensorMeta((64, 32), DataType.FP32), "b": TensorMeta((64, 32), DataType.BF16)},
+        )
+        assert "pl.FP32" not in transformed
+        namespace: dict[str, Any] = {}
+        exec(transformed, namespace)
+        a, b = SimpleNamespace(dtype="fp32"), SimpleNamespace(dtype="bf16")
+        assert namespace["f"](a, b, not tombstone, True) == "bf16"
+
+    @pytest.mark.parametrize("cond", [False, True])
+    def test_shape_condition_scan_respects_prior_live_write(self, cond):
+        source = """
+            def f(a, cond):
+                n = a.shape[0]
+                if cond:
+                    n, unused = 3, 2
+                    if n == 64:
+                        n, unused = 1, 2
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, cond) == (3 if cond else 64)
+
+    @pytest.mark.parametrize("trips", [0, 2])
+    def test_shape_condition_scan_does_not_assume_later_loop_iterations(self, trips):
+        source = """
+            def f(a, trips):
+                n, m = a.shape
+                for i in range(trips):
+                    if n == 64:
+                        m, unused = 3, 4
+                    else:
+                        m, unused = 5, 6
+                    n, unused = 3, 4
+                return n, m
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(source, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, trips) == ((3, 5) if trips else (64, 32))
+
     @pytest.mark.parametrize("limit, expected", [(0, (2, 0)), (5, (5, 3))])
     def test_natural_while_nested_updates_and_zero_trip(self, limit, expected):
         # The folded starting row must also be available when neither loop runs.
@@ -1579,6 +1907,219 @@ class TestVariableRebinding:
         out = self._transform(src, tensor_meta={"a": TensorMeta((64,), DataType.FP32)})
         assert "x =" in out
         assert "x_v1" not in out
+
+    def test_tuple_rebinding_reads_rhs_before_updating_targets(self):
+        src = """
+            def f(x):
+                one = x
+                one = one - x
+                power, one = helper(one)
+                one, power = power + one, one
+                return one, power
+        """
+        calls = []
+
+        def helper(value):
+            calls.append(value)
+            return value + 2, value + 1
+
+        namespace = {"helper": helper}
+        exec(self._transform(src), namespace)
+        assert namespace["f"](8) == (3, 1)
+        assert calls == [0]
+
+    def test_tuple_unpack_list_rhs_preserves_and_invalidates_tensor_meta(self):
+        src = """
+            def f(a, b, flag):
+                x, y = [a, b]
+                first_shapes = (x.shape, y.shape)
+                a, b = [b, a]
+                swapped_dtypes = (a.dtype, b.dtype)
+                same = a
+                if flag:
+                    same, other = [a, b]
+                same_shape = same.shape
+                changed = a
+                if flag:
+                    changed, other = [b, a]
+                return first_shapes, swapped_dtypes, same_shape, changed.shape
+        """
+        out = self._transform(
+            src,
+            tensor_meta={
+                "a": TensorMeta((64, 32), DataType.FP32),
+                "b": TensorMeta((16, 8), DataType.BF16),
+            },
+        )
+        assert "first_shapes = ((64, 32), (16, 8))" in out
+        assert "swapped_dtypes = (pl.BF16, pl.FP32)" in out
+        assert "same_shape = (16, 8)" in out
+        assert "changed.shape" in out
+
+    def test_tuple_unpack_nested_targets_and_rhs(self):
+        src = """
+            def f(a, b, c):
+                (x, y), z = ([a, b], c)
+                first = (x.shape, y.shape, z.shape)
+                (x, y), z = (z, x), y
+                return first, (x.dtype, y.dtype, z.dtype)
+        """
+        out = self._transform(
+            src,
+            tensor_meta={
+                "a": TensorMeta((64, 32), DataType.FP32),
+                "b": TensorMeta((16, 8), DataType.FP16),
+                "c": TensorMeta((4,), DataType.BF16),
+            },
+        )
+        assert "first = ((64, 32), (16, 8), (4,))" in out
+        assert "return (first, (pl.BF16, pl.FP32, pl.FP16))" in out
+
+    @pytest.mark.parametrize("assignment", ["a, b = b, a", "[a, b] = [b, a]", "(a,), b = (b,), a"])
+    @pytest.mark.parametrize("repeats", [128, 256])
+    def test_unpack_metadata_work_scales_with_rhs(self, assignment, repeats):
+        class CountedRenames(dict):
+            lookups = 0
+
+            def get(self, key, default=None):
+                self.lookups += 1
+                return super().get(key, default)
+
+        # Every swap creates historical tensor aliases. Resolving the next
+        # two-name RHS must not revisit all of them. Count metadata-validity
+        # lookups rather than asserting a machine-dependent time limit.
+        transformer = BodyTransformer(
+            tensor_meta={
+                "a": TensorMeta((64, 32), DataType.FP32),
+                "b": TensorMeta((16, 8), DataType.BF16),
+            },
+            dep_names=set(),
+            param_names=["a", "b"],
+        )
+        renames = CountedRenames()
+        transformer._var_renames = renames
+        source = "def f(a, b):\n" + f"    {assignment}\n" * repeats
+        source += "    return a, b, a.shape, b.shape, a.dtype, b.dtype\n"
+        function = _parse_func(source)
+        function.body = transformer.transform_body(function.body)
+        namespace = {"pl": pl}
+        exec(ast.unparse(ast.fix_missing_locations(function)), namespace)
+        assert namespace["f"](1, 3) == (1, 3, (64, 32), (16, 8), pl.FP32, pl.BF16)
+        assert renames.lookups < 32 * repeats
+
+    def test_folded_shape_if_else_tuple_yield_preserves_values(self):
+        source = textwrap.dedent("""
+            def f(a: pl.Tensor, cond: pl.Scalar[pl.BOOL]) -> tuple[pl.Scalar[pl.INDEX], pl.Scalar[pl.INDEX]]:
+                M, N = a.shape
+                if cond:
+                    M, N = pl.yield_(N, M)
+                else:
+                    M, N = pl.yield_(M, N)
+                return M, N
+        """)
+        ctx = _make_ctx(
+            "f",
+            source,
+            param_names=["a", "cond"],
+            tensor_meta={"a": TensorMeta((64, 32), DataType.FP32)},
+        )
+        specialized = specialize("FoldedYield", [ctx])
+        program = passes.convert_to_ssa()(pl.parse_program(specialized))
+        rendered = python_print(program)
+        assert "FREE_VAR" not in rendered
+        assert "pl._dump.yield_(32, 64," in rendered
+        assert "pl._dump.yield_(64, 32," in rendered
+        assert "return M__rv_v0, N__rv_v0" in rendered
+
+    @pytest.mark.parametrize("cond, expected", [(True, 1), (False, 64)])
+    def test_folded_shape_conditional_tuple_write_keeps_skipped_path(self, cond, expected):
+        src = """
+            def f(a, cond):
+                n = a.shape[0]
+                if cond:
+                    n, tmp = 1, 2
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(src, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, cond) == expected
+
+        source = textwrap.dedent("""
+            def f(a: pl.Tensor, cond: pl.Scalar[pl.BOOL]) -> pl.Scalar[pl.INDEX]:
+                n = a.shape[0]
+                if cond:
+                    n, tmp = 1, 2
+                return n
+        """)
+        ctx = _make_ctx(
+            "f",
+            source,
+            param_names=["a", "cond"],
+            tensor_meta={"a": TensorMeta((64, 32), DataType.FP32)},
+        )
+        program = passes.convert_to_ssa()(pl.parse_program(specialize("FoldedIfWrite", [ctx])))
+        assert "FREE_VAR" not in python_print(program)
+
+    @pytest.mark.parametrize("trips, expected", [(0, 64), (3, 3)])
+    def test_folded_shape_for_loop_tuple_write_keeps_zero_trip_path(self, trips, expected):
+        src = """
+            def f(a, trips):
+                n = a.shape[0]
+                for i in range(trips):
+                    n, tmp = i + 1, 2
+                return n
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(src, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, trips) == expected
+
+        source = textwrap.dedent("""
+            def f(a: pl.Tensor, trips: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                n = a.shape[0]
+                for i in pl.range(0, trips, 1):
+                    n, tmp = i + 1, 2
+                return n
+        """)
+        ctx = _make_ctx(
+            "f",
+            source,
+            param_names=["a", "trips"],
+            tensor_meta={"a": TensorMeta((64, 32), DataType.FP32)},
+        )
+        program = passes.convert_to_ssa()(pl.parse_program(specialize("FoldedForWrite", [ctx])))
+        assert "FREE_VAR" not in python_print(program)
+
+    @pytest.mark.parametrize("cond, expected", [(True, 96), (False, 3)])
+    def test_if_branch_local_folded_shape_does_not_leak_to_else_unpack(self, cond, expected):
+        src = """
+            def f(a, cond):
+                if cond:
+                    M, N = a.shape
+                    x = M + N
+                else:
+                    M, N = 1, 2
+                    x = M + N
+                return x
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(src, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None, cond) == expected
+
+    def test_for_sibling_loop_folded_shape_does_not_leak_to_fresh_unpack(self):
+        src = """
+            def f(a):
+                total = 0
+                for _ in range(1):
+                    M, N = a.shape
+                    total = total + M + N
+                for i in range(2):
+                    M, N = i, 2
+                    total = total + M + N
+                return total
+        """
+        namespace: dict[str, Any] = {}
+        exec(self._transform(src, {"a": TensorMeta((64, 32), DataType.FP32)}), namespace)
+        assert namespace["f"](None) == 96 + (0 + 2) + (1 + 2)
 
     def test_chained_assignment_keeps_rhs_snapshot(self):
         """Chains evaluate once and do not read stale inlined or renamed targets."""
@@ -4906,6 +5447,3336 @@ def test_jit_explicit_recorded_local_dependency_remains_rejected():
         pytest.raises(UndefinedVariableError, match="Undefined variable 'ready'"),
     ):
         chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_jit_repeated_branch_unpack_compiles_and_keeps_latest_value(reverse):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], flag: pl.Scalar[pl.BOOL]
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            if flag:
+                x, y = 1.0, 2.0
+                x, y = y, x
+            else:
+                x, y = 3.0, 4.0
+                if reverse:
+                    x, y = y, x
+            tile = pl.load(a, [0, 0], [16, 16])
+            tile = pl.add(tile, x)
+            pl.store(tile, [0, 0], out)
+        return out
+
+    # Check the public specialization-to-SSA boundary as well as final codegen.
+    rendered = python_print(passes.convert_to_ssa()(entry.specialize()))
+    assert "FREE_VAR" not in rendered
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
+@pytest.mark.parametrize("dead", [False, True])
+def test_jit_invariant_and_dead_shape_writes_keep_unroll_compilable(dead):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], flag: pl.Scalar[pl.BOOL]
+    ):
+        n, m = a.shape
+        for i in pl.range(2):
+            n, m = a.shape
+            if flag:
+                if dead and not dead:
+                    n, m = 1, 2
+            for j in pl.unroll(n):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, m]), [0, 0], out)
+        return out
+
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
+@pytest.mark.parametrize("repeat_then", [False, True])
+def test_jit_branch_local_unpack_keeps_explicit_yield_names_aligned(repeat_then):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], flag: pl.Scalar[pl.BOOL]
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            if flag:
+                if repeat_then:
+                    x, y = 1.0, 2.0
+                x, y = pl.yield_(3.0, 4.0)
+            else:
+                if not repeat_then:
+                    x, y = 5.0, 6.0
+                x, y = pl.yield_(7.0, 8.0)
+            tile = pl.load(a, [0, 0], [16, 16])
+            tile = pl.add(tile, x + y)
+            pl.store(tile, [0, 0], out)
+        return out
+
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
+def test_jit_pure_overwrite_does_not_publish_dead_tensor_join():
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32],
+        b: pl.Tensor[[16, 16], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        flag: pl.Scalar[pl.BOOL],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            if flag:
+                x, _y = a, a
+                x, _y = b, b
+            else:
+                x, _y = a, a
+            x = a
+            pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+@pytest.mark.parametrize("dead_tensor_write, loop_guard", [(False, False), (True, False), (False, True)])
+def test_jit_live_shape_scan_keeps_unroll_constant(dead_tensor_write, loop_guard):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]], flag: pl.Scalar[pl.BOOL]
+    ):
+        n, _m = a.shape
+        if dead_tensor_write:
+            for i in pl.range(2):
+                if False:
+                    a = out
+                n, _m = a.shape
+        elif flag:
+            if loop_guard:
+                for i in pl.range(2):
+                    if n == 16:
+                        pass
+                    else:
+                        n, _unused = 1, 2
+            elif n == 16:
+                pass
+            else:
+                n, _unused = 1, 2
+        for j in pl.unroll(n):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+def _transform_branch_source(source: str, tensor_meta: dict[str, TensorMeta] | None = None) -> str:
+    function = ast.parse(textwrap.dedent(source)).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    transformer = BodyTransformer(
+        tensor_meta=tensor_meta if tensor_meta is not None else {"a": TensorMeta((64, 32), DataType.FP32)},
+        dep_names=set(),
+        param_names=[arg.arg for arg in function.args.args],
+        initial_used_names={
+            item.id
+            for item in ast.walk(function)
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+        },
+    )
+    function.body = transformer.transform_body(function.body)
+    return ast.unparse(ast.fix_missing_locations(function))
+
+
+def _run_branch_source(source: str, *args: Any, tensor_meta: dict[str, TensorMeta] | None = None) -> Any:
+    namespace: dict[str, Any] = {
+        "pl": SimpleNamespace(
+            range=range,
+            unroll=range,
+            scope=nullcontext,
+            manual_scope=nullcontext,
+            at=lambda *args, **kwargs: nullcontext(),
+            Level=SimpleNamespace(CORE_GROUP=0),
+            yield_=lambda value: value,
+            tensor=SimpleNamespace(dim=lambda tensor, index: tensor.shape[index]),
+        ),
+        "use": lambda value: value,
+    }
+    exec(_transform_branch_source(source, tensor_meta), namespace)
+    return namespace["f"](*args)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+def test_branch_yield_keeps_outer_loop_carry(trips, flag, loop):
+    source = f"""
+        def f(trips, flag):
+            x = 1
+            i = 0
+            {loop}
+                if flag:
+                    x = pl.yield_(x + 1)
+                else:
+                    x = pl.yield_(x + 2)
+                x = x + 10
+                i = i + 1
+            return x
+    """
+    assert _run_branch_source(source, trips, flag) == 1 + trips * (11 if flag else 12)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("exit_stmt", ["pass", "continue", "break"])
+def test_folded_branch_write_updates_loop_exit(trips, flag, exit_stmt):
+    source = f"""
+        def f(a, trips, flag):
+            x = 0
+            for i in pl.range(trips):
+                if flag:
+                    x = a.shape[0]
+                    {exit_stmt}
+                else:
+                    x = x + 1
+            return x
+    """
+    assert _run_branch_source(source, None, trips, flag) == (64 if trips and flag else trips)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_returning_branch_keeps_surviving_shape_fact(reverse):
+    early, live = "n = 1\nreturn 0", "n = a.shape[0]"
+    left, right = (live, early) if reverse else (early, live)
+    source = (
+        "def f(a, flag):\n"
+        "    if flag:\n" + textwrap.indent(left, "        ") + "\n"
+        "    else:\n" + textwrap.indent(right, "        ") + "\n"
+        "    for j in pl.unroll(n):\n        use(j)\n    return n\n"
+    )
+    transformed = _transform_branch_source(source)
+    assert "pl.unroll(64)" in transformed
+    assert _run_branch_source(source, None, reverse) == 64
+    assert _run_branch_source(source, None, not reverse) == 0
+
+
+@pytest.mark.parametrize("condition", ["False", "m != 32"])
+def test_dead_tensor_write_preserves_invariant_dimension(condition):
+    source = f"""
+        def f(a, b):
+            n, m = a.shape
+            for i in pl.range(2):
+                if {condition}:
+                    a = b
+                n = a.shape[0]
+                for j in pl.unroll(n):
+                    use(j)
+    """
+    assert "pl.unroll(64)" in _transform_branch_source(source)
+
+
+def test_changed_dimension_preserves_independent_guard_fact():
+    source = """
+        def f(a):
+            n, m = a.shape
+            for i in pl.range(2):
+                n = 3
+                if m != 32:
+                    m = 1
+            for j in pl.unroll(m):
+                use(j)
+    """
+    assert "pl.unroll(32)" in _transform_branch_source(source)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2, 3, 4])
+def test_loop_shape_invalidation_propagates_transitively(trips):
+    source = """
+        def f(a, trips):
+            n, m = a.shape
+            k = a.shape[0]
+            for i in pl.range(trips):
+                if m != 32:
+                    k = 7
+                if n != 64:
+                    m = 9
+                n = 3
+            return n, m, k
+    """
+    expected = (64, 32, 64) if trips == 0 else (3, 32 if trips == 1 else 9, 64 if trips < 3 else 7)
+    assert _run_branch_source(source, None, trips) == expected
+
+
+def test_shape_read_before_conditional_overwrite_remains_constant():
+    source = """
+        def f(a, flag):
+            n = a.shape[0]
+            if flag:
+                for j in pl.unroll(n):
+                    use(j)
+                n = 3
+            return n
+    """
+    assert "pl.unroll(64)" in _transform_branch_source(source)
+    assert _run_branch_source(source, None, True) == 3
+    assert _run_branch_source(source, None, False) == 64
+
+
+@pytest.mark.parametrize("exit_kind", ["break", "continue", "return"])
+def test_jit_terminating_arm_does_not_publish_dead_tensor_join(exit_kind):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32],
+        b: pl.Tensor[[16, 16], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        flag: pl.Scalar[pl.BOOL],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            for i in pl.range(2):
+                if flag:
+                    x, _y = a, a
+                    x, _y = b, b
+                    if exit_kind == "break":
+                        break
+                    elif exit_kind == "continue":
+                        continue
+                    else:
+                        return out
+                else:
+                    x, _y = a, a
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+def test_jit_nested_overwrite_drops_unused_tensor_join():
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32],
+        b: pl.Tensor[[16, 16], pl.BF16],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        first: pl.Scalar[pl.BOOL],
+        second: pl.Scalar[pl.BOOL],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            if first:
+                x, _y = a, a
+                x, _y = b, b
+            else:
+                x, _y = a, a
+            if second:
+                x = a
+            else:
+                x = a
+            pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2])
+def test_shape_write_without_if_keeps_zero_trip_predecessor(trips):
+    source = """
+        def f(a, trips):
+            x = 0
+            for i in pl.range(trips):
+                x = a.shape[0]
+            return x
+    """
+    assert _run_branch_source(source, None, trips) == (64 if trips else 0)
+
+
+@pytest.mark.parametrize(
+    "shape_write",
+    [
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=Error,
+                reason="Existing ConvertToSSA failure for branch yields in an implicit loop (4cfbeb15)",
+            ),
+        ),
+        True,
+    ],
+)
+def test_jit_branch_updates_keep_outer_loop_carry(shape_write):
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        trips: pl.Scalar[pl.INDEX],
+        flag: pl.Scalar[pl.BOOL],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            x = 1
+            for i in pl.range(trips):
+                if shape_write:
+                    if flag:
+                        x, _unused = a.shape
+                    else:
+                        x = x + 2
+                elif flag:
+                    x = pl.yield_(x + 1)
+                else:
+                    x = pl.yield_(x + 2)
+                x = x + 10
+            for j in pl.range(x):
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+def test_jit_loop_change_preserves_independent_unroll_bound():
+    @pl.jit
+    def entry(a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+        _n, m = a.shape
+        for i in pl.range(2):
+            _n = 3
+            if m != 16:
+                m = 1
+        for j in pl.unroll(m):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+        return out
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize(
+    "condition,live_arm",
+    [
+        ("a.shape[0] == 16", True),
+        ("False and flag", False),
+        ("True or flag", True),
+        ("not (False and flag)", True),
+        ("flag and False", False),
+        ("flag or True", True),
+        ("not (flag and False)", True),
+        ("(trips > 0) and False", False),
+        ("((trips + 0) > 0) and False", False),
+        ("((trips - 1) <= 0) or True", True),
+        ("((trips * 2) > 0) and False", False),
+        ("((trips & 1) == 0) or True", True),
+        ("(-trips > 0) and False", False),
+        ("((trips ^ 3) != 0) or True", True),
+    ],
+)
+def test_loop_shape_guard_preserves_unroll_bound(loop, condition, live_arm):
+    then_body, else_body = ("pass", "n = 1") if live_arm else ("n = 1", "pass")
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n, _m = a.shape
+                i = 0
+                {loop}
+                    if {condition}:
+                        {then_body}
+                    else:
+                        {else_body}
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    specialized = specialize("Before", [ctx])
+    assert "pl.unroll(16)" in specialized
+    program = pl.parse_program(specialized)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("graph_capture,read_body", [(False, False), (True, False), (True, True)])
+def test_capture_overwrite_materializes_only_live_tensor_join(graph_capture, read_body):
+    tensor = "x" if read_body else "a"
+    work = f"pl.store(pl.load({tensor}, [0, 0], [16, 16]), [0, 0], out)"
+    capture = (
+        'with pl.graph("recording") as x:\n    with pl.at(level=pl.Level.CORE_GROUP):\n        ' + work
+        if graph_capture
+        else "with pl.at(level=pl.Level.CORE_GROUP) as x:\n    " + work
+    )
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            if flag:
+                x, _y = a, a
+                x, _y = b, b
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                x, _y = a, a
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            CAPTURE
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[x]):
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("    CAPTURE", textwrap.indent(capture, "    "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": meta if read_body else TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+_TENSOR_ALIAS_WRITES = [
+    pytest.param("x = y", id="single"),
+    pytest.param("x, _unused = y, y", id="tuple"),
+    pytest.param("x = _unused = y", id="chained"),
+    pytest.param("x: pl.Tensor[{shape}, pl.FP32] = y", id="annotated"),
+]
+
+
+@pytest.mark.parametrize("assignment", _TENSOR_ALIAS_WRITES)
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_loop_tensor_alias_preserves_unroll_bound(assignment, loop, initialized):
+    assignment = assignment.format(shape="[16, 16]")
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                {"x = a" if initialized else "pass"}
+                y = a
+                n, _m = a.shape
+                i = 0
+                {loop}
+                    {assignment}
+                    if x.shape[0] == 16:
+                        pass
+                    else:
+                        n = 1
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("Before", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("assignment", _TENSOR_ALIAS_WRITES)
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 2, 3])
+def test_loop_tensor_alias_updates_guard_across_iterations(assignment, loop, trips):
+    assignment = assignment.format(shape="[64, 32]")
+    source = f"""
+        def f(a, b, trips):
+            x = a
+            y = a
+            n = a.shape[0]
+            i = 0
+            {loop}
+                {assignment}
+                if x.shape[0] == 64:
+                    pass
+                else:
+                    n = 1
+                y = b
+                i = i + 1
+            return n
+    """
+    a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 32))
+    assert _run_branch_source(source, a, b, trips) == (64 if trips < 2 else 1)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2])
+def test_while_condition_tracks_tensor_rebinding(trips):
+    source = """
+        def f(a, b, trips):
+            x = a
+            i = 0
+            while i < trips and x.shape[0] == 64:
+                x = b
+                i = i + 1
+            return i
+    """
+    a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 32))
+    assert _run_branch_source(source, a, b, trips) == min(trips, 1)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("ending", ["break", "continue"])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_loop_control_preserves_last_binding_at_exit(loop, ending, flag, initialized):
+    source = f"""
+        def f(flag):
+            {"x = 0" if initialized else "pass"}
+            i = 0
+            {loop}
+                i = i + 1
+                if flag:
+                    x, y = 1, 0
+                    x, y = 2, 0
+                    {ending}
+                else:
+                    x, y = 3, 0
+                    x, y = 4, 0
+            return x
+    """
+    assert _run_branch_source(source, flag) == (2 if flag else 4)
+
+
+def test_continue_publishes_binding_needed_only_by_next_iteration():
+    source = """
+        def f():
+            total = 0
+            for i in pl.range(3):
+                if i == 0:
+                    x, y = 1, 0
+                    x, y = 2, 0
+                    continue
+                total = total + x
+            return total
+    """
+    assert _run_branch_source(source) == 4
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        "[x, y] = [a, b]\n[x, y] = [y, x]",
+        "(x, y), z = (a, b), a\n(x, y), z = (y, z), x",
+        "[x, [y, z]] = [a, [b, a]]\n[x, [y, z]] = [y, [z, x]]",
+        "x, (x, y) = a, (b, a)",
+    ],
+)
+def test_sequence_target_normalization_compiles_and_keeps_rhs_order(bindings):
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+            BINDINGS
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("    BINDINGS", textwrap.indent(bindings, "    "))
+    fp32, bf16 = TensorMeta((16, 16), DataType.FP32), TensorMeta((16, 16), DataType.BF16)
+    ctx = _make_ctx(
+        "entry", source, param_names=["a", "b", "out"], tensor_meta={"a": fp32, "b": bf16, "out": bf16}
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+    a, b = object(), object()
+    executable = "def f(a, b):\n" + textwrap.indent(bindings, "    ") + "\n    return x\n"
+    assert _run_branch_source(executable, a, b) is b
+
+
+def test_nested_unpack_evaluates_unknown_rhs_once():
+    source = """
+        def f(a, b):
+            [x, (y, x)] = produce(a, b)
+            return x, y
+    """
+    calls = []
+
+    def produce(a, b):
+        calls.append((a, b))
+        return a, (b, a)
+
+    namespace = {"produce": produce}
+    exec(_transform_branch_source(source), namespace)
+    a, b = object(), object()
+    assert namespace["f"](a, b) == (a, b)
+    assert calls == [(a, b)]
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("trips", [0, 2])
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+def test_fresh_tensor_alias_facts_stay_with_their_branch(flag, trips, loop):
+    source = f"""
+        def f(a, b, flag, trips):
+            n = a.shape[0]
+            i = 0
+            {loop}
+                if flag:
+                    x = a
+                else:
+                    x = b
+                if x.shape[0] == 64:
+                    pass
+                else:
+                    n = 1
+                i = i + 1
+            return n
+    """
+    a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 32))
+    assert _run_branch_source(source, a, b, flag, trips) == (1 if trips and not flag else 64)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(1):", "while i < 1:"])
+def test_inactive_capture_break_does_not_change_loop_exit_metadata(loop):
+    source = f"""
+        def f(a, b):
+            i = 0
+            {loop}
+                i = i + 1
+                if False:
+                    with pl.at() as done:
+                        pass
+                    x, y = b, b
+                    x, y = b, b
+                    break
+                x, y = a, a
+            n, m = x.shape
+            for j in pl.unroll(n):
+                use(j)
+            return n
+    """
+    assert "pl.unroll(64)" in _transform_branch_source(source)
+    assert _run_branch_source(source, SimpleNamespace(shape=(64, 32)), None) == 64
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("ending", ["break", "continue"])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_unreachable_loop_write_preserves_unroll_bound(loop, ending, guarded):
+    ending = f"if a.shape[0] == 16:\n    {ending}" if guarded else ending
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n, _m = a.shape
+                i = 0
+                {loop}
+                    i = i + 1
+                    ENDING
+                    n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    source = textwrap.dedent(source).replace("            ENDING", textwrap.indent(ending, "            "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("tensor", ["a", "x"])
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "n = {tensor}.shape[0]",
+        "n, _m = {tensor}.shape",
+        "[n, _m] = {tensor}.shape",
+        "n = other = {tensor}.shape[0]",
+        "n: pl.INT64 = {tensor}.shape[0]",
+        "n: pl.Scalar[pl.INDEX] = {tensor}.shape[0]",
+        "n: pl.Scalar[pl.INT64] = {tensor}.shape[0]",
+    ],
+)
+def test_loop_shape_copy_preserves_unroll_bound(loop, tensor, assignment):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n, _m = a.shape
+                i = 0
+                {loop}
+                    x = a
+                    {assignment.replace("{tensor}", tensor)}
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 2])
+def test_fresh_shape_copy_observes_source_changes(loop, trips):
+    source = f"""
+        def f(a, b, trips):
+            n = a.shape[0]
+            i = 0
+            {loop}
+                x = a
+                n = x.shape[0]
+                a = b
+                i = i + 1
+            return n
+    """
+    a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 32))
+    assert _run_branch_source(source, a, b, trips) == (64 if trips < 2 else 16)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_dominating_alias_keeps_facts_before_later_rebind(loop, guarded):
+    shape_read = "if x.shape[0] != 16:\n    n = 1" if guarded else "n = x.shape[0]"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n, _m = a.shape
+                i = 0
+                {loop}
+                    x = a
+                    SHAPE_READ
+                    x = b
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    source = textwrap.dedent(source).replace(
+        "            SHAPE_READ", textwrap.indent(shape_read, "            ")
+    )
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out"],
+        tensor_meta={"a": meta, "b": TensorMeta((32, 16), DataType.FP32), "out": meta},
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 1:"])
+@pytest.mark.parametrize("shape_read", ["n, _m = x.shape", "n = x.shape[0]"])
+def test_loop_exit_join_retains_shared_tensor_metadata(loop, shape_read):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                i = 0
+                {loop}
+                    i = i + 1
+                    if flag:
+                        x, _y = a, a
+                        x, _y = a, a
+                        break
+                    else:
+                        x, _y = a, a
+                {shape_read}
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("ending", ["break", "continue"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_public_specializer_publishes_top_level_loop_exits(loop, ending, flag):
+    source = f"""
+        def f(flag):
+            i = 0
+            {loop}
+                i = i + 1
+                if flag:
+                    x, y = 1.0, 0.0
+                    x, y = 2.0, 0.0
+                    {ending}
+                else:
+                    x, y = 3.0, 0.0
+            return x
+    """
+    ctx = _make_ctx("f", textwrap.dedent(source), param_names=["flag"], scalar_dtypes={"flag": DataType.BOOL})
+    generated = ast.parse(specialize("LoopExits", [ctx]))
+    function = next(
+        node for node in ast.walk(generated) if isinstance(node, ast.FunctionDef) and node.name == "f"
+    )
+    function.decorator_list = []
+    function.returns = None
+    function.args.args = [arg for arg in function.args.args if arg.arg != "self"]
+    for arg in function.args.args:
+        arg.annotation = None
+    executable = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+    namespace: dict[str, Any] = {"pl": SimpleNamespace(range=range)}
+    exec(compile(executable, "<specialized loop>", "exec"), namespace)
+    assert namespace["f"](flag) == (2.0 if flag else 3.0)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("operator,ending,expected", [("and", "False", 0), ("or", "True", 1)])
+@pytest.mark.parametrize("probe_expr", ["probe()", "(probe() == True)", "(probe() + 0 > 0)"])
+def test_boolean_suffix_preserves_effectful_prefix(flag, operator, ending, expected, probe_expr):
+    function = _parse_func(f"""
+        def f(flag):
+            if flag {operator} {probe_expr} {operator} {ending}:
+                return 1
+            return 0
+    """)
+    transformer = BodyTransformer(
+        tensor_meta={}, dep_names=set(), param_names=["flag"], scalar_params={"flag"}
+    )
+    function.body = transformer.transform_body(function.body)
+    calls = []
+
+    def probe():
+        calls.append(True)
+        return True
+
+    namespace: dict[str, Any] = {"probe": probe}
+    executable = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+    exec(compile(executable, "<Boolean prefix>", "exec"), namespace)
+    assert namespace["f"](flag) == expected
+    assert len(calls) == int(flag if operator == "and" else not flag)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+def test_returning_loop_arm_does_not_change_surviving_unroll_bound(loop):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                i = 0
+                {loop}
+                    if flag:
+                        n = 1
+                        return out
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("Before", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("ending", ["break", "continue", "return out"])
+def test_compound_loop_exit_skips_unreachable_shape_write(loop, ending):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                i = 0
+                {loop}
+                    i = i + 1
+                    if flag:
+                        {ending}
+                    else:
+                        {ending}
+                    n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    specialized = specialize("CompoundExit", [ctx])
+    assert "pl.unroll(16)" in specialized
+    program = pl.parse_program(specialized)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize(
+    "assignment,shape_read", [("n = 1", ""), ("a = pl.reshape(b, [16, 16])", "n = a.shape[0]")]
+)
+def test_return_only_loop_preserves_zero_trip_shape_facts(loop, assignment, shape_read):
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                i = 0
+                {loop}
+                    {assignment}
+                    return out
+                {shape_read}
+                for j in pl.unroll(n):
+                    pl.store(pl.load(b, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "trips"],
+        tensor_meta={"a": meta, "b": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX},
+    )
+    specialized = specialize("ReturnOnly", [ctx])
+    assert "pl.unroll(16)" in specialized
+    program = pl.parse_program(specialized)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("condition", ["flag", "True", "False"])
+@pytest.mark.parametrize(
+    "target,left,right",
+    [("[x, y]", "3.0, 4.0", "7.0, 8.0"), ("[x, [y]]", "3.0, (4.0,)", "7.0, (8.0,)")],
+)
+def test_sequence_yield_publishes_leaf_outputs(condition, target, left, right):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if {condition}:
+                    {target} = pl.yield_({left})
+                else:
+                    {target} = pl.yield_({right})
+                tile = pl.load(a, [0, 0], [16, 16])
+                pl.store(pl.add(pl.add(tile, x), y), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("YieldLeaves", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("condition,live_arm", [("True", True), ("False", False), ("flag or True", True)])
+def test_return_only_loop_ignores_inactive_capture_arm(condition, live_arm):
+    live = "n = 1\nreturn out"
+    dead = (
+        "with pl.at(level=pl.Level.CORE_GROUP) as done:\n"
+        "    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)"
+    )
+    then, other = (live, dead) if live_arm else (dead, live)
+    source = (
+        textwrap.dedent(f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX], flag: pl.Scalar[pl.BOOL]):
+            n = a.shape[0]
+            for i in pl.range(trips):
+                if {condition}:
+                    THEN
+                else:
+                    OTHER
+            for j in pl.unroll(n):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """)
+        .replace("            THEN", textwrap.indent(then, "            "))
+        .replace("            OTHER", textwrap.indent(other, "            "))
+    )
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "out", "trips", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "flag": DataType.BOOL},
+    )
+    specialized = specialize("ReturnCapture", [ctx])
+    assert "pl.unroll(16)" in specialized
+    program = pl.parse_program(specialized)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [1, 2, 3])
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("ending", ["pass", "continue"])
+def test_conditional_loop_local_carries_latest_value(loop, trips, repeat, ending):
+    initial = "x, y = 0, 0\nx, y = 1, 2" if repeat else "x, y = 1, 2"
+    source = textwrap.dedent(f"""
+        def f(trips):
+            i = 0
+            {loop}
+                if i == 0:
+                    INITIAL
+                x, y = x + 1, y + 1
+                i = i + 1
+                {ending}
+            return x, y
+    """).replace("            INITIAL", textwrap.indent(initial, "            "))
+    assert _run_branch_source(source, trips) == (1 + trips, 2 + trips)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "return out",
+        "if flag:\n    return out\nelse:\n    return out",
+        "if flag:\n    return out\n"
+        "    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)\n"
+        "else:\n    return out",
+    ],
+)
+def test_dead_capture_body_read_does_not_publish_pending_join(ending):
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            if flag:
+                x, y = a, a
+                x, y = b, b
+            else:
+                x, y = a, a
+            with pl.at(level=pl.Level.CORE_GROUP) as x:
+                ENDING
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("        ENDING", textwrap.indent(ending, "        "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("DeadCaptureRead", [ctx]))
+    assert program.get_function("entry") is not None
+
+
+def test_boolean_suffix_preserves_trapping_arithmetic():
+    function = _parse_func("""
+        def f(trips):
+            if (12 // trips > 0) and False:
+                return 1
+            return 0
+    """)
+    transformer = BodyTransformer(
+        tensor_meta={}, dep_names=set(), param_names=["trips"], scalar_params={"trips"}
+    )
+    function.body = transformer.transform_body(function.body)
+    namespace: dict[str, Any] = {}
+    executable = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+    exec(compile(executable, "<trapping Boolean prefix>", "exec"), namespace)
+    assert namespace["f"](2) == 0
+    with pytest.raises(ZeroDivisionError):
+        namespace["f"](0)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("target,value", [("x", "SOURCE"), ("x, _y", "SOURCE, SOURCE")])
+def test_loop_pure_overwrite_discards_unused_tensor_join(loop, target, value):
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                i = 0
+                {loop}
+                    if flag:
+                        {target} = {value.replace("SOURCE", "a")}
+                        {target} = {value.replace("SOURCE", "b")}
+                    else:
+                        {target} = {value.replace("SOURCE", "a")}
+                    {target} = {value.replace("SOURCE", "a")}
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                    i = i + 1
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("LoopOverwrite", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("scope", ["scope", "manual_scope"])
+@pytest.mark.parametrize("loop", ["for j in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_transparent_scope_sibling_loops_carry_latest_value(scope, loop, trips, repeat):
+    initial = "x, y = 0, 0\nx, y = 1, 0" if repeat else "x, y = 1, 0"
+    source = textwrap.dedent(f"""
+        def f(trips):
+            for first in pl.range(1):
+                with pl.{scope}():
+                    INITIAL
+            i = 0
+            {loop}
+                with pl.{scope}():
+                    x, y = x + 1, y
+                i = i + 1
+            return x, y
+    """).replace("            INITIAL", textwrap.indent(initial, "            "))
+    assert _run_branch_source(source, trips) == (1 + trips, 0)
+
+
+@pytest.mark.parametrize("scope", ["scope(mode=pl.ScopeMode.MANUAL)", "manual_scope()"])
+@pytest.mark.parametrize("loop", ["for j in pl.range(trips):", "while i < trips:"])
+def test_jit_transparent_scope_sibling_loop_carry_compiles(scope, loop):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first, (x, y) in pl.range(1, init_values=(0.0, 0.0)):
+                    with pl.{scope}:
+                        x, y = 1.0, 0.0
+                    x, y = pl.yield_(x, y)
+                i = 0
+                {loop}
+                    with pl.{scope}:
+                        x, y = x + 1.0, y
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX},
+        auto_scope=False,
+    )
+    program = pl.parse_program(specialize("ScopedCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for j in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("inner_loop", ["for k in pl.range(inner_trips):", "while k < inner_trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("inner_trips", [0, 1])
+def test_sibling_loop_carry_survives_skipped_nested_write(loop, inner_loop, trips, inner_trips):
+    source = f"""
+        def f(trips, inner_trips):
+            for first in pl.range(1):
+                x, y = 0, 0
+                x, y = 1, 0
+            i = 0
+            {loop}
+                k = 0
+                {inner_loop}
+                    x, y = 9, 0
+                    k = k + 1
+                x, y = x + 1, y
+                i = i + 1
+            return x, y
+    """
+    expected = 10 if trips and inner_trips else 1 + trips
+    assert _run_branch_source(source, trips, inner_trips) == (expected, 0)
+
+
+@pytest.mark.parametrize("loop", ["for j in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("inner_loop", ["for k in pl.range(inner_trips):", "while k < inner_trips:"])
+def test_jit_sibling_loop_carry_after_nested_loop_compiles(loop, inner_loop):
+    source = f"""
+        def entry(
+            a: pl.Tensor, out: pl.Out[pl.Tensor],
+            trips: pl.Scalar[pl.INDEX], inner_trips: pl.Scalar[pl.INDEX],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first, (x, y) in pl.range(1, init_values=(0.0, 0.0)):
+                    x, y = 0.0, 0.0
+                    x, y = 1.0, 0.0
+                    x, y = pl.yield_(x, y)
+                i = 0
+                {loop}
+                    k = 0
+                    {inner_loop}
+                        x, y = 9.0, 0.0
+                        k = k + 1
+                    x, y = x + 1.0, y
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "trips", "inner_trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "inner_trips": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("NestedCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("scope", ["scope", "manual_scope"])
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize(
+    "case", ["increment", "optional_increment", "overwrite", "optional_overwrite", "overwrite_or_increment"]
+)
+def test_scoped_sibling_carry_through_conditionals(scope, loop, trips, flag, case):
+    then = "x, y = 9, 0" if "overwrite" in case else "x, y = x + 1, y"
+    other = (
+        "pass"
+        if case.startswith("optional")
+        else "x, y = 10, 0"
+        if case == "overwrite"
+        else "x, y = x + 2, y"
+    )
+    source = f"""
+        def f(trips, flag):
+            for first in pl.range(1):
+                with pl.{scope}():
+                    x, y = 0, 0
+                    x, y = 1, 0
+            i = 0
+            {loop}
+                if flag:
+                    {then}
+                else:
+                    {other}
+                i = i + 1
+            return x, y
+    """
+    expected = 1
+    for _ in range(trips):
+        if flag:
+            expected = 9 if "overwrite" in case else expected + 1
+        elif not case.startswith("optional"):
+            expected = 10 if case == "overwrite" else expected + 2
+    assert _run_branch_source(source, trips, flag) == (expected, 0)
+
+
+@pytest.mark.parametrize("scope", ["scope", "manual_scope"])
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("inner_loop", ["for k in pl.range(inner_trips):", "while k < inner_trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("inner_trips", [0, 2])
+def test_scoped_sibling_carry_only_updated_in_nested_loop(scope, loop, inner_loop, trips, inner_trips):
+    source = f"""
+        def f(trips, inner_trips):
+            for first in pl.range(1):
+                with pl.{scope}():
+                    x, y = 0, 0
+                    x, y = 1, 0
+            i = 0
+            {loop}
+                k = 0
+                {inner_loop}
+                    x, y = x + 1, y
+                    k = k + 1
+                i = i + 1
+            return x, y
+    """
+    assert _run_branch_source(source, trips, inner_trips) == (1 + trips * inner_trips, 0)
+
+
+@pytest.mark.parametrize("scope", ["scope(mode=pl.ScopeMode.MANUAL)", "manual_scope()"])
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("region", ["if flag:", "for k in pl.range(inner_trips):", "while k < inner_trips:"])
+def test_jit_scoped_sibling_carry_through_nested_regions_compiles(scope, loop, region):
+    source = f"""
+        def entry(
+            a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX],
+            inner_trips: pl.Scalar[pl.INDEX], flag: pl.Scalar[pl.BOOL],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first, (x, y) in pl.range(1, init_values=(0.0, 0.0)):
+                    with pl.{scope}:
+                        x, y = 0.0, 0.0
+                        x, y = 1.0, 0.0
+                    x, y = pl.yield_(x, y)
+                i = 0
+                {loop}
+                    k = 0
+                    {region}
+                        x, y = x + 1.0, y
+                        k = k + 1
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "trips", "inner_trips", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "inner_trips": DataType.INDEX, "flag": DataType.BOOL},
+        auto_scope=False,
+    )
+    program = pl.parse_program(specialize("NestedRegionCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 2])
+def test_nested_loop_shadow_does_not_replace_sibling_alias(loop, trips):
+    source = f"""
+        def f(trips):
+            for first in pl.range(1):
+                with pl.manual_scope():
+                    x = 0
+                    x = 1
+            i = 0
+            {loop}
+                for x in pl.range(2):
+                    x = x + 7
+                i = i + 1
+            return x
+    """
+    assert _run_branch_source(source, trips) == 1
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("kind", ["constant_dead", "returning_arm", "after_compound_return"])
+def test_scoped_sibling_dead_store_keeps_invariant_shape(loop, kind):
+    dead = {
+        "constant_dead": "if False:\n    n = 1",
+        "returning_arm": "if flag:\n    n = 1\n    return out",
+        "after_compound_return": (
+            "if flag:\n    return out\nelse:\n    return out\nwith pl.manual_scope():\n    n = 1"
+        ),
+    }[kind]
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first in pl.range(1):
+                    with pl.manual_scope():
+                        n = a.shape[0]
+                i = 0
+                {loop}
+                    DEAD
+                    i = i + 1
+                for row in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("            DEAD", textwrap.indent(dead, "            "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "out", "trips", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "flag": DataType.BOOL},
+        auto_scope=False,
+    )
+    program = pl.parse_program(specialize("DeadScopedStore", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+def test_jit_scoped_sibling_pure_overwrite_preserves_zero_trip(loop):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first, (x, y) in pl.range(1, init_values=(0.0, 0.0)):
+                    with pl.manual_scope():
+                        x, y = 0.0, 0.0
+                        x, y = 1.0, 0.0
+                    x, y = pl.yield_(x, y)
+                i = 0
+                {loop}
+                    if flag:
+                        x, y = 9.0, 0.0
+                    else:
+                        x, y = 10.0, 0.0
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "trips", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "flag": DataType.BOOL},
+        auto_scope=False,
+    )
+    program = pl.parse_program(specialize("OverwriteCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+def test_jit_scoped_sibling_dead_predecessor_keeps_tensor_types_separate(loop):
+    source = f"""
+        def entry(
+            a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor],
+            trips: pl.Scalar[pl.INDEX], flag: pl.Scalar[pl.BOOL],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first in pl.range(1):
+                    with pl.manual_scope():
+                        x = a
+                        x = b
+                i = 0
+                {loop}
+                    if flag:
+                        x = a
+                    else:
+                        x = a
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                    i = i + 1
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "trips", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX, "flag": DataType.BOOL},
+        auto_scope=False,
+    )
+    program = pl.parse_program(specialize("DeadPredecessor", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_jit_sibling_nested_fresh_locals_compile_without_outer_carries(loop, repeat):
+    update = "row = row + 1" if repeat else "pass"
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for first in pl.range(2):
+                    for sb in pl.range(2):
+                        row = sb * 8
+                        {update}
+                        pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+                i = 0
+                {loop}
+                    for sb in pl.range(2):
+                        row = sb * 8 + 16
+                        {update}
+                        pl.store(pl.load(a, [row, 0], [1, 16]), [row, 0], out)
+                    i = i + 1
+            return out
+    """
+    meta = TensorMeta((32, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("FreshNestedLocals", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("bound", [0, 2])
+@pytest.mark.parametrize("initializer", ["0.0", "x"])
+@pytest.mark.parametrize("output", ["x", "result"])
+def test_explicit_range_carry_header_shadows_outer_unpack_alias(bound, initializer, output):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                x, y = 0.0, 0.0
+                x, y = 10.0, 0.0
+                for i, (x,) in pl.range({bound}, init_values=({initializer},)):
+                    {output} = pl.yield_(x + 1.0)
+                tile = pl.add(pl.load(a, [0, 0], [16, 16]), {output})
+                pl.store(tile, [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out"],
+        tensor_meta={"a": meta, "out": meta},
+    )
+    specialized = specialize("ExplicitRangeCarry", [ctx])
+    program = pl.parse_program(specialized)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+    loop = next(node for node in ast.walk(ast.parse(specialized)) if isinstance(node, ast.For))
+    assignment = loop.body[0]
+    assert isinstance(assignment, ast.Assign) and isinstance(assignment.value, ast.Call)
+    increment = assignment.value.args[0]
+    assert isinstance(increment, ast.BinOp) and isinstance(increment.left, ast.Name)
+    assert increment.left.id == "x"
+    if initializer == "x":
+        assert isinstance(loop.iter, ast.Call)
+        initial = next(keyword.value for keyword in loop.iter.keywords if keyword.arg == "init_values")
+        assert isinstance(initial, ast.Tuple) and isinstance(initial.elts[0], ast.Name)
+        assert initial.elts[0].id != "x"
+
+
+def test_explicit_range_tensor_header_uses_initializer_metadata():
+    source = """
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                x, y = a, a
+                x, y = b, b
+                for i, (x,) in pl.range(2, init_values=(a,)):
+                    for row in pl.unroll(x.shape[0]):
+                        pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                    x = pl.yield_(x)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out"],
+        tensor_meta={"a": meta, "b": TensorMeta((32, 16), DataType.FP32), "out": meta},
+    )
+    specialized = specialize("TensorRangeCarry", [ctx])
+    program = pl.parse_program(specialized)
+    assert "pl.unroll(16)" in python_print(program)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+def test_metadata_dead_read_preserves_fresh_tensor_rebinding(loop):
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                i = 0
+                {loop}
+                    if a.shape[0] != 16:
+                        pl.load(x, [0, 0], [16, 16])
+                    x = a
+                    x = b
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                    i = i + 1
+            return out
+    """
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out"],
+        tensor_meta={
+            "a": TensorMeta((16, 16), DataType.FP32),
+            "b": TensorMeta((16, 16), DataType.BF16),
+            "out": TensorMeta((16, 16), DataType.BF16),
+        },
+    )
+    program = pl.parse_program(specialize("MetadataDeadRead", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("replacement", ["a", "b"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_loop_definite_overwrite_discards_incompatible_incoming_join(loop, nested, replacement, unpack):
+    write = f"x = {replacement}\npl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)"
+    if nested:
+        write = "for inner in pl.range(2):\n" + textwrap.indent(write, "    ")
+    then = "x, y = a, a\nx, y = b, b" if unpack else "x = a\nx = b"
+    other = "x, y = a, a" if unpack else "x = a"
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL],
+                  trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    THEN
+                else:
+                    OTHER
+                i = 0
+                {loop}
+                    WRITE
+                    i = i + 1
+            return out
+    """).replace("            WRITE", textwrap.indent(write, "            "))
+    source = source.replace("            THEN", textwrap.indent(then, "            "))
+    source = source.replace("            OTHER", textwrap.indent(other, "            "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    b_meta = TensorMeta((16, 16), DataType.BF16)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "b": b_meta, "out": meta if replacement == "a" else b_meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("LoopOverwrite", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("guard", ["a.shape[0] != 16", "alias.shape[0] != 16", "rows != 16"])
+@pytest.mark.parametrize("incoming_join", [False, True])
+def test_metadata_dead_read_does_not_carry_overwritten_conditional_join(loop, guard, incoming_join):
+    conditional = "if flag:\n    x = a\n    x = b\nelse:\n    x = a"
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                alias = a
+                rows = a.shape[0]
+                INCOMING
+                i = 0
+                {loop}
+                    if {guard}:
+                        pl.load(x, [0, 0], [16, 16])
+                    CONDITIONAL
+                    x = a
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                    i = i + 1
+            return out
+    """)
+    source = source.replace(
+        "        INCOMING", textwrap.indent(conditional if incoming_join else "pass", "        ")
+    )
+    source = source.replace("            CONDITIONAL", textwrap.indent(conditional, "            "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("ConditionalMetadataDeadRead", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(3):", "while i < 3:"])
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("guard_tensor", ["a", "alias"])
+def test_known_shape_guard_preserves_sibling_loop_carry(loop, manual, guard_tensor):
+    initial = "y, z = 0.0, 0.0\ny, z = 1.0, 0.0"
+    if manual:
+        initial = "with pl.manual_scope():\n" + textwrap.indent(initial, "    ")
+    source = textwrap.dedent(f"""
+        def f(a):
+            alias = a
+            alias = a
+            for setup in pl.unroll(1):
+                INITIAL
+            i = 0
+            {loop}
+                if {guard_tensor}.shape[0] == 64:
+                    y, z = y + 1.0, 0.0
+                i = i + 1
+            return y
+    """).replace("        INITIAL", textwrap.indent(initial, "        "))
+    assert _run_branch_source(source, SimpleNamespace(shape=(64, 32))) == 4.0
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(3):", "while i < 3:"])
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("guard_tensor", ["a", "alias"])
+def test_known_shape_guard_sibling_carry_compiles(loop, manual, guard_tensor):
+    initial = "y, z = 0.0, 0.0\ny, z = 1.0, 0.0"
+    if manual:
+        initial = "with pl.manual_scope():\n" + textwrap.indent(initial, "    ")
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            alias = a
+            alias = a
+            with pl.at(level=pl.Level.CORE_GROUP):
+                for setup in pl.unroll(1):
+                    INITIAL
+                i = 0
+                {loop}
+                    if {guard_tensor}.shape[0] == 16:
+                        y, z = y + 1.0, 0.0
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), y), [0, 0], out)
+            return out
+    """).replace("            INITIAL", textwrap.indent(initial, "            "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx("entry", source, param_names=["a", "out"], tensor_meta={"a": meta, "out": meta})
+    program = pl.parse_program(specialize("KnownShapeGuardCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+def test_break_tensor_write_preserves_continuing_shape_guard(loop):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                x = a
+                i = 0
+                {loop}
+                    i = i + 1
+                    if flag:
+                        x = pl.tensor.reshape(a, [16, 16])
+                        break
+                    if x.shape[0] != 16:
+                        n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    specialized = specialize("BreakShapeGuard", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("flag", [False, True])
+def test_break_shape_write_keeps_zero_trip_predecessor(loop, trips, flag):
+    source = f"""
+        def f(a, trips, flag):
+            n = a.shape[0]
+            i = 0
+            {loop}
+                i = i + 1
+                if flag:
+                    n = 7
+                    break
+            return n
+    """
+    assert _run_branch_source(source, SimpleNamespace(shape=(64, 32)), trips, flag) == (
+        7 if trips and flag else 64
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("trips", [0, 1, 2])
+def test_inner_break_writes_reach_outer_iteration(loop, trips):
+    source = f"""
+        def f(a, b, trips):
+            x = a
+            n = a.shape[0]
+            i = 0
+            {loop}
+                i = i + 1
+                for inner in pl.range(2):
+                    x = b
+                    break
+                if x.shape[0] != 64:
+                    n = 1
+            return n
+    """
+    a, b = SimpleNamespace(shape=(64, 32)), SimpleNamespace(shape=(16, 32))
+    assert _run_branch_source(source, a, b, trips) == (1 if trips else 64)
+
+
+@pytest.mark.parametrize(
+    "expression,dtype_name,error",
+    [
+        ("~flag", "FP32", "requires integer dtype"),
+        ("flag & 1", "FP32", "requires integer dtype"),
+        ("flag + other", "FP32", "requires same numeric dtype category"),
+        ("flag == True", "BOOL", "does not accept bool dtype"),
+        ("flag != False", "BOOL", "does not accept bool dtype"),
+        ("flag == (flag != False)", "BOOL", "does not accept bool dtype"),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["or True", "and False"])
+def test_boolean_suffix_preserves_scalar_type_errors(expression, dtype_name, error, suffix):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.{dtype_name}],
+                  other: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if ({expression}) {suffix}:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "other"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": getattr(DataType, dtype_name), "other": DataType.INDEX},
+    )
+    with pytest.raises(ParserSyntaxError, match=error):
+        pl.parse_program(specialize("ScalarTypeError", [ctx]))
+
+
+def test_boolean_suffix_preserves_rebound_scalar_type_error():
+    source = """
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.INDEX], other: pl.Scalar[pl.FP32]):
+            flag = other
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if (~flag) or True:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "other"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.INDEX, "other": DataType.FP32},
+    )
+    with pytest.raises(ParserSyntaxError, match="requires integer dtype"):
+        pl.parse_program(specialize("ReboundScalarTypeError", [ctx]))
+
+
+@pytest.mark.parametrize(
+    "expression,dtype_name",
+    [
+        ("flag * 2 + 1 > 0", "INDEX"),
+        ("(~flag & 3) > 0", "INDEX"),
+        ("flag * 2.0 > 0.0", "FP32"),
+    ],
+)
+def test_valid_scalar_operator_prefix_still_folds(expression, dtype_name):
+    dtype = getattr(DataType, dtype_name)
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.{dtype_name}]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                if ({expression}) and False:
+                    n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": dtype},
+    )
+    specialized = specialize("ValidScalarPrefix", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("setup", ["alias = a\nalias = b", "a, b = b, a"])
+@pytest.mark.parametrize("pattern", ["n, m", "[n, m]"])
+@pytest.mark.parametrize("rows", [16, 32])
+def test_renamed_tensor_shape_unpack_keeps_static_unroll(setup, pattern, rows):
+    tensor = "alias" if setup.startswith("alias") else "a"
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+            SETUP
+            {pattern} = {tensor}.shape
+            for i in pl.unroll(n):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load({tensor}, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("    SETUP", textwrap.indent(setup, "    "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out"],
+        tensor_meta={"a": meta, "b": TensorMeta((rows, 16), DataType.FP32), "out": meta},
+    )
+    specialized = specialize("RenamedShapeUnpack", [ctx])
+    assert f"pl.unroll({rows})" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_pending_tensor_merge_retains_loop_guard_metadata(loop, unpack):
+    binding = "x, _unused = a, a" if unpack else "x = a"
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                if flag:
+                    {binding}
+                    {binding}
+                else:
+                    {binding}
+                i = 0
+                {loop}
+                    i = i + 1
+                    if x.shape[0] == 16:
+                        pass
+                    else:
+                        n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    specialized = specialize("PendingMergeMetadata", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize(
+    "condition,later", [("flag and False", "flag = not flag"), ("trips > 0 and False", "trips = trips + 1")]
+)
+def test_later_scalar_store_preserves_earlier_guard_type(loop, condition, later):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                i = 0
+                {loop}
+                    if {condition}:
+                        n = 1
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                {later}
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX},
+    )
+    specialized = specialize("LaterScalarStore", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("shape_read", ["n = x.shape[0]", "n, m = x.shape"])
+def test_branch_restore_clears_stale_tensor_metadata_marker(shape_read):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                x = a
+                if flag:
+                    x = pl.tensor.reshape(a, [16, 16])
+                if flag:
+                    x = a
+                else:
+                    x = a
+                {shape_read}
+                for j in pl.unroll(n):
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("RestoredTensorMetadata", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(0):", "while False:"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_inactive_body_read_does_not_publish_incompatible_merge(loop, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    {first}
+                    {second}
+                else:
+                    {first}
+                {loop}
+                    unused = pl.load(x, [0, 0], [16, 16])
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("InactiveMergeRead", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("bound", ["0", "stop=0"])
+def test_empty_hardware_loop_preserves_static_shape_bound(ascend_backend, bound):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                with pl.reg_scope():
+                    for i in pl.hardware_loop({bound}):
+                        n = 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("EmptyHardwareLoop", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert compile_program(pl.parse_program(specialized), backend_type=ascend_backend).program is not None
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("bound", ["0", "stop=0"])
+@pytest.mark.parametrize("output", ["c", "result"])
+def test_empty_hardware_loop_retains_specialized_initializer(ascend_backend, bound, output):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                with pl.reg_scope():
+                    for i, (c,) in pl.hardware_loop({bound}, init_values=(n,)):
+                        {output} = pl.yield_(c + 1)
+                for j in pl.unroll({output}):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("EmptyHardwareInitializer", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert compile_program(pl.parse_program(specialized), backend_type=ascend_backend).program is not None
+
+
+@pytest.mark.parametrize("trips", [0, 1, 2, 3])
+@pytest.mark.parametrize("pattern", ["x, y", "[x, y]"])
+def test_device_scope_sibling_loop_preserves_incoming_and_carried_values(trips, pattern):
+    source = f"""
+        def f(a, b, trips):
+            for setup in pl.unroll(1):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    {pattern} = a, b
+                    {pattern} = b, a
+            for i in pl.range(trips):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    {pattern} = y, y
+            return x
+    """
+    assert _run_branch_source(source, 1, 2, trips) == (1 if trips else 2)
+
+
+def test_device_scope_sibling_loop_tensor_bindings_compile():
+    source = """
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], trips: pl.Scalar[pl.INDEX]):
+            for setup in pl.unroll(1):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    x, y = a, b
+                    x, y = b, a
+            for i in pl.range(trips):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    x, y = y, y
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "trips"],
+        tensor_meta={"a": meta, "b": meta, "out": meta},
+        scalar_dtypes={"trips": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("DeviceScopeCarry", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("axis", [0, 1, -2, -1])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("unpack", [False, True])
+@pytest.mark.parametrize("read", ["direct", "assign", "chain", "annotated", "tuple", "list"])
+def test_pending_tensor_merge_preserves_each_common_dimension(axis, nested, unpack, read):
+    first = "x, unused = b, b" if unpack else "x = b"
+    second = "x, unused = a, a" if unpack else "x = a"
+    setup = f"if flag:\n    {first}\n    {second}\nelse:\n    {first}"
+    if nested:
+        setup = "if flag:\n" + textwrap.indent(setup, "    ") + f"\nelse:\n    {first}"
+    dimension = f"x.shape[{axis}]"
+    targets = "n, m" if axis in {0, -2} else "m, n"
+    assignments = {
+        "direct": "pass",
+        "assign": f"n = {dimension}",
+        "chain": f"n = other = {dimension}",
+        "annotated": f"n: pl.Scalar[pl.INDEX] = {dimension}",
+        "tuple": f"{targets} = x.shape",
+        "list": f"[{targets}] = x.shape",
+    }
+    if read in {"chain", "annotated"}:
+        # These forms preserve an already-folded bound; fresh annotated/chain
+        # scalar stores retain their normal runtime binding semantics.
+        setup = f"n = a.shape[{axis}]\n" + setup
+    setup += "\n" + assignments[read]
+    bound = dimension if read == "direct" else "n"
+    source = (
+        textwrap.dedent("""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                SETUP
+                for j in pl.unroll(BOUND):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """)
+        .replace("        SETUP", textwrap.indent(setup, "        "))
+        .replace("BOUND", bound)
+    )
+    shape_a, shape_b = ((16, 32), (16, 64)) if axis in {0, -2} else ((32, 16), (64, 16))
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={
+            "a": TensorMeta(shape_a, DataType.FP32),
+            "b": TensorMeta(shape_b, DataType.FP32),
+            "out": TensorMeta(shape_a, DataType.FP32),
+        },
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("CommonBranchDimension", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("target", ["n", "x"])
+def test_pending_shape_unpack_preserves_each_branch_dimension(flag, target):
+    source = f"""
+        def f(a, b, flag):
+            if flag:
+                x = b
+                x = a
+            else:
+                x = b
+            {target}, m = x.shape
+            return {target}, m
+    """
+    function = ast.parse(textwrap.dedent(source)).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    transformer = BodyTransformer(
+        tensor_meta={"a": TensorMeta((16, 32), DataType.FP32), "b": TensorMeta((16, 64), DataType.FP32)},
+        dep_names=set(),
+        param_names=["a", "b", "flag"],
+        initial_used_names={
+            item.id
+            for item in ast.walk(function)
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+        },
+    )
+    function.body = transformer.transform_body(function.body)
+    namespace = {"pl": SimpleNamespace(tensor=SimpleNamespace(dim=lambda tensor, axis: tensor.shape[axis]))}
+    exec(ast.unparse(ast.fix_missing_locations(function)), namespace)
+    assert namespace["f"](SimpleNamespace(shape=(16, 32)), SimpleNamespace(shape=(16, 64)), flag) == (
+        16,
+        32 if flag else 64,
+    )
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("body", ["n = x.shape[0]", "n, m = x.shape", "if x.shape[0] != 16:\n    n = 1"])
+def test_pending_common_dimension_survives_loop_analysis(loop, body):
+    source = textwrap.dedent(f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                if flag:
+                    x = b
+                    x = a
+                else:
+                    x = b
+                i = 0
+                {loop}
+                    BODY
+                    i = i + 1
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("            BODY", textwrap.indent(body, "            "))
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={
+            "a": TensorMeta((16, 32), DataType.FP32),
+            "b": TensorMeta((16, 64), DataType.FP32),
+            "out": TensorMeta((16, 32), DataType.FP32),
+        },
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("CommonShapeLoop", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+def test_pending_shape_unpack_runtime_dimension_compiles():
+    source = """
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    x = b
+                    x = a
+                else:
+                    x = b
+                n, m = x.shape
+                for j in pl.range(m):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={
+            "a": TensorMeta((16, 32), DataType.FP32),
+            "b": TensorMeta((16, 64), DataType.FP32),
+            "out": TensorMeta((16, 32), DataType.FP32),
+        },
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("ProjectedShapeDimension", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("pattern", ["n, m", "[n, m]"])
+@pytest.mark.parametrize("setup", ["pass", "m = 7\n    m = 1"])
+def test_projected_shape_preserves_reads_before_outer_target_update(flag, pattern, setup):
+    source = f"""
+def f(a, b, m, flag):
+    {setup}
+    with pl.at(level=pl.Level.CORE_GROUP):
+        if flag:
+            x = b
+            x = a
+        else:
+            x = b
+        before = m
+        {pattern} = x.shape
+        return before, m
+"""
+    meta = {"a": TensorMeta((16, 32), DataType.INT32), "b": TensorMeta((16, 64), DataType.INT32)}
+    assert _run_branch_source(
+        source, SimpleNamespace(shape=(16, 32)), SimpleNamespace(shape=(16, 64)), 1, flag, tensor_meta=meta
+    ) == (1, 32 if flag else 64)
+
+
+def test_projected_shape_outer_target_update_compiles():
+    source = """
+        def entry(
+            a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor],
+            flag: pl.Scalar[pl.BOOL], m: pl.Scalar[pl.INDEX],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    x = b
+                    x = a
+                else:
+                    x = b
+                before = m
+                n, m = x.shape
+                for j in pl.range(m):
+                    pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), pl.cast(before, pl.INT32)), [0, 0], out)
+            return out
+    """
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag", "m"],
+        tensor_meta={
+            "a": TensorMeta((16, 32), DataType.INT32),
+            "b": TensorMeta((16, 64), DataType.INT32),
+            "out": TensorMeta((16, 16), DataType.INT32),
+        },
+        scalar_dtypes={"flag": DataType.BOOL, "m": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("ProjectedShapeOrder", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_pending_tensor_merge_preserves_common_dtype(nested):
+    setup = "if flag:\n    x = b\n    x = a\nelse:\n    x = b"
+    if nested:
+        setup = "if flag:\n" + textwrap.indent(setup, "    ") + "\nelse:\n    x = b"
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                SETUP
+                t = pl.cast(pl.load(a, [0, 0], [16, 16]), pl.BF16)
+                pl.store(pl.cast(t, x.dtype), [0, 0], out)
+            return out
+    """).replace("        SETUP", textwrap.indent(setup, "        "))
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={
+            "a": TensorMeta((16, 32), DataType.FP32),
+            "b": TensorMeta((16, 64), DataType.FP32),
+            "out": TensorMeta((16, 16), DataType.FP32),
+        },
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("SharedBranchDtype", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["range", "parallel"])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_dependency_comprehension_target_does_not_write_outer_shape(loop, axis):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            n = a.shape[{axis}]
+            with pl.manual_scope():
+                tasks = pl.array.create(1, pl.TASK_ID)
+                with pl.at(level=pl.Level.CORE_GROUP) as seed:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                tasks[0] = seed
+                for i in pl.{loop}(2):
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[tasks[0] for n in range(1)]):
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            for j in pl.unroll(n):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("ComprehensionLocal", [ctx])
+    assert f"pl.unroll({meta.shape[axis]})" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("condition", ["a.shape[0] != 16", "n != 16"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_shape_dead_capture_read_does_not_publish_pending_join(condition, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            n = a.shape[0]
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            with pl.at(level=pl.Level.CORE_GROUP) as x:
+                if {condition}:
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("ShapeDeadCaptureRead", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("bounds", ["1", "2, 5", "5, 1, -1"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_nonempty_literal_loop_discards_overwritten_pending_join(bounds, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            for i in pl.range({bounds}):
+                {first}
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 32), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("NonemptyOverwrite", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize(
+    "bound,dtype", [("1", DataType.BF16), ("trips", DataType.FP32), ("0", DataType.FP32)]
+)
+@pytest.mark.parametrize("multiple", [False, True])
+@pytest.mark.parametrize("unpack", [False, True])
+@pytest.mark.parametrize("scoped", [False, True])
+def test_explicit_carry_loop_preserves_overwrite_and_yield_order(bound, dtype, multiple, unpack, scoped):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    carry = "c, d" if multiple else "c,"
+    initial = "initial, initial" if multiple else "initial,"
+    update = "c, d = pl.yield_(c + 1.0, d + 1.0)" if multiple else "c = pl.yield_(c + 1.0)"
+    if scoped:
+        update = "with pl.manual_scope():\n" + textwrap.indent(update, "    ")
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL],
+                  trips: pl.Scalar[pl.INDEX], initial: pl.Scalar[pl.FP32]):
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            for i, ({carry}) in pl.range({bound}, init_values=({initial})):
+                {first}
+                UPDATE
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.add(pl.load(x, [0, 0], [16, 16]), c), [0, 0], out)
+            return out
+    """
+    source = textwrap.dedent(source).replace("        UPDATE", textwrap.indent(update, "        "))
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag", "trips", "initial"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 32), dtype), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "trips": DataType.INDEX, "initial": DataType.FP32},
+    )
+    program = pl.parse_program(specialize("ExplicitCarryOverwrite", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_empty_explicit_carry_preserves_unwritten_shape_and_output(nested):
+    body = textwrap.dedent("""
+        for i, (c,) in pl.range(0, init_values=(initial,)):
+            n = 32
+            c = pl.yield_(c + 1.0)
+        for j in pl.unroll(n):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), c), [0, 0], out)
+    """).strip()
+    if nested:
+        body = "for outer in pl.range(2):\n" + textwrap.indent(body, "    ")
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], initial: pl.Scalar[pl.FP32]):
+            n = a.shape[0]
+            BODY
+            return out
+    """).replace("    BODY", textwrap.indent(body, "    "))
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "out", "initial"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"initial": DataType.FP32},
+    )
+    specialized = specialize("EmptyExplicitCarry", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("control", ["break", "continue"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_nonempty_loop_control_keeps_path_before_overwrite(control, flag):
+    source = f"""
+        def f(a, b, flag):
+            if flag:
+                x = a
+                x = b
+            else:
+                x = a
+            for i in pl.range(2):
+                if flag:
+                    {control}
+                x = a
+            return x
+    """
+    assert _run_branch_source(source, 1, 2, flag) == (2 if flag else 1)
+
+
+@pytest.mark.parametrize("unpack", [False, True])
+@pytest.mark.parametrize("target,bound", [("x", "1"), ("n", "n - 15")])
+def test_dependency_comprehension_load_uses_private_target(unpack, target, bound):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            n = a.shape[0]
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            with pl.manual_scope():
+                tasks = pl.array.create(1, pl.TASK_ID)
+                with pl.at(level=pl.Level.CORE_GROUP) as seed:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                tasks[0] = seed
+                with pl.at(level=pl.Level.CORE_GROUP, deps=[tasks[{target}] for {target} in range({bound})]):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 32), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("ComprehensionPrivateLoad", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("unpack", [False, True])
+def test_pending_tensor_merge_preserves_whole_common_shape(unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            tmp = pl.create_tensor(x.shape, dtype=pl.FP32)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], tmp)
+                pl.store(pl.load(tmp, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 32), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("WholeCommonShape", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("axis", [0, 1, -1])
+@pytest.mark.parametrize(
+    "target,value", [("n,", "a.shape[AXIS],"), ("[n]", "[a.shape[AXIS]]"), ("(n,),", "(a.shape[AXIS],),")]
+)
+def test_sequence_shape_copy_preserves_invariant_loop_bound(axis, target, value):
+    value = value.replace("AXIS", str(axis))
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            n = a.shape[{axis}]
+            for i in pl.range(2):
+                {target} = {value}
+            for j in pl.unroll(n):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("SequenceShapeInvariant", [ctx])
+    assert f"pl.unroll({meta.shape[axis]})" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("construct", ["if", "loop"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_explicit_yield_locals_preserve_enclosing_shape(construct, nested, unpack):
+    store = "n, scratch = 1, 2" if unpack else "n = 1"
+    body = (
+        f"if flag:\n    {store}\n    z = pl.yield_(0)\nelse:\n    {store}\n    z = pl.yield_(1)"
+        if construct == "if"
+        else f"for i, (z,) in pl.range(2, init_values=(0,)):\n    {store}\n    z = pl.yield_(z + 1)"
+    )
+    body += "\nfor j in pl.unroll(n):\n    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)"
+    if nested:
+        body = "for outer in pl.range(2):\n" + textwrap.indent(body, "    ")
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                BODY
+            return out
+    """).replace("        BODY", textwrap.indent(body, "        "))
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("ExplicitLocalShape", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("unpack", [False, True])
+@pytest.mark.parametrize(
+    "bound,target,late_continue", [(1, "x", False), (2, "x", False), (2, "x", True), (2, "i", True)]
+)
+def test_loop_comprehension_read_does_not_expose_overwritten_outer_binding(
+    unpack, bound, target, late_continue
+):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    guard = "if i == 1:\n                        continue" if late_continue else "pass"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            if flag:
+                {first}
+                {second}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            else:
+                {first}
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            with pl.manual_scope():
+                tasks = pl.array.create(1, pl.TASK_ID)
+                with pl.at(level=pl.Level.CORE_GROUP) as seed:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                tasks[0] = seed
+                for i in pl.range({bound}):
+                    with pl.at(level=pl.Level.CORE_GROUP, deps=[tasks[{target}] for {target} in range(1)]):
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                    {guard}
+                    {first}
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 32), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("LoopComprehensionRead", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("trips", [0, 1])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_nonempty_scoped_loop_late_continue_keeps_latest_overwrite(trips, flag, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def f(a, b, flag, trips):
+            if flag:
+                {first}
+                {second}
+            else:
+                {first}
+            for prior in pl.range(trips):
+                {first}
+            with pl.manual_scope():
+                for i in pl.range(2):
+                    if i == 1:
+                        continue
+                    {first}
+            return x
+    """
+    assert _run_branch_source(source, 1, 2, flag, trips) == 1
+
+
+@pytest.mark.parametrize("bounds,guard", [("2", "i == 1"), ("2, 0, -1", "i == 1"), ("1, 3", "i >= 2")])
+@pytest.mark.parametrize("control", ["break", "continue"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_late_loop_exit_discards_incompatible_unread_predecessor(bounds, guard, control, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.manual_scope():
+                if flag:
+                    {first}
+                    {second}
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                else:
+                    {first}
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            for i in pl.range({bounds}):
+                if {guard}:
+                    {control}
+                {first}
+            for j in pl.unroll(x.shape[0]):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": TensorMeta((16, 16), DataType.BF16), "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("LateExitOverwrite", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "bound,guard,control,trips,incoming",
+    [
+        ("2", "flag", "continue", 0, True),
+        ("2", "flag", "break", 0, True),
+        ("1", "i == 0", "continue", 0, True),
+        ("2", "i == 0", "break", 0, True),
+        ("trips", "i == 1", "continue", 0, True),
+        ("trips", "i == 1", "continue", 2, False),
+    ],
+)
+@pytest.mark.parametrize("flag", [False, True])
+def test_first_iteration_proof_keeps_observable_predecessor(bound, guard, control, trips, incoming, flag):
+    source = f"""
+        def f(a, b, flag, trips):
+            with pl.manual_scope():
+                if flag:
+                    x = a
+                    x = b
+                else:
+                    x = a
+            for i in pl.range({bound}):
+                if {guard}:
+                    {control}
+                x = a
+            return x
+    """
+    assert _run_branch_source(source, 1, 2, flag, trips) == (2 if flag and incoming else 1)
+
+
+@pytest.mark.parametrize("control", ["break", "continue"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_late_loop_exit_preserves_fresh_body_binding_type(control, unpack):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    {first}
+                    {second}
+                else:
+                    {first}
+                for i in pl.range(2):
+                    if i == 1:
+                        {control}
+                    {second}
+                    pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    b_meta = TensorMeta((16, 16), DataType.BF16)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": b_meta, "out": b_meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("LateExitFreshType", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+def test_explicit_yield_keeps_existing_runtime_variable_updates():
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL], seed: pl.Scalar[pl.FP32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                counter = seed
+                for i, (z,) in pl.range(2, init_values=(0,)):
+                    counter = counter + 1.0
+                    z = pl.yield_(z + 1)
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), counter), [0, 0], out)
+            return out
+    """)
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        source,
+        param_names=["a", "out", "flag", "seed"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "seed": DataType.FP32},
+    )
+    program = pl.parse_program(specialize("ExplicitMutableVariable", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("output", ["result", "carry"])
+@pytest.mark.parametrize("copy_bound", [False, True])
+def test_empty_loop_tensor_result_retains_initializer_shape(output, copy_bound):
+    assignment = f"n = {output}.shape[0]" if copy_bound else "pass"
+    bound = "n" if copy_bound else f"{output}.shape[0]"
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            for i, (carry,) in pl.range(0, init_values=(a,)):
+                {output} = pl.yield_(carry)
+            {assignment}
+            for j in pl.unroll({bound}):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load({output}, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("EmptyTensorOutputShape", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("output", ["c", "result"])
+@pytest.mark.parametrize("initializer", ["n", "a.shape[0]"])
+def test_empty_loop_scalar_result_retains_specialized_initializer(output, initializer):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            n = a.shape[0]
+            for i, (c,) in pl.range(0, init_values=({initializer},)):
+                {output} = pl.yield_(c + 1)
+            for j in pl.unroll({output}):
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 32), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    specialized = specialize("EmptyScalarOutput", [ctx])
+    assert "pl.unroll(16)" in specialized
+    assert (
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910).program is not None
+    )
+
+
+@pytest.mark.parametrize("bound", ["2", "trips"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_split_region_yield_keeps_generated_binding_before_terminator(bound, unpack):
+    first = "x, y = seed, seed" if unpack else "x = seed"
+    second = "x, y = seed + 1.0, seed" if unpack else "x = seed + 1.0"
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL],
+                  seed: pl.Scalar[pl.FP32], trips: pl.Scalar[pl.INDEX]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    {first}
+                    {second}
+                else:
+                    {first}
+                for i, (c,) in pl.range({bound}, init_values=(seed,)):
+                    {first}
+                    for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        c = pl.yield_(c + 1.0)
+                for lane2 in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x + c), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag", "seed", "trips"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL, "seed": DataType.FP32, "trips": DataType.INDEX},
+    )
+    program = pl.parse_program(specialize("SplitYieldBinding", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("spmd", [False, True])
+def test_repeated_multi_output_submit_preserves_unpack_shape(spmd):
+    @pl.jit.incore
+    def kernel(
+        a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+        b: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        a = pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), 1.0), [0, 0], a)
+        b = pl.store(pl.add(pl.load(b, [0, 0], [16, 16]), 2.0), [0, 0], b)
+        return b, a
+
+    @pl.jit
+    def entry(
+        a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+        b: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+    ):
+        x, y = a, b
+        if spmd:
+            (x, y), done = pl.spmd_submit(kernel, x, y, core_num=1)
+            (x, y), done = pl.spmd_submit(kernel, x, y, core_num=1, deps=[done])
+        else:
+            (x, y), done = pl.submit(kernel, x, y)
+            (x, y), done = pl.submit(kernel, x, y, deps=[done])
+        return x, y
+
+    assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
+
+
+@pytest.mark.parametrize("condition", ["1 + 1", "1 - 1", "1.0 + 1.0", "-(1 + 1)"])
+@pytest.mark.parametrize("statement", ["if", "while"])
+def test_numeric_condition_expression_preserves_type_error(condition, statement):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                {statement} {condition}:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    with pytest.raises(ParserTypeError, match="condition must be a Bool-typed scalar"):
+        pl.parse_program(specialize("NumericConditionExpression", [ctx]))
+
+
+def test_numeric_condition_literal_keeps_existing_semantics():
+    source = """
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if 2:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry", textwrap.dedent(source), param_names=["a", "out"], tensor_meta={"a": meta, "out": meta}
+    )
+    program = pl.parse_program(specialize("NumericConditionLiteral", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+def test_boolean_suffix_preserves_bare_float_operand_error():
+    source = """
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.FP32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag or True:
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.FP32},
+    )
+    specialized = specialize("BareFloatCondition", [ctx])
+    assert "flag or True" in specialized
+    # The normal parser currently accepts this BoolOp; native assembly rejects
+    # its FP32 operand where an i1 is required. Specialization must preserve it.
+    with pytest.raises(PartialCodegenError, match="different type than prior uses"):
+        compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910)
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        "for i in pl.range(0):",
+        "for i in pl.range(0, attrs={}):",
+        "for i in pl.parallel(0, attrs={}):",
+        "for i in pl.unroll(0, attrs={}):",
+        "for i in pl.pipeline(0, stage=2):",
+        "for i in pl.pipeline(0, stage=2, attrs={}):",
+        "for i in pl.pipeline(4, 4, stage=2):",
+        "for i in pl.range(4, 4):",
+        "for i in pl.range(4, 1):",
+        "for i in pl.range(1, 4, -1):",
+        "while False:",
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_statically_empty_loop_keeps_shape_bound_folded(loop, nested):
+    empty = loop + "\n    n = 1"
+    if nested:
+        empty = "for outer in pl.range(2):\n" + textwrap.indent(empty, "    ")
+    source = textwrap.dedent("""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                n = a.shape[0]
+                EMPTY
+                for j in pl.unroll(n):
+                    pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """).replace("        EMPTY", textwrap.indent(empty, "        "))
+    if "-1" in loop:
+        # Descending ranges belong to orchestration; device loops require a
+        # positive step. The while fixtures above require kernel placement.
+        source = textwrap.dedent("""
+            def entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+                n = a.shape[0]
+                EMPTY
+                for j in pl.unroll(n):
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                return out
+        """).replace("    EMPTY", textwrap.indent(empty, "    "))
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx("entry", source, param_names=["a", "out"], tensor_meta={"a": meta, "out": meta})
+    program = pl.parse_program(specialize("EmptyLoop", [ctx]))
+    assert "pl.unroll(16)" in python_print(program)
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(trips):", "while i < trips:"])
+@pytest.mark.parametrize("nested, inner_trips", [(False, 1), (True, 0), (True, 1)])
+@pytest.mark.parametrize("trips", [0, 2])
+@pytest.mark.parametrize("flag", [False, True])
+def test_loop_overwrite_keeps_observed_zero_trip_join(loop, nested, inner_trips, trips, flag):
+    write = "x = 9\nobserved = x"
+    if nested:
+        write = "for inner in pl.range(inner_trips):\n" + textwrap.indent(write, "    ")
+    source = textwrap.dedent(f"""
+        def f(trips, inner_trips, flag):
+            if flag:
+                x, y = 1, 0
+                x, y = 3, 0
+            else:
+                x, y = 2, 0
+            i = 0
+            {loop}
+                WRITE
+                i = i + 1
+            return x
+    """).replace("        WRITE", textwrap.indent(write, "        "))
+    expected = 9 if trips and inner_trips else 3 if flag else 2
+    assert _run_branch_source(source, trips, inner_trips, flag) == expected
+
+
+@pytest.mark.parametrize("bounds, expected", [("3", 3), ("3, 0, -1", 6), ("0, 4, 2", 2)])
+def test_empty_loop_detection_preserves_nonempty_ranges(bounds, expected):
+    source = f"""
+        def f():
+            total = 0
+            for i in pl.range({bounds}):
+                total = total + i
+            return total
+    """
+    assert _run_branch_source(source) == expected
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_nested_loop_overwrite_keeps_previous_outer_iteration(loop, flag):
+    source = f"""
+        def f(flag):
+            if flag:
+                x, y = 1, 0
+                x, y = 3, 0
+            else:
+                x, y = 2, 0
+            inner_trips = 1
+            i = 0
+            {loop}
+                for inner in pl.range(inner_trips):
+                    x = 9
+                inner_trips = 0
+                i = i + 1
+            return x
+    """
+    assert _run_branch_source(source, flag) == 9
+
+
+def test_empty_loop_detection_preserves_zero_step_error():
+    with pytest.raises(ValueError, match="range.*must not be zero"):
+        _run_branch_source("""
+            def f():
+                for i in pl.range(0, 0, 0):
+                    pass
+        """)
+
+
+@pytest.mark.parametrize("loop", ["for i in pl.range(2):", "while i < 2:"])
+def test_nested_overwrite_backedge_compiles_through_default_pipeline(loop):
+    source = f"""
+        def entry(a: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                if flag:
+                    x, y = 1.0, 0.0
+                    x, y = 3.0, 0.0
+                else:
+                    x, y = 2.0, 0.0
+                inner_trips = 1
+                i = 0
+                {loop}
+                    for inner in pl.range(inner_trips):
+                        x = 9.0
+                    inner_trips = 0
+                    i = i + 1
+                pl.store(pl.add(pl.load(a, [0, 0], [16, 16]), x), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "out", "flag"],
+        tensor_meta={"a": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    program = pl.parse_program(specialize("NestedBackedge", [ctx]))
+    assert compile_program(program, backend_type=BackendType.Ascend910).program is not None
+
+
+def test_empty_loop_detection_preserves_effectful_bound():
+    calls = []
+
+    def bound():
+        calls.append(True)
+        return 0
+
+    source = """
+        def f(bound):
+            result = 7
+            for i in pl.range(bound()):
+                result = 9
+            return result
+    """
+    assert _run_branch_source(source, bound) == 7
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("unpack", [False, True])
+@pytest.mark.parametrize("overwrite_after_graph", [False, True])
+def test_first_trip_graph_capture_preserves_outer_tensor(unpack, overwrite_after_graph):
+    first = "x, y = a, a" if unpack else "x = a"
+    second = "x, y = b, b" if unpack else "x = b"
+    overwrite = first if overwrite_after_graph else "pass"
+    source = f"""
+        def entry(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], flag: pl.Scalar[pl.BOOL]):
+            with pl.manual_scope():
+                if flag:
+                    {first}
+                    {second}
+                else:
+                    {first}
+            for i in pl.range(2):
+                with pl.graph("recording"):
+                    with pl.at(level=pl.Level.CORE_GROUP) as x:
+                        pl.store(pl.load(a, [0, 0], [16, 16]), [0, 0], out)
+                {overwrite}
+                if i == 0:
+                    continue
+                if i == 1:
+                    break
+                {first}
+            with pl.at(level=pl.Level.CORE_GROUP):
+                pl.store(pl.load(x, [0, 0], [16, 16]), [0, 0], out)
+            return out
+    """
+    meta = TensorMeta((16, 16), DataType.FP32)
+    ctx = _make_ctx(
+        "entry",
+        textwrap.dedent(source),
+        param_names=["a", "b", "out", "flag"],
+        tensor_meta={"a": meta, "b": meta, "out": meta},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    specialized = specialize("GraphFirstTripBinding", [ctx])
+    # A private TaskId cannot erase the true arm's tensor predecessor.
+    assert ("x = x_v1" in specialized) is not overwrite_after_graph
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        compiled = compile_program(pl.parse_program(specialized), backend_type=BackendType.Ascend910)
+    assert compiled.program is not None
 
 
 if __name__ == "__main__":

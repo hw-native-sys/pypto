@@ -13,6 +13,80 @@ x: pl.INT64 = expr
 y: pl.Tensor[[4], pl.FP32] = tensor_op(a)
 ```
 
+In `@pl.jit` functions, a tuple or list assignment resolves its entire right-hand
+side before rebinding any target, including nested sequence targets. For example,
+`x, y = y, x` swaps the current values even after earlier reassignments. Subsequent
+reads use the latest binding on the path that reaches them. An arm ending in
+`break` or `continue` does not join later statements in that iteration, but its
+latest bindings remain available at loop exit or in subsequent iterations.
+An arm ending in `return` does not contribute to subsequent bindings.
+Writes on a `break` path contribute to loop-exit bindings while facts for
+continuing paths remain independent.
+
+Multi-output `pl.submit` and `pl.spmd_submit` assignments keep the
+`(first, second), task_id` target structure while rebinding its individual names.
+
+Assignments to outer variables inside loops retain their incoming values when
+the loop executes zero times and carry updates between iterations. These
+bindings also pass through device scopes such as `pl.at`;
+SIMT-private stores and recorded Graph bodies keep their separate ownership.
+Static shape dimensions remain compile-time constants while their bindings are invariant;
+changing another dimension does not by itself invalidate an unroll bound.
+Copying the same static dimension through tuple or list targets inside a loop
+also preserves that bound.
+Tensor alias copies preserve known shape and dtype facts when the source and
+destination agree. Static dimensions of renamed aliases use the metadata of
+their current binding, including tuple and list shape unpacking.
+Deferred branch joins retain metadata shared by all incoming values. A constant dimension shared
+by every arm remains available even when other dimensions differ, without
+requiring a tensor value to be merged just to read that dimension. This applies
+to direct reads, scalar copies, and shape unpacking. Differing unpacked dimensions
+use fresh scalar results, and target updates stay at the original assignment so
+earlier reads retain their values. Shared dtypes also remain available when shapes
+differ. A whole `.shape` read remains constant when every dimension is shared,
+even when the incoming tensor dtypes differ. For runtime bindings, comprehension
+iteration targets and their reads are local; they neither consume nor invalidate
+enclosing values.
+Writes that can change those facts invalidate dependent copies
+before loop conditions and bodies are specialized,
+so later iterations cannot reuse facts that only held on entry.
+Reads behind guards that remain false under these invariant facts do not make
+an otherwise overwritten conditional binding loop-carried.
+Statically empty literal ranges, pipeline and hardware loops, and literal-false
+while loops preserve those facts. Their inactive bodies do not publish incoming
+deferred joins. Literal loop attributes do not affect emptiness detection; the
+parser still validates the original header. A definite loop-body overwrite can
+discard an unread incoming join;
+a later read still observes the predecessor when the loop executes zero times.
+A literal range guaranteed to execute has no zero-trip predecessor; break and
+continue paths still contribute their actual bindings.
+When the first iteration of a nonempty literal loop overwrites a binding before
+every live read, break, or continue, later exits carry the loop's current value
+without publishing the unused predecessor. Early exits and dynamic loop bounds
+retain their possible incoming values.
+Recorded Graph bodies do not establish this first-iteration overwrite proof;
+ordinary stores after the Graph can still establish it.
+This trip-count proof also applies to ranges with explicit `init_values` carries.
+Zero-trip loops retain their explicit output declarations, and generated binding
+copies precede explicit `pl.yield_` terminators, including inside transparent
+runtime scopes and `split_aiv` regions. Initializer reads and output bindings
+remain live even when the loop body never executes; outputs retain initializer
+tensor metadata and specialized integer constants.
+Hardware loops accept these initializer facts with either positional or keyword
+`stop` bounds inside their required register scope.
+Folded shape constants keep their enclosing values across explicit-yield branches
+and loops unless published by a yield. Local stores in these scopes do not create
+outer runtime bindings for those constants. Existing mutable runtime variables
+still retain their updates. Loop read analysis excludes comprehension-local names
+while retaining reads from their enclosing iterables.
+Loop-carried reads require a defined incoming value or an explicit `init_values`
+entry; this does not infer an initializer from an `i == 0` branch.
+A constant Boolean suffix does not suppress invalid scalar operators, non-Boolean
+runtime operands, or errors from prefixes that must be evaluated. A later scalar
+rebind does not invalidate type facts for earlier reads of the original parameter.
+Numeric constant expressions such as `if 1 + 1` retain the parser's Boolean
+condition requirement; they are not converted to Boolean literals by specialization.
+
 Augmented assignments such as `acc += ...` and `acc[...] += ...` are not
 supported. The parser reports the source statement and an explicit-assignment
 hint. For matrix reductions, use `matmul_acc` with `init_cond`:

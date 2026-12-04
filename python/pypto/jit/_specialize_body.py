@@ -10,16 +10,20 @@
 """Stateful AST body rewriting for JIT source specialization.
 
 Each transformer owns one function's tensor metadata, renaming, and lexical
-scope state. Metadata previews subclass the same transformer so their folding
-and rebinding rules stay aligned with emitted source.
+scope state. A dependency-driven scan tracks reachable writes and metadata
+values before specializing loops.
 """
 
 import ast
-from collections.abc import Iterator, Mapping
+import copy
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pypto.language.diagnostics import ParserError
-from pypto.pypto_core import arith, ir
+from pypto.pypto_core import DataType, arith, ir
 
 from . import _specialize_values as values
 from ._call_syntax import (
@@ -27,6 +31,7 @@ from ._call_syntax import (
     PLACEMENT_KEYWORDS,
     SUBMIT_DISPATCH_KEYWORDS,
     dependency_call,
+    submit_target,
 )
 from ._specialize_types import DynDim, TensorMeta
 
@@ -63,36 +68,828 @@ def _with_scope_names(node: ast.With) -> set[str | None]:
     return {_scope_call_name(item.context_expr) for item in node.items}
 
 
-def _constant_condition(node: ast.expr) -> bool | None:
-    """Resolve a literal-only condition using the DSL's expression semantics."""
-    if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, bool) else None
-    if not isinstance(node, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
-        return None
-    literal_nodes = (
-        ast.Constant,
-        ast.Compare,
-        ast.BoolOp,
-        ast.UnaryOp,
-        ast.BinOp,
-        ast.cmpop,
-        ast.boolop,
-        ast.unaryop,
-        ast.operator,
+def _shape_index_annotation(node: ast.expr) -> bool:
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "pl"
+        and node.value.attr == "Scalar"
+    ):
+        node = node.slice
+    return (isinstance(node, ast.Name) and node.id == "int") or (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "pl"
+        and node.attr in {"INT64", "INDEX"}
     )
-    if not all(isinstance(child, literal_nodes) for child in ast.walk(node)):
+
+
+def _pure_scalar_expression(node: ast.expr, names: set[str] | frozenset[str]) -> bool:
+    """Recognize scalar reads and arithmetic that cannot trap on runtime inputs."""
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (bool, int, float))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)):
+        return _pure_scalar_expression(node.operand, names)
+    if isinstance(node, ast.BinOp):
+        safe = isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor))
+        return (
+            safe and _pure_scalar_expression(node.left, names) and _pure_scalar_expression(node.right, names)
+        )
+    if isinstance(node, ast.Compare):
+        return all(
+            isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops
+        ) and all(_pure_scalar_expression(operand, names) for operand in (node.left, *node.comparators))
+    if isinstance(node, ast.BoolOp):
+        return all(_pure_scalar_expression(operand, names) for operand in node.values)
+    return False
+
+
+def _constant_condition(
+    node: ast.expr,
+    pure_names: set[str] | frozenset[str] = frozenset(),
+    scalar_dtypes: Mapping[str, DataType] | None = None,
+) -> bool | None:
+    """Fold Boolean constants without discarding effectful runtime prefixes."""
+
+    def resolve(current: ast.expr) -> tuple[bool | None, bool]:
+        if isinstance(current, ast.Name):
+            return None, current.id in pure_names and (scalar_dtypes or {}).get(current.id) == DataType.BOOL
+        if isinstance(current, ast.Constant):
+            literal = values.literal_condition(current)
+            return literal, literal is not None
+        if isinstance(current, ast.BoolOp):
+            known = True
+            for operand in current.values:
+                value, pure = resolve(operand)
+                if not pure:
+                    return None, False
+                if value is None:
+                    known = False
+                elif isinstance(current.op, ast.And) and not value:
+                    return False, True
+                elif isinstance(current.op, ast.Or) and value:
+                    return True, True
+            return (isinstance(current.op, ast.And) if known else None), True
+        if isinstance(current, ast.UnaryOp) and isinstance(current.op, ast.Not):
+            value, pure = resolve(current.operand)
+            return (None if value is None else not value), pure
+        if not isinstance(current, (ast.Compare, ast.UnaryOp, ast.BinOp)):
+            return None, False
+        literal_nodes = (
+            ast.Constant,
+            ast.Compare,
+            ast.BoolOp,
+            ast.UnaryOp,
+            ast.BinOp,
+            ast.cmpop,
+            ast.boolop,
+            ast.unaryop,
+            ast.operator,
+        )
+        runtime = not all(isinstance(child, literal_nodes) for child in ast.walk(current))
+        names = {child.id for child in ast.walk(current) if isinstance(child, ast.Name)}
+        if runtime and (
+            not _pure_scalar_expression(current, pure_names) or not names <= (scalar_dtypes or {}).keys()
+        ):
+            return None, False
+
+        from pypto.language.parser.ast_parser import ASTParser  # noqa: PLC0415
+
+        try:
+            parser = ASTParser("<JIT condition>", [])
+            if runtime and scalar_dtypes is not None:
+                parser.scope_manager.enter_scope("function")
+                for name in names:
+                    variable = ir.Var(name, ir.ScalarType(scalar_dtypes[name]), ir.Span.unknown())
+                    parser.scope_manager.define_var(name, variable)
+            condition = parser.parse_expression(ast.fix_missing_locations(current))
+            if runtime:
+                return None, isinstance(
+                    condition.type, ir.ScalarType
+                ) and condition.type.dtype == DataType.BOOL
+            folded = arith.Analyzer().simplify(condition)
+        except (ParserError, TypeError, ValueError, OverflowError):
+            return None, False
+        return (bool(folded.value), True) if isinstance(folded, ir.ConstBool) else (None, False)
+
+    return resolve(node)[0]
+
+
+def _literal_loop_has_iterations(node: ast.For | ast.While) -> bool | None:
+    """Classify literal bounds without bypassing the parser's header checks."""
+    if isinstance(node, ast.While):
+        return values.literal_condition(node.test)
+    iterator = node.iter
+    if not (
+        isinstance(iterator, ast.Call)
+        and isinstance(iterator.func, ast.Attribute)
+        and isinstance(iterator.func.value, ast.Name)
+        and iterator.func.value.id == "pl"
+        and iterator.func.attr in {"range", "parallel", "unroll", "pipeline", "hardware_loop"}
+    ):
         return None
-
-    from pypto.language.parser.ast_parser import ASTParser  # noqa: PLC0415
-
-    # Names and calls would need the actual function scope. Let the normal
-    # parser handle those conditions, and retain diagnostics for invalid DSL.
+    arguments = iterator.args
+    if iterator.func.attr == "hardware_loop":
+        bounds_keywords = [keyword for keyword in iterator.keywords if keyword.arg != "init_values"]
+        if not arguments and len(bounds_keywords) == 1 and bounds_keywords[0].arg == "stop":
+            arguments = [bounds_keywords[0].value]
+        elif len(arguments) != 1 or bounds_keywords:
+            return None
+    elif not (
+        1 <= len(arguments) <= 3
+        and all(
+            keyword.arg in {"attrs", "init_values"}
+            or (iterator.func.attr == "pipeline" and keyword.arg == "stage")
+            for keyword in iterator.keywords
+        )
+    ):
+        return None
     try:
-        condition = ASTParser("<JIT condition>", []).parse_expression(ast.fix_missing_locations(node))
-        folded = arith.Analyzer().simplify(condition)
-    except (ParserError, TypeError, ValueError, OverflowError):
+        bounds = [ast.literal_eval(arg) for arg in arguments]
+        # Attributes do not change the trip count. Only accept literal values;
+        # keep the original header for the parser's schema/type validation.
+        for keyword in iterator.keywords:
+            if keyword.arg != "init_values":
+                ast.literal_eval(keyword.value)
+    except (TypeError, ValueError, SyntaxError):
         return None
-    return folded.value if isinstance(folded, ir.ConstBool) else None
+    if not all(type(bound) is int for bound in bounds):
+        return None
+    start, stop = (0, bounds[0]) if len(bounds) == 1 else bounds[:2]
+    step = bounds[2] if len(bounds) == 3 else 1
+    return (start < stop if step > 0 else start > stop) if step else None
+
+
+def _statically_empty_loop(node: ast.For | ast.While) -> bool:
+    return _literal_loop_has_iterations(node) is False
+
+
+@dataclass
+class _BindingMerge:
+    """A control-flow value, emitted only if a later statement needs it.
+
+    Keeping the arm bodies lets a later read publish their final bindings
+    without forcing unused, possibly differently typed locals into SSA phis.
+    Branches and loop exits share these objects; materialize each join once.
+    """
+
+    paths: list[tuple[list[ast.stmt], "ast.expr | _BindingMerge"]]
+    meta: TensorMeta | None
+    alias: str | None = None
+    target_alias: str | None = None
+    entry_alias: str | None = None
+    backedge: bool = False
+    static_shape: tuple[int | None, ...] | None = None
+    dtype: DataType | None = None
+
+
+def _common_static_shape(shapes: list[tuple[int | None, ...] | None]) -> tuple[int | None, ...] | None:
+    """Keep each exact dimension shared by all incoming tensor shapes."""
+    known = [shape for shape in shapes if shape is not None]
+    if len(known) != len(shapes) or not known or any(len(shape) != len(known[0]) for shape in known):
+        return None
+    return tuple(
+        dims[0] if all(dim == dims[0] for dim in dims) else None for dims in zip(*known, strict=True)
+    )
+
+
+def _static_tensor_shape(meta: TensorMeta) -> tuple[int | None, ...]:
+    return tuple(
+        dim if isinstance(dim := meta.actual_dim(axis), int) else None for axis in range(len(meta.shape))
+    )
+
+
+def _common_dtype(dtypes: list[DataType | None]) -> DataType | None:
+    first = dtypes[0]
+    if first is not None and all(dtype is not None and dtype == first for dtype in dtypes):
+        return first
+    return None
+
+
+@dataclass
+class _Bindings:
+    """Path-sensitive facts, saved independently for mutually exclusive arms."""
+
+    meta: dict[str, TensorMeta]
+    shapes: dict[str, int]
+    counts: dict[str, int]
+    depths: dict[str, int]
+    renames: dict[str, str]
+    merges: dict[str, _BindingMerge]
+
+    def declared_alias(self, name: str) -> str:
+        """Return the existing spelling beneath an unmaterialized join."""
+        if (merge := self.merges.get(name)) is not None:
+            return merge.alias or merge.entry_alias or self.renames.get(name, name)
+        return self.renames.get(name, name)
+
+    def value(self, name: str) -> ast.expr | _BindingMerge:
+        if name in self.merges:
+            pending = self.merges[name]
+            if pending.alias is None:
+                return pending
+            return ast.Name(id=pending.alias, ctx=ast.Load())
+        if name not in self.renames and name in self.shapes:
+            return ast.Constant(value=self.shapes[name])
+        return ast.Name(id=self.renames.get(name, name), ctx=ast.Load())
+
+    def metadata(self, name: str) -> TensorMeta | None:
+        """Read facts from the current value, including pending or unknown ones."""
+        if name in self.merges:
+            return self.merges[name].meta
+        if self.renames.get(name) == name:
+            return None
+        value = self.value(name)
+        return self.meta.get(value.id) if isinstance(value, ast.Name) else None
+
+    def static_shape(self, name: str) -> tuple[int | None, ...] | None:
+        if name in self.merges:
+            return self.merges[name].static_shape
+        meta = self.metadata(name)
+        if meta is None:
+            return None
+        return _static_tensor_shape(meta)
+
+    def dtype(self, name: str) -> DataType | None:
+        if name in self.merges:
+            return self.merges[name].dtype
+        meta = self.metadata(name)
+        return meta.dtype if meta is not None else None
+
+
+@dataclass(eq=False)
+class _TensorFact:
+    """A value's metadata and the consumers invalidated when it can change."""
+
+    meta: TensorMeta | None
+    shape: tuple[int | None, ...]
+    valid: bool = True
+    dependents: list[Callable[[], None]] = field(default_factory=list[Callable[[], None]])
+
+
+class _ScanExit(Enum):
+    LOOP = "loop"
+    BREAK = "break"
+    RETURN = "return"
+
+
+class _LexicalNames(ast.NodeVisitor):
+    """Collect enclosing reads or writes without comprehension/lambda locals."""
+
+    def __init__(self, ctx_type: type[ast.expr_context] = ast.Load) -> None:
+        self.ctx_type = ctx_type
+        self.names: set[str] = set()
+        self.private: dict[str, int] = {}
+
+    @contextmanager
+    def bind(self, names: set[str]) -> Iterator[None]:
+        for name in names:
+            self.private[name] = self.private.get(name, 0) + 1
+        try:
+            yield
+        finally:
+            for name in names:
+                self.private[name] -= 1
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, self.ctx_type) and not self.private.get(node.id, 0):
+            self.names.add(node.id)
+
+    def visit_For(self, node: ast.For) -> None:
+        if self.ctx_type is ast.Store:
+            self.visit(node.iter)
+            for statement in [*node.body, *node.orelse]:
+                self.visit(statement)
+        else:
+            self.generic_visit(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in [*node.args.defaults, *node.args.kw_defaults]:
+            if default is not None:
+                self.visit(default)
+        arguments = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+        arguments.extend(arg for arg in (node.args.vararg, node.args.kwarg) if arg is not None)
+        with self.bind({arg.arg for arg in arguments}):
+            self.visit(node.body)
+
+    def comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        with ExitStack() as scopes:
+            for generator in node.generators:
+                self.visit(generator.iter)
+                names = {
+                    item.id
+                    for item in ast.walk(generator.target)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                }
+                scopes.enter_context(self.bind(names))
+                for condition in generator.ifs:
+                    self.visit(condition)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+
+    visit_ListComp = comprehension
+    visit_SetComp = comprehension
+    visit_DictComp = comprehension
+    visit_GeneratorExp = comprehension
+
+
+class _LoopWriteScanner:
+    """Track lexical tensor facts and activate dependent writes once."""
+
+    def __init__(
+        self,
+        owner: "BodyTransformer",
+        node: ast.AST,
+        *,
+        include_with_captures: bool = True,
+        invariant_shapes: bool = False,
+        shape_folds: dict[str, int] | None = None,
+    ) -> None:
+        self.owner = owner
+        self.node = node
+        self.include_with_captures = include_with_captures
+        self.invariant_shapes = invariant_shapes
+        self.folds = shape_folds or {}
+        self.blocked = self.owner._names_by_ctx(self.node, ast.Store)
+        self.written: set[str] = set()
+        self.conditions: dict[int, bool | None] = {}
+        self.waiting: dict[str, list[Callable[[], None]]] = {}
+        self.pending: list[Callable[[], None]] = []
+        self.private: dict[str, int] = {}
+        self.entry_facts: dict[str, _TensorFact] = {}
+        self.local_facts: dict[str, _TensorFact | None] = {}
+        self.fact_history: list[tuple[str, bool, _TensorFact | None]] = []
+        self.loop_depth = 0
+        self.break_depth = int(isinstance(node, (ast.For, ast.While)))
+
+    def remember(self, name: str, fact: _TensorFact | None) -> None:
+        if not self.private.get(name, 0):
+            self.fact_history.append((name, name in self.local_facts, self.local_facts.get(name)))
+            self.local_facts[name] = fact
+
+    def restore(self, mark: int) -> dict[str, _TensorFact | None]:
+        changed: dict[str, _TensorFact | None] = {}
+        while len(self.fact_history) > mark:
+            name, existed, previous = self.fact_history.pop()
+            changed.setdefault(name, self.local_facts[name])
+            if existed:
+                self.local_facts[name] = previous
+            else:
+                self.local_facts.pop(name)
+        return changed
+
+    def invalidate(self, fact: _TensorFact) -> None:
+        if fact.valid:
+            fact.valid = False
+            self.pending.extend(fact.dependents)
+            fact.dependents.clear()
+
+    def watch(self, fact: _TensorFact, action: Callable[[], None]) -> None:
+        if fact.valid:
+            fact.dependents.append(action)
+        else:
+            self.pending.append(action)
+
+    def tensor_fact(self, name: str) -> _TensorFact | None:
+        if self.private.get(name, 0):
+            return None
+        if name in self.local_facts:
+            return self.local_facts[name]
+        if self.owner._var_renames.get(name) == name:
+            return None
+        if name in self.entry_facts:
+            return self.entry_facts[name]
+        merge = self.owner._branch_merges.get(name)
+        meta = (
+            merge.meta if merge is not None else self.owner._meta.get(self.owner._var_renames.get(name, name))
+        )
+        shape = merge.static_shape if merge is not None else _static_tensor_shape(meta) if meta else None
+        if shape is None:
+            return None
+        fact = self.entry_facts[name] = _TensorFact(meta, shape)
+        self.waiting.setdefault(name, []).append(lambda: self.invalidate(fact))
+        return fact
+
+    def join_facts(self, left: _TensorFact | None, right: _TensorFact | None) -> _TensorFact | None:
+        if left is right:
+            return left
+        if left is None or right is None:
+            return None
+        shape = _common_static_shape([left.shape, right.shape])
+        if shape is None:
+            return None
+        merged = _TensorFact(left.meta if left.meta == right.meta else None, shape)
+        self.watch(left, lambda: self.invalidate(merged))
+        self.watch(right, lambda: self.invalidate(merged))
+        return merged
+
+    def guarded_fact(
+        self, fact: _TensorFact | None, shapes: Mapping[str, int], tensors: Mapping[str, _TensorFact]
+    ) -> _TensorFact | None:
+        if fact is None:
+            return None
+        selected = _TensorFact(fact.meta, fact.shape)
+
+        def invalidate() -> None:
+            self.invalidate(selected)
+
+        self.watch(fact, invalidate)
+        for name in shapes:
+            self.waiting.setdefault(name, []).append(invalidate)
+        for condition_fact in tensors.values():
+            self.watch(condition_fact, invalidate)
+        return selected
+
+    def write(self, name: str) -> None:
+        if name not in self.written:
+            self.written.add(name)
+            self.pending.extend(self.waiting.pop(name, ()))
+
+    def store(self, name: str, source: _TensorFact | None, actions: list[Callable[[], None]]) -> None:
+        if self.private.get(name, 0):
+            return
+
+        def activate() -> None:
+            if source is None:
+                self.write(name)
+            else:
+                self.watch(source, lambda: self.write(name))
+
+        actions.append(activate)
+
+    def alias_target(self, target: ast.expr, value: ast.expr, actions: list[Callable[[], None]]) -> None:
+        bindings: list[tuple[str, _TensorFact | None, _TensorFact | None]] = []
+
+        def collect(pattern: ast.expr, rhs: ast.expr) -> None:
+            if isinstance(pattern, ast.Name):
+                shape_source = (
+                    self.tensor_fact(rhs.value.value.id)
+                    if isinstance(rhs, ast.Subscript)
+                    and isinstance(rhs.value, ast.Attribute)
+                    and isinstance(rhs.value.value, ast.Name)
+                    and pattern.id in self.invariant_shape_targets(ast.Assign(targets=[pattern], value=rhs))
+                    else None
+                )
+                bindings.append(
+                    (
+                        pattern.id,
+                        self.tensor_fact(rhs.id) if isinstance(rhs, ast.Name) else None,
+                        shape_source,
+                    )
+                )
+            elif (
+                isinstance(pattern, (ast.Tuple, ast.List))
+                and isinstance(rhs, (ast.Tuple, ast.List))
+                and len(pattern.elts) == len(rhs.elts)
+                and not any(isinstance(item, ast.Starred) for item in pattern.elts)
+            ):
+                for item, incoming in zip(pattern.elts, rhs.elts, strict=True):
+                    collect(item, incoming)
+            else:
+                self.plan(pattern, actions)
+
+        collect(target, value)
+        for name, incoming, shape_source in bindings:
+            if shape_source is not None:
+                self.remember(name, None)
+                self.store(name, shape_source, actions)
+                continue
+            previous = self.tensor_fact(name)
+            fresh = name not in self.local_facts and name not in self.owner._assign_count
+            stable = incoming is not None and (
+                fresh
+                or (
+                    previous is not None
+                    and incoming.meta == previous.meta
+                    and incoming.shape == previous.shape
+                )
+            )
+            self.remember(name, incoming)
+            self.store(name, incoming if stable else None, actions)
+
+    def statements(
+        self, body: list[ast.stmt], actions: list[Callable[[], None]]
+    ) -> list[Callable[[], None]] | _ScanExit:
+        """Return the next statement's actions, or distinguish loop and function exits."""
+        for statement in body:
+            following = self.plan(statement, actions)
+            if isinstance(following, _ScanExit):
+                return following
+            actions = following
+        return actions
+
+    def branch(
+        self, current: ast.If, actions: list[Callable[[], None]]
+    ) -> list[Callable[[], None]] | _ScanExit:
+        local = self.owner._unpublished_shape_names(current)
+        for name in local:
+            self.private[name] = self.private.get(name, 0) + 1
+        try:
+            return self._branch(current, actions, local)
+        finally:
+            for name in local:
+                self.private[name] -= 1
+
+    def _branch(
+        self, current: ast.If, actions: list[Callable[[], None]], local: set[str]
+    ) -> list[Callable[[], None]] | _ScanExit:
+        left: list[Callable[[], None]] = []
+        right: list[Callable[[], None]] = []
+        names = {
+            name
+            for name in self.owner._names_by_ctx(current.test, ast.Load)
+            if not self.private.get(name, 0) or (name in local and self.private[name] == 1)
+        }
+        facts = {name: self.folds[name] for name in names if name in self.folds}
+        tensor_facts = {name: fact for name in names if (fact := self.tensor_fact(name)) is not None}
+        constant = self.owner._scan_condition(current.test, self.blocked, {}, {})
+        initial_condition = self.owner._scan_condition(
+            current.test, self.blocked, facts, {name: fact.shape for name, fact in tensor_facts.items()}
+        )
+        mark = len(self.fact_history)
+        if constant is not None:
+            (inactive, active) = (
+                (current.orelse, current.body) if constant else (current.body, current.orelse)
+            )
+            (inactive_actions, active_actions) = (right, left) if constant else (left, right)
+            inactive_exit = self.statements(inactive, inactive_actions)
+            self.restore(mark)
+            active_exit = self.statements(active, active_actions)
+            then_exit, else_exit = (active_exit, inactive_exit) if constant else (inactive_exit, active_exit)
+            falls_through = isinstance(active_exit, list)
+        else:
+            then_exit = self.statements(current.body, left)
+            then_facts = self.restore(mark)
+            else_exit = self.statements(current.orelse, right)
+            else_facts = self.restore(mark)
+            then_live, else_live = isinstance(then_exit, list), isinstance(else_exit, list)
+            falls_through = then_live or else_live
+            if then_live and else_live:
+                for name in then_facts.keys() | else_facts.keys():
+                    previous = self.tensor_fact(name)
+                    left_fact = then_facts.get(name, previous)
+                    right_fact = else_facts.get(name, previous)
+                    merged = (
+                        self.guarded_fact(left_fact if initial_condition else right_fact, facts, tensor_facts)
+                        if initial_condition is not None and left_fact is not right_fact
+                        else self.join_facts(left_fact, right_fact)
+                    )
+                    self.remember(name, merged)
+            elif falls_through:
+                for name, fact in (then_facts if then_live else else_facts).items():
+                    self.remember(name, fact)
+
+        continuation: list[Callable[[], None]] = []
+        resumed = False
+
+        def resume() -> None:
+            nonlocal resumed
+            if not resumed:
+                resumed = True
+                self.pending.extend(continuation)
+
+        # Later statements are live only after a continuing selected arm.
+        # A changed condition can activate another arm through the worklist.
+        for arm_exit, arm_actions in ((then_exit, left), (else_exit, right)):
+            if isinstance(arm_exit, list):
+                arm_exit.append(resume)
+            elif arm_exit in (_ScanExit.RETURN, _ScanExit.BREAK):
+                arm_actions.clear()
+
+        def select() -> None:
+            active = {name: dim for (name, dim) in facts.items() if name not in self.written}
+            active_tensors = {name: fact.shape for name, fact in tensor_facts.items() if fact.valid}
+            condition = self.owner._scan_condition(current.test, self.blocked, active, active_tensors)
+            self.conditions[id(current)] = condition
+            if condition is None:
+                self.pending.extend(left)
+                self.pending.extend(right)
+                return
+            self.pending.extend(left if condition else right)
+            if self.owner._scan_condition(current.test, self.blocked, {}, {}) == condition:
+                return
+            inactive = right if condition else left
+            awakened = False
+
+            def wake() -> None:
+                nonlocal awakened
+                if not awakened:
+                    awakened = True
+                    self.conditions[id(current)] = None
+                    self.pending.extend(inactive)
+
+            for name in active:
+                self.waiting.setdefault(name, []).append(wake)
+            for name in active_tensors:
+                self.watch(tensor_facts[name], wake)
+
+        actions.append(select)
+        if falls_through:
+            return continuation
+        if constant is not None:
+            return then_exit if constant else else_exit
+        if then_exit is else_exit is _ScanExit.RETURN:
+            return _ScanExit.RETURN
+        return (
+            _ScanExit.BREAK
+            if then_exit in (_ScanExit.RETURN, _ScanExit.BREAK)
+            and else_exit in (_ScanExit.RETURN, _ScanExit.BREAK)
+            else _ScanExit.LOOP
+        )
+
+    def loop(self, current: ast.For | ast.While, actions: list[Callable[[], None]]) -> None:
+        if _statically_empty_loop(current):
+            if isinstance(current, ast.For):
+                self.plan(current.iter, actions)
+            self.statements(self.owner._empty_loop_assignments(current), actions)
+            self.statements(current.orelse, actions)
+            return
+        scoped: set[str] = set()
+        mark = len(self.fact_history)
+        if isinstance(current, ast.For):
+            self.plan(current.iter, actions)
+            scoped = (
+                self.owner._for_scoped_names(current) - self.owner._loop_yield_targets(current.body)
+            ) | self.owner._unpublished_shape_names(current)
+            for name in scoped:
+                self.private[name] = self.private.get(name, 0) + 1
+            self.plan(current.target, actions)
+        else:
+            self.plan(current.test, actions)
+        body_actions: list[Callable[[], None]] = []
+        self.loop_depth += 1
+        body_exit = self.statements(current.body, body_actions)
+        self.loop_depth -= 1
+        if body_exit not in (_ScanExit.RETURN, _ScanExit.BREAK):
+            actions.extend(body_actions)
+        for name in scoped:
+            self.private[name] -= 1
+        self.restore(mark)
+        self.statements(current.orelse, actions)
+        self.restore(mark)
+
+    def invariant_shape_targets(self, node: ast.Assign) -> set[str]:
+        """Recognize unchanged dimensions using facts available at this statement."""
+        source = node.value
+        index = None
+        if isinstance(source, ast.Subscript):
+            try:
+                index = ast.literal_eval(source.slice)
+            except (TypeError, ValueError, SyntaxError):
+                return set()
+            source = source.value
+        if not (
+            isinstance(source, ast.Attribute)
+            and source.attr == "shape"
+            and isinstance(source.value, ast.Name)
+        ):
+            return set()
+        fact = self.tensor_fact(source.value.id)
+        if fact is None:
+            return set()
+        shape = fact.shape
+        target = node.targets[0]
+        if (
+            len(node.targets) == 1
+            and index is None
+            and isinstance(target, (ast.Tuple, ast.List))
+            and len(target.elts) == len(shape)
+        ):
+            pairs = zip(target.elts, shape, strict=True)
+        elif (
+            type(index) is int
+            and all(isinstance(item, ast.Name) for item in node.targets)
+            and -len(shape) <= index < len(shape)
+        ):
+            pairs = iter((item, shape[index]) for item in node.targets)
+        else:
+            return set()
+        return {
+            target.id
+            for target, dim in pairs
+            if isinstance(target, ast.Name)
+            and isinstance(dim, int)
+            and self.owner._active_shape_fold(target.id) == dim
+        }
+
+    def assignment(self, current: ast.Assign, actions: list[Callable[[], None]]) -> None:
+        invariant = self.invariant_shape_targets(current)
+        source = current.value
+        if isinstance(source, ast.Subscript):
+            source = source.value
+        tensor = (
+            source.value.id
+            if isinstance(source, ast.Attribute) and isinstance(source.value, ast.Name)
+            else None
+        )
+        if tensor is not None and (not self.private.get(tensor, 0)):
+            self.plan(current.value, actions)
+            for target in current.targets:
+                for item in ast.walk(target):
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        self.store(
+                            item.id, self.tensor_fact(tensor) if item.id in invariant else None, actions
+                        )
+                        self.remember(item.id, None)
+            return
+        self.plan(current.value, actions)
+        for target in current.targets:
+            self.alias_target(target, current.value, actions)
+
+    def scope(
+        self, current: ast.With, actions: list[Callable[[], None]]
+    ) -> list[Callable[[], None]] | _ScanExit:
+        if "simt_scope" in _with_scope_names(current):
+            if self.include_with_captures:
+                for item in current.items:
+                    self.plan(item, actions)
+            return actions
+        for item in current.items:
+            self.plan(item, actions)
+        return self.statements(current.body, actions)
+
+    def comprehension(
+        self,
+        current: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
+        actions: list[Callable[[], None]],
+    ) -> None:
+        """Iteration targets are private; each iterable precedes its own binding."""
+        private: list[str] = []
+        try:
+            for generator in current.generators:
+                self.plan(generator.iter, actions)
+                for name in self.owner._names_by_ctx(generator.target, ast.Store):
+                    self.private[name] = self.private.get(name, 0) + 1
+                    private.append(name)
+                self.plan(generator.target, actions)
+                for condition in generator.ifs:
+                    self.plan(condition, actions)
+            if isinstance(current, ast.DictComp):
+                self.plan(current.key, actions)
+                self.plan(current.value, actions)
+            else:
+                self.plan(current.elt, actions)
+        finally:
+            for name in private:
+                self.private[name] -= 1
+
+    def plan(
+        self, current: ast.AST, actions: list[Callable[[], None]]
+    ) -> list[Callable[[], None]] | _ScanExit:
+        if isinstance(current, ast.Name):
+            if isinstance(current.ctx, ast.Store):
+                self.store(current.id, None, actions)
+                self.remember(current.id, None)
+            return actions
+        if isinstance(current, ast.Module):
+            return self.statements(current.body, actions)
+        if isinstance(current, ast.If):
+            self.plan(current.test, actions)
+            return self.branch(current, actions)
+        if isinstance(current, (ast.For, ast.While)):
+            self.loop(current, actions)
+            return actions
+        if isinstance(current, ast.With):
+            return self.scope(current, actions)
+        if isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            self.comprehension(current, actions)
+            return actions
+        if isinstance(current, ast.withitem) and (not self.include_with_captures):
+            self.plan(current.context_expr, actions)
+            return actions
+        if self.invariant_shapes and isinstance(current, ast.Assign):
+            self.assignment(current, actions)
+            return actions
+        if self.invariant_shapes and isinstance(current, ast.AnnAssign) and (current.value is not None):
+            self.plan(current.annotation, actions)
+            if _shape_index_annotation(current.annotation):
+                self.assignment(ast.Assign(targets=[current.target], value=current.value), actions)
+            else:
+                self.plan(current.value, actions)
+                self.alias_target(current.target, current.value, actions)
+            return actions
+        for child in ast.iter_child_nodes(current):
+            self.plan(child, actions)
+        if isinstance(current, ast.Return):
+            return _ScanExit.RETURN
+        if isinstance(current, ast.Break) and self.loop_depth == self.break_depth:
+            # This path cannot reach another iteration of the analyzed loop.
+            # Nested-loop breaks still reach the enclosing loop's backedge.
+            return _ScanExit.BREAK
+        return _ScanExit.LOOP if isinstance(current, (ast.Break, ast.Continue)) else actions
+
+    def run(self) -> set[str]:
+        if self.plan(self.node, self.pending) in (_ScanExit.RETURN, _ScanExit.BREAK):
+            self.pending.clear()
+        while self.pending:
+            self.pending.pop()()
+        return self.written
 
 
 class BodyTransformer(ast.NodeTransformer):
@@ -119,10 +916,14 @@ class BodyTransformer(ast.NodeTransformer):
         dep_func_names: dict[str, str] | None = None,
         constexpr_values: Mapping[str, str] | None = None,
         dep_call_targets: Mapping[int, str] | None = None,
+        scalar_params: set[str] | Mapping[str, DataType] | None = None,
     ) -> None:
         super().__init__()
         self._meta = dict(tensor_meta)
         self._constexpr = dict(constexpr_values or {})
+        # Types belong to the original emitted parameter names. A later alpha
+        # rebind must not invalidate earlier reads or inherit the old type.
+        self._scalar_types = dict(scalar_params) if isinstance(scalar_params, Mapping) else {}
         self._callee_contexts = callee_contexts or {}
         self._dep_names = dep_names
         # Call name → generated function name, for deps this body reaches
@@ -168,12 +969,23 @@ class BodyTransformer(ast.NodeTransformer):
         # updates and must NOT be renamed.
         self._assign_depth: dict[str, int] = {}
         self._scope_depth: int = 0
+        self._loop_scope_depth: int = 0
+        self._loop_carried_depths: dict[str, int] = {}
+        self._loop_meta_invalidations: list[tuple[int, set[str]]] = []
         self._graph_captures: dict[str, str] | None = None
         self.graph_rebinds: dict[str, str | int] = {}
         self.has_scope_capture = False
         self._simt_depth: int = 0
         self._simt_runtime_names: set[str] = set()
         self._while_runtime_names: set[str] = set()
+        self._branch_merges: dict[str, _BindingMerge] = {}
+        self._loop_controls: list[list[tuple[ast.Break | ast.Continue, _Bindings]]] = []
+        self._binding_prefixes: dict[int, list[ast.stmt]] = {}
+        self._body_visit_depth = 0
+        self._unpack_counter = 0
+        self._comprehension_names: dict[str, int] = {}
+        # Alias allocation is monotonic across path-state restores.
+        self._next_alias: dict[str, int] = {}
         # Pre-register function parameters as "already assigned at depth 0" so
         # that body assignments like `x = pl.load(x, ...)` are treated as
         # rebindings and get alpha-renamed to `x_v1`.
@@ -195,6 +1007,89 @@ class BodyTransformer(ast.NodeTransformer):
             self._assign_depth[var_name] = self._scope_depth
         self._used_names.add(var_name)
 
+    @property
+    def _scalar_names(self) -> set[str]:
+        return self._scalar_types.keys() - self._var_renames.keys() - self._branch_merges.keys()
+
+    def _bindings(self) -> _Bindings:
+        return _Bindings(
+            self._meta.copy(),
+            self._shape_inlined.copy(),
+            self._assign_count.copy(),
+            self._assign_depth.copy(),
+            self._var_renames.copy(),
+            self._branch_merges.copy(),
+        )
+
+    def _restore_path(self, state: _Bindings) -> None:
+        self._meta = state.meta.copy()
+        self._shape_inlined = state.shapes.copy()
+        self._assign_count = state.counts.copy()
+        self._assign_depth = state.depths.copy()
+        self._var_renames = state.renames.copy()
+        self._branch_merges = state.merges.copy()
+
+    def _allocate_alias(self, var_name: str) -> str:
+        count = max(self._assign_count[var_name], self._next_alias.get(var_name, 1))
+        new_name = f"{var_name}_v{count}"
+        while new_name in self._used_names:
+            count += 1
+            new_name = f"{var_name}_v{count}"
+        self._assign_count[var_name] = count + 1
+        self._next_alias[var_name] = count + 1
+        self._alias_to_original[new_name] = var_name
+        self._used_names.add(new_name)
+        return new_name
+
+    def _materialize_merge(self, name: str, merge: _BindingMerge) -> str:
+        if merge.alias is None:
+            paths = [
+                (
+                    body,
+                    ast.Name(id=self._materialize_merge(name, value), ctx=ast.Load())
+                    if isinstance(value, _BindingMerge)
+                    else value,
+                )
+                for body, value in merge.paths
+            ]
+            merge.alias = merge.target_alias or self._allocate_alias(name)
+            for body, value in paths:
+                if not isinstance(value, ast.Name) or value.id != merge.alias:
+                    self._append_binding(body, merge.alias, value)
+        self._record_tensor_meta(merge.alias, merge.meta)
+        return merge.alias
+
+    @classmethod
+    def _append_binding(cls, body: list[ast.stmt], alias: str, value: ast.expr) -> None:
+        # Runtime scopes and split regions are transparent to the enclosing
+        # construct's yield, matching ControlFlowParser.iter_yield_assignments.
+        while body and (
+            isinstance(body[-1], ast.With)
+            and _with_scope_names(body[-1]) & {"scope", "manual_scope"}
+            or isinstance(body[-1], ast.For)
+            and cls._is_attribute_call(body[-1].iter, "split_aiv")
+        ):
+            body = body[-1].body
+        assign = ast.Assign(targets=[ast.Name(id=alias, ctx=ast.Store())], value=value)
+        anchor = body[-1] if body else ast.Pass(lineno=0, col_offset=0)
+        ast.fix_missing_locations(ast.copy_location(assign, anchor))
+        terminates = isinstance(anchor, (ast.Return, ast.Break, ast.Continue)) or (
+            isinstance(anchor, (ast.Assign, ast.AnnAssign, ast.Expr))
+            and cls._is_attribute_call(anchor.value, "yield_")
+        )
+        index = len(body) - int(terminates)
+        body.insert(index, assign)
+
+    def _read_binding(self, name: str) -> str:
+        if name in self._branch_merges:
+            merge = self._branch_merges.pop(name)
+            alias = self._materialize_merge(name, merge)
+            if alias == name and merge.meta is not None:
+                self._var_renames.pop(name, None)
+            else:
+                self._var_renames[name] = alias
+        return self._var_renames.get(name, name)
+
     def _rebind(self, var_name: str) -> str:
         """Generate a fresh name for a rebinding of ``var_name``.
 
@@ -202,20 +1097,13 @@ class BodyTransformer(ast.NodeTransformer):
         of ``var_name`` resolve to the new alias.  Skips candidate names that
         are already used by the user to avoid collisions.
         """
-        count = self._assign_count[var_name]
-        new_name = f"{var_name}_v{count}"
-        # Skip any candidate that collides with a user-defined name.
-        while new_name in self._used_names:
-            count += 1
-            new_name = f"{var_name}_v{count}"
-        self._assign_count[var_name] = count + 1
+        self._branch_merges.pop(var_name, None)
+        new_name = self._allocate_alias(var_name)
         if self._graph_captures is not None:
             folded = self._active_shape_fold(var_name)
             previous = self._var_renames.get(var_name, var_name)
             self.graph_rebinds[new_name] = previous if folded is None else folded
         self._var_renames[var_name] = new_name
-        self._alias_to_original[new_name] = var_name
-        self._used_names.add(new_name)
         return new_name
 
     @property
@@ -225,13 +1113,24 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _known_tensor_name(self, name: str) -> str | None:
         """Resolve known metadata without falling back to a rebound parameter."""
-        current = self._var_renames.get(name, name)
+        if self._comprehension_names.get(name, 0):
+            return None
+        current = self._read_binding(name)
         if current == name and name in self._var_renames:
             return None
         return current if current in self._meta else None
 
     def _record_tensor_meta(self, name: str, meta: TensorMeta | None, *, reuses_name: bool = False) -> None:
         """Keep metadata per emitted SSA name; invalidate conflicting scoped writes."""
+        if reuses_name and self._loop_meta_invalidations:
+            depth, invalidated = self._loop_meta_invalidations[-1]
+            original = self._alias_to_original.get(name, name)
+            if self._assign_depth.get(original, depth) < depth and (
+                meta is None or meta != self._meta.get(name) or self._var_renames.get(name) == name
+            ):
+                # A body store may establish facts for later body reads, but
+                # cannot establish them for skipped iterations or break exits.
+                invalidated.add(name)
         if not reuses_name:
             if meta is None:
                 self._meta.pop(name, None)
@@ -249,7 +1148,7 @@ class BodyTransformer(ast.NodeTransformer):
     def _active_shape_fold(self, name: str) -> int | None:
         # A fold from a forgotten sibling binding can still be needed after
         # a constexpr branch, but cannot serve as this scope's predecessor.
-        if name in self._assign_count and name not in self._var_renames:
+        if name in self._assign_count and name not in self._var_renames and name not in self._branch_merges:
             return self._shape_inlined.get(name)
         return None
 
@@ -266,60 +1165,273 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _needs_alpha_rename(self, name: str) -> bool:
         # A folded name has no IR binding for the Graph body to assign to.
-        return self._scope_depth == self._assign_depth[name] or (
-            self._graph_captures is not None
-            and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
+        return (
+            self._scope_depth == self._assign_depth[name]
+            or (name in self._branch_merges and self._assign_depth[name] >= self._loop_scope_depth)
+            or (
+                self._graph_captures is not None
+                and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
+            )
         )
+
+    def _bind_assign_name(self, target: ast.Name, value_meta: TensorMeta | None) -> ast.Name:
+        """Bind a store using the current scope's alpha-renaming policy."""
+        name = target.id
+        if name not in self._assign_count:
+            self._record_first_assign(name)
+            self._record_tensor_meta(name, value_meta)
+            self._shape_inlined.pop(name, None)
+            return target
+        if self._needs_alpha_rename(name):
+            if name in self._branch_merges:
+                # A pure overwrite starts a fresh binding at this store's
+                # actual depth, including stores nested inside a loop branch.
+                self._assign_depth[name] = self._scope_depth
+            alias = self._rebind(name)
+            self._record_tensor_meta(alias, value_meta)
+        else:
+            # Scoped writes update the current loop- or branch-carried name.
+            alias = self._read_binding(name)
+            self._record_tensor_meta(alias, value_meta, reuses_name=True)
+        self._shape_inlined.pop(name, None)
+        return ast.copy_location(ast.Name(id=alias, ctx=ast.Store()), target)
 
     def _visit_simple_assign(self, node: ast.Assign) -> ast.stmt:
         """Handle a single-target name assignment with alpha-renaming support."""
-        var_name = cast(ast.Name, node.targets[0]).id
+        target = cast(ast.Name, node.targets[0])
         source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
         value_meta = self._meta.get(source) if source is not None else None
-        visited_value = self.visit(node.value)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
-        if var_name in self._assign_count:
-            # Only rename at the same scope where the variable was first defined.
-            # Rebindings at a deeper scope (inside for/with) are loop-carried
-            # updates — do not rename them.
-            if self._needs_alpha_rename(var_name):
-                new_name = self._rebind(var_name)
-                self._record_tensor_meta(new_name, value_meta)
-                new_node = ast.Assign(
-                    targets=[ast.Name(id=new_name, ctx=ast.Store())],
-                    value=visited_value,
-                )
-                ast.copy_location(new_node, node)
-                ast.fix_missing_locations(new_node)
-                return new_node
-            # Deeper scope: if the variable has an active rename (from a bridge
-            # assignment), apply it to the LHS so the loop body consistently
-            # uses the renamed alias (e.g. x_v1 = some_op(x_v1)).
-            if var_name in self._var_renames:
-                renamed = self._var_renames[var_name]
-                node.targets = [ast.Name(id=renamed, ctx=ast.Store())]
-            self._record_tensor_meta(self._var_renames.get(var_name, var_name), value_meta, reuses_name=True)
-            node.value = visited_value
-            return node
-        # First assignment: record and keep original name.
-        self._record_first_assign(var_name)
-        self._record_tensor_meta(var_name, value_meta)
-        node.value = visited_value
+        node.value = self.visit(node.value)
+        node.targets[0] = self._bind_assign_name(target, value_meta)
         return node
+
+    def _bind_unpack_target(
+        self, target: ast.expr, value: ast.expr | None, incoming_meta: Mapping[str, TensorMeta]
+    ) -> ast.expr:
+        if isinstance(target, ast.Name):
+            if self._preserves_shape_leaf(target, value):
+                return ast.copy_location(ast.Name(id=self._new_unpack_name(), ctx=ast.Store()), target)
+            meta = incoming_meta.get(value.id) if isinstance(value, ast.Name) else None
+            return self._bind_assign_name(target, meta)
+        if isinstance(target, (ast.Tuple, ast.List)):
+            values = (
+                value.elts
+                if isinstance(value, (ast.Tuple, ast.List))
+                and len(value.elts) == len(target.elts)
+                and not any(isinstance(elt, ast.Starred) for elt in target.elts)
+                else None
+            )
+            target.elts = [
+                self._bind_unpack_target(item, values[index] if values is not None else None, incoming_meta)
+                for index, item in enumerate(target.elts)
+            ]
+            return target
+        if isinstance(target, ast.Starred):
+            target.value = self._bind_unpack_target(target.value, None, incoming_meta)
+            return target
+        return cast("ast.expr", self.generic_visit(target))
+
+    def _unpack_metadata(self, value: ast.expr) -> dict[str, TensorMeta]:
+        """Snapshot known RHS leaves before any unpacked target can overwrite them."""
+        # Metadata includes historical aliases. Scanning that growing table on
+        # every assignment makes repeated swaps quadratic. Only literal
+        # sequence leaves can supply metadata; a call's operands do not describe
+        # its results. The RHS already contains resolved names, so do not apply
+        # the renamer a second time here.
+        incoming: dict[str, TensorMeta] = {}
+        pending = [value]
+        while pending:
+            leaf = pending.pop()
+            if isinstance(leaf, (ast.Tuple, ast.List)):
+                pending.extend(leaf.elts)
+            elif isinstance(leaf, ast.Name) and self._var_renames.get(leaf.id) != leaf.id:
+                if (meta := self._meta.get(leaf.id)) is not None:
+                    incoming[leaf.id] = meta
+        return incoming
+
+    def _preserves_shape_leaf(self, target: ast.Name, value: ast.expr | None) -> bool:
+        """An unchanged folded leaf needs no runtime target update."""
+        return (
+            isinstance(value, ast.Constant)
+            and type(value.value) is int
+            and self._active_shape_fold(target.id) == value.value
+            and not self._needs_runtime_shape_write(target.id)
+        )
+
+    def _new_unpack_name(self) -> str:
+        while (name := f"_jit_unpack_{self._unpack_counter}") in self._used_names:
+            self._unpack_counter += 1
+        self._unpack_counter += 1
+        self._used_names.add(name)
+        return name
+
+    def _normalize_unpack(self, node: ast.Assign) -> list[ast.stmt]:
+        """Extract nested values once, then publish leaves in target order."""
+        target = cast("ast.Tuple | ast.List", node.targets[0])
+        if isinstance(node.value, ast.Call) and submit_target(node.value) is not None:
+            # Submit's nested target encodes result arity for the parser.
+            # Its RHS is already evaluated before any leaf is rebound.
+            node.value = self.visit(node.value)
+            node.targets[0] = self._bind_unpack_target(target, None, {})
+            return [node]
+        yield_call = node.value if self._is_attribute_call(node.value, "yield_") else None
+        rhs = (
+            ast.copy_location(ast.Tuple(elts=cast(ast.Call, yield_call).args, ctx=ast.Load()), node.value)
+            if yield_call is not None
+            else node.value
+        )
+
+        def normalize_rhs(pattern: ast.expr, value: ast.expr) -> ast.expr:
+            if isinstance(pattern, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+                elements = value.elts
+                if len(pattern.elts) == len(elements):
+                    elements = [normalize_rhs(item, rhs) for item, rhs in zip(pattern.elts, elements)]
+                return ast.copy_location(ast.Tuple(elts=elements, ctx=ast.Load()), value)
+            return value
+
+        value = self.visit(normalize_rhs(target, rhs))
+        incoming = self._unpack_metadata(value)
+        extracts: list[ast.stmt] = []
+        leaves: list[tuple[ast.Name, ast.Name, TensorMeta | None, ast.expr | None]] = []
+
+        def extract(pattern: ast.Tuple | ast.List, rhs: ast.expr, hint: ast.expr | None) -> None:
+            temporaries: list[ast.Name] = []
+            for item in pattern.elts:
+                name = self._new_unpack_name()
+                temporaries.append(ast.copy_location(ast.Name(id=name, ctx=ast.Store()), item))
+            flat_target: ast.expr = ast.Tuple(elts=list[ast.expr](temporaries), ctx=ast.Store())
+            extracts.append(ast.copy_location(ast.Assign(targets=[flat_target], value=rhs), node))
+            hints = hint.elts if isinstance(hint, (ast.Tuple, ast.List)) else []
+            for index, (item, temporary) in enumerate(zip(pattern.elts, temporaries)):
+                read = ast.copy_location(ast.Name(id=temporary.id, ctx=ast.Load()), item)
+                child = hints[index] if index < len(hints) else None
+                if isinstance(item, (ast.Tuple, ast.List)):
+                    extract(item, read, child)
+                else:
+                    assert isinstance(item, ast.Name)
+                    meta = incoming.get(child.id) if isinstance(child, ast.Name) else None
+                    leaves.append((item, read, meta, child))
+
+        extract(target, value, value)
+        bound_leaves: list[ast.expr] = []
+        leaf_values: list[ast.expr] = []
+        for leaf, rhs, meta, hint in leaves:
+            if yield_call is None and self._preserves_shape_leaf(leaf, hint):
+                continue
+            bound = self._bind_assign_name(leaf, meta)
+            if yield_call is None:
+                extracts.append(ast.copy_location(ast.Assign(targets=[bound], value=rhs), node))
+            else:
+                bound_leaves.append(bound)
+                leaf_values.append(rhs)
+        if yield_call is not None:
+            call = cast(ast.Call, yield_call)
+            call.args = leaf_values
+            flat = ast.Tuple(elts=bound_leaves, ctx=ast.Store())
+            extracts.append(ast.copy_location(ast.Assign(targets=[flat], value=call), node))
+        return [ast.fix_missing_locations(stmt) for stmt in extracts]
 
     def _visit_chained_assign(self, node: ast.Assign) -> list[ast.stmt]:
         """Evaluate a chain's RHS once before rebinding and copying to its targets."""
+        dim = self._static_shape_copy(node.value)
+        if dim is not None:
+            node.targets = [
+                target
+                for target in node.targets
+                if self._active_shape_fold(cast(ast.Name, target).id) != dim
+                or self._needs_runtime_shape_write(cast(ast.Name, target).id)
+            ]
+            if not node.targets:
+                return []
+            node.value = ast.copy_location(ast.Constant(value=dim), node.value)
         first_name = cast(ast.Name, node.targets[0]).id
         value = node.value
         assignments: list[ast.stmt] = []
         for target in node.targets:
             assignment = ast.copy_location(ast.Assign(targets=[target], value=value), node)
             assignments.append(self._visit_simple_assign(assignment))
-            # Clear an old inlined shape after reading the original RHS.
-            self._shape_inlined.pop(cast(ast.Name, target).id, None)
             value = ast.copy_location(ast.Name(id=first_name, ctx=ast.Load()), node.value)
         return assignments
+
+    def _static_shape_copy(self, value: ast.expr) -> int | None:
+        if not (
+            isinstance(value, ast.Subscript)
+            and isinstance(value.value, ast.Attribute)
+            and value.value.attr == "shape"
+            and isinstance(value.value.value, ast.Name)
+        ):
+            return None
+        try:
+            index = ast.literal_eval(value.slice)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(index, int):
+            return None
+        name = value.value.value.id
+        if self._comprehension_names.get(name, 0):
+            return None
+        if name in self._branch_merges:
+            shape = self._branch_merges[name].static_shape
+        else:
+            if self._var_renames.get(name) == name:
+                return None
+            meta = self._meta.get(self._var_renames.get(name, name))
+            shape = meta.shape if meta is not None else None
+        if shape is None:
+            return None
+        if -len(shape) <= index < len(shape) and isinstance(dim := shape[index], int):
+            return dim
+        return None
+
+    def _inline_shape_assignment(self, name: str, dim: int) -> bool:
+        """Fold a scalar shape store only when it has no runtime binding to update."""
+        if (name in self._var_renames and not self._is_folded_graph_capture(name)) or (
+            self._needs_runtime_shape_write(name)
+        ):
+            return False
+        self._branch_merges.pop(name, None)
+        self._var_renames.pop(name, None)
+        self._shape_inlined[name] = dim
+        self._record_first_assign(name)
+        return True
+
+    def _unpack_pending_shape(
+        self, node: ast.Assign, targets: list[ast.Name], merge: _BindingMerge
+    ) -> list[ast.stmt]:
+        """Project dimensions into fresh scalars, then update targets in statement order."""
+        assert merge.static_shape is not None
+        projected: dict[tuple[int, int], _BindingMerge] = {}
+
+        def project(value: ast.expr | _BindingMerge, axis: int) -> ast.expr | _BindingMerge:
+            if isinstance(value, ast.expr):
+                # Tensor paths contain names; the parser resolves each dim
+                # against that arm's tensor type, before the scalar join.
+                assert isinstance(value, ast.Name)
+                return self._dyn_dim_expr(value.id, axis)
+            key = (id(value), axis)
+            if key not in projected:
+                projected[key] = _BindingMerge([], None, target_alias=self._new_unpack_name())
+                projected[key].paths = [(body, project(item, axis)) for body, item in value.paths]
+            return projected[key]
+
+        # Snapshot every RHS component before a target can shadow its source.
+        dimensions = [
+            ast.Constant(value=dim) if dim is not None else project(merge, axis)
+            for axis, dim in enumerate(merge.static_shape)
+        ]
+        statements: list[ast.stmt] = []
+        for target, value in zip(targets, dimensions, strict=True):
+            name = target.id
+            if isinstance(value, _BindingMerge):
+                value = ast.Name(id=self._materialize_merge(name, value), ctx=ast.Load())
+            if isinstance(value, ast.Constant) and self._inline_shape_assignment(
+                name, cast(int, value.value)
+            ):
+                continue
+            else:
+                assignment = ast.copy_location(ast.Assign(targets=[target], value=value), node)
+                statements.append(self._visit_simple_assign(assignment))
+        return statements
 
     def _dyn_dim_expr(self, param_name: str, dim_idx: int) -> ast.expr:
         """Emit ``pl.tensor.dim(<param>, <dim_idx>)`` for a dynamic dim.
@@ -352,7 +1464,7 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _shape_dim_node(self, param_name: str, dim_idx: int) -> ast.expr:
         d = self._meta[param_name].shape[dim_idx]
-        if isinstance(d, DynDim) or param_name in self._alias_to_original:
+        if isinstance(d, DynDim):
             return self._dyn_dim_expr(param_name, dim_idx)
         return ast.Constant(value=d)
 
@@ -382,8 +1494,13 @@ class BodyTransformer(ast.NodeTransformer):
         return cast("ast.stmt", self.generic_visit(node))
 
     def _needs_runtime_shape_write(self, name: str) -> bool:
-        return name in self._while_runtime_names or (
-            self._simt_depth > 0 and name in self._simt_runtime_names
+        return (
+            name in self._while_runtime_names
+            or (self._simt_depth > 0 and name in self._simt_runtime_names)
+            or (
+                self._assign_depth.get(name, self._loop_scope_depth) < self._loop_scope_depth
+                and self._active_shape_fold(name) is None
+            )
         )
 
     def _expand_shape_unpacking(
@@ -401,15 +1518,13 @@ class BodyTransformer(ast.NodeTransformer):
                 # reads pointing at its old alias. Expand tuples into scalars
                 # because a tuple temporary is illegal inside SIMT.
                 value = (
-                    self._dyn_dim_expr(param_name, i)
-                    if isinstance(dim, DynDim) or param_name in self._alias_to_original
-                    else ast.Constant(value=dim)
+                    self._dyn_dim_expr(param_name, i) if isinstance(dim, DynDim) else ast.Constant(value=dim)
                 )
                 assignment = ast.Assign(
                     targets=[tgt], value=value, lineno=node.lineno, col_offset=node.col_offset
                 )
                 stmts.append(self._visit_simple_assign(assignment))
-            elif isinstance(dim, DynDim) or param_name in self._alias_to_original:
+            elif isinstance(dim, DynDim):
                 # Dynamic dim: emit M = pl.tensor.dim(<param>, i) so the
                 # DynVar name never appears as a runtime expression.
                 lhs_name = tgt.id
@@ -427,11 +1542,36 @@ class BodyTransformer(ast.NodeTransformer):
                 )
             else:
                 # Static dim: inline constant, suppress assignment
+                self._branch_merges.pop(tgt.id, None)
                 self._record_first_assign(tgt.id)
                 if self._is_folded_graph_capture(tgt.id):
                     self._var_renames.pop(tgt.id)
                 self._shape_inlined[tgt.id] = dim
         return stmts
+
+    def _try_shape_unpack(self, node: ast.Assign) -> list[ast.stmt] | None:
+        """Expand supported shape unpacking, or leave other assignments to the caller."""
+        if not (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], (ast.Tuple, ast.List))
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "shape"
+            and isinstance(node.value.value, ast.Name)
+        ):
+            return None
+        target_names = node.targets[0].elts
+        pending = self._branch_merges.get(node.value.value.id)
+        if (
+            pending is not None
+            and pending.static_shape is not None
+            and len(target_names) == len(pending.static_shape)
+            and all(isinstance(target, ast.Name) for target in target_names)
+        ):
+            return self._unpack_pending_shape(node, cast(list[ast.Name], target_names), pending)
+        if (param_name := self._known_tensor_name(node.value.value.id)) is not None:
+            if len(target_names) == len(self._meta[param_name].shape):
+                return self._expand_shape_unpacking(node, param_name, target_names)
+        return None
 
     def visit_Assign(self, node: ast.Assign) -> ast.stmt | list[ast.stmt] | None:
         """Handle special assignment patterns.
@@ -467,55 +1607,40 @@ class BodyTransformer(ast.NodeTransformer):
             return self._visit_chained_assign(node)
 
         # Case 2: M, N = a.shape  →  individual assignments (dynamic) or inline (static)
-        if (
-            len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Tuple)
-            and isinstance(node.value, ast.Attribute)
-            and node.value.attr == "shape"
-            and isinstance(node.value.value, ast.Name)
-            and (param_name := self._known_tensor_name(node.value.value.id)) is not None
-        ):
-            meta = self._meta[param_name]
-            target_names = node.targets[0].elts
-            if len(target_names) == len(meta.shape):
-                return self._expand_shape_unpacking(node, param_name, target_names) or None
+        if (expanded := self._try_shape_unpack(node)) is not None:
+            return expanded or None
 
         # Case 3: K = a.shape[1]  →  inline static dim, suppress assignment
         if (
             len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            # An active alias normally needs a scalar write. A capture
-            # backed by a folded shape has no scalar Var to update.
-            and (
-                node.targets[0].id not in self._var_renames
-                or self._is_folded_graph_capture(node.targets[0].id)
-            )
-            and not self._needs_runtime_shape_write(node.targets[0].id)
-            and isinstance(node.value, ast.Subscript)
-            and isinstance(node.value.value, ast.Attribute)
-            and node.value.value.attr == "shape"
-            and isinstance(node.value.value.value, ast.Name)
-            and node.value.value.value.id in self._meta
-            and node.value.value.value.id not in self._var_renames
-            and isinstance(node.value.slice, ast.Constant)
-            and isinstance(node.value.slice.value, int)
+            and (dim := self._static_shape_copy(node.value)) is not None
+            and self._inline_shape_assignment(node.targets[0].id, dim)
         ):
-            param_name = node.value.value.value.id
-            dim_idx = node.value.slice.value
-            dim = self._meta[param_name].shape[dim_idx]
-            if not isinstance(dim, DynDim):
-                self._var_renames.pop(node.targets[0].id, None)
-                self._shape_inlined[node.targets[0].id] = dim
-                self._record_first_assign(node.targets[0].id)
-                return None
+            return None
 
         # Default: visit the RHS first (applies existing renames to operands),
         # then handle rebinding rename on the LHS.
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             return self._visit_simple_assign(node)
 
-        # Keep destructuring as one assignment so all RHS reads see the
-        # previous iteration, including when two loop-carried values swap.
+        if len(node.targets) == 1 and isinstance(node.targets[0], (ast.Tuple, ast.List)):
+            target = node.targets[0]
+            if (
+                isinstance(target, ast.List)
+                or any(isinstance(item, (ast.Tuple, ast.List)) for item in target.elts)
+            ) and all(
+                isinstance(item, (ast.Name, ast.Tuple, ast.List, ast.Store)) for item in ast.walk(target)
+            ):
+                return self._normalize_unpack(node)
+            if isinstance(node.value, ast.List):
+                node.value = ast.copy_location(ast.Tuple(elts=node.value.elts, ctx=ast.Load()), node.value)
+            # Resolve the full RHS before rebinding any of its destinations.
+            node.value = self.visit(node.value)
+            incoming_meta = self._unpack_metadata(node.value)
+            node.targets[0] = self._bind_unpack_target(node.targets[0], node.value, incoming_meta)
+            return node
+
         if self._while_runtime_names:
             for target in node.targets:
                 self._retarget_while_store(target)
@@ -536,7 +1661,14 @@ class BodyTransformer(ast.NodeTransformer):
             return cast("ast.stmt", self.generic_visit(node))
         if not isinstance(node.target, ast.Name):
             return cast("ast.stmt", self.generic_visit(node))
-        var_name = node.target.id
+        if _shape_index_annotation(node.annotation):
+            dim = self._static_shape_copy(node.value)
+            if (
+                dim is not None
+                and self._active_shape_fold(node.target.id) == dim
+                and not self._needs_runtime_shape_write(node.target.id)
+            ):
+                return None
         source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
         value_meta = self._meta.get(source) if source is not None else None
         node.value = self.visit(node.value)
@@ -545,27 +1677,7 @@ class BodyTransformer(ast.NodeTransformer):
         # int). Without this the un-inlined name leaks into the generated source
         # and the parser rejects it ("Unknown shape variable: W_PAD").
         node.annotation = self.visit(node.annotation)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
-        if var_name in self._assign_count:
-            if self._needs_alpha_rename(var_name):
-                new_name = self._rebind(var_name)
-                self._record_tensor_meta(new_name, value_meta)
-                new_node = ast.AnnAssign(
-                    target=ast.Name(id=new_name, ctx=ast.Store()),
-                    annotation=node.annotation,
-                    value=node.value,
-                    simple=node.simple,
-                )
-                ast.copy_location(new_node, node)
-                ast.fix_missing_locations(new_node)
-                return new_node
-            current_name = self._var_renames.get(var_name, var_name)
-            node.target = ast.copy_location(ast.Name(id=current_name, ctx=ast.Store()), node.target)
-            self._record_tensor_meta(current_name, value_meta, reuses_name=True)
-        else:
-            self._record_first_assign(var_name)
-            self._record_tensor_meta(var_name, value_meta)
+        node.target = self._bind_assign_name(node.target, value_meta)
         return cast("ast.stmt", node)
 
     # ------------------------------------------------------------------
@@ -583,7 +1695,10 @@ class BodyTransformer(ast.NodeTransformer):
         by the free-name rule further down) — the two share one renderer, so
         they admit exactly the same values.
         """
+        if self._comprehension_names.get(node.id, 0):
+            return node
         if isinstance(node.ctx, ast.Load):
+            self._read_binding(node.id)
             # Check active renames first — a rebinding supersedes any earlier inlining.
             if node.id in self._var_renames:
                 return ast.Name(id=self._var_renames[node.id], ctx=ast.Load())
@@ -621,8 +1736,37 @@ class BodyTransformer(ast.NodeTransformer):
                     return folded
         return node
 
+    def _visit_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+    ) -> ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp:
+        """Visit each iterable before binding its private iteration targets."""
+        private: list[str] = []
+        try:
+            for generator in node.generators:
+                generator.iter = self.visit(generator.iter)
+                for name in self._names_by_ctx(generator.target, ast.Store):
+                    self._comprehension_names[name] = self._comprehension_names.get(name, 0) + 1
+                    private.append(name)
+                generator.ifs = [self.visit(condition) for condition in generator.ifs]
+            if isinstance(node, ast.DictComp):
+                node.key = self.visit(node.key)
+                node.value = self.visit(node.value)
+            else:
+                node.elt = self.visit(node.elt)
+            return node
+        finally:
+            for name in private:
+                self._comprehension_names[name] -= 1
+
+    visit_ListComp = _visit_comprehension
+    visit_SetComp = _visit_comprehension
+    visit_DictComp = _visit_comprehension
+    visit_GeneratorExp = _visit_comprehension
+
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
         """Replace a.shape → tuple and a.dtype → pl.XXX."""
+        if isinstance(node.value, ast.Name) and self._comprehension_names.get(node.value.id, 0):
+            return cast("ast.expr", self.generic_visit(node))
         reference = values.math_constant_reference(node)
         if reference is not None and reference.split(".", 1)[0] not in self._used_names:
             folded = values.fold_free_name(reference, self._py_globals, node)
@@ -630,34 +1774,55 @@ class BodyTransformer(ast.NodeTransformer):
                 return folded
         if (
             isinstance(node.value, ast.Name)
+            and (pending := self._branch_merges.get(node.value.id)) is not None
+        ):
+            if node.attr == "dtype" and pending.dtype is not None:
+                return ast.copy_location(ast.parse(values.dtype_str(pending.dtype), mode="eval").body, node)
+            if (
+                node.attr == "shape"
+                and pending.static_shape is not None
+                and all(dim is not None for dim in pending.static_shape)
+            ):
+                return ast.copy_location(
+                    ast.Tuple(elts=[ast.Constant(value=dim) for dim in pending.static_shape], ctx=ast.Load()),
+                    node,
+                )
+        if (
+            isinstance(node.value, ast.Name)
             and (param_name := self._known_tensor_name(node.value.id)) is not None
         ):
             if node.attr == "shape":
                 return self._shape_tuple_node(param_name)
             if node.attr == "dtype":
-                dtype_s = values.dtype_str(self._meta[param_name].dtype)
-                # Build attribute access: pl.FP32 → Attribute(Name("pl"), "FP32")
-                parts = dtype_s.split(".")
-                result: ast.expr = ast.Name(id=parts[0], ctx=ast.Load())
-                for part in parts[1:]:
-                    result = ast.Attribute(value=result, attr=part, ctx=ast.Load())
-                return result
+                return ast.copy_location(
+                    ast.parse(values.dtype_str(self._meta[param_name].dtype), mode="eval").body, node
+                )
         return cast("ast.expr", self.generic_visit(node))
 
     def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
         """Replace a.shape[i] → integer constant."""
         if (
             isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and self._comprehension_names.get(node.value.value.id, 0)
+        ):
+            return cast("ast.expr", self.generic_visit(node))
+        if (dim := self._static_shape_copy(node)) is not None:
+            return ast.copy_location(ast.Constant(value=dim), node)
+        if (
+            isinstance(node.value, ast.Attribute)
             and node.value.attr == "shape"
             and isinstance(node.value.value, ast.Name)
-            and node.value.value.id in self._meta
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, int)
         ):
-            param_name = node.value.value.id
-            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
-                if param_name in self._var_renames:
-                    # The parameter's original shape no longer describes this value.
-                    return self._dyn_dim_expr(self._var_renames[param_name], node.slice.value)
+            name = node.value.value.id
+            if (param_name := self._known_tensor_name(name)) is not None:
                 return self._shape_dim_node(param_name, node.slice.value)
+            if name in self._meta:
+                # A rebound tensor can have unknown metadata while its original
+                # parameter still has an entry. Query the current runtime value.
+                return self._dyn_dim_expr(self._var_renames.get(name, name), node.slice.value)
         return cast("ast.expr", self.generic_visit(node))
 
     def visit_Call(self, node: ast.Call) -> ast.expr:
@@ -751,23 +1916,259 @@ class BodyTransformer(ast.NodeTransformer):
             return cast("ast.expr", self.generic_visit(new_node))
         return cast("ast.expr", self.generic_visit(node))
 
+    def transform_body(self, statements: list[ast.stmt]) -> list[ast.stmt]:
+        """Transform the complete function and publish deferred control-flow bindings."""
+        return self._visit_scoped_body(statements)
+
     def _visit_scoped_body(self, statements: list[ast.stmt]) -> list[ast.stmt]:
         """Visit statements within a nested scope, flattening lists and dropping None."""
         result: list[ast.stmt] = []
-        for stmt in statements:
-            visited = self.visit(stmt)
-            if visited is None:
-                pass
-            elif isinstance(visited, list):
-                result.extend(cast("list[ast.stmt]", visited))
-            else:
-                result.append(visited)
+        self._body_visit_depth += 1
+        try:
+            for stmt in statements:
+                visited = self.visit(stmt)
+                if visited is None:
+                    pass
+                elif isinstance(visited, list):
+                    result.extend(cast("list[ast.stmt]", visited))
+                else:
+                    result.append(visited)
+                if not self._falls_through(result):
+                    break
+        finally:
+            self._body_visit_depth -= 1
+        if not self._body_visit_depth and self._binding_prefixes:
+            prefixes, self._binding_prefixes = self._binding_prefixes, {}
+
+            class Publish(ast.NodeTransformer):
+                def visit(self, node: ast.AST) -> Any:
+                    rewritten = super().visit(node)
+                    if isinstance(node, ast.stmt) and (prefix := prefixes.get(id(node))):
+                        for statement in prefix:
+                            for child in ast.walk(statement):
+                                if isinstance(child, (ast.expr, ast.stmt)) and child.lineno <= 0:
+                                    ast.copy_location(child, node)
+                        return [*prefix, rewritten]
+                    return rewritten
+
+            result = Publish().visit(ast.Module(body=result, type_ignores=[])).body
         return result or [ast.Pass()]
+
+    def visit_Break(self, node: ast.Break) -> ast.Break:
+        if self._loop_controls:
+            self._loop_controls[-1].append((node, self._bindings()))
+        return node
+
+    def visit_Continue(self, node: ast.Continue) -> ast.Continue:
+        if self._loop_controls:
+            self._loop_controls[-1].append((node, self._bindings()))
+        return node
+
+    @classmethod
+    def _has_control_exit(cls, statements: list[ast.stmt], *, include_returns: bool = True) -> bool:
+        for stmt in statements:
+            if isinstance(stmt, (ast.Break, ast.Continue)) or (
+                include_returns and isinstance(stmt, ast.Return)
+            ):
+                return True
+            if isinstance(stmt, ast.If) and (
+                cls._has_control_exit(stmt.body, include_returns=include_returns)
+                or cls._has_control_exit(stmt.orelse, include_returns=include_returns)
+            ):
+                return True
+            if isinstance(stmt, ast.With) and cls._has_control_exit(
+                stmt.body, include_returns=include_returns
+            ):
+                return True
+        return False
+
+    @contextmanager
+    def _loop_carried_bindings(self, node: ast.For | ast.While) -> Iterator[None]:
+        """Keep only bindings read before a definite write on each iteration."""
+        exposed: set[str] = set()
+        body = [ast.Expr(value=node.test), *node.body] if isinstance(node, ast.While) else node.body
+        self._collect_upward_exposed(
+            body, set(), exposed, may_skip_loops=True, conditions=self._loop_condition_values(body)
+        )
+        previous = self._loop_carried_depths
+        self._loop_carried_depths = {
+            **dict.fromkeys(exposed, self._loop_scope_depth - 1),
+            **previous,
+        }
+        try:
+            yield
+        finally:
+            self._loop_carried_depths = previous
+
+    @contextmanager
+    def _loop_binding_exits(
+        self,
+        node: ast.For | ast.While,
+        *,
+        entry: _Bindings | None = None,
+        zero_trip_names: set[str] | frozenset[str] = frozenset(),
+        local_names: set[str] | frozenset[str] = frozenset(),
+    ) -> Iterator[None]:
+        if not self._has_control_exit(node.body) and not zero_trip_names:
+            yield
+            return
+        entry = self._bindings() if entry is None else entry
+        controls: list[tuple[ast.Break | ast.Continue, _Bindings]] = []
+        self._loop_controls.append(controls)
+        try:
+            yield
+        finally:
+            self._loop_controls.pop()
+        if not controls:
+            if not self._falls_through(node.body):
+                self._restore_path(entry)
+                return
+            if not zero_trip_names:
+                return
+        normal = self._bindings()
+        states = [state for _, state in controls] + ([normal] if self._falls_through(node.body) else [])
+        self._refresh_backedge_metadata(entry, states)
+        self._publish_continue_bindings(node.body, controls, entry, local_names)
+        paths = (
+            []
+            if _literal_loop_has_iterations(node) is True
+            else [(self._binding_prefixes.setdefault(id(node), []), entry)]
+        )
+        paths.extend((self._binding_prefixes.setdefault(id(stmt), []), state) for stmt, state in controls)
+        if self._falls_through(node.body):
+            paths.append((node.body, normal))
+        # Fresh stores need no incoming value inside the body. A later read
+        # still needs the predecessor when the loop ran zero times.
+        names = set[str]().union(*(state.counts for _, state in paths)) if controls else zero_trip_names
+        names = names - local_names
+        for name in names:
+            owners = [(body, state) for body, state in paths if name in state.counts]
+            values = [(body, state.value(name)) for body, state in owners]
+            metadata = [state.metadata(name) for _, state in owners]
+            dtypes = [state.dtype(name) for _, state in owners]
+            first = values[0][1]
+            if (
+                all(
+                    value is first
+                    or (
+                        isinstance(value, ast.expr)
+                        and isinstance(first, ast.expr)
+                        and ast.dump(value) == ast.dump(first)
+                    )
+                    for _, value in values
+                )
+                and name in normal.counts
+                and all(meta == normal.metadata(name) for meta in metadata)
+                # Publish overwrites through an enclosing binding even when
+                # a nonempty loop has only one exit value.
+                and name not in zero_trip_names
+            ):
+                continue
+            self._assign_count[name] = max(state.counts[name] for _, state in owners)
+            self._assign_depth[name] = (
+                self._scope_depth
+                if name in zero_trip_names
+                else min(self._scope_depth - 1, *(state.depths[name] for _, state in owners))
+            )
+            self._branch_merges[name] = _BindingMerge(
+                values,
+                metadata[0] if all(meta == metadata[0] for meta in metadata) else None,
+                target_alias=entry.renames.get(name, name),
+                entry_alias=entry.declared_alias(name),
+                static_shape=_common_static_shape([state.static_shape(name) for _, state in owners]),
+                dtype=_common_dtype(dtypes),
+            )
+            self._shape_inlined.pop(name, None)
+
+    @staticmethod
+    def _refresh_backedge_metadata(entry: _Bindings, states: list[_Bindings]) -> None:
+        """Derive late-exit facts from loop writes after its input is discarded.
+
+        A backedge placeholder denotes the current loop value. The first-trip
+        proof guarantees it was written, so its facts come from live update
+        paths rather than the unused predecessor or its declared alias.
+        """
+        for name, incoming in entry.merges.items():
+            if not incoming.backedge:
+                continue
+            pending: list[_BindingMerge] = []
+            updates: list[_Bindings] = []
+            for state in states:
+                if name not in state.counts:
+                    continue
+                merge = state.merges.get(name)
+                if merge is not None and merge.backedge and merge.alias == incoming.alias:
+                    pending.append(merge)
+                else:
+                    updates.append(state)
+            if not updates:
+                continue
+            metadata = [state.metadata(name) for state in updates]
+            meta = metadata[0] if all(value == metadata[0] for value in metadata) else None
+            shape = _common_static_shape([state.static_shape(name) for state in updates])
+            dtype = _common_dtype([state.dtype(name) for state in updates])
+            for merge in pending:
+                merge.meta = meta
+                merge.static_shape = shape
+                merge.dtype = dtype
+
+    def _publish_continue_bindings(
+        self,
+        body: list[ast.stmt],
+        controls: list[tuple[ast.Break | ast.Continue, _Bindings]],
+        entry: _Bindings,
+        local_names: set[str] | frozenset[str],
+    ) -> None:
+        """Publish values read on the next iteration before each continue."""
+        exposed: set[str] = set()
+        self._collect_upward_exposed(body, set(), exposed, may_skip_loops=True)
+        exposed -= local_names
+        for stmt, state in controls:
+            if not isinstance(stmt, ast.Continue):
+                continue
+            for name in exposed & state.counts.keys():
+                value = state.value(name)
+                if isinstance(value, _BindingMerge):
+                    value = ast.Name(id=self._materialize_merge(name, value), ctx=ast.Load())
+                alias = entry.renames.get(name, name)
+                if not isinstance(value, ast.Name) or value.id != alias:
+                    meta = state.metadata(name)
+                    self._append_binding(self._binding_prefixes.setdefault(id(stmt), []), alias, value)
+                    if alias == name:
+                        state.renames.pop(name, None)
+                    else:
+                        state.renames[name] = alias
+                    if meta is None:
+                        state.meta.pop(alias, None)
+                    else:
+                        state.meta[alias] = meta
+                    state.shapes.pop(name, None)
 
     @staticmethod
     def _names_by_ctx(node: ast.AST, ctx_type: type) -> set[str]:
         """Collect ``Name`` ids appearing under the given context (Load/Store)."""
+        if ctx_type is ast.Load:
+            visitor = _LexicalNames()
+            visitor.visit(node)
+            return visitor.names
         return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ctx_type)}
+
+    def _unpublished_shape_names(self, node: ast.For | ast.If) -> set[str]:
+        yielded = self._loop_yield_targets(node.body)
+        if isinstance(node, ast.If):
+            yielded |= self._loop_yield_targets(node.orelse)
+        if not yielded and not (isinstance(node, ast.For) and self._for_carry_target(node) is not None):
+            return set()
+        writes = _LexicalNames(ast.Store)
+        for statement in [*node.body, *node.orelse]:
+            writes.visit(statement)
+        return {name for name in writes.names if self._active_shape_fold(name) is not None} - yielded
+
+    @staticmethod
+    def _record_control_writes(node: ast.stmt, written: set[str], exits: list[set[str]] | None) -> None:
+        """Keep definite writes on paths that skip the remaining loop body."""
+        if exits is not None and isinstance(node, (ast.Break, ast.Continue)):
+            exits.append(written.copy())
 
     def _collect_upward_exposed(
         self,
@@ -776,7 +2177,9 @@ class BodyTransformer(ast.NodeTransformer):
         exposed: set[str],
         *,
         may_skip_loops: bool = False,
-    ) -> None:
+        conditions: Mapping[int, bool | None] | None = None,
+        control_writes: list[set[str]] | None = None,
+    ) -> bool:
         """Record names *read before being written* within ``statements``.
 
         A name whose first appearance (in execution order) is a read is
@@ -790,18 +2193,36 @@ class BodyTransformer(ast.NodeTransformer):
 
         ``written`` and ``exposed`` are accumulators threaded through nested
         bodies so execution order is respected across compound statements.
+        The result reports whether any path reaches the next statement.
 
-        SIMT callers set ``may_skip_loops`` because an assignment in a loop
-        body does not initialize a private scalar when the loop runs zero times.
+        Loop and SIMT analyses set ``may_skip_loops`` because a nested loop
+        body does not establish a definite write when it runs zero times.
 
-        Names bound only inside a comprehension or lambda are not
-        statement-level assignments, so they never enter ``_assign_count`` and
-        are never ``_classify_loop_locals`` candidates.  ``_names_by_ctx`` does
-        walk into those nested scopes, but only statement *targets* feed
-        ``written`` here — a comprehension/lambda local can at most leak a
-        harmless extra entry into ``exposed``, never affecting classification.
+        Comprehension and lambda locals are excluded from enclosing reads;
+        their iterables and defaults still read the surrounding bindings.
         """
         for stmt in statements:
+            if isinstance(stmt, (ast.For, ast.While)) and _statically_empty_loop(stmt):
+                header = stmt.iter if isinstance(stmt, ast.For) else stmt.test
+                exposed.update(self._names_by_ctx(header, ast.Load) - written)
+                self._collect_upward_exposed(
+                    self._empty_loop_assignments(stmt),
+                    written,
+                    exposed,
+                    may_skip_loops=may_skip_loops,
+                    conditions=conditions,
+                )
+                if not self._collect_upward_exposed(
+                    stmt.orelse,
+                    written,
+                    exposed,
+                    may_skip_loops=may_skip_loops,
+                    conditions=conditions,
+                    control_writes=control_writes,
+                ):
+                    return False
+                continue
+            falls_through = True
             if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
                 # RHS is evaluated before the target binds.
                 if stmt.value is not None:
@@ -821,53 +2242,177 @@ class BodyTransformer(ast.NodeTransformer):
                 exposed.update(self._names_by_ctx(stmt.iter, ast.Load) - written)
                 body_written = set(written) if may_skip_loops else written
                 body_written.update(self._names_by_ctx(stmt.target, ast.Store))
-                self._collect_upward_exposed(stmt.body, body_written, exposed, may_skip_loops=may_skip_loops)
-                self._collect_upward_exposed(stmt.orelse, written, exposed, may_skip_loops=may_skip_loops)
+                self._collect_upward_exposed(
+                    stmt.body, body_written, exposed, may_skip_loops=may_skip_loops, conditions=conditions
+                )
+                self._collect_upward_exposed(
+                    stmt.orelse, written, exposed, may_skip_loops=may_skip_loops, conditions=conditions
+                )
             elif isinstance(stmt, ast.While) and may_skip_loops:
                 exposed.update(self._names_by_ctx(stmt.test, ast.Load) - written)
-                self._collect_upward_exposed(stmt.body, set(written), exposed, may_skip_loops=may_skip_loops)
-                self._collect_upward_exposed(stmt.orelse, written, exposed, may_skip_loops=may_skip_loops)
+                self._collect_upward_exposed(
+                    stmt.body, set(written), exposed, may_skip_loops=may_skip_loops, conditions=conditions
+                )
+                self._collect_upward_exposed(
+                    stmt.orelse, written, exposed, may_skip_loops=may_skip_loops, conditions=conditions
+                )
             elif isinstance(stmt, ast.If):
-                exposed.update(self._names_by_ctx(stmt.test, ast.Load) - written)
-                # then/else are alternative paths: analyze each from the same
-                # incoming ``written`` so a read in one branch is not masked by
-                # a write in the other.  A name is exposed if read-before-write
-                # on either path; it is definitely written after the ``if``
-                # only if written on both (no ``else`` → no definite write).
-                then_written = set(written)
-                self._collect_upward_exposed(stmt.body, then_written, exposed, may_skip_loops=may_skip_loops)
-                if stmt.orelse:
-                    else_written = set(written)
-                    self._collect_upward_exposed(
-                        stmt.orelse, else_written, exposed, may_skip_loops=may_skip_loops
-                    )
-                    written.update(then_written & else_written)
+                falls_through = self._collect_if_exposed(
+                    stmt,
+                    written,
+                    exposed,
+                    may_skip_loops=may_skip_loops,
+                    conditions=conditions,
+                    control_writes=control_writes,
+                )
             elif isinstance(stmt, ast.With):
                 for item in stmt.items:
                     exposed.update(self._names_by_ctx(item.context_expr, ast.Load) - written)
                     if item.optional_vars is not None:
                         written.update(self._names_by_ctx(item.optional_vars, ast.Store))
-                # SIMT can read enclosing values, but its writes are private.
-                body_written = written.copy() if "simt_scope" in _with_scope_names(stmt) else written
-                self._collect_upward_exposed(stmt.body, body_written, exposed, may_skip_loops=may_skip_loops)
+                scope_names = _with_scope_names(stmt)
+                # SIMT writes are private. A first-trip proof also keeps
+                # recorded Graph effects separate: its TaskIds do not replace
+                # caller bindings. Later ordinary stores can still prove an
+                # overwrite after the Graph. Local reads use the copied state.
+                graph_proof = "graph" in scope_names and control_writes is not None
+                private = "simt_scope" in scope_names or graph_proof
+                body_written = written.copy() if private else written
+                falls_through = self._collect_upward_exposed(
+                    stmt.body,
+                    body_written,
+                    exposed,
+                    may_skip_loops=may_skip_loops,
+                    conditions=conditions,
+                    control_writes=None if graph_proof else control_writes,
+                )
             else:
                 # Expr / Return / Assert / ... — pure reads.
                 exposed.update(self._names_by_ctx(stmt, ast.Load) - written)
+                self._record_control_writes(stmt, written, control_writes)
+            if not falls_through or isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+                return False
+        return True
 
-    def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str]]:
-        """Classify same-depth name collisions in a loop body into ``(carried, fresh)``.
+    def _collect_if_exposed(
+        self,
+        node: ast.If,
+        written: set[str],
+        exposed: set[str],
+        *,
+        may_skip_loops: bool,
+        conditions: Mapping[int, bool | None] | None,
+        control_writes: list[set[str]] | None = None,
+    ) -> bool:
+        """Intersect definite writes only across arms that can continue."""
+        condition = _constant_condition(node.test, self._scalar_names, self._scalar_types)
+        if conditions is not None:
+            condition = conditions.get(id(node), condition)
+        arms = (
+            [node.body if condition else node.orelse] if condition is not None else [node.body, node.orelse]
+        )
+        if condition is None:
+            exposed.update(self._names_by_ctx(node.test, ast.Load) - written)
+        continuing: list[set[str]] = []
+        for arm in arms:
+            arm_written = set(written)
+            if self._collect_upward_exposed(
+                arm,
+                arm_written,
+                exposed,
+                may_skip_loops=may_skip_loops,
+                conditions=conditions,
+                control_writes=control_writes,
+            ):
+                continuing.append(arm_written)
+        if continuing:
+            written.update(continuing[0].intersection(*continuing[1:]))
+        return bool(continuing)
+
+    @staticmethod
+    def _if_has_capture(node: ast.If) -> bool:
+        return any(
+            isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name)
+            for stmt in (*node.body, *node.orelse)
+            for item in ast.walk(stmt)
+        )
+
+    def _loop_candidate_assignments(
+        self, statements: list[ast.stmt], conditions: Mapping[int, bool | None]
+    ) -> Iterator[tuple[ast.Assign | ast.AnnAssign, int, frozenset[str], bool]]:
+        """Visit live stores through transparent regions without capturing loop targets."""
+        pending: list[tuple[Iterator[ast.stmt], int, frozenset[str], bool]] = []
+
+        def enqueue(body: list[ast.stmt], depth: int, shadowed: frozenset[str], nested_loop: bool) -> None:
+            if self._falls_through(body, self._scalar_names, self._scalar_types) or self._has_control_exit(
+                body, include_returns=False
+            ):
+                pending.append((iter(body), depth, shadowed, nested_loop))
+
+        enqueue(statements, self._scope_depth, frozenset(), False)
+        while pending:
+            block, depth, shadowed, nested_loop = pending[-1]
+            stmt = next(block, None)
+            if stmt is None:
+                pending.pop()
+                continue
+            if not self._falls_through([stmt], self._scalar_names, self._scalar_types):
+                pending.pop()
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                yield stmt, depth, shadowed, nested_loop
+            elif isinstance(stmt, ast.With) and not (_with_scope_names(stmt) & {"simt_scope", "graph"}):
+                # Device and runtime scopes export body bindings. Dispatch
+                # captures are owned by the scope header, not its body stores.
+                captures = frozenset(
+                    name
+                    for item in stmt.items
+                    if item.optional_vars is not None
+                    for name in self._names_by_ctx(item.optional_vars, ast.Store)
+                )
+                enqueue(stmt.body, depth + 1, shadowed | captures, nested_loop)
+            elif isinstance(stmt, ast.If):
+                condition = self._scan_condition(stmt.test, self._used_names, {}, {})
+                condition = conditions.get(id(stmt), condition)
+                bodies = (
+                    [stmt.body, stmt.orelse]
+                    if condition is None
+                    else [stmt.body if condition else stmt.orelse]
+                )
+                child_depth = depth + int(condition is None or self._if_has_capture(stmt))
+                for body in reversed(bodies):
+                    enqueue(body, child_depth, shadowed, nested_loop)
+            elif isinstance(stmt, (ast.For, ast.While)):
+                if _statically_empty_loop(stmt):
+                    enqueue(stmt.orelse, depth, shadowed, nested_loop)
+                    enqueue(self._empty_loop_assignments(stmt), depth, shadowed, nested_loop)
+                    continue
+                nested_shadowed = (
+                    shadowed | self._names_by_ctx(stmt.target, ast.Store)
+                    if isinstance(stmt, ast.For)
+                    else shadowed
+                )
+                enqueue(stmt.body, depth + 1, nested_shadowed, True)
+
+    def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str], list[str]]:
+        """Classify loop-body name collisions into ``(carried, fresh, deferred)``.
 
         A name is considered only if it (1) is already in ``_assign_count`` and
-        (2) had its first assignment at the current scope depth — i.e. it
-        collides with an existing same-depth binding.  Such a name is:
+        (2) had its first assignment at the candidate store's scope depth,
+        including nested conditionals, loops, and transparent scope wrappers.
+        A pending join at an enclosing depth is also considered when the body
+        definitely overwrites it before any read. Such a name is:
 
         - *carried* — a genuine loop-carried rebind — when it is upward-exposed
-          (read before written) in the body.  It needs a bridge assignment
+          (read before written), or a skipped write would lose its incoming
+          alias or folded value.
+          It needs a bridge assignment
           (``x_v1 = x``) so the carried value threads across the loop boundary.
         - *fresh* — a new body-local that merely reuses a sibling scope's name
-          (both sit at the same ``_scope_depth``).  It must be neither bridged
-          (the source ``x`` would be read outside its defining scope) nor
-          renamed (the alias would be undefined when the loop runs zero times).
+          and is definitely written before any read. It needs no entry bridge;
+          a deferred exit join preserves the predecessor only if a later read
+          can observe the zero-trip path.
+        - *deferred* — a pure store belonging to a nested loop. Its own loop
+          classifies the binding; this loop retains only the zero-trip exit.
 
         Depth alone cannot tell these apart — two sibling loop bodies share a
         depth.  ``visit_For`` drops *fresh* names from the rename bookkeeping so
@@ -876,29 +2421,46 @@ class BodyTransformer(ast.NodeTransformer):
         """
         carried: list[str] = []
         fresh: list[str] = []
+        deferred: list[str] = []
         seen: set[str] = set()
-        # Names read before written in the body — the only valid bridge sources.
+        # A read before a definite write, or a skipped write, needs a predecessor.
         exposed: set[str] = set()
-        self._collect_upward_exposed(statements, set(), exposed)
-        for stmt in statements:
-            if isinstance(stmt, ast.Assign):
-                targets = stmt.targets
-            elif isinstance(stmt, ast.AnnAssign):
-                targets = [stmt.target]
-            else:
-                continue
+        written: set[str] = set()
+        conditions = self._loop_condition_values(statements)
+        self._collect_upward_exposed(statements, written, exposed, may_skip_loops=True, conditions=conditions)
+        for stmt, depth, shadowed, nested_loop in self._loop_candidate_assignments(statements, conditions):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             # Collect every stored name — covers plain, tuple-unpacking
             # (``x, y = ...``) and chained (``a = b = ...``) targets.
             # Subscript/attribute targets contribute nothing: their base is a
             # Load, not a rebind.
             for target in targets:
                 for name in self._names_by_ctx(target, ast.Store):
-                    if name in seen:
+                    if name in seen or name in shadowed:
                         continue
-                    if name in self._assign_count and self._scope_depth == self._assign_depth.get(name, -1):
+                    if name in self._branch_merges and name not in exposed:
+                        if nested_loop:
+                            seen.add(name)
+                            deferred.append(name)
+                            continue
+                        if name in written:
+                            # A definite overwrite needs no incoming join,
+                            # including one owned by an enclosing scope.
+                            seen.add(name)
+                            fresh.append(name)
+                            continue
+                    if name in self._assign_count and depth == self._assign_depth.get(name, -1):
                         seen.add(name)
-                        (carried if name in exposed else fresh).append(name)
-        return carried, fresh
+                        if nested_loop and name not in exposed:
+                            deferred.append(name)
+                            continue
+                        skipped_alias = name not in written and (
+                            self._var_renames.get(name, name) != name
+                            or name in self._branch_merges
+                            or self._active_shape_fold(name) is not None
+                        )
+                        (carried if name in exposed or skipped_alias else fresh).append(name)
+        return carried, fresh, deferred
 
     def _forget_rename_bookkeeping(self, name: str) -> None:
         """Drop all rename bookkeeping for ``name``.
@@ -912,6 +2474,57 @@ class BodyTransformer(ast.NodeTransformer):
         self._assign_depth.pop(name, None)
         self._var_renames.pop(name, None)
         self._meta.pop(name, None)
+        self._branch_merges.pop(name, None)
+
+    def _loop_entry_bindings(
+        self,
+        zero_trip_names: set[str],
+        *,
+        nonempty: bool = False,
+        overwritten: set[str] | frozenset[str] = frozenset(),
+    ) -> _Bindings | None:
+        """Reserve lazy predecessor names shared by nested loop backedges."""
+        if not zero_trip_names:
+            return None
+        for name in zero_trip_names:
+            if (merge := self._branch_merges.get(name)) is not None:
+                # Reserving a name emits no read of the predecessor. If an
+                # exit later observes it, nested skipped loops must reuse the
+                # current carried value, not reset it to the pre-loop alias.
+                alias = (
+                    merge.alias or merge.entry_alias or self._var_renames.get(name, name)
+                    if nonempty
+                    else merge.alias or merge.target_alias or self._allocate_alias(name)
+                )
+                merge.target_alias = alias
+                self._var_renames[name] = alias
+                if name in overwritten:
+                    # All live exits from the first iteration follow a write.
+                    # Later continues carry that loop value, not this unread
+                    # predecessor, which can have an incompatible type.
+                    # Keep a declared-binding placeholder so fresh body stores
+                    # still allocate their own aliases instead of retyping it.
+                    meta = self._meta.get(alias)
+                    self._branch_merges[name] = _BindingMerge(
+                        [],
+                        meta,
+                        alias=alias,
+                        entry_alias=alias,
+                        backedge=True,
+                        static_shape=_static_tensor_shape(meta) if meta is not None else None,
+                        dtype=meta.dtype if meta is not None else None,
+                    )
+        return self._bindings()
+
+    def _reset_fresh_loop_bindings(self, names: list[str]) -> None:
+        for name in names:
+            if name in self._branch_merges:
+                # The first store discards the join and allocates a new name,
+                # avoiding a type-changing redefinition of an enclosing local.
+                self._assign_depth[name] = self._scope_depth + 1
+            else:
+                self._forget_rename_bookkeeping(name)
+            self._shape_inlined.pop(name, None)
 
     def _make_bridge_assignments(self, rebind_vars: list[str]) -> list[ast.stmt]:
         """Create bridge assignments (``x_v1 = x``) and apply renames for each variable.
@@ -927,7 +2540,7 @@ class BodyTransformer(ast.NodeTransformer):
         bridges: list[ast.stmt] = []
         for var_name in rebind_vars:
             # Get the current read-name for this variable (could already be an alias)
-            current_name = self._var_renames.get(var_name, var_name)
+            current_name = self._read_binding(var_name)
             folded = self._active_shape_fold(var_name)
             source = self._known_tensor_name(var_name)
             value_meta = self._meta.get(source) if source is not None else None
@@ -962,36 +2575,281 @@ class BodyTransformer(ast.NodeTransformer):
 
     @classmethod
     def _for_scoped_names(cls, node: ast.For) -> set[str]:
-        if _scope_call_name(node.iter) == "while_":
-            return cls._names_by_ctx(node.target, ast.Store)
-        target = node.target
-        if isinstance(target, ast.Tuple) and target.elts:
-            target = target.elts[0]
-        return {target.id} if isinstance(target, ast.Name) else set()
+        return cls._names_by_ctx(node.target, ast.Store)
 
-    @classmethod
-    def _enclosing_writes(cls, node: ast.AST) -> set[str]:
-        """Collect stores visible to the enclosing loop, respecting nested loop bindings."""
-        if isinstance(node, ast.Name):
-            return {node.id} if isinstance(node.ctx, ast.Store) else set()
+    @staticmethod
+    def _for_carry_target(node: ast.For) -> ast.expr | None:
+        if _scope_call_name(node.iter) == "while_":
+            return node.target
+        if isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2:
+            return node.target.elts[1]
+        return None
+
+    def _scan_condition(
+        self,
+        node: ast.expr,
+        blocked: set[str],
+        shapes: Mapping[str, int],
+        tensors: Mapping[str, tuple[int | None, ...]],
+    ) -> bool | None:
+        """Fold entry shapes not yet written and immutable lexical constants."""
+        owner = self
+
+        class Constants(ast.NodeTransformer):
+            def visit_Subscript(self, node: ast.Subscript) -> ast.expr:
+                source = node.value
+                if (
+                    isinstance(source, ast.Attribute)
+                    and source.attr == "shape"
+                    and isinstance(source.value, ast.Name)
+                    and (shape := tensors.get(source.value.id)) is not None
+                    and isinstance(node.slice, ast.Constant)
+                    and isinstance(node.slice.value, int)
+                    and -len(shape) <= node.slice.value < len(shape)
+                    and isinstance(dim := shape[node.slice.value], int)
+                ):
+                    return ast.copy_location(ast.Constant(value=dim), node)
+                return cast("ast.expr", self.generic_visit(node))
+
+            def visit_Name(self, node: ast.Name) -> ast.expr:
+                if node.id in shapes:
+                    return ast.copy_location(ast.Constant(value=shapes[node.id]), node)
+                if node.id in blocked or node.id in owner._var_renames:
+                    return node
+                if node.id in owner._constexpr:
+                    return ast.parse(owner._constexpr[node.id], mode="eval").body
+                if node.id not in owner._used_names:
+                    return values.fold_free_name(node.id, owner._py_globals, node) or node
+                return node
+
+        condition = Constants().visit(copy.deepcopy(node))
+        literal = values.literal_condition(condition)
+        return (
+            literal
+            if literal is not None
+            else _constant_condition(condition, self._scalar_names, self._scalar_types)
+        )
+
+    def _enclosing_writes(
+        self,
+        node: ast.AST,
+        *,
+        include_with_captures: bool = True,
+        invariant_shapes: bool = False,
+        shape_folds: dict[str, int] | None = None,
+    ) -> set[str]:
+        """Plan each AST node once and consume each invalidation dependency once."""
+        return _LoopWriteScanner(
+            self,
+            node,
+            include_with_captures=include_with_captures,
+            invariant_shapes=invariant_shapes,
+            shape_folds=shape_folds,
+        ).run()
+
+    def _loop_condition_values(
+        self, statements: list[ast.stmt], *, initial_values: Mapping[str, int] | None = None
+    ) -> dict[int, bool | None]:
+        """Reuse loop-invariant facts to exclude unreachable reads and stores."""
+        scanner = _LoopWriteScanner(
+            self,
+            ast.Module(body=statements, type_ignores=[]),
+            invariant_shapes=True,
+            shape_folds={
+                **{
+                    name: value
+                    for name in self._shape_inlined
+                    if (value := self._active_shape_fold(name)) is not None
+                },
+                **(initial_values or {}),
+            },
+        )
+        scanner.run()
+        return scanner.conditions
+
+    def _first_iteration_overwrites(self, node: ast.For) -> set[str]:
+        """Prove writes before every live first-iteration exit of a literal loop.
+
+        Only the induction variable's initial value is substituted for analysis;
+        the emitted loop and its guards remain unchanged. A body assignment to
+        that variable disables the proof, including conservative nested shadows.
+        """
+        if _literal_loop_has_iterations(node) is not True or not isinstance(node.iter, ast.Call):
+            return set()
+        if not self._has_control_exit(node.body, include_returns=False):
+            return set()
+        target = (
+            node.target.elts[0] if isinstance(node.target, ast.Tuple) and node.target.elts else node.target
+        )
+        if not isinstance(target, ast.Name):
+            return set()
+        writes = _LexicalNames(ast.Store)
+        writes.visit(ast.Module(body=node.body, type_ignores=[]))
+        if target.id in writes.names:
+            return set()
+        start = ast.literal_eval(node.iter.args[0]) if len(node.iter.args) > 1 else 0
+        conditions = self._loop_condition_values(node.body, initial_values={target.id: start})
         written: set[str] = set()
+        exposed: set[str] = set()
+        exits: list[set[str]] = []
+        if self._collect_upward_exposed(
+            node.body,
+            written,
+            exposed,
+            may_skip_loops=True,
+            conditions=conditions,
+            control_writes=exits,
+        ):
+            exits.append(written)
+        return exits[0].intersection(*exits[1:]) - exposed if exits else set()
+
+    def _folded_outer_writes(
+        self,
+        statements: list[ast.stmt],
+        *,
+        exclude: frozenset[str] | set[str] = frozenset(),
+        entry_shapes: bool = True,
+    ) -> list[str]:
+        """Materialize a predecessor only if a live write can change its value."""
+        if self._simt_depth:
+            return []
+        written = self._enclosing_writes(
+            statements[0]
+            if len(statements) == 1 and isinstance(statements[0], (ast.For, ast.While))
+            else ast.Module(body=statements, type_ignores=[]),
+            include_with_captures=False,
+            invariant_shapes=True,
+            shape_folds={
+                name: value
+                for name in self._shape_inlined
+                if entry_shapes and (value := self._active_shape_fold(name)) is not None
+            },
+        )
+        return sorted(
+            name
+            for name in written - exclude
+            if self._active_shape_fold(name) is not None
+            and self._assign_depth.get(name, self._scope_depth + 1) <= self._scope_depth
+        )
+
+    @contextmanager
+    def _loop_tensor_metadata(self, node: ast.For | ast.While) -> Iterator[None]:
+        """Keep only tensor facts valid for every iteration and exit path."""
+        invalidated: set[str] = set()
+        written: set[str] = set()
+        self._loop_meta_invalidations.append((self._scope_depth, invalidated))
+        try:
+            # Later body writes can change the next iteration's entry facts.
+            written = self._enclosing_writes(
+                node,
+                invariant_shapes=True,
+                shape_folds={
+                    name: value
+                    for name in self._shape_inlined
+                    if (value := self._active_shape_fold(name)) is not None
+                },
+            )
+            for name in written:
+                if name in self._branch_merges:
+                    self._branch_merges[name] = replace(
+                        self._branch_merges[name], meta=None, static_shape=None, dtype=None
+                    )
+                self._record_tensor_meta(self._var_renames.get(name, name), None, reuses_name=True)
+            yield
+        finally:
+            self._loop_meta_invalidations.pop()
+            for name in invalidated:
+                if self._alias_to_original.get(name, name) in written:
+                    self._record_tensor_meta(name, None, reuses_name=True)
+
+    def _visit_empty_loop(self, node: ast.For | ast.While) -> ast.stmt:
+        """Keep parser declarations without publishing unreachable body facts."""
+        entry = self._bindings()
+        outer_loop_depth = self._loop_scope_depth
+        self._scope_depth += 1
+        self._loop_scope_depth = self._scope_depth
+        try:
+            if isinstance(node, ast.For):
+                for name in self._for_scoped_names(node):
+                    self._forget_rename_bookkeeping(name)
+                    self._shape_inlined.pop(name, None)
+                    self._var_renames[name] = name
+                    self._assign_count[name] = 1
+                    self._assign_depth[name] = self._scope_depth
+            node.body = self._visit_inactive_branch(node.body)
+        finally:
+            self._scope_depth -= 1
+            self._loop_scope_depth = outer_loop_depth
+            self._restore_path(entry)
         if isinstance(node, ast.For):
-            for child in (node.target, *node.body):
-                written.update(cls._enclosing_writes(child))
-            written.difference_update(cls._for_scoped_names(node))
-            # An assignment-form yield publishes its target even when it has
-            # the same name as a private loop binding.
-            written.update(cls._loop_yield_targets(node.body))
-            children = (node.iter, *node.orelse)
-        elif isinstance(node, ast.With) and "simt_scope" in _with_scope_names(node):
-            # visit_With processes the context items before saving the outer
-            # bindings and restores those bindings after the SIMT body.
-            children = node.items
-        else:
-            children = ast.iter_child_nodes(node)
-        for child in children:
-            written.update(cls._enclosing_writes(child))
-        return written
+            self._publish_empty_loop_outputs(node)
+        if node.orelse:
+            node.orelse = self._visit_scoped_body(node.orelse)
+        return node
+
+    @staticmethod
+    def _empty_loop_assignments(node: ast.For | ast.While) -> list[ast.stmt]:
+        """Model explicit zero-trip outputs as stores of their initializers."""
+        from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
+
+        if not isinstance(node, ast.For) or not isinstance(node.iter, ast.Call):
+            return []
+        initial = next((kw.value for kw in node.iter.keywords if kw.arg == "init_values"), None)
+        if initial is None:
+            return []
+        results: list[ast.stmt] = []
+        for assignment in ControlFlowParser.iter_yield_assignments(node.body):
+            targets: list[ast.expr] = (
+                assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+            )
+            value = initial
+            if (
+                len(targets) == 1
+                and isinstance(targets[0], ast.Name)
+                and isinstance(initial, (ast.Tuple, ast.List))
+                and len(initial.elts) == 1
+            ):
+                value = initial.elts[0]
+            results.append(ast.Assign(targets=targets, value=value))
+        return results
+
+    def _publish_empty_loop_outputs(self, node: ast.For) -> None:
+        """Keep explicit result declarations and their initializer facts."""
+        from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
+
+        initial = (
+            next((kw.value for kw in node.iter.keywords if kw.arg == "init_values"), None)
+            if isinstance(node.iter, ast.Call)
+            else None
+        )
+        values = initial.elts if isinstance(initial, (ast.Tuple, ast.List)) else []
+        facts = [self._meta.get(value.id) if isinstance(value, ast.Name) else None for value in values]
+        for assignment in ControlFlowParser.iter_yield_assignments(node.body):
+            targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+            names = [
+                item.id
+                for target in targets
+                for item in ast.walk(target)
+                if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+            ]
+            for index, alias in enumerate(names):
+                name = self._alias_to_original.get(alias, alias)
+                self._assign_count[name] = max(1, self._assign_count.get(name, 0))
+                self._assign_depth[name] = self._scope_depth
+                self._branch_merges.pop(name, None)
+                self._shape_inlined.pop(name, None)
+                self._var_renames[name] = alias
+                meta = facts[index] if index < len(facts) else None
+                self._record_tensor_meta(alias, meta)
+                if meta is not None and alias == name:
+                    self._var_renames.pop(name, None)
+                # The header has already specialized shape-derived integers.
+                # A zero-trip result equals that initializer, even though its
+                # declaration must remain for the parser to check the loop.
+                if index < len(values) and isinstance(value := values[index], ast.Constant):
+                    if type(value.value) is int:
+                        self._shape_inlined[name] = value.value
+                        self._var_renames.pop(name, None)
 
     def visit_For(self, node: ast.For) -> ast.stmt | list[ast.stmt]:
         """Visit For loop, incrementing scope depth for its body.
@@ -1003,22 +2861,32 @@ class BodyTransformer(ast.NodeTransformer):
         name — a new body-local that merely reuses a sibling loop's name — is
         dropped from the rename bookkeeping so the body re-declares it cleanly:
         neither bridged nor renamed.
+
+        Pure stores owned by a nested loop keep their bookkeeping until that
+        loop classifies them. Deferred exit joins cover skipped outer loops.
         """
         node.iter = self.visit(node.iter)
-        # Range-like iterators bind an induction variable; pl.while_ binds only
-        # carries. Both shadow incoming aliases/folds inside the body, but the
-        # parser publishes assignment-form yield targets as post-loop results.
-        is_explicit_while = _scope_call_name(node.iter) == "while_"
+        if _statically_empty_loop(node):
+            return self._visit_empty_loop(node)
+        # Range-like iterators bind an induction variable and optional carries;
+        # pl.while_ binds only carries. All headers shadow incoming aliases and
+        # folds, while assignment-form yield targets publish post-loop results.
+        carry_target = self._for_carry_target(node)
+        carry_names = self._names_by_ctx(carry_target, ast.Store) if carry_target is not None else set[str]()
         scoped_names = self._for_scoped_names(node)
         yielded_names = self._loop_yield_targets(node.body)
+        local_shapes = self._unpublished_shape_names(node)
+        saved_names = scoped_names | local_shapes
         saved = (
-            {name: self._meta[name] for name in scoped_names if name in self._meta},
-            {name: self._shape_inlined[name] for name in scoped_names if name in self._shape_inlined},
-            {name: self._assign_count[name] for name in scoped_names if name in self._assign_count},
-            {name: self._assign_depth[name] for name in scoped_names if name in self._assign_depth},
-            {name: self._var_renames[name] for name in scoped_names if name in self._var_renames},
+            {name: self._meta[name] for name in saved_names if name in self._meta},
+            {name: self._shape_inlined[name] for name in saved_names if name in self._shape_inlined},
+            {name: self._assign_count[name] for name in saved_names if name in self._assign_count},
+            {name: self._assign_depth[name] for name in saved_names if name in self._assign_depth},
+            {name: self._var_renames[name] for name in saved_names if name in self._var_renames},
+            {name: self._branch_merges[name] for name in saved_names if name in self._branch_merges},
         )
         outer_depth = self._scope_depth
+        outer_loop_depth = self._loop_scope_depth
         for name in scoped_names:
             self._forget_rename_bookkeeping(name)
             self._shape_inlined.pop(name, None)
@@ -1026,64 +2894,106 @@ class BodyTransformer(ast.NodeTransformer):
             self._assign_count[name] = 1
             # Carry updates belong to the loop's incoming binding. Marking
             # them body-local would alpha-rename the yield target unnecessarily.
-            self._assign_depth[name] = outer_depth if is_explicit_while else outer_depth + 1
+            self._assign_depth[name] = outer_depth if name in carry_names else outer_depth + 1
         try:
             self._scope_depth += 1
-            carried, fresh = self._classify_loop_locals(node.body)
-            carried = [name for name in carried if name not in scoped_names]
-            fresh = [name for name in fresh if name not in scoped_names]
+            carried, fresh, deferred = self._classify_loop_locals(node.body)
+            carried = [name for name in carried if name not in saved_names]
+            fresh = [name for name in fresh if name not in saved_names]
+            zero_trip_names = (set(fresh) | set(deferred)) - saved_names
             self._scope_depth -= 1
-            # Carried names: bridge + rename so the carried value threads across.
-            bridges = self._make_bridge_assignments(carried)
+            # Carried names and outer folded shapes written in the loop need a
+            # materialized binding before the loop so skipped/zero-trip paths
+            # keep their predecessor value.
+            folded = self._folded_outer_writes([node], exclude=saved_names | set(fresh))
+            bridges = self._make_bridge_assignments(list(dict.fromkeys([*carried, *folded])))
+            loop_entry = self._loop_entry_bindings(
+                zero_trip_names,
+                nonempty=_literal_loop_has_iterations(node) is True,
+                overwritten=self._first_iteration_overwrites(node) if zero_trip_names else set(),
+            )
             # Fresh names: forget the same-depth sibling binding so the body's
             # assignment is treated as a first binding (no rename, no bridge).
-            for name in fresh:
-                self._forget_rename_bookkeeping(name)
+            self._reset_fresh_loop_bindings(fresh)
             self._scope_depth += 1
-            node.body = self._visit_scoped_body(node.body)
+            self._loop_scope_depth = self._scope_depth
+            with (
+                self._loop_carried_bindings(node),
+                self._loop_binding_exits(
+                    node, entry=loop_entry, zero_trip_names=zero_trip_names, local_names=local_shapes
+                ),
+                self._loop_tensor_metadata(node),
+            ):
+                node.body = self._visit_scoped_body(node.body)
             self._scope_depth -= 1
             if bridges:
                 return bridges + [node]
             return node
         finally:
             self._scope_depth = outer_depth
+            self._loop_scope_depth = outer_loop_depth
             # A yield-LHS is an output definition even when it reuses a target
             # name. Only unpublished loop-local bindings restore the outer value.
-            restore_names = scoped_names - yielded_names
+            restore_names = (scoped_names - yielded_names) | local_shapes
             _restore_bindings(self._meta, saved[0], restore_names)
             _restore_bindings(self._shape_inlined, saved[1], restore_names)
             _restore_bindings(self._assign_count, saved[2], restore_names)
             _restore_bindings(self._assign_depth, saved[3], restore_names)
             _restore_bindings(self._var_renames, saved[4], restore_names)
+            _restore_bindings(self._branch_merges, saved[5], restore_names)
 
     def visit_While(self, node: ast.While) -> ast.stmt | list[ast.stmt]:
         """Keep the condition, body writes, and loop exit on the same binding."""
+        if _statically_empty_loop(node):
+            return self._visit_empty_loop(node)
         bridges: list[ast.stmt] = []
         outer_runtime_names = self._while_runtime_names
+        loop_entry: _Bindings | None = None
+        fresh: list[str] = []
+        zero_trip_names: set[str] = set()
         if not self._simt_depth:
             # Sibling loops can reuse a body-local name. A read in the
             # condition counts as a read before the first body assignment.
             self._scope_depth += 1
             try:
-                carried, fresh = self._classify_loop_locals([ast.Expr(value=node.test), *node.body])
+                carried, fresh, deferred = self._classify_loop_locals([ast.Expr(value=node.test), *node.body])
+                zero_trip_names = set(fresh) | set(deferred)
             finally:
                 self._scope_depth -= 1
             # A folded dimension has no defining IR assignment. Materialize
             # it before testing the condition, including for zero iterations.
-            written = self._enclosing_writes(node) & self._assign_count.keys()
+            written = (
+                self._enclosing_writes(
+                    node,
+                    invariant_shapes=True,
+                    shape_folds={
+                        name: value
+                        for name in self._shape_inlined
+                        if (value := self._active_shape_fold(name)) is not None
+                    },
+                )
+                & self._assign_count.keys()
+            )
             runtime_names = written.difference(fresh)
             folded = sorted(name for name in runtime_names if self._active_shape_fold(name) is not None)
             bridges = self._make_bridge_assignments(list(dict.fromkeys([*carried, *folded])))
             self._while_runtime_names = outer_runtime_names | runtime_names
-            for name in fresh:
-                self._forget_rename_bookkeeping(name)
-                self._shape_inlined.pop(name, None)
-        node.test = self.visit(node.test)
+            loop_entry = self._loop_entry_bindings(zero_trip_names)
+            self._reset_fresh_loop_bindings(fresh)
         self._scope_depth += 1
+        outer_loop_depth = self._loop_scope_depth
+        self._loop_scope_depth = self._scope_depth
         try:
-            node.body = self._visit_scoped_body(node.body)
+            with (
+                self._loop_carried_bindings(node),
+                self._loop_binding_exits(node, entry=loop_entry, zero_trip_names=zero_trip_names),
+                self._loop_tensor_metadata(node),
+            ):
+                node.test = self.visit(node.test)
+                node.body = self._visit_scoped_body(node.body)
         finally:
             self._scope_depth -= 1
+            self._loop_scope_depth = outer_loop_depth
             self._while_runtime_names = outer_runtime_names
         if node.orelse:
             node.orelse = self._visit_scoped_body(node.orelse)
@@ -1106,7 +3016,7 @@ class BodyTransformer(ast.NodeTransformer):
                 if isinstance(stmt, ast.Assign) and len(stmt.targets) != 1:
                     continue
                 target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
-                if isinstance(target, ast.Tuple) and len(target.elts) == len(value.args):
+                if isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == len(value.args):
                     yield stmt, ast.copy_location(ast.Tuple(elts=value.args, ctx=ast.Load()), value)
                 elif isinstance(target, ast.Name) and len(value.args) == 1:
                     yield stmt, value.args[0]
@@ -1123,21 +3033,23 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _visit_inactive_branch(self, statements: list[ast.stmt]) -> list[ast.stmt]:
         """Transform a constexpr-dead branch without publishing its bindings."""
-        state = (
-            self._meta.copy(),
-            self._shape_inlined.copy(),
-            self._assign_count.copy(),
-            self._assign_depth.copy(),
-            self._var_renames.copy(),
-        )
+        state = self._bindings()
+        # Keep already declared spellings for unreachable reads. Publishing a
+        # pending join would mutate live predecessor bodies, which restoring
+        # the binding dictionaries alone cannot undo.
+        self._branch_merges = {}
+        controls = self._loop_controls[-1] if self._loop_controls else None
+        control_count = len(controls) if controls is not None else 0
         graph_captures = self._graph_captures
         if graph_captures is not None:
             self._graph_captures = graph_captures.copy()
         try:
             return self._visit_scoped_body(statements)
         finally:
-            self._meta, self._shape_inlined, self._assign_count, self._assign_depth, self._var_renames = state
+            self._restore_path(state)
             self._graph_captures = graph_captures
+            if controls is not None:
+                del controls[control_count:]
 
     def _visit_literal_if(self, node: ast.If, condition: bool) -> list[ast.stmt]:
         """Emit only the live arm, binding explicit results without an IfStmt."""
@@ -1147,29 +3059,22 @@ class BodyTransformer(ast.NodeTransformer):
         return self._visit_scoped_body(selected)
 
     def visit_If(self, node: ast.If) -> ast.stmt | list[ast.stmt]:
-        """Visit If; treat the two branches as mutually-exclusive sibling scopes.
+        """Specialize sibling branches from the same incoming bindings.
 
-        A name first-assigned inside the then-branch is branch-local: the
-        else-branch can never *read* it, so an else-branch assignment of the
-        same name is a fresh local, not a rebind.  Drop then-branch-introduced
-        names before visiting the else-branch so it re-declares them cleanly —
-        no cross-branch rename.  Without this the else-branch assignment is
-        treated as a same-depth rebind (then/else share one ``_scope_depth``)
-        and aliased to ``x_v1``, which is then read out of its defining branch.
-
-        This mirrors :meth:`_classify_loop_locals` for sibling loops.  Per-branch
-        leaks and the conditional merge are handled by the Parser
-        (``exit_scope(leak_vars=True)``) and ConvertToSSA, as for ``@pl.program``.
+        Keep only metadata both paths agree on. When their final aliases
+        differ, defer publishing a common name until a later read needs it;
+        the parser and ConvertToSSA then merge that common name as usual.
         """
         node.test = self.visit(node.test)
-        capture_condition = _constant_condition(node.test)
-        if capture_condition is not None and any(
-            isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name)
-            for stmt in (*node.body, *node.orelse)
-            for item in ast.walk(stmt)
-        ):
+        capture_condition = _constant_condition(
+            node.test,
+            self._scalar_names,
+            self._scalar_types,
+        )
+        if capture_condition is not None and self._if_has_capture(node):
             # Keep both bodies for the parser's yield handling. Isolate the
             # inactive capture so it cannot overwrite the live binding.
+            node.test = ast.copy_location(ast.Constant(value=capture_condition), node.test)
             self._scope_depth += 1
             if capture_condition:
                 if node.orelse:
@@ -1183,29 +3088,196 @@ class BodyTransformer(ast.NodeTransformer):
             return node
 
         condition = values.literal_condition(node.test)
+        if condition is None:
+            condition = capture_condition
         if condition is not None:
             return self._visit_literal_if(node, condition)
+        # Both arms specialize against the same incoming facts. In particular,
+        # visiting else must not undo the unknown-metadata marker from then.
+        entry = self._bindings()
+        yielded = self._loop_yield_targets(node.body) | self._loop_yield_targets(node.orelse)
         self._scope_depth += 1
-        before = set(self._assign_count)
-        node.body = self._visit_scoped_body(node.body)
-        if node.orelse:
-            # then-branch locals are invisible to the else-branch: forget them
-            # so a same-named else-branch assignment is a fresh first binding.
-            for name in set(self._assign_count) - before:
-                self._forget_rename_bookkeeping(name)
-            node.orelse = self._visit_scoped_body(node.orelse)
-        self._scope_depth -= 1
+        try:
+            node.body = self._visit_scoped_body(node.body)
+            then = self._bindings()
+            self._restore_path(entry)
+            if node.orelse:
+                node.orelse = self._visit_scoped_body(node.orelse)
+            other = self._bindings()
+        finally:
+            self._scope_depth -= 1
+
+        self._join_if_bindings(node, entry, then, other, yielded)
         return node
+
+    @classmethod
+    def _falls_through(
+        cls,
+        body: list[ast.stmt],
+        pure_names: set[str] | frozenset[str] = frozenset(),
+        scalar_dtypes: Mapping[str, DataType] | None = None,
+    ) -> bool:
+        if not body:
+            return True
+        last = body[-1]
+        if isinstance(last, (ast.Return, ast.Break, ast.Continue)):
+            return False
+        if isinstance(last, ast.If):
+            condition = _constant_condition(last.test, pure_names, scalar_dtypes)
+            if condition is not None:
+                return cls._falls_through(last.body if condition else last.orelse, pure_names, scalar_dtypes)
+            return cls._falls_through(last.body, pure_names, scalar_dtypes) or cls._falls_through(
+                last.orelse, pure_names, scalar_dtypes
+            )
+        if isinstance(last, ast.With):
+            return cls._falls_through(last.body, pure_names, scalar_dtypes)
+        return True
+
+    @staticmethod
+    def _restore_unpublished_shapes(
+        entry: _Bindings, states: tuple[_Bindings, _Bindings], yielded: set[str]
+    ) -> None:
+        """Restore constants shadowed by local stores in explicit-yield arms."""
+        # A folded constant has no mutable IR slot. Without an explicit yield,
+        # a store in a non-leaking arm creates a local and leaves the fold intact.
+        local_shapes: set[str] = (
+            (set(entry.shapes) & entry.counts.keys()) - entry.renames.keys() - entry.merges.keys() - yielded
+            if yielded
+            else set()
+        )
+        for state in states:
+            _restore_bindings(state.meta, entry.meta, local_shapes)
+            _restore_bindings(state.shapes, entry.shapes, local_shapes)
+            _restore_bindings(state.counts, entry.counts, local_shapes)
+            _restore_bindings(state.depths, entry.depths, local_shapes)
+            _restore_bindings(state.renames, entry.renames, local_shapes)
+            _restore_bindings(state.merges, entry.merges, local_shapes)
+
+    def _join_if_bindings(
+        self, node: ast.If, entry: _Bindings, then: _Bindings, other: _Bindings, yielded: set[str]
+    ) -> None:
+        """Publish branch results at the enclosing scope and intersect their facts."""
+        self._restore_unpublished_shapes(entry, (then, other), yielded)
+        # A conditional local read again on another iteration must keep one
+        # carried binding, including after another write in this loop body.
+        then_live, other_live = self._falls_through(node.body), self._falls_through(node.orelse)
+        if not then_live or not other_live:
+            self._restore_path(then if then_live else other if other_live else entry)
+            for name in self._assign_count.keys() - entry.counts.keys():
+                self._assign_depth[name] = self._loop_carried_depths.get(name, self._scope_depth)
+            return
+        self._meta = {name: meta for name, meta in then.meta.items() if other.meta.get(name) == meta}
+        self._shape_inlined = {
+            name: dim for name, dim in then.shapes.items() if other.shapes.get(name) == dim
+        }
+        self._assign_count = {**then.counts, **other.counts}
+        self._assign_depth = {**then.depths, **other.depths}
+        self._var_renames = entry.renames.copy()
+        self._branch_merges = entry.merges.copy()
+
+        # A name published by this If is an enclosing binding, not a fresh
+        # sibling-loop local. This also makes a later pure store replace an
+        # unread join without first materializing its dead inputs.
+        for name in self._assign_count.keys() - entry.counts.keys():
+            self._assign_depth[name] = self._loop_carried_depths.get(name, self._scope_depth)
+
+        # A name defined on just one path has no competing value on the other.
+        # Keep the defining path's latest alias (or pending nested join), as
+        # required by guard returns and subsequent guarded uses.
+        for name in then.counts.keys() ^ other.counts.keys():
+            owner = then if name in then.counts else other
+            if name in owner.renames:
+                self._var_renames[name] = owner.renames[name]
+            if name in owner.shapes:
+                self._shape_inlined[name] = owner.shapes[name]
+            if name in owner.merges:
+                self._branch_merges[name] = owner.merges[name]
+            value = owner.value(name)
+            if isinstance(value, ast.Name):
+                self._record_tensor_meta(value.id, owner.metadata(name))
+
+        yield_aliases: dict[str, str] = {}
+        for name in then.counts.keys() & other.counts.keys():
+            left, right = then.value(name), other.value(name)
+            same = left is right or (
+                isinstance(left, ast.expr)
+                and isinstance(right, ast.expr)
+                and ast.dump(left) == ast.dump(right)
+            )
+            if same and isinstance(left, _BindingMerge):
+                self._branch_merges[name] = left
+                continue
+            if name in yielded or same:
+                # Explicit yields already publish their outputs in the parser.
+                self._branch_merges.pop(name, None)
+                alias = left.id if isinstance(left, ast.Name) else then.renames.get(name, name)
+                if name in yielded:
+                    yield_aliases[name] = alias
+                    self._assign_depth[name] = min(self._assign_depth[name], self._scope_depth)
+                if alias != name or name in then.renames or name in other.renames:
+                    self._var_renames[name] = alias
+                else:
+                    self._var_renames.pop(name, None)
+                continue
+            if not yielded:
+                left_meta, right_meta = then.metadata(name), other.metadata(name)
+                self._branch_merges[name] = _BindingMerge(
+                    [(node.body, left), (node.orelse, right)],
+                    left_meta if left_meta == right_meta else None,
+                    entry_alias=entry.declared_alias(name),
+                    static_shape=_common_static_shape([then.static_shape(name), other.static_shape(name)]),
+                    dtype=_common_dtype([then.dtype(name), other.dtype(name)]),
+                )
+                self._shape_inlined.pop(name, None)
+                self._assign_depth[name] = min(self._assign_depth[name], self._scope_depth)
+
+        self._align_yield_targets(node, yield_aliases)
+
+    def _align_yield_targets(self, node: ast.If, aliases: Mapping[str, str]) -> None:
+        """Publish explicit results by one name without changing their operands."""
+        if not aliases:
+            return
+        from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
+
+        # Branch-local writes may reach different aliases. Only their output
+        # targets are shared; each arm's independently resolved values remain.
+        for stmt in ControlFlowParser.iter_yield_assignments([*node.body, *node.orelse]):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                for item in ast.walk(target):
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        original = self._alias_to_original.get(item.id, item.id)
+                        item.id = aliases.get(original, item.id)
 
     def _visit_with_captures(self, node: ast.With) -> tuple[dict[str, str], list[ast.stmt]]:
         """Rewrite capture names and materialize folded host predecessors."""
         captures: dict[str, str] = {}
         prefix: list[ast.stmt] = []
+        exposed: set[str] = set()
+        if any(
+            isinstance(item.optional_vars, ast.Name) and item.optional_vars.id in self._branch_merges
+            for item in node.items
+        ):
+            self._collect_upward_exposed(
+                node.body,
+                set(),
+                exposed,
+                may_skip_loops=True,
+                conditions=self._loop_condition_values(node.body),
+            )
         for item in node.items:
             item.context_expr = self.visit(item.context_expr)
             if isinstance(item.optional_vars, ast.Name):
                 self.has_scope_capture = True
                 original = item.optional_vars
+                if (
+                    original.id in self._branch_merges
+                    and original.id not in exposed
+                    and self._needs_alpha_rename(original.id)
+                ):
+                    self._rebind(original.id)
+                else:
+                    self._read_binding(original.id)
                 # Use a fresh capture alias when the caller only has a
                 # folded literal, so the parser can restore that predecessor.
                 folded = self._active_shape_fold(original.id)
@@ -1238,6 +3310,7 @@ class BodyTransformer(ast.NodeTransformer):
         """Visit With block, incrementing scope depth for its body."""
         scope_names = _with_scope_names(node)
         graph = "graph" in scope_names
+        graph_writes = self._enclosing_writes(node, include_with_captures=False) if graph else set[str]()
         captures, capture_prefix = self._visit_with_captures(node)
         simt = "simt_scope" in scope_names
         # SIMT assignments are per-thread. Folding a local shape or renaming a
@@ -1253,6 +3326,7 @@ class BodyTransformer(ast.NodeTransformer):
                 self._assign_depth.copy(),
                 self._var_renames.copy(),
                 self._simt_runtime_names,
+                self._branch_merges.copy(),
             )
         if simt:
             self._simt_runtime_names = set()
@@ -1301,9 +3375,10 @@ class BodyTransformer(ast.NodeTransformer):
                     self._assign_depth,
                     self._var_renames,
                     self._simt_runtime_names,
+                    self._branch_merges,
                 ) = state
             elif state is not None and graph_locals:
-                old_meta, old_shapes, old_counts, old_depths, old_renames, _ = state
+                old_meta, old_shapes, old_counts, old_depths, old_renames, _, old_merges = state
                 # Keep a new shape fold or a later alpha-renamed live-out.
                 # The parser handles any alpha-renamed local TaskIds.
                 graph_locals = {
@@ -1312,6 +3387,7 @@ class BodyTransformer(ast.NodeTransformer):
                     if self._active_shape_fold(name) is None
                     and (
                         (current := self._var_renames.get(name, name)) == old_renames.get(name, name)
+                        or (current == graph_locals[name] and name not in graph_writes)
                         or current not in self.graph_rebinds
                     )
                 }
@@ -1325,6 +3401,7 @@ class BodyTransformer(ast.NodeTransformer):
                 _restore_bindings(self._assign_count, old_counts, graph_locals)
                 _restore_bindings(self._assign_depth, old_depths, graph_locals)
                 _restore_bindings(self._var_renames, old_renames, graph_locals)
+                _restore_bindings(self._branch_merges, old_merges, graph_locals)
                 # The parser may recover a tensor written by the captured
                 # dispatch under the old spelling. Resolve later shape and
                 # dtype reads from that typed binding.
