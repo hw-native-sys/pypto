@@ -14,8 +14,7 @@ matmul_mx(..., scale, ...)
 
 `tile.bind_scale_addr` 创建 scale tile 句柄，地址从对应的 Left/Right payload
 派生。实际搬运由 `tile.extract_into` 完成，其返回的 SSA 值与传入的
-目标句柄共享存储。两条 IR 分别发射为 `pto.tget_scale_addr` 和
-`pto.textract`。其他生产者仍使用 `tile.tget_scale_addr(scale, data)`。
+目标句柄共享存储。level3 在分配 scale 句柄时设置配对地址，然后用 `pto.textract` 写入。其他生产者仍使用 `tile.tget_scale_addr(scale, data)`。
 地址操作接受已解析的 `(LeftScale, Left)` 和 `(RightScale, Right)` 配对，
 支持 FP8E4M3FN、FP8E5M2 与打包 FP4 payload。新增操作可通过 IR builder 构造，
 用于 pass dump 与 IR 解析。
@@ -66,12 +65,9 @@ after = passes.insert_mx_scale_addr()(passes.infer_tile_memory_space()(program))
 ### 直接抽取到 L0 scale buffer
 
 对于由 `tile.extract` 直接生成的 scale tile，codegen 在发射 `textract` 之前将目标与
-对应的 MX data 操作数配对。不同于 Mat 到 scale 的 `tmov`，PTOAS 0.78 不会将后续
-`tget_scale_addr` 前移到这次写入之前。对于固定且对齐的 A5 L0 分配，codegen 直接
-指定 scale 地址（`data_byte_address / 16`），避免抽取之间的 scalar pipe 依赖。
-Boxed L0 subview 及其别名的逻辑 MemRef 偏移不表示物理 fractal 地址，因此通过
-实际 descriptor 发射运行时绑定。其他情况下，在对应 data tile 已定义后、抽取之前
-发射地址绑定。
+对应的 MX data 操作数配对。在 level3 中，`tmov` 和 `textract` 的 scale 目的地址均在分配时按
+`payload_byte_address >> 4` 设置。常量地址在编译期折叠，动态地址生成 `arith.shrui`。
+盒式 L0 子视图的逻辑 MemRef 偏移不同于物理分形偏移，因此从有效的 tile 描述符取得物理地址。
 直接 scale 抽取要求先定义配对的 data tile，且 scale 结果直接传给配对的 MX 绑定（中间不经过别名），
 使 scale 的生命周期不会超过其 L0 data 分配的生命周期。
 提前绑定的抽取 scale 与共享同一 L0 data 分配的其他 scale 生命周期不得重叠，

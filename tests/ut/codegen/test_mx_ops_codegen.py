@@ -55,6 +55,23 @@ def _emit_incore_mlir(program, backend_type=BackendType.Ascend950, planner=passe
     return "\n".join(parts)
 
 
+def _assert_fixed_mx_scale_addresses(mlir):
+    """Check each Matrix instruction reads the scale allocated for its payload."""
+    addresses = {
+        name: int(address)
+        for name, address in re.findall(r"(%\S+) = pto\.alloc_tile addr = %c(\d+)_i64", mlir)
+    }
+    assert "pto.tget_scale_addr" not in mlir
+    instructions = re.findall(r"pto\.t(?:matmul|gemv)\.mx(\.acc|\.bias)? ins\((.*?) :", mlir)
+    assert instructions
+    for variant, operands in instructions:
+        names = operands.split(", ")
+        start = int(variant == ".acc")
+        a, sa, b, sb = names[start : start + 4]
+        assert addresses[sa] == addresses[a] >> 4
+        assert addresses[sb] == addresses[b] >> 4
+
+
 def _assemble_mx(mlir, tmp_path, planner=passes.MemoryPlanner.PYPTO, *, require_native_views=True):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
@@ -632,11 +649,23 @@ class Program:
     mlir = _emit_incore_mlir(program, planner=planner)
     view = re.search(r"(%\S+) = pto\.subview", mlir)
     assert view, mlir
-    bindings = list(re.finditer(rf"pto\.tget_scale_addr ins\({re.escape(view[1])} :.*?outs\((%\S+) :", mlir))
-    assert len(bindings) == 1, mlir
-    destination = bindings[0][1]
+    if planner == passes.MemoryPlanner.PTOAS:
+        binding = re.search(rf"pto\.tget_scale_addr ins\({re.escape(view[1])} :.*?outs\((%\S+) :", mlir)
+        assert binding
+        destination = binding[1]
+    else:
+        assert "pto.tget_scale_addr" not in mlir
+        ptr = re.search(rf"(%\S+) = pto.tile_buf_addr {re.escape(view[1])} :", mlir)
+        assert ptr
+        raw = re.search(rf"(%\S+) = pto.castptr {re.escape(ptr[1])} : .* -> i64", mlir)
+        assert raw
+        shift = re.search(rf"(%\S+) = arith.shrui {re.escape(raw[1])}, %c4_i64", mlir)
+        assert shift
+        binding = re.search(rf"(%\S+) = pto.alloc_tile addr = {re.escape(shift[1])} ", mlir)
+        assert binding
+        destination = binding[1]
     extract = re.search(rf"pto\.textract .*?outs\({re.escape(destination)} :", mlir)
-    assert extract and view.start() < bindings[0].start() < extract.start(), mlir
+    assert extract and view.start() < binding.start() < extract.start(), mlir
     # The fixed-address planner also emits an unused allocation for the
     # logical slice offset; the 128-byte case is not PTOAS-aligned. Keep
     # that regression at the IR level and assemble the aligned case.
@@ -749,7 +778,7 @@ class TestMxMatmulCodegen:
         assert f"loc=right, dtype=!pto.{token}, rows=128, cols=64" in mlir
         assert "loc=acc, dtype=f32, rows=32, cols=64" in mlir
         assert "pto.tmatmul.mx.acc" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
         optimized = _run_default_pipeline(Program)
         assert uses_native_fp4_mx(optimized)
@@ -825,7 +854,8 @@ class TestMxMatmulCodegen:
         assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols=192" in mlir
         assert f"loc=acc, dtype=f32, rows={m}, cols=192" in mlir
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        if planner != passes.MemoryPlanner.PTOAS:
+            _assert_fixed_mx_scale_addresses(mlir)
         cpp = _assemble_mx(mlir, tmp_path, planner)
         assert "TMATMUL_MX(" in cpp
 
@@ -1061,7 +1091,7 @@ class TestMxMatmulCodegen:
         assert "{layout = #pto.layout<mx_b_nn>}" in mlir
 
     @pytest.mark.ptoas_compile
-    def test_emits_tmatmul_mx_and_tget(self, tmp_path):
+    def test_emits_tmatmul_mx_with_paired_scale_addresses(self, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -1083,7 +1113,7 @@ class TestMxMatmulCodegen:
         mlir = _emit_incore_mlir(Program)
         _assemble_mx(mlir, tmp_path)
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
         assert "loc=scaling" in mlir
         assert "f8E4M3FN" in mlir or "f8E4M3" in mlir
         assert "!pto.f8E8M0" in mlir
@@ -1100,10 +1130,6 @@ class TestMxMatmulCodegen:
         assert "strides = [%c2_index, %c1_index]" in mx_a_view
         assert "shape = [%c2_index, %c64_index]" in mx_b_view
         assert "strides = [%c64_index, %c1_index]" in mx_b_view
-        # Mat→scale fill stays source-order; PTOAS later reorders bind-before-fill.
-        lines = mlir.splitlines()
-        first_tget = next(i for i, line in enumerate(lines) if "pto.tget_scale_addr" in line)
-        assert any("pto.tmov" in line and "scaling" in line for i, line in enumerate(lines) if i < first_tget)
 
     def test_mx_scale_extract_binds_write_destination(self):
         """Verify that TEXTRACT fills the same bound scale handle the MX matmul reads.
@@ -1148,13 +1174,10 @@ class TestMxMatmulCodegen:
         scale_extracts = [
             i for i, line in enumerate(lines) if "pto.textract" in line and "loc=scaling" in line
         ]
-        bindings = [i for i, line in enumerate(lines) if "pto.tget_scale_addr" in line]
-        assert len(scale_extracts) == len(bindings) == 2
-        for extract, bind in zip(scale_extracts, bindings, strict=True):
-            assert bind < extract
-            bind_destination = lines[bind].split(" outs(", 1)[1].split(" : ", 1)[0]
-            extract_destination = lines[extract].split(" outs(", 1)[1].split(" : ", 1)[0]
-            assert bind_destination == extract_destination
+        _assert_fixed_mx_scale_addresses(mlir)
+        mx = next(line for line in lines if "pto.tmatmul.mx ins(" in line)
+        a, sa, b, sb = mx.split("ins(", 1)[1].split(" :", 1)[0].split(", ")
+        assert [lines[i].split(" outs(", 1)[1].split(" :", 1)[0] for i in scale_extracts] == [sa, sb]
 
     @pytest.mark.ptoas_compile
     def test_nd_backing_alias_emits_logical_mx_views(self, tmp_path):
@@ -1314,7 +1337,7 @@ class TestMxMatmulCodegen:
         assert len(vec_layout_moves) == (1 if cast_layout is None else 0)
         assert "dtype=!pto.f4E2M1x2, rows=128, cols=32" in mlir
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
     @pytest.mark.parametrize("dtype", [pl.INT4, pl.UINT4, pl.HF4])
     def test_a2a3_rejects_all_four_bit_incore_abis(self, dtype):
@@ -1382,7 +1405,7 @@ class TestMxMatmulCodegen:
         mlir = _emit_incore_mlir(Program)
         # Reuse unchanged bindings: a second bind would hoist across the first
         # MX consumer and is rejected by PTOAS v0.70 (PTOAS #1691).
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
         acc_line = next(line for line in mlir.splitlines() if "pto.tmatmul.mx.acc" in line)
         ins_acc = acc_line.split("ins(", 1)[1].split(",", 1)[0].strip()
         outs_acc = acc_line.split("outs(", 1)[1].split(":", 1)[0].strip()
@@ -1474,7 +1497,7 @@ class TestMxMatmulCodegen:
 
         mlir = _emit_incore_mlir(Program)
         assert "pto.tmatmul.mx.bias" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype"), _MX_FP8_PAIRS)
     @pytest.mark.parametrize(
@@ -1519,14 +1542,7 @@ class TestMxMatmulCodegen:
         rhs_pto = _PTO_FP8_SPELLING[rhs_dtype]
         assert f"loc=left, dtype={lhs_pto}," in mlir
         assert f"loc=right, dtype={rhs_pto}," in mlir
-        # Each side's scale-addr derivation reads that side's own data dtype; a
-        # dtype hardcoded in the MX path would make the two sides agree wrongly.
-        tget_lines = [line for line in mlir.splitlines() if "pto.tget_scale_addr" in line]
-        left_tget = [line for line in tget_lines if "loc=left," in line]
-        right_tget = [line for line in tget_lines if "loc=right," in line]
-        assert len(left_tget) + len(right_tget) == len(tget_lines) == 2
-        assert f"loc=left, dtype={lhs_pto}," in left_tget[0]
-        assert f"loc=right, dtype={rhs_pto}," in right_tget[0]
+        _assert_fixed_mx_scale_addresses(mlir)
         for pto_op in ("pto.tmatmul.mx ", "pto.tmatmul.mx.acc ", "pto.tmatmul.mx.bias "):
             line = next(line for line in mlir.splitlines() if pto_op in line)
             assert f"loc=left, dtype={lhs_pto}," in line
@@ -1583,13 +1599,7 @@ class TestMxMatmulCodegen:
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={m}, cols={groups}" in matmul
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={n}" in matmul
         assert "loc=acc, dtype=f32," in matmul
-        # Each side's scale-addr binding is derived from that side's own data tile.
-        tget_lines = [line for line in mlir.splitlines() if "pto.tget_scale_addr" in line]
-        assert len(tget_lines) == 2
-        (left_tget,) = [line for line in tget_lines if "loc=left," in line]
-        (right_tget,) = [line for line in tget_lines if "loc=right," in line]
-        assert f"loc=left, dtype={lhs_pto}," in left_tget
-        assert f"loc=right, dtype={rhs_pto}," in right_tget
+        _assert_fixed_mx_scale_addresses(mlir)
         # Scale operands keep their MX GM layouts through the synthesized loads.
         assert "#pto.layout<mx_a_zz>" in mlir
         assert "#pto.layout<mx_b_nn>" in mlir
@@ -1854,7 +1864,7 @@ class Program:
         if suffix == ".acc":
             assert line.split("ins(")[1].split(",")[0] == line.split("outs(")[1].split(" :")[0]
     assert mlir.count("stPhase = #pto<st_phase final>") == 2
-    assert mlir.count("pto.tget_scale_addr") == 2
+    _assert_fixed_mx_scale_addresses(mlir)
     if use_gemv:
         scale_view = next(
             line for line in mlir.splitlines() if "_scale_vector = pto.make_tensor_view" in line

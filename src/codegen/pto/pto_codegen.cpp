@@ -1384,7 +1384,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       std::vector<ir::MemRefPtr> refs;
     };
     std::map<const ir::Var*, DataFootprint> footprints;
-    if (!collector.bindings.empty()) {
+    if (emit_tile_addr_ || !collector.bindings.empty()) {
       for (const auto& [scale, data] : collector.all_bindings) {
         auto [it, inserted] = footprints.try_emplace(data.get());
         if (!inserted) continue;
@@ -1533,6 +1533,29 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
           CHECK_SPAN(!overlaps, b.scale->span_)
               << "Overlapping MX scale extractions cannot share a data allocation; "
                  "consume the first scale before extracting the next one";
+        }
+      }
+    }
+    if (emit_tile_addr_) {
+      // A scale can reach its consumer through an in-place update, a branch
+      // result, or a loop carry. Address the allocations that actually get filled.
+      for (const auto& [scale, data] : collector.all_bindings) {
+        std::vector<ir::VarPtr> pending{scale};
+        std::set<const ir::Var*> visited;
+        while (!pending.empty()) {
+          auto var = pending.back();
+          pending.pop_back();
+          if (!var || !visited.insert(var.get()).second) continue;
+          if (auto alias = collector.scale_aliases.find(var.get()); alias != collector.scale_aliases.end()) {
+            pending.push_back(alias->second);
+          } else if (auto incoming = collector.incoming_values.find(var.get());
+                     incoming != collector.incoming_values.end()) {
+            pending.insert(pending.end(), incoming->second.begin(), incoming->second.end());
+          } else {
+            auto [it, inserted] = fs_.mx_scale_payloads.emplace(var.get(), data);
+            CHECK_SPAN(inserted || it->second == data, var->span_)
+                << "MX scale allocation must correspond to a single payload address";
+          }
         }
       }
     }
@@ -2065,6 +2088,17 @@ void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& vie
   }
 }
 
+std::string PTOCodegen::EmitTileByteAddress(const ir::ExprPtr& offset) {
+  const auto ssa = GetExprAsCode(offset);
+  const auto scalar = As<ScalarType>(offset->GetType());
+  CHECK(scalar && (scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX))
+      << "alloc_tile addr operand must be integer or index typed";
+  if (scalar->dtype_ == DataType::INT64) return ssa;
+  const auto wide = NewTemp();
+  Emit(wide + " = arith.index_cast " + ssa + " : " + GetTypeString(scalar->dtype_) + " to i64");
+  return wide;
+}
+
 PTOCodegen::AllocTileFields PTOCodegen::ComputeAllocTileFields(
     const std::shared_ptr<const ir::TileType>& tile_type, bool use_physical_valid_shape) {
   AllocTileFields fields;
@@ -2093,21 +2127,6 @@ PTOCodegen::AllocTileFields PTOCodegen::ComputeAllocTileFields(
     std::string idx = NewTemp();
     Emit(idx + " = arith.index_cast " + ssa + " : " + GetTypeString(scalar_type->dtype_) + " to index");
     return idx;
-  };
-
-  // Widen an address expression to the `i64` the alloc_tile addr operand takes.
-  // Mirrors cast_to_index above, in the other direction.
-  auto cast_to_i64 = [&](const std::string& ssa, const ir::ExprPtr& expr) -> std::string {
-    auto scalar_type = As<ScalarType>(expr->GetType());
-    CHECK(scalar_type && (scalar_type->dtype_.IsInt() || scalar_type->dtype_ == DataType::INDEX))
-        << "alloc_tile addr operand must be integer or index typed, got "
-        << (scalar_type ? GetTypeString(scalar_type->dtype_) : std::string("non-scalar"));
-    if (scalar_type->dtype_ == DataType::INT64) return ssa;
-    std::string wide = NewTemp();
-    const std::string from =
-        scalar_type->dtype_ == DataType::INDEX ? "index" : GetTypeString(scalar_type->dtype_);
-    Emit(wide + " = arith.index_cast " + ssa + " : " + from + " to i64");
-    return wide;
   };
 
   // Lower a single valid_shape dim expression to an `index` SSA value.
@@ -2155,7 +2174,7 @@ PTOCodegen::AllocTileFields PTOCodegen::ComputeAllocTileFields(
       // offset (`l0c[i % 2]`) and added to the base by AllocateMemoryAddr. The
       // `alloc_tile` addr operand is i64, and PTOAS lowers it to a runtime
       // `TASSIGN(tile, addr)`, so an SSA value is as valid here as a constant.
-      fields.addr_ssa = cast_to_i64(GetExprAsCode(memref->byte_offset_), memref->byte_offset_);
+      fields.addr_ssa = EmitTileByteAddress(memref->byte_offset_);
     }
   }
   if (fields.type_str.find("v_row=?") == std::string::npos) fields.valid_row_ssa.clear();
@@ -2584,34 +2603,14 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   // one. Allocations with no eligible region keep ordinary addressed alloc_tile
   // lowering. An unsupported unaddressed declaration has already been rejected
   // by PlanMultiBufferRegions.
-  if (TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) {
+  auto paired = fs_.mx_scale_payloads.find(tile_var.get());
+  if (paired == fs_.mx_scale_payloads.end() && TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) {
     return;
   }
 
   AllocTileFields fields = ComputeAllocTileFields(tile_type);
-
-  // On A5 the MX scale address is the corresponding L0 data byte address
-  // divided by 16 (see PTO ISA GetScaleAddr). When PyPTO owns a fixed L0
-  // allocation, materialize that address directly. A runtime tget_scale_addr
-  // between TEXTRACTs would otherwise add MTE1 -> S -> MTE1 dependencies even
-  // though the two slot addresses are compile-time constants. Boxed L0
-  // subviews do not have trustworthy MemRef byte offsets: bind through their
-  // actual emitted descriptors instead of applying the static shortcut.
-  const auto paired_data = fs_.mx_scale_extract_data.find(tile_var.get());
-  if (const auto* mx = backend_->GetExtension<backend::AscendMxSpec>();
-      emit_tile_addr_ && mx && mx->scale_addr_ratio > 0 && paired_data != fs_.mx_scale_extract_data.end() &&
-      paired_data->second) {
-    auto data_tile = ir::GetTileTypeWithMemRef(paired_data->second->GetType());
-    auto data_memref = data_tile ? ir::GetDefinedMemRef(data_tile) : nullptr;
-    auto scale_memref = ir::GetDefinedMemRef(tile_type);
-    auto address = data_memref ? As<ir::ConstInt>(data_memref->byte_offset_) : nullptr;
-    if (address && address->value_ >= 0 && address->value_ % mx->scale_addr_ratio == 0 &&
-        data_memref->slot_count_ == 1 && scale_memref->slot_count_ == 1 &&
-        !IsParameterBackedTile(data_tile) && !fs_.mx_scale_subview_data.count(paired_data->second.get()) &&
-        !FindSubviewAncestor(LookupVarName(paired_data->second))) {
-      fields.addr_ssa = GetOrEmitConstant(address->value_ / mx->scale_addr_ratio, DataType::INT64);
-      fs_.early_bound_mx_scale_extracts.insert(tile_var.get());
-    }
+  if (paired != fs_.mx_scale_payloads.end()) {
+    fields.addr_ssa = EmitMxScaleAddress(paired->second, tile_var->span_);
   }
 
   std::ostringstream line;
@@ -3561,6 +3560,37 @@ std::string PTOCodegen::GetCurrentResultTarget() const { return fs_.current_resu
 
 ir::VarPtr PTOCodegen::GetCurrentResultVar() const { return fs_.current_result_var; }
 
+std::string PTOCodegen::EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span) {
+  const auto tile = As<ir::TileType>(data->GetType());
+  const auto ref = tile->memref_.value_or(nullptr);
+  const auto* mx = backend_->GetExtension<backend::AscendMxSpec>();
+  CHECK_SPAN(mx, span) << "MX scale addressing requires an MX-capable backend";
+  const auto shift = mx->scale_addr_shift;
+  const auto name = LookupVarName(data);
+  std::string address;
+  if (ref && ref->byte_offset_ && !IsParameterBackedTile(tile) &&
+      !fs_.mx_scale_subview_data.count(data.get()) && !FindSubviewAncestor(name)) {
+    if (auto offset = As<ir::ConstInt>(ref->byte_offset_)) {
+      return GetOrEmitConstant(offset->value_ >> shift, DataType::INT64);
+    }
+    address = EmitTileByteAddress(ref->byte_offset_);
+  } else {
+    // A boxed L0 slice's logical MemRef offset is not its fractal byte
+    // address. Read the physical pointer from the materialized descriptor.
+    CHECK_SPAN(HasDominatingTileDescriptor(name), span)
+        << "Define the MX payload view before filling its corresponding scale tile";
+    const auto side = tile->GetMemorySpace() == ir::MemorySpace::Left ? "left" : "right";
+    const auto ptr_type = "!pto.ptr<" + GetTypeString(tile->dtype_) + ", " + side + ">";
+    const auto ptr = NewTemp();
+    Emit(ptr + " = pto.tile_buf_addr " + name + " : " + GetExprTypeAnnotation(data) + " -> " + ptr_type);
+    address = NewTemp();
+    Emit(address + " = pto.castptr " + ptr + " : " + ptr_type + " -> i64");
+  }
+  const auto result = NewTemp();
+  Emit(result + " = arith.shrui " + address + ", " + GetOrEmitConstant(shift, DataType::INT64) + " : i64");
+  return result;
+}
+
 void PTOCodegen::EmitMxScaleExtractBinding(const std::string& scale, const std::string& scale_type,
                                            const ir::Span& span) {
   auto result = GetCurrentResultVar();
@@ -3576,7 +3606,7 @@ void PTOCodegen::EmitMxScaleExtractBinding(const std::string& scale, const std::
   // For an in-place alias, LookupVarName resolves to the dominating handle.
   CHECK_SPAN(HasDominatingTileDescriptor(data_name), span)
       << "Define the MX data tile before extracting its corresponding scale tile";
-  if (fs_.early_bound_mx_scale_extracts.count(result.get())) return;
+  if (emit_tile_addr_ || fs_.early_bound_mx_scale_extracts.count(result.get())) return;
   Emit("pto.tget_scale_addr ins(" + data_name + " : " + GetExprTypeAnnotation(data) + ") outs(" + scale +
        " : " + scale_type + ")");
   fs_.early_bound_mx_scale_extracts.insert(result.get());

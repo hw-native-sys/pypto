@@ -1013,6 +1013,7 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op, codegen::Codeg
 }
 
 static std::string EmitScaleAddressBinding(codegen::PTOCodegen& codegen, const ir::ExprPtr& payload) {
+  if (codegen.EmitTileAddr()) return "";  // Already addressed at the scale allocation.
   const auto src = codegen.GetExprAsCode(payload);
   const auto src_type = codegen.GetExprTypeAnnotation(payload);
   codegen.Emit("pto.tget_scale_addr ins(" + src + " : " + src_type + ") outs(" +

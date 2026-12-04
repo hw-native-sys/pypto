@@ -39,7 +39,7 @@ _verified_binaries: set[tuple[str, int, int]] = set()
 
 # Cube tile operands describe logical [32,128] @ [128,64], while PyPTO
 # keeps carrier dimensions internally. Older assemblers doubled those logical
-# dimensions in EmitC. Probe both formats, scale binding, and all MX instructions.
+# dimensions in EmitC. Probe both formats and the scale geometry of all three MX matmul instructions.
 _PROBE = (
     "!A = !pto.tile_buf<loc=left, dtype=!pto.f4E2M1x2, rows=32, cols=128, "
     "v_row=32, v_col=128, blayout=col_major, slayout=row_major, fractal=512, pad=0>\n"
@@ -59,8 +59,6 @@ _PROBE = (
     "    %as = pto.alloc_tile : !AS\n"
     "    %bs = pto.alloc_tile : !BS\n"
     "    %c = pto.alloc_tile : !C\n"
-    "    pto.tget_scale_addr ins(%a : !A) outs(%as : !AS)\n"
-    "    pto.tget_scale_addr ins(%b : !B) outs(%bs : !BS)\n"
     "    pto.tmatmul.mx ins(%a, %as, %b, %bs : !A, !AS, !B, !BS) outs(%c : !C)\n"
     "    pto.tmatmul.mx.acc ins(%c, %a, %as, %b, %bs : !C, !A, !AS, !B, !BS) outs(%c : !C)\n"
     "    pto.tmatmul.mx.bias ins(%a, %as, %b, %bs, %bias : !A, !AS, !B, !BS, !Bias) outs(%c : !C)\n"
