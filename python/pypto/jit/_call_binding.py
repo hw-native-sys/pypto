@@ -16,6 +16,7 @@ decorator boundary; type-only references do not introduce a runtime import cycle
 import ast
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from . import _arguments, _ast_analysis
@@ -169,16 +170,25 @@ def extract_call_args_for_dep(
 
 def _dep_call_nodes(caller_func: Any, dep_call_name: str) -> list[ast.Call]:
     """Every call to ``dep_call_name`` in ``caller_func``'s body, in source order."""
-    func_def = _ast_analysis.get_func_def(caller_func)
-    calls = [
-        node
-        for node in ast.walk(func_def)
-        if isinstance(node, ast.Call)
-        and (view := dependency_call(node)) is not None
-        and isinstance(view.func, ast.Name)
-        and view.func.id == dep_call_name
-    ]
-    return sorted(calls, key=lambda call: (call.lineno, call.col_offset))
+    definition = _ast_analysis.get_func_def(caller_func)
+    return list(_calls_in_definition(definition).get(dep_call_name, ()))
+
+
+@lru_cache(maxsize=512)
+def _calls_in_definition(definition: ast.FunctionDef) -> dict[str, tuple[ast.Call, ...]]:
+    """Index dependency call sites once per read-only definition."""
+    calls: dict[str, list[ast.Call]] = {}
+    for node in ast.walk(definition):
+        if not isinstance(node, ast.Call):
+            continue
+        view = dependency_call(node)
+        if view is not None and isinstance(view.func, ast.Name):
+            # Binding needs the original submission node and its placement keywords.
+            calls.setdefault(view.func.id, []).append(node)
+    return {
+        name: tuple(sorted(nodes, key=lambda call: (call.lineno, call.col_offset)))
+        for name, nodes in calls.items()
+    }
 
 
 def _fold_call_site_constant(
