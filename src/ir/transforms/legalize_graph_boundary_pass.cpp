@@ -315,23 +315,25 @@ class DerivedScalarCollector : public IRVisitor {
     std::vector<const Var*> introduced;
   };
 
-  [[nodiscard]] bool IsPureDerivableScopedBranch(const StmtPtr& stmt, ScalarBranchLocals& locals) const {
-    // Reuse the inherited scope and remove only the new branch definitions.
+  [[nodiscard]] bool IsPureDerivableScopedBranch(const ControlFlowBodyPtr& body,
+                                                 ScalarBranchLocals& locals) const {
+    // Check the yields before rolling back the definitions from this branch.
     // Each definition is inserted and removed once even in nested conditionals.
     const size_t checkpoint = locals.introduced.size();
-    const bool derivable = IsPureDerivableBranch(stmt, locals);
+    const bool derivable = [&] {
+      for (const auto& stmt : body->stmts_->stmts_) {
+        if (!IsPureDerivableBranchStmt(stmt, locals)) return false;
+      }
+      for (const auto& value : body->yield_values_) {
+        if (!IsDerivable(value, locals.values)) return false;
+      }
+      return true;
+    }();
     locals.Rollback(checkpoint);
     return derivable;
   }
 
-  [[nodiscard]] bool IsPureDerivableBranch(const StmtPtr& stmt, ScalarBranchLocals& branch_locals) const {
-    if (!stmt) return true;
-    if (auto seq = As<SeqStmts>(stmt)) {
-      for (const auto& s : seq->stmts_) {
-        if (!IsPureDerivableBranch(s, branch_locals)) return false;
-      }
-      return true;
-    }
+  [[nodiscard]] bool IsPureDerivableBranchStmt(const StmtPtr& stmt, ScalarBranchLocals& branch_locals) const {
     if (auto assign = As<AssignStmt>(stmt)) {
       auto v = AsVarLike(assign->var_);
       if (!v || !IsScalarType(v->GetType()) || graph_replay::IsTaskIdScalar(v->GetType())) return false;
@@ -339,20 +341,14 @@ class DerivedScalarCollector : public IRVisitor {
       branch_locals.Bind(v.get());
       return true;
     }
-    if (auto yield = As<YieldStmt>(stmt)) {
-      for (const auto& val : yield->value_) {
-        if (!IsDerivable(val, branch_locals.values)) return false;
-      }
-      return true;
-    }
     if (auto nested = As<IfStmt>(stmt)) {
-      if (nested->return_vars_.empty() || !nested->else_body_.has_value()) return false;
+      if (nested->return_vars_.empty() || !nested->HasElse()) return false;
       for (const auto& rv : nested->return_vars_) {
         if (!rv || !IsScalarType(rv->GetType()) || graph_replay::IsTaskIdScalar(rv->GetType())) return false;
       }
       if (!IsDerivable(nested->condition_, branch_locals.values)) return false;
       if (!IsPureDerivableScopedBranch(nested->then_body_, branch_locals) ||
-          !IsPureDerivableScopedBranch(*nested->else_body_, branch_locals)) {
+          !IsPureDerivableScopedBranch(nested->else_body_, branch_locals)) {
         return false;
       }
       for (const auto& rv : nested->return_vars_) branch_locals.Bind(rv.get());
@@ -362,7 +358,7 @@ class DerivedScalarCollector : public IRVisitor {
   }
 
   [[nodiscard]] bool IsPureDerivableScalarIf(const IfStmtPtr& op) const {
-    if (!op || op->return_vars_.empty() || !op->else_body_.has_value()) return false;
+    if (!op || op->return_vars_.empty() || !op->HasElse()) return false;
     bool has_non_invariant_return = false;
     for (const auto& rv : op->return_vars_) {
       if (!rv || !IsScalarType(rv->GetType()) || graph_replay::IsTaskIdScalar(rv->GetType())) return false;
@@ -372,7 +368,7 @@ class DerivedScalarCollector : public IRVisitor {
     if (!IsDerivable(op->condition_)) return false;
     ScalarBranchLocals locals;
     return IsPureDerivableScopedBranch(op->then_body_, locals) &&
-           IsPureDerivableScopedBranch(*op->else_body_, locals);
+           IsPureDerivableScopedBranch(op->else_body_, locals);
   }
 
   bool in_conditional_ = false;
@@ -391,18 +387,16 @@ class DerivedScalarCollector : public IRVisitor {
     const bool was_conditional = std::exchange(in_conditional_, true);
     IRVisitor::VisitStmt_(op);
     in_conditional_ = was_conditional;
-    if (!op->else_body_.has_value() || op->return_vars_.empty()) return;
-    auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-    auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
-    if (!then_yield || !else_yield || then_yield->value_.size() != op->return_vars_.size() ||
-        else_yield->value_.size() != op->return_vars_.size()) {
+    if (!op->HasElse() || op->return_vars_.empty()) return;
+    const auto& then_values = op->then_body_->yield_values_;
+    const auto& else_values = op->else_body_->yield_values_;
+    if (then_values.size() != op->return_vars_.size() || else_values.size() != op->return_vars_.size())
       return;
-    }
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       auto rv = AsVarLike(op->return_vars_[i]);
       if (!rv || !AsTensorTypeLike(rv->GetType())) continue;
-      auto then_var = AsVarLike(then_yield->value_[i]);
-      auto else_var = AsVarLike(else_yield->value_[i]);
+      auto then_var = AsVarLike(then_values[i]);
+      auto else_var = AsVarLike(else_values[i]);
       if (!then_var || !else_var) continue;
       auto then_buf = same_buffer_var_.find(then_var.get());
       auto else_buf = same_buffer_var_.find(else_var.get());
@@ -1409,15 +1403,12 @@ class LaunchSpecChecker : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    if (!width_locals_ || op->return_vars_.empty() || !op->else_body_) return;
-    auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-    auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
-    if (!then_yield || !else_yield) return;
-    const size_t count =
-        std::min({op->return_vars_.size(), then_yield->value_.size(), else_yield->value_.size()});
+    if (!width_locals_ || op->return_vars_.empty() || !op->HasElse()) return;
+    const auto& then_values = op->then_body_->yield_values_;
+    const auto& else_values = op->else_body_->yield_values_;
+    const size_t count = std::min({op->return_vars_.size(), then_values.size(), else_values.size()});
     for (size_t i = 0; i < count; ++i) {
-      definitions_.try_emplace(op->return_vars_[i].get(),
-                               WidthSources{then_yield->value_[i], else_yield->value_[i]});
+      definitions_.try_emplace(op->return_vars_[i].get(), WidthSources{then_values[i], else_values[i]});
     }
   }
 
@@ -2054,10 +2045,25 @@ class CallSiteExtender : public IRMutator {
     return WithPrefix(std::move(stmt), op->span_);
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
     pending_prefix_.clear();
-    auto stmt = IRMutator::VisitStmt_(op);
-    return WithPrefix(std::move(stmt), op->span_);
+    std::vector<ExprPtr> values;
+    values.reserve(body->yield_values_.size());
+    for (const auto& value : body->yield_values_) values.push_back(VisitExpr(value));
+
+    // A Graph call in a yield operand needs its arguments computed after
+    // the branch or loop statements and immediately before the yield.
+    if (!pending_prefix_.empty()) {
+      auto extended = stmts->stmts_;
+      extended.reserve(extended.size() + pending_prefix_.size());
+      for (auto& prefix : pending_prefix_) extended.push_back(std::move(prefix));
+      pending_prefix_.clear();
+      stmts = std::make_shared<SeqStmts>(std::move(extended), stmts->span_);
+    }
+    if (stmts == body->stmts_ && values == body->yield_values_) return body;
+    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
+                                             body->yield_span_);
   }
 
  private:
@@ -2149,11 +2155,8 @@ class CallSiteExtender : public IRMutator {
         auto cond = VisitExpr(op->condition_);
         // Each branch defines distinct SSA variables. Only the IfStmt results
         // may be referenced after it, so the clone can share its local map.
-        auto then_body = VisitStmt(op->then_body_);
-        std::optional<StmtPtr> else_body;
-        if (op->else_body_.has_value()) {
-          else_body = VisitStmt(*op->else_body_);
-        }
+        auto then_body = VisitControlFlowBody(op->then_body_);
+        auto else_body = VisitControlFlowBody(op->else_body_);
         std::vector<VarPtr> new_returns;
         new_returns.reserve(op->return_vars_.size());
         for (const auto& rv : op->return_vars_) {
