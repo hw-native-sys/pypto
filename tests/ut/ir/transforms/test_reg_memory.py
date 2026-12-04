@@ -502,6 +502,96 @@ class Before:
 
 
 @pytest.mark.parametrize("offset", [0, 64])
+def test_nested_tuple_projection_preserves_tile_selection(offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        full = pl.tile.full([128], pl.FP32, 0.0)
+        partial = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            written = pl.reg.store(partial, value=value)
+        if condition:
+            selected = pl.yield_(full)
+        else:
+            selected = pl.yield_(written)
+        wrapped = ((selected, full), full)
+        inner = wrapped[0]
+        field = inner[0]
+        with pl.reg_scope():
+            loaded = pl.reg.load(field, {offset}, lanes=64)
+""")
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("initialized", [True, False])
+def test_tuple_carry_uses_conditional_backedge_fields(initialized):
+    other = "pl.tile.full([64], pl.FP32, 1.0)" if initialized else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        full = pl.tile.full([64], pl.FP32, 0.0)
+        other = {other}
+        initial = (full, full)
+        for i, (carry,) in pl.range(2, init_values=(initial,)):
+            field = carry[0]
+            with pl.reg_scope():
+                loaded = pl.reg.load(field, lanes=64)
+            if condition:
+                left = (full, other)
+                replacement = pl.yield_(left)
+            else:
+                right = (other, full)
+                replacement = pl.yield_(right)
+            result = pl.yield_(replacement)
+""")
+    if initialized:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
+def test_loop_backedge_checks_shifted_slice_prefix(offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([64], pl.FP32, 0.0)
+        storage = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            partial = pl.reg.store(storage, 64, value)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                loaded = pl.reg.load(carry, lanes=64)
+            view = pl.tile.slice(partial, [64], [{offset}])
+            result = pl.yield_(view)
+""")
+    if offset == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
 def test_vf_loop_carry_uses_backedge_written_prefix(offset):
     program = parse_program(f"""
 import pypto.language as pl
