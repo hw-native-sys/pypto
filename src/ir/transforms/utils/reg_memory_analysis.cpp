@@ -221,13 +221,13 @@ class RegisterRoots : public IRVisitor {
 
  protected:
   void VisitStmt_(const ForStmtPtr& stmt) override {
-    RecordLoopInputs(stmt, transform_utils::EvalConstTripCount(stmt));
     IRVisitor::VisitStmt_(stmt);
+    RecordLoopInputs(stmt, transform_utils::EvalConstTripCount(stmt));
   }
 
   void VisitStmt_(const WhileStmtPtr& stmt) override {
-    RecordLoopInputs(stmt, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
+    RecordLoopInputs(stmt, std::nullopt);
   }
 
   void VisitExpr_(const CallPtr& call) override {
@@ -271,8 +271,14 @@ class RegisterRoots : public IRVisitor {
       loop_carries.insert(carry.get());
       auto tile = As<TileType>(carry->initValue_->GetType());
       if (tile && tile->memref_) yielded_roots.insert((*tile->memref_)->base_.get());
-      loop_results.emplace(stmt->return_vars_[i].get(),
-                           LoopInput{carry, stmt->body_->yield_values_[i], trips});
+      const auto& backedge = stmt->body_->yield_values_[i];
+      const auto& result = stmt->return_vars_[i];
+      loop_results.emplace(result.get(), LoopInput{carry, backedge, trips});
+      const auto initializer = StorageSource(carry->initValue_);
+      const auto source = StorageSource(backedge);
+      if (initializer && (trips == 0 || source == carry || source == initializer)) {
+        storage_aliases.emplace(result.get(), initializer);
+      }
     }
   }
 
@@ -537,6 +543,7 @@ class InitializationChecker : public IRVisitor {
     std::optional<int64_t> origin;
     int64_t prefix = 0;
     bool caller_managed = false;
+    TileTypePtr tile;
   };
 
   [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
@@ -702,9 +709,12 @@ class InitializationChecker : public IRVisitor {
     for (size_t i = 0; i < fields.size(); ++i) {
       auto tile = As<TileType>(tuple->types_[i]);
       if (!tile) continue;
-      auto field = std::make_shared<Var>(result->name_hint_, tile, result->span_);
       const auto left_field = i < left.size() ? left[i] : YieldRegion{};
       const auto right_field = i < right.size() ? right[i] : YieldRegion{};
+      // InitMemRef retains a common VF return type for the projection even
+      // when the tuple's declared element type has a different view.
+      if (left_field.tile && left_field.tile == right_field.tile) tile = left_field.tile;
+      auto field = std::make_shared<Var>(result->name_hint_, tile, result->span_);
       auto origin = TileByteOrigin(tile, /*logical=*/true);
       // A root can be reused only when both views address the same bytes.
       if (left_field.root && left_field.root == right_field.root && origin && left_field.origin == origin &&
@@ -743,13 +753,13 @@ class InitializationChecker : public IRVisitor {
     auto loop = roots_.loop_results.find(var.get());
     if (loop != roots_.loop_results.end()) {
       const auto& [carry, backedge, trips] = loop->second;
-      if (trips == 0 || roots_.StorageSource(backedge) == carry) {
-        return ReadBackedge(carry->initValue_, budget);
-      }
+      if (auto source = roots_.StorageSource(value); source != var) return ReadBackedge(source, budget);
+      if (trips == 0) return ReadBackedge(carry->initValue_, budget);
       auto exit = ReadBackedge(backedge, budget);
       if (trips.value_or(0) > 0) return exit;
       auto seed = ReadBackedge(carry->initValue_, budget);
-      return {nullptr, std::nullopt, CommonPrefix(seed, exit), seed.caller_managed && exit.caller_managed};
+      return {nullptr, std::nullopt, CommonPrefix(seed, exit), seed.caller_managed && exit.caller_managed,
+              nullptr};
     }
     if (roots_.loop_carries.count(var.get())) return {};
     auto assigned = roots_.definitions.find(var.get());
@@ -787,7 +797,7 @@ class InitializationChecker : public IRVisitor {
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
     YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr), 0,
-                       caller_managed_.count(root) != 0 || roots_.dynamic_roots.count(root) != 0};
+                       caller_managed_.count(root) != 0 || roots_.dynamic_roots.count(root) != 0, tile};
     if (!region.root || !region.origin) return region;
     auto state = initialized_.find(region.root);
     if (state == initialized_.end()) return region;
