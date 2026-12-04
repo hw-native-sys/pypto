@@ -185,7 +185,6 @@ class InitializationChecker : public IRVisitor {
     const auto rows =
         1 + std::min(valid_rows - 1, (std::numeric_limits<int64_t>::max() - origin - width) / pitch);
     AddRectangle(*rectangle, rows);
-    if (auto var = AsVarLike(expr)) rectangle_sources_.insert_or_assign(var.get(), *rectangle);
     for (int64_t row = 1; row < std::min(rows, kMaxTrackedRegStrideBlocks); ++row) {
       const int64_t row_begin = origin + row * pitch;
       Add(base, row_begin, row_begin + width);
@@ -196,12 +195,6 @@ class InitializationChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     // Check RHS reads before crediting the assignment's produced output.
     IRVisitor::VisitStmt_(stmt);
-    // Track the producer through SSA aliases. The proof still lives in
-    // rectangles_ and must be active on the path where the alias is read.
-    if (auto source = AsVarLike(op_predicates::GetBufferAliasSource(stmt->value_))) {
-      auto proof = rectangle_sources_.find(source.get());
-      if (proof != rectangle_sources_.end()) rectangle_sources_.emplace(stmt->var_.get(), proof->second);
-    }
     auto call = As<Call>(stmt->value_);
     if (!call || ResolveVFCall(call, program_)) return;  // Alias returns establish no new initialization.
     if (IsOp(call, "reg.full_mask")) {
@@ -261,7 +254,7 @@ class InitializationChecker : public IRVisitor {
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
       const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(Contains(effect.root.get(), effect.target, tile, begin, end, stride), call->span_)
+        CHECK_SPAN(Contains(effect.root.get(), begin, end, stride), call->span_)
             << "reg.load reads an uninitialized interval";
       } else {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -398,8 +391,6 @@ class InitializationChecker : public IRVisitor {
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
   std::map<Rectangle, int64_t> rectangles_;
-  // SSA alias provenance carries geometry only, independent of path-local facts.
-  std::map<const Var*, Rectangle> rectangle_sources_;
   std::vector<std::pair<Rectangle, int64_t>> rectangle_journal_;
 
   void AddRectangle(const Rectangle& rectangle, int64_t rows) {
@@ -413,39 +404,37 @@ class InitializationChecker : public IRVisitor {
   // A contiguous load needs one initialized interval. A strided load may skip
   // gaps. Advance across all whole blocks covered by each initialized interval
   // so checking a large load costs work per interval, not per lane or block.
-  bool Contains(const Var* root, const ExprPtr& target, const TileTypePtr& tile, int64_t begin, int64_t end,
-                int64_t stride) const {
+  bool Contains(const Var* root, int64_t begin, int64_t end, int64_t stride) const {
     auto state = initialized_.find(root);
     if (state == initialized_.end()) return false;
-    auto rectangle = GetRectangle(tile);
-    if (auto var = AsVarLike(target)) {
-      auto source = rectangle_sources_.find(var.get());
-      if (source != rectangle_sources_.end() && std::get<0>(source->second) == root) {
-        rectangle = source->second;
-      }
-    }
-    const auto proof = rectangle ? rectangles_.find(*rectangle) : rectangles_.end();
     const int64_t block_bytes = 32;
     const int64_t step = stride * block_bytes;
+    const int64_t max = std::numeric_limits<int64_t>::max();
+    // The same physical byte proof applies through every alias of this root.
+    // Bound rectangle lookups per access even if the root has many subviews.
+    int64_t rectangle_budget = kMaxTrackedRegStrideBlocks;
     for (int64_t checked = 0; checked < kMaxTrackedRegStrideBlocks; ++checked) {
       auto it = state->second.upper_bound(begin);
       int64_t initialized_end = it == state->second.begin() ? begin : std::prev(it)->second;
-      if (proof != rectangles_.end()) {
-        const auto [base, origin, pitch, width] = proof->first;
-        if (begin >= origin && (begin - origin) / pitch < proof->second) {
-          const int64_t column = (begin - origin) % pitch;
-          if (column < width) {
-            initialized_end = std::max(initialized_end, begin + (width - column));
-            // A whole number of rows between blocks preserves the column.
-            // Check the last block at once when the rectangle covers it.
-            if (stride > 1 && step % pitch == 0 && width - column >= block_bytes &&
-                (end - block_bytes - origin) / pitch < proof->second) {
-              return true;
-            }
-          }
-        }
-      }
       if (initialized_end >= end) return true;
+      auto rectangle = rectangles_.upper_bound(Rectangle{root, begin, max, max});
+      while (rectangle != rectangles_.begin() && rectangle_budget > 0) {
+        --rectangle;
+        const auto [base, origin, pitch, width] = rectangle->first;
+        if (base != root) break;
+        --rectangle_budget;
+        const int64_t row = (begin - origin) / pitch;
+        const int64_t column = (begin - origin) % pitch;
+        if (row >= rectangle->second || column >= width) continue;
+        const int64_t row_end = begin + (width - column);
+        if (row_end >= end) return true;
+        // A whole number of rows between blocks preserves the column.
+        if (stride > 1 && step % pitch == 0 && width - column >= block_bytes &&
+            (end - block_bytes - origin) / pitch < rectangle->second) {
+          return true;
+        }
+        initialized_end = std::max(initialized_end, row_end);
+      }
       if (stride == 1 || initialized_end - begin < block_bytes) return false;
       const int64_t advance = ((initialized_end - begin - block_bytes) / step + 1) * step;
       // A further block exists and its start is bounded by end.
