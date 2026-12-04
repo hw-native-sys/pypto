@@ -753,7 +753,9 @@ class InitializationChecker : public IRVisitor {
     auto loop = roots_.loop_results.find(var.get());
     if (loop != roots_.loop_results.end()) {
       const auto& [carry, backedge, trips] = loop->second;
-      if (auto source = roots_.StorageSource(value); source != var) return ReadBackedge(source, budget);
+      if (auto source = roots_.StorageSource(value); source != var) {
+        return ReadBackedge(source, budget);
+      }
       if (trips == 0) return ReadBackedge(carry->initValue_, budget);
       auto exit = ReadBackedge(backedge, budget);
       if (trips.value_or(0) > 0) return exit;
