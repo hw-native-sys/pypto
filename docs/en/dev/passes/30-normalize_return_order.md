@@ -126,8 +126,10 @@ parameter identity is unproven, not that storage is definitely fresh. Changed
 views and newly allocated buffers can both produce `None`.
 
 Direct and assigned tensor calls use the same strict analysis. Reached host helpers
-require normalized terminal returns; device branches require consensus. This
-query does not mutate IR and must not drive expression substitution: replacing
+require normalized terminal returns; device branches require consensus. Tuple
+elements at every device return site use the same per-position consensus as flat
+returns: an unknown or conflicting element leaves other proven elements intact.
+This query does not mutate IR and must not drive expression substitution: replacing
 a direct call with its parameter would erase side effects. The existing
 `returned_param_indices` query retains its normalization policy and treats a
 single declared tuple as one return position. After normalization, consumers of

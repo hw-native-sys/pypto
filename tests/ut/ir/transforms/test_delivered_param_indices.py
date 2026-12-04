@@ -203,6 +203,43 @@ class Program:
     assert ir.returned_param_indices(function, program) == original
 
 
+@pytest.mark.parametrize("kind", ["AIC", "AIV", "Orchestration"])
+@pytest.mark.parametrize("signature", ["pl.Tuple", "tuple"])
+@pytest.mark.parametrize("case", ["agree", "disagree", "unknown"])
+def test_tuple_return_sites_require_per_element_consensus(kind, signature, case):
+    fallback = {
+        "agree": "fallback = (first, second)",
+        "disagree": "fallback = (second, second)",
+        "unknown": "fresh = pl.create_tensor([4, 16], dtype=pl.FP32)\n        fallback = (first, fresh)",
+    }[case]
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.{kind})
+    def main(self, first: pl.InOut[pl.Tensor[[4, 16], pl.FP32]],
+             second: pl.InOut[pl.Tensor[[4, 16], pl.FP32]],
+             flag: pl.Scalar[pl.BOOL]) -> {signature}[
+                 pl.Tensor[[4, 16], pl.FP32], pl.Tensor[[4, 16], pl.FP32]]:
+        packed = (first, second)
+        if flag:
+            return packed
+        {fallback}
+        return fallback
+""")
+    function = program.get_function("main")
+    assert function is not None
+    ordinary = ir.returned_param_indices(function, program)
+    if kind == "Orchestration":
+        with pytest.raises(ValueError, match="single terminal return"):
+            ir.delivered_param_indices(function, program)
+    else:
+        # Each slot needs consensus independently: one unknown or conflicting
+        # element must not discard the proven identity of the other element.
+        expected = {"agree": [0, 1], "disagree": [None, 1], "unknown": [0, None]}[case]
+        assert ir.delivered_param_indices(function, program) == expected
+    assert ir.returned_param_indices(function, program) == ordinary
+
+
 def test_nested_tuple_elements_are_not_recursively_flattened():
     program = pl.parse_program("""
 @pl.program
