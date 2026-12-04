@@ -124,6 +124,15 @@ int64_t InitializedTilePrefix(const TileTypePtr& tile) {
   return bytes > 0 && count <= std::numeric_limits<int64_t>::max() / bytes ? count * bytes : 0;
 }
 
+bool HasDynamicExtents(const TileTypePtr& tile) {
+  if (!tile) return false;
+  auto is_dynamic = [](const std::vector<ExprPtr>& shape) {
+    return std::any_of(shape.begin(), shape.end(),
+                       [](const ExprPtr& dim) { return As<ConstInt>(dim) == nullptr; });
+  };
+  return is_dynamic(tile->shape_) || (tile->tile_view_ && is_dynamic(tile->tile_view_->valid_shape));
+}
+
 bool WritesTileResult(const CallPtr& call) {
   return !IsOp(call, "tile.create") && !op_predicates::IsMxScaleGather(call) && !IsOp(call, "reg.store") &&
          !IsOp(call, "reg.scatter") && !IsOp(call, "reg.squeeze_store_flush") &&
@@ -246,15 +255,10 @@ class RegisterRoots : public IRVisitor {
       auto tile = As<TileType>(effect.target->GetType());
       if (effect.root) {
         roots.insert(effect.root.get());
-        auto is_static = [](const std::vector<ExprPtr>& shape) {
-          return std::all_of(shape.begin(), shape.end(),
-                             [](const ExprPtr& dim) { return As<ConstInt>(dim) != nullptr; });
-        };
         // Unknown reads establish no initialization facts and must not hide
         // known uninitialized reads elsewhere on the same allocation.
         const bool dynamic_write = effect.access != ArgEffect::Read && (!effect.begin || !effect.end);
-        if (dynamic_write || !is_static(tile->shape_) ||
-            (tile->tile_view_ && !is_static(tile->tile_view_->valid_shape))) {
+        if (dynamic_write || HasDynamicExtents(tile)) {
           dynamic_roots.insert(effect.root.get());
         }
       }
@@ -379,7 +383,8 @@ class InitializationChecker : public IRVisitor {
         return;
       }
       if (!effect.begin || !effect.end) {
-        // Unknown addresses establish no definite writes.
+        // Unknown writes delegate initialization to the caller on this path.
+        if (selection && effect.access != ArgEffect::Read) MarkDynamicWrite(selection);
         IRVisitor::VisitExpr_(call);
         return;
       }
@@ -392,9 +397,7 @@ class InitializationChecker : public IRVisitor {
       auto root = Root(effect.target);
       if (effect.access == ArgEffect::Read) {
         const bool tracked = selection || roots_.roots.count(effect.root.get());
-        CHECK_SPAN(!tracked || caller_managed_.count(root) || roots_.dynamic_roots.count(root) ||
-                       Contains(root, begin, end),
-                   call->span_)
+        CHECK_SPAN(!tracked || IsCallerManaged(root) || Contains(root, begin, end), call->span_)
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -441,6 +444,7 @@ class InitializationChecker : public IRVisitor {
       return;
     }
     const auto checkpoint = journal_.size();
+    const auto dynamic_checkpoint = dynamic_writes_.size();
     VisitControlFlowBody(stmt->then_body_);
     auto then_exits = ReadYields(stmt, stmt->then_body_);
     auto then_tuples = ReadTupleYields(stmt->then_body_);
@@ -457,6 +461,7 @@ class InitializationChecker : public IRVisitor {
         if (it != state.end()) then_changes[change.root].emplace(*it);
       }
     }
+    auto then_dynamic = RollbackDynamicWrites(dynamic_checkpoint);
     Undo(checkpoint);
     if (stmt->HasElse()) {
       VisitControlFlowBody(stmt->else_body_);
@@ -479,6 +484,12 @@ class InitializationChecker : public IRVisitor {
           }
         }
       }
+      std::vector<const Var*> common_dynamic;
+      for (const auto* root : then_dynamic) {
+        if (dynamic_selection_roots_.count(root)) common_dynamic.push_back(root);
+      }
+      RollbackDynamicWrites(dynamic_checkpoint);
+      for (const auto* root : common_dynamic) MarkDynamicWrite(root);
       Undo(checkpoint);
       for (const auto& change : common) Add(change.root, change.begin, change.end);
       MergeYields(stmt, then_exits, else_exits);
@@ -495,6 +506,7 @@ class InitializationChecker : public IRVisitor {
       return;
     }
     auto checkpoint = journal_.size();
+    auto dynamic_checkpoint = dynamic_writes_.size();
     // Static nonempty loops execute the body at least once; one traversal is
     // sufficient for the currently supported static access intervals. Unknown
     // trip counts may be zero, so their writes cannot establish outgoing facts.
@@ -503,18 +515,23 @@ class InitializationChecker : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
     auto exits = ReadLoopExits(stmt, changed);
     auto tuples = ReadTupleYields(stmt->body_);
-    if (!trips || *trips == 0) Undo(checkpoint);
+    if (!trips || *trips == 0) {
+      Undo(checkpoint);
+      RollbackDynamicWrites(dynamic_checkpoint);
+    }
     PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, trips.value_or(0) > 0);
     PublishLoopTuples(stmt, tuples, trips.value_or(0) > 0);
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
     // Validate reads inside the body, but assume no guaranteed iteration.
     auto checkpoint = journal_.size();
+    auto dynamic_checkpoint = dynamic_writes_.size();
     auto changed = BindLoopSelections(stmt, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
     auto exits = ReadLoopExits(stmt, changed);
     auto tuples = ReadTupleYields(stmt->body_);
     Undo(checkpoint);
+    RollbackDynamicWrites(dynamic_checkpoint);
     PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, false);
     PublishLoopTuples(stmt, tuples, false);
   }
@@ -528,6 +545,26 @@ class InitializationChecker : public IRVisitor {
   // Its MemRef is provisional and cannot prove writes to either source.
   std::map<const Var*, const Var*> selection_roots_;
   std::set<const Var*> caller_managed_;
+  std::set<const Var*> dynamic_selection_roots_;
+  std::vector<const Var*> dynamic_writes_;
+
+  [[nodiscard]] bool IsCallerManaged(const Var* root) const {
+    return caller_managed_.count(root) || roots_.dynamic_roots.count(root) ||
+           dynamic_selection_roots_.count(root);
+  }
+
+  void MarkDynamicWrite(const Var* root) {
+    if (dynamic_selection_roots_.insert(root).second) dynamic_writes_.push_back(root);
+  }
+
+  std::vector<const Var*> RollbackDynamicWrites(size_t checkpoint) {
+    auto begin = std::next(dynamic_writes_.begin(), static_cast<std::ptrdiff_t>(checkpoint));
+    std::vector<const Var*> removed(begin, dynamic_writes_.end());
+    for (const auto* root : removed) dynamic_selection_roots_.erase(root);
+    dynamic_writes_.erase(begin, dynamic_writes_.end());
+    return removed;
+  }
+
   std::set<const Var*> visited_values_;
   // Tuple copies share the per-field lookup table.
   using TupleFields = std::shared_ptr<const std::vector<ExprPtr>>;
@@ -649,7 +686,7 @@ class InitializationChecker : public IRVisitor {
                         const std::vector<std::optional<YieldRegion>>& exits, bool nonempty) {
     for (size_t i = 0; i < results.size(); ++i) {
       visited_values_.insert(results[i].get());
-      const auto exit = exits[i];
+      const auto& exit = exits[i];
       if (!exit.has_value()) continue;
       // After rollback, the seed represents the zero-trip path.
       auto seed = nonempty ? *exit : ReadRegion(carries[i]->initValue_);
@@ -718,7 +755,7 @@ class InitializationChecker : public IRVisitor {
       auto origin = TileByteOrigin(tile, /*logical=*/true);
       // A root can be reused only when both views address the same bytes.
       if (left_field.root && left_field.root == right_field.root && origin && left_field.origin == origin &&
-          right_field.origin == origin) {
+          right_field.origin == origin && left_field.caller_managed == right_field.caller_managed) {
         selection_roots_[field.get()] = left_field.root;
       } else {
         RecordJoinedSelection(field, left_field, right_field);
@@ -779,6 +816,7 @@ class InitializationChecker : public IRVisitor {
     if (call && tile && !As<GlobalVar>(call->op_) && WritesTileResult(call)) {
       YieldRegion result;
       result.prefix = std::min(DenseTileBytes(tile), InitializedTilePrefix(tile));
+      result.caller_managed = HasDynamicExtents(tile);
       return result;
     }
     return {};
@@ -799,7 +837,7 @@ class InitializationChecker : public IRVisitor {
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
     YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr), 0,
-                       caller_managed_.count(root) != 0 || roots_.dynamic_roots.count(root) != 0, tile};
+                       IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile)), tile};
     if (!region.root || !region.origin) return region;
     auto state = initialized_.find(region.root);
     if (state == initialized_.end()) return region;
@@ -847,7 +885,7 @@ class InitializationChecker : public IRVisitor {
       const auto& else_exit = else_exits[i];
       auto begin = TileByteOrigin(tile, /*logical=*/true);
       if (then_exit.root && then_exit.root == else_exit.root && then_exit.origin == begin &&
-          else_exit.origin == begin && begin) {
+          else_exit.origin == begin && begin && then_exit.caller_managed == else_exit.caller_managed) {
         if (!tile->memref_ || then_exit.root != (*tile->memref_)->base_.get()) {
           selection_roots_[result.get()] = then_exit.root;
         }
