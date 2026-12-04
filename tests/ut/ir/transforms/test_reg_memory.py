@@ -11,6 +11,7 @@
 
 import pytest
 from pypto import DataType, backend, ir, passes
+from pypto import language as pl
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 
@@ -254,7 +255,8 @@ def test_branch_result_preserves_common_written_prefix(nested, else_store, offse
 
 
 @pytest.mark.parametrize("read_selected", [False, True])
-def test_branch_result_does_not_initialize_its_provisional_memref(read_selected):
+@pytest.mark.parametrize("write_kind", ["store", "remote", "loop"])
+def test_branch_result_does_not_initialize_its_provisional_memref(read_selected, write_kind):
     ib = IRBuilder()
     with ib.function("conditional_alias", span=SPAN, type=ir.FunctionType.AIV) as f:
         condition = f.param("condition", ir.ScalarType(DataType.BOOL), SPAN)
@@ -262,21 +264,40 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected)
         fallback = ib.let("fallback", tile.full([64], dtype=DataType.FP32, value=2.0))
         with ib.if_stmt(condition, SPAN) as branch:
             branch.return_var("selected", storage.type, SPAN)
-            with ib.reg_scope(SPAN):
-                value = ib.emit_reg(
-                    "value",
-                    "reg.broadcast",
-                    [ir.ConstFloat(1, DataType.FP32, SPAN)],
-                    {"lanes": 64, "dtype": DataType.FP32},
-                    SPAN,
-                )
-                ib.emit_reg_store("updated", storage, value, span=SPAN)
+            if write_kind != "remote":
+                with ib.reg_scope(SPAN):
+                    value = ib.emit_reg(
+                        "value",
+                        "reg.broadcast",
+                        [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                        {"lanes": 64, "dtype": DataType.FP32},
+                        SPAN,
+                    )
+                    ib.emit_reg_store("updated", storage, value, span=SPAN)
             ib.set_yield([storage], SPAN)
             branch.else_(SPAN)
             ib.set_yield([fallback], SPAN)
-        # The selected value is defined on both paths. The original allocation
-        # is initialized only by the then-arm store.
-        source = branch.output(0) if read_selected else storage
+        selected = branch.output(0)
+        if write_kind == "remote":
+            ib.emit(ir.EvalStmt(tile.mark_remote_written(selected, span=SPAN), SPAN))
+        if write_kind == "loop":
+            stop = ib.let("stop", ir.Cast(condition, DataType.INDEX, SPAN))
+            i = ib.var("i", ir.ScalarType(DataType.INDEX), SPAN)
+            with ib.for_loop(i, 0, stop, 1, span=SPAN) as loop:
+                carried = loop.iter_arg("carried", selected, span=SPAN)
+                loop.return_var("loop_result", span=SPAN)
+                with ib.reg_scope(SPAN):
+                    ib.emit_reg(
+                        "inside",
+                        "reg.load",
+                        [carried, ir.ConstInt(0, DataType.INDEX, SPAN)],
+                        {"lanes": 64},
+                        SPAN,
+                    )
+                ib.set_yield([carried], SPAN)
+            selected = loop.output(0)
+        # Only the selected value is guaranteed initialized on both paths.
+        source = selected if read_selected else storage
         with ib.reg_scope(SPAN):
             ib.emit_reg(
                 "read", "reg.load", [source, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
@@ -287,6 +308,36 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+def test_vf_tuple_projection_preserves_selected_tile_write():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.VF)
+        def write(
+            self, x: pl.InOut[pl.Tile[[64], pl.FP32, pl.Mem.Vec]], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
+        ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
+            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                _ = pl.reg.store(x, value=value)
+            return y, x
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, condition: pl.Scalar[pl.BOOL]):
+            left = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+            right = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+            if condition:
+                selected = pl.yield_(left)
+            else:
+                selected = pl.yield_(right)
+            other = pl.tile.full([64], pl.FP32, 0.0)
+            pair = self.write(selected, other)
+            copy = pair
+            written = copy[1]
+            with pl.reg_scope():
+                _ = pl.reg.load(written, lanes=64)
+
+    initialize(Before)
 
 
 @pytest.mark.parametrize("read_kind", ["gather", "dynamic_load"])

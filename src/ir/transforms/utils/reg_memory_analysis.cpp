@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -156,7 +157,7 @@ class InitializationChecker : public IRVisitor {
   void Initialize(const ExprPtr& expr) {
     auto tile = As<TileType>(expr->GetType());
     auto root = Root(expr);
-    if (!TracksWrites(root)) return;
+    if (!TracksWrites(expr, root)) return;
     auto begin = TileByteOrigin(tile);
     if (!begin) return;
     const int64_t bytes = static_cast<int64_t>(tile->dtype_.GetByte());
@@ -197,12 +198,17 @@ class InitializationChecker : public IRVisitor {
     auto call = As<Call>(stmt->value_);
     if (!call) {
       BindSelectionAlias(stmt->var_, stmt->value_);
+      if (auto tuple = As<MakeTuple>(stmt->value_)) {
+        BindTupleSelectionAliases(stmt->var_, tuple->elements_);
+      }
       return;
     }
     if (auto helper = ResolveVFCall(call, program_)) {
+      auto returned = VFReturnedArguments(helper, call);
       if (As<TileType>(stmt->var_->GetType())) {
-        auto returned = VFReturnedArguments(helper, call);
         if (returned.size() == 1) BindSelectionAlias(stmt->var_, returned.front());
+      } else if (As<TupleType>(stmt->var_->GetType())) {
+        BindTupleSelectionAliases(stmt->var_, returned);
       }
       return;
     }
@@ -273,7 +279,7 @@ class InitializationChecker : public IRVisitor {
       if (effect.access == ArgEffect::Read) {
         CHECK_SPAN(!roots_.roots.count(effect.root.get()) || Contains(root, begin, end), call->span_)
             << "reg.load reads an uninitialized interval";
-      } else if (root != effect.root.get() || TracksWrites(root)) {
+      } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
         int64_t active = reg->GetShape();
         if (effect.mask) {
@@ -312,3 +318,264 @@ class InitializationChecker : public IRVisitor {
         VisitControlFlowBody(body);
         auto exits = ReadYields(stmt, body);
         MergeYields(stmt, exits, exits);
+      }
+      return;
+    }
+    const auto checkpoint = journal_.size();
+    VisitControlFlowBody(stmt->then_body_);
+    auto then_exits = ReadYields(stmt, stmt->then_body_);
+    // Snapshot only final intervals changed by this arm, not the entire state.
+    // Merged-away insertions need no entry: their surviving interval covers
+    // them. Incoming facts already survive Undo without being intersected.
+    std::map<const Var*, Intervals> then_changes;
+    if (stmt->HasElse()) {
+      for (size_t i = checkpoint; i < journal_.size(); ++i) {
+        const auto& change = journal_[i];
+        if (!change.inserted) continue;
+        const auto& state = initialized_.at(change.root);
+        auto it = state.find(change.begin);
+        if (it != state.end()) then_changes[change.root].emplace(*it);
+      }
+    }
+    Undo(checkpoint);
+    if (stmt->HasElse()) {
+      VisitControlFlowBody(stmt->else_body_);
+      auto else_exits = ReadYields(stmt, stmt->else_body_);
+      // Ordered disjoint intervals allow a linear overlap walk per changed
+      // range, with logarithmic entry lookup. Include partial overlaps, not
+      // just identical store boundaries, and leave else-only bytes unproved.
+      std::vector<Change> common;
+      for (const auto& [root, ranges] : then_changes) {
+        auto state = initialized_.find(root);
+        if (state == initialized_.end()) continue;
+        for (const auto& [begin, end] : ranges) {
+          auto it = state->second.lower_bound(begin);
+          if (it != state->second.begin() && std::prev(it)->second > begin) --it;
+          for (; it != state->second.end() && it->first < end; ++it) {
+            auto overlap_begin = std::max(begin, it->first);
+            auto overlap_end = std::min(end, it->second);
+            if (overlap_begin < overlap_end) common.push_back({root, overlap_begin, overlap_end, true});
+          }
+        }
+      }
+      Undo(checkpoint);
+      for (const auto& change : common) Add(change.root, change.begin, change.end);
+      MergeYields(stmt, then_exits, else_exits);
+    }
+  }
+  void VisitStmt_(const ForStmtPtr& stmt) override {
+    BindLoopSelectionAliases(stmt->iter_args_, stmt->return_vars_);
+    auto start = As<ConstInt>(stmt->start_), stop = As<ConstInt>(stmt->stop_),
+         step = As<ConstInt>(stmt->step_);
+    if (start && stop && step &&
+        ((step->value_ > 0 && start->value_ >= stop->value_) ||
+         (step->value_ < 0 && start->value_ <= stop->value_))) {
+      return;
+    }
+    auto checkpoint = journal_.size();
+    // Static nonempty loops execute the body at least once; one traversal is
+    // sufficient for the currently supported static access intervals. Unknown
+    // trip counts may be zero, so their writes cannot establish outgoing facts.
+    IRVisitor::VisitStmt_(stmt);
+    if (!(start && stop && step && step->value_ != 0)) Undo(checkpoint);
+  }
+  void VisitStmt_(const WhileStmtPtr& stmt) override {
+    BindLoopSelectionAliases(stmt->iter_args_, stmt->return_vars_);
+    // Validate reads inside the body, but assume no guaranteed iteration.
+    auto checkpoint = journal_.size();
+    IRVisitor::VisitStmt_(stmt);
+    Undo(checkpoint);
+  }
+
+ private:
+  // Analysis budget only, not a hardware/API lane limit. Large stores remain
+  // legal; preinitialized destinations retain their complete incoming proof.
+  static constexpr int64_t kMaxTrackedStoreBlocks = 256;
+
+  // A selection between distinct allocations has its own analysis key.
+  // Its MemRef is provisional and cannot prove writes to either source.
+  std::map<const Var*, const Var*> selection_roots_;
+  // Tuple copies share the per-field lookup table.
+  std::map<const Var*, std::shared_ptr<const std::vector<const Var*>>> tuple_selection_roots_;
+
+  [[nodiscard]] bool TracksWrites(const ExprPtr& expr, const Var* root) const {
+    return SelectionRoot(expr) || roots_.roots.count(root) || roots_.yielded_roots.count(root);
+  }
+
+  struct YieldRegion {
+    const Var* root = nullptr;
+    std::optional<int64_t> origin;
+    int64_t prefix = 0;
+  };
+
+  [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
+    if (auto var = AsVarLike(expr)) {
+      auto found = selection_roots_.find(var.get());
+      if (found != selection_roots_.end()) return found->second;
+    }
+    if (auto item = As<TupleGetItemExpr>(expr)) {
+      auto tuple = AsVarLike(item->tuple_);
+      auto found = tuple_selection_roots_.find(tuple.get());
+      auto index = static_cast<size_t>(item->index_);
+      if (found != tuple_selection_roots_.end() && index < found->second->size()) {
+        return (*found->second)[index];
+      }
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] const Var* Root(const ExprPtr& expr) const {
+    if (auto root = SelectionRoot(expr)) return root;
+    auto tile = As<TileType>(expr->GetType());
+    return tile && tile->memref_ ? (*tile->memref_)->base_.get() : nullptr;
+  }
+
+  void BindSelectionAlias(const VarPtr& result, const ExprPtr& source) {
+    if (auto root = SelectionRoot(source)) selection_roots_[result.get()] = root;
+    if (auto var = AsVarLike(source); var && As<TupleType>(result->GetType())) {
+      auto found = tuple_selection_roots_.find(var.get());
+      if (found != tuple_selection_roots_.end()) tuple_selection_roots_[result.get()] = found->second;
+    }
+  }
+
+  void BindTupleSelectionAliases(const VarPtr& result, const std::vector<ExprPtr>& elements) {
+    std::vector<const Var*> roots;
+    roots.reserve(elements.size());
+    for (const auto& element : elements) roots.push_back(SelectionRoot(element));
+    tuple_selection_roots_[result.get()] = std::make_shared<const std::vector<const Var*>>(std::move(roots));
+  }
+
+  void BindLoopSelectionAliases(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results) {
+    // InitMemRef gives the carry and result the initializer's storage. Keep
+    // the selection identity as well, including on the zero-trip path.
+    for (size_t i = 0; i < carries.size(); ++i) {
+      BindSelectionAlias(carries[i], carries[i]->initValue_);
+      if (i < results.size()) BindSelectionAlias(results[i], carries[i]);
+    }
+  }
+
+  [[nodiscard]] std::vector<YieldRegion> ReadYields(const IfStmtPtr& stmt,
+                                                    const ControlFlowBodyPtr& body) const {
+    std::vector<YieldRegion> regions(stmt->return_vars_.size());
+    if (regions.empty()) return regions;
+    for (size_t i = 0; i < regions.size(); ++i) {
+      auto tile = As<TileType>(body->yield_values_[i]->GetType());
+      auto& region = regions[i];
+      region.root = Root(body->yield_values_[i]);
+      region.origin = TileByteOrigin(tile);
+      if (!region.root || !region.origin) continue;
+      auto state = initialized_.find(region.root);
+      if (state == initialized_.end()) continue;
+      auto it = state->second.upper_bound(*region.origin);
+      if (it == state->second.begin()) continue;
+      // Summarize only the contiguous initialized prefix. Looking up one
+      // interval per yield keeps nested joins from copying entire range maps.
+      region.prefix =
+          std::min(DenseTileBytes(tile), std::max(int64_t{0}, std::prev(it)->second - *region.origin));
+    }
+    return regions;
+  }
+
+  void MergeYields(const IfStmtPtr& stmt, const std::vector<YieldRegion>& then_exits,
+                   const std::vector<YieldRegion>& else_exits) {
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto& result = stmt->return_vars_[i];
+      auto tile = As<TileType>(result->GetType());
+      if (!tile || !tile->memref_) continue;
+      const auto& then_exit = then_exits[i];
+      const auto& else_exit = else_exits[i];
+      auto begin = TileByteOrigin(tile);
+      if (then_exit.root && then_exit.root == else_exit.root && then_exit.origin == begin &&
+          else_exit.origin == begin && begin) {
+        if (then_exit.root != (*tile->memref_)->base_.get()) {
+          selection_roots_[result.get()] = then_exit.root;
+        }
+        continue;
+      }
+      selection_roots_[result.get()] = result.get();
+      if (!begin) continue;
+      const int64_t prefix = std::min({then_exit.prefix, else_exit.prefix, DenseTileBytes(tile)});
+      if (prefix <= std::numeric_limits<int64_t>::max() - *begin) {
+        Add(result.get(), *begin, *begin + prefix);
+      }
+    }
+  }
+
+  struct Change {
+    const Var* root;
+    int64_t begin, end;
+    // Undo erases inserted intervals and restores deleted intervals.
+    bool inserted;
+  };
+  // Borrowed from the collector, which outlives this function-local checker.
+  const RegisterRoots& roots_;
+  ProgramPtr program_;
+  std::vector<RegScopeStmtPtr> bound_regions_;
+  std::vector<VarPtr> bound_parameters_;
+  // Definite initialization, shared by all Tile aliases of a MemRef base.
+  std::map<const Var*, Intervals> initialized_;
+  // Known true-prefix lane counts for direct full_mask/active_mask results.
+  // Not rolled back: SSA identity and scope/dominance validation prevent a
+  // branch-local definition from being used outside its legal scope. Carries
+  // and mask expressions are not propagated and remain unknown here.
+  std::map<const Var*, int64_t> masks_;
+  // Reversible interval edits; checkpoints avoid copying the entire state.
+  std::vector<Change> journal_;
+
+  // Maximal disjoint intervals make the predecessor of begin the only range
+  // that could contain the entire requested access.
+  bool Contains(const Var* root, int64_t begin, int64_t end) const {
+    auto state = initialized_.find(root);
+    if (state == initialized_.end()) return false;
+    auto it = state->second.upper_bound(begin);
+    return it != state->second.begin() && std::prev(it)->second >= end;
+  }
+  // Union a proven write/output region into the state, recording inverse edits.
+  // Empty writes (including unknown/empty masks) establish no new facts.
+  void Add(const Var* root, int64_t begin, int64_t end) {
+    if (begin >= end) return;
+    auto& intervals = initialized_[root];
+    auto it = intervals.lower_bound(begin);
+    if (it != intervals.begin() && std::prev(it)->second >= begin) --it;
+    while (it != intervals.end() && it->first <= end) {
+      begin = std::min(begin, it->first);
+      end = std::max(end, it->second);
+      journal_.push_back({root, it->first, it->second, false});
+      it = intervals.erase(it);
+    }
+    intervals.emplace(begin, end);
+    journal_.push_back({root, begin, end, true});
+  }
+  // Reverse edits in LIFO order, including merges that removed old intervals.
+  void Undo(size_t checkpoint) {
+    while (journal_.size() > checkpoint) {
+      auto change = journal_.back();
+      journal_.pop_back();
+      auto& intervals = initialized_[change.root];
+      if (change.inserted) {
+        intervals.erase(change.begin);
+      } else {
+        intervals.emplace(change.begin, change.end);
+      }
+    }
+  }
+};
+}  // namespace
+
+void VerifyRegMemoryInitialization(const FunctionPtr& function, const ProgramPtr& program) {
+  // Runtime-bound declarations have no body to analyze.
+  if (!function || !function->body_ || function->func_type_ == FunctionType::VF) return;
+  RegisterRoots collector;
+  collector.program = program;
+  collector.VisitStmt(function->body_);
+  for (auto root : collector.dynamic_roots) collector.roots.erase(root);
+  if (collector.roots.empty()) return;
+  InitializationChecker checker(collector, program);
+  // In/InOut contents come from the caller. Out parameters supply storage only
+  // and must be written before a Reg load can consume their contents.
+  for (size_t i = 0; i < function->params_.size(); ++i) {
+    if (function->param_directions_[i] != ParamDirection::Out) checker.Initialize(function->params_[i]);
+  }
+  checker.VisitStmt(function->body_);
+}
+}  // namespace pypto::ir
