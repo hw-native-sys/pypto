@@ -122,7 +122,7 @@ __global__ AICORE void stub_kernel(__gm__ float* v1) {}
 def stub_ptoas(monkeypatch):
     monkeypatch.setattr(
         "pypto.backend.pto_backend._compile_pto_module",
-        lambda _pto_code, _module_name, _output_dir, _memory_planner=None: _STUB_PTOAS_OUTPUT,
+        lambda _pto_code, _module_name, _output_dir, _memory_planner=None, **_kwargs: _STUB_PTOAS_OUTPUT,
     )
 
 
@@ -692,6 +692,8 @@ def test_compile_dispatch_and_partial_output(tmp_path, monkeypatch):
 
     class RecordingDriver(driver.AscendPtoCompileDriver):
         def generate(self, *args, **kwargs):
+            # A registered driver can keep its original keyword signature for the default policy.
+            assert "sync_strategy" not in kwargs
             calls.append("generate")
             return super().generate(*args, **kwargs)
 

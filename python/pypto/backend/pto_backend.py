@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from importlib import resources
+from pathlib import Path
 
 # importlib.resources.abc is new in 3.11; older interpreters expose the same
 # protocol from importlib.abc. The version check keeps the import statically
@@ -71,6 +72,13 @@ from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import codegen as _codegen_core
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import passes as _passes
+
+from ._sync_strategy import (
+    sync_flag,
+    validate_sync_flags,
+    validate_sync_strategy,
+    write_sync_metadata,
+)
 
 PartialCodegenError = driver.PartialCodegenError
 
@@ -1887,7 +1895,7 @@ def _get_ptoas_flags(
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     passes_dump_dir: str | None = None,
     *,
-    buffer_id_sync: bool = False,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> list[str]:
     """Build the common ptoas flag list for kernel compilation.
 
@@ -1899,7 +1907,7 @@ def _get_ptoas_flags(
     """
     level = "level2" if memory_planner == _passes.MemoryPlanner.PTOAS else "level3"
     flags = [
-        "--enable-bufid_sync" if buffer_id_sync else "--enable-insert-sync",
+        sync_flag(sync_strategy),
         f"--pto-level={level}",
     ]
     if passes_dump_dir is not None:
@@ -1911,6 +1919,7 @@ def _get_ptoas_flags(
             ]
         )
     flags.extend(_get_extra_ptoas_flags())
+    validate_sync_flags(sync_strategy, flags)
     return flags
 
 
@@ -1987,6 +1996,7 @@ def _compile_pto_module(
     output_dir: str,
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> str:
     """Run PTOAS and return EmitC text; VPTO writes its object beside the PTO."""
     ptoas_dir = os.path.join(output_dir, "ptoas")
@@ -2001,18 +2011,20 @@ def _compile_pto_module(
         passes_dump_dir = os.path.join(output_dir, "ptoas_passes", unit_name)
         os.makedirs(passes_dump_dir, exist_ok=True)
 
+    # Older MIX producers record the unit-local opt-in in the PTO itself.
+    if PTOAS_BUFFER_ID_SYNC_MARKER in pto_code.splitlines():
+        sync_strategy = _passes.AutoSyncStrategy.BUFID
+    flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy)
+    write_sync_metadata(Path(pto_path), sync_strategy, flags)
     # PTOCodegen stamps the top-level module attribute from structured IR.
     # Do not scan operation spellings: comments and source locations can contain
     # vecscope too. VPTO emits a host-linkable fat object, never C++ source.
     is_vpto = 'pto.backend = "vpto"' in pto_code.partition("\n")[0]
     suffix = "o" if is_vpto else "cpp"
     compiled_path = os.path.join(ptoas_dir, f"{unit_name}.{suffix}")
-    buffer_id_sync = PTOAS_BUFFER_ID_SYNC_MARKER in pto_code.splitlines()
-    _run_ptoas(
-        pto_path,
-        compiled_path,
-        ptoas_flags=_get_ptoas_flags(memory_planner, passes_dump_dir, buffer_id_sync=buffer_id_sync),
-    )
+    if passes_dump_dir is not None:
+        flags = _get_ptoas_flags(memory_planner, passes_dump_dir, sync_strategy=sync_strategy)
+    _run_ptoas(pto_path, compiled_path, ptoas_flags=flags)
 
     if is_vpto:
         # Binary output is persisted directly; the text-file API returns a marker.
@@ -2049,6 +2061,7 @@ def _emit_single_function_output(
     *,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one InCore function."""
     suffix = "pto" if skip_ptoas else "cpp"
@@ -2064,9 +2077,12 @@ def _emit_single_function_output(
             output_dir,
             memory_planner,
             dump_ptoas_passes=True,
+            sync_strategy=sync_strategy,
         )
     else:
-        ptoas_cpp = _compile_pto_module(pto_code, func.name, output_dir, memory_planner)
+        ptoas_cpp = _compile_pto_module(
+            pto_code, func.name, output_dir, memory_planner, sync_strategy=sync_strategy
+        )
     if 'pto.backend = "vpto"' in pto_code.partition("\n")[0]:
         object_path = os.path.join(output_dir, "ptoas", f"{func.name}.o")
         with open(object_path, "rb") as object_file:
@@ -2109,8 +2125,8 @@ def _emit_group_output(
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
     *,
-    entry_uses_reg_saturation: frozenset[str] | None = None,
     entry_reg_saturation_vf_adapters: dict[str, tuple[str, ...]] | None = None,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
     memory_planner = _group_memory_planner(members, memory_planner)
@@ -2119,6 +2135,7 @@ def _emit_group_output(
     if buffer_id_sync and not all(member_buffer_id_sync):
         raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
     if buffer_id_sync:
+        sync_strategy = _passes.AutoSyncStrategy.BUFID
         header, newline, body = pto_code.partition("\n")
         if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
             raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation")
@@ -2134,9 +2151,12 @@ def _emit_group_output(
             output_dir,
             memory_planner,
             dump_ptoas_passes=True,
+            sync_strategy=sync_strategy,
         )
     else:
-        ptoas_cpp = _compile_pto_module(pto_code, group_name, output_dir, memory_planner)
+        ptoas_cpp = _compile_pto_module(
+            pto_code, group_name, output_dir, memory_planner, sync_strategy=sync_strategy
+        )
     if 'pto.backend = "vpto"' in pto_code.partition("\n")[0]:
         object_path = os.path.join(output_dir, "ptoas", f"{group_name}.o")
         with open(object_path, "rb") as object_file:
@@ -2154,8 +2174,8 @@ def _emit_group_output(
             group_uses_spmd=group_uses_spmd,
             module_urma_adapter=module_urma_adapter,
             uses_reg_saturation=None
-            if entry_uses_reg_saturation is None
-            else func.name in entry_uses_reg_saturation,
+            if entry_reg_saturation_vf_adapters is None
+            else func.name in entry_reg_saturation_vf_adapters,
             reg_saturation_vf_adapters=(entry_reg_saturation_vf_adapters or {}).get(func.name, ()),
         )
 
@@ -2226,6 +2246,7 @@ def _emit_unit(
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> _EmitResult:
     """Run ptoas + wrapper generation for one codegen unit.
 
@@ -2243,6 +2264,9 @@ def _emit_unit(
         )
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
     if unit.helpers:
+        uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
+            unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
+        )
         local_files[f"vpto/{unit.name}/manifest.json"] = (
             json.dumps(
                 {
@@ -2251,7 +2275,7 @@ def _emit_unit(
                     "target": "a5",
                     "core_type": "aiv",
                     "bridge": False,
-                    "synchronization": "ptoas-insert-sync",
+                    "synchronization": "ptoas-bufid-sync" if uses_bufids else "ptoas-insert-sync",
                     "effect_scope": "whole-storage"
                     if any(h.kind == "simt" for h in unit.helpers)
                     else "whole-tile",
@@ -2280,7 +2304,7 @@ def _emit_unit(
         )
     ptoas_record = StageRecord(name="ptoas", start=time.perf_counter())
     try:
-        entry_adapters: dict[str, tuple[str, ...]] = {}
+        entry_adapters: dict[str, tuple[str, ...]] = dict.fromkeys(unit.entry_uses_reg_saturation, ())
         if not skip_ptoas:
             for entry in unit.entry_uses_reg_saturation & unit.entry_uses_bf16_to_fp16_cast:
                 symbols = unit.entry_helpers.get(entry, [])
@@ -2309,8 +2333,8 @@ def _emit_unit(
                 skip_ptoas,
                 memory_planner,
                 dump_ptoas_passes,
-                entry_uses_reg_saturation=unit.entry_uses_reg_saturation,
                 entry_reg_saturation_vf_adapters=entry_adapters,
+                sync_strategy=sync_strategy,
             )
         else:
             _emit_single_function_output(
@@ -2323,6 +2347,7 @@ def _emit_unit(
                 dump_ptoas_passes,
                 uses_reg_saturation=unit.funcs[0].name in unit.entry_uses_reg_saturation,
                 reg_saturation_vf_adapters=entry_adapters.get(unit.funcs[0].name, ()),
+                sync_strategy=sync_strategy,
             )
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
@@ -2367,6 +2392,7 @@ def _run_ptoas_phase(
     errors: list[tuple[str, Exception]],
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Phase 2: run ptoas for all codegen units, sequentially or in parallel."""
     max_workers = _get_max_workers()
@@ -2378,6 +2404,7 @@ def _run_ptoas_phase(
                 output_dir,
                 skip_ptoas,
                 memory_planner=memory_planner,
+                sync_strategy=sync_strategy,
                 dump_ptoas_passes=dump_ptoas_passes,
             )
             _collect_emit_result(result, unit, prof, result_files, errors)
@@ -2391,6 +2418,7 @@ def _run_ptoas_phase(
                     skip_ptoas,
                     memory_planner,
                     dump_ptoas_passes,
+                    sync_strategy,
                 )
                 for unit in units
             ]
@@ -2423,6 +2451,13 @@ def multi_chip_orch_names(transformed_program: _ir_core.Program) -> list[str]:
     return orch_names if len(orch_names) > 1 else []
 
 
+@dataclass(frozen=True)
+class _PTOASOptions:
+    memory_planner: _passes.MemoryPlanner
+    sync_strategy: _passes.AutoSyncStrategy
+    dump_passes: bool
+
+
 def generate(
     transformed_program: _ir_core.Program,
     output_dir: str,
@@ -2434,6 +2469,7 @@ def generate(
     runtime: _passes.RuntimeKind | None = None,
     kernel_entry_scalar_count: int = 0,
     allow_reg_spill: bool = True,
+    sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> dict[str, str]:
     """Generate all PTO backend output files (kernels + orchestration + config).
 
@@ -2451,6 +2487,8 @@ def generate(
         output_dir: Base output directory (used for ptoas intermediates when skip_ptoas=False)
         skip_ptoas: When True, skip the ptoas compilation step and return raw MLIR
             content in result_files with .pto extension instead of compiled .cpp wrappers.
+        sync_strategy: PTOAS auto synchronization policy. None inherits PassContext,
+            otherwise defaults to EVENT. BUFID requires A5.
         memory_planner: Who plans on-chip buffer memory. None uses ``MemoryPlanner.PYPTO``.
         emit_source_loc: When True, suffix each emitted ``.pto`` operation with an
             MLIR ``loc("file":line:col)`` from the IR Span so ptoas diagnostics
@@ -2468,6 +2506,12 @@ def generate(
     Returns:
         Dict mapping relative file paths to their content.
     """
+    if sync_strategy is None:
+        ctx = _passes.PassContext.current()
+        sync_strategy = ctx.get_sync_strategy() if ctx is not None else _passes.AutoSyncStrategy.EVENT
+    if sync_strategy != _passes.AutoSyncStrategy.EVENT:
+        sync_flag(sync_strategy)
+        validate_sync_strategy(sync_strategy, _backend_core.get_backend_type())
     if memory_planner is None:
         memory_planner = _passes.MemoryPlanner.PYPTO
     if emit_source_loc is None:
@@ -2475,6 +2519,7 @@ def generate(
     if runtime is None:
         runtime = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
 
+    ptoas = _PTOASOptions(memory_planner, sync_strategy, dump_ptoas_passes)
     # Check for distributed functions (level >= HOST = Linqu level 3)
     has_distributed = any(
         f.level is not None and _ir_core.level_to_linqu_level(f.level) >= 3
@@ -2486,9 +2531,8 @@ def generate(
             transformed_program,
             output_dir,
             skip_ptoas,
-            memory_planner=memory_planner,
+            ptoas=ptoas,
             emit_source_loc=emit_source_loc,
-            dump_ptoas_passes=dump_ptoas_passes,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
         )
@@ -2502,9 +2546,8 @@ def generate(
             transformed_program,
             output_dir,
             skip_ptoas,
-            memory_planner=memory_planner,
+            ptoas=ptoas,
             emit_source_loc=emit_source_loc,
-            dump_ptoas_passes=dump_ptoas_passes,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
         )
@@ -2513,9 +2556,8 @@ def generate(
         transformed_program,
         output_dir,
         skip_ptoas,
-        memory_planner=memory_planner,
+        ptoas=ptoas,
         emit_source_loc=emit_source_loc,
-        dump_ptoas_passes=dump_ptoas_passes,
         runtime=runtime,
         kernel_entry_scalar_count=kernel_entry_scalar_count,
         allow_reg_spill=allow_reg_spill,
@@ -2527,9 +2569,8 @@ def _generate_with_distributed(
     output_dir: str,
     skip_ptoas: bool,
     *,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
+    ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
-    dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     allow_reg_spill: bool = True,
 ) -> dict[str, str]:
@@ -2558,9 +2599,8 @@ def _generate_with_distributed(
                 chip_program,
                 chip_subdir,
                 skip_ptoas,
-                memory_planner=memory_planner,
+                ptoas=ptoas,
                 emit_source_loc=emit_source_loc,
-                dump_ptoas_passes=dump_ptoas_passes,
                 runtime=runtime,
                 allow_reg_spill=allow_reg_spill,
                 orchestration_results=chip_results,
@@ -2778,9 +2818,8 @@ def _generate_multi_chip(
     output_dir: str,
     skip_ptoas: bool = False,
     *,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
+    ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
-    dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     allow_reg_spill: bool = True,
 ) -> dict[str, str]:
@@ -2804,9 +2843,8 @@ def _generate_multi_chip(
             chip_program,
             chip_subdir,
             skip_ptoas,
-            memory_planner=memory_planner,
+            ptoas=ptoas,
             emit_source_loc=emit_source_loc,
-            dump_ptoas_passes=dump_ptoas_passes,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
         )
@@ -2897,9 +2935,8 @@ def _generate_single_chip(
     output_dir: str,
     skip_ptoas: bool = False,
     *,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
+    ptoas: _PTOASOptions,
     emit_source_loc: bool = True,
-    dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     kernel_entry_scalar_count: int = 0,
     allow_reg_spill: bool = True,
@@ -2990,7 +3027,7 @@ def _generate_single_chip(
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 grouped_program,
                 skip_ptoas=skip_ptoas,
-                memory_planner=_group_memory_planner(members, memory_planner),
+                memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
                 is_group=True,
             )
@@ -3042,7 +3079,7 @@ def _generate_single_chip(
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 single_program,
                 skip_ptoas=skip_ptoas,
-                memory_planner=memory_planner,
+                memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,
             )
             ir_record.end = time.perf_counter()
@@ -3080,8 +3117,9 @@ def _generate_single_chip(
         prof,
         result_files,
         errors,
-        memory_planner=memory_planner,
-        dump_ptoas_passes=dump_ptoas_passes,
+        memory_planner=ptoas.memory_planner,
+        sync_strategy=ptoas.sync_strategy,
+        dump_ptoas_passes=ptoas.dump_passes,
     )
 
     # Orchestration + config
