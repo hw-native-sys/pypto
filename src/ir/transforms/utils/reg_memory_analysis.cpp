@@ -17,7 +17,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -33,7 +32,6 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 
@@ -157,86 +155,30 @@ class RegisterRoots : public IRVisitor {
   // A dynamic write makes the allocation user-managed. Excluding the
   // whole alias group avoids rejecting a static read after a dynamic write.
   std::set<const Var*> dynamic_roots;
-  std::map<const Var*, VarPtr> storage_aliases;
-  std::map<const Var*, ExprPtr> definitions;
-  std::map<const Var*, std::pair<ExprPtr, ExprPtr>> branch_inputs;
-  struct LoopInput {
-    IterArgPtr carry;
-    ExprPtr backedge;
-    std::optional<int64_t> trips;
-  };
-  std::map<const Var*, LoopInput> loop_results;
-  std::set<const Var*> loop_carries;
-  std::map<const Var*, std::vector<ExprPtr>> tuple_fields;
+
+  [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
+    auto var = AsVarLike(value);
+    auto found = aliases_.find(var.get());
+    return found == aliases_.end() ? var.get() : found->second;
+  }
 
  protected:
   void VisitStmt_(const AssignStmtPtr& stmt) override {
-    auto result = stmt->var_.get();
-    definitions.emplace(result, stmt->value_);
-    ExprPtr source = op_predicates::GetBufferAliasSource(stmt->value_);
-    if (auto tuple = As<MakeTuple>(stmt->value_)) {
-      RecordYields(tuple->elements_);
-      tuple_fields.emplace(result, tuple->elements_);
-    }
-    if (auto call = As<Call>(stmt->value_)) {
-      if (auto helper = ResolveVFCall(call, program)) {
-        auto returned = VFReturnedArguments(helper, call);
-        if (As<TupleType>(stmt->var_->GetType())) {
-          RecordYields(returned);
-          tuple_fields.emplace(result, std::move(returned));
-        } else if (returned.size() == 1 && As<TileType>(stmt->var_->GetType())) {
-          source = returned.front();
-        }
-      }
-    }
+    auto source = op_predicates::GetBufferAliasSource(stmt->value_);
     if (auto var = AsVarLike(source)) {
-      const auto from = TileByteOrigin(As<TileType>(var->GetType()), /*logical=*/true);
-      const auto to = TileByteOrigin(As<TileType>(stmt->var_->GetType()), /*logical=*/true);
-      // Writebacks and views preserve the carry's identity only at the
-      // same byte origin. Plain SSA copies preserve it by construction.
-      if (AsVarLike(stmt->value_) || (from.has_value() && from == to)) {
-        storage_aliases.emplace(stmt->var_.get(), StorageSource(var));
+      auto from = TileByteOrigin(As<TileType>(var->GetType()), /*logical=*/true);
+      auto to = TileByteOrigin(As<TileType>(stmt->var_->GetType()), /*logical=*/true);
+      if (AsVarLike(stmt->value_) || (from && from == to)) {
+        aliases_.emplace(stmt->var_.get(), StorageSource(var));
       }
     }
     IRVisitor::VisitStmt_(stmt);
   }
 
   void VisitStmt_(const IfStmtPtr& stmt) override {
-    if (!stmt->return_vars_.empty()) {
-      RecordYields(stmt->then_body_->yield_values_);
-      RecordYields(stmt->else_body_->yield_values_);
-    }
+    RecordYields(stmt->then_body_);
+    RecordYields(stmt->else_body_);
     IRVisitor::VisitStmt_(stmt);
-    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
-      auto then_value = stmt->then_body_->yield_values_[i];
-      auto else_value = stmt->else_body_->yield_values_[i];
-      if (auto condition = As<ConstBool>(stmt->condition_)) {
-        then_value = else_value = condition->value_ ? then_value : else_value;
-      }
-      auto left = StorageSource(then_value);
-      auto right = StorageSource(else_value);
-      auto result = stmt->return_vars_[i].get();
-      branch_inputs.emplace(result, std::make_pair(then_value, else_value));
-      if (left && left == right) storage_aliases.emplace(result, left);
-    }
-  }
-
- public:
-  [[nodiscard]] VarPtr StorageSource(const ExprPtr& value) const {
-    auto var = AsVarLike(value);
-    auto alias = storage_aliases.find(var.get());
-    return alias == storage_aliases.end() ? var : alias->second;
-  }
-
- protected:
-  void VisitStmt_(const ForStmtPtr& stmt) override {
-    IRVisitor::VisitStmt_(stmt);
-    RecordLoopInputs(stmt, transform_utils::EvalConstTripCount(stmt));
-  }
-
-  void VisitStmt_(const WhileStmtPtr& stmt) override {
-    IRVisitor::VisitStmt_(stmt);
-    RecordLoopInputs(stmt, std::nullopt);
   }
 
   void VisitExpr_(const CallPtr& call) override {
@@ -267,29 +209,10 @@ class RegisterRoots : public IRVisitor {
   }
 
  private:
-  template <typename LoopPtr>
-  void RecordLoopInputs(const LoopPtr& stmt, std::optional<int64_t> trips) {
-    RecordYields(stmt->body_->yield_values_);
-    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
-      const auto& carry = stmt->iter_args_[i];
-      loop_carries.insert(carry.get());
-      auto tile = As<TileType>(carry->initValue_->GetType());
-      if (tile && tile->memref_) yielded_roots.insert((*tile->memref_)->base_.get());
-      const auto& backedge = stmt->body_->yield_values_[i];
-      const auto& result = stmt->return_vars_[i];
-      loop_results.emplace(result.get(), LoopInput{carry, backedge, trips});
-      const auto initializer = StorageSource(carry->initValue_);
-      const auto source = StorageSource(backedge);
-      if (initializer && (trips == 0 || source == carry || source == initializer)) {
-        storage_aliases.emplace(result.get(), initializer);
-      }
-    }
-  }
+  std::map<const Var*, const Var*> aliases_;
 
-  void RecordYields(const std::vector<ExprPtr>& values) {
-    for (const auto& value : values) {
-      if (!value) continue;
-      if (auto tuple = As<MakeTuple>(value)) RecordYields(tuple->elements_);
+  void RecordYields(const ControlFlowBodyPtr& body) {
+    for (const auto& value : body->yield_values_) {
       auto tile = As<TileType>(value->GetType());
       if (tile && tile->memref_) yielded_roots.insert((*tile->memref_)->base_.get());
     }
@@ -321,21 +244,15 @@ class InitializationChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     // Check RHS reads before crediting the assignment's produced output.
     IRVisitor::VisitStmt_(stmt);
-    visited_values_.insert(stmt->var_.get());
     auto call = As<Call>(stmt->value_);
     if (!call) {
       BindSelectionAlias(stmt->var_, stmt->value_);
-      if (auto tuple = As<MakeTuple>(stmt->value_)) {
-        BindTupleSelectionAliases(stmt->var_, tuple->elements_);
-      }
       return;
     }
     if (auto helper = ResolveVFCall(call, program_)) {
       auto returned = VFReturnedArguments(helper, call);
       if (As<TileType>(stmt->var_->GetType())) {
         if (returned.size() == 1) BindSelectionAlias(stmt->var_, returned.front());
-      } else if (As<TupleType>(stmt->var_->GetType())) {
-        BindTupleSelectionAliases(stmt->var_, returned);
       }
       return;
     }
@@ -362,11 +279,7 @@ class InitializationChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "tile.mark_remote_written")) {
       // Record exactly the externally initialized view, not its backing pool.
-      const auto& view = call->args_[0];
-      if (auto root = SelectionRoot(view); root && ExplicitDynamicView(view)) {
-        MarkDynamicWrite(root);
-      }
-      Initialize(view);
+      Initialize(call->args_[0]);
       return;
     }
     if (auto bound = roots_.bound_calls.find(call.get()); bound != roots_.bound_calls.end()) {
@@ -443,8 +356,6 @@ class InitializationChecker : public IRVisitor {
         VisitControlFlowBody(body);
         auto exits = ReadYields(stmt, body);
         MergeYields(stmt, exits, exits);
-        auto tuples = ReadTupleYields(body);
-        MergeTupleYields(stmt, tuples, tuples);
       }
       return;
     }
@@ -452,7 +363,6 @@ class InitializationChecker : public IRVisitor {
     const auto dynamic_checkpoint = dynamic_writes_.size();
     VisitControlFlowBody(stmt->then_body_);
     auto then_exits = ReadYields(stmt, stmt->then_body_);
-    auto then_tuples = ReadTupleYields(stmt->then_body_);
     // Snapshot only final intervals changed by this arm, not the entire state.
     // Merged-away insertions need no entry: their surviving interval covers
     // them. Incoming facts already survive Undo without being intersected.
@@ -471,7 +381,6 @@ class InitializationChecker : public IRVisitor {
     if (stmt->HasElse()) {
       VisitControlFlowBody(stmt->else_body_);
       auto else_exits = ReadYields(stmt, stmt->else_body_);
-      auto else_tuples = ReadTupleYields(stmt->else_body_);
       // Ordered disjoint intervals allow a linear overlap walk per changed
       // range, with logarithmic entry lookup. Include partial overlaps, not
       // just identical store boundaries, and leave else-only bytes unproved.
@@ -498,7 +407,6 @@ class InitializationChecker : public IRVisitor {
       Undo(checkpoint);
       for (const auto& change : common) Add(change.root, change.begin, change.end);
       MergeYields(stmt, then_exits, else_exits);
-      MergeTupleYields(stmt, then_tuples, else_tuples);
     }
   }
   void VisitStmt_(const ForStmtPtr& stmt) override {
@@ -507,38 +415,29 @@ class InitializationChecker : public IRVisitor {
     if (start && stop && step &&
         ((step->value_ > 0 && start->value_ >= stop->value_) ||
          (step->value_ < 0 && start->value_ <= stop->value_))) {
-      BindLoopSelections(stmt, int64_t{0});
+      BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_, /*zero_trips=*/true);
       return;
     }
+    BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_);
     auto checkpoint = journal_.size();
     auto dynamic_checkpoint = dynamic_writes_.size();
     // Static nonempty loops execute the body at least once; one traversal is
     // sufficient for the currently supported static access intervals. Unknown
     // trip counts may be zero, so their writes cannot establish outgoing facts.
-    auto trips = transform_utils::EvalConstTripCount(stmt);
-    auto changed = BindLoopSelections(stmt, trips);
     IRVisitor::VisitStmt_(stmt);
-    auto exits = ReadLoopExits(stmt, changed);
-    auto tuples = ReadTupleYields(stmt->body_);
-    if (!trips || *trips == 0) {
+    if (!(start && stop && step && step->value_ != 0)) {
       Undo(checkpoint);
       RollbackDynamicWrites(dynamic_checkpoint);
     }
-    PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, trips.value_or(0) > 0);
-    PublishLoopTuples(stmt, tuples, trips.value_or(0) > 0);
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
     // Validate reads inside the body, but assume no guaranteed iteration.
+    BindLoopAliases(stmt->iter_args_, stmt->return_vars_, stmt->body_);
     auto checkpoint = journal_.size();
     auto dynamic_checkpoint = dynamic_writes_.size();
-    auto changed = BindLoopSelections(stmt, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
-    auto exits = ReadLoopExits(stmt, changed);
-    auto tuples = ReadTupleYields(stmt->body_);
     Undo(checkpoint);
     RollbackDynamicWrites(dynamic_checkpoint);
-    PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, false);
-    PublishLoopTuples(stmt, tuples, false);
   }
 
  private:
@@ -570,12 +469,6 @@ class InitializationChecker : public IRVisitor {
     return removed;
   }
 
-  std::set<const Var*> visited_values_;
-  // Tuple copies share the per-field lookup table.
-  using TupleFields = std::shared_ptr<const std::vector<ExprPtr>>;
-  std::map<const Var*, TupleFields> tuple_fields_;
-  std::vector<VarPtr> tuple_field_keys_;
-
   [[nodiscard]] bool TracksWrites(const ExprPtr& expr, const Var* root) const {
     return SelectionRoot(expr) || roots_.roots.count(root) || roots_.yielded_roots.count(root);
   }
@@ -585,8 +478,6 @@ class InitializationChecker : public IRVisitor {
     std::optional<int64_t> origin;
     int64_t prefix = 0;
     bool caller_managed = false;
-    TileTypePtr tile;
-    std::vector<YieldRegion> fields;
   };
 
   [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
@@ -594,26 +485,6 @@ class InitializationChecker : public IRVisitor {
       auto found = selection_roots_.find(var.get());
       if (found != selection_roots_.end()) return found->second;
     }
-    if (auto field = ProjectedField(expr)) return Root(field);
-    return nullptr;
-  }
-
-  [[nodiscard]] ExprPtr ProjectedField(const ExprPtr& expr) const {
-    auto item = As<TupleGetItemExpr>(expr);
-    if (!item) return nullptr;
-    auto fields = LookupTupleFields(item->tuple_);
-    auto index = static_cast<size_t>(item->index_);
-    return fields && index < fields->size() ? (*fields)[index] : nullptr;
-  }
-
-  [[nodiscard]] TupleFields LookupTupleFields(const ExprPtr& value) const {
-    if (auto tuple = As<MakeTuple>(value)) {
-      return TupleFields(tuple, &tuple->elements_);
-    }
-    auto var = AsVarLike(value);
-    auto found = tuple_fields_.find(var.get());
-    if (found != tuple_fields_.end()) return found->second;
-    if (auto field = ProjectedField(value)) return LookupTupleFields(field);
     return nullptr;
   }
 
@@ -625,391 +496,17 @@ class InitializationChecker : public IRVisitor {
 
   void BindSelectionAlias(const VarPtr& result, const ExprPtr& source) {
     if (auto root = SelectionRoot(source)) selection_roots_[result.get()] = root;
-    if (As<TupleType>(result->GetType())) {
-      if (auto fields = LookupTupleFields(source)) tuple_fields_[result.get()] = std::move(fields);
-    }
   }
 
-  void BindTupleSelectionAliases(const VarPtr& result, const std::vector<ExprPtr>& elements) {
-    tuple_fields_[result.get()] = std::make_shared<const std::vector<ExprPtr>>(elements);
-  }
-
-  void BindLoopInitializer(const IterArgPtr& carry) {
-    BindSelectionAlias(carry, carry->initValue_);
-    auto tile = As<TileType>(carry->GetType());
-    if (tile && !tile->memref_) {
-      auto seed = ReadRegion(carry->initValue_);
-      if (seed.root && seed.origin && seed.origin == TileByteOrigin(tile, /*logical=*/true)) {
-        selection_roots_[carry.get()] = seed.root;
-      } else {
-        RecordSelection(carry, seed.prefix, seed.caller_managed);
-      }
-    }
-  }
-
-  template <typename LoopPtr>
-  std::vector<bool> BindLoopSelections(const LoopPtr& stmt, std::optional<int64_t> trips) {
-    std::vector<bool> changed(stmt->return_vars_.size());
-    for (size_t i = 0; i < changed.size(); ++i) {
-      const auto& carry = stmt->iter_args_[i];
-      const auto& backedge = stmt->body_->yield_values_[i];
-      const auto source = roots_.StorageSource(backedge);
-      if (trips == 0 || source == carry || backedge == carry->initValue_) {
-        BindLoopInitializer(carry);
-        BindSelectionAlias(stmt->return_vars_[i], carry);
-        continue;
-      }
-      if (As<TupleType>(carry->GetType())) {
-        // A backedge projection of carry refers to the corresponding
-        // incoming field when forming the loop-header meet.
-        BindSelectionAlias(carry, carry->initValue_);
-        if (trips != 1) {
-          MergeTupleFields(carry, ReadTupleFields(carry->initValue_),
-                           ReadTupleFields(backedge, /*before_loop=*/true));
-        }
-        continue;
-      }
-      if (!As<TileType>(carry->GetType())) continue;
-      // A plain Tile with the same address can still be a conditional result.
-      // Only a proven identity backedge can reuse the initializer's facts.
-      changed[i] = true;
-      // Meet the initializer with the bytes guaranteed on the backedge.
-      if (trips == 1) {
-        BindLoopInitializer(carry);
-      } else {
-        auto seed = ReadRegion(carry->initValue_);
-        size_t budget = kMaxBackedgeLookups;
-        auto next = ReadBackedge(backedge, budget);
-        if (auto target = roots_.StorageSource(backedge); target && target != carry) {
-          ApplyBackedgeWrites(stmt->body_->stmts_, target, next, budget);
-        }
-        RecordJoinedSelection(carry, seed, next);
-      }
-    }
-    return changed;
-  }
-
-  template <typename LoopPtr>
-  [[nodiscard]] std::vector<std::optional<YieldRegion>> ReadLoopExits(
-      const LoopPtr& stmt, const std::vector<bool>& changed) const {
-    std::vector<std::optional<YieldRegion>> exits(changed.size());
-    for (size_t i = 0; i < changed.size(); ++i) {
-      if (changed[i]) exits[i] = ReadRegion(stmt->body_->yield_values_[i]);
-    }
-    return exits;
-  }
-
-  void PublishLoopExits(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
-                        const std::vector<std::optional<YieldRegion>>& exits, bool nonempty) {
+  void BindLoopAliases(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
+                       const ControlFlowBodyPtr& body, bool zero_trips = false) {
     for (size_t i = 0; i < results.size(); ++i) {
-      visited_values_.insert(results[i].get());
-      const auto& exit = exits[i];
-      if (!exit.has_value()) continue;
-      // After rollback, the seed represents the zero-trip path.
-      auto seed = nonempty ? *exit : ReadRegion(carries[i]->initValue_);
-      RecordJoinedSelection(results[i], *exit, seed);
-    }
-  }
-
-  using TupleRegions = std::vector<YieldRegion>;
-
-  [[nodiscard]] TupleRegions ReadTupleFields(const ExprPtr& value, bool before_loop = false) const {
-    size_t budget = kMaxBackedgeLookups;
-    return ReadTupleFields(value, before_loop, budget);
-  }
-
-  [[nodiscard]] TupleRegions ReadTupleFields(const ExprPtr& value, bool before_loop, size_t& budget) const {
-    if (!value || !As<TupleType>(value->GetType())) return {};
-    auto known = LookupTupleFields(value);
-    const std::vector<ExprPtr>* fields = known.get();
-    if (before_loop && !fields) {
-      if (budget == 0) return {};
-      --budget;
-      auto source = roots_.StorageSource(value);
-      auto branch = roots_.branch_inputs.find(source.get());
-      if (branch != roots_.branch_inputs.end()) {
-        auto left = ReadTupleFields(branch->second.first, true, budget);
-        auto right = ReadTupleFields(branch->second.second, true, budget);
-        return MeetTupleRegions(left, right);
-      }
-      auto indexed = roots_.tuple_fields.find(source.get());
-      if (indexed != roots_.tuple_fields.end()) fields = &indexed->second;
-    }
-    TupleRegions regions;
-    if (!fields) return regions;
-    regions.reserve(fields->size());
-    for (const auto& field : *fields) {
-      auto region = before_loop ? ReadBackedge(field, budget) : ReadRegion(field);
-      region.fields = ReadTupleFields(field, before_loop, budget);
-      regions.push_back(std::move(region));
-    }
-    return regions;
-  }
-
-  static TupleRegions MeetTupleRegions(const TupleRegions& left, const TupleRegions& right) {
-    if (left.size() != right.size()) return {};
-    TupleRegions common(left.size());
-    for (size_t i = 0; i < common.size(); ++i) {
-      auto& region = common[i];
-      region.prefix = CommonPrefix(left[i], right[i]);
-      region.caller_managed = left[i].caller_managed && right[i].caller_managed;
-      if (left[i].root == right[i].root && left[i].origin == right[i].origin &&
-          left[i].caller_managed == right[i].caller_managed) {
-        region.root = left[i].root;
-        region.origin = left[i].origin;
-      }
-      if (left[i].tile == right[i].tile) region.tile = left[i].tile;
-      region.fields = MeetTupleRegions(left[i].fields, right[i].fields);
-    }
-    return common;
-  }
-
-  [[nodiscard]] std::vector<TupleRegions> ReadTupleYields(const ControlFlowBodyPtr& body) const {
-    std::vector<TupleRegions> regions;
-    regions.reserve(body->yield_values_.size());
-    for (const auto& value : body->yield_values_) regions.push_back(ReadTupleFields(value));
-    return regions;
-  }
-
-  void MergeTupleYields(const IfStmtPtr& stmt, const std::vector<TupleRegions>& left,
-                        const std::vector<TupleRegions>& right) {
-    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
-      MergeTupleFields(stmt->return_vars_[i], left[i], right[i]);
-    }
-  }
-
-  template <typename LoopPtr>
-  void PublishLoopTuples(const LoopPtr& stmt, const std::vector<TupleRegions>& exits, bool nonempty) {
-    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
-      const auto& exit = exits[i];
-      const auto seed = nonempty ? exit : ReadTupleFields(stmt->iter_args_[i]->initValue_);
-      MergeTupleFields(stmt->return_vars_[i], exit, seed);
-    }
-  }
-
-  void MergeTupleFields(const VarPtr& result, const TupleRegions& left, const TupleRegions& right) {
-    auto tuple = As<TupleType>(result->GetType());
-    if (!tuple || (left.empty() && right.empty())) return;
-    std::vector<ExprPtr> fields(tuple->types_.size());
-    for (size_t i = 0; i < fields.size(); ++i) {
-      const YieldRegion unknown;
-      const auto& left_field = i < left.size() ? left[i] : unknown;
-      const auto& right_field = i < right.size() ? right[i] : unknown;
-      const auto& type = tuple->types_[i];
-      if (As<TupleType>(type)) {
-        auto field = std::make_shared<Var>(result->name_hint_, type, result->span_);
-        MergeTupleFields(field, left_field.fields, right_field.fields);
-        fields[i] = field;
-        tuple_field_keys_.push_back(std::move(field));
-        continue;
-      }
-      auto tile = As<TileType>(type);
-      if (!tile) continue;
-      // InitMemRef retains a common VF return type for the projection even
-      // when the tuple's declared element type has a different view.
-      if (left_field.tile && left_field.tile == right_field.tile) tile = left_field.tile;
-      auto field = std::make_shared<Var>(result->name_hint_, tile, result->span_);
-      auto origin = TileByteOrigin(tile, /*logical=*/true);
-      // A root can be reused only when both views address the same bytes.
-      if (left_field.root && left_field.root == right_field.root && origin && left_field.origin == origin &&
-          right_field.origin == origin && left_field.caller_managed == right_field.caller_managed) {
-        selection_roots_[field.get()] = left_field.root;
-      } else {
-        RecordJoinedSelection(field, left_field, right_field);
-      }
-      fields[i] = field;
-      // Rebinding a carry can replace its table before the analysis ends.
-      tuple_field_keys_.push_back(std::move(field));
-    }
-    BindTupleSelectionAliases(result, fields);
-  }
-
-  // Use facts available at entry and the guarantees of value producers.
-  // Bound the search for aliases and branch operands per carry.
-  static constexpr size_t kMaxBackedgeLookups = 64;
-
-  [[nodiscard]] bool ExplicitDynamicView(const ExprPtr& value) const {
-    if (!HasDynamicExtents(As<TileType>(value->GetType()))) return false;
-    auto operand = value;
-    for (size_t i = 0; operand && i < kMaxBackedgeLookups; ++i) {
-      if (auto field = ProjectedField(operand)) {
-        operand = std::move(field);
-        continue;
-      }
-      auto definition = roots_.definitions.find(AsVarLike(operand).get());
-      if (definition == roots_.definitions.end()) break;
-      if (IsOp(As<Call>(definition->second), "tile.set_validshape")) return true;
-      if (As<TupleGetItemExpr>(definition->second)) {
-        operand = definition->second;
-      } else {
-        operand = op_predicates::GetBufferAliasSource(definition->second);
+      // Reuse the selection only for a storage-preserving backedge.
+      if (zero_trips || roots_.StorageSource(body->yield_values_[i]) == carries[i].get()) {
+        BindSelectionAlias(carries[i], carries[i]->initValue_);
+        BindSelectionAlias(results[i], carries[i]);
       }
     }
-    return false;
-  }
-
-  // Follow writes to a stable yielded destination along each path to the
-  // backedge, including stores whose SSA result is discarded.
-  void ApplyBackedgeWrites(const StmtPtr& stmt, const VarPtr& target, YieldRegion& region,
-                           size_t& budget) const {
-    if (budget == 0) return;
-    --budget;
-    if (auto seq = As<SeqStmts>(stmt)) {
-      for (const auto& child : seq->stmts_) ApplyBackedgeWrites(child, target, region, budget);
-      return;
-    }
-    if (auto scope = As<RegScopeStmt>(stmt)) {
-      ApplyBackedgeWrites(scope->body_, target, region, budget);
-      return;
-    }
-    if (auto branch = As<IfStmt>(stmt)) {
-      if (auto condition = As<ConstBool>(branch->condition_)) {
-        ApplyBackedgeWrites((condition->value_ ? branch->then_body_ : branch->else_body_)->stmts_, target,
-                            region, budget);
-      } else {
-        auto left = region;
-        auto right = region;
-        ApplyBackedgeWrites(branch->then_body_->stmts_, target, left, budget);
-        ApplyBackedgeWrites(branch->else_body_->stmts_, target, right, budget);
-        region.prefix = CommonPrefix(left, right);
-        region.caller_managed = left.caller_managed && right.caller_managed;
-      }
-      return;
-    }
-    CallPtr call;
-    if (auto assigned = As<AssignStmt>(stmt)) call = As<Call>(assigned->value_);
-    if (auto eval = As<EvalStmt>(stmt)) call = As<Call>(eval->expr_);
-    if (IsOp(call, "reg.store") && roots_.StorageSource(call->args_[0]) == target) {
-      auto tile = As<TileType>(target->GetType());
-      if (TileByteOrigin(tile, /*logical=*/true) ==
-          TileByteOrigin(As<TileType>(call->args_[0]->GetType()), /*logical=*/true)) {
-        ApplyBackedgeStore(call, GetRegMemoryEffect(call), tile, region);
-      }
-    }
-  }
-
-  [[nodiscard]] YieldRegion ReadBackedgeStore(const CallPtr& call, const TileTypePtr& tile,
-                                              size_t& budget) const {
-    auto effect = GetRegMemoryEffect(call);
-    auto region = ReadBackedge(effect.target, budget);
-    ApplyBackedgeStore(call, effect, tile, region);
-    return region;
-  }
-
-  void ApplyBackedgeStore(const CallPtr& call, const RegMemoryEffect& effect, const TileTypePtr& tile,
-                          YieldRegion& region) const {
-    region.tile = tile;
-    auto origin = TileByteOrigin(tile, /*logical=*/true);
-    if (!effect.begin || !effect.end) {
-      region.caller_managed = true;
-      return;
-    }
-    if (!origin || GetKwargOr<int>(call->kwargs_, "block_stride", 1) != 1) return;
-    const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
-    if (bytes <= 0 || *effect.end > std::numeric_limits<int64_t>::max() / bytes) return;
-    if (!region.origin) region.origin = origin;
-    if (region.origin != origin) return;
-    auto active = As<RegType>(call->args_[2]->GetType())->GetShape();
-    if (effect.mask) {
-      active = 0;
-      auto mask = roots_.definitions.find(AsVarLike(effect.mask).get());
-      if (mask != roots_.definitions.end()) {
-        auto mask_call = As<Call>(mask->second);
-        if (IsOp(mask_call, "reg.full_mask")) {
-          active = As<RegType>(effect.mask->GetType())->GetShape();
-        } else if (IsOp(mask_call, "reg.active_mask")) {
-          if (auto count = As<ConstInt>(mask_call->args_[0])) active = count->value_;
-        }
-      }
-    }
-    const auto begin = *effect.begin * bytes;
-    if (begin >= *origin && begin - *origin <= region.prefix) {
-      const auto end = (std::min(*effect.end - *effect.begin, active) + *effect.begin) * bytes;
-      region.prefix = std::min(DenseTileBytes(tile), std::max(region.prefix, end - *origin));
-    }
-    return;
-  }
-
-  [[nodiscard]] YieldRegion ReadBackedge(const ExprPtr& value, size_t& budget) const {
-    if (!value || budget == 0) return {};
-    --budget;
-    if (auto field = ProjectedField(value)) return ReadBackedge(field, budget);
-    auto var = AsVarLike(value);
-    if (!var) return {};
-    if (SelectionRoot(value) || visited_values_.count(var.get())) return ReadRegion(value);
-    auto tile = As<TileType>(var->GetType());
-    auto branch = roots_.branch_inputs.find(var.get());
-    if (branch != roots_.branch_inputs.end()) {
-      auto left = ReadBackedge(branch->second.first, budget);
-      auto right = ReadBackedge(branch->second.second, budget);
-      YieldRegion result;
-      result.prefix = CommonPrefix(left, right);
-      result.caller_managed = left.caller_managed && right.caller_managed;
-      result.tile = tile;
-      result.origin = TileByteOrigin(tile, /*logical=*/true);
-      return result;
-    }
-    auto loop = roots_.loop_results.find(var.get());
-    if (loop != roots_.loop_results.end()) {
-      const auto& [carry, backedge, trips] = loop->second;
-      if (auto source = roots_.StorageSource(value); source != var) {
-        return ReadBackedge(source, budget);
-      }
-      if (trips == 0) return ReadBackedge(carry->initValue_, budget);
-      auto exit = ReadBackedge(backedge, budget);
-      if (!trips) {
-        auto seed = ReadBackedge(carry->initValue_, budget);
-        exit.prefix = CommonPrefix(seed, exit);
-        exit.caller_managed = seed.caller_managed && exit.caller_managed;
-      }
-      exit.root = nullptr;
-      exit.origin = TileByteOrigin(tile, /*logical=*/true);
-      exit.tile = tile;
-      return exit;
-    }
-    if (roots_.loop_carries.count(var.get())) return {};
-    auto assigned = roots_.definitions.find(var.get());
-    if (assigned == roots_.definitions.end()) return ReadRegion(value);
-    auto call = As<Call>(assigned->second);
-    if (tile && IsOp(call, "reg.store")) return ReadBackedgeStore(call, tile, budget);
-    if (AsVarLike(assigned->second)) return ReadBackedge(assigned->second, budget);
-    if (auto source = roots_.StorageSource(value); source != var) {
-      auto region = ReadBackedge(source, budget);
-      region.prefix = std::min(region.prefix, DenseTileBytes(tile));
-      region.tile = tile;
-      return region;
-    }
-    if (As<TupleGetItemExpr>(assigned->second)) return ReadBackedge(assigned->second, budget);
-    if (call && tile && op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
-      auto origin = TileByteOrigin(tile, /*logical=*/true);
-      auto source = ReadBackedge(op_predicates::GetBufferAliasSource(call), budget);
-      YieldRegion view;
-      view.tile = tile;
-      view.origin = origin;
-      view.caller_managed = source.caller_managed;
-      if (origin && source.origin && *origin >= *source.origin) {
-        const auto delta = *origin - *source.origin;
-        view.prefix = std::min(DenseTileBytes(tile), std::max(int64_t{0}, source.prefix - delta));
-        if (source.root) {
-          const auto available = std::max(int64_t{0}, DenseTileBytes(source.tile) - delta);
-          view.prefix =
-              std::max(view.prefix, std::min(available, InitializedPrefix(source.root, *origin, tile)));
-          view.root = source.root;
-        }
-      }
-      return view;
-    }
-    // A fresh data-producing result guarantees its own valid prefix. Never
-    // borrow intervals from the provisional MemRef of an unvisited value.
-    if (call && tile && !As<GlobalVar>(call->op_) && WritesTileResult(call)) {
-      YieldRegion result;
-      result.prefix = std::min(DenseTileBytes(tile), InitializedTilePrefix(tile));
-      result.caller_managed = HasDynamicExtents(tile);
-      result.origin = TileByteOrigin(tile, /*logical=*/true);
-      result.tile = tile;
-      return result;
-    }
-    return {};
   }
 
   [[nodiscard]] std::vector<YieldRegion> ReadYields(const IfStmtPtr& stmt,
@@ -1026,9 +523,8 @@ class InitializationChecker : public IRVisitor {
     if (!value) return {};
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
-    YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr),
-                       0,    IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile)),
-                       tile, {}};
+    YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr), 0,
+                       IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile))};
     if (!region.root || !region.origin) return region;
     region.prefix = InitializedPrefix(region.root, *region.origin, tile);
     return region;
@@ -1070,7 +566,6 @@ class InitializationChecker : public IRVisitor {
                    const std::vector<YieldRegion>& else_exits) {
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       const auto& result = stmt->return_vars_[i];
-      visited_values_.insert(result.get());
       auto tile = As<TileType>(result->GetType());
       if (!tile) continue;
       const auto& then_exit = then_exits[i];
