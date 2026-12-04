@@ -28,6 +28,7 @@ from ..utils import (
     _get_span_or_capture,
     _to_make_tuple,
 )
+from ._tile_memory import _fixpipe_epilogue_kwargs
 
 
 def get_block_idx(span: Span | None = None) -> Call:
@@ -103,7 +104,7 @@ def _resolve_tpop_type(
     return None
 
 
-def tpush_to_aiv(
+def tpush_to_aiv(  # noqa: PLR0913
     tile: Expr,
     *,
     split: int,
@@ -112,35 +113,42 @@ def tpush_to_aiv(
     dst: Expr | None = None,
     offset: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
     aiv_subblockid: int | None = None,
+    src_offset: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
+    pre_quant: float | Expr | None = None,
+    pre_relu: bool | Expr = False,
     st_phase: STPhase = STPhase.Unspecified,
     span: Span | None = None,
 ) -> Call:
     """Push tile data from AIC to AIV, via a FIFO or a caller-addressed UB mailbox.
 
-    Without dst, preserves the existing cross-core pipe protocol. On A5, a
-    hand-written untyped UP_DOWN push of a compact FP32 Acc uses half the valid
+    Without dst, matching A5 pipe initializers can set acc_push_epilogue. Scalar
+    and per-column modes read set_quant_scalar or set_quant_vector on the producer.
+    A hand-written untyped UP_DOWN push of a compact FP32 Acc uses half the valid
     rows as the partition stride when the columns are full and the valid row
     count is positive and even.
 
     Args:
         tile: Tile data to push.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
-            axes over an odd extent). Direct destinations support 1 for FP32 and
-            0 for single-lane BF16.
+            axes over an odd extent). Direct destinations support 0, 1 and 2.
         lane_stride: FIFO partition stride when a ragged boundary was balanced
             across the two AIV lanes, or to preserve an existing box partition.
         id: Optional frontend pipe id. Omit to use PTOAS default id 0.
-        dst: Optional explicit peer ND FP32 or BF16 Vec mailbox. On A5, selects direct
-            FIXPIPE instead of TPipe; the author manages addresses and events.
+        dst: Optional peer Vec mailbox (TMOV: ND/DN/NZ, TINSERT: ND/NZ, TEXTRACT: ND).
+            Selects direct A5 FIXPIPE with caller-managed addresses and events.
         offset: Local destination row and column of this fragment. Defaults
             to [0, 0] in direct mode; unsupported with FIFO.
-        aiv_subblockid: Compile-time Python int (0 or 1) for a whole-tile
-            direct BF16 write with split=0 and offset [0, 0].
-        st_phase: Unit-flag-aware direct FIXPIPE phase. Final requires a complete
-            destination at zero offset. FIFO mode does not accept Final.
+        aiv_subblockid: Compile-time Python int (0 or 1) selecting a single peer.
+        src_offset: Optional source origin of a single-lane Acc extraction.
+        pre_quant: FP32 coefficient, packed INT64/UINT64 control word or per-column Mem.Scaling tile.
+        pre_relu: Apply ReLU before conversion.
+        st_phase: Partial checks the final accumulator and Final clears its flag.
+            Both require the complete destination at zero offset.
         span: Optional source span.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
+    controls: list[Expr] = []
+    epilogue = _fixpipe_epilogue_kwargs("tpush_to_aiv", pre_quant, pre_relu, args=controls)
     if dst is not None:
         if id is not None or lane_stride is not None:
             raise ValueError("Direct tpush_to_aiv with dst cannot use FIFO id or lane_stride")
@@ -152,14 +160,21 @@ def tpush_to_aiv(
             if aiv_subblockid not in (0, 1):
                 raise ValueError("Direct tpush_to_aiv aiv_subblockid must be 0 or 1")
             direct_kwargs["aiv_subblockid"] = aiv_subblockid
+        args = [tile, dst, indices]
+        if src_offset is not None:
+            args.append(_to_make_tuple(src_offset, actual_span))
+        args.extend(controls)
+        direct_kwargs.update(epilogue)
         # The direct transfer has no FIFO credit/token ownership; give the
         # existing pipe-analysis passes an unambiguous internal operation.
         return _ir_core.create_op_call(
             "tile.tpush_to_aiv_direct",
-            [tile, dst, indices],
+            args,
             direct_kwargs,
             actual_span,
         )
+    if epilogue or controls or src_offset is not None:
+        raise ValueError("tpush_to_aiv pre_quant/pre_relu/src_offset require an explicit dst")
     if offset is not None or st_phase != STPhase.Unspecified:
         raise ValueError("tpush_to_aiv offset/st_phase require an explicit dst")
     if aiv_subblockid is not None:

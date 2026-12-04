@@ -13,7 +13,6 @@
 #define PYPTO_IR_ACC_PUSH_EPILOGUE_H_
 
 #include <map>
-#include <set>
 #include <string>
 
 #include "pypto/core/dtype.h"
@@ -23,6 +22,38 @@ namespace pypto::ir {
 /// Value-semantic pipe record with required layout, quant and relu fields.
 using AccPushEpilogue = std::map<std::string, std::string>;
 
+enum class AccPushControl { None, Scalar, Vector };
+
+struct AccPushQuantMode {
+  AccPushControl control;
+  DataType source;
+  DataType result;
+  bool accepts_unsigned_byte = false;
+};
+
+// PTOAS requires explicit si8/ui8 for scalar byte payloads and si8 for vector byte payloads.
+inline const std::map<std::string, AccPushQuantMode>& AccPushQuantModes() {
+  using Control = AccPushControl;
+  static const std::map<std::string, AccPushQuantMode> modes = {
+      {"no_convert", {Control::None, DataType::FP32, DataType::FP32}},
+      {"f32_f16", {Control::None, DataType::FP32, DataType::FP16}},
+      {"f32_bf16", {Control::None, DataType::FP32, DataType::BF16}},
+      {"req8_scalar", {Control::Scalar, DataType::INT32, DataType::INT8, true}},
+      {"req8_vec", {Control::Vector, DataType::INT32, DataType::INT8}},
+      {"deqf16_scalar", {Control::Scalar, DataType::INT32, DataType::FP16}},
+      {"deqf16_vec", {Control::Vector, DataType::INT32, DataType::FP16}},
+      {"qf322b8_pre_scalar", {Control::Scalar, DataType::FP32, DataType::INT8, true}},
+      {"qf322b8_pre_vec", {Control::Vector, DataType::FP32, DataType::INT8}},
+      {"qf322f16_pre_scalar", {Control::Scalar, DataType::FP32, DataType::FP16}},
+      {"qf322bf16_pre_scalar", {Control::Scalar, DataType::FP32, DataType::BF16}},
+      {"qs322bf16_pre_scalar", {Control::Scalar, DataType::INT32, DataType::BF16}},
+      {"qs322bf16_pre_vec", {Control::Vector, DataType::INT32, DataType::BF16}},
+      {"qf322hif8_pre_scalar", {Control::Scalar, DataType::FP32, DataType::HF8}},
+      {"qf322fp8_pre_scalar", {Control::Scalar, DataType::FP32, DataType::FP8E4M3FN}},
+  };
+  return modes;
+}
+
 inline std::string ValidateAccPushEpilogue(const AccPushEpilogue& e) {
   if (e.size() != 3 || !e.count("layout") || !e.count("quant") || !e.count("relu")) {
     return "acc_push_epilogue requires exactly layout, quant and relu fields";
@@ -30,10 +61,9 @@ inline std::string ValidateAccPushEpilogue(const AccPushEpilogue& e) {
   if (e.at("layout") != "nz2nd" && e.at("layout") != "nz2dn" && e.at("layout") != "nz2nz") {
     return "acc_push_epilogue.layout must be nz2nd, nz2dn or nz2nz";
   }
-  // Enable only modes with a complete PyPTO operand and result contract.
-  static const std::set<std::string> modes = {"no_convert",    "f32_f16",    "f32_bf16",
-                                              "deqf16_scalar", "deqf16_vec", "qf322f16_pre_scalar"};
-  if (!modes.count(e.at("quant"))) return "unsupported acc_push_epilogue.quant: " + e.at("quant");
+  if (!AccPushQuantModes().count(e.at("quant"))) {
+    return "unsupported acc_push_epilogue.quant: " + e.at("quant");
+  }
   if (e.at("relu") != "no_relu" && e.at("relu") != "normal_relu") {
     return "acc_push_epilogue.relu must be no_relu or normal_relu";
   }
@@ -41,15 +71,18 @@ inline std::string ValidateAccPushEpilogue(const AccPushEpilogue& e) {
 }
 
 inline bool IsScalarAccPushQuant(const std::string& quant) {
-  return quant == "deqf16_scalar" || quant == "qf322f16_pre_scalar";
+  return AccPushQuantModes().at(quant).control == AccPushControl::Scalar;
 }
-inline bool IsVectorAccPushQuant(const std::string& quant) { return quant == "deqf16_vec"; }
-inline DataType AccPushSourceDtype(const std::string& quant) {
-  return quant == "deqf16_scalar" || quant == "deqf16_vec" ? DataType::INT32 : DataType::FP32;
+inline bool IsVectorAccPushQuant(const std::string& quant) {
+  return AccPushQuantModes().at(quant).control == AccPushControl::Vector;
 }
+inline DataType AccPushSourceDtype(const std::string& quant) { return AccPushQuantModes().at(quant).source; }
 inline DataType AccPushResultDtype(const std::string& quant, DataType source) {
-  if (quant == "no_convert") return source;
-  return quant == "f32_bf16" ? DataType::BF16 : DataType::FP16;
+  return quant == "no_convert" ? source : AccPushQuantModes().at(quant).result;
+}
+inline bool AccPushAcceptsResult(const std::string& quant, DataType source, DataType result) {
+  return result == AccPushResultDtype(quant, source) ||
+         (result == DataType::UINT8 && AccPushQuantModes().at(quant).accepts_unsigned_byte);
 }
 
 }  // namespace pypto::ir

@@ -513,22 +513,22 @@ On a unit-flag-aware path, the final accumulator producer must be paired with
 `pl.store(..., st_phase=pl.STPhase.Final)`, or on A5
 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`. The final producer sets the unit flag
 and the final store checks and clears it; a plain store intentionally keeps the
-default `pl.STPhase.Unspecified` behavior. PyPTO does not expose PTO-ISA's
-check-only store phase because that phase requires an ordered multi-consumer
-lifecycle. Compilation verifies the supported final pairing in both directions:
+default `pl.STPhase.Unspecified` behavior. A check-only peer TMOV may
+precede the final write. Compilation verifies the producer and consumer pairing:
 bind the final producer's result and store that exact value in the same
 straight-line control-flow region. A missing or mismatched pair is rejected
 before code generation because it can otherwise stall device execution.
-Before its matching store clears the flag, a final result may only be
-forwarded through a plain SSA alias; no other operation may consume it. This
+Before its matching store clears the flag, a final result may be
+forwarded through a plain SSA alias or read by a check-only peer writeback. This
 also prevents a view or copy from hiding an unsafe accumulator reuse. A complete pair inside a branch or loop body is supported; carrying a
 pending final result across a branch, loop, or scope boundary is rejected.
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) preserves this contract:
 intermediate K blocks use `Partial`, and the last block alone uses `Final`.
 Explicit phases do not remove other automatically inserted synchronization.
 
-On A5, `pl.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col])` directly writes a full FP32 Acc into manually addressed ND UB; each AIV receives half the rows. `TINSERT` preserves the destination pitch, and the caller guarantees valid local offsets.
-A Final producer requires `st_phase=pl.STPhase.Final`, a complete [M/2, N] destination and zero offset; `TMOV` checks and clears the unit flag. No TPipe slots or extra synchronization are introduced.
+A5 direct `pl.tpush_to_aiv(acc, split=..., dst=mailbox)` uses the same physical Vec layout, dtype, address and extent on both peers. A whole TMOV supports ND, DN or NZ. TINSERT at a destination `offset` supports ND or NZ. TEXTRACT at a `src_offset` fills an ND mailbox. Split 0 selects one AIV; unscaled FP32 can write FP32, FP16 or BF16, and optional scalar or per-column controls select the supported FIXPIPE conversions. INT32 can write INT32 without scaling on TMOV and TINSERT; its NZ mailbox requires 1024-byte panels. Split 1 or 2 divides an unconverted source evenly along rows or columns into ND or 1024-byte NZ mailboxes with ReLU disabled. A dual TEXTRACT transfers its entire source valid region and requires zero source offset.
+
+For a complete transfer at zero destination offset, peer `st_phase=pl.STPhase.Partial` checks the final producer and leaves its unit flag live. A subsequent `st_phase=pl.STPhase.Final` transfer of the same SSA value checks and clears the flag.
 After waiting for the peer, AIV code calls `pl.tile.mark_remote_written(view)` before reading its contiguous received view in a register scope. This annotation records only the valid region as initialized, not the backing allocation, and emits no instruction. The author owns address agreement and event handshakes.
 
 Storage checks follow registered in-place operations and views, including
@@ -727,7 +727,7 @@ Use `pl.system.sync_set(event_id, pipe=..., ffts_mode=...)` and `pl.system.sync_
 | Operation | Args | Description | Kwargs |
 | --------- | ---- | ----------- | ------ |
 | `tile.tpush_to_aiv` | 1 (tile) | Push tile from Cube to Vector | `split`, optional `id` |
-| `tile.tpush_to_aiv_direct` (internal) | 3 (Acc, dst, offset) | Direct write into peer UB. Split 1 sends FP32 row halves with optional fragment offsets. For split 0, see [explicit AIV lane](../../api/system.md#explicit-aiv-lane). | `split`, `st_phase`, optional `aiv_subblockid` |
+| `tile.tpush_to_aiv_direct` (internal) | 3–5 (Acc, dst, offset, optional src_offset / scale) | Direct write into peer UB. Split 1 sends FP32 row halves with optional fragment offsets. For split 0, see [explicit AIV lane](../../api/system.md#explicit-aiv-lane). | `split`, `st_phase`, optional `aiv_subblockid`; FIXPIPE `pre_quant`, `pre_relu` |
 | `tile.tpush_to_aic` | 1 (tile) | Push tile from Vector to Cube | `split`, optional `id` |
 | `tile.tpop_from_aic` | 0 | Pop tile from Cube pipe (→ TileType) | `split`, optional `id` |
 | `tile.tpop_from_aiv` | 0 | Pop tile from Vector pipe (→ TileType) | `split`, optional `id` |

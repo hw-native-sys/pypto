@@ -975,7 +975,7 @@ class SliceStorageAnalysis : public IRVisitor {
     return it == uses_.end() ? nullptr : &it->second;
   }
 
-  const std::vector<CallPtr>& DirectBf16Writebacks() const { return direct_bf16_writebacks_; }
+  const std::vector<CallPtr>& PeerWritebacks() const { return peer_writebacks_; }
 
   const std::vector<const Var*>* FindAliasSources(const Var* var) const {
     const auto it = alias_sources_.find(var);
@@ -1076,8 +1076,8 @@ class SliceStorageAnalysis : public IRVisitor {
         MarkWritten(call->args_[i]);
       }
     }
-    if (IsOp(call, "tile.tpush_to_aiv_direct") && call->GetKwarg<int>("split", 0) == 0) {
-      direct_bf16_writebacks_.push_back(call);
+    if (IsOp(call, "tile.tpush_to_aiv_direct")) {
+      peer_writebacks_.push_back(call);
     }
     if (result && !call->args_.empty() && op_predicates::OutputInheritsSourceBuffer(call->op_->name_)) {
       const size_t source_index = writeback.value_or(0);
@@ -1145,7 +1145,7 @@ class SliceStorageAnalysis : public IRVisitor {
 
   std::unordered_map<const Var*, Uses> uses_;
   std::unordered_map<const Var*, std::vector<const Var*>> alias_sources_;
-  std::vector<CallPtr> direct_bf16_writebacks_;
+  std::vector<CallPtr> peer_writebacks_;
   std::unordered_map<const Var*, const Var*> parent_;
   std::vector<const Var*> written_;
   std::unordered_set<const Var*> written_roots_;
@@ -1390,10 +1390,10 @@ class CanonicalizeMutator : public IRMutator {
 
   /// FixPipe writes to caller-owned storage. Check the original slice and any
   /// aliases that can feed it before planning extracts or rewriting yields.
-  void CheckDirectBf16WritebackDestinations(const SliceStorageAnalysis& storage,
-                                            const std::unordered_map<const Var*, SliceInfo>& windows) const {
+  void CheckPeerWritebackDestinations(const SliceStorageAnalysis& storage,
+                                      const std::unordered_map<const Var*, SliceInfo>& windows) const {
     std::unordered_set<const Var*> visited;
-    for (const auto& call : storage.DirectBf16Writebacks()) {
+    for (const auto& call : storage.PeerWritebacks()) {
       const auto dst = AsVarLike(call->args_[1]);
       if (!dst) continue;
       std::vector<const Var*> pending{dst.get()};
@@ -1404,7 +1404,7 @@ class CanonicalizeMutator : public IRMutator {
         const auto window = windows.find(var);
         if (window != windows.end()) {
           CHECK_SPAN(!NeedsAlignedVecMaterialization(window->second), call->span_)
-              << "Direct BF16 tpush_to_aiv requires a statically 32-byte aligned mailbox slice";
+              << "Single-lane tpush_to_aiv requires a statically 32-byte aligned mailbox slice";
         }
         if (const auto* sources = storage.FindAliasSources(var)) {
           pending.insert(pending.end(), sources->begin(), sources->end());
@@ -2152,7 +2152,7 @@ Pass CanonicalizeTileSlice() {
       SliceStorageAnalysis storage;
       storage.VisitStmt(new_body);
       CanonicalizeMutator mutator(*collector, storage);
-      mutator.CheckDirectBf16WritebackDestinations(storage, collector->windows);
+      mutator.CheckPeerWritebackDestinations(storage, collector->windows);
       mutator.PlanDefinitionSiteExtracts(collector->slice_order, storage);
       new_body = mutator.VisitStmt(new_body);
       new_body = DropDeadViews(new_body, *collector);

@@ -34,6 +34,9 @@ namespace backend {
 Backend910::Backend910() : Backend(Create910SoC()) {
   RegisterExtension(&GetAscend910TargetSpec());
   RegisterExtension(&GetAscend910CastSpec());
+  static const MatWritebackSupport mat_writeback{/*unboxed_layout=*/false, /*plain_tmov_cast=*/false,
+                                                 /*same_dtype_relu=*/false};
+  RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend910L0Spec());
   RegisterExtension(&GetAscend910CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());

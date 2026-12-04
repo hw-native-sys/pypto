@@ -94,7 +94,7 @@ class TileOps2DVerifier : public IRVisitor {
     // (pto_ops_datamove.cpp), so a leftover ND offset is a silent misplacement
     // rather than a hard failure — and the TileType scan below cannot see it,
     // because the offset is a TupleType.
-    if (IsOp(call, "tile.assemble") && call->args_.size() == 3) {
+    if (IsOp(call, "tile.assemble") && call->args_.size() >= 3) {
       auto offset_tuple = As<MakeTuple>(call->args_[2]);
       if (!offset_tuple) {
         // A non-literal offset (e.g. a bare Var in hand-built or re-parsed IR)

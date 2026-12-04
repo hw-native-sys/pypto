@@ -47,6 +47,22 @@ odd split 3/4 限制。
 `[0, 0]`，行跨度按 32 字节对齐。若 mailbox 是切片，编译器还必须能证明
 其起始地址按 32 字节对齐。调用方负责匹配对端 UB 地址，并显式
 同步生产与消费。
+
+A5 上的单 lane FIXPIPE 写回可用 `pre_relu=True` 在转换前执行 ReLU。
+`pre_quant` 接受 Python 系数、FP32 标量、INT64/UINT64 原始控制字，或 `pl.Mem.Scaling` 中的 `[1, N]` INT64/UINT64
+打包参数 tile。目标 mailbox 的 dtype 决定转换类型。FP32 和 INT32 累加器均可输出
+INT8、UINT8、FP16 和 BF16。FP32 还可输出 FP8E4M3FN，整块写回和目标窗口写回也支持
+HF8。单独启用 ReLU 时，FP32 可输出 FP32、FP16 或 BF16，整块或目标窗口写回还支持 INT32 到 INT32。原始控制字的低 32 位保存 FP32 系数，输出有符号 INT8 时设置第 46 位。
+打包参数按源列索引，每列一个 64 位字，使用 PyPTO 内存规划器。
+
+| 传输 | 参数 | 窗口约束 |
+| ---- | ---- | -------- |
+| 整块写回 | `dst=mailbox` | 源和目标形状相同。Final 累加器可用 `st_phase=pl.STPhase.Final`。 |
+| 源窗口提取 | `dst=mailbox, src_offset=[row, col]` | 从源起点提取与 mailbox 相同形状的窗口。列偏移须为 16 的倍数，打包参数从第 `col` 个字开始读取。 |
+| 目标窗口写入 | `dst=mailbox, offset=[row, col]` | 按 mailbox 的行距将 Acc 写入该位置，目标字节偏移须 32 字节对齐。 |
+
+源和 mailbox 均须完全有效。调用方须保证运行时偏移合法。TINSERT 和 TEXTRACT 使用 16 位无符号坐标，动态偏移的上界须能从窗口尺寸或偏移表达式证明不超过 65,535。使用动态源列时，打包参数须覆盖整个 Acc 宽度。生产端在 FIX 完成写回后通知各目标 lane，消费端须等到同步后读取 mailbox。
+
 该矩阵描述编译器契约；设备执行需要分别验证每个架构。
 
 | 路径 | A3 | A5 |

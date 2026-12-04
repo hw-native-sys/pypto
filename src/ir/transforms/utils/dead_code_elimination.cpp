@@ -109,8 +109,11 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) value = assign->value_;
   if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) value = eval->expr_;
   if (value && As<Submit>(value)) return true;
+  const auto call = As<Call>(value);
+  // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
+  if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
   // Destination-passing MX loads update the underlying tile even if the alias is unused.
-  if (op_predicates::IsMxScaleGather(As<Call>(value))) return true;
+  if (op_predicates::IsMxScaleGather(call)) return true;
   const auto name = GetStmtOpName(stmt);
   const auto& registry = OpRegistry::GetInstance();
   if (registry.IsRegistered(name)) {

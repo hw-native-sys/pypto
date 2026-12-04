@@ -32,6 +32,25 @@ def _epilogue(layout="nz2nd", quant="no_convert", relu="no_relu"):
     return {"layout": layout, "quant": quant, "relu": relu}
 
 
+QUANT_DTYPES = {
+    "no_convert": (pl.BF16, pl.FP32),
+    "f32_f16": (pl.BF16, pl.FP16),
+    "f32_bf16": (pl.BF16, pl.BF16),
+    "req8_scalar": (pl.INT8, pl.INT8),
+    "req8_vec": (pl.INT8, pl.INT8),
+    "deqf16_scalar": (pl.INT8, pl.FP16),
+    "deqf16_vec": (pl.INT8, pl.FP16),
+    "qf322b8_pre_scalar": (pl.BF16, pl.INT8),
+    "qf322b8_pre_vec": (pl.BF16, pl.INT8),
+    "qf322f16_pre_scalar": (pl.BF16, pl.FP16),
+    "qf322bf16_pre_scalar": (pl.BF16, pl.BF16),
+    "qs322bf16_pre_scalar": (pl.INT8, pl.BF16),
+    "qs322bf16_pre_vec": (pl.INT8, pl.BF16),
+    "qf322hif8_pre_scalar": (pl.BF16, pl.HF8),
+    "qf322fp8_pre_scalar": (pl.BF16, pl.FP8E4M3FN),
+}
+
+
 def _program(
     quant="no_convert",
     relu="no_relu",
@@ -46,15 +65,13 @@ def _program(
 ):
     epilogue = _epilogue(layout=layout, quant=quant, relu=relu)
     peer_epilogue = _epilogue(layout=layout, quant=peer_quant or quant, relu=relu)
-    input_dtype = input_dtype_override or (pl.INT8 if quant.startswith("deq") else pl.BF16)
+    input_dtype = input_dtype_override or QUANT_DTYPES[quant][0]
     setter = (
         "pl.set_quant_scalar(scalar_config.scale"
         if quant == "qf322f16_pre_scalar"
         else "pl.system.set_quant_scalar(scale=0.5"
     )
-    output_dtype = consumer_dtype or (
-        pl.FP32 if quant == "no_convert" else (pl.BF16 if quant == "f32_bf16" else pl.FP16)
-    )
+    output_dtype = consumer_dtype or QUANT_DTYPES[quant][1]
 
     src = "BF16" if input_dtype == pl.BF16 else str(input_dtype).upper()
     dst = "BF16" if output_dtype == pl.BF16 else str(output_dtype).upper()
@@ -75,13 +92,13 @@ class Program:
         lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         rhs = pl.load(b, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
         acc = pl.matmul(lhs, pl.tile.transpose_view(rhs))
-        if {state and quant == "deqf16_vec"}:
+        if {state and quant.endswith("_vec")}:
             packed: pl.Tile[[1, 32], pl.UINT64, pl.Mem.Mat,
                             pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
                             ] = pl.load(control_words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
             controls = pl.tile.move(packed, target_memory=pl.Mem.Scaling)
             pl.system.set_quant_vector(controls, id={state_id})
-        if {state and quant in ("deqf16_scalar", "qf322f16_pre_scalar")}:
+        if {state and quant.endswith("_scalar")}:
             {setter}, id={state_id})
         pl.tpush_to_aiv(acc, split={split})
 
@@ -159,9 +176,7 @@ def _assemble(mlir, tmp_path, expected_error=None):
     return output.read_text()
 
 
-@pytest.mark.parametrize(
-    "quant", ["no_convert", "f32_f16", "f32_bf16", "deqf16_scalar", "deqf16_vec", "qf322f16_pre_scalar"]
-)
+@pytest.mark.parametrize("quant", QUANT_DTYPES)
 @pytest.mark.parametrize("relu", ["no_relu", "normal_relu"])
 @pytest.mark.ptoas_compile
 def test_explicit_fixpipe_compiles(quant, relu, tmp_path):
@@ -177,9 +192,48 @@ def test_explicit_fixpipe_compiles(quant, relu, tmp_path):
         assert "TileType::Scaling, uint64_t" in cpp
 
 
+@pytest.mark.parametrize("quant", ["req8_scalar", "req8_vec", "qf322b8_pre_scalar", "qf322b8_pre_vec"])
+@pytest.mark.ptoas_compile
+def test_signed_fifo_pop_can_narrow_full_extent(quant, tmp_path):
+    source = ir.python_print(_program(quant))
+    store = "        pl.tile.store(tile, [0, 0], out)"
+    assert source.count(store) == 1
+    narrow = (
+        "        rows = pl.cast(pl.read(control_words, [0, 0]), pl.INDEX)\n"
+        "        window = pl.tile.set_validshape(tile, rows, 16)\n"
+        "        pl.tile.store(window, [0, 0], out)"
+    )
+    _, mlir = _generate(pl.parse_program(source.replace(store, narrow)))
+    _assemble(mlir, tmp_path)
+
+
+@pytest.mark.parametrize("quant", ["req8_scalar", "qf322b8_pre_scalar"])
+@pytest.mark.ptoas_compile
+def test_scalar_byte_payload_accepts_uint8(quant, tmp_path):
+    _, mlir = _generate(_program(quant, consumer_dtype=pl.UINT8))
+    cpp = _assemble(mlir, tmp_path)
+    assert "SET_QUANT_SCALAR<uint8_t>" in cpp
+
+
+def test_scalar_byte_payload_requires_one_signedness_per_pipe():
+    src = ir.python_print(_program("req8_scalar"))
+    lines = src.splitlines()
+    push = next(line for line in lines if ".tpush_to_aiv(" in line)
+    pop = next(line for line in lines if ".tpop_from_aic(" in line)
+    free = next(line for line in lines if ".tfree_to_aic(" in line)
+    unsigned_pop = pop.replace("tile:", "unsigned_tile:").replace("pl.INT8", "pl.UINT8")
+    src = src.replace(push, f"{push}\n{push}").replace(
+        free, "\n".join((free, unsigned_pop, free.replace("(tile,", "(unsigned_tile,")))
+    )
+    with pytest.raises(Error, match="producer/consumer shape or converted dtype mismatch"):
+        _verify_expanded(passes.simplify()(pl.parse_program(src)))
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
+        ({"quant": "req8_vec", "consumer_dtype": pl.UINT8}, "consumer.*dtype"),
+        ({"quant": "qf322b8_pre_vec", "consumer_dtype": pl.UINT8}, "consumer.*dtype"),
         ({"quant": "deqf16_scalar", "state": False}, "preceding set_quant"),
         ({"quant": "deqf16_vec", "state": False}, "preceding set_quant"),
         ({"quant": "deqf16_scalar", "state_id": 1}, "dominating initialize_pipe"),
@@ -205,6 +259,30 @@ def test_invalid_fixpipe_contract(kwargs, message):
         _generate(
             _PipeBufferAliases(4, 4, offset=offset).visit_program(program) if offset is not None else program
         )
+
+
+@pytest.mark.parametrize("quant", ["deqf16_scalar", "deqf16_vec", "req8_scalar", "req8_vec"])
+def test_direct_peer_write_invalidates_fifo_quant_state(quant):
+    source = ir.python_print(_program(quant=quant))
+    push = next(line for line in source.splitlines() if ".tpush_to_aiv(" in line)
+    acc = push.split(".tpush_to_aiv(", 1)[1].split(",", 1)[0]
+    control = (
+        "0.25"
+        if quant.endswith("_scalar")
+        else next(
+            line.split(".set_quant_vector(", 1)[1].split(",", 1)[0].split(")", 1)[0]
+            for line in source.splitlines()
+            if ".set_quant_vector(" in line
+        )
+    )
+    source = source.replace(
+        push,
+        f"        mailbox = pl.tile.create([32, 16], pl.FP16, target_memory=pl.Mem.Vec)\n"
+        f"        pl.tpush_to_aiv({acc}, split=0, dst=mailbox, aiv_subblockid=0, pre_quant={control})\n"
+        + push,
+    )
+    with pytest.raises(Error, match="preceding set_quant"):
+        _verify_expanded(passes.simplify()(pl.parse_program(source)))
 
 
 @pytest.mark.parametrize("bare_pop", [False, True])

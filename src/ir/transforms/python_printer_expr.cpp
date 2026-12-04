@@ -981,8 +981,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       constexpr const char* kWindowKeywords[] = {"offsets", "steps", "valid_shape"};
       stream_ << kWindowKeywords[i - 2] << "=";
     }
-    if (direct_tpush && i >= 1) {
-      constexpr const char* kDirectPushKeywords[] = {"dst", "offset"};
+    if (direct_tpush && i >= 1 && !(has_fixpipe_operand && i + 1 == op->args_.size())) {
+      constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};
       stream_ << kDirectPushKeywords[i - 1] << "=";
     }
 

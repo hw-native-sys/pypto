@@ -923,9 +923,15 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
           }
           return result;
         };
+        const auto& quant = e.at("quant");
+        const auto first_pop = As<TileType>(pops->second.front()->GetType());
         for (const auto& push : pushes->second) {
           auto src = push->args_.empty() ? nullptr : As<TileType>(push->args_[0]->GetType());
-          if (src) source_signatures.insert(signature(src, AccPushResultDtype(e.at("quant"), src->dtype_)));
+          if (!src) continue;
+          const auto result = first_pop && AccPushAcceptsResult(quant, src->dtype_, first_pop->dtype_)
+                                  ? first_pop->dtype_
+                                  : AccPushResultDtype(quant, src->dtype_);
+          source_signatures.insert(signature(src, result));
         }
         if (source_signatures.size() > 1) {
           error(init,
@@ -969,7 +975,8 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
           continue;
         }
         if (GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
-            ((IsOp(call, "tile.store") || IsOp(call, "tile.assemble") || IsOp(call, "tile.extract")) &&
+            ((IsOp(call, "tile.store") || IsOp(call, "tile.move") || IsOp(call, "tile.assemble") ||
+              IsOp(call, "tile.extract") || IsOp(call, "tile.tpush_to_aiv_direct")) &&
              call->HasKwarg("pre_quant"))) {
           quant_id.reset();
         }
@@ -1087,7 +1094,7 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
                view.fractal != tile_view_semantics::GetImplicitFractal(MemorySpace::Vec))) {
             error(call, "Fixpipe consumer layout does not match acc_push_epilogue.layout");
           }
-          if (quant != "no_convert" && tile->dtype_ != AccPushResultDtype(quant, DataType::FP32)) {
+          if (quant != "no_convert" && !AccPushAcceptsResult(quant, DataType::FP32, tile->dtype_)) {
             error(call, "Fixpipe consumer dtype does not match quant mode");
           }
         }

@@ -70,7 +70,7 @@ class PreconditionAnalysis : public IRVisitor {
   /// target's own ND coordinate space, and expressible as a single 2D insert only
   /// when the written region collapses to one contiguous row band.
   static void CheckNdAssemble(const CallPtr& call) {
-    if (call->args_.size() != 3) return;
+    if (call->args_.size() < 3) return;
     auto target_type = As<TileType>(call->args_[0]->GetType());
     if (!IsNdTile(target_type)) return;
 

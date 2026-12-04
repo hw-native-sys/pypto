@@ -105,7 +105,7 @@ def test_targets_disagree_on_some_edges():
     assert "Acc->Vec" in a5
     assert "Acc->Vec" not in a2a3
     assert "Mat->Scaling" in a5
-    assert "Mat->Scaling" not in a2a3
+    assert "Mat->Scaling" in a2a3
 
 
 if __name__ == "__main__":

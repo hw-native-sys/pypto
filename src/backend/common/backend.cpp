@@ -594,9 +594,14 @@ std::optional<ir::PipeType> InferCommonPtoPipe(const Backend& backend, const ir:
 
   if (const auto scale = ir::GetFixpipeScaleOperand(call)) {
     // Scaling supplies control words; only the accumulator is transferred.
-    const auto destination = ir::IsOp(call, "tile.store") ? ir::MemorySpace::DDR : ir::MemorySpace::Mat;
-    if (result_space != destination ||
-        GetTypeMemorySpace(call->args_[0]->GetType()) != ir::MemorySpace::Acc ||
+    const bool peer = ir::IsOp(call, "tile.tpush_to_aiv_direct");
+    const auto destination =
+        peer ? ir::MemorySpace::Vec
+             : (ir::IsOp(call, "tile.store") ? ir::MemorySpace::DDR : ir::MemorySpace::Mat);
+    const auto actual_destination = peer ? GetTypeMemorySpace(call->args_[1]->GetType()) : result_space;
+    const size_t acc_index = ir::IsOp(call, "tile.assemble") ? 1 : 0;
+    if (actual_destination != destination ||
+        GetTypeMemorySpace(call->args_[acc_index]->GetType()) != ir::MemorySpace::Acc ||
         GetTypeMemorySpace(scale->GetType()) != ir::MemorySpace::Scaling ||
         !HasDirectMemoryRoute(backend, ir::MemorySpace::Mat, ir::MemorySpace::Scaling)) {
       return std::nullopt;

@@ -49,6 +49,30 @@ a same-shaped contiguous BF16 Vec mailbox at offset `[0, 0]`. The row pitch
 must be 32-byte aligned. For a mailbox slice, the compiler must also be able
 to prove 32-byte alignment of its base address. The caller supplies the peer
 UB address and orders the producer and consumer with explicit synchronization.
+
+For an A5 single-lane FIXPIPE epilogue, pass `pre_relu=True` to apply ReLU
+before conversion. Pass `pre_quant` as a Python coefficient, an FP32 scalar,
+a raw INT64/UINT64 scalar control word, or a packed `[1, N]` INT64/UINT64
+tile in `pl.Mem.Scaling`. The mailbox dtype selects the conversion. FP32 and INT32 accumulators support INT8, UINT8, FP16 and BF16.
+FP32 also supports FP8E4M3FN and, for whole-tile and destination-window writes,
+HF8. ReLU alone supports FP32 to FP32/FP16/BF16 and INT32 to INT32
+for whole-tile and destination-window writes. The low 32 bits of a raw word
+carry the FP32 coefficient. Set bit 46 for signed INT8 output. A packed table
+uses one word per source column and the PyPTO planner.
+
+| Transfer | Arguments | Geometry |
+| -------- | --------- | -------- |
+| Whole Acc to mailbox | `dst=mailbox` | Same tile shape. Supports `st_phase=pl.STPhase.Final` with a matching Final accumulator. |
+| Source window to mailbox | `dst=mailbox, src_offset=[row, col]` | Reads the full mailbox shape starting at the source origin. The column is a multiple of 16. Packed scales start at word `col`. |
+| Acc to destination window | `dst=mailbox, offset=[row, col]` | Inserts the Acc at this position with the mailbox row pitch. The destination byte offset must be 32-byte aligned. |
+
+The source and mailbox must be fully valid. Window offsets are in bounds at
+runtime. TINSERT and TEXTRACT accept 16-bit unsigned offsets. For a dynamic
+offset, the tile geometry or the expression must bound it to 65,535.
+A dynamic source column requires enough scale words for the entire
+Acc width. The caller signals each destination lane after the writes on FIX
+and waits on the consumer before using the mailbox.
+
 The matrix describes compiler contracts; device execution needs separate
 validation for each architecture.
 

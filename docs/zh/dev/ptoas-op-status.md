@@ -246,13 +246,13 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 源仍在 GM 时，通过 `pl.gather(src, index=idx)` 提供 tensor 层扁平元素 Vec 接口；tile 层保留规范 Vec/Mat overload 及 row/elem coalesce；扩展后的 Vec/Mat 矩阵待验证 |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ❌ | ❌ | ✅ | — | 由 `tile.assemble` / auto matmul lowering 发射 |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` 和自动 matmul lowering 均可生成 TINSERT。A2/A3 与 A5 的 Acc 到 Mat 写入窗口支持数值 scale、运行时 FP32 乘数和 INT64/UINT64 控制字。 |
 | pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | 含 A5 显式连续 L0 目标的 `tile.extract_into`（CPU codegen/BiSheng 验证） |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | 发射 `pto.tfillpad`；PTOAS 内存规划通过 `pto.treshape` 别名保留目标 pad 和完整有效范围；由本地分配支撑的结果保留运行时有效范围更新能力 |
-| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 上 `tile.extract(..., dtype=..., pre_quant=scale_tile)` 接收打包的逐列系数，经 `pto.textract` 的 FP 操作数生成 TEXTRACT_FP。 |
-| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING：缺完整前端/codegen/ST 链路 |
+| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 和 A5 上 `tile.extract(..., dtype=..., pre_quant=scale_tile)` 接收打包的逐列系数，经 `pto.textract` 的 FP 操作数生成 TEXTRACT_FP。 |
+| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | 在 A2/A3 和 A5 上，`tile.assemble(..., pre_quant=controls)` 将 `Mem.Scaling` 中的打包逐列参数传给 `pto.tinsert` 的 `fp` 操作数。真机 ST 验证 ReLU、非零行偏移和有效窗口外的数据保留。 |
 | **排序（2）** |  |  |  |  |  |  |  |  |
 | pto.tsort32 | TSORT32 | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tmrgsort | TMRGSORT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -265,7 +265,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.tsetval | .SetValue | tile | ✅ | ✅ | ❌ | ✅ | — | 由 `tile.write` 发射 |
 | **MX 量化（6）** |  |  |  |  |  |  |  |  |
 | pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen；Mat→scale `tmov` 按源序发射，PTOAS `PTOA5NormalizeTMovPass` 重排为 bind-before-fill；见 [operators MX 约束](ir/05-operators.md#mx--ascend950ptoas-约束) |
-| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.move(..., pre_quant=scale, dtype=...)` 使用打包的按列量化参数。硬件 ST 覆盖 INT32 到 FP16。 |
+| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 和 A5 均支持逐列控制字及 Partial/Final 写回阶段。A5 还可输出 ND、DN Mat。 |
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` 支持对称 INT8 和非对称 UINT8，每行使用一个 FP32 缩放系数。 |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 独立量化前端+codegen+真机 ST（`group_axis` A/B）：MXFP8 支持 FP16/BF16/FP32 源，MXFP4_E2M1 支持 FP16/BF16 源；`pl.tile.quant_mx_raw` 另外覆盖原始 TQUANT 形式 |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` 使用打包的按列量化参数。硬件 ST 覆盖 INT32 到 FP16。 |
@@ -289,7 +289,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | 由 pipe 生命周期集成覆盖 |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogue 支持标量与按列控制字，并校验对应的传输类型。详见[量化模式表](passes/26-expand_mixed_kernel.md#c2v-fixpipe-契约)。 |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

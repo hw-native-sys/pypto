@@ -246,6 +246,10 @@ VarPtr TryFoldNdAssembleOffset(const CallPtr& call, const AssignStmtPtr& assign,
           span),
   };
 
+  for (size_t i = 3; i < call->args_.size(); ++i) {
+    new_args.push_back(Substitute(call->args_[i], ctx.var_map));
+  }
+
   auto deduced = op_registry.Create("tile.assemble", new_args, call->kwargs_, span);
   CallPtr new_call = std::make_shared<Call>(
       deduced->op_, deduced->args_, deduced->kwargs_, deduced->attrs_,

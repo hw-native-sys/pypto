@@ -126,12 +126,14 @@ class Ascend910Handler : public BackendHandler {
     return SupportsAscendAccToGmDtype(dtype);
   }
 
-  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return SupportsAscendMatPreQuant(src, dst);
-    if (dest == FixpipeDest::kExtractMat) {
-      return SupportsAscendExtractPreQuant(AscendPtoTarget::kA2A3, src, dst);
+  // A2/A3 TMOV, TINSERT and TEXTRACT accept signed INT8 for FP32 Acc. TSTORE also
+  // accepts UINT8. INT32-to-INT16 Mat writeback uses raw scalar or channel shift words.
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst, FixpipeDest dest,
+                                             bool packed_control) const override {
+    if (dest != FixpipeDest::kGm && packed_control && src == DataType::INT32 && dst == DataType::INT16) {
+      return true;
     }
+    if (dest != FixpipeDest::kGm && src == DataType::FP32) return dst == DataType::INT8;
     return SupportsAscendGmPreQuant(AscendPtoTarget::kA2A3, src, dst);
   }
 

@@ -621,9 +621,10 @@ bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
 }
 
 ExprPtr GetFixpipeScaleOperand(const CallPtr& call) {
-  if (call && ((call->args_.size() == 4 && IsOp(call, "tile.store")) ||
+  if (call && ((call->args_.size() == 4 && (IsOp(call, "tile.store") || IsOp(call, "tile.assemble"))) ||
                (call->args_.size() == 5 && IsOp(call, "tile.extract")) ||
-               (call->args_.size() == 2 && IsOp(call, "tile.move")))) {
+               (call->args_.size() == 2 && IsOp(call, "tile.move")) ||
+               (call->args_.size() >= 4 && IsOp(call, "tile.tpush_to_aiv_direct")))) {
     const auto& operand = call->args_.back();
     if (operand && As<TileType>(operand->GetType())) return operand;
   }
@@ -639,6 +640,13 @@ ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
   if (!has_operand) return nullptr;
   const auto& operand = call->args_.back();
   return operand && As<ScalarType>(operand->GetType()) ? operand : nullptr;
+}
+
+bool HasPackedFixpipeControl(const CallPtr& call) {
+  if (GetFixpipeScaleOperand(call)) return true;
+  const auto word = GetFixpipeScalarOperand(call);
+  const auto type = word ? As<ScalarType>(word->GetType()) : nullptr;
+  return type && (type->dtype_ == DataType::INT64 || type->dtype_ == DataType::UINT64);
 }
 
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant) {

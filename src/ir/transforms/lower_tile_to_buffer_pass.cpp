@@ -1273,9 +1273,10 @@ class TileToBufferMutator : public IRMutator {
                        call->span_);
     }
     if (IsOp(call, "tile.assemble")) {
-      INTERNAL_CHECK_SPAN(result && call->args_.size() == 3, call->span_)
+      INTERNAL_CHECK_SPAN(result && (call->args_.size() == 3 || call->args_.size() == 4), call->span_)
           << "Internal error: tile.assemble requires a target, a source, offsets and a result";
-      CHECK_SPAN(!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
+      CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
+                     !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
                      !GetKwargOr<bool>(call->kwargs_, "pre_relu", false),
                  call->span_)
           << "LowerTileToBuffer: fix-pipe pre_quant/pre_relu assembles require a Buffer transfer recipe";
@@ -1513,6 +1514,8 @@ class TileToBufferMutator : public IRMutator {
                                       std::vector<VarPtr>{}, call->span_);
     }
     if (IsOp(call, "tile.move")) {
+      CHECK_SPAN(!call->HasKwarg("pre_quant") && !GetFixpipeScalarOperand(call), call->span_)
+          << "LowerTileToBuffer: scalar FIXPIPE moves require a Buffer transfer recipe";
       INTERNAL_CHECK_SPAN(result && !call->args_.empty(), call->span_)
           << "Internal error: tile.move requires a source and a result";
       auto source = Handle(call->args_[0]);

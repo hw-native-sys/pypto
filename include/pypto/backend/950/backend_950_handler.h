@@ -131,12 +131,25 @@ class Ascend950Handler : public BackendHandler {
     return SupportsAscendAccToGmDtype(dtype);
   }
 
-  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return SupportsAscendMatPreQuant(src, dst);
-    if (dest == FixpipeDest::kExtractMat) {
-      return SupportsAscendExtractPreQuant(AscendPtoTarget::kA5, src, dst);
+  // A5 scale-bearing fix-pipe writeback, transcribed from pto-isa
+  // `include/pto/npu/a5/common.hpp` `GetScalarPreQuantMode`:
+  //   f32 -> i8/u8 (QF322B8_PRE), hf8 (QF322HIF8_PRE), f16 (QF322F16_PRE),
+  //          bf16 (QF322BF16_PRE), fp8e4m3 (QF322FP8_PRE)
+  //   i32 -> i8/u8 (REQ8), f16 (DEQF16), bf16 (QS322BF16_PRE)
+  // The assembler is NOT the authority here: ptoas v0.61 verifies no dtype pair
+  // for an a5 quantized tinsert (a measured `f32 -> f32` assembles cleanly) and
+  // its tstore message even lists f32, yet pto-isa's table has no `f32 -> f32`
+  // entry and returns `QuantMode_t::NoQuant` for it -- silently dropping the
+  // scale on device. Keep this in step with pto-isa, not with ptoas.
+  //
+  // TINSERT and TSTORE share the scale-bearing GetScalarPreQuantMode table on A5.
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst, FixpipeDest dest,
+                                             bool packed_control) const override {
+    if (dest == FixpipeDest::kGm && packed_control && src == DataType::FP32 && dst == DataType::FP32) {
+      return true;
     }
+    // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
+    if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
     return SupportsAscendGmPreQuant(AscendPtoTarget::kA5, src, dst);
   }
 

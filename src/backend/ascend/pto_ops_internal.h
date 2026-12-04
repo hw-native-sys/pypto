@@ -86,6 +86,8 @@ void CheckArity(const ir::CallPtr& op, std::string_view pto_op_name, size_t arit
 std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dtype,
                                   std::optional<double> constant, const ir::ExprPtr& operand = nullptr);
 
+void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, codegen::PTOCodegen& codegen);
+
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen);
 void CheckSafeIdentifier(const std::string& value, const std::string& attr_name);

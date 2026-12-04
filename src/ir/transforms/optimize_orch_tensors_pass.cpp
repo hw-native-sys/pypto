@@ -1072,7 +1072,8 @@ class AssembleParentStridesOptimizer {
 /// then there is no epilogue left to reject.
 [[nodiscard]] inline bool HasFixpipeEpilogue(const CallPtr& call) {
   if (!call) return false;
-  return GetFixpipeScaleOperand(call) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
+  return GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+         GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
          call->GetKwarg<bool>("pre_relu", false);
 }
 

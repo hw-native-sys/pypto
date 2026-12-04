@@ -26,7 +26,6 @@ _OP_TILE_LOAD = ir.get_op("tile.load").name
 _OP_TILE_MOVE = ir.get_op("tile.move").name
 _OP_TILE_SLICE = ir.get_op("tile.slice").name
 _OP_TILE_TRANSPOSE = ir.get_op("tile.transpose").name
-_OP_TILE_ASSEMBLE = ir.get_op("tile.assemble").name
 _OP_TILE_BATCH_MATMUL = ir.get_op("tile.batch_matmul").name
 _OP_TILE_BATCH_MATMUL_ACC = ir.get_op("tile.batch_matmul_acc").name
 _OP_TILE_MATMUL = ir.get_op("tile.matmul").name
@@ -2652,6 +2651,45 @@ class TestFlattenTileNdTo2DAssemble:
     it applies to ``tile.load``'s tensor-rank offsets.
     """
 
+    @pytest.mark.parametrize("control_dtype", ["FP32", "INT64", "UINT64"])
+    def test_nd_assemble_preserves_scalar_control(self, control_dtype):
+        Before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
+        acc = pl.tile.create([1, 16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([2, 16, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [1, 0, 0], pre_quant=scale)
+        return result
+""")
+        Expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.{control_dtype}]):
+        acc = pl.tile.create([16, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [16, 0], pre_quant=scale)
+        return result
+""")
+        After = passes.flatten_tile_nd_to_2d()(Before)
+        ir.assert_structural_equal(After, Expected)
+
+    def test_nd_scaled_assemble_rejects_noncontiguous_rows(self):
+        program = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, scale: pl.Scalar[pl.FP32]):
+        acc = pl.tile.create([2, 8, 32], pl.FP32, target_memory=pl.Mem.Acc)
+        mat = pl.tile.create([2, 16, 32], pl.FP16, target_memory=pl.Mem.Mat)
+        result = pl.tile.assemble(mat, acc, [0, 0, 0], pre_quant=scale)
+        return result
+""")
+        with pytest.raises(ValueError, match="contiguous row band"):
+            passes.flatten_tile_nd_to_2d()(program)
+
     def test_nd_assemble_offset_collapses_to_row(self):
         """``[2, 0, 0]`` into a ``[4, 8, 16]`` target becomes row ``2*8 = 16``."""
 
@@ -2875,7 +2913,8 @@ class TestFlattenTileNdTo2DPassProperties:
         with pytest.raises(pypto.Error, match="TileOps2D"):
             passes.verify_properties(props, Unflatten, "test_verifier_fails")
 
-    def test_verifier_flags_nd_offset_on_2d_assemble(self):
+    @pytest.mark.parametrize("has_scale", [False, True])
+    def test_verifier_flags_nd_offset_on_2d_assemble(self, has_scale):
         """A 2D ``tile.assemble`` carrying a leftover ND offset is reported.
 
         Codegen reads the offset positionally (``row = elements[0]``) and ignores
@@ -2886,7 +2925,10 @@ class TestFlattenTileNdTo2DPassProperties:
         span = ir.Span.unknown()
         target = ir.Var("target", ir.TileType([32, 16], DataType.FP32), span)
         source = ir.Var("source", ir.TileType([8, 16], DataType.FP32), span)
-        asm_call = tile_ops.assemble(target, source, [2, 0, 0], span=span)
+        scale = ir.Var("scale", ir.ScalarType(DataType.FP32), span)
+        asm_call = tile_ops.assemble(
+            target, source, [2, 0, 0], pre_quant=scale if has_scale else None, span=span
+        )
         asm = ir.Var("asm", asm_call.type, span)
         body = ir.SeqStmts(
             [ir.AssignStmt(asm, asm_call, span), ir.ReturnStmt([asm], span)],
@@ -2894,7 +2936,7 @@ class TestFlattenTileNdTo2DPassProperties:
         )
         func = ir.Function(
             "nd_offset_assemble",
-            [(target, ir.ParamDirection.In), (source, ir.ParamDirection.In)],
+            [(target, ir.ParamDirection.In), (source, ir.ParamDirection.In), (scale, ir.ParamDirection.In)],
             [asm_call.type],
             body,
             span,

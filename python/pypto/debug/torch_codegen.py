@@ -71,6 +71,15 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | No
     if len(args) == 5 and op_name == "tile.extract" and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
             raise ValueError("torch_codegen does not implement packed FIXPIPE control words for tile.extract")
+    if op_name == _ir.get_op("tile.assemble").name:
+        kwargs = dict(op.kwargs or ())
+        if len(args) == 4 or "pre_quant" in kwargs or kwargs.get("pre_relu", False):
+            raise ValueError("torch_codegen does not implement FIXPIPE epilogues for tile.assemble")
+    if op_name == _ir.get_op("tile.move").name and (
+        (op.kwargs and "pre_quant" in dict(op.kwargs))
+        or (len(args) == 2 and isinstance(args[1].type, _ir.ScalarType))
+    ):
+        raise ValueError("torch_codegen does not implement scalar FIXPIPE conversion for tile.move")
     # A vector FIXPIPE epilogue uses packed control words. Ordinary move
     # and store handlers would silently discard the per-channel conversion.
     if (
@@ -936,10 +945,6 @@ def _torch_fn(name: str, nargs: int = 1) -> OpHandler:
     return _handler
 
 
-def _identity() -> OpHandler:
-    return lambda a, _kw: a[0]
-
-
 def _expand_as_target() -> OpHandler:
     # row_expand/col_expand in IR deduce promoted dtype from both operands.
     # Materialize expanded view to avoid aliasing issues with zero-stride expands.
@@ -1072,6 +1077,12 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     if len(a) >= 4:
         return f"_tensor_slice({a[0]}, {a[2]}, {a[1]}, {a[3]})"
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
+
+
+def _handle_tile_move(a: list[str], kw: dict[str, Any]) -> str:
+    value = f"torch.relu({a[0]})" if kw.get("pre_relu") else a[0]
+    dtype = kw.get("dtype")
+    return value if dtype is None else f"{value}.to({_torch_dtype(dtype)})"
 
 
 def _handle_tile_extract(a: list[str], kw: dict[str, Any]) -> str:
@@ -1468,7 +1479,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.create"] = _handle_create
     m["tile.full"] = _handle_full
     m["tile.alloc"] = _handle_create
-    m["tile.move"] = _identity()
+    m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (

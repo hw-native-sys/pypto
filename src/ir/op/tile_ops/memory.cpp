@@ -427,9 +427,7 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                                     target_memory_opt);
 }
 
-namespace {
-
-// A5 TMovToFb copies one row of packed 64-bit channel parameters. FPC
+// TMovToFb copies one row of packed 64-bit channel parameters. FPC
 // addresses the buffer in 128-byte units.
 void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const std::string& op_name) {
   CHECK_SPAN(scale && scale->shape_.size() == 2 &&
@@ -450,21 +448,36 @@ void ValidateFixpipeScaleTile(const TileTypePtr& scale, const Span& span, const 
       << op_name << " requires a row-major FIXPIPE scale tile with one valid row";
 }
 
-}  // namespace
+bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm) {
+  const bool narrow =
+      dst == DataType::INT8 || dst == DataType::UINT8 || dst == DataType::FP16 || dst == DataType::BF16;
+  return (src == DataType::INT32 && narrow) ||
+         (src == DataType::FP32 &&
+          (narrow || dst == DataType::HF8 || dst == DataType::FP8E4M3FN || (to_gm && dst == DataType::FP32)));
+}
 
-void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
-                                    bool to_gm, const Span& span, const std::string& op_name,
-                                    std::optional<int64_t> window_end) {
+namespace {
+
+void ValidateFixpipeAcc(const TileTypePtr& acc, const Span& span, const std::string& op_name) {
   CHECK_SPAN(acc && acc->shape_.size() == 2 && acc->GetMemorySpace() == MemorySpace::Acc, span)
       << op_name << " requires a 2D Acc source tile";
-  CHECK_SPAN(scale && scale->GetMemorySpace() == MemorySpace::Scaling, span)
-      << op_name << " requires a FIXPIPE scale tile in Mem.Scaling. Move the Mat scale to Mem.Scaling first.";
-  ValidateFixpipeScaleTile(scale, span, op_name);
   const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
   CHECK_SPAN(acc_view.blayout == TileLayout::col_major && acc_view.slayout == TileLayout::row_major &&
                  acc_view.fractal == tile_view_semantics::kAccFractal,
              span)
       << op_name << " requires the NZ Acc layout";
+}
+
+}  // namespace
+
+void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,
+                                    bool to_gm, const Span& span, const std::string& op_name,
+                                    std::optional<int64_t> window_end) {
+  ValidateFixpipeAcc(acc, span, op_name);
+  CHECK_SPAN(scale && scale->GetMemorySpace() == MemorySpace::Scaling, span)
+      << op_name << " requires a FIXPIPE scale tile in Mem.Scaling. Move the Mat scale to Mem.Scaling first.";
+  ValidateFixpipeScaleTile(scale, span, op_name);
+  const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
   const auto scale_view = tile_view_semantics::GetEffectiveTileView(*scale);
   const auto acc_cols = As<ConstInt>(acc->shape_[1]);
   const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
@@ -480,25 +493,21 @@ void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& s
         << op_name << " requires at least one valid scale word per valid Acc column";
   }
 
-  // PTO-ISA GetVectorPreQuantMode[Gm]. FP32 with a scale is a quantizing
-  // conversion only for the GM overload.
-  const bool byte_output = dtype == DataType::INT8 || dtype == DataType::UINT8;
-  const bool narrow_float = dtype == DataType::FP16 || dtype == DataType::BF16;
-  const bool int32_pair = acc->dtype_ == DataType::INT32 && (byte_output || narrow_float);
-  const bool fp32_pair =
-      acc->dtype_ == DataType::FP32 && (byte_output || narrow_float || dtype == DataType::HF8 ||
-                                        dtype == DataType::FP8E4M3FN || (to_gm && dtype == DataType::FP32));
-  CHECK_SPAN(int32_pair || fp32_pair, span)
+  // The 910 Mat per-column form also supports a packed INT32-to-INT16 shift.
+  const bool packed_mat_shift = !to_gm && acc->dtype_ == DataType::INT32 && dtype == DataType::INT16;
+  CHECK_SPAN(SupportsA5FixpipeScale(acc->dtype_, dtype, to_gm) || packed_mat_shift, span)
       << op_name << " does not support FIXPIPE vector pre-quantization from " << acc->dtype_.ToString()
       << " to " << dtype.ToString();
 }
 
-namespace {
-
-TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
-                              const Span& span, const std::string& op_name) {
-  const auto scale = As<TileType>(scale_operand->GetType());
-  ValidateFixpipeVectorWriteback(acc, scale, dtype, /*to_gm=*/false, span, op_name);
+void ValidateFixpipeMatWriteback(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                                 const Span& span, const std::string& op_name) {
+  if (scale_operand) {
+    ValidateFixpipeVectorWriteback(acc, As<TileType>(scale_operand->GetType()), dtype, /*to_gm=*/false, span,
+                                   op_name);
+  } else {
+    ValidateFixpipeAcc(acc, span, op_name);
+  }
   const auto rows = As<ConstInt>(acc->shape_[0]);
   const auto cols = As<ConstInt>(acc->shape_[1]);
   const int64_t col_align = dtype.GetBit() == 8 ? 32 : 16;
@@ -507,18 +516,53 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
              span)
       << op_name << " requires an NZ Mat result with rows aligned to 16 and columns aligned to " << col_align;
   const auto acc_view = tile_view_semantics::GetEffectiveTileView(*acc);
-  const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
-  const auto scale_cols = As<ConstInt>(scale->shape_[1]);
-  const int64_t read_cols =
-      valid_cols ? ((valid_cols->value_ + col_align - 1) / col_align) * col_align : cols->value_;
-  // NZ writes round the column extent up to a destination fractal and
-  // use the physical row pitch when reading the accumulator.
-  CHECK_SPAN(scale_cols->value_ >= read_cols, scale_operand->span_)
-      << op_name << " requires physical scale capacity for the entire NZ column fractal";
+  if (scale_operand) {
+    const auto scale = As<TileType>(scale_operand->GetType());
+    const auto valid_cols = As<ConstInt>(acc_view.valid_shape[1]);
+    const auto scale_cols = As<ConstInt>(scale->shape_[1]);
+    const int64_t read_cols =
+        valid_cols ? ((valid_cols->value_ + col_align - 1) / col_align) * col_align : cols->value_;
+    // NZ writes round the column extent up to a destination fractal and
+    // use the physical row pitch when reading the accumulator.
+    CHECK_SPAN(scale_cols->value_ >= read_cols, scale_operand->span_)
+        << op_name << " requires physical scale capacity for the entire NZ column fractal";
+  }
   CHECK_SPAN(acc_view.compact == CompactMode::null || AreExprsEqual(acc_view.valid_shape[0], acc->shape_[0]),
              span)
       << op_name << " requires a noncompact Acc or fully valid Acc rows for an NZ Mat result";
+}
+
+namespace {
+TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_operand, DataType dtype,
+                              TileLayout blayout, TileLayout slayout, const Span& span,
+                              const std::string& op_name) {
+  if (slayout == TileLayout::none_box) {
+    CHECK_SPAN(blayout == TileLayout::row_major || blayout == TileLayout::col_major, span)
+        << op_name << " requires a row-major or column-major unboxed Mat layout";
+    if (scale_operand) {
+      ValidateFixpipeVectorWriteback(acc, As<TileType>(scale_operand->GetType()), dtype, false, span,
+                                     op_name);
+    } else {
+      ValidateFixpipeAcc(acc, span, op_name);
+    }
+    const auto pitch = As<ConstInt>(acc->shape_[blayout == TileLayout::row_major ? 1 : 0]);
+    const auto source_view = tile_view_semantics::GetEffectiveTileView(*acc);
+    const bool full_rows = AreExprsEqual(source_view.valid_shape[0], acc->shape_[0]);
+    CHECK_SPAN(
+        full_rows || (source_view.compact == CompactMode::null && As<ConstInt>(source_view.valid_shape[0])),
+        span)
+        << op_name << " requires full or statically known noncompact Acc rows for unboxed writeback";
+    CHECK_SPAN(
+        dtype.GetBit() > 0 && pitch && pitch->value_ > 0 && pitch->value_ % (256 / dtype.GetBit()) == 0, span)
+        << op_name << " requires a positive 32-byte-aligned unboxed Mat pitch";
+  } else {
+    CHECK_SPAN(blayout == TileLayout::col_major && slayout == TileLayout::row_major, span)
+        << op_name << " requires NZ, ND, or DN Mat layout";
+    ValidateFixpipeMatWriteback(acc, scale_operand, dtype, span, op_name);
+  }
   auto view = tile_view_semantics::GetImplicitTileView(acc->shape_, MemorySpace::Mat);
+  view.blayout = blayout;
+  view.slayout = slayout;
   view.valid_shape = GetValidShape(acc);
   return std::make_shared<TileType>(acc->shape_, dtype, std::nullopt, view, MemorySpace::Mat);
 }
@@ -653,7 +697,7 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         cache != static_cast<int>(CachePolicy::kNotAllocDrop))
       << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";
   const int st_phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
-  CHECK(IsValidSTPhase(st_phase))
+  CHECK(st_phase == static_cast<int>(STPhase::kUnspecified) || st_phase == static_cast<int>(STPhase::kFinal))
       << "The operator " << op_name
       << " requires st_phase to be STPhase.Unspecified or STPhase.Final, but got int " << st_phase;
 
@@ -737,7 +781,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs,
                            const std::string& op_name) {
   CHECK(args.size() == 1 || args.size() == 2)
-      << "The operator " << op_name << " requires a tile and an optional FIXPIPE scale tile";
+      << "The operator " << op_name << " requires a tile and an optional FIXPIPE scale";
 
   auto tile_type = As<TileType>(args[0]->GetType());
   CHECK(tile_type) << "The operator " << op_name << " requires first argument to be a TileType, but got "
@@ -745,21 +789,37 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
 
   // Extract MemorySpace
   MemorySpace space = GetKwarg<MemorySpace>(kwargs, "target_memory");
-  if (args.size() == 2) {
+  const bool scalar_scale = GetOptionalDoubleKwarg(kwargs, "pre_quant").has_value();
+  CHECK_SPAN(!scalar_scale || args.size() == 1, args[0]->span_)
+      << op_name << " expects either a scalar or a per-column FIXPIPE scale";
+  const auto phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
+  CHECK_SPAN(IsValidSTPhase(phase), args[0]->span_) << op_name << " requires a valid store phase";
+  const bool relu = GetKwarg<bool>(kwargs, "pre_relu", false);
+  const bool has_dtype =
+      std::any_of(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "dtype"; });
+  if (args.size() == 2 || scalar_scale || relu || phase != static_cast<int>(STPhase::kUnspecified) ||
+      has_dtype) {
     CHECK_SPAN(space == MemorySpace::Mat, args[0]->span_)
-        << op_name << " with a FIXPIPE scale tile requires target_memory=Mat";
-    CHECK_SPAN(std::none_of(kwargs.begin(), kwargs.end(),
-                            [](const auto& kw) { return kw.first == "blayout" || kw.first == "slayout"; }),
+        << op_name << " with a FIXPIPE scale requires target_memory=Mat";
+    const auto scale = args.size() == 2 ? args[1] : nullptr;
+    const auto scalar = scale ? As<ScalarType>(scale->GetType()) : nullptr;
+    CHECK_SPAN(!scalar || scalar->dtype_ == DataType::FP32 || scalar->dtype_ == DataType::INT64 ||
+                   scalar->dtype_ == DataType::UINT64,
                args[0]->span_)
-        << op_name << " with a FIXPIPE scale tile uses the fixed NZ Mat layout";
-    return DeduceFixpipeMoveType(tile_type, args[1], GetKwarg<DataType>(kwargs, "dtype"), args[0]->span_,
-                                 op_name);
+        << op_name << " expects an FP32 multiplier or an INT64/UINT64 FIXPIPE control word";
+    const auto dtype = GetKwarg<DataType>(kwargs, "dtype", tile_type->dtype_);
+    CHECK_SPAN((!scale && !scalar_scale) || has_dtype, args[0]->span_)
+        << op_name << " requires an explicit destination dtype for pre_quant";
+    CHECK_SPAN(tile_type->dtype_ == DataType::FP32 || tile_type->dtype_ == DataType::INT32, args[0]->span_)
+        << op_name << " requires an FP32 or INT32 accumulator";
+    CHECK_SPAN(scale || scalar_scale || CubeWritebackSupportsDataType(tile_type->dtype_, dtype),
+               args[0]->span_)
+        << op_name << " has no unscaled FIXPIPE conversion for this dtype pair";
+    return DeduceFixpipeMoveType(tile_type, scalar ? nullptr : scale, dtype,
+                                 GetKwarg<TileLayout>(kwargs, "blayout", TileLayout::col_major),
+                                 GetKwarg<TileLayout>(kwargs, "slayout", TileLayout::row_major),
+                                 args[0]->span_, op_name);
   }
-  CHECK_SPAN(
-      !GetKwarg<bool>(kwargs, "pre_relu", false) &&
-          std::none_of(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "dtype"; }),
-      args[0]->span_)
-      << op_name << " requires a FIXPIPE scale tile to set dtype or pre_relu";
   const auto& input_shape = tile_type->shape_;
 
   const TileView source_view = tile_view_semantics::GetEffectiveTileView(*tile_type);
@@ -1939,10 +1999,12 @@ REGISTER_OP("tile.move")
     .set_op_category("TileOp")
     .functional_execution_memory_access()
     .set_description(
-        "Move a tile between memory levels, optionally applying a per-column scale on Acc-to-Mat writeback")
+        "Move a tile between memory levels, optionally applying a FIXPIPE scale on Acc-to-Mat writeback")
     .add_argument("tile", "Input tile (TileType)")
-    .add_argument("scale", "Optional packed per-column FIXPIPE scale in Mem.Scaling")
+    .add_argument("scale", "Optional scalar FIXPIPE control or packed per-column tile in Mem.Scaling")
     .set_attr<DataType>("dtype")
+    .set_attr<int>("st_phase")
+    .set_attr<double>("pre_quant")
     .set_attr<bool>("pre_relu")
     .set_input_memory(1, MemorySpace::Scaling)
     .set_attr<MemorySpace>("target_memory")
