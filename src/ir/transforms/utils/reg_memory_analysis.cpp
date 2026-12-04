@@ -581,6 +581,7 @@ class InitializationChecker : public IRVisitor {
     int64_t prefix = 0;
     bool caller_managed = false;
     TileTypePtr tile;
+    std::vector<YieldRegion> fields;
   };
 
   [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
@@ -595,11 +596,20 @@ class InitializationChecker : public IRVisitor {
   [[nodiscard]] ExprPtr ProjectedField(const ExprPtr& expr) const {
     auto item = As<TupleGetItemExpr>(expr);
     if (!item) return nullptr;
-    auto tuple = AsVarLike(item->tuple_);
-    auto found = tuple_fields_.find(tuple.get());
+    auto fields = LookupTupleFields(item->tuple_);
     auto index = static_cast<size_t>(item->index_);
-    if (found == tuple_fields_.end() || index >= found->second->size()) return nullptr;
-    return (*found->second)[index];
+    return fields && index < fields->size() ? (*fields)[index] : nullptr;
+  }
+
+  [[nodiscard]] TupleFields LookupTupleFields(const ExprPtr& value) const {
+    if (auto tuple = As<MakeTuple>(value)) {
+      return TupleFields(tuple, &tuple->elements_);
+    }
+    auto var = AsVarLike(value);
+    auto found = tuple_fields_.find(var.get());
+    if (found != tuple_fields_.end()) return found->second;
+    if (auto field = ProjectedField(value)) return LookupTupleFields(field);
+    return nullptr;
   }
 
   [[nodiscard]] const Var* Root(const ExprPtr& expr) const {
@@ -610,9 +620,8 @@ class InitializationChecker : public IRVisitor {
 
   void BindSelectionAlias(const VarPtr& result, const ExprPtr& source) {
     if (auto root = SelectionRoot(source)) selection_roots_[result.get()] = root;
-    if (auto var = AsVarLike(source); var && As<TupleType>(result->GetType())) {
-      auto found = tuple_fields_.find(var.get());
-      if (found != tuple_fields_.end()) tuple_fields_[result.get()] = found->second;
+    if (As<TupleType>(result->GetType())) {
+      if (auto fields = LookupTupleFields(source)) tuple_fields_[result.get()] = std::move(fields);
     }
   }
 
@@ -697,23 +706,54 @@ class InitializationChecker : public IRVisitor {
   using TupleRegions = std::vector<YieldRegion>;
 
   [[nodiscard]] TupleRegions ReadTupleFields(const ExprPtr& value, bool before_loop = false) const {
-    auto var = AsVarLike(value);
-    auto known = tuple_fields_.find(var.get());
-    const std::vector<ExprPtr>* fields = nullptr;
-    if (known != tuple_fields_.end()) {
-      fields = known->second.get();
-    } else if (before_loop) {
-      auto indexed = roots_.tuple_fields.find(roots_.StorageSource(value).get());
+    size_t budget = kMaxBackedgeLookups;
+    return ReadTupleFields(value, before_loop, budget);
+  }
+
+  [[nodiscard]] TupleRegions ReadTupleFields(const ExprPtr& value, bool before_loop, size_t& budget) const {
+    if (!value || !As<TupleType>(value->GetType())) return {};
+    auto known = LookupTupleFields(value);
+    const std::vector<ExprPtr>* fields = known.get();
+    if (before_loop && !fields) {
+      if (budget == 0) return {};
+      --budget;
+      auto source = roots_.StorageSource(value);
+      auto branch = roots_.branch_inputs.find(source.get());
+      if (branch != roots_.branch_inputs.end()) {
+        auto left = ReadTupleFields(branch->second.first, true, budget);
+        auto right = ReadTupleFields(branch->second.second, true, budget);
+        return MeetTupleRegions(left, right);
+      }
+      auto indexed = roots_.tuple_fields.find(source.get());
       if (indexed != roots_.tuple_fields.end()) fields = &indexed->second;
     }
     TupleRegions regions;
     if (!fields) return regions;
     regions.reserve(fields->size());
     for (const auto& field : *fields) {
-      size_t budget = kMaxBackedgeLookups;
-      regions.push_back(before_loop ? ReadBackedge(field, budget) : ReadRegion(field));
+      auto region = before_loop ? ReadBackedge(field, budget) : ReadRegion(field);
+      region.fields = ReadTupleFields(field, before_loop, budget);
+      regions.push_back(std::move(region));
     }
     return regions;
+  }
+
+  static TupleRegions MeetTupleRegions(const TupleRegions& left, const TupleRegions& right) {
+    if (left.size() != right.size()) return {};
+    TupleRegions common(left.size());
+    for (size_t i = 0; i < common.size(); ++i) {
+      auto& region = common[i];
+      region.prefix = CommonPrefix(left[i], right[i]);
+      region.caller_managed = left[i].caller_managed && right[i].caller_managed;
+      if (left[i].root == right[i].root && left[i].origin == right[i].origin &&
+          left[i].caller_managed == right[i].caller_managed) {
+        region.root = left[i].root;
+        region.origin = left[i].origin;
+      }
+      if (left[i].tile == right[i].tile) region.tile = left[i].tile;
+      region.fields = MeetTupleRegions(left[i].fields, right[i].fields);
+    }
+    return common;
   }
 
   [[nodiscard]] std::vector<TupleRegions> ReadTupleYields(const ControlFlowBodyPtr& body) const {
@@ -744,10 +784,19 @@ class InitializationChecker : public IRVisitor {
     if (!tuple || (left.empty() && right.empty())) return;
     std::vector<ExprPtr> fields(tuple->types_.size());
     for (size_t i = 0; i < fields.size(); ++i) {
-      auto tile = As<TileType>(tuple->types_[i]);
+      const YieldRegion unknown;
+      const auto& left_field = i < left.size() ? left[i] : unknown;
+      const auto& right_field = i < right.size() ? right[i] : unknown;
+      const auto& type = tuple->types_[i];
+      if (As<TupleType>(type)) {
+        auto field = std::make_shared<Var>(result->name_hint_, type, result->span_);
+        MergeTupleFields(field, left_field.fields, right_field.fields);
+        fields[i] = field;
+        tuple_field_keys_.push_back(std::move(field));
+        continue;
+      }
+      auto tile = As<TileType>(type);
       if (!tile) continue;
-      const auto left_field = i < left.size() ? left[i] : YieldRegion{};
-      const auto right_field = i < right.size() ? right[i] : YieldRegion{};
       // InitMemRef retains a common VF return type for the projection even
       // when the tuple's declared element type has a different view.
       if (left_field.tile && left_field.tile == right_field.tile) tile = left_field.tile;
@@ -797,8 +846,12 @@ class InitializationChecker : public IRVisitor {
       auto exit = ReadBackedge(backedge, budget);
       if (trips.value_or(0) > 0) return exit;
       auto seed = ReadBackedge(carry->initValue_, budget);
-      return {nullptr, std::nullopt, CommonPrefix(seed, exit), seed.caller_managed && exit.caller_managed,
-              nullptr};
+      return {nullptr,
+              std::nullopt,
+              CommonPrefix(seed, exit),
+              seed.caller_managed && exit.caller_managed,
+              nullptr,
+              {}};
     }
     if (roots_.loop_carries.count(var.get())) return {};
     auto assigned = roots_.definitions.find(var.get());
@@ -807,16 +860,37 @@ class InitializationChecker : public IRVisitor {
     if (auto source = roots_.StorageSource(value); source != var) {
       auto region = ReadBackedge(source, budget);
       region.prefix = std::min(region.prefix, DenseTileBytes(tile));
+      region.tile = tile;
       return region;
     }
     if (As<TupleGetItemExpr>(assigned->second)) return ReadBackedge(assigned->second, budget);
     auto call = As<Call>(assigned->second);
+    if (call && tile && op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+      auto origin = TileByteOrigin(tile, /*logical=*/true);
+      auto source = ReadBackedge(op_predicates::GetBufferAliasSource(call), budget);
+      YieldRegion view;
+      view.tile = tile;
+      view.origin = origin;
+      view.caller_managed = source.caller_managed;
+      if (origin && source.origin && *origin >= *source.origin) {
+        const auto delta = *origin - *source.origin;
+        view.prefix = std::min(DenseTileBytes(tile), std::max(int64_t{0}, source.prefix - delta));
+        if (source.root) {
+          const auto available = std::max(int64_t{0}, DenseTileBytes(source.tile) - delta);
+          view.prefix = std::min(available, InitializedPrefix(source.root, *origin, tile));
+          view.root = source.root;
+        }
+      }
+      return view;
+    }
     // A fresh data-producing result guarantees its own valid prefix. Never
     // borrow intervals from the provisional MemRef of an unvisited value.
     if (call && tile && !As<GlobalVar>(call->op_) && WritesTileResult(call)) {
       YieldRegion result;
       result.prefix = std::min(DenseTileBytes(tile), InitializedTilePrefix(tile));
       result.caller_managed = HasDynamicExtents(tile);
+      result.origin = TileByteOrigin(tile, /*logical=*/true);
+      result.tile = tile;
       return result;
     }
     return {};
@@ -836,18 +910,20 @@ class InitializationChecker : public IRVisitor {
     if (!value) return {};
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
-    YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr), 0,
-                       IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile)), tile};
+    YieldRegion region{root, TileByteOrigin(tile, SelectionRoot(value) != nullptr),
+                       0,    IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile)),
+                       tile, {}};
     if (!region.root || !region.origin) return region;
-    auto state = initialized_.find(region.root);
-    if (state == initialized_.end()) return region;
-    auto it = state->second.upper_bound(*region.origin);
-    if (it != state->second.begin()) {
-      // One interval lookup bounds the work at each exit.
-      region.prefix =
-          std::min(DenseTileBytes(tile), std::max(int64_t{0}, std::prev(it)->second - *region.origin));
-    }
+    region.prefix = InitializedPrefix(region.root, *region.origin, tile);
     return region;
+  }
+
+  [[nodiscard]] int64_t InitializedPrefix(const Var* root, int64_t origin, const TileTypePtr& tile) const {
+    auto state = initialized_.find(root);
+    if (state == initialized_.end()) return 0;
+    auto it = state->second.upper_bound(origin);
+    if (it == state->second.begin()) return 0;
+    return std::min(DenseTileBytes(tile), std::max(int64_t{0}, std::prev(it)->second - origin));
   }
 
   // A caller-managed path imposes no static limit. Statically checked
