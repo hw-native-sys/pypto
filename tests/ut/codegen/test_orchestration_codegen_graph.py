@@ -2057,10 +2057,6 @@ def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_
     _assert_orchestration_compiles(source, runtime_name="host_build_graph")
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path):
     """A per-layer slice hoisted out of a Graph must not leave its dead parent in GraphTaskArgs.
 
@@ -2107,3 +2103,7 @@ def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path
     assert len(tensor_params) == 2, tensor_params
     for pname in tensor_params:
         assert len(re.findall(rf"\b{re.escape(pname)}\b", body)) > 1, (pname, body)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
