@@ -203,6 +203,92 @@ def test_exhaustive_branches_preserve_only_common_initialized_bytes(branches, of
             initialize(program)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "else_store,offset,valid",
+    [(True, 0, True), (True, 32, False), (False, 0, False)],
+)
+def test_branch_result_preserves_common_written_prefix(nested, else_store, offset, valid):
+    ib = IRBuilder()
+    with ib.function("conditional_memory", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL), SPAN)
+        inner_condition = f.param("inner_condition", ir.ScalarType(DataType.BOOL), SPAN)
+        # Each incoming value has its own allocation. The fallback is only
+        # partly written by the store, even though its valid shape is [128].
+        fallback = ib.let(
+            "fallback", tile.create([128], dtype=DataType.FP32, target_memory=ir.MemorySpace.Vec)
+        )
+        if else_store:
+            with ib.reg_scope(SPAN):
+                value = ib.emit_reg(
+                    "value",
+                    "reg.broadcast",
+                    [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                    {"lanes": 64, "dtype": DataType.FP32},
+                    SPAN,
+                )
+                ib.emit_reg_store("written", fallback, value, span=SPAN)
+        with ib.if_stmt(condition, SPAN) as branch:
+            branch.return_var("selected", fallback.type, SPAN)
+            full = ib.let("full", tile.full([128], dtype=DataType.FP32, value=1.0))
+            if nested:
+                with ib.if_stmt(inner_condition, SPAN) as inner:
+                    inner.return_var("inner_selected", fallback.type, SPAN)
+                    ib.set_yield([full], SPAN)
+                    inner.else_(SPAN)
+                    second = ib.let("second", tile.full([128], dtype=DataType.FP32, value=2.0))
+                    ib.set_yield([second], SPAN)
+                full = inner.output(0)
+            ib.set_yield([full], SPAN)
+            branch.else_(SPAN)
+            ib.set_yield([fallback], SPAN)
+        view = ib.let("view", tile.slice(branch.output(0), [64], [offset]))
+        with ib.reg_scope(SPAN):
+            ib.emit_reg("read", "reg.load", [view, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN)
+    program = ir.Program([f.get_result()], "RegisterMemory", SPAN)
+    if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("read_selected", [False, True])
+def test_branch_result_does_not_initialize_its_provisional_memref(read_selected):
+    ib = IRBuilder()
+    with ib.function("conditional_alias", span=SPAN, type=ir.FunctionType.AIV) as f:
+        condition = f.param("condition", ir.ScalarType(DataType.BOOL), SPAN)
+        storage = ib.let("storage", tile.create([64], dtype=DataType.FP32, target_memory=ir.MemorySpace.Vec))
+        fallback = ib.let("fallback", tile.full([64], dtype=DataType.FP32, value=2.0))
+        with ib.if_stmt(condition, SPAN) as branch:
+            branch.return_var("selected", storage.type, SPAN)
+            with ib.reg_scope(SPAN):
+                value = ib.emit_reg(
+                    "value",
+                    "reg.broadcast",
+                    [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                    {"lanes": 64, "dtype": DataType.FP32},
+                    SPAN,
+                )
+                ib.emit_reg_store("updated", storage, value, span=SPAN)
+            ib.set_yield([storage], SPAN)
+            branch.else_(SPAN)
+            ib.set_yield([fallback], SPAN)
+        # The selected value is defined on both paths. The original allocation
+        # is initialized only by the then-arm store.
+        source = branch.output(0) if read_selected else storage
+        with ib.reg_scope(SPAN):
+            ib.emit_reg(
+                "read", "reg.load", [source, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+    program = ir.Program([f.get_result()], "RegisterMemory", SPAN)
+    if read_selected:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("read_kind", ["gather", "dynamic_load"])
 @pytest.mark.parametrize("unknown_first", [False, True])
 @pytest.mark.parametrize("initialized", [False, True])
