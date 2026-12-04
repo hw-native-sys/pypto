@@ -2054,6 +2054,32 @@ def test_full_special_case_preserves_serialized_attrs():
     assert python_print(reparsed, format=False) == printed
 
 
+def test_tensor_full_typed_fill_roundtrips():
+    """An explicitly typed fill keeps its dtype through print/parse.
+
+    A bare ``value=0.5`` is retyped to the destination dtype, so an FP16 fill
+    of an FP32 tensor must keep the typed ``pl.const`` form.
+    """
+    source = textwrap.dedent("""\
+        @pl.program
+        class TypedTensorFill:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self) -> pl.Tensor[[8, 16], pl.FP32]:
+                return pl.tensor.full(
+                    [8, 16],
+                    dtype=pl.FP32,
+                    value=pl.const(0.5, pl.FP16),
+                )
+    """)
+
+    program = pl.parse_program(source)
+    printed = python_print(program, format=False)
+    assert "pl.const(0.5, pl.FP16)" in printed
+    reparsed = pl.parse_program(printed)
+    ir.assert_structural_equal(program, reparsed)
+    assert python_print(reparsed, format=False) == printed
+
+
 @pytest.mark.parametrize(
     ("op_name", "dsl_name"),
     [("and", "and_"), ("or", "or_"), ("not", "not_")],

@@ -838,21 +838,29 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   // because pl.FP32 as positional is rejected by the parser (standalone attribute access)
   if ((IsOp(op, "tile.full") || IsOp(op, "tensor.full")) && op->args_.size() >= 2) {
     VisitExpr(op->args_[0]);  // shape (positional)
+    bool has_dtype = false;
+    DataType declared_dtype = DataType::FP32;
     for (const auto& [key, val] : op->kwargs_) {
       if (key == "dtype") {
-        stream_ << ", dtype=" << prefix_ << "."
-                << DataTypeToString(AnyCast<DataType>(val, op->op_->name_ + " dtype"));
+        declared_dtype = AnyCast<DataType>(val, op->op_->name_ + " dtype");
+        has_dtype = true;
+        stream_ << ", dtype=" << prefix_ << "." << DataTypeToString(declared_dtype);
         break;
       }
     }
     stream_ << ", value=";
-    // tile.full preserves the fill's own dtype, which may differ from the tile dtype.
-    // Even FP32 needs explicit typing here: a bare keyword literal is retyped by full.
-    // tensor.full still requires a bare numeric value at its Python API boundary.
     const auto& val_expr = op->args_[1];
     const auto cf = As<ConstFloat>(val_expr);
     const auto ci = As<ConstInt>(val_expr);
-    const bool typed_fill = IsOp(op, "tile.full") && (cf || ci);
+    const DataType fill_dtype = cf ? cf->dtype() : (ci ? ci->dtype() : DataType::FP32);
+    // tile.full preserves the fill's own dtype, which may differ from the tile
+    // dtype, so it always needs the typed form: a bare keyword literal is
+    // retyped by full. tensor.full retypes a bare literal to the destination
+    // dtype, which is lossless only when the constant already carries it; an
+    // explicitly typed fill with a different dtype must stay typed or the
+    // print/parse round trip changes the IR.
+    const bool typed_fill =
+        (cf || ci) && (IsOp(op, "tile.full") || (has_dtype && fill_dtype != declared_dtype));
     if (typed_fill) stream_ << prefix_ << ".const(";
     if (cf) {
       stream_ << FormatFloatValue(cf->value_, prefix_);
