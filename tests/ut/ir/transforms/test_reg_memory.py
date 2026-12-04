@@ -310,6 +310,42 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected,
             initialize(program)
 
 
+@pytest.mark.parametrize("stop", ["1", "count"])
+@pytest.mark.parametrize("offset", [0, 64])
+def test_rebinding_loop_uses_backedge_written_prefix(stop, offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], count: pl.Scalar[pl.INDEX]):
+        left = pl.tile.full([128], pl.FP32, 0.0)
+        right = pl.tile.full([128], pl.FP32, 1.0)
+        if condition:
+            initial = pl.yield_(left)
+        else:
+            initial = pl.yield_(right)
+        fallback = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            written = pl.reg.store(fallback, value=value)
+        if condition:
+            next_tile = pl.yield_(left)
+        else:
+            next_tile = pl.yield_(fallback)
+        for i, (carry,) in pl.range({stop}, init_values=(initial,)):
+            result = pl.yield_(next_tile)
+        with pl.reg_scope():
+            _ = pl.reg.load(result, {offset}, lanes=64)
+""")
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("join", [False, True])
 def test_vf_tuple_projection_preserves_selected_tile_write(join):
     program = parse_program(f"""
