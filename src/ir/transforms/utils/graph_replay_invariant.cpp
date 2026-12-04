@@ -361,7 +361,16 @@ ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const Exp
   size_t nodes = 0;
   if (!CollectWidthOperands(expr, bindings, used, nodes, allow_boundary_inputs)) return {};
   if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
-  return {used.empty() ? expr : transform_utils::Substitute(expr, used), nodes};
+  if (used.empty()) return {expr, nodes};
+  // Boundary tensor parameters are terminal leaves of width expansion: seeding
+  // their identity entries prevents `Substitute` from walking back into a
+  // tensor's own shape when a dynamic extent expands to `tensor.dim(tensor, i)`.
+  for (const auto& [var, binding] : bindings) {
+    if (var != nullptr && binding.expr.get() == var && AsTensorTypeLike(var->GetType())) {
+      used.try_emplace(var, binding.expr);
+    }
+  }
+  return {transform_utils::Substitute(expr, used), nodes};
 }
 
 ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,
