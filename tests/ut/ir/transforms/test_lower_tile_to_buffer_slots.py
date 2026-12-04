@@ -189,14 +189,15 @@ def test_nested_co_live_slots_preserve_downstream_refusal():
     # selects another. Checking only the innermost loop misses this case.
     select_first = ir.AssignStmt(first, internal("buffer.slot", [group, integer(0)], element), SPAN)
     select_second = ir.AssignStmt(second, internal("buffer.slot", [group, integer(1)], element), SPAN)
-    inner = ir.ForStmt(inner_index, integer(0), integer(2), integer(1), [], select_second, [], SPAN)
+    inner_body = ir.ControlFlowBody([select_second], [], SPAN)
+    inner = ir.ForStmt(inner_index, integer(0), integer(2), integer(1), [], inner_body, [], SPAN)
     outer = ir.ForStmt(
         outer_index,
         integer(0),
         integer(2),
         integer(1),
         [],
-        ir.SeqStmts([select_first, inner], SPAN),
+        ir.ControlFlowBody([select_first, inner], [], SPAN),
         [],
         SPAN,
     )
