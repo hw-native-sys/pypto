@@ -1403,6 +1403,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       std::map<const ir::Var*, size_t> binding_uses;
       std::vector<std::pair<ir::VarPtr, ir::VarPtr>> all_bindings;
       std::map<const ir::Var*, ir::VarPtr> scale_aliases;
+      std::map<const ir::Var*, ir::VarPtr> loop_storage;
       std::set<const ir::Var*> data_subviews;
       // The allocation analyzer tracks the concrete producers, not phi or
       // loop-carried SSA handles. Keep their incoming value graph separately.
@@ -1454,6 +1455,11 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
           RecordIncoming(args[i], args[i]->initValue_);
           RecordIncoming(args[i], body->yield_values_[i]);
           if (i < returns.size()) RecordIncoming(returns[i], args[i]);
+          // Tile loop arguments and results use the initializer's physical buffer.
+          if (auto init = ir::AsVarLike(args[i]->initValue_)) {
+            loop_storage.emplace(args[i].get(), init);
+            if (i < returns.size()) loop_storage.emplace(returns[i].get(), init);
+          }
         }
       }
       void VisitStmt_(const ir::IfStmtPtr& stmt) override {
@@ -1620,7 +1626,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         return first == std::numeric_limits<int>::max() ? unknown : std::make_pair(first, last);
       };
       struct ScaleLifetime {
-        const ir::Var* scale;
+        const ir::Var* storage;
         ir::VarPtr data;
         int first;
         int last;
@@ -1631,7 +1637,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         const auto* producer = root(scale.get());
         if (!seen.emplace(producer, data.get()).second) continue;
         const auto [first, last] = scale_lifetime(producer);
-        scales.push_back({producer, data, first, last});
+        const auto* storage = producer;
+        for (auto it = collector.loop_storage.find(storage); it != collector.loop_storage.end();
+             it = collector.loop_storage.find(storage)) {
+          storage = root(it->second.get());
+        }
+        scales.push_back({storage, data, first, last});
       }
       // Sweep in definition order, comparing only simultaneously live scales.
       std::sort(scales.begin(), scales.end(),
@@ -1642,7 +1653,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         for (size_t j = i + 1; j < scales.size(); ++j) {
           const auto& b = scales[j];
           if (a.last < b.first) break;
-          if (a.scale == b.scale) continue;
+          if (a.storage == b.storage) continue;
           auto b_type = As<ir::TileType>(b.data->GetType());
           if (a_type && b_type && a_type->GetMemorySpace() != b_type->GetMemorySpace()) continue;
           bool overlaps = a.data == b.data;
@@ -1669,7 +1680,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
               }
             }
           }
-          CHECK_SPAN(!overlaps, b.scale->span_)
+          CHECK_SPAN(!overlaps, b.storage->span_)
               << "Overlapping MX scale extractions cannot share a data allocation; "
                  "consume the first scale before extracting the next one";
         }
@@ -1681,7 +1692,9 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       // Stop at a physical subview, whose address differs from its parent.
       std::map<const ir::Var*, ir::VarPtr> origins;
       auto payload_origin = [&](const ir::VarPtr& data) {
-        if (auto it = origins.find(data.get()); it != origins.end()) return it->second;
+        if (auto it = origins.find(data.get()); it != origins.end()) {
+          return it->second;
+        }
         std::vector<ir::VarPtr> pending{data};
         std::set<const ir::Var*> visited;
         ir::VarPtr origin;

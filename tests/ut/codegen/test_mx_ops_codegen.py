@@ -300,6 +300,66 @@ class Program:
     assert "GetScaleAddr(" not in cpp
 
 
+@pytest.mark.ptoas_compile
+def test_group_with_loop_carried_mx_scale_uses_pypto_addresses(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(
+            self,
+            a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+            b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
+            sa: pl.Tensor[[64, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            pl.func_attr({"ptoas_plan_memory": True})
+            am = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+            bm = pl.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+            sam = pl.load(sa, [0, 0], [64, 4], target_memory=pl.Mem.Mat)
+            sbm = pl.load(sb, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
+            lhs = pl.move(am, pl.Mem.Left)
+            rhs = pl.move(bm, pl.Mem.Right)
+            seed = pl.move(sam, pl.Mem.LeftScale)
+            right_scale = pl.move(sbm, pl.Mem.RightScale)
+            for _, (carry,) in pl.range(count, init_values=(seed,)):
+                result = pl.matmul_mx(lhs, carry, rhs, right_scale)
+                pl.store(result, [0, 0], out)
+                final = pl.yield_(carry)
+            result = pl.matmul_mx(lhs, final, rhs, right_scale)
+            pl.store(result, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec(self):
+            pl.func_attr({"ptoas_plan_memory": True})
+            pl.system.set_intra_block(1, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def main(
+            self,
+            a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+            b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
+            sa: pl.Tensor[[64, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            self.cube(a, b, sa, sb, out, count)
+            self.vec()
+
+    pipeline = _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+    groups, _ = pto_backend._build_group_mapping(pipeline.transformed_program)
+    members = groups["main"]
+    assert len(members) == 2
+    assert pto_backend._group_memory_planner(members, pipeline.memory_planner) == passes.MemoryPlanner.PYPTO
+    module = ir.Program(members, "main", Program.span)
+    mlir = codegen.PTOCodegen().generate(module)
+    assert mlir.count("pto.tmatmul.mx ") == 2
+    assert "pto.tget_scale_addr" not in mlir
+    assert _assemble_mx(mlir, tmp_path).count("TMATMUL_MX(") == 2
+
+
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 def test_mx_scale_extract_rejects_scale_before_paired_data(planner):
     """A scale-first write may outlive the data slot reused by the previous pair."""
