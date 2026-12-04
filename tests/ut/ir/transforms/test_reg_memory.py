@@ -372,6 +372,26 @@ class Before:
             initialize(program)
 
 
+def test_register_store_result_keeps_initialized_loop_carry():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, count: pl.Scalar[pl.INDEX]):
+        initial = pl.tile.full([64], pl.FP32, 0.0)
+        for i, (carry,) in pl.range(count, init_values=(initial,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                updated = pl.reg.store(carry, value=value)
+            result = pl.yield_(updated)
+        with pl.reg_scope():
+            final = pl.reg.load(result, lanes=64)
+""")
+    initialize(program)
+
+
 @pytest.mark.parametrize("join,loop", [(False, False), (True, False), (True, True)])
 def test_vf_tuple_projection_preserves_selected_tile_write(join, loop):
     program = parse_program(f"""
