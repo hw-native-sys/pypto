@@ -13,6 +13,7 @@ objects, exact callback identity, the while's lazy staging decision, one
 representative loop iteration, transfers, and pending result constructs."""
 
 import pytest
+from pypto.language.tracing.collector import instrument
 from pypto.language.tracing.collector.interface import (
     AwaitingResultBindings,
     BindingResult,
@@ -612,11 +613,12 @@ def test_staged_if_branch_locals_isolation():
     assert rt.vars.x == "then"
     rt.eval_else()
     # the then-branch mapping left the chain: ``x`` has no value on the else path
-    # (the unsoundness the IR verifier's use-after-def check rejects).
+    # A host literal emits no IR; its missing-path diagnosis stays here.
     with pytest.raises(UnboundLocalError):
         rt._route_read("x")
     rt.exit_construct()
-    assert rt._frames[-1].ns["x"] == "then"
+    with pytest.raises(TypeError, match="host value"):
+        rt._route_read("x")
 
 
 def test_nested_staged_if_merge_stays_in_enclosing_branch_locals():
@@ -639,7 +641,8 @@ def test_nested_staged_if_merge_stays_in_enclosing_branch_locals():
     with pytest.raises(UnboundLocalError):
         rt._route_read("y")
     rt.exit_construct()  # outer close: both branch mappings commit into the namespace
-    assert rt._frames[-1].ns["y"] == "inner-then"
+    with pytest.raises(TypeError, match="host value"):
+        rt._route_read("y")
 
 
 def test_join_stagedness_check_treats_bound_host_none_as_a_value():
@@ -1313,6 +1316,197 @@ def test_nearest_zero_operand_yield_is_ordered_typed_selection():
 
     rt._construct_stack.pop()
     assert rt.nearest_zero_operand_yield() is None
+
+
+@pytest.mark.parametrize("name", ["_rt", "__doc__"])
+def test_instrumented_parameter_does_not_read_proxy_attributes(name):
+    # These are legal local names, not reserved collector implementation state.
+    def kernel_rt(_rt):
+        return _rt
+
+    def kernel_doc(__doc__):
+        return __doc__
+
+    kernel = kernel_rt if name == "_rt" else kernel_doc
+    assert instrument(kernel)(7) == kernel(7) == 7
+
+
+def test_nested_staged_join_retains_incoming_host_poison():
+    def kernel(p, q):
+        x = 0
+        if p:
+            if q:
+                x = 1
+        else:
+            x = 1
+        return x
+
+    # The p-true/q-false path still needs x=0 even though both materialized
+    # branch representatives happen to carry 1 at the outer join.
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), _Marker())
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_staged_join_missing_host_binding_requires_rebind(rebind):
+    def kernel(p, overwrite):
+        if p:
+            x = 1
+        if overwrite:
+            x = 2
+        return x
+
+    if rebind:
+        assert instrument(kernel, _StagedSema())(_Marker(), True) == 2
+    else:
+        with pytest.raises(TypeError, match="host value"):
+            instrument(kernel, _StagedSema())(_Marker(), False)
+
+
+def test_suppressed_host_exception_restores_enclosing_construct():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel():
+        result = []
+        if True:
+            with suppress(ValueError):
+                for _ in [0]:
+                    raise ValueError("abandon loop")
+            result.append("then")
+        else:
+            result.append("else")
+        return result
+
+    assert instrument(kernel)() == kernel() == ["then"]
+
+
+def test_failed_with_entry_never_calls_exit():
+    from contextlib import suppress  # noqa: PLC0415
+
+    class FailsToEnter:
+        def __init__(self):
+            self.exits = 0
+
+        def __enter__(self):
+            raise ValueError("entry failed")
+
+        def __exit__(self, *exc):
+            self.exits += 1
+
+    def kernel(manager):
+        with suppress(ValueError):
+            with manager:
+                pass
+        return 5
+
+    manager = FailsToEnter()
+    assert instrument(kernel)(manager) == 5
+    assert manager.exits == 0
+
+
+def test_suppressed_staged_exception_cannot_resume_partial_trace():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel(p):
+        with suppress(ValueError):
+            if p:
+                raise ValueError("partial staged region")
+        return 5
+
+    # No rollback protocol exists for a Frame's partially emitted staged body.
+    # Reject resumption instead of making host and language stacks disagree.
+    with pytest.raises(InterpreterError, match="staged.*exception|exception.*staged"):
+        instrument(kernel, _StagedSema())(_Marker())
+
+
+def test_staged_join_definite_rebind_clears_nested_poison():
+    def kernel(p, q):
+        x = 0
+        if p:
+            if q:
+                x = 1
+            x = 2
+        else:
+            x = 2
+        return x
+
+    assert instrument(kernel, _StagedSema())(_Marker(), _Marker()) == 2
+
+
+def test_staged_join_unread_host_scratch_is_allowed():
+    def kernel(p):
+        if p:
+            _scratch = 4
+        return 5
+
+    assert instrument(kernel, _StagedSema())(_Marker()) == 5
+
+
+def test_failed_entry_is_removed_before_enclosing_exit_callback():
+    observed = []
+
+    class Frame(NullFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    class Outer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            observed.append(frame.interpreter.current_construct()._cm is self)
+            return True
+
+    class Inner:
+        def __enter__(self):
+            raise ValueError("entry failed")
+
+        def __exit__(self, *exc):
+            pytest.fail("exit after failed entry")
+
+    def kernel():
+        with Outer():
+            with Inner():
+                pass
+        return 5
+
+    assert instrument(kernel, Sema())() == 5
+    assert observed == [True]
+
+
+def test_exception_escaping_staged_region_preserves_original_error():
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    error = ValueError("original")
+
+    def kernel(p):
+        with nullcontext():
+            if p:
+                raise error
+
+    with pytest.raises(ValueError) as raised:
+        instrument(kernel, _StagedSema())(_Marker())
+    assert raised.value is error
+
+
+def test_broad_suppression_cannot_finalize_abandoned_staging():
+    from contextlib import suppress  # noqa: PLC0415
+
+    def kernel(p):
+        with suppress(Exception):
+            with suppress(ValueError):
+                if p:
+                    raise ValueError("partial")
+            return 5
+
+    with pytest.raises(InterpreterError, match="exception abandoned a staged"):
+        instrument(kernel, _StagedSema())(_Marker())
 
 
 if __name__ == "__main__":

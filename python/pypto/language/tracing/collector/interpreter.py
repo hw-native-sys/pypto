@@ -99,11 +99,6 @@ def _host_literals_agree(a: object, b: object) -> bool:
         return False
 
 
-def _unwrap_join_poison(value: object) -> object:
-    """The raw host literal behind a join-poisoned binding (identity otherwise)."""
-    return value.value if isinstance(value, _JoinPoisonedHost) else value
-
-
 @runtime_checkable
 class LoopTransfer(Protocol):
     """The staged loop's native-transfer callbacks.
@@ -409,7 +404,13 @@ class _WithAdapter(Generic[V]):
         self._construct = construct
 
     def __enter__(self) -> object:
-        return self._construct.enter()
+        try:
+            return self._construct.enter()
+        except BaseException:
+            # Python never calls __exit__ after a failed __enter__. Remove the
+            # failed installation before an enclosing manager handles the error.
+            self._rt._discard_construct(self._construct)
+            raise
 
     def __exit__(self, *exc: object) -> object:
         self._rt._exit_with_construct(self._construct, exc)
@@ -449,7 +450,9 @@ class _Locals(Generic[V]):
         rt = object.__getattribute__(self, "_rt")
         rt._route_bind(name, value)
 
-    def __getattr__(self, name: str) -> object:
+    def __getattribute__(self, name: str) -> object:
+        # Generated local names include valid identifiers such as _rt and
+        # __doc__. They must not resolve to the proxy's slots or class members.
         rt = object.__getattribute__(self, "_rt")
         return rt._route_read(name)
 
@@ -556,10 +559,15 @@ class Interpreter(Generic[V]):
         # The one-shot terminal state: ``close`` flips this, and every event
         # or frame operation after it is rejected — one trace, one close.
         self._finalized = False
+        # A Frame has no rollback operation for an abandoned staged region.
+        # Host __exit__ hooks still run, but suppression cannot resume that trace.
+        self._abandoned_staging = False
 
-    def _reject_finalized(self, op: str) -> None:
-        """Reject an event or frame operation after ``close`` — the one-shot
-        lifecycle: a finalized trace accepts nothing further."""
+    def _reject_finalized(self, op: str, *, cleanup: bool = False) -> None:
+        """Reject finalized or abandoned traces, allowing native exit cleanup
+        after abandonment so the original exception can keep propagating."""
+        if self._abandoned_staging and not cleanup:
+            raise InterpreterError("cannot resume a trace after an exception abandoned a staged construct")
         if self._finalized:
             raise InterpreterError(
                 f"{op}: the trace interpreter is closed — one trace, one close; "
@@ -618,10 +626,10 @@ class Interpreter(Generic[V]):
           function end (the rewriter's ``in_host_mode`` return guard), so its
           enclosing constructs reach finalization open by design — the
           driver's early-return path relies on this close;
-        - a **staged ``with``** whose generated exit an unwinding exception
-          skipped: its builder close defers to here
-          (:meth:`WithConstruct.out_of_order_exit`) — a suppressing outer
-          context manager owns the IR consequences of the resumed trace.
+        - a **staged ``with``** whose generated exit was out of order without
+          an exception: its builder close defers to here
+          (:meth:`WithConstruct.out_of_order_exit`). Exceptional abandonment
+          instead invalidates the trace if a host manager resumes execution.
 
         A staged ``if``/``for``/``while`` still open here has no legal
         producer — the rewriter always emits its close (the trailing
@@ -987,10 +995,9 @@ class Interpreter(Generic[V]):
         (``pl.const(...)``, the carried-host-value spelling in the *Parameter
         worlds* section of ``docs/en/dev/language/03-functions.md``).
 
-        The merged values themselves are otherwise unchecked: a name bound
-        on only some paths has no value on the missing path, and that
-        unsoundness is rejected by the IR verifier's use-after-def check at
-        compile time, not here.
+        Staged references bound on only some paths remain the IR verifier's
+        responsibility. Host bindings must retain the missing-path information
+        here because they emit no IR for that verifier to inspect.
         """
         if else_ is not None:
             staged_query = self._frame().is_staged
@@ -1026,16 +1033,22 @@ class Interpreter(Generic[V]):
         staged-initialization guards catch the staged↔host flips at bind
         time; this is the host→host case, visible only here, at the join.
 
-        Both branches binding the *same* host literal is path-independent
-        and stays silent. A name first bound on one branch only (no pre-if
-        value) keeps its documented delegation to the use-site checks.
+        Both branches binding the same clean host literal is path-independent.
+        Poison from either incoming path, or an absent binding on one path,
+        remains control-dependent until an unconditional rebind replaces it.
         """
         staged_query = self._frame().is_staged
         for name, bound in union.items():
             if isinstance(bound, _JoinPoisonedHost) or staged_query(bound):
                 continue  # already poisoned by a nested join, or staged (P2 convergence)
-            then_value = _unwrap_join_poison(then.get(name, _UNBOUND))
-            else_value = _unwrap_join_poison(else_.get(name, _UNBOUND)) if else_ is not None else _UNBOUND
+            then_value = then.get(name, _UNBOUND)
+            else_value = else_.get(name, _UNBOUND) if else_ is not None else _UNBOUND
+            incoming_poison = next(
+                (value for value in (then_value, else_value) if isinstance(value, _JoinPoisonedHost)), None
+            )
+            if incoming_poison is not None:
+                union[name] = incoming_poison
+                continue
             if then_value is not _UNBOUND and else_value is not _UNBOUND:
                 if (
                     not staged_query(then_value)
@@ -1052,9 +1065,15 @@ class Interpreter(Generic[V]):
             # control-dependent. Both branch mappings are popped by now, so
             # the visible binding below is exactly the pre-if value (a bound
             # host ``None`` included — presence is explicit here).
-            prior = _unwrap_join_poison(self._visible_binding(name))
-            if prior is _UNBOUND or staged_query(prior):
-                continue  # first bind (delegated), or the bind-time guards own the flip
+            prior = self._visible_binding(name)
+            if isinstance(prior, _JoinPoisonedHost):
+                union[name] = prior
+                continue
+            if prior is _UNBOUND:
+                union[name] = _JoinPoisonedHost(bound, "is a host value not bound on every staged branch")
+                continue
+            if staged_query(prior):
+                continue  # the bind-time guards own staged/host flips
             if not _host_literals_agree(bound, prior):
                 union[name] = _JoinPoisonedHost(
                     bound,
@@ -1127,6 +1146,24 @@ class Interpreter(Generic[V]):
         self._construct_stack.append(construct)
         return _WithAdapter(self, construct)
 
+    def _discard_construct(self, construct: Construct[V]) -> None:
+        """Remove an abandoned construct without success-path finalization.
+
+        Native with adapters already own __exit__; no skipped close is replayed
+        here. Discard staged branch maps and record that the language Frame
+        cannot resume because its partially emitted state cannot be rolled back.
+        """
+        self._abandoned_staging |= construct.is_staged()
+        if self._construct_stack and self._construct_stack[-1] is construct:
+            self._construct_stack.pop()
+        else:
+            self._construct_stack.remove(construct)
+        self._forget_while_site(construct)
+        if construct is self._pending_result:
+            self._pending_result = None
+        if isinstance(construct, IfConstruct) and construct.is_staged():
+            self._settle_staged_if_branches(construct, Closed(BranchDisposition.DISCARD))
+
     def _exit_with_construct(self, construct: WithConstruct[V], exc: tuple[object, ...] | None) -> None:
         """Close a ``with`` Construct when its generated context manager exits.
 
@@ -1143,11 +1180,11 @@ class Interpreter(Generic[V]):
 
         An exception unwinding *through* a staged with skips its staged close
         entirely (no staged finalization during exceptional exit): the
-        Construct stays on the stack for the success-path :meth:`close` — a
-        suppressing outer context manager owns the IR consequences of the
-        resumed trace — or is discarded with the Sema when the exception
-        escapes. A host with still receives its exception triple and
-        suppression exactly once.
+        Construct stays on the stack until an enclosing host manager discards
+        it or the exception escapes with the one-shot Sema. Discarding partial
+        staging invalidates resumption: the Frame exposes no rollback protocol.
+        A host with still receives its exception triple and suppression exactly
+        once, and host-only abandoned constructs are safely removed.
 
         A normal exit cannot cross an inner pending result construct: a
         result-producing region opened inside the with and not yet finished
@@ -1157,9 +1194,15 @@ class Interpreter(Generic[V]):
         unwinding exit takes the discard path instead — the pending result
         construct dies with the one-shot Sema.
         """
-        self._reject_finalized("with exit")
+        self._reject_finalized("with exit", cleanup=True)
+        unwinding = exc is not None and any(e is not None for e in exc)
+        if unwinding and not construct.is_staged():
+            # An exception skips inner if/loop closing events. Restore the
+            # enclosing host manager's boundary before its __exit__ callback,
+            # which may suppress the exception and resume the generated body.
+            while self._construct_stack and self._construct_stack[-1] is not construct:
+                self._discard_construct(self._construct_stack[-1])
         if self._construct_stack and self._construct_stack[-1] is construct:
-            unwinding = exc is not None and any(e is not None for e in exc)
             if unwinding and construct.is_staged():
                 return
             result = construct.close(exc)
