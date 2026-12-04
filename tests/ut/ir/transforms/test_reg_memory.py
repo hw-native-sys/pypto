@@ -311,8 +311,10 @@ def test_branch_result_does_not_initialize_its_provisional_memref(read_selected,
             initialize(program)
 
 
-def test_branch_result_preserves_dynamic_write_contract():
-    program = parse_program("""
+@pytest.mark.parametrize("written", [False, True])
+def test_branch_result_preserves_dynamic_write_contract(written):
+    full = "pl.tile.full([128], pl.FP32, 0.0)" if written else "pl.tile.create([128], pl.FP32, pl.Mem.Vec)"
+    program = parse_program(f"""
 import pypto.language as pl
 
 @pl.program
@@ -320,7 +322,7 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
         if condition:
-            full = pl.tile.full([128], pl.FP32, 0.0)
+            full = {full}
             selected = pl.yield_(full)
         else:
             buffer = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
@@ -331,10 +333,14 @@ class Before:
         with pl.reg_scope():
             _ = pl.reg.load(selected, 0, lanes=64)
 """)
-    initialize(program)
+    if written:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
 
 
-@pytest.mark.parametrize("stop", ["1", "count"])
+@pytest.mark.parametrize("stop", ["1", "count", "2"])
 @pytest.mark.parametrize("offset", [0, 64])
 @pytest.mark.parametrize("selected_seed", [False, True])
 def test_rebinding_loop_uses_backedge_written_prefix(stop, offset, selected_seed):
@@ -362,8 +368,17 @@ class Before:
             next_tile = pl.yield_(fallback)
         for i, (carry,) in pl.range({stop}, init_values=({seed},)):
             with pl.reg_scope():
-                prefix = pl.reg.load(carry, 0, lanes=64)
-            result = pl.yield_(next_tile)
+                prefix = pl.reg.load(carry, {offset if stop == "2" else 0}, lanes=64)
+            if {stop == "2"}:
+                if condition:
+                    next_value = pl.yield_(left)
+                else:
+                    next_value = pl.yield_(fallback)
+                replacement = pl.yield_(next_value)
+            else:
+                alias = next_tile
+                replacement = pl.yield_(alias)
+            result = pl.yield_(replacement)
         with pl.reg_scope():
             _ = pl.reg.load(result, {offset}, lanes=64)
 """)
@@ -403,7 +418,7 @@ class Before:
     initialize(program)
 
 
-@pytest.mark.parametrize("join,loop", [(False, 0), (True, 0), (True, 1), (True, 2)])
+@pytest.mark.parametrize("join,loop", [(False, 0), (True, 0), (True, 1), (True, 2), (True, 3)])
 def test_vf_tuple_projection_preserves_selected_tile_write(join, loop):
     program = parse_program(f"""
 import pypto.language as pl
@@ -446,8 +461,11 @@ class Before:
                 final_pair = pl.yield_(alias)
             copy = pl.yield_(final_pair)
         else:
-            if {loop == 2}:
-                for j, (initial_pair,) in pl.range(1, init_values=(pair,)):
+            if {loop >= 2}:
+                for j, (initial_pair,) in pl.range({"count" if loop == 3 else "1"}, init_values=(pair,)):
+                    field = initial_pair[1]
+                    with pl.reg_scope():
+                        carried = pl.reg.load(field, lanes=64)
                     replacement = self.write(selected, other)
                     rebound = pl.yield_(replacement)
                 final_copy = pl.yield_(rebound)

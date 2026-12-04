@@ -98,14 +98,26 @@ class RegisterRoots : public IRVisitor {
   // whole alias group avoids rejecting a static read after a dynamic write.
   std::set<const Var*> dynamic_roots;
   std::map<const Var*, const Var*> storage_aliases;
+  std::map<const Var*, ExprPtr> definitions;
+  std::map<const Var*, std::pair<ExprPtr, ExprPtr>> branch_inputs;
+  std::map<const Var*, std::vector<ExprPtr>> tuple_fields;
 
  protected:
   void VisitStmt_(const AssignStmtPtr& stmt) override {
+    auto result = stmt->var_.get();
+    definitions.emplace(result, stmt->value_);
     ExprPtr source = op_predicates::GetBufferAliasSource(stmt->value_);
+    if (auto tuple = As<MakeTuple>(stmt->value_)) {
+      tuple_fields.emplace(result, tuple->elements_);
+    }
     if (auto call = As<Call>(stmt->value_)) {
-      if (auto helper = ResolveVFCall(call, program); helper && As<TileType>(stmt->var_->GetType())) {
+      if (auto helper = ResolveVFCall(call, program)) {
         auto returned = VFReturnedArguments(helper, call);
-        if (returned.size() == 1) source = returned.front();
+        if (As<TupleType>(stmt->var_->GetType())) {
+          tuple_fields.emplace(result, std::move(returned));
+        } else if (returned.size() == 1 && As<TileType>(stmt->var_->GetType())) {
+          source = returned.front();
+        }
       }
     }
     if (auto var = AsVarLike(source)) {
@@ -131,7 +143,10 @@ class RegisterRoots : public IRVisitor {
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       const auto* left = StorageSource(stmt->then_body_->yield_values_[i]);
       const auto* right = StorageSource(stmt->else_body_->yield_values_[i]);
-      if (left && left == right) storage_aliases.emplace(stmt->return_vars_[i].get(), left);
+      auto result = stmt->return_vars_[i].get();
+      branch_inputs.emplace(
+          result, std::make_pair(stmt->then_body_->yield_values_[i], stmt->else_body_->yield_values_[i]));
+      if (left && left == right) storage_aliases.emplace(result, left);
     }
   }
 
@@ -155,7 +170,8 @@ class RegisterRoots : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (auto helper = ResolveVFCall(call, program)) {
-      VisitStmt(BindVFRegion(helper, call));
+      indexed_regions_.push_back(BindVFRegion(helper, call));
+      VisitStmt(indexed_regions_.back());
       return;
     }
     if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
@@ -182,6 +198,8 @@ class RegisterRoots : public IRVisitor {
   }
 
  private:
+  std::vector<RegScopeStmtPtr> indexed_regions_;
+
   void RecordYields(const ControlFlowBodyPtr& body) {
     for (const auto& value : body->yield_values_) {
       auto tile = As<TileType>(value->GetType());
@@ -242,6 +260,7 @@ class InitializationChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     // Check RHS reads before crediting the assignment's produced output.
     IRVisitor::VisitStmt_(stmt);
+    visited_values_.insert(stmt->var_.get());
     auto call = As<Call>(stmt->value_);
     if (!call) {
       BindSelectionAlias(stmt->var_, stmt->value_);
@@ -455,6 +474,7 @@ class InitializationChecker : public IRVisitor {
   // Its MemRef is provisional and cannot prove writes to either source.
   std::map<const Var*, const Var*> selection_roots_;
   std::set<const Var*> caller_managed_;
+  std::set<const Var*> visited_values_;
   // Tuple copies share the per-field lookup table.
   std::map<const Var*, std::shared_ptr<const std::vector<const Var*>>> tuple_selection_roots_;
 
@@ -522,7 +542,7 @@ class InitializationChecker : public IRVisitor {
         if (trips == 1) {
           BindSelectionAlias(carry, carry->initValue_);
         } else {
-          MergeTupleFields(carry, carry->initValue_, backedge);
+          MergeTupleFields(carry, carry->initValue_, backedge, /*before_loop=*/true);
         }
         continue;
       }
@@ -536,9 +556,9 @@ class InitializationChecker : public IRVisitor {
         BindSelectionAlias(carry, carry->initValue_);
       } else {
         auto seed = ReadRegion(carry->initValue_);
-        auto next = ReadRegion(backedge);
-        RecordSelection(carry, std::min(seed.prefix, next.prefix),
-                        seed.caller_managed && next.caller_managed);
+        size_t budget = kMaxBackedgeLookups;
+        auto next = ReadBackedge(backedge, budget);
+        RecordJoinedSelection(carry, seed, next);
       }
     }
     return changed;
@@ -575,8 +595,7 @@ class InitializationChecker : public IRVisitor {
       if (!exit.has_value()) continue;
       // After rollback, the seed represents the zero-trip path.
       auto seed = nonempty ? *exit : ReadRegion(carries[i]->initValue_);
-      RecordSelection(results[i], std::min(exit->prefix, seed.prefix),
-                      exit->caller_managed || seed.caller_managed);
+      RecordJoinedSelection(results[i], *exit, seed);
     }
   }
 
@@ -589,17 +608,13 @@ class InitializationChecker : public IRVisitor {
     }
   }
 
-  void MergeTupleFields(const VarPtr& result, const ExprPtr& then_value, const ExprPtr& else_value) {
-    auto then_var = AsVarLike(then_value);
-    auto else_var = AsVarLike(else_value);
-    auto then_fields = tuple_selection_roots_.find(then_var.get());
-    auto else_fields = tuple_selection_roots_.find(else_var.get());
-    if (then_fields == tuple_selection_roots_.end() || else_fields == tuple_selection_roots_.end()) {
-      return;
-    }
-    const auto& left = *then_fields->second;
-    const auto& right = *else_fields->second;
-    if (left.size() != right.size()) return;
+  void MergeTupleFields(const VarPtr& result, const ExprPtr& then_value, const ExprPtr& else_value,
+                        bool before_loop = false) {
+    auto left_fields = LookupTupleFields(then_value, /*before_loop=*/false);
+    auto right_fields = LookupTupleFields(else_value, before_loop);
+    if (!left_fields || !right_fields || left_fields->size() != right_fields->size()) return;
+    const auto& left = *left_fields;
+    const auto& right = *right_fields;
     // The join retains a field's identity when both incoming tuples select
     // the same storage. Each field is independent of the other results.
     std::vector<const Var*> common(left.size());
@@ -607,6 +622,46 @@ class InitializationChecker : public IRVisitor {
       if (left[field] == right[field]) common[field] = left[field];
     }
     tuple_selection_roots_[result.get()] = std::make_shared<const std::vector<const Var*>>(std::move(common));
+  }
+
+  [[nodiscard]] std::shared_ptr<const std::vector<const Var*>> LookupTupleFields(const ExprPtr& value,
+                                                                                 bool before_loop) const {
+    auto var = AsVarLike(value);
+    auto known = tuple_selection_roots_.find(var.get());
+    if (known != tuple_selection_roots_.end()) return known->second;
+    if (!before_loop) return nullptr;
+    auto indexed = roots_.tuple_fields.find(roots_.StorageSource(value));
+    if (indexed == roots_.tuple_fields.end()) return nullptr;
+    std::vector<const Var*> fields;
+    fields.reserve(indexed->second.size());
+    for (const auto& field : indexed->second) fields.push_back(SelectionRoot(field));
+    return std::make_shared<const std::vector<const Var*>>(std::move(fields));
+  }
+
+  // Pre-loop queries may inspect unvisited value definitions but can only use
+  // writes that have already been analyzed. Bound the search per carry.
+  static constexpr size_t kMaxBackedgeLookups = 64;
+
+  [[nodiscard]] YieldRegion ReadBackedge(const ExprPtr& value, size_t& budget) const {
+    if (budget == 0) return {};
+    --budget;
+    auto var = AsVarLike(value);
+    if (!var) return {};
+    if (SelectionRoot(value) || visited_values_.count(var.get())) return ReadRegion(value);
+    auto branch = roots_.branch_inputs.find(var.get());
+    if (branch != roots_.branch_inputs.end()) {
+      auto left = ReadBackedge(branch->second.first, budget);
+      auto right = ReadBackedge(branch->second.second, budget);
+      YieldRegion result;
+      result.prefix = CommonPrefix(left, right);
+      result.caller_managed = left.caller_managed && right.caller_managed;
+      return result;
+    }
+    auto assigned = roots_.definitions.find(var.get());
+    if (assigned == roots_.definitions.end()) return ReadRegion(value);
+    // An unvisited producer cannot contribute its provisional MemRef facts.
+    if (AsVarLike(assigned->second)) return ReadBackedge(assigned->second, budget);
+    return {};
   }
 
   [[nodiscard]] std::vector<YieldRegion> ReadYields(const IfStmtPtr& stmt,
@@ -636,6 +691,18 @@ class InitializationChecker : public IRVisitor {
     return region;
   }
 
+  // A caller-managed path imposes no static limit. Statically checked
+  // paths still constrain the common prefix, including an unwritten path.
+  static int64_t CommonPrefix(const YieldRegion& left, const YieldRegion& right) {
+    if (left.caller_managed) return right.prefix;
+    if (right.caller_managed) return left.prefix;
+    return std::min(left.prefix, right.prefix);
+  }
+
+  void RecordJoinedSelection(const VarPtr& result, const YieldRegion& left, const YieldRegion& right) {
+    RecordSelection(result, CommonPrefix(left, right), left.caller_managed && right.caller_managed);
+  }
+
   void RecordSelection(const VarPtr& result, int64_t prefix, bool caller_managed) {
     selection_roots_[result.get()] = result.get();
     if (caller_managed) caller_managed_.insert(result.get());
@@ -652,6 +719,7 @@ class InitializationChecker : public IRVisitor {
                    const std::vector<YieldRegion>& else_exits) {
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       const auto& result = stmt->return_vars_[i];
+      visited_values_.insert(result.get());
       auto tile = As<TileType>(result->GetType());
       if (!tile || !tile->memref_) continue;
       const auto& then_exit = then_exits[i];
@@ -664,8 +732,7 @@ class InitializationChecker : public IRVisitor {
         }
         continue;
       }
-      RecordSelection(result, std::min(then_exit.prefix, else_exit.prefix),
-                      then_exit.caller_managed || else_exit.caller_managed);
+      RecordJoinedSelection(result, then_exit, else_exit);
     }
   }
 
