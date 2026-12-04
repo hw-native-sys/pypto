@@ -18,6 +18,7 @@ import pytest
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.ir import IRBuilder
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.runtime import RunConfig
@@ -66,6 +67,38 @@ def _allocation_range(mlir, name_fragment):
 
 
 class TestQuantMxCodegen:
+    @pytest.mark.parametrize("dtype", [pl.FP8E4M3FN, pl.FP8E5M2])
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_explicit_tuple_storage_through_default_pipeline(self, dtype, axis):
+        """Public builder placements survive normal lowering and PTO emission."""
+        quant_shape = [32, 64] if axis == 1 else [64, 32]
+        builder = IRBuilder()
+        span = ir.Span.unknown()
+        with builder.function("kernel", type=ir.FunctionType.InCore) as function:
+            src = builder.func_arg("src", ir.TensorType([32, 64], pl.FP32))
+            out = builder.func_arg("out", ir.TensorType(quant_shape, dtype), direction=ir.ParamDirection.Out)
+            values = builder.let(
+                "values", ir.op.tile.load(src, [0, 0], [32, 64], target_memory=ir.MemorySpace.Vec)
+            )
+            pair = builder.let(
+                "pair",
+                ir.bind_result_storage(
+                    ir.op.tile.tquant_mx(values, group_axis=axis, dtype=dtype),
+                    [ir.MemRef("quantized"), ir.MemRef("scale")],
+                ),
+            )
+            payload = builder.let("payload", ir.TupleGetItemExpr(pair, 0, span))
+            stored = builder.let("stored", ir.op.tile.store(payload, [0, 0], out))
+            builder.return_type(stored.type)
+            builder.return_stmt(stored)
+
+        program = ir.Program([function.get_result()], "BoundQuant", span)
+        mlir = _generate_mlir(program)
+        assert "pto.tmov" in mlir
+        assert ("pto.tquant.mx" in mlir) == (dtype == pl.FP8E4M3FN)
+        if dtype == pl.FP8E5M2:
+            assert "pto.tcvt" in mlir
+
     def test_fp4_raw_small_tile_codegen(self):
         @pl.program
         class Program:

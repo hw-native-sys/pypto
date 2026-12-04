@@ -53,7 +53,8 @@ ExprPtr MxShape(int64_t rows, int64_t cols, const Span& span) {
 }
 
 ExprPtr PackMxExponent(const ExprPtr& exponent, int64_t group_rows, int64_t group_cols, int pack_axis,
-                       bool transpose_scale, LoweringBuilder& b, const Span& span) {
+                       bool transpose_scale, const std::optional<MemRefPtr>& destination, LoweringBuilder& b,
+                       const Span& span) {
   auto& reg = OpRegistry::GetInstance();
   // Axis1 X-to-ZZ needs 64 + ceil(rows/16)*cols scratch bytes. The axis0
   // TMovDnTo2Zz form needs a Vec scratch operand of at least one 32-byte block.
@@ -83,7 +84,14 @@ ExprPtr PackMxExponent(const ExprPtr& exponent, int64_t group_rows, int64_t grou
     x2zz_kwargs.emplace_back("dst_rows", static_cast<int>(group_rows));
     x2zz_kwargs.emplace_back("dst_cols", static_cast<int>(group_cols));
   }
-  auto zz = b.Bind("tq_exp_zz", reg.Create("tile.tmov_x2zz", {exponent, tmp}, x2zz_kwargs, span), span);
+  auto zz_call = reg.Create("tile.tmov_x2zz", {exponent, tmp}, x2zz_kwargs, span);
+  if (destination.has_value()) {
+    // The public composite result may already have an explicit destination.
+    // Forward it to the allocating producer before creating reinterpret/transpose
+    // aliases, so InitMemRef sees one storage identity throughout lowering.
+    zz_call = reg.BindResultStorage(zz_call, {destination});
+  }
+  auto zz = b.Bind("tq_exp_zz", zz_call, span);
   auto scale = b.Bind("tq_scale",
                       reg.Create("tile.reinterpret_view", {zz}, {{"dtype", DataType::FP8E8M0}}, span), span);
   if (transpose_scale) {
@@ -93,7 +101,10 @@ ExprPtr PackMxExponent(const ExprPtr& exponent, int64_t group_rows, int64_t grou
   return scale;
 }
 
-ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis, LoweringBuilder& b, const Span& span) {
+ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis,
+                              const std::optional<MemRefPtr>& payload_destination,
+                              const std::optional<MemRefPtr>& scale_destination, LoweringBuilder& b,
+                              const Span& span) {
   // This recipe needs the native E5M2 narrowing, signed ordering
   // comparisons and the MX exponent-packing operator. Query backend policy
   // through the active pass context, independent of its architecture name.
@@ -130,14 +141,17 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis, LoweringBuilde
     return b.Bind(name, reg.Create(op, args, kwargs, span), span);
   };
   auto i32 = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INT32, span); };
-  auto cast = [&](const std::string& name, const ExprPtr& input, DataType dtype) {
+  auto cast = [&](const std::string& name, const ExprPtr& input, DataType dtype,
+                  const std::optional<MemRefPtr>& destination = std::nullopt) {
     constexpr int kRoundNearestEven = 1;
     std::vector<std::pair<std::string, std::any>> kwargs = {{"target_type", dtype},
                                                             {"mode", kRoundNearestEven}};
     if (dtype == DataType::FP8E5M2) {
       kwargs.emplace_back("saturation_mode", static_cast<int>(SaturationMode::kOn));
     }
-    return bind(name, "tile.cast", {input}, kwargs);
+    auto call = reg.Create("tile.cast", {input}, kwargs, span);
+    if (destination.has_value()) call = reg.BindResultStorage(call, {destination});
+    return b.Bind(name, call, span);
   };
   auto alias = [&](const std::string& name, const ExprPtr& input, DataType dtype) {
     return bind(name, "tile.reinterpret_view", {input}, {{"dtype", dtype}});
@@ -211,8 +225,11 @@ ExprPtr LowerE5M2Quantization(const ExprPtr& src, int group_axis, LoweringBuilde
     // FP32 here, so it needs no reinterpretation of the E5M2 payload.
     oriented = bind("tq_scaled_kn", "tile.transpose", {oriented, MxDimension(0, span), MxDimension(1, span)});
   }
-  const auto payload = cast("tq_quant", oriented, DataType::FP8E5M2);
-  const auto scale = PackMxExponent(exp_bytes, rows, group_cols, 1, group_axis == 0, b, span);
+  // The final cast owns E5M2 payload storage, just as the raw quantizer owns
+  // E4M3FN/FP4 payload storage. Attach placement before publishing its SSA value.
+  const auto payload = cast("tq_quant", oriented, DataType::FP8E5M2, payload_destination);
+  const auto scale =
+      PackMxExponent(exp_bytes, rows, group_cols, 1, group_axis == 0, scale_destination, b, span);
   return std::make_shared<MakeTuple>(std::vector<ExprPtr>{payload, scale}, span);
 }
 
@@ -228,7 +245,19 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   INTERNAL_CHECK_SPAN(group_axis == 0 || group_axis == 1, span)
       << "Internal error: tile.tquant_mx group_axis must be 0 or 1";
   const DataType dtype = call->GetKwarg<DataType>("dtype", DataType::FP8E4M3FN);
-  if (dtype == DataType::FP8E5M2) return LowerE5M2Quantization(src, group_axis, b, span);
+  // Both recipes implement the same public tuple contract. Read placements
+  // before choosing a recipe so every result reaches its actual allocating op.
+  const auto public_types = As<TupleType>(call->GetType());
+  INTERNAL_CHECK_SPAN(public_types && public_types->types_.size() == 2, span)
+      << "Internal error: tile.tquant_mx must return exactly two tile types";
+  const auto public_dst_type = As<TileType>(public_types->types_[0]);
+  const auto public_scale_type = As<TileType>(public_types->types_[1]);
+  INTERNAL_CHECK_SPAN(public_dst_type && public_scale_type, span)
+      << "Internal error: tile.tquant_mx must return tile payload and scale types";
+  if (dtype == DataType::FP8E5M2) {
+    return LowerE5M2Quantization(src, group_axis, public_dst_type->memref_, public_scale_type->memref_, b,
+                                 span);
+  }
   const bool packed_b = group_axis == 0;
 
   if (packed_b) {
@@ -316,13 +345,8 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   auto scaling_tile = bind_typed_create("tq_scaling", aux_rows, scaling_physical_cols, aux_rows, aux_cols,
                                         src_tile->dtype_, TileLayout::none_box);
 
-  auto public_types = As<TupleType>(call->GetType());
-  INTERNAL_CHECK_SPAN(public_types && public_types->types_.size() == 2, span)
-      << "Internal error: tile.tquant_mx must return exactly two tile types";
-  auto public_dst_type = As<TileType>(public_types->types_[0]);
-  INTERNAL_CHECK_SPAN(public_dst_type && (public_dst_type->dtype_ == DataType::FP8E4M3FN ||
-                                          public_dst_type->dtype_ == DataType::FP4E2M1X2),
-                      span)
+  INTERNAL_CHECK_SPAN(
+      public_dst_type->dtype_ == DataType::FP8E4M3FN || public_dst_type->dtype_ == DataType::FP4E2M1X2, span)
       << "Internal error: tile.tquant_mx public destination has an unsupported MX dtype";
 
   // Value-returning TQUANT (gather_compare-style): Bind the TupleType result,
@@ -331,8 +355,13 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   const std::string algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
   std::vector<std::pair<std::string, std::any>> quant_kwargs = {{"dtype", dtype}, {"group_axis", group_axis}};
   if (algorithm != "ocp") quant_kwargs.emplace_back("quant_scale_alg", algorithm);
-  auto raw_tuple = b.Bind(
-      "tq_raw", reg.Create("tile.tquant_mx_raw", {src, max_tile, scaling_tile}, quant_kwargs, span), span);
+  auto raw_call = reg.Create("tile.tquant_mx_raw", {src, max_tile, scaling_tile}, quant_kwargs, span);
+  if (public_dst_type->memref_.has_value()) {
+    // tquant_mx_raw owns the quantized data allocation. Preserve the public
+    // destination on that internal producer before projecting the tuple.
+    raw_call = reg.BindResultStorage(raw_call, {public_dst_type->memref_, std::nullopt});
+  }
+  auto raw_tuple = b.Bind("tq_raw", raw_call, span);
   auto raw_dst = b.Bind("tq_dst", std::make_shared<TupleGetItemExpr>(raw_tuple, 0, span), span);
   auto raw_exp = b.Bind("tq_exp", std::make_shared<TupleGetItemExpr>(raw_tuple, 1, span), span);
 
@@ -345,7 +374,8 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
         b.Bind("tq_quant", reg.Create("tile.reinterpret_view", {raw_dst}, {{"dtype", dtype}}, span), span);
   }
 
-  auto exp_tile = PackMxExponent(raw_exp, group_rows, group_cols, group_axis, packed_b, b, span);
+  auto exp_tile = PackMxExponent(raw_exp, group_rows, group_cols, group_axis, packed_b,
+                                 public_scale_type->memref_, b, span);
   return std::make_shared<MakeTuple>(std::vector<ExprPtr>{dst_tile, exp_tile}, span);
 }
 

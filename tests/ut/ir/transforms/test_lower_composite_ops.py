@@ -38,6 +38,7 @@ _OP_TILE_TQUANT_MX = ir.get_op("tile.tquant_mx").name
 _OP_TILE_TQUANT_MX_RAW = ir.get_op("tile.tquant_mx_raw").name
 _OP_TILE_TMOV_X2ZZ = ir.get_op("tile.tmov_x2zz").name
 _OP_TILE_TRANSPOSE = ir.get_op("tile.transpose").name
+_OP_TILE_CAST = ir.get_op("tile.cast").name
 
 # Primitive tile ops the decomposition is allowed to emit (besides framework
 # infrastructure ops like tile.load / tile.store / tile.move that wrap the
@@ -392,6 +393,50 @@ def test_tquant_mx_is_decomposed_to_value_returning_ops(
 
     twice = passes.lower_composite_ops()(After)
     ir.assert_structural_equal(twice, After)
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP8E4M3FN, DataType.FP8E5M2])
+@pytest.mark.parametrize("group_axis", [0, 1])
+@pytest.mark.parametrize("destinations", [("quantized", "scale"), ("quantized", None), (None, "scale")])
+def test_tquant_mx_forwards_bound_tuple_storage_to_allocating_lowerings(dtype, group_axis, destinations):
+    """Both quantization recipes preserve complete and partial result placements."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    span = ir.Span.unknown()
+    source_type = ir.TileType([32, 64], DataType.FP32, None, None, ir.MemorySpace.Vec)
+    source = ir.Var("source", source_type, span)
+    call = _ir_ops_tile.tquant_mx(source, group_axis=group_axis, dtype=dtype, span=span)
+    bound = ir.bind_result_storage(call, [ir.MemRef(name) if name else None for name in destinations])
+    result = ir.Var("result", bound.type, span)
+    function = ir.Function(
+        "main",
+        [source],
+        [],
+        ir.AssignStmt(result, bound, span),
+        span,
+        ir.FunctionType.InCore,
+    )
+
+    lowered = passes.lower_composite_ops()(ir.Program([function], "BoundTQuant", span))
+    bound_calls: dict[str, list[str]] = {}
+
+    class Collector(ir.IRVisitor):
+        def visit_call(self, op):
+            if op.op.name not in {_OP_TILE_TQUANT_MX_RAW, _OP_TILE_TMOV_X2ZZ, _OP_TILE_CAST}:
+                return super().visit_call(op)
+            types = op.type.types if isinstance(op.type, ir.TupleType) else [op.type]
+            for index, type_ in enumerate(types):
+                if isinstance(type_, ir.TileType) and type_.memref is not None:
+                    bound_calls.setdefault(op.op.name, []).append(f"{index}:{type_.memref.base_.name_hint}")
+            super().visit_call(op)
+
+    Collector().visit_program(lowered)
+    payload_op = _OP_TILE_CAST if dtype == DataType.FP8E5M2 else _OP_TILE_TQUANT_MX_RAW
+    assert bound_calls.get(payload_op, []) == (["0:quantized"] if destinations[0] else [])
+    assert bound_calls.get(_OP_TILE_TMOV_X2ZZ, []) == (["0:scale"] if destinations[1] else [])
+    # Allocation/alias validation must also accept the lowered views, rather
+    # than only preserving the spelling of MemRefs in an intermediate type.
+    passes.init_mem_ref()(passes.flatten_tile_nd_to_2d()(lowered))
 
 
 def test_both_sin_and_cos_in_same_function():
