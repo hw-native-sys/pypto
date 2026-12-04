@@ -27,6 +27,11 @@
 #define __aicore__ [aicore]
 #endif
 
+// Keep this after the qualifier fallbacks so hardware builds retain the
+// [aicore] entry annotation while using simpler's logical SPMD context.
+// get_block_idx/get_block_num come from here.
+#include "intrinsic.h"
+
 namespace {
 
 static constexpr int64_t kTileCount = 256;
@@ -41,6 +46,13 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *local_p
 
 }  // namespace
 
+// multi-block allgather with per-destination-slice partition
+// and per-block end barrier. Multi-block topology
+// convention for a2a_v (symmetric per-block lane publish/wait) but adapts
+// the partition axis to "contiguous slice of destination peers" since
+// allgather has no in-row chunking (one TPUT per peer). When core_num=1,
+// active_blocks=1 and block_idx=0 reduces the kernel to the single-block
+// behavior bit-identical to the single-block implementation.
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *input_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
   __gm__ Tensor *target_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
@@ -56,6 +68,39 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
   int my_rank = static_cast<int>(comm_ctx->rankId);
 
+  // block coordinates + lane clamp.
+  int32_t block_idx = get_block_idx(args);
+  int32_t block_num = get_block_num(args);
+  if (block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
+  // Signal shape: rank-1 [NR] (equivalent to rank-2 [NR, 1]) or rank-2
+  // [NR, signal_stride] with signal_stride >= core_num. The lowering has
+  // already validated this; read shape[1] if rank-2, else default to 1.
+  int64_t signal_stride = 1;
+  if (signal_tensor->ndims >= 2) {
+    signal_stride = static_cast<int64_t>(signal_tensor->shapes[1]);
+  }
+  if (signal_stride <= 0) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
+  // active_blocks caps at signal_stride so a `block_num > signal_stride`
+  // launch has well-defined behavior: the excess blocks return immediately
+  // without touching the barrier. Every rank computes the same
+  // active_blocks because both block_num (launch spec) and signal_stride
+  // (static tensor shape) are uniform.
+  int32_t active_blocks = block_num < static_cast<int32_t>(signal_stride)
+                              ? block_num
+                              : static_cast<int32_t>(signal_stride);
+  if (block_idx >= active_blocks) {
+    pipe_barrier(PIPE_ALL);
+    return;
+  }
+
   int64_t row_numel = 1;
   for (uint32_t dim = 1; dim < target_tensor->ndims; ++dim) {
     row_numel *= static_cast<int64_t>(target_tensor->shapes[dim]);
@@ -65,15 +110,28 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     return;
   }
 
+  // Destination-slice partition. Block `b` of rank `me` owns peers in
+  // [dest_start, dest_end). Slices may be of unequal size when `nranks %
+  // active_blocks != 0` — the last slice holds the remainder. Since every
+  // rank computes the same partition from the same (nranks, active_blocks),
+  // slices are rank-independent. The self-peer is naturally owned by
+  // whichever slice contains my_rank, so the "include self (HCCL identity)"
+  // write is attributed to exactly one block.
+  int dest_start = static_cast<int>(static_cast<int64_t>(block_idx) * nranks / active_blocks);
+  int dest_end =
+      static_cast<int>(static_cast<int64_t>(block_idx + 1) * nranks / active_blocks);
+  if (dest_start >= dest_end) {
+    // Degenerate slice (e.g. active_blocks > nranks): nothing to push, but
+    // still participate in the barrier so the signal lane publishes.
+    dest_start = 0;
+    dest_end = 0;
+  }
+
   // `input` and `target` are two DISTINCT windows. `input` is a per-rank
   // [1, SIZE] staging window holding ONLY this rank's chunk (populated by an
   // earlier publish_step); it is read-only here and NEVER the destination of
   // any incoming TPUT. `target` is [NR, SIZE], write-only here (every incoming
-  // push lands in it) plus the final result read back by the caller. Reusing
-  // one buffer for both roles is a genuine cross-process data race.
-  //
-  // Staging: each rank places its chunk at `input[0, :]`. The kernel pushes
-  // that single row to every peer's `target[my_rank, :]` (allgather).
+  // push lands in it) plus the final result read back by the caller.
   __gm__ {{dtype_cpp}} *input_local =
       reinterpret_cast<__gm__ {{dtype_cpp}} *>(input_tensor->buffer.addr) + input_tensor->start_offset;
   __gm__ {{dtype_cpp}} *target =
@@ -86,9 +144,6 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   using Global = pto::GlobalTensor<{{dtype_cpp}}, ShapeDyn, StrideDyn, pto::Layout::ND>;
   using TileData = pto::Tile<pto::TileType::Vec, {{dtype_cpp}}, 1, kTileCount, pto::BLayout::RowMajor, -1, -1>;
 
-  // Cap the tile at the row width (and kTileCount). TPUT's single-shot path
-  // TLOADs/TSTOREs by Tile::GetValidCol(), NOT GlobalTensor shape — a 256-col
-  // tile with a 64-col transfer over-reads/overwrites adjacent window rows.
   int tile_cols = static_cast<int>(row_numel < kTileCount ? row_numel : kTileCount);
   TileData send_tile(1, tile_cols);
   TASSIGN(send_tile, 0x10000);
@@ -96,12 +151,12 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   int64_t self_row_offset = static_cast<int64_t>(my_rank) * row_numel;
 
   // ==================================================================
-  // Phase 1: push — input[0,:] → every peer's target[my_rank,:].
-  // Source is this rank's single [1, SIZE] staging row (offset 0); the
-  // destination row on each peer is my_rank. Include self (HCCL identity).
-  // Barriers match MakePutCodegenPTO / PTOAS#872.
+  // Phase 1: push — input[0,:] → peer's target[my_rank,:] for each peer
+  // in this block's slice. Include self: when my_rank ∈ [dest_start,
+  // dest_end), the self-copy happens here on exactly the block that owns
+  // my_rank's slice.
   // ==================================================================
-  for (int dest = 0; dest < nranks; ++dest) {
+  for (int dest = dest_start; dest < dest_end; ++dest) {
     __gm__ {{dtype_cpp}} *remote_row = CommRemotePtr(comm_ctx, target + self_row_offset, dest);
 
     for (int64_t base = 0; base < row_numel; base += tile_cols) {
@@ -122,29 +177,39 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   }
 
   // ==================================================================
-  // Phase 2: barrier — notify peers and wait for all (NotifyOp::AtomicAdd).
+  // Phase 2: per-block end barrier.
+  //
+  // Signal lane indexing is identical to the symmetric per-block: block `b` of rank `r`
+  // publishes on EVERY peer's lane `[r, b]` (= signal_base + r *
+  // signal_stride + b in the peer's local addressing). Then waits on its
+  // OWN `[peer, b]` for every peer — "block b of every rank has completed".
+  //
+  // Correctness: a rank exits the kernel only after ALL its blocks have
+  // exited this barrier. The aggregate across blocks 0..active_blocks-1 is
+  // "every rank's every block has completed" = "every rank has pushed its
+  // slice to every peer" = "allgather complete". Per-block semantic is
+  // weaker but the aggregate is tight.
   // ==================================================================
   pipe_barrier(PIPE_ALL);
   dsb(DSB_DDR);
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    __gm__ int32_t *remote_signal = CommRemotePtr(signal_ctx, signal_base + my_rank, peer);
+    __gm__ int32_t *remote_signal =
+        CommRemotePtr(signal_ctx, signal_base + static_cast<int64_t>(my_rank) * signal_stride + block_idx, peer);
     pto::comm::Signal sig(remote_signal);
     pto::comm::TNOTIFY(sig, static_cast<int32_t>(1), pto::comm::NotifyOp::AtomicAdd);
   }
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    pto::comm::Signal sig(signal_base + peer);
+    pto::comm::Signal sig(signal_base + static_cast<int64_t>(peer) * signal_stride + block_idx);
     pto::comm::TWAIT(sig, static_cast<int32_t>(1), pto::comm::WaitCmp::GE);
   }
 
-  // Self-clearing epilogue: each peer's AtomicAdd(+1) left its cell satisfied;
-  // a local self-notify (TNOTIFY on a local address is the same st_atomic the
-  // remote path uses) restores every cell to 0 so the signal is reusable
-  // across calls.
+  // Self-clearing epilogue: restore every lane this block used to 0 so the
+  // signal is reusable across calls. One AtomicAdd(-1) per peer per block.
   for (int peer = 0; peer < nranks; ++peer) {
     if (peer == my_rank) continue;
-    pto::comm::Signal self_sig(signal_base + peer);
+    pto::comm::Signal self_sig(signal_base + static_cast<int64_t>(peer) * signal_stride + block_idx);
     pto::comm::TNOTIFY(self_sig, static_cast<int32_t>(-1), pto::comm::NotifyOp::AtomicAdd);
   }
   pipe_barrier(PIPE_ALL);

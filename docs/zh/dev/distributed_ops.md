@@ -666,7 +666,8 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 默认参数保留 HOST/InCore 实现。详见 [CCU lowering 与源码 ABI](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 ```text
-pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default,
+                     core_num: int = 1) -> DistributedTensorType(target)
 ```
 
 从每个 rank 收集一个 `[1, SIZE]` 本地分块到窗口绑定的 `target` 并返回它——即**窗口即结果**
@@ -676,8 +677,27 @@ pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Defaul
 ```text
 local_data : Tensor[[1, SIZE]]                 -- 本 rank 的分块
  target    : DistributedTensor[[NR, SIZE]]     -- 聚合结果
- signal    : DistributedTensor[[NR, 1]] INT32
+ signal    : DistributedTensor[[NR] | [NR, signal_stride]] INT32
 ```
+
+在 HOST 路径上，signal 可以是 rank-1 `[NR]`（仅当 `core_num == 1`）或 rank-2
+`[NR, signal_stride]`（第二维为常量且 `signal_stride >= core_num`）；InCore 路径
+要求 `[NR, 1]`。
+
+对于 HOST 调用，`core_num` 选择 allgather builtin 使用的 AIV block 数
+（HOST 多核 launch）。与 broadcast / reduce_scatter 的 block 按
+data-row 的 tile 范围分区不同，allgather 的 block 按**目的端 peer 范围**
+分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内
+的对端推送本 rank 的分块。当 `NR % active_blocks != 0` 时切片大小可以不等，
+"包含自身（HCCL identity）" 的 push 自然归属于含有 `my_rank` 的切片所对应的
+block。barrier 采用对称 per-block 拓扑：block `b` 在每个对端的 lane `[r, b]`
+发布，并在本地 `[peer, b]` 上等待每个对端；跨 blocks `0..active_blocks-1`
+的聚合证明"每个 rank 的每个 block 均已完成"——保证了每个对端都已收到每个
+rank 的分块。`core_num` 必须是
+正的编译期 int，且不超过所配置 backend 的 AIV 核数。InCore 调用必须保持
+`core_num == 1`；位于多 block `pl.spmd` launch 中的 InCore collective 会被
+`LowerCompositeOps` 在编译期拒绝。
 
 **形状约定。** 推导器按结构（而非编译期常量）比较 `target.shape[1]` 与
 `local_data.shape[1]`，因此两侧共享的符号是可接受的——运行时分块宽度亦然。轨道的

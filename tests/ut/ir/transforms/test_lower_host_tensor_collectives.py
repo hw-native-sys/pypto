@@ -1120,8 +1120,8 @@ def test_host_allgather_lowers_to_namesake_builtin():
             ir.ArgDirection.InOut,
             ir.ArgDirection.InOut,
         ],
-        kwargs={"dtype": pl.FP32},
-        attrs={"dtype": pl.FP32},
+        kwargs={"dtype": pl.FP32, "core_num": 1},
+        attrs={"dtype": pl.FP32, "core_num": 1},
     )
 
 
@@ -1431,8 +1431,8 @@ def test_host_all_to_all_lowers_to_namesake_builtin():
             ir.ArgDirection.InOut,
             ir.ArgDirection.InOut,
         ],
-        kwargs={"dtype": pl.FP32},
-        attrs={"dtype": pl.FP32},
+        kwargs={"dtype": pl.FP32, "core_num": 1},
+        attrs={"dtype": pl.FP32, "core_num": 1},
     )
 
 
