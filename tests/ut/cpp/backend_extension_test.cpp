@@ -29,6 +29,7 @@
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_flat_gather_spec.h"
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
@@ -294,15 +295,23 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, {}), false);
   ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, scaled), true);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
+  const auto& fixpipe = backend.RequireExtension<b::AscendFixpipeSpec>();
+  using Dest = b::FixpipeDest;
+  assert(fixpipe.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm, false) == !is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, scaled), !is_910);
+  assert(fixpipe.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kGm, false) == !is_910);
+  assert(!fixpipe.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kMat, false));
+  assert(!fixpipe.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kExtractMat, false));
   ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
                 !is_910);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), true);
 
   for (DataType src : {DataType::INT32, DataType::FP32}) {
     auto mat = Tile(DataType::FP16, MemorySpace::Mat);
-    // Both targets dequantize INT32 to FP16, and A5 also scales FP32 to FP16.
+    const bool supported = src == DataType::INT32 || !is_910;
     ExpectSupport(backend, Call("tile.assemble", {mat, Tile(src, MemorySpace::Acc), offsets}, scaled),
-                  src == DataType::INT32 || !is_910);
+                  supported);
+    assert(fixpipe.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat, false) == supported);
   }
   for (DataType src : {DataType::FP16, DataType::BF16, DataType::INT32}) {
     const bool allowed = src == DataType::FP16 || (src == DataType::BF16 && !is_910);

@@ -476,7 +476,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                    tile_view.fractal == ir::tile_view_semantics::kAccFractal,
                op->span_)
         << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
-    codegen.RequireFixpipeWritebackShape(tile, op->span_);
+    codegen.RequireNzStoreShape(tile, op->span_);
     auto rows = As<ir::ConstInt>(valid_shape[0]);
     auto cols = As<ir::ConstInt>(valid_shape[1]);
     auto physical_cols = As<ir::ConstInt>(tile_type->shape_[1]);

@@ -2898,7 +2898,7 @@ void PTOCodegen::RecordTileShapeDefinition(const std::string& descriptor, std::v
   fs_.shape_position = fs_.shape_nodes.size() - 1;
 }
 
-void PTOCodegen::RequireFixpipeWritebackShape(const ir::ExprPtr& acc, const ir::Span& span) {
+void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span) {
   fs_.writeback_shapes.push_back(
       {GetExprAsCode(acc), ir::GetValidShape(As<ir::TileType>(acc->GetType())), span, fs_.shape_position});
 }

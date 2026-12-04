@@ -596,7 +596,10 @@ class PTOCodegen : public CodegenBase {
                                   const ir::ExprPtr& cols);
   /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
   /// shape must agree with the source handle at the writeback.
-  void RequireFixpipeWritebackShape(const ir::ExprPtr& acc, const ir::Span& span);
+  void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
+  void RequireNzStoreShape(const ir::ExprPtr& acc, const ir::Span& span) {
+    RequireFixpipeMoveShape(acc, span);
+  }
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);

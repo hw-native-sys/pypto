@@ -501,12 +501,12 @@ store 会检查未更新分块，而 MAD 并未设置这些分块的 unit flag�
 区域相匹配的累加器窗口，或保持部分更新，直到整个有效区域完成最终累加。
 
 在使用 unit flag 的路径上，最后一个累加生产者必须与
-`pl.store(..., st_phase=pl.STPhase.Final)`（A5 还支持 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`）配对。final 生产者负责置位，final
+带 `st_phase=pl.STPhase.Final` 的 GM store 或整块 Acc 到 Mat 的 move（A5 还支持 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`）配对。final 生产者负责置位，final
 store 负责检查并清位；普通 store 则有意保留默认的
 `pl.STPhase.Unspecified` 行为。可在最终写回之前用对端 TMOV 只检查 flag。
 编译时验证生产与消费两端的配对：绑定 final 生产者的结果，并在同一个直线控制流区域内存储这个
 精确值。缺失或错配的配对会在代码生成前被拒绝，因为它原本会导致设备静默挂死。
-在配对 store 清除 flag 之前，final 结果可经普通 SSA 别名转发，也可被只检查 flag 的对端写回或 Partial GM 写回读取。每次 Partial 写回可写入其他输出区域并保持 flag 置位。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
+在配对 store 清除 flag 之前，final 结果可经普通 SSA 别名转发，也可被带 `st_phase=pl.STPhase.Partial` 的 GM、Mat 或受支持的对端写回读取。每次 Partial 写回可写入其他输出区域并保持 flag 置位。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
 完整配对是受支持的；尚未排空的 final 结果跨分支、循环或 scope 边界则会被拒绝。
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) 保留该契约：中间 K 分块
 使用 `Partial`，只有最后一个分块使用 `Final`。显式阶段不会删除其他自动插入的同步。
