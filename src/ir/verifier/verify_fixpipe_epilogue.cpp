@@ -16,9 +16,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -38,31 +39,10 @@
 namespace pypto {
 namespace ir {
 
-std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call) {
-  if (!IsOp(call, "tile.extract") || call->args_.empty() || !call->args_[0]) return {};
-  const auto source = As<TileType>(call->args_[0]->GetType());
-  const auto target = As<TileType>(call->GetType());
-  if (!source || !target) return {};
-  const auto channels = GetFixpipeScaleOperand(call);
-  const bool scaled = channels || GetFixpipeScalarOperand(call) || call->HasKwarg("pre_quant");
-  if (!scaled && !call->GetKwarg<bool>("pre_relu", false) && source->dtype_ == target->dtype_) return {};
-  if ((source->memory_space_ && source->memory_space_ != MemorySpace::Acc) ||
-      (target->memory_space_ && target->memory_space_ != MemorySpace::Mat)) {
-    return "tile.extract FIXPIPE requires an Acc source and Mat destination";
-  }
-  if (channels && handler.GetCapacityBytes(MemorySpace::Scaling) == 0) {
-    return "tile.extract with a FIXPIPE scale tile requires Scaling memory";
-  }
-  if (!CubeMatWritebackUsesFixpipe(source->dtype_, target->dtype_, scaled)) {
-    return "tile.extract unscaled FIXPIPE conversion requires FP32 to FP16 or BF16";
-  }
-  constexpr auto kExtractMat = backend::BackendHandler::FixpipeDest::kExtractMat;
-  if (scaled && !handler.SupportsFixpipePreQuant(source->dtype_, target->dtype_, kExtractMat,
-                                                 HasPackedFixpipeControl(call))) {
-    return "tile.extract pre_quant does not support " + source->dtype_.ToString() + " -> " +
-           target->dtype_.ToString() + " on the '" + handler.GetPtoTargetArch() + "' backend";
-  }
-  return {};
+std::string GetFixpipeExtractError(const backend::Backend& backend, const CallPtr& call) {
+  if (!IsOp(call, "tile.extract")) return {};
+  const auto result = backend.CheckOpSupport(call);
+  return result.status == backend::OpSupportStatus::Unsupported ? result.reason : "";
 }
 
 namespace {
@@ -111,11 +91,9 @@ class FixpipeEpilogueVisitor : public IRVisitor {
 
   void CheckEpilogue(const CallPtr& call) {
     if (IsOp(call, "tile.extract")) {
-      if (const auto* handler = backend_->GetHandler()) {
-        const auto error = GetFixpipeExtractError(*handler, call);
-        if (!error.empty()) {
-          diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
-        }
+      const auto error = GetFixpipeExtractError(*backend_, call);
+      if (!error.empty()) {
+        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
       }
       return;
     }
@@ -151,25 +129,26 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       return;
     }
 
-    const auto* handler = backend_->GetHandler();
-    if (!handler) return;
+    const auto* fixpipe = backend_->GetExtension<backend::AscendFixpipeSpec>();
+    if (!fixpipe) return;
     const auto& src_dtype = source_type->dtype_;
     const auto& dst_dtype = target_type->dtype_;
 
     const auto target_view = tile_view_semantics::GetEffectiveTileView(*target_type);
-    if (move && target_view.slayout == TileLayout::none_box && !handler->SupportsUnboxedMatWriteback()) {
+    if (move && target_view.slayout == TileLayout::none_box && !fixpipe->unboxed_layout) {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
                                 "unboxed Acc-to-Mat TMOV requires target support for ND/DN writeback",
                                 call->span_);
       return;
     }
     if (!has_scale) {
-      if (!handler->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
-        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
-                                  call->op_->name_ + " has no unscaled FIXPIPE writeback from " +
-                                      src_dtype.ToString() + " to " + dst_dtype.ToString() + " on " +
-                                      handler->GetPtoTargetArch(),
-                                  call->span_);
+      if (!fixpipe->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
+            call->op_->name_ + " has no unscaled FIXPIPE writeback from " + src_dtype.ToString() + " to " +
+                dst_dtype.ToString() + " on " +
+                backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch,
+            call->span_);
       }
       return;
     }
@@ -177,12 +156,13 @@ class FixpipeEpilogueVisitor : public IRVisitor {
     const auto support = backend_->CheckOpSupport(call);
     if (support.status != backend::OpSupportStatus::Unsupported) return;
 
-    diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-                              "a '" + src_dtype.ToString() + "' cube accumulator cannot be " +
-                                  (move ? "moved" : "assembled") + " into a '" + dst_dtype.ToString() +
-                                  "' Mat tile with a pre_quant scale on the '" + handler->GetPtoTargetArch() +
-                                  "' backend (function '" + func_name_ + "'): " + support.reason,
-                              call->span_);
+    diagnostics_.emplace_back(
+        DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
+        "a '" + src_dtype.ToString() + "' cube accumulator cannot be " + (move ? "moved" : "assembled") +
+            " into a '" + dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
+            backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
+            "' backend (function '" + func_name_ + "'): " + support.reason,
+        call->span_);
   }
 
   std::vector<Diagnostic>& diagnostics_;
@@ -191,23 +171,6 @@ class FixpipeEpilogueVisitor : public IRVisitor {
 };
 
 }  // namespace
-
-std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest, bool packed_control) {
-  // Every destination any backend's table can name, probed rather than
-  // enumerated per backend, so a new entry in a handler reaches the diagnostic
-  // without a second edit here.
-  static const DataType kCandidates[] = {DataType::INT8,      DataType::UINT8, DataType::FP16,
-                                         DataType::BF16,      DataType::FP32,  DataType::HF8,
-                                         DataType::FP8E4M3FN, DataType::INT16};
-  std::string listed;
-  for (const auto& candidate : kCandidates) {
-    if (!handler.SupportsFixpipePreQuant(src_dtype, candidate, dest, packed_control)) continue;
-    if (!listed.empty()) listed += "/";
-    listed += candidate.ToString();
-  }
-  return listed.empty() ? "none" : listed;
-}
 
 class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
  public:

@@ -39,7 +39,6 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
@@ -1051,16 +1050,12 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
 // ========================================================================
 
 PTOCodegen::PTOCodegen() : backend_(backend::GetBackend()) {
-  CHECK(backend_ != nullptr && backend_->GetHandler() != nullptr)
-      << "PTOCodegen requires a configured backend that exposes a BackendHandler";
+  CHECK(backend_ != nullptr) << "PTOCodegen requires a configured backend";
 }
 
 PTOCodegen::PTOCodegen(const backend::Backend* backend) : backend_(backend) {
   CHECK(backend != nullptr) << "Backend cannot be null";
-  CHECK(backend->GetHandler() != nullptr) << "PTOCodegen requires a backend that exposes a BackendHandler";
 }
-
-const backend::BackendHandler* PTOCodegen::GetBackendHandler() const { return backend_->GetHandler(); }
 
 void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const std::string& pto_op_name,
                                             const ir::Span& span) {

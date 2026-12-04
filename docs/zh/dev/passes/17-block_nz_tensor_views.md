@@ -166,7 +166,7 @@ store call 的返回值仍是目标 tensor 的别名。重建 call 时保留 kwa
 拆分后每条实际 store 都必须满足该上限。
 
 最终发射时，每个实际源都会同时校验 ISA 字段上限，以及
-`StaticPhysicalAllocationBytes` / 后端 handler 的 `GetCapacityBytes(MemorySpace::Acc)`。
+`StaticPhysicalAllocationBytes` / 后端的 `GetMemSize(MemorySpace::Acc)`。
 这些检查约束的是每个实际 Acc tile，不是 GM tensor 的总大小。若固定完整 M 后
 找不到合法的 N/K tile，`AutoTileMatmulL0` 会立即报告专用编译诊断。无法自动拆分的
 生产者/使用模式仍受分配检查和最终 NZ store 检查约束，不能绕过物理限制。

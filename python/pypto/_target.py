@@ -42,11 +42,11 @@ _ARCHES: tuple[BackendType, ...] = (BackendType.Ascend910, BackendType.Ascend950
 def _arch_name(arch: BackendType) -> str:
     """Return the wire name of an architecture (``"a2a3"`` / ``"a5"``).
 
-    Asks the backend handler rather than mapping it here: the C++ side already
+    The C++ backend already
     owns this string — it is what codegen stamps as ``pto.target_arch`` — and a
     second copy in Python is a second thing to keep in step.
     """
-    return _backend_core.get_backend_instance(arch).get_handler().get_pto_target_arch()
+    return _backend_core.get_backend_instance(arch).get_target_name()
 
 
 def _platform_string(arch: BackendType, execution_mode: ExecutionMode) -> str:

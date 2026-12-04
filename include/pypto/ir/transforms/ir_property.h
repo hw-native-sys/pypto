@@ -98,9 +98,9 @@ enum class IRProperty : uint64_t {
                                     ///< re-deriving it
   AccToGmStoreValid,                ///< Every tile.store whose source tile is Acc-resident targets a GM
                                     ///< tensor whose dtype the backend's fix-pipe can narrow into
-                                    ///< (BackendHandler::SupportsAccToGmDtype). A store carrying a
+                                    ///< (Backend::CheckOpSupport). A store carrying a
                                     ///< FIXPIPE epilogue is judged by the scale-bearing table instead
-                                    ///< (BackendHandler::SupportsFixpipePreQuant), which reaches
+                                    ///< (Backend::CheckOpSupport), which reaches
                                     ///< destinations the unscaled one excludes; an epilogue on a
                                     ///< non-Acc source is rejected outright. Verifiable only once
                                     ///< InferTileMemorySpace has resolved memory spaces -- the same DSL
@@ -118,7 +118,7 @@ enum class IRProperty : uint64_t {
   AtomicAddDtypeValid,              ///< Every atomic-add write into GM (tile.store / tensor.assemble /
                                     ///< pld.tensor.put / pld.tile.put / pld.tensor.remote_store /
                                     ///< pld.tile.remote_store) targets a destination dtype the backend's
-                                    ///< store pipe can combine (BackendHandler::SupportsBf16AtomicAdd).
+                                    ///< store pipe can combine (Backend::CheckOpSupport).
                                     ///< Decidable on the user's own IR, so it is a structural property
                                     ///< verified at pipeline input
   AccCompactValid,                  ///< Every tile.matmul_acc / tile.matmul_mx_acc whose lhs valid rows

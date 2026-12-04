@@ -26,7 +26,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
@@ -884,7 +883,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
     // backend-neutral mode instead of making the whole pass require a target.
     if (backend::BackendConfig::IsConfigured()) {
       const auto* ctx = PassContext::Current();
-      handler_ = ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
+      backend_ = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
       allocation_policy_ = pypto::backend::GetBackend()->CreateMemoryAllocatorPolicy();
       BuildFunctionFootprints();
     }
@@ -910,7 +909,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
     // every preceding iteration even when that operation is textually after
     // the load. Reject any known or potentially hidden boundary in the loop
     // subtree.
-    if (!loop_info || !handler_ || loop_info->has_ordering_boundary) return IRMutator::VisitStmt_(op);
+    if (!loop_info || !backend_ || loop_info->has_ordering_boundary) return IRMutator::VisitStmt_(op);
 
     auto stmts = op->body_->stmts_->stmts_;
     std::vector<bool> hoist(stmts.size(), false);
@@ -978,7 +977,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
   std::unordered_map<const Expr*, ParamDirection> param_directions_;
   std::unordered_map<const Var*, const Var*> buffer_roots_;
   std::unordered_set<const Var*> write_roots_;
-  const backend::BackendHandler* handler_{nullptr};
+  const backend::Backend* backend_{nullptr};
   MemoryAllocatorPolicyPtr allocation_policy_;
   std::map<MemorySpace, uint64_t> function_footprints_;
   std::set<MemorySpace> invalid_footprints_;
@@ -1035,7 +1034,7 @@ class LoopInvariantTileLoadHoister : public IRMutator {
       case MemorySpace::Mat:
       case MemorySpace::Left:
       case MemorySpace::Right:
-        return handler_->GetCapacityBytes(space);
+        return backend_->GetMemSize(space);
       default:
         return std::nullopt;
     }

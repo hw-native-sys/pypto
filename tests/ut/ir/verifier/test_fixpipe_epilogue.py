@@ -12,7 +12,7 @@ The cube's fix-pipe can multiply an accumulator by a scalar while it drains L0C,
 which is what makes a *scale-bearing* conversion reachable without vector work:
 ``INT32 -> FP16`` (dequantization), ``INT32 -> INT8`` (requantization),
 ``FP32 -> INT8`` (quantization). Which pairs exist is per-backend and lives in
-``BackendHandler::SupportsFixpipePreQuant``; ``FixpipeEpilogueValid`` enforces it
+``Backend::CheckOpSupport``; ``FixpipeEpilogueValid`` enforces it
 for the Acc->Mat writeback (``tile.assemble``) and ``AccToGmStoreValid`` for the
 Acc->GM one (``tile.store``).
 

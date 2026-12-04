@@ -14,7 +14,7 @@
  * @brief Assemble and validate the backend-owned ISA synchronization declarations.
  */
 
-#include "src/backend/common/isa_macro_resources.h"
+#include "src/backend/ascend/isa_macro_resources.h"
 
 #include <cstdint>
 #include <initializer_list>
@@ -25,8 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/sync/isa_macro_resources.h"
@@ -107,15 +105,16 @@ const Table& GetTable(const std::string& target) {
 
 }  // namespace
 
-std::optional<sync::IsaMacroResources> Backend::FindIsaMacroResources(const std::string& name) const {
-  const auto& table = GetTable(GetHandler()->GetPtoTargetArch());
+std::optional<sync::IsaMacroResources> FindAscendIsaMacroResources(const std::string& target,
+                                                                   const std::string& name) {
+  const auto& table = GetTable(target);
   const auto it = table.find(name);
   if (it == table.end()) return std::nullopt;
   return it->second;
 }
 
-std::vector<std::string> Backend::GetIsaMacroNames() const {
-  const auto& table = GetTable(GetHandler()->GetPtoTargetArch());
+std::vector<std::string> GetAscendIsaMacroNames(const std::string& target) {
+  const auto& table = GetTable(target);
   std::vector<std::string> names;
   names.reserve(table.size());
   for (const auto& item : table) names.push_back(item.first);

@@ -53,6 +53,7 @@ from pypto._function_attrs import (
     EXTERNAL_SOURCE_ATTR,
 )
 from pypto._target import runtime_implementation_name
+from pypto.backend import driver
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
@@ -69,6 +70,8 @@ from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import codegen as _codegen_core
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import passes as _passes
+
+PartialCodegenError = driver.PartialCodegenError
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +95,6 @@ def emit_source_loc_default() -> bool:
         True unless the environment disables source locations.
     """
     return os.environ.get(_EMIT_SOURCE_LOC_ENV, "1").strip().lower() not in _FALSY_ENV_VALUES
-
-
-class PartialCodegenError(RuntimeError):
-    """Codegen failed after producing some output files."""
-
-    def __init__(self, message: str, files: dict[str, str]) -> None:
-        super().__init__(message)
-        self.files = files
 
 
 _ERROR_LINE_RE = re.compile(r"(?:^Error:|\berror:)", re.IGNORECASE)
@@ -1621,9 +1616,8 @@ def _format_signature(directions: list[str]) -> str:
 
 
 def _runtime_name_for_codegen(runtime: _passes.RuntimeKind) -> str:
-    arch = (
-        _backend_core.get_handler().get_pto_target_arch() if _backend_core.is_backend_configured() else None
-    )
+    spec = _backend_core.get_ascend_target_spec() if _backend_core.is_backend_configured() else None
+    arch = spec.pto_target_arch if spec is not None else None
     return runtime_implementation_name(runtime, arch)
 
 
@@ -1865,6 +1859,13 @@ def _build_group_mapping(
     return groups, ungrouped
 
 
+def _get_extra_ptoas_flags() -> list[str]:
+    spec = _backend_core.get_ascend_target_spec()
+    if spec is None:
+        raise ValueError("PTO assembly requires an Ascend target specification")
+    return spec.extra_ptoas_flags
+
+
 def _get_ptoas_flags(
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     passes_dump_dir: str | None = None,
@@ -1892,7 +1893,7 @@ def _get_ptoas_flags(
                 f"--mlir-print-ir-tree-dir={passes_dump_dir}",
             ]
         )
-    flags.extend(_backend_core.get_handler().get_extra_ptoas_flags())
+    flags.extend(_get_extra_ptoas_flags())
     return flags
 
 

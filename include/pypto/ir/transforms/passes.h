@@ -628,8 +628,7 @@ Pass FlattenTileNdTo2D();
  *
  * Requirements:
  * - Input IR must have 2D tile ops (run FlattenTileNdTo2D first)
- * - A BackendHandler must be configured (PassContext) so the arch table
- *   (``a5`` / ``a2a3``) can be selected via ``GetPtoTargetArch()``
+ * - The configured backend supplies the native conversions via AscendCastSpec
  */
 Pass LegalizeTileCast();
 

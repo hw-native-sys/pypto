@@ -11,11 +11,13 @@
 
 #include "pypto/backend/common/backend_registry.h"
 
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -29,7 +31,7 @@ BackendRegistry& BackendRegistry::Instance() {
 }
 
 void BackendRegistry::Register(const std::string& type_name, CreateFunc func) {
-  CHECK(registry_.find(type_name) == registry_.end()) << "Backend type already registered: " << type_name;
+  CHECK(!IsRegistered(type_name)) << "Backend type already registered: " << type_name;
   registry_[type_name] = std::move(func);
 }
 
@@ -37,10 +39,13 @@ std::unique_ptr<Backend> BackendRegistry::Create(const std::string& type_name,
                                                  const std::shared_ptr<const SoC>& soc) {
   throw ValueError(
       "Cannot create backend instances via registry - backends are singletons. "
-      "Use Backend910::Instance() or Backend950::Instance() instead.");
+      "Use GetBackendInstance() instead.");
 }
 
 bool BackendRegistry::IsRegistered(const std::string& type_name) const {
+  for (const auto& entry : singletons_) {
+    if (entry.second.type_name == type_name) return true;
+  }
   return registry_.find(type_name) != registry_.end();
 }
 
@@ -48,30 +53,32 @@ std::unique_ptr<Backend> CreateBackendFromRegistry(const std::string& type_name,
                                                    const std::shared_ptr<const SoC>& soc) {
   throw ValueError(
       "Cannot create backend instances via registry - backends are singletons. "
-      "Use Backend910::Instance() or Backend950::Instance() instead.");
+      "Use GetBackendInstance() instead.");
 }
 
-// Auto-register Backend910 and Backend950
-namespace {
-bool RegisterBackend910() {
-  BackendRegistry::Instance().Register("910", [](const std::shared_ptr<const SoC>& /*unused*/) {
-    throw ValueError("Cannot create Backend910 via registry - use Backend910::Instance()");
-    return std::unique_ptr<Backend>(nullptr);  // Never reached
-  });
-  return true;
+void BackendRegistry::RegisterSingleton(BackendType type, const std::string& type_name,
+                                        const std::string& enum_name, SingletonGetter getter) {
+  CHECK(getter && !IsRegistered(type_name)) << "Invalid or duplicate backend singleton: " << type_name;
+  CHECK(singletons_.find(type) == singletons_.end()) << "Backend type already registered: " << enum_name;
+  const auto* instance = getter();
+  CHECK(instance) << "Null backend singleton: " << enum_name;
+  ordered_singletons_.reserve(singletons_.size() + 1);
+  const auto entry = singletons_.emplace(type, Singleton{type_name, enum_name, instance}).first;
+  ordered_singletons_.insert(ordered_singletons_.begin() + std::distance(singletons_.begin(), entry),
+                             instance);
 }
 
-bool RegisterBackend950() {
-  BackendRegistry::Instance().Register("950", [](const std::shared_ptr<const SoC>& /*unused*/) {
-    throw ValueError("Cannot create Backend950 via registry - use Backend950::Instance()");
-    return std::unique_ptr<Backend>(nullptr);  // Never reached
-  });
-  return true;
+const Backend* BackendRegistry::GetSingleton(BackendType type) const {
+  const auto it = singletons_.find(type);
+  CHECK(it != singletons_.end())
+      << "GetBackendInstance: unexpected BackendType (must be Ascend910 or Ascend950)";
+  return it->second.instance;
 }
 
-static bool backend_910_registered = RegisterBackend910();
-static bool backend_950_registered = RegisterBackend950();
-}  // namespace
+std::string BackendRegistry::GetBackendTypeName(BackendType type) const {
+  const auto it = singletons_.find(type);
+  return it == singletons_.end() ? "Unknown" : it->second.enum_name;
+}
 
 }  // namespace backend
 }  // namespace pypto

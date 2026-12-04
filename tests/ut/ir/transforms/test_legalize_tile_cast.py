@@ -551,8 +551,8 @@ def test_a5_uint32_to_fp32_rejects_narrowing_bridge():
 def test_resolve_arch_without_configured_backend_is_a_noop():
     """With no backend configured the pass must do nothing, not raise.
 
-    The native-cast table belongs to the BackendHandler, so with no backend
-    there is nothing to legalize against. Both PassContext::GetBackendHandler()
+    The native-cast table belongs to the Backend, so with no backend
+    there is nothing to legalize against. Both PassContext::GetBackend()
     and BackendConfig::GetBackend() CHECK-fail when unconfigured, so the pass
     probes IsConfigured() first and returns the function untouched.
 
@@ -594,11 +594,11 @@ def test_resolve_arch_without_configured_backend_is_a_noop():
         (BackendType.Ascend950, "FP16", "INT4", None),
     ],
 )
-def test_native_table_is_owned_by_the_backend_handler(backend_type, src, dst, expected):
-    """Each arch's native-cast table lives on its own BackendHandler.
+def test_native_table_is_owned_by_the_backend_spec(backend_type, src, dst, expected):
+    """Each arch's native-cast table lives on its own Backend.
 
     These four cases are the ones that differ between the two shipped tables,
-    so editing the wrong handler flips exactly this test.
+    so an incorrect target specification changes the expected result here.
     """
     src_dt, dst_dt = getattr(pl, src), getattr(pl, dst)
 

@@ -40,13 +40,6 @@
 
 namespace pypto {
 
-// Forward declaration for PTOCodegen::GetBackendHandler()'s return type. The full
-// definition lives in pypto/backend/common/backend_handler.h and is included by
-// the translation units that call the handler's methods (e.g. op-emit callbacks).
-namespace backend {
-class BackendHandler;
-}  // namespace backend
-
 namespace codegen {
 
 struct TensorParameterView;
@@ -127,13 +120,6 @@ class PTOCodegen : public CodegenBase {
   explicit PTOCodegen(const backend::Backend* backend);
 
   ~PTOCodegen() override = default;
-
-  /**
-   * @brief Backend handler for backend-specific codegen decisions.
-   *
-   * Retained for callers of the legacy handler interface.
-   */
-  [[nodiscard]] const backend::BackendHandler* GetBackendHandler() const;
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }

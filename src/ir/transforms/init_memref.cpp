@@ -36,7 +36,6 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/buffer_type_support.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
@@ -635,8 +634,8 @@ bool IsDenseVectorPrefix(const CallPtr& call, const ShapedTypePtr& parent, const
 /// (the largest bound tile) and checking the bound tiles agree on memory space.
 class DeclaredAllocCollector : public IRVisitor {
  public:
-  DeclaredAllocCollector(const backend::BackendHandler* handler, const VectorCastAlignment& align_vectors)
-      : handler_(handler), align_vectors_(align_vectors) {}
+  DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors)
+      : backend_(target), align_vectors_(align_vectors) {}
 
   DeclaredAllocMap buffers;
 
@@ -659,7 +658,7 @@ class DeclaredAllocCollector : public IRVisitor {
 
     const MemorySpace space = tile_type->GetMemorySpace().value_or(MemorySpace::DDR);
     auto size = utils::StaticPhysicalAllocationBytes(As<TileType>(WithVectorPitch(tile_type, align_vectors_)),
-                                                     space, handler_);
+                                                     space, backend_);
     CHECK_SPAN(size.has_value(), var->span_)
         << "Tile '" << var->name_hint_ << "' is bound to the declared allocation '" << base->name_hint_
         << "' but has a dynamic shape; a declared allocation must be sized at compile time";
@@ -690,7 +689,7 @@ class DeclaredAllocCollector : public IRVisitor {
     }
   }
 
-  const backend::BackendHandler* handler_ = nullptr;
+  const backend::Backend* backend_ = nullptr;
   const VectorCastAlignment& align_vectors_;
   std::map<const Var*, MemorySpace> spaces_;
 };
@@ -698,10 +697,10 @@ class DeclaredAllocCollector : public IRVisitor {
 // Mutator to initialize MemRef for variables
 class InitMemRefMutator : public IRMutator {
  public:
-  InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::BackendHandler* handler,
+  InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::Backend* target,
                     FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
       : declared_allocs_(declared_allocs),
-        handler_(handler),
+        backend_(target),
         func_type_(func_type),
         program_(std::move(program)),
         align_vectors_(align_vectors) {}
@@ -800,7 +799,7 @@ class InitMemRefMutator : public IRMutator {
       }
     }
 
-    auto static_size = utils::StaticPhysicalAllocationBytes(type, *memory_space, handler_);
+    auto static_size = utils::StaticPhysicalAllocationBytes(type, *memory_space, backend_);
     INTERNAL_CHECK_SPAN(!As<TileType>(type) || static_size.has_value(), err_span)
         << "InitMemRef cannot represent the physical allocation size for static tile variable '" << var_name
         << "' without overflowing 64-bit bytes";
@@ -988,7 +987,7 @@ class InitMemRefMutator : public IRMutator {
     // from only the final MemRef size.
     bool non_dense_source = non_dense_view_memrefs_.count(parent_memref) != 0;
     if (auto parent_tile = As<TileType>(source->GetType())) {
-      const auto dense_bytes = utils::StaticPhysicalAllocationBytes(parent_tile, MemorySpace::Vec, handler_);
+      const auto dense_bytes = utils::StaticPhysicalAllocationBytes(parent_tile, MemorySpace::Vec, backend_);
       non_dense_source = non_dense_source || !dense_bytes || *dense_bytes != parent_memref->size_;
     }
     if (auto call = As<Call>(new_value); call && IsOp(call, "tile.reinterpret_view")) {
@@ -1037,7 +1036,7 @@ class InitMemRefMutator : public IRMutator {
           if (pitched != view_type) {
             view_type = pitched;
             view_size =
-                utils::StaticPhysicalAllocationBytes(As<TileType>(pitched), MemorySpace::Vec, handler_)
+                utils::StaticPhysicalAllocationBytes(As<TileType>(pitched), MemorySpace::Vec, backend_)
                     .value_or(view_size);
           }
         }
@@ -1398,7 +1397,7 @@ class InitMemRefMutator : public IRMutator {
   BorrowedTileRoots borrowed_;
   std::set<MemRefPtr> non_dense_view_memrefs_;
   const DeclaredAllocMap& declared_allocs_;
-  const backend::BackendHandler* handler_ = nullptr;
+  const backend::Backend* backend_ = nullptr;
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
   const VectorCastAlignment& align_vectors_;
@@ -1434,7 +1433,6 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   if (backend::BackendConfig::IsConfigured()) {
     target = ctx ? ctx->GetBackend() : backend::GetBackend();
   }
-  const auto* handler = target ? target->GetHandler() : nullptr;
   const auto* spec = target ? target->GetExtension<backend::AscendTargetSpec>() : nullptr;
   const bool requires_level3_tmp_scratch = spec && spec->toolchain.requires_level3_tmp_scratch;
 
@@ -1456,7 +1454,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // bound to it, which is only known after the whole function has been seen.
   VectorCastAlignment align_vectors(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
   if (align_vectors.enabled) align_vectors.VisitStmt(normalized_func->body_);
-  DeclaredAllocCollector declared_alloc_collector(handler, align_vectors);
+  DeclaredAllocCollector declared_alloc_collector(target, align_vectors);
   declared_alloc_collector.VisitStmt(normalized_func->body_);
   const DeclaredAllocMap& declared_allocs = declared_alloc_collector.buffers;
 
@@ -1483,7 +1481,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     }
   }
 
-  InitMemRefMutator mutator(declared_allocs, handler, normalized_func->func_type_, program, align_vectors);
+  InitMemRefMutator mutator(declared_allocs, target, normalized_func->func_type_, program, align_vectors);
 
   std::vector<VarPtr> new_params;
   new_params.reserve(normalized_func->params_.size());

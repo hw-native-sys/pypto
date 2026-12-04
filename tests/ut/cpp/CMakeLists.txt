@@ -71,7 +71,7 @@ add_executable(pypto_sync_isa_macro_resources_test
     ${CMAKE_SOURCE_DIR}/src/core/error.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/core.cpp
     ${CMAKE_SOURCE_DIR}/src/sync/resource_catalog.cpp
-    ${CMAKE_SOURCE_DIR}/src/backend/common/isa_macro_resources_validation.cpp
+    ${CMAKE_SOURCE_DIR}/src/backend/ascend/isa_macro_resources_validation.cpp
 )
 target_include_directories(pypto_sync_isa_macro_resources_test PRIVATE
     ${CMAKE_SOURCE_DIR}

@@ -682,5 +682,35 @@ def test_kernel_cannot_return_a_narrowed_external_view(tmp_path):
         )
 
 
+def test_compile_dispatch_and_partial_output(tmp_path, monkeypatch):
+    # A family override must reach both stages of the public compile entry point.
+    from pypto.backend import driver, pto_backend  # noqa: PLC0415
+
+    calls = []
+
+    class RecordingDriver(driver.AscendPtoCompileDriver):
+        def generate(self, *args, **kwargs):
+            calls.append("generate")
+            return super().generate(*args, **kwargs)
+
+        def multi_chip_orch_names(self, program):
+            calls.append("multi_chip_orch_names")
+            return super().multi_chip_orch_names(program)
+
+    monkeypatch.setattr(driver, "_drivers", {})
+    driver.register_compile_driver("ascend", RecordingDriver())
+    ir_compile(VectorAdd, output_dir=str(tmp_path / "complete"), skip_ptoas=True)
+    assert calls == ["generate", "multi_chip_orch_names"]
+
+    def fail(*args, **kwargs):
+        raise pto_backend.PartialCodegenError("partial output", {"partial.pto": "generated"})
+
+    monkeypatch.setattr(pto_backend, "generate", fail)
+    with pytest.raises(driver.PartialCodegenError) as error:
+        ir_compile(VectorAdd, output_dir=str(tmp_path / "partial"), skip_ptoas=True)
+    assert error.value.report == "partial output"
+    assert (tmp_path / "partial" / "partial.pto").read_text() == error.value.files["partial.pto"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

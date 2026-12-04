@@ -16,6 +16,7 @@
 #include <optional>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 
 namespace pypto {
 namespace backend {

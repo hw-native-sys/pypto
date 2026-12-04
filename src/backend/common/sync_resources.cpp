@@ -18,7 +18,7 @@ namespace pypto::sync {
 
 const ResourceCatalog* FindResourceCatalog(const std::string& target) {
   for (const auto* backend : backend::GetBuiltInBackends()) {
-    const auto* catalog = backend->GetExtension<ResourceCatalog>();
+    const auto* catalog = backend->GetSyncResourceCatalog();
     if (catalog && catalog->GetTarget() == target) return catalog;
   }
   return nullptr;

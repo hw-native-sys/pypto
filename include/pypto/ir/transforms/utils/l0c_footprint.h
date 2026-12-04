@@ -20,7 +20,6 @@
 
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -132,13 +131,6 @@ inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type
 /// dimension (the penultimate dimension; leading dimensions are batch axes)
 /// according to the active backend. Dynamic/non-positive shapes and overflow
 /// return nullopt.
-[[nodiscard]] inline std::optional<uint64_t> StaticPhysicalAllocationBytes(
-    const ShapedTypePtr& type, MemorySpace space, const backend::BackendHandler* handler = nullptr) {
-  std::optional<int> alignment;
-  if (space == MemorySpace::Acc && type && handler) alignment = handler->GetL0cMAlignment(type->dtype_);
-  return detail::PhysicalAllocationBytes(type, space, alignment);
-}
-
 [[nodiscard]] inline std::optional<uint64_t> StaticPhysicalAllocationBytes(const ShapedTypePtr& type,
                                                                            MemorySpace space,
                                                                            const backend::Backend& backend) {
@@ -149,6 +141,12 @@ inline std::optional<uint64_t> PhysicalAllocationBytes(const ShapedTypePtr& type
     }
   }
   return detail::PhysicalAllocationBytes(type, space, alignment);
+}
+
+[[nodiscard]] inline std::optional<uint64_t> StaticPhysicalAllocationBytes(
+    const ShapedTypePtr& type, MemorySpace space, const backend::Backend* backend = nullptr) {
+  return backend ? StaticPhysicalAllocationBytes(type, space, *backend)
+                 : detail::PhysicalAllocationBytes(type, space, std::nullopt);
 }
 
 }  // namespace pypto::ir::utils

@@ -6,7 +6,7 @@
 
 `LegalizeTileCast` 是函数级 Pass。对每条 `var = tile.cast(...)`：
 
-1. 通过 `GetTcvtAdjacency()` 向当前 `BackendHandler` 取原生转换表（转录自 pto-isa `tcvt`
+1. 从当前后端的 `AscendCastSpec::edges` 读取原生转换表（转录自 pto-isa `tcvt`
    Supported Conversions）。本 Pass 自身不含任何架构知识，新增后端只需提供自己的表，
    无需改动此处；未配置 backend 时本 Pass 不做任何事。
 2. 已原生且描述符兼容：原样保留（含可被 `AutoTileMatmulL0` FIXPIPE-fold 的

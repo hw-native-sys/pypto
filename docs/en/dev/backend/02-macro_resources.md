@@ -80,7 +80,7 @@ flag-test mode, and emits no flag in automatic mode.
 
 ## Backend integration boundary
 
-Native rules in `src/backend/common/isa_macro_resources*.cpp` collect claims
+Native rules in `src/backend/ascend/isa_macro_resources*.cpp` collect claims
 across implementation variants. Their C++ comments explain hardware conditions
 and shared-helper behavior. A later backend consumer must determine the applicable
 implementation variant from the actual lowering and operands before binding its

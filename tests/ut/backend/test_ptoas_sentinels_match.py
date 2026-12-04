@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pypto.backend import pto_backend
@@ -69,7 +68,7 @@ def test_preprocess_matches_pto_backend() -> None:
 
 
 def test_base_ptoas_flags_subset_of_backend_flags() -> None:
-    """The rebuild path uses base flags only (no backend-handler extras).
+    """The rebuild path uses the base flags shared by both targets.
 
     Both ``pto_rebuild._ptoas_flags`` and ``pto_backend._get_ptoas_flags`` pick
     the ``--pto-level`` from the memory planner (rebuild infers it from the
@@ -102,8 +101,7 @@ def test_base_ptoas_flags_subset_of_backend_flags() -> None:
     ],
 )
 def test_memory_planner_selects_ptoas_level(monkeypatch, planner, expected_level) -> None:
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: [])
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: [])
     assert expected_level in pto_backend._get_ptoas_flags(planner)
 
 
@@ -117,8 +115,7 @@ def test_compile_pto_module_enables_per_unit_pass_dump(tmp_path, monkeypatch) ->
         Path(output_path).write_text("generated cpp")
 
     monkeypatch.setattr(pto_backend, "_run_ptoas", fake_run_ptoas)
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: ["--pto-arch", "a3"])
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: ["--pto-arch", "a3"])
 
     code = "module {}"
     result = pto_backend._compile_pto_module(
@@ -153,8 +150,7 @@ def test_compile_vpto_module_preserves_binary_output(tmp_path, monkeypatch) -> N
         Path(output_path).write_bytes(binary)
 
     monkeypatch.setattr(pto_backend, "_run_ptoas", fake_run_ptoas)
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: [])
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: [])
     result = pto_backend._compile_pto_module(
         'module attributes {pto.target_arch = "a5", pto.backend = "vpto"} {}',
         "register_kernel",

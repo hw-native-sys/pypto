@@ -67,7 +67,7 @@ struct L0TileConfig {
   // emitter supports output-stationary, single-C plans only.
   bool independent_output_tiles = false;
 
-  // L0 capacities in bytes (typically read from BackendHandler::GetCapacityBytes).
+  // L0 capacities in bytes (typically read from Backend::GetMemSize).
   uint32_t l0a_bytes = 0;
   uint32_t l0b_bytes = 0;
   uint32_t l0c_bytes = 0;
@@ -145,7 +145,7 @@ struct L0TileConfig {
   bool c_read = false;
 
   // Cost-model parameters (filled from
-  // BackendHandler::GetL0CostModel). Bandwidths are in BYTES PER CYCLE so the
+  // AscendL0Spec::cost_model). Bandwidths are in BYTES PER CYCLE so the
   // chooser scores wall-clock directly: an exposed drain uses
   // max(C_load, C_mad) + C_drain; dbC=2 overlaps the drain and includes one
   // fill/drain bubble.
