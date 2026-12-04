@@ -1140,6 +1140,8 @@ class PTOCodegen : public CodegenBase {
    * @param use_physical_valid_shape Use `shape_`, ignoring an explicit logical
    *        `tile_view_.valid_shape`, for the alloc operands.
    */
+  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
+  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
   AllocTileFields ComputeAllocTileFields(const std::shared_ptr<const ir::TileType>& tile_type,
                                          bool use_physical_valid_shape = false);
 
@@ -1398,6 +1400,7 @@ class PTOCodegen : public CodegenBase {
     ir::VarPtr current_result_var;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
+    std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
     std::map<const ir::Var*, ir::VarPtr> mx_scale_extract_data;
     /// Paired L0 data derived from a boxed slice, requiring descriptor-based binding.
     std::set<const ir::Var*> mx_scale_subview_data;
@@ -1518,6 +1521,7 @@ class PTOCodegen : public CodegenBase {
       current_result_var.reset();
       current_result_buf.clear();
       current_result_tile_type = nullptr;
+      mx_scale_payloads.clear();
       mx_scale_extract_data.clear();
       mx_scale_subview_data.clear();
       early_bound_mx_scale_extracts.clear();

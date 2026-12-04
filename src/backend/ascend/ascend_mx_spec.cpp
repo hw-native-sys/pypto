@@ -14,7 +14,7 @@
 namespace pypto::backend {
 
 const AscendMxSpec& GetAscend950MxSpec() {
-  static const AscendMxSpec spec{16};
+  static const AscendMxSpec spec{};
   return spec;
 }
 
