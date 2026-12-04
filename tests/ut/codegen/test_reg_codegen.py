@@ -690,8 +690,8 @@ def test_non_a5_codegen_rejects_registers():
         generate(program)
 
 
-def compile_review_pto(source, tmp_path, level="level2", *, known_lowering_error=None):
-    """Compile generated PTO, identifying an expected backend diagnostic when provided."""
+def compile_review_pto(source, tmp_path, level="level2"):
+    """Compile generated PTO through PTOAS."""
     compiler = find_ptoas_binary()
     if compiler is None:
         pytest.skip("PTOAS is unavailable")
@@ -705,8 +705,6 @@ def compile_review_pto(source, tmp_path, level="level2", *, known_lowering_error
         timeout=120,
         check=False,
     )
-    if result.returncode != 0 and known_lowering_error and known_lowering_error in result.stderr:
-        pytest.xfail(known_lowering_error)
     assert result.returncode == 0, result.stderr
     return output
 
@@ -868,21 +866,20 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
     with passes.PassContext([]):
         source = generate(passes.init_mem_ref()(ir.Program([f.get_result()], "Review", SPAN)))
     cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
-    packed_mask = masked and dst_dtype in _CONVERT_PACKED_FP4_DTYPES
-    assert ("!pto.vmi.mask<" in cvt) == (masked and not packed_mask)
-    assert ("pto.vmi.vor " in source) == packed_mask
+    source_zeroing = masked and (
+        dst_dtype in _CONVERT_PACKED_FP4_DTYPES
+        or (
+            src_dtype.is_int()
+            and dst_dtype.is_int()
+            and (src_dtype.get_bit() < dst_dtype.get_bit() or attrs.get("saturate") is False)
+        )
+    )
+    assert ("!pto.vmi.mask<" in cvt) == (masked and not source_zeroing)
+    assert ("pto.vmi.vor " in source) == source_zeroing
     assert "pto.vmi.vsel " not in source
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
-    # PTOAS v0.79 may select a bitcast-only layout for NOSAT integer
-    # narrowing. Pin the diagnostic while still accepting native lowering.
-    bitcast = masked and src_dtype.is_int() and dst_dtype.is_int() and attrs.get("saturate") is False
-    if bitcast:
-        compile_review_pto(
-            source, tmp_path, known_lowering_error="masked pto.vmi.trunci cannot carry its predicate"
-        )
-    else:
-        compile_review_pto(source, tmp_path)
+    compile_review_pto(source, tmp_path)
 
 
 @pytest.mark.ptoas_compile
@@ -901,12 +898,10 @@ def test_masked_convert_integer_unpack(src_dtype, dst_dtype, tmp_path):
 
     with passes.PassContext([]):
         source = generate(passes.init_mem_ref()(ir.Program([kernel], "MaskedIntegerUnpack", SPAN)))
-    assert "pto.vmi.vcvt %x, %keep" in source
+    assert 'pto.vmi.vor %x, %x, %keep {pmode = "zero"}' in source
+    assert "pto.vmi.vcvt %convert_masked_carrier" in source
     assert "pto.vmi.vsel " not in source
-    ext = "extsi" if src_dtype == DataType.INT8 else "extui"
-    compile_review_pto(
-        source, tmp_path, known_lowering_error=f"masked pto.vmi.{ext} cannot carry its predicate"
-    )
+    compile_review_pto(source, tmp_path)
 
 
 @pytest.mark.ptoas_compile

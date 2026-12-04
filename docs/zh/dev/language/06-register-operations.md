@@ -377,8 +377,9 @@ Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
 BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
 普通跨 dtype 转换将源掩码直接传给 `pto.vmi.vcvt`。
-PTOAS v0.79 会在部分整数 unpack 布局和降为 bitcast 的非饱和整数收窄路径上拒绝谓词。
-Packed FP4 编码在配对前通过带谓词的位运算清零未激活的 BF16 lane。
+PTOAS v0.79 对整数拓宽和非饱和整数收窄使用没有谓词操作数的指令。
+PyPTO 在转换前使用带谓词的位运算清零未激活的源 lane。
+Packed FP4 编码也在配对前清零未激活的 BF16 lane。
 省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
 原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。

@@ -426,34 +426,46 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   const auto& args = call->args_;
-  const bool packed_encode = ir::IsOp(call, "reg.convert") &&
-                             ir::As<ir::RegType>(args[0]->GetType())->GetDType() == DataType::BF16 &&
-                             ir::As<ir::RegType>(validated->GetType())->GetDType().IsPackedFp4();
   if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
     return GetTypeString(ir::As<ir::ScalarType>(expr->GetType())->dtype_);
   };
+  const bool convert = ir::IsOp(call, "reg.convert");
+  bool packed_encode = false;
   std::string masked_convert_input;
-  if (packed_encode && args.size() == 2) {
+  if (convert) {
     auto source = ir::As<ir::RegType>(args[0]->GetType());
-    // The FP4 encoder takes one predicate per bf16x2. Apply each BF16
-    // source predicate before pairing, preserving the active lane bits.
-    const auto source_type = operand_type(args[0]);
-    const auto mask_type = operand_type(args[1]);
-    const auto carrier_type = "!pto.vmi.vreg<" + std::to_string(source->GetShape()) + "xui16>";
-    // Use integer carriers to preserve active lane bits, including
-    // encoded floats and the sign of floating-point zero.
-    const auto input = NewNamedTemp("convert_carrier");
-    Emit(input + " = pto.vmi.vinterpret_cast " + GetExprAsCode(args[0]) + " : " + source_type + " -> " +
-         carrier_type);
-    const auto masked = NewNamedTemp("convert_masked_carrier");
-    Emit(masked + " = pto.vmi.vor " + input + ", " + input + ", " + GetExprAsCode(args[1]) +
-         " {pmode = \"zero\"} : " + carrier_type + ", " + carrier_type + ", " + mask_type + " -> " +
-         carrier_type);
-    masked_convert_input = NewNamedTemp("convert_masked_input");
-    Emit(masked_convert_input + " = pto.vmi.vinterpret_cast " + masked + " : " + carrier_type + " -> " +
-         source_type);
+    const auto src = source->GetDType();
+    const auto dst = ir::As<ir::RegType>(validated->GetType())->GetDType();
+    packed_encode = src == DataType::BF16 && dst.IsPackedFp4();
+    // PTOAS lowers integer unpack and NOSAT narrowing through VMI operations
+    // without a predicate operand. Zero the inactive source lanes before vcvt.
+    const bool integer_conversion_without_predicate =
+        src.IsInt() && dst.IsInt() &&
+        (src.GetBit() < dst.GetBit() || !ir::GetKwargOr<bool>(call->kwargs_, "saturate", true));
+    if (args.size() == 2 && (packed_encode || integer_conversion_without_predicate)) {
+      const auto source_type = operand_type(args[0]);
+      auto carrier_type = source_type;
+      auto input = GetExprAsCode(args[0]);
+      if (packed_encode) {
+        // Apply each BF16 source predicate before pairing, preserving its bits.
+        carrier_type = "!pto.vmi.vreg<" + std::to_string(source->GetShape()) + "xui16>";
+        auto carrier = NewNamedTemp("convert_carrier");
+        Emit(carrier + " = pto.vmi.vinterpret_cast " + input + " : " + source_type + " -> " + carrier_type);
+        input = carrier;
+      }
+      auto masked = NewNamedTemp("convert_masked_carrier");
+      Emit(masked + " = pto.vmi.vor " + input + ", " + input + ", " + GetExprAsCode(args[1]) +
+           " {pmode = \"zero\"} : " + carrier_type + ", " + carrier_type + ", " + operand_type(args[1]) +
+           " -> " + carrier_type);
+      masked_convert_input = masked;
+      if (packed_encode) {
+        masked_convert_input = NewNamedTemp("convert_masked_input");
+        Emit(masked_convert_input + " = pto.vmi.vinterpret_cast " + masked + " : " + carrier_type + " -> " +
+             source_type);
+      }
+    }
   }
   auto emit_full_mask = [this](const ir::ExprPtr& vector, const std::string& name_hint) {
     auto lanes = ir::As<ir::RegType>(vector->GetType())->GetShape();
@@ -601,13 +613,14 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     operands = NewNamedTemp("convert_bf16_pair");
     Emit(operands + " = pto.vmi.vinterpret_cast " + input + " : " + operand_type(args[0]) + " -> " + types);
   }
-  for (size_t i = 0; !packed_encode && i < args.size(); ++i) {
+  const size_t operand_count = masked_convert_input.empty() ? args.size() : 1;
+  for (size_t i = 0; !packed_encode && i < operand_count; ++i) {
     const auto& arg = args[i];
     if (!operands.empty()) {
       operands += ", ";
       types += ", ";
     }
-    auto value = GetExprAsCode(arg);
+    auto value = masked_convert_input.empty() ? GetExprAsCode(arg) : masked_convert_input;
     auto type = operand_type(arg);
     if (signed_mull) {
       if (auto reg = ir::As<ir::RegType>(arg->GetType()); reg && reg->GetRegKind() == ir::RegKind::VecReg) {

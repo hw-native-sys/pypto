@@ -11,6 +11,7 @@
 
 import pytest
 from pypto import DataType, backend, ir, passes
+from pypto import language as pl
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 
@@ -281,23 +282,15 @@ def test_strided_load_accepts_uninitialized_gaps():
     initialize(memory_program(writes=(0,), block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2))
 
 
-def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile():
-    ib = IRBuilder()
-    with ib.function("partial_rows", span=SPAN, type=ir.FunctionType.AIV) as f:
-        source = f.param("source", ir.TensorType([8, 16], DataType.FP32), SPAN)
-        loaded = ib.let(
-            "loaded",
-            tile.load(source, [0, 0], [8, 16], valid_shape=[8, 8], target_memory=ir.MemorySpace.Vec),
-        )
-        with ib.reg_scope(SPAN):
-            ib.emit_reg(
-                "read",
-                "reg.load",
-                [loaded, ir.ConstInt(0, DataType.INDEX, SPAN)],
-                {"lanes": 64, "block_stride": 2},
-                SPAN,
-            )
-    initialize(ir.Program([f.get_result()], "PartialRows", SPAN))
+@pytest.mark.parametrize("rows, first_row, lanes", [(8, 0, 64), (512, 300, 16)])
+def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile(rows, first_row, lanes):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[rows, 16], pl.FP32]):
+        loaded = pl.tile.load(source, [0, 0], [rows, 16], valid_shape=[rows, 8], target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            _value = pl.reg.load(loaded, offset=first_row * 16, lanes=lanes, block_stride=2)
+
+    initialize(ir.Program([kernel], "PartialRows", SPAN))
 
 
 def test_strided_load_rejects_an_uninitialized_last_block():

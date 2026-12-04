@@ -537,11 +537,12 @@ Every supported conversion accepts a `mask` with one predicate per source
 lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
 both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
 governs one BF16 value before adjacent lanes are packed.
-PyPTO passes the source predicate directly to `pto.vmi.vcvt` for ordinary
-cross-dtype conversions. PTOAS v0.79 rejects a predicate on some integer
-unpack layouts and on non-saturating integer narrowing lowered as a bitcast.
-Packed FP4 encoding clears inactive BF16 lanes with a predicated bitwise
-operation before pairing. Omitting `mask` converts all logical lanes.
+PyPTO normally passes the source predicate directly to `pto.vmi.vcvt`.
+For integer widening and non-saturating integer narrowing, PTOAS v0.79
+uses operations without a predicate operand. PyPTO clears inactive source
+lanes with a predicated bitwise operation before converting. Packed FP4
+encoding also clears inactive BF16 lanes before pairing. Omitting `mask`
+converts all logical lanes.
 `convert` requires different source and destination dtypes.
 FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
