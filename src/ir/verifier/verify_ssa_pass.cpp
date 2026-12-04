@@ -60,7 +60,6 @@ namespace {
  * - Multiple assignments to the same Var pointer
  * - Scope violations (variable used outside defining scope)
  * - Cardinality mismatches (iter_args vs return_vars, yield counts)
- * - Missing yield statements
  */
 class SSAVerifier : public IRVisitor {
  public:

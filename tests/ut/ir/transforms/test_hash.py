@@ -249,7 +249,7 @@ class TestStructuralHash:
         hash_assign = ir.structural_hash(assign)
         assert hash_assign != 0
 
-    def test_yield_stmt_same_structure_hash(self):
+    def test_control_flow_body_same_structure_hash(self):
         """Test ControlFlowBody nodes with same structure hash."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
@@ -258,15 +258,15 @@ class TestStructuralHash:
         x2 = ir.Var("x", ir.ScalarType(dtype), span)
         y2 = ir.Var("y", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [x1, y1], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x2, y2], span, span)
+        body1 = ir.ControlFlowBody([], [x1, y1], span, span)
+        body2 = ir.ControlFlowBody([], [x2, y2], span, span)
 
-        hash1 = ir.structural_hash(yield_stmt1)
-        hash2 = ir.structural_hash(yield_stmt2)
+        hash1 = ir.structural_hash(body1)
+        hash2 = ir.structural_hash(body2)
         # Different variable pointers result in different hashes without auto_mapping
         assert hash1 != hash2
 
-    def test_yield_stmt_different_vars_hash(self):
+    def test_control_flow_body_different_vars_hash(self):
         """Test ControlFlowBody nodes with different vars hash."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
@@ -274,24 +274,24 @@ class TestStructuralHash:
         y = ir.Var("y", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [x, y], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x, z], span, span)
+        body1 = ir.ControlFlowBody([], [x, y], span, span)
+        body2 = ir.ControlFlowBody([], [x, z], span, span)
 
-        hash1 = ir.structural_hash(yield_stmt1)
-        hash2 = ir.structural_hash(yield_stmt2)
+        hash1 = ir.structural_hash(body1)
+        hash2 = ir.structural_hash(body2)
         assert hash1 != hash2
 
-    def test_yield_stmt_empty_vs_non_empty_hash(self):
+    def test_control_flow_body_empty_vs_non_empty_hash(self):
         """Test ControlFlowBody nodes with empty and non-empty value lists hash differently."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x], span, span)
+        body1 = ir.ControlFlowBody([], [], span, span)
+        body2 = ir.ControlFlowBody([], [x], span, span)
 
-        hash1 = ir.structural_hash(yield_stmt1)
-        hash2 = ir.structural_hash(yield_stmt2)
+        hash1 = ir.structural_hash(body1)
+        hash2 = ir.structural_hash(body2)
         assert hash1 != hash2
 
 

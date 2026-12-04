@@ -65,12 +65,12 @@ class TestWhileStmt:
 
         # Body updates iter_arg
         x_next = ir.Add(x_iter, ir.ConstInt(1, dtype, span), dtype, span)
-        yield_stmt = ir.ControlFlowBody([], [x_next], span, span)
+        body = ir.ControlFlowBody([], [x_next], span, span)
 
         # Return var captures final value
         x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-        while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+        while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 
         assert len(while_stmt.iter_args) == 1
         assert len(while_stmt.return_vars) == 1

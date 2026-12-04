@@ -7758,6 +7758,50 @@ class TestConvertCrossCoreSplitOps:
         assert call is not None, f"{tile_op_name} not found after conversion"
         return call
 
+    @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+    def test_quant_coefficient_yield_keeps_column_copy_in_split_aiv(self, ascend_backend):
+        @pl.program
+        class Source:
+            @pl.function
+            def main(
+                self,
+                src: pl.Tensor[[8, 64], pl.FP32],
+                table: pl.Tensor[[8, 8], pl.FP32],
+                fallback: pl.Tensor[[8, 1], pl.FP32],
+                cond: pl.Scalar[pl.BOOL],
+            ) -> pl.Tensor[[8, 64], pl.INT8]:
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    if cond:
+                        for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                            computed = pl.mul(table, 2.0)
+                            column = pl.slice(computed, [8, 1], [0, 1])
+                        scale = pl.yield_(column)
+                    else:
+                        for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                            other = pl.mul(fallback, 2.0)
+                        scale = pl.yield_(other)
+                    for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        result = pl.quant(src, scale)
+                return result
+
+        lowered = self._convert(Source)
+        properties = passes.IRPropertySet()
+        properties.insert(passes.IRProperty.AivSplitValid)
+        assert not passes.PropertyVerifierRegistry.verify(properties, lowered)
+
+        func = _require_function(lowered, "main_incore_0")
+        assert isinstance(func.body, ir.SeqStmts)
+        branch = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.IfStmt))
+        scope = branch.then_body.stmts.stmts[-1]
+        assert isinstance(scope, ir.SplitAivScopeStmt)
+
+        # Packing the yielded column emits a scalar copy loop, which must run in the
+        # split region where the column was produced.
+        for op_name in ("tile.read", "tile.write"):
+            finder = _AllCallsFinder(op_name)
+            finder.visit_stmt(scope.body)
+            assert finder.found, f"{op_name} missing from the trailing split_aiv region"
+
     def test_aiv_shard_up_down_lowers_to_tile_aiv_shard(self):
         """``pl.aiv_shard(cube_tensor)`` in an UP_DOWN ``split_aiv`` region lowers to
         ``tile.aiv_shard`` with split axis 0 halved ([128, 128] -> [64, 128]) and Vec

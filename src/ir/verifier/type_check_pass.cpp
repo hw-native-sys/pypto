@@ -938,12 +938,12 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
 
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
-    const auto& yield_stmt = op->body_;
+    const auto& body = op->body_;
 
-    if (yield_stmt) {
+    if (body) {
       // Check that all three vectors have the same size
       size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->yield_values_.size();
+      size_t num_yield_values = body->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
@@ -955,7 +955,7 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
         // Check type consistency for each index
         for (size_t i = 0; i < num_iter_args; ++i) {
           const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->yield_values_[i];
+          const auto& yield_value = body->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
@@ -998,12 +998,12 @@ void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
 
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
-    const auto& yield_stmt = op->body_;
+    const auto& body = op->body_;
 
-    if (yield_stmt) {
+    if (body) {
       // Check that all three vectors have the same size
       size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = yield_stmt->yield_values_.size();
+      size_t num_yield_values = body->yield_values_.size();
       size_t num_return_vars = op->return_vars_.size();
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
@@ -1015,7 +1015,7 @@ void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
         // Check type consistency for each index
         for (size_t i = 0; i < num_iter_args; ++i) {
           const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = yield_stmt->yield_values_[i];
+          const auto& yield_value = body->yield_values_[i];
           const auto& return_var = op->return_vars_[i];
 
           if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
