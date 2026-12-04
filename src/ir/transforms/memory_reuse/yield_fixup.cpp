@@ -1664,18 +1664,18 @@ bool IsUnusedAllocStmt(const StmtPtr& stmt, const std::set<const Var*>& used_bas
   return used_bases.find(assign->var_.get()) == used_bases.end();
 }
 
-/// Strip the transient ``pipeline_membership`` attr from every Call once
-/// MemoryReuse has consumed it (in AnalyzeAllocationLifetimes). The attr exists only to
-/// carry pipeline-stage identity from LowerPipelineLoops to here; leaving it on
-/// the IR would ride downstream into later passes and codegen. Stripping at the
-/// end of MemoryReuse keeps the post-reuse IR clean.
+/// Strip transient pipeline membership and diagnostic origins once MemoryReuse
+/// has consumed them. Neither affects downstream passes or codegen; the origin
+/// also appears on software-pipeline calls that carry no membership.
 class StripPipelineMembershipMutator : public IRMutator {
  public:
   ExprPtr VisitExpr_(const CallPtr& op) override {
     auto visited = IRMutator::VisitExpr_(op);
     auto call = As<Call>(visited);
-    if (!call || !call->HasAttr(kPipelineMembershipAttr)) return visited;
-    auto new_attrs = StripAttr(call->attrs_, kPipelineMembershipAttr);
+    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
+      return visited;
+    }
+    auto new_attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
                                   call->GetType(), call->span_);
   }

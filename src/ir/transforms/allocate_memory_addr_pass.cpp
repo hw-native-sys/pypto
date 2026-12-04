@@ -144,9 +144,11 @@ class StripPipelineMembershipMutator : public IRMutator {
   ExprPtr VisitExpr_(const CallPtr& op) override {
     auto visited = IRMutator::VisitExpr_(op);
     auto call = As<Call>(visited);
-    if (!call || !call->HasAttr(kPipelineMembershipAttr)) return visited;
-    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_,
-                                  StripAttr(call->attrs_, kPipelineMembershipAttr), call->GetType(),
+    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
+      return visited;
+    }
+    auto attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
+    return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
                                   call->span_);
   }
 };

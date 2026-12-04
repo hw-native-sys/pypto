@@ -128,6 +128,12 @@ inline constexpr const char* kPipelineDoubleBufferCAttr = "pipeline_double_buffe
 /// record both memberships and stay separated at every level.
 inline constexpr const char* kPipelineMembershipAttr = "pipeline_membership";
 
+/// Diagnostic-only origins of lowered pipeline regions. Records retain each
+/// group's source stage count and loop span independently of its clone count.
+/// Appended by pipeline lowering for PyPTO memory planning and removed with
+/// pipeline_membership once consumed. See pipeline_origin.h for the string codec.
+inline constexpr const char* kPipelineOriginsAttr = "pipeline_origins";
+
 /// Append a ``group:stage`` membership pair to a ``pipeline_membership`` string,
 /// preserving any memberships already present (an inner-loop tag survives when
 /// an enclosing loop re-tags the same tile).

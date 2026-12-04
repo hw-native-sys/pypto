@@ -24,30 +24,17 @@ Non-cross-core pipeline loops are left intact (for LowerPipelineLoops to unroll)
 """
 
 import re
-from typing import cast
+import shlex
 
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
-from pypto.language.parser.text_parser import parse as _parse_text
 
-
-def _strip_membership(program: ir.Program) -> ir.Program:
-    """Re-emit @p program with the transient ``pipeline_membership`` attr removed.
-
-    SkewCrossCorePipeline stamps ``pipeline_membership`` on its produce/consume
-    clones (one stage per clone) so MemoryReuse keeps the per-stage Mat-L1 load
-    buffers private — see ``test_membership_tags_distinct_stage_per_clone``. That is
-    a downstream-only hint, not part of the loop *shape* the before/after tests
-    assert, so strip it before the structural compare. The tiles in these tests
-    carry no other attrs, so dropping the whole ``attrs={...}`` dict is exact."""
-    text = ir.python_print(program)
-    text = re.sub(r',\s*attrs=\{"pipeline_membership":\s*"[^"]*"\}', "", text)
-    return cast(ir.Program, _parse_text(text, filename="<strip-membership>"))
+from .storage_test_utils import without_pipeline_metadata
 
 
 def _skew(program: ir.Program) -> ir.Program:
-    return _strip_membership(passes.skew_cross_core_pipeline()(program))
+    return without_pipeline_metadata(passes.skew_cross_core_pipeline()(program))
 
 
 class TestSkewCrossCorePipeline:
@@ -491,18 +478,25 @@ class TestSkewCrossCorePipeline:
 
         ir.assert_structural_equal(_skew(Before), Expected)
 
-    def test_membership_tags_distinct_stage_per_clone(self):
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS, passes.MemoryPlanner.DSA_RP]
+    )
+    @pytest.mark.parametrize("requested_stage,clone_stages", [(2, 2), (4, 3)])
+    def test_membership_tags_distinct_stage_per_clone(
+        self, requested_stage, clone_stages, planner, pass_verification_instruments
+    ):
         """The skew stamps ``pipeline_membership`` on its produce/consume clones —
         one shared group, a distinct stage per clone (depth-2 → stages 0 and 1).
         MemoryReuse reads this to keep each stage's Mat-L1 load buffer private (the
         buffer separation that fixes the fa_fused_aic over-reuse). This asserts the
-        raw (un-stripped) tags; the shape tests above strip them before comparing."""
+        raw (un-stripped) tags; the shape tests above strip them before comparing.
+        Source stage=4 skews to depth=3, so diagnostic provenance must retain 4."""
 
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, q: pl.Tensor[[64, 64], pl.FP32], out: pl.Tensor[[64, 64], pl.FP32]):
-                for i in pl.pipeline(0, 4, 1, stage=2):
+            def main(self, q: pl.Tensor[[192, 64], pl.FP32], out: pl.Tensor[[192, 64], pl.FP32]):
+                for i in pl.pipeline(0, 12, 1, stage=requested_stage):
                     qa: pl.Tile[[16, 64], pl.FP32] = pl.tile.load(q, [i * 16, 0], [16, 64])
                     rs: pl.Tile[[16, 64], pl.FP32] = pl.tile.add(qa, qa)
                     pl.tile.tpush_to_aiv(rs, split=0)
@@ -510,13 +504,53 @@ class TestSkewCrossCorePipeline:
                     oi: pl.Tile[[16, 64], pl.FP32] = pl.tile.add(e, e)
                     pl.tile.store(oi, [i * 16, 0], out)
 
-        text = ir.python_print(passes.skew_cross_core_pipeline()(Before))
+        class Metadata(ir.IRVisitor):
+            def __init__(self):
+                super().__init__()
+                self.pipeline_spans = []
+                self.origins = []
+
+            def visit_for_stmt(self, op):
+                if op.kind == ir.ForKind.Pipeline:
+                    self.pipeline_spans.append(op.span)
+                super().visit_for_stmt(op)
+
+            def visit_call(self, op):
+                if "pipeline_origins" in op.attrs:
+                    self.origins.append(shlex.split(op.attrs["pipeline_origins"]))
+                super().visit_call(op)
+
+        source = Metadata()
+        source.visit_program(Before)
+        assert len(source.pipeline_spans) == 1
+        source_span = source.pipeline_spans[0]
+
+        with passes.PassContext(pass_verification_instruments, memory_planner=planner):
+            after = passes.skew_cross_core_pipeline()(Before)
+        text = ir.python_print(after)
         tags = re.findall(r'"pipeline_membership":\s*"(\d+):(\d+)"', text)
         assert tags, "skew must stamp pipeline_membership on its produce/consume clones"
         groups = {g for g, _ in tags}
-        stages = {s for _, s in tags}
+        stages = {int(s) for _, s in tags}
         assert len(groups) == 1, f"all clones of one skewed loop share a group, got {groups}"
-        assert stages == {"0", "1"}, f"depth-2 → exactly stages 0 and 1, got {stages}"
+        assert stages == set(range(clone_stages))
+        lowered = Metadata()
+        lowered.visit_program(after)
+        if planner != passes.MemoryPlanner.PYPTO:
+            assert not lowered.origins
+            return
+        assert lowered.origins
+        for origin in lowered.origins:
+            assert len(origin) == 7
+            assert origin[0] in groups
+            assert int(origin[1]) == requested_stage
+            assert list(map(int, origin[2:6])) == [
+                source_span.begin_line,
+                source_span.begin_column,
+                source_span.end_line,
+                source_span.end_column,
+            ]
+            assert origin[6] == source_span.filename
 
 
 if __name__ == "__main__":

@@ -1095,8 +1095,10 @@ class TileToBufferMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(call->op_, call->span_) << "Internal error: device call has no operator";
     // Pipeline membership only constrains storage planning, whose result is
     // already fixed in the MemRefs (AllocateMemoryAddr strips it; PTOAS keeps
-    // it). Every other attribute still needs an explicit conversion contract.
-    CHECK_SPAN(StripAttr(call->attrs_, kPipelineMembershipAttr).empty(), call->span_)
+    // it). Pipeline origins only support diagnostics. Every other attribute
+    // still needs an explicit conversion contract.
+    CHECK_SPAN(StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty(),
+               call->span_)
         << "LowerTileToBuffer: device-call attributes require an explicit conversion contract";
     if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferIndexed(*indexed, call), call->span_)

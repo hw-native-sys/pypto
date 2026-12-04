@@ -17,8 +17,6 @@ lower → canonicalize chain against Expected programs written as plain
 demoted by CanonicalizeIOOrder).
 """
 
-import re
-
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
@@ -644,7 +642,10 @@ class TestAccumulatorMembership:
     (e.g. ``tile.extract(..., target_memory=Acc)``) is a real per-stage buffer and
     stays tagged."""
 
-    def test_pipelined_accumulator_is_not_tagged(self):
+    @pytest.mark.parametrize(
+        "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS, passes.MemoryPlanner.DSA_RP]
+    )
+    def test_pipelined_accumulator_is_not_tagged(self, planner, pass_verification_instruments):
         """A ``tile.matmul`` accumulator inside a ``pl.pipeline`` loop stays
         untagged after lowering, while its operands — and a non-cube Acc producer
         (``tile.extract`` into Acc) — get distinct-stage membership. The tagger is
@@ -679,35 +680,56 @@ class TestAccumulatorMembership:
                     r = pl.yield_(nxt)
                 return r
 
-        After = passes.lower_pipeline_loops()(Before)
-        lines = ir.python_print(After).splitlines()
+        with passes.PassContext(pass_verification_instruments, memory_planner=planner):
+            After = passes.lower_pipeline_loops()(Before)
 
+        class TileCalls(ir.IRVisitor):
+            def __init__(self):
+                super().__init__()
+                self.calls: list[tuple[ir.TileType, ir.Call]] = []
+
+            def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
+                if isinstance(op.var.type, ir.TileType) and isinstance(op.value, ir.Call):
+                    self.calls.append((op.var.type, op.value))
+                super().visit_assign_stmt(op)
+
+        collector = TileCalls()
+        collector.visit_program(After)
+        tracks_origins = planner == passes.MemoryPlanner.PYPTO
+        assert any("pipeline_origins" in call.attrs for _, call in collector.calls) is tracks_origins
+
+        # Inspect attrs directly: formatted calls may split their attrs onto later lines.
         # stage=2 replicates the body into 2 clones. Neither clone's Acc matmul
-        # carries pipeline_membership.
-        acc_matmuls = [ln for ln in lines if "Mem.Acc" in ln and "tile.matmul" in ln]
-        assert len(acc_matmuls) == 2, (
-            f"expected 2 replicated Acc matmuls, got {len(acc_matmuls)}: {acc_matmuls}"
-        )
-        for ln in acc_matmuls:
-            assert "pipeline_membership" not in ln, (
-                f"cube accumulator must not carry pipeline_membership (cube serializes MADs): {ln.strip()}"
+        # carries membership, but origins still identify Acc capacity pressure.
+        acc_matmuls = [
+            call
+            for tile, call in collector.calls
+            if tile.memory_space == ir.MemorySpace.Acc and call.op.name == ir.get_op("tile.matmul").name
+        ]
+        assert len(acc_matmuls) == 2, f"expected 2 replicated Acc matmuls, got {len(acc_matmuls)}"
+        for call in acc_matmuls:
+            assert "pipeline_membership" not in call.attrs, (
+                f"cube accumulator must not carry pipeline_membership (cube serializes MADs): {call.attrs}"
             )
+            assert ("pipeline_origins" in call.attrs) is tracks_origins
 
         # A non-cube Acc producer (Mat->Acc extract) is data movement, not a
         # serialized MAD, so it stays tagged like any operand.
-        acc_extracts = [ln for ln in lines if "Mem.Acc" in ln and "tile.extract" in ln]
+        acc_extracts = [
+            call
+            for tile, call in collector.calls
+            if tile.memory_space == ir.MemorySpace.Acc and call.op.name == ir.get_op("tile.extract").name
+        ]
         assert len(acc_extracts) == 2, f"expected 2 replicated Acc extracts, got {len(acc_extracts)}"
-        for ln in acc_extracts:
-            assert "pipeline_membership" in ln, (
-                f"a non-cube Acc producer (tile.extract) must keep membership: {ln.strip()}"
+        for call in acc_extracts:
+            assert "pipeline_membership" in call.attrs, (
+                f"a non-cube Acc producer (tile.extract) must keep membership: {call.attrs}"
             )
 
         # The operand moves are tagged with distinct-stage membership ("0:0" / "0:1").
-        operand_moves = [ln for ln in lines if "tile.move" in ln]
+        operand_moves = [call for _, call in collector.calls if call.op.name == ir.get_op("tile.move").name]
         assert len(operand_moves) == 4, f"expected 4 replicated operand moves, got {len(operand_moves)}"
-        stages = sorted(
-            m.group(1) for ln in operand_moves if (m := re.search(r'pipeline_membership":\s*"([^"]*)"', ln))
-        )
+        stages = sorted(call.attrs["pipeline_membership"] for call in operand_moves)
         assert stages == ["0:0", "0:0", "0:1", "0:1"], (
             f"pipelined operands must carry distinct-stage membership, got {stages}"
         )

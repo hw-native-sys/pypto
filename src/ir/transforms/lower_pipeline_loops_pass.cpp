@@ -27,12 +27,15 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/pipeline_loop_utils.h"
+#include "pypto/ir/transforms/utils/pipeline_origin.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -107,8 +110,14 @@ int64_t GetConstIntValue(const ExprPtr& expr, const std::string& what) {
 /// before changing either.
 class PipelineMembershipTagger : public IRMutator {
  public:
-  PipelineMembershipTagger(int32_t group, int32_t stage, bool loop_double_buffers_c)
-      : group_(group), stage_(stage), loop_double_buffers_c_(loop_double_buffers_c) {}
+  PipelineMembershipTagger(int32_t group, int32_t stage, bool loop_double_buffers_c, int requested_stage,
+                           Span origin_span, bool track_origins)
+      : group_(group),
+        stage_(stage),
+        loop_double_buffers_c_(loop_double_buffers_c),
+        requested_stage_(requested_stage),
+        origin_span_(std::move(origin_span)),
+        track_origins_(track_origins) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     // Recurse first so nested control flow (e.g. an inner lowered pipeline) is
@@ -143,12 +152,22 @@ class PipelineMembershipTagger : public IRMutator {
     // rather than the per-loop cross-product it would shed back to one.
     const bool is_cube_matmul = call->op_ && call->op_->name_.rfind("tile.matmul", 0) == 0;
     const bool is_cube_accumulator = is_cube_matmul && tile_type->GetMemorySpace() == MemorySpace::Acc;
-    if (is_cube_accumulator && !loop_double_buffers_c_) return visited;
-
-    auto packed = call->GetAttr<std::string>(kPipelineMembershipAttr, std::string());
-    packed = AppendPipelineMembership(packed, group_, stage_);
-    auto new_attrs = StripAttr(call->attrs_, kPipelineMembershipAttr);
-    new_attrs.emplace_back(kPipelineMembershipAttr, std::move(packed));
+    if (is_cube_accumulator && !loop_double_buffers_c_ && !track_origins_) return visited;
+    auto new_attrs = call->attrs_;
+    if (!is_cube_accumulator || loop_double_buffers_c_) {
+      auto packed = call->GetAttr<std::string>(kPipelineMembershipAttr, std::string());
+      packed = AppendPipelineMembership(packed, group_, stage_);
+      new_attrs = StripAttr(new_attrs, kPipelineMembershipAttr);
+      new_attrs.emplace_back(kPipelineMembershipAttr, std::move(packed));
+    }
+    // Origins also cover cube accumulators excluded from membership: reporting
+    // their pressure must not add a new buffer-separation constraint.
+    if (track_origins_) {
+      auto origins = GetPipelineOriginsAttr(call->attrs_);
+      origins = AppendPipelineOrigin(origins, group_, requested_stage_, origin_span_);
+      new_attrs = StripAttr(new_attrs, kPipelineOriginsAttr);
+      new_attrs.emplace_back(kPipelineOriginsAttr, std::move(origins));
+    }
     auto new_call = std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
                                            call->GetType(), call->span_);
     return std::make_shared<AssignStmt>(assign->var_, new_call, assign->span_);
@@ -158,6 +177,9 @@ class PipelineMembershipTagger : public IRMutator {
   int32_t group_;
   int32_t stage_;
   bool loop_double_buffers_c_;
+  int requested_stage_;
+  Span origin_span_;
+  bool track_origins_;
 };
 
 /**
@@ -195,6 +217,8 @@ class PipelineMembershipTagger : public IRMutator {
  */
 class LowerPipelineMutator : public IRMutator {
  public:
+  explicit LowerPipelineMutator(bool track_origins) : track_origins_(track_origins) {}
+
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     if (op->kind_ != ForKind::Pipeline || !op->HasAttr(kPipelineStagesAttr)) {
       return IRMutator::VisitStmt_(op);
@@ -239,6 +263,7 @@ class LowerPipelineMutator : public IRMutator {
   /// Distinct regions get distinct ids so MemoryReuse only forbids cross-stage
   /// reuse *within* a region, never between unrelated pipelines.
   int32_t next_pipeline_group_ = 0;
+  const bool track_origins_;
 
   /// Empty static trip-count path — no replication needed and nothing for
   /// CanonicalizeIOOrder to cluster (the loop never executes). Demote kind to
@@ -285,6 +310,7 @@ class LowerPipelineMutator : public IRMutator {
     // ReplicateBody calls and thus separate groups — main-loop and tail tiles
     // are temporally disjoint and may freely reuse across the group boundary.
     const int32_t group = next_pipeline_group_++;
+    const int requested_stage = op->GetAttr<int>(kPipelineStagesAttr, 1);
 
     std::vector<StmtPtr> clones;
     clones.reserve(static_cast<size_t>(n_clones));
@@ -306,7 +332,8 @@ class LowerPipelineMutator : public IRMutator {
           << cloned_yields.size();
       // Tag this clone's tile definitions with (group, stage=k) so MemoryReuse
       // keeps the F clones' buffers apart (explicit ping-pong constraint).
-      PipelineMembershipTagger tagger(group, static_cast<int32_t>(k), loop_double_buffers_c);
+      PipelineMembershipTagger tagger(group, static_cast<int32_t>(k), loop_double_buffers_c, requested_stage,
+                                      sp, track_origins_);
       cloned_stmts = tagger.VisitStmt(cloned_stmts);
       clones.push_back(cloned_stmts);
       prev_yields = std::move(cloned_yields);
@@ -554,7 +581,8 @@ class LowerPipelineMutator : public IRMutator {
 FunctionPtr TransformLowerPipelineLoops(const FunctionPtr& func) {
   INTERNAL_CHECK(func) << "LowerPipelineLoops cannot run on null function";
   pipeline_loop::CheckExplicitFlagsOutsidePipeline(func->body_);
-  LowerPipelineMutator mutator;
+  // Other planners do not consume MemoryReuse diagnostics and may skip its cleanup.
+  LowerPipelineMutator mutator(GetFunctionMemoryPlanner(func) == MemoryPlanner::PyPTO);
   auto new_body = mutator.VisitStmt(func->body_);
   if (new_body.get() == func->body_.get()) return func;
   auto new_func = MutableCopy(func);

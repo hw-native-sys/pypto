@@ -51,6 +51,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/pipeline_origin.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/memory_reuse/internal.h"
@@ -109,6 +110,95 @@ struct PackedBuffer {
   bool all_retired_scratch_peers = true;
 };
 
+// Diagnostic provenance is indexed separately from the membership used by the
+// packer. Include every member of an allocation family, not just the first
+// producer selected by lifetime analysis. Multiple groups can originate at the
+// same source loop (tails and nested clones), so deduplicate by source and stage.
+using PipelineOriginKey = std::tuple<std::string, int, int, int>;
+using PipelineOriginSet = std::map<PipelineOriginKey, PipelineOrigin>;
+
+class PipelineOriginCollector : public IRVisitor {
+ public:
+  PipelineOriginCollector(const FunctionPtr& func, const std::vector<LifetimeInterval>& lifetimes) {
+    for (const auto& interval : lifetimes) {
+      if (const Var* base = TileMemRefBase(interval.variable)) {
+        base_spaces_.emplace(base, interval.memory_space);
+      }
+    }
+    if (func) VisitStmt(func->body_);
+  }
+
+  [[nodiscard]] const PipelineOriginSet& ForSpace(MemorySpace space) const {
+    auto it = by_space_.find(space);
+    return it == by_space_.end() ? empty_ : it->second;
+  }
+
+  [[nodiscard]] const PipelineOriginSet& ForGroup(MemorySpace space, int32_t group) const {
+    auto it = by_group_.find({space, group});
+    return it == by_group_.end() ? empty_ : it->second;
+  }
+
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    auto space = base_spaces_.find(TileMemRefBase(stmt->var_));
+    // Only tile-producing op Calls carry this provenance. Task submissions
+    // return task/output tuples rather than one on-chip tile allocation.
+    auto call = As<Call>(stmt->value_);
+    if (space != base_spaces_.end() && call) {
+      for (const auto& origin : ParsePipelineOrigins(GetPipelineOriginsAttr(call->attrs_))) {
+        if (!origin.span.is_valid()) continue;
+        PipelineOriginKey key{origin.span.filename_, origin.span.begin_line_, origin.span.begin_column_,
+                              origin.requested_stage};
+        by_space_[space->second].emplace(key, origin);
+        by_group_[{space->second, origin.group}].emplace(std::move(key), origin);
+      }
+    }
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  // Visit initializers once at their binding. Carry references in nested loops
+  // must not re-expand the initializer chains of enclosing loops.
+  void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
+
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
+ private:
+  std::map<const Var*, MemorySpace> base_spaces_;
+  std::map<MemorySpace, PipelineOriginSet> by_space_;
+  std::map<std::pair<MemorySpace, int32_t>, PipelineOriginSet> by_group_;
+  const PipelineOriginSet empty_;
+};
+
+void AppendPipelineDiagnosticContext(std::ostringstream& message, const PipelineOriginSet& origins) {
+  if (origins.empty()) return;
+  if (origins.size() == 1) {
+    message << "; check pipeline(stage=" << origins.begin()->second.requested_stage << ")";
+    return;
+  }
+  message << "; check pipelines ";
+  bool first = true;
+  for (const auto& [key, origin] : origins) {
+    if (!first) message << ", ";
+    first = false;
+    message << "(stage=" << origin.requested_stage << " at " << origin.span.to_string() << ")";
+  }
+}
+
+Span PipelineDiagnosticSpan(const PipelineOriginSet& origins, const FunctionPtr& func) {
+  if (origins.size() == 1) return origins.begin()->second.span;
+  // The message lists every related loop for a shared-space overflow. Do not
+  // make one of them appear to own the whole function's allocation.
+  if (!origins.empty()) return Span::unknown();
+  return func ? func->span_ : Span::unknown();
+}
+
 }  // namespace
 
 /**
@@ -157,6 +247,13 @@ ReuseMap IdentifyReuseOpportunities(
     const std::map<MemorySpace, uint64_t>& reserved_end_by_space, const std::set<const Var*>& pinned_bases,
     const FunctionPtr& func, std::vector<Diagnostic>* out_hints) {
   ReuseMap reuse_map;
+  // Green builds need no provenance walk. A diagnostic constructs this index
+  // once for the function and reuses it across spaces/groups: O(N log N).
+  std::optional<PipelineOriginCollector> origin_collector;
+  auto origins = [&]() -> const PipelineOriginCollector& {
+    if (!origin_collector) origin_collector.emplace(func, lifetimes);
+    return *origin_collector;
+  };
   std::vector<BufferRootCompatibility::Root> buffer_roots(lifetimes.size());
   const auto* buffer_context = PassContext::Current();
   if (buffer_context && buffer_context->GetEnableBufferIR()) {
@@ -770,13 +867,25 @@ ReuseMap IdentifyReuseOpportunities(
             const std::string why =
                 within_budget ? "at any double-buffering depth" : "within the shed-repack budget";
             if (!has_intrinsically_oversized_buffer) {
-              out_hints->emplace_back(
-                  DiagnosticSeverity::Warning, "MemoryReuse", 0,
-                  "capacity-gated reuse could not fit memory space " + MemorySpaceToString(space) + " " +
-                      why + "; fell back to the legacy packing" +
-                      (still_overflows ? " (which also overflows — reduce tile size or stage count)" : "") +
-                      ".",
-                  func ? func->span_ : Span::unknown());
+              const auto& related = origins().ForSpace(space);
+              std::ostringstream message;
+              if (still_overflows && !related.empty()) {
+                // This is the whole space's existing packing footprint, including
+                // scratch, other pipelines, reserves and alignment, not a per-loop
+                // estimate or a new placement decision.
+                message << MemorySpaceToString(space) << " reuse plan exceeds capacity in '"
+                        << (func ? func->name_ : "<unknown>") << "' (" << footprint(buffers) << " B > " << cap
+                        << " B)";
+              } else {
+                message << "capacity-gated reuse could not fit memory space " << MemorySpaceToString(space)
+                        << " " << why << "; fell back to the legacy packing"
+                        << (still_overflows ? " (which also overflows — reduce tile size or stage count)"
+                                            : "")
+                        << ".";
+              }
+              AppendPipelineDiagnosticContext(message, related);
+              out_hints->emplace_back(DiagnosticSeverity::Warning, "MemoryReuse", 0, message.str(),
+                                      PipelineDiagnosticSpan(related, func));
             }
           }
           break;
@@ -857,8 +966,10 @@ ReuseMap IdentifyReuseOpportunities(
             << "relieve the co-residents (smaller or fewer co-live tiles) or reduce the pipeline depth to "
             << achieved << ".";
       }
+      const auto& related = origins().ForGroup(key.first, key.second);
+      AppendPipelineDiagnosticContext(msg, related);
       out_hints->emplace_back(DiagnosticSeverity::PerfHint, "MemoryReuse", 0, "PH-MR-001", msg.str(),
-                              func ? func->span_ : Span::unknown());
+                              PipelineDiagnosticSpan(related, func));
     }
   }
 

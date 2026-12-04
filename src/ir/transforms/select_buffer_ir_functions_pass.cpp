@@ -346,8 +346,9 @@ class BufferKernelSupport : public IRVisitor {
       supported = false;
       return;
     }
-    // Selection must reject metadata that the final lowering cannot carry.
-    if (!StripAttr(call->attrs_, kPipelineMembershipAttr).empty()) {
+    // Storage membership and diagnostic origins do not affect Buffer IR eligibility.
+    // Selection must reject other metadata that the final lowering cannot carry.
+    if (!StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty()) {
       supported = false;
       return;
     }

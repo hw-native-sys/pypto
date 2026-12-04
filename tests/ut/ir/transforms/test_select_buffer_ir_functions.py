@@ -121,6 +121,44 @@ def test_default_recipes_select_emit_roundtrip_and_execute(planner, enabled, ope
     torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize("stage", [2, 4])
+def test_pipeline_diagnostic_origins_preserve_buffer_selection(planner, stage):
+    program = pl.parse_program(f"""
+@pl.program
+class PipelineCopy:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[64, 32], pl.FP32],
+               out: pl.Out[pl.Tensor[[64, 32], pl.FP32]]) -> pl.Tensor[[64, 32], pl.FP32]:
+        for i, (output,) in pl.pipeline(4, stage={stage}, init_values=(out,)):
+            source = pl.load(a, [i * 16, 0], [16, 32])
+            result = pl.add(source, 1.0)
+            stored = pl.store(result, [i * 16, 0], output)
+            output = pl.yield_(stored)
+        return output
+""")
+    before_selection: list[ir.Program] = []
+
+    def capture_selection_input(pass_object: passes.Pass, candidate: ir.Program) -> None:
+        if pass_object.get_name() == "SelectBufferIRFunctions":
+            before_selection.append(candidate)
+
+    instrument = passes.CallbackInstrument(before_pass=capture_selection_input)
+    with passes.PassContext([instrument], memory_planner=planner):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    assert len(before_selection) == 1
+    has_origins = "pipeline_origins" in before_selection[0].as_python()
+    assert has_origins is (planner == passes.MemoryPlanner.PYPTO)
+    assert _kernel(lowered).ir_stage == ir.FunctionIRStage.Buffer
+    assert "pipeline_origins" not in lowered.as_python()
+    source = torch.arange(2048, dtype=torch.float32).reshape(64, 32)
+    output = torch.empty_like(source)
+    namespace = {}
+    exec(torch_codegen(lowered), namespace)  # noqa: S102
+    namespace["kernel"](source, output)
+    torch.testing.assert_close(output, source + 1)
+
+
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("enabled", [None, True, False])
 @pytest.mark.parametrize("rhs_rows", [1, 16])
