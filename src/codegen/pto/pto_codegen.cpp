@@ -64,6 +64,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -2043,8 +2044,17 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
            "source handle (including aliases) to be a compile-time multiple of 16";
   }
 
-  CHECK_SPAN(fs_.vf_received_tiles.empty() || !fs_.has_explicit_pipe_flags, func->span_)
-      << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
+  if (!fs_.vf_received_tiles.empty()) {
+    CHECK_SPAN(!fs_.has_explicit_pipe_flags, func->span_)
+        << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
+    // EVENT insertion still orders the GM store before TFREE in a caller with manual tokens.
+    // The Buffer-ID allocator skips that caller, leaving the FIFO credit unprotected.
+    CHECK_SPAN(!fs_.has_manual_buffer_tokens ||
+                   !func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false),
+               func->span_)
+        << "VF C2V capture with manual buffer tokens requires ptoas_buffer_id_sync=False "
+           "on both peers so PTOAS can order the FIFO release";
+  }
   std::string body_content = stream_.str();
 
   // Render the prologue before flushing constants so constants unique to a

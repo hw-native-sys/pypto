@@ -791,7 +791,7 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
         << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIC function";
     CHECK_SPAN(affinity != CoreAffinity::VECTOR || codegen.IsAIVFunction(), op->span_)
         << op->op_->name_ << " on PIPE_" << ir::PipeTypeToString(pipe) << " requires an AIV function";
-    codegen.RecordExplicitPipeFlag();
+    codegen.RecordManualBufferToken();
     const std::string endpoint = std::string(" \"") + BufferTokenEndpoint(pipe) + "\", ";
     if (auto id = As<ir::ConstInt>(op->args_[0])) {
       codegen.Emit(std::string("pto.") + instruction + endpoint + std::to_string(id->value_) + ", 0");
