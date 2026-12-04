@@ -78,11 +78,15 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
 //    That ordering constraint is a pipeline-position fact, not an IRProperty.
 //    The rewrite swaps one call for another within the existing vocabulary, and
 //    the synthesized function returns its InOut `target` parameter through an
-//    explicit ReturnStmt, so nothing is produced or invalidated. The contiguity
-//    check reads each kernel's writeback map off its ReturnStmt, hence the
-//    ReturnParamsExplicit requirement.
+//    explicit ReturnStmt. A runtime width also lifts returned calls into
+//    assignments so the launch legalizer can guard them, which makes the return
+//    an SSA alias; ``CanonicalizeParamReturns`` re-expresses such a writeback
+//    return as its parameter again. Declaring the property produced keeps that
+//    restoration verified at the pass boundary instead of surfacing at codegen.
+//    The contiguity check reads each kernel's writeback map off its ReturnStmt,
+//    hence the ReturnParamsExplicit requirement.
 inline const PassProperties kLowerL2TensorCollectivesProperties{
-    .required = {IRProperty::ReturnParamsExplicit}};
+    .required = {IRProperty::ReturnParamsExplicit}, .produced = {IRProperty::ReturnParamsExplicit}};
 
 // Rebuild control flow before direction/dependency/runtime-scope analysis.
 // ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.
