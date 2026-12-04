@@ -359,7 +359,8 @@ class BufferEngineCollector : public IRVisitor {
     }
     size_t target = 0;
     const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async");
-    const bool urma = IsOp(op, "pld.tensor.put_async") || urma_get;
+    // Each transfer uses the remote window's URMA domain. Gather reads its local source as device GM.
+    const bool urma = urma_get || IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tile.put_async");
     if (urma_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
       target = 2;
     } else if (IsOp(op, "pld.tensor.remote_store") || IsOp(op, "pld.tile.remote_store")) {

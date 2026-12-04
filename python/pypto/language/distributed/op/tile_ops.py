@@ -46,6 +46,9 @@ def put_async(
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Submit a single-peer PUT from a dense local GM view to a remote window.
 
+    src may be ordinary device GM or a locally readable window in any communication domain.
+    The session is created from the destination window's communication context.
+
     Args:
         dst: Window-bound destination on the remote rank.
         peer: Rank receiving the transfer.
