@@ -146,10 +146,12 @@ The caller keeps the receive alive across outlined VF calls and downstream Tile
 consumers. Before `tfree`, a caller-local SIMD adapter marks the slot as
 `readwrite` on PIPE_V. This models returning its credit. PTOAS can then insert
 an MTE3 → V event pair when a GM store still reads that slot. A caller with
-manual `get_buf` / `rls_buf` can borrow the slot with the default EVENT policy.
-Keep `ptoas_buffer_id_sync=False` on both peers in this case. The opt-in Buffer-ID
-allocator skips callers with manual tokens, so it cannot order the store before
-the slot is released. PyPTO also rejects explicit `set_flag` / `wait_flag` in
+manual `get_buf` / `rls_buf` can borrow the slot with `sync_strategy=passes.AutoSyncStrategy.EVENT`
+and `ptoas_buffer_id_sync=False` on both peers. With BUFID, the allocator
+skips that caller and cannot order the store before the slot is released.
+PyPTO checks this at compilation and when replaying edited PTO. Static manual tokens
+in the other peer alone still allow automatic ordering in the FIFO caller.
+PyPTO also rejects explicit `set_flag` / `wait_flag` in
 this caller because PTOAS can skip automatic event insertion.
 Parameter-backed Tiles, strided or dynamic FIFO
 windows, ungrouped peers, broader Group layouts, grouped SIMT, CPU simulation

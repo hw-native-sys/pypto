@@ -494,6 +494,17 @@ def test_call_config_cannot_change_execution_target(eager_env, copy_kernel, opti
     eager_env.state.close()
 
 
+def test_eager_bufid_rejected_on_bound_a2a3_before_cache_lookup(eager_env, copy_kernel, stub_device_runner):
+    eager_env.init(platform="a2a3")
+    x, out = eager_env.tensor(), eager_env.tensor()
+    copy_kernel(x, 1, out)
+    with pytest.raises(ValueError, match="BUFID requires Ascend950"):
+        copy_kernel(x, 1, out, config=CompileOptions(sync_strategy=passes.AutoSyncStrategy.BUFID))
+    assert len(copy_kernel._cache) == 1
+    assert eager_env.events.count("register") == 1
+    eager_env.state.close()
+
+
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("default_options", [False, True])
 def test_default_compile_target_uses_initialized_config(
@@ -577,6 +588,50 @@ def test_compile_options_change_rebuilds(eager_env, copy_kernel, stub_device_run
     copy_kernel(x, 1, out, config=replace(options, analyze_auto_scopes_for_deps=True))
     assert len(copy_kernel._cache) == 2
     env.state.close()
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_persistent_program_restores_each_sync_policy(
+    ascend_backend, copy_kernel, eager_env, monkeypatch, tmp_path
+):
+    from enum import Enum  # noqa: PLC0415
+
+    from pypto import CacheConfig, cache_stats  # noqa: PLC0415
+    from pypto._identity import ToolchainIdentity  # noqa: PLC0415
+    from pypto.jit import _persistent  # noqa: PLC0415
+
+    # Only the external compiler (copy_kernel), runtime enum, and toolchain inventory are stubbed.
+    eager_env.api.ArgDirection = Enum("ArgDirection", ["IN", "OUT", "INOUT", "SCALAR"])
+    identity = ToolchainIdentity(
+        pypto="a" * 64, runtime="b" * 64, pto_isa="c" * 64, ptoas="d" * 64, device_toolchain="e" * 64
+    )
+    monkeypatch.setattr(_persistent, "capture_toolchain", lambda *args: identity)
+    config = RunConfig(
+        backend_type=ascend_backend,
+        execution_mode=ExecutionMode.ONBOARD,
+        dump_passes=False,
+        cache_config=CacheConfig(root=tmp_path / "cache", enabled=True),
+    )
+    args = torch.zeros(16, 16), 1, torch.zeros(16, 16)
+    configs = {"event": config, "bufid": replace(config, sync_strategy=passes.AutoSyncStrategy.BUFID)}
+    directories = {}
+    before = cache_stats()
+    for name, options in configs.items():
+        compiled = copy_kernel.compile(*args, config=options)
+        directories[name] = compiled._artifact_runtime.handle.directory
+        sidecars = list((directories[name] / "ptoas").glob("*.json"))
+        assert sidecars and all(json.loads(path.read_text())["sync_strategy"] == name for path in sidecars)
+    assert directories["event"] != directories["bufid"]
+
+    copy_kernel._artifact_objects.clear()
+    monkeypatch.setattr(copy_kernel, "_compile", lambda *a, **kw: pytest.fail("unexpected recompilation"))
+    for name, options in configs.items():
+        restored = copy_kernel.compile(*args, config=options)
+        assert restored._artifact_runtime.handle.directory == directories[name]
+        assert restored.program is None
+    after = cache_stats()
+    assert after.generation_builds - before.generation_builds == 2
+    assert after.generated_hits - before.generated_hits == 2
 
 
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])

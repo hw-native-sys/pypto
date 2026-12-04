@@ -7,6 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,14 +93,26 @@ def test_mixed_group_keeps_ptoas_options_when_rebuilding(tmp_path, monkeypatch):
 
     def fake_run_ptoas(pto_path, output_path, ptoas_flags=None):
         assert Path(pto_path).read_text() == emitted
-        assert ptoas_flags == expected_flags
+        assert ptoas_flags == [*expected_flags, "--pto-arch", "a5"]
         Path(output_path).write_text("generated cpp")
 
     monkeypatch.setattr(pto_backend, "_run_ptoas", fake_run_ptoas)
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: [])
+    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: ["--pto-arch", "a5"])
     monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
     planner = pto_backend._group_memory_planner(members, passes.MemoryPlanner.PYPTO)
     assert pto_backend._compile_pto_module(emitted, "mixed", str(tmp_path), planner) == "generated cpp"
+    path = tmp_path / "ptoas" / "mixed.pto"
+    assert json.loads(path.with_suffix(".json").read_text()) == {
+        "sync_strategy": "bufid",
+        "ptoas_flags": [*expected_flags, "--pto-arch", "a5"],
+    }
+    assert pto_rebuild.read_sync_metadata(path, pto_rebuild._ptoas_flags(emitted)) == [
+        *expected_flags,
+        "--pto-arch",
+        "a5",
+    ]
+    path.with_suffix(".json").unlink()
+    assert pto_rebuild.read_sync_metadata(path, pto_rebuild._ptoas_flags(emitted)) == expected_flags
 
 
 def test_mixed_group_rejects_inconsistent_buffer_id_sync_options():
