@@ -437,7 +437,9 @@ class Before:
 
 
 @pytest.mark.parametrize("remote_written", [False, True])
-def test_selected_tile_remote_write_uses_explicit_valid_extent(remote_written):
+@pytest.mark.parametrize("slice_view", [False, True])
+def test_selected_tile_remote_write_uses_explicit_valid_extent(remote_written, slice_view):
+    view = "pl.tile.slice(adjusted, [1, 64], [0, 0])" if slice_view else "adjusted"
     mark = "pl.tile.mark_remote_written(view)" if remote_written else ""
     program = parse_program(f"""
 import pypto.language as pl
@@ -452,7 +454,8 @@ class Before:
             selected = pl.yield_(first)
         else:
             selected = pl.yield_(second)
-        view = pl.tile.set_validshape(selected, 1, valid)
+        adjusted = pl.tile.set_validshape(selected, 1, valid)
+        view = {view}
         {mark}
         with pl.reg_scope():
             loaded = pl.reg.load(view, lanes=64)
@@ -586,6 +589,38 @@ class Before:
             result = pl.yield_(replacement)
 """)
     if initialized:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("tail_written", [False, True])
+def test_loop_backedge_slice_translates_conditional_prefix(tail_written):
+    other = (
+        "pl.tile.full([128], pl.FP32, 2.0)" if tail_written else "pl.tile.create([128], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        seed = pl.tile.full([64], pl.FP32, 0.0)
+        full = pl.tile.full([128], pl.FP32, 1.0)
+        other = {other}
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                loaded = pl.reg.load(carry, lanes=64)
+            if condition:
+                selected = pl.yield_(full)
+            else:
+                selected = pl.yield_(other)
+            view = pl.tile.slice(selected, [64], [64])
+            result = pl.yield_(view)
+""")
+    if tail_written:
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
