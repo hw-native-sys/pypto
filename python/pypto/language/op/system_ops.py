@@ -74,6 +74,7 @@ __all__ = [
     "task_dummy",
     "available_cluster_count",
     "available_aiv_count",
+    "assert_",
 ]
 
 
@@ -759,3 +760,22 @@ def available_aiv_count(*, span: Span | None = None) -> Scalar:
     """
     call = _ir_ops.available_aiv_count(span=span)
     return Scalar(DataType.INT32, call)
+
+
+def assert_(
+    predicate: Scalar | Expr,
+    *,
+    message: str,
+    code: str = "SIMPLER_ERROR_INVALID_ARGS",
+    span: Span | None = None,
+) -> Call:
+    """Runtime assertion: on a false ``predicate`` at run time, the emitted
+    orchestration calls ``rt_report_fatal(code, message)`` and latches the error
+    (every later submit / scope boundary is turned into a no-op).
+
+    Compiler-inserted; typically emitted by lowering passes guarding dynamic
+    launch parameters. Exposed through the DSL surface so printed IR with a
+    ``pl.system.assert_(...)`` call round-trips through the parser.
+    """
+    pred = predicate.unwrap() if isinstance(predicate, Scalar) else predicate
+    return _ir_ops.assert_(pred, message=message, code=code, span=span)
