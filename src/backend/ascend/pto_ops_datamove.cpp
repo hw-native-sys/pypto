@@ -2051,8 +2051,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
                          op->span_)
                   << "tile.move has no native unscaled Acc-to-Mat conversion on this target";
               std::string ins = codegen.GetExprAsCode(src) + " : " + codegen.GetExprTypeAnnotation(src);
-              if (scale)
+              if (scale) {
                 ins += ", " + codegen.GetExprAsCode(scale) + " : " + codegen.GetExprTypeAnnotation(scale);
+              }
               codegen.Emit("pto.tmov ins(" + ins + ") outs(" + codegen.GetCurrentResultTarget() + " : " +
                            codegen.GetCurrentResultTileBufTypeString() + ")" +
                            (attrs.empty() ? "" : " {" + attrs + "}"));
