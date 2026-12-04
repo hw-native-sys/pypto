@@ -372,27 +372,36 @@ class Before:
             initialize(program)
 
 
-def test_register_store_result_keeps_initialized_loop_carry():
-    program = parse_program("""
+@pytest.mark.parametrize("conditional", [False, True])
+def test_register_store_result_keeps_initialized_loop_carry(conditional):
+    program = parse_program(f"""
 import pypto.language as pl
 
 @pl.program
 class Before:
     @pl.function(type=pl.FunctionType.AIV)
-    def kernel(self, count: pl.Scalar[pl.INDEX]):
+    def kernel(self, count: pl.Scalar[pl.INDEX], condition: pl.Scalar[pl.BOOL]):
         initial = pl.tile.full([64], pl.FP32, 0.0)
         for i, (carry,) in pl.range(count, init_values=(initial,)):
             with pl.reg_scope():
                 value = pl.reg.load(carry, lanes=64)
                 updated = pl.reg.store(carry, value=value)
-            result = pl.yield_(updated)
+            if {conditional}:
+                if condition:
+                    selected = pl.yield_(updated)
+                else:
+                    selected = pl.yield_(carry)
+                backedge = pl.yield_(selected)
+            else:
+                backedge = pl.yield_(updated)
+            result = pl.yield_(backedge)
         with pl.reg_scope():
             final = pl.reg.load(result, lanes=64)
 """)
     initialize(program)
 
 
-@pytest.mark.parametrize("join,loop", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("join,loop", [(False, 0), (True, 0), (True, 1), (True, 2)])
 def test_vf_tuple_projection_preserves_selected_tile_write(join, loop):
     program = parse_program(f"""
 import pypto.language as pl
@@ -429,13 +438,20 @@ class Before:
         else:
             direct_pair = self.write(selected, other)
             pair = pl.yield_(direct_pair)
-        if {loop}:
+        if {loop == 1}:
             for i, (carry,) in pl.range(count, init_values=(pair,)):
                 alias = carry
                 final_pair = pl.yield_(alias)
             copy = pl.yield_(final_pair)
         else:
-            copy = pl.yield_(pair)
+            if {loop == 2}:
+                for j, (initial_pair,) in pl.range(1, init_values=(pair,)):
+                    replacement = self.write(selected, other)
+                    rebound = pl.yield_(replacement)
+                final_copy = pl.yield_(rebound)
+            else:
+                final_copy = pl.yield_(pair)
+            copy = pl.yield_(final_copy)
         written = copy[1]
         with pl.reg_scope():
             _ = pl.reg.load(written, lanes=64)
