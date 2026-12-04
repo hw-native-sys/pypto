@@ -395,6 +395,79 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("writes", ["always", "one_arm", "both_arms"])
+def test_dynamic_store_contract_follows_control_flow_after_tile_join(writes):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
+        first = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        second = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(first)
+        else:
+            selected = pl.yield_(second)
+        if {writes == "always"}:
+            with pl.reg_scope():
+                direct_value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                direct = pl.reg.store(selected, offset, direct_value)
+            output = pl.yield_(direct)
+        else:
+            if condition:
+                with pl.reg_scope():
+                    left_value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                    left = pl.reg.store(selected, offset, left_value)
+            else:
+                if {writes == "both_arms"}:
+                    with pl.reg_scope():
+                        right_value = pl.reg.broadcast(2.0, lanes=64, dtype=pl.FP32)
+                        right = pl.reg.store(selected, offset, right_value)
+            output = pl.yield_(selected)
+        with pl.reg_scope():
+            loaded = pl.reg.load(output, lanes=64)
+""")
+    if writes == "one_arm":
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+    else:
+        initialize(program)
+
+
+@pytest.mark.parametrize("both_dynamic", [False, True])
+def test_branch_result_uses_each_arms_dynamic_valid_extent(both_dynamic):
+    other = (
+        "pl.tile.load(x, [0, 128], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)"
+        if both_dynamic
+        else "pl.tile.create([1, 128], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, x: pl.Tensor[[1, 256], pl.FP32], condition: pl.Scalar[pl.BOOL], valid: pl.Scalar[pl.INDEX]
+    ):
+        if condition:
+            left = pl.tile.load(x, [0, 0], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)
+            selected = pl.yield_(left)
+        else:
+            right = {other}
+            selected = pl.yield_(right)
+        with pl.reg_scope():
+            loaded = pl.reg.load(selected, lanes=64)
+""")
+    if both_dynamic:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("written", [False, True])
 @pytest.mark.parametrize("dynamic_first", [False, True])
 def test_branch_result_preserves_dynamic_write_contract(written, dynamic_first):
