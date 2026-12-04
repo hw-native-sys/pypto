@@ -87,7 +87,8 @@ ExprPtr LowerTensorAllToAllRule(const CallPtr& call, const std::vector<ExprPtr>&
   auto core_num = GetKwargOr<int>(call->kwargs_, "core_num", 1);
   CHECK_SPAN(core_num == 1, span)
       << "pld.tensor.all_to_all core_num > 1 is supported only in a HOST orchestrator; "
-         "InCore composite calls must use core_num=1";
+         "InCore composite calls must use core_num=1, got "
+      << core_num;
 
   auto& reg = OpRegistry::GetInstance();
   auto comm = b.EmitCommSetup(target, span);
