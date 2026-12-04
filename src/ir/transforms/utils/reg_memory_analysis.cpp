@@ -361,7 +361,11 @@ class InitializationChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "tile.mark_remote_written")) {
       // Record exactly the externally initialized view, not its backing pool.
-      Initialize(call->args_[0]);
+      const auto& view = call->args_[0];
+      if (auto root = SelectionRoot(view); root && ExplicitDynamicView(view)) {
+        MarkDynamicWrite(root);
+      }
+      Initialize(view);
       return;
     }
     if (auto bound = roots_.bound_calls.find(call.get()); bound != roots_.bound_calls.end()) {
@@ -820,6 +824,54 @@ class InitializationChecker : public IRVisitor {
   // Bound the search for aliases and branch operands per carry.
   static constexpr size_t kMaxBackedgeLookups = 64;
 
+  [[nodiscard]] bool ExplicitDynamicView(const ExprPtr& value) const {
+    if (!HasDynamicExtents(As<TileType>(value->GetType()))) return false;
+    auto var = AsVarLike(value);
+    for (size_t i = 0; var && i < kMaxBackedgeLookups; ++i) {
+      auto definition = roots_.definitions.find(var.get());
+      if (definition == roots_.definitions.end()) break;
+      if (IsOp(As<Call>(definition->second), "tile.set_validshape")) return true;
+      var = AsVarLike(definition->second);
+    }
+    return false;
+  }
+
+  [[nodiscard]] YieldRegion ReadBackedgeStore(const CallPtr& call, const TileTypePtr& tile,
+                                              size_t& budget) const {
+    auto effect = GetRegMemoryEffect(call);
+    auto region = ReadBackedge(effect.target, budget);
+    region.tile = tile;
+    auto origin = TileByteOrigin(tile, /*logical=*/true);
+    if (!effect.begin || !effect.end) {
+      region.caller_managed = true;
+      return region;
+    }
+    if (!origin || GetKwargOr<int>(call->kwargs_, "block_stride", 1) != 1) return region;
+    const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+    if (bytes <= 0 || *effect.end > std::numeric_limits<int64_t>::max() / bytes) return region;
+    if (!region.origin) region.origin = origin;
+    if (region.origin != origin) return {};
+    auto active = As<RegType>(call->args_[2]->GetType())->GetShape();
+    if (effect.mask) {
+      active = 0;
+      auto mask = roots_.definitions.find(AsVarLike(effect.mask).get());
+      if (mask != roots_.definitions.end()) {
+        auto mask_call = As<Call>(mask->second);
+        if (IsOp(mask_call, "reg.full_mask")) {
+          active = As<RegType>(effect.mask->GetType())->GetShape();
+        } else if (IsOp(mask_call, "reg.active_mask")) {
+          if (auto count = As<ConstInt>(mask_call->args_[0])) active = count->value_;
+        }
+      }
+    }
+    const auto begin = *effect.begin * bytes;
+    if (begin >= *origin && begin - *origin <= region.prefix) {
+      const auto end = (std::min(*effect.end - *effect.begin, active) + *effect.begin) * bytes;
+      region.prefix = std::min(DenseTileBytes(tile), std::max(region.prefix, end - *origin));
+    }
+    return region;
+  }
+
   [[nodiscard]] YieldRegion ReadBackedge(const ExprPtr& value, size_t& budget) const {
     if (!value || budget == 0) return {};
     --budget;
@@ -857,6 +909,9 @@ class InitializationChecker : public IRVisitor {
     auto assigned = roots_.definitions.find(var.get());
     if (assigned == roots_.definitions.end()) return ReadRegion(value);
     auto tile = As<TileType>(var->GetType());
+    auto call = As<Call>(assigned->second);
+    if (tile && IsOp(call, "reg.store")) return ReadBackedgeStore(call, tile, budget);
+    if (AsVarLike(assigned->second)) return ReadBackedge(assigned->second, budget);
     if (auto source = roots_.StorageSource(value); source != var) {
       auto region = ReadBackedge(source, budget);
       region.prefix = std::min(region.prefix, DenseTileBytes(tile));
@@ -864,7 +919,6 @@ class InitializationChecker : public IRVisitor {
       return region;
     }
     if (As<TupleGetItemExpr>(assigned->second)) return ReadBackedge(assigned->second, budget);
-    auto call = As<Call>(assigned->second);
     if (call && tile && op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
       auto origin = TileByteOrigin(tile, /*logical=*/true);
       auto source = ReadBackedge(op_predicates::GetBufferAliasSource(call), budget);
@@ -877,7 +931,8 @@ class InitializationChecker : public IRVisitor {
         view.prefix = std::min(DenseTileBytes(tile), std::max(int64_t{0}, source.prefix - delta));
         if (source.root) {
           const auto available = std::max(int64_t{0}, DenseTileBytes(source.tile) - delta);
-          view.prefix = std::min(available, InitializedPrefix(source.root, *origin, tile));
+          view.prefix =
+              std::max(view.prefix, std::min(available, InitializedPrefix(source.root, *origin, tile)));
           view.root = source.root;
         }
       }

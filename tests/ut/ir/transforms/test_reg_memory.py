@@ -436,6 +436,34 @@ class Before:
         initialize(program)
 
 
+@pytest.mark.parametrize("remote_written", [False, True])
+def test_selected_tile_remote_write_uses_explicit_valid_extent(remote_written):
+    mark = "pl.tile.mark_remote_written(view)" if remote_written else ""
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], valid: pl.Scalar[pl.INDEX]):
+        first = pl.tile.create([1, 128], pl.FP32, pl.Mem.Vec)
+        second = pl.tile.create([1, 128], pl.FP32, pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(first)
+        else:
+            selected = pl.yield_(second)
+        view = pl.tile.set_validshape(selected, 1, valid)
+        {mark}
+        with pl.reg_scope():
+            loaded = pl.reg.load(view, lanes=64)
+""")
+    if remote_written:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("both_dynamic", [False, True])
 def test_branch_result_uses_each_arms_dynamic_valid_extent(both_dynamic):
     other = (
@@ -779,8 +807,12 @@ class Before:
             initialize(program)
 
 
-def test_loop_carry_preserves_existing_writeback_destination_prefix():
-    program = parse_program("""
+@pytest.mark.parametrize("preinitialized, active", [(True, 32), (False, 64), (False, 32)])
+def test_loop_carry_uses_writeback_destination_prefix(preinitialized, active):
+    scratch = (
+        "pl.tile.full([64], pl.FP32, 1.0)" if preinitialized else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
 import pypto.language as pl
 
 @pl.program
@@ -788,14 +820,19 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(self, count: pl.Scalar[pl.INDEX]):
         initial = pl.tile.full([64], pl.FP32, 0.0)
-        scratch = pl.tile.full([64], pl.FP32, 1.0)
+        scratch = {scratch}
         for i, (carry,) in pl.range(count, init_values=(initial,)):
             with pl.reg_scope():
                 value = pl.reg.load(carry, lanes=64)
-                updated = pl.reg.store(scratch, value=value)
+                mask = pl.reg.active_mask({active}, lanes=64)
+                updated = pl.reg.store(scratch, value=value, mask=mask)
             result = pl.yield_(updated)
 """)
-    initialize(program)
+    if preinitialized or active == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
 
 
 @pytest.mark.parametrize("conditional", [False, True])
