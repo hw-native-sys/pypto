@@ -385,6 +385,7 @@ nav:
           - en/dev/language/05-cache-policy.md
           - en/dev/language/06-register-operations.md
           - en/dev/language/07-external-kernel-contract.md
+          - en/dev/language/08-collector-control-flow.md
       - Code Generation:
           - en/dev/codegen/index.md
           - en/dev/codegen/00-pto_codegen.md

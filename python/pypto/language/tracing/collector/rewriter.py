@@ -239,6 +239,7 @@ class _Ctx:
         "future_annotations",
         "line_offset",
         "_escapes_memo",
+        "_completion_memo",
     )
 
     def __init__(
@@ -269,6 +270,7 @@ class _Ctx:
         # the rewrite consults the same subtrees many times, so each
         # (node, kinds, depth) answer is computed once.
         self._escapes_memo: dict[tuple[int, int, int], bool] = {}
+        self._completion_memo: dict[ast.AST, bool] = {}
 
     def with_shadow(self, extra: frozenset[str]) -> "_Ctx":
         child = _Ctx(
@@ -770,7 +772,7 @@ def _rewrite_comp_generators(ctx: _Ctx, generators: Sequence[ast.comprehension])
             ast.comprehension(
                 target=gen.target,
                 iter=_route_expr(iter_ctx, gen.iter),
-                ifs=[_route_expr(body_ctx, i) for i in gen.ifs],
+                ifs=[_route_predicate(body_ctx, i) for i in gen.ifs],
                 is_async=gen.is_async,
             )
         )
@@ -815,6 +817,47 @@ def _comp_shadow(generators: Sequence[ast.comprehension]) -> frozenset[str]:
     for gen in generators:
         names |= _names_in_target(gen.target)
     return frozenset(names)
+
+
+def _route_predicate(ctx: _Ctx, e: ast.expr) -> ast.expr:
+    """Preserve a short-circuit decision instead of retesting its operand.
+
+    Value contexts still return the selected operand. Predicate contexts return
+    a Boolean for a host short circuit, so a stateful __bool__ runs only once.
+    Staged operands keep the Frame's logical algebra in both contexts.
+    """
+    if isinstance(e, ast.BoolOp):
+        return _route_boolop(ctx, e, predicate=True)
+    if isinstance(e, ast.IfExp):
+        # The selected arm inherits the surrounding predicate context; its
+        # short-circuited operand must not be materialized and retested.
+        return ast.IfExp(
+            test=_route_predicate(ctx, e.test),
+            body=_route_predicate(ctx, e.body),
+            orelse=_route_predicate(ctx, e.orelse),
+        )
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+        return _call(_rt_attr(ctx, "eval_not"), [_route_predicate(ctx, e.operand)])
+    return _route_expr(ctx, e)
+
+
+def _route_boolop(ctx: _Ctx, e: ast.BoolOp, *, predicate: bool) -> ast.expr:
+    """Share logical dispatch, varying only operand-vs-predicate routing.
+
+    Build lazy suffixes from the right. A left fold would truth-test an
+    already short-circuited operand again at each enclosing resolver call.
+    """
+    op = "eval_and" if isinstance(e.op, ast.And) else "eval_or"
+    route = _route_predicate if predicate else _route_expr
+    values = [route(ctx, value) for value in e.values]
+    acc = values[-1]
+    for value in reversed(values[:-1]):
+        acc = _call(
+            _rt_attr(ctx, op),
+            [value, ast.Lambda(args=_empty_args(), body=acc)],
+            [_kw("predicate", ast.Constant(value=True))] if predicate else [],
+        )
+    return acc
 
 
 def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one branch per construct
@@ -900,23 +943,18 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
     # Input: ``a if predicate else b``; route all three expressions.
     if isinstance(e, ast.IfExp):
         return ast.IfExp(
-            body=_route_expr(ctx, e.body), test=_route_expr(ctx, e.test), orelse=_route_expr(ctx, e.orelse)
+            body=_route_expr(ctx, e.body),
+            test=_route_predicate(ctx, e.test),
+            orelse=_route_expr(ctx, e.orelse),
         )
-    # Input: ``a and b`` or ``a or b``; output: a lazy trace-interpreter resolver call.
-    # Build the lazy suffix from the right. A left fold would truth-test a
-    # short-circuited operand again at each enclosing resolver call.
+    # Input: ``a and b`` or ``a or b``; retain the selected operand value.
     if isinstance(e, ast.BoolOp):
-        op = "eval_and" if isinstance(e.op, ast.And) else "eval_or"
-        values = [_route_expr(ctx, value) for value in e.values]
-        acc = values[-1]
-        for value in reversed(values[:-1]):
-            thunk = ast.Lambda(args=_empty_args(), body=acc)
-            acc = _call(_rt_attr(ctx, op), [value, thunk])
-        return acc
+        return _route_boolop(ctx, e, predicate=False)
     # Input: ``a + b``; output: ``rt.vars.a + rt.vars.b``.
     if isinstance(e, ast.BinOp):
         return type(e)(left=_route_expr(ctx, e.left), op=e.op, right=_route_expr(ctx, e.right))
-    # Input: ``not a``; output: ``rt.eval_not(rt.vars.a)``.
+    # Value-producing ``not`` evaluates its operand as a value. Unlike an
+    # if/while predicate, Python may truth-test a selected and/or operand again.
     if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
         return _call(_rt_attr(ctx, "eval_not"), [_route_expr(ctx, e.operand)])
     # Input: ``-a``; output: ``-rt.vars.a``.
@@ -1147,10 +1185,30 @@ def _rewrite_body(ctx: _Ctx, stmts: Sequence[_AnyStmt], lo: int) -> list[_AnyStm
     previous sibling's end line, or the enclosing construct's header line.
     """
     out: list[_AnyStmt] = []
+    can_complete = False
     for stmt in stmts:
-        out.extend(_rewrite_commented_row(ctx, stmt, lo))
+        rows = _rewrite_commented_row(ctx, stmt, lo)
+        if can_complete and rows:
+            # Guard the entire suffix row, including RHS and span evaluation.
+            # Construct switches/closes stay outside the source suite guard.
+            rows = [ast.If(test=_call(_rt_attr(ctx, "suite_active")), body=rows, orelse=[])]
+        out.extend(rows)
+        can_complete |= _may_complete(ctx, stmt)
         lo = getattr(stmt, "end_lineno", lo)
     return out
+
+
+def _may_complete(ctx: _Ctx, node: ast.AST) -> bool:
+    """Memoized source transfer inventory, stopping at native helper scopes."""
+    if node not in ctx._completion_memo:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            result = False
+        else:
+            result = isinstance(node, (ast.Return, ast.Break, ast.Continue)) or any(
+                _may_complete(ctx, child) for child in ast.iter_child_nodes(node)
+            )
+        ctx._completion_memo[node] = result
+    return ctx._completion_memo[node]
 
 
 def _rewrite_row(ctx: _Ctx, stmt: _AnyStmt) -> list[_AnyStmt]:  # noqa: PLR0912 - one branch per construct
@@ -1226,12 +1284,23 @@ def _rewrite_row(ctx: _Ctx, stmt: _AnyStmt) -> list[_AnyStmt]:  # noqa: PLR0912 
             if final_colon is not None
             else (stmt.finalbody[0].lineno - 1 if stmt.finalbody else final_start)
         )
+        rewritten = ast.Try(
+            body=[_lifetime_with(ctx, _rewrite_body(ctx, stmt.body, _header_end(ctx, stmt)))],
+            handlers=[],
+            orelse=_rewrite_body(ctx, stmt.orelse, orelse_lo) if stmt.orelse else [],
+            finalbody=[
+                ast.With(
+                    items=[ast.withitem(context_expr=_call(_rt_attr(ctx, "cleanup_scope")))],
+                    body=_rewrite_body(ctx, stmt.finalbody, final_lo),
+                )
+            ]
+            if stmt.finalbody
+            else [],
+        )
         return [
-            ast.Try(
-                body=_rewrite_body(ctx, stmt.body, _header_end(ctx, stmt)),
-                handlers=[],
-                orelse=_rewrite_body(ctx, stmt.orelse, orelse_lo) if stmt.orelse else [],
-                finalbody=_rewrite_body(ctx, stmt.finalbody, final_lo) if stmt.finalbody else [],
+            ast.With(
+                items=[ast.withitem(context_expr=_call(_rt_attr(ctx, "protected_scope")))],
+                body=[rewritten],
             )
         ]
     # Input: ``def helper(): ...``; output: the nested definition plus a binding sync.
@@ -1275,7 +1344,7 @@ def _rewrite_row(ctx: _Ctx, stmt: _AnyStmt) -> list[_AnyStmt]:  # noqa: PLR0912 
     if isinstance(stmt, ast.Assert):
         return [
             ast.Assert(
-                test=_route_expr(ctx, stmt.test),
+                test=_route_predicate(ctx, stmt.test),
                 msg=_route_expr(ctx, stmt.msg) if stmt.msg is not None else None,
             )
         ]
@@ -1316,7 +1385,7 @@ def _if_row(ctx: _Ctx, stmt: ast.If) -> list[_AnyStmt]:
     (its exit closes the if at the Construct's lexical boundary during
     keyword unwinding) instead of a trailing close.
     """
-    rows: list[_AnyStmt] = [_expr_stmt(_call(_rt_attr(ctx, "eval_if"), [_route_expr(ctx, stmt.test)]))]
+    rows: list[_AnyStmt] = [_expr_stmt(_call(_rt_attr(ctx, "eval_if"), [_route_predicate(ctx, stmt.test)]))]
     inner: list[_AnyStmt] = [
         ast.If(
             test=_call(_rt_attr(ctx, "eval_then")),
@@ -1475,6 +1544,19 @@ def _del_leaf_targets(target: ast.expr) -> list[ast.expr]:
     return [target]
 
 
+def _completed_iteration_exit(ctx: _Ctx) -> ast.If:
+    """Stop the native iterator before fetching another value on a dead path.
+
+    The staged transfer event was already emitted; this synthetic break only
+    ends representative source execution and must not emit another IR event.
+    """
+    return ast.If(
+        test=ast.UnaryOp(op=ast.Not(), operand=_call(_rt_attr(ctx, "suite_active"))),
+        body=[ast.Break()],
+        orelse=[],
+    )
+
+
 def _for_row(ctx: _Ctx, stmt: ast.For | ast.AsyncFor) -> list[_AnyStmt]:
     """Rewrite a ``for`` with an instrumented target and a balanced Construct entry.
 
@@ -1491,12 +1573,19 @@ def _for_row(ctx: _Ctx, stmt: ast.For | ast.AsyncFor) -> list[_AnyStmt]:
     temp = ctx.fresh_temp("it")
     body: list[_AnyStmt] = [_assign(_route_target(ctx, stmt.target), _n(temp))]
     body.extend(_rewrite_body(ctx, stmt.body, _header_end(ctx, stmt)))
+    can_complete = any(_may_complete(ctx, row) for row in stmt.body)
+    if can_complete:
+        body.append(_completed_iteration_exit(ctx))
     # The reference rebuilds the loop as a plain ``for`` — an ``async for``
     # is de-asynced by the rewrite (mirrored here; type-preserving rebuilds
     # would diverge from the reference's emitted source).
     new_for = ast.For(
         target=_n_store(temp),
-        iter=_call(_rt_attr(ctx, "begin_for"), [_route_expr(ctx, stmt.iter)]),
+        iter=_call(
+            _rt_attr(ctx, "begin_for"),
+            [_route_expr(ctx, stmt.iter)],
+            [_kw("has_else", ast.Constant(value=True))] if stmt.orelse else [],
+        ),
         body=body,
         orelse=[],
     )
@@ -1512,7 +1601,7 @@ def _for_row(ctx: _Ctx, stmt: ast.For | ast.AsyncFor) -> list[_AnyStmt]:
         rows = [ast.For(target=new_for.target, iter=new_for.iter, body=new_for.body, orelse=else_body)]
     else:
         rows = [new_for, _exit_construct_stmt(ctx)]
-    if _unbound_transfer(stmt.body, (ast.Break,), ctx._escapes_memo):
+    if (stmt.orelse and can_complete) or _unbound_transfer(stmt.body, (ast.Break,), ctx._escapes_memo):
         # The guard replaces the trailing close (the pre-else close inside
         # the else suite stays: it pops the loop Construct, making the guard
         # exit a no-op).
@@ -1533,10 +1622,17 @@ def _while_row(ctx: _Ctx, stmt: ast.While) -> list[_AnyStmt]:
     the loop rows are wrapped in the unwind scope guard instead.
     """
     temp = ctx.fresh_temp("w")
-    hoist = _assign(_n_store(temp), ast.Lambda(args=_empty_args(), body=_route_expr(ctx, stmt.test)))
+    hoist = _assign(_n_store(temp), ast.Lambda(args=_empty_args(), body=_route_predicate(ctx, stmt.test)))
     rewritten_body = _rewrite_body(ctx, stmt.body, _header_end(ctx, stmt))
+    can_complete = any(_may_complete(ctx, row) for row in stmt.body)
+    if can_complete:
+        rewritten_body.append(_completed_iteration_exit(ctx))
     new_while = ast.While(
-        test=_call(_rt_attr(ctx, "eval_bool"), [_n(temp)]),
+        test=_call(
+            _rt_attr(ctx, "eval_bool"),
+            [_n(temp)],
+            [_kw("has_else", ast.Constant(value=True))] if stmt.orelse else [],
+        ),
         body=rewritten_body,
         orelse=[],
     )
@@ -1552,7 +1648,7 @@ def _while_row(ctx: _Ctx, stmt: ast.While) -> list[_AnyStmt]:
         rows = [ast.While(test=new_while.test, body=new_while.body, orelse=else_body)]
     else:
         rows = [new_while, _exit_construct_stmt(ctx)]
-    if _unbound_transfer(stmt.body, (ast.Break,), ctx._escapes_memo):
+    if (stmt.orelse and can_complete) or _unbound_transfer(stmt.body, (ast.Break,), ctx._escapes_memo):
         # The guard replaces the trailing close (as in _for_row).
         return [hoist, _lifetime_with(ctx, rows[:1])]
     return [hoist, *rows]
@@ -1665,7 +1761,7 @@ def _match_row(ctx: _Ctx, stmt: ast.Match) -> list[_AnyStmt]:
         # false. Publish captures exactly once here; post-match sync would
         # overwrite assignments made by the selected case body.
         sync = [_call(_rt_attr(ctx, "bind"), [ast.Constant(value=name), _n(name)]) for name in binders_list]
-        guard = _route_expr(ctx, case.guard) if case.guard is not None else ast.Constant(value=True)
+        guard = _route_predicate(ctx, case.guard) if case.guard is not None else ast.Constant(value=True)
         if sync:
             guard = ast.Subscript(
                 value=ast.Tuple(elts=[*sync, guard], ctx=ast.Load()),
@@ -1766,7 +1862,8 @@ def _return_row(ctx: _Ctx, stmt: ast.Return) -> list[_AnyStmt]:
 
     The trace interpreter records the value before the generated function
     returns. A native return is emitted only while execution remains on the
-    host; staged returns are handled by the Sema. A returned value carrying a
+    host; staged returns emit through the Frame and complete their source path
+    through interpreter suite guards. A returned value carrying a
     generator whose lazy parts read the interpreter is refused: those reads
     would run after the driver closed the interpreter.
     """
@@ -1882,7 +1979,7 @@ def _reads_only_stmt(ctx: _Ctx, stmt: _AnyStmt) -> _AnyStmt:  # noqa: PLR0912 - 
     # Input: nested ``while a: use(a)``; output: instrumented predicate and body reads.
     if isinstance(stmt, ast.While):
         return ast.While(
-            test=_route_expr(ctx, stmt.test),
+            test=_route_predicate(ctx, stmt.test),
             body=_reads_only_body(ctx, stmt.body),
             orelse=_reads_only_body(ctx, stmt.orelse),
         )
@@ -1915,7 +2012,9 @@ def _reads_only_stmt(ctx: _Ctx, stmt: _AnyStmt) -> _AnyStmt:  # noqa: PLR0912 - 
             cases.append(
                 ast.match_case(
                     pattern=_route_pattern(ctx, c.pattern),
-                    guard=(_route_expr(ctx.with_shadow(binders), c.guard) if c.guard is not None else None),
+                    guard=(
+                        _route_predicate(ctx.with_shadow(binders), c.guard) if c.guard is not None else None
+                    ),
                     body=_reads_only_body(ctx.with_shadow(binders), c.body),
                 )
             )
@@ -1956,7 +2055,7 @@ def _reads_only_stmt(ctx: _Ctx, stmt: _AnyStmt) -> _AnyStmt:  # noqa: PLR0912 - 
     # Input: nested ``assert a, message``; output: instrumented test and message expressions.
     if isinstance(stmt, ast.Assert):
         return ast.Assert(
-            test=_route_expr(ctx, stmt.test),
+            test=_route_predicate(ctx, stmt.test),
             msg=_route_expr(ctx, stmt.msg) if stmt.msg is not None else None,
         )
     # Input: nested ``del obj.value``; output: ``del rt.vars.obj.value`` —
@@ -1993,7 +2092,7 @@ def _reads_only_stmt(ctx: _Ctx, stmt: _AnyStmt) -> _AnyStmt:  # noqa: PLR0912 - 
 def _reads_only_if(ctx: _Ctx, stmt: ast.If) -> ast.If:
     """Rewrite an ``if`` for reads only; elif chains stay elif chains."""
     return ast.If(
-        test=_route_expr(ctx, stmt.test),
+        test=_route_predicate(ctx, stmt.test),
         body=_reads_only_body(ctx, stmt.body),
         orelse=_reads_only_body(ctx, stmt.orelse),
     )

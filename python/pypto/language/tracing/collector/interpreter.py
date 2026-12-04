@@ -28,7 +28,8 @@ address it. The interpreter removes it when a binding reports
 ``FinalResultBinding``.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from types import FrameType, GeneratorType, TracebackType
@@ -42,6 +43,7 @@ from .interface import (
     FinalResultBinding,
     Frame,
     HostBinding,
+    NullFrame,
     PartialResultBinding,
     Sema,
     StagedBinding,
@@ -449,6 +451,20 @@ class _LocalBinding:
     is_host: bool
 
 
+class _CompletionKind(Enum):
+    """Source-path termination, independent of the already emitted IR event.
+
+    BRANCHES means all paths terminated, possibly with different transfers.
+    Staged branches save/reset this state beside their namespace ownership;
+    actual loops consume it after their representative iteration.
+    """
+
+    RETURN = "return"
+    BREAK = "break"
+    CONTINUE = "continue"
+    BRANCHES = "completed branches"
+
+
 class _InvocationFrame(Generic[V]):
     """One function invocation: the host locals, the Frame, and the
     interpreter's host-binding facts for it."""
@@ -504,8 +520,8 @@ class _UnwindGuard(Generic[V]):
     removed earlier — the loop-``else`` pre-close or a result binding —
     simply ends the sweep early; a pending result construct stops it because
     the result bindings that follow the guard must finish that region. An
-    exception triple does nothing because escaping exceptions skip normal
-    finalization.
+    exception triple discards constructs above the marker without normal
+    finalization, so enclosing native cleanup sees the restored boundary.
     """
 
     __slots__ = ("_rt", "_enter_top")
@@ -526,9 +542,16 @@ class _UnwindGuard(Generic[V]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> bool:
-        if exc_type is not None:
-            return False  # unwind: no normal finalization
         rt = self._rt
+        if exc_type is not None:
+            # Restore the lexical boundary before a native finally or manager
+            # runs. Failed staging remains invalid: there is no Frame rollback.
+            while rt.current_construct() is not self._enter_top:
+                top = rt.current_construct()
+                if top is None:
+                    break
+                rt._discard_construct(top)
+            return False
         while True:
             top = rt.current_construct()
             if top is None or top is self._enter_top:
@@ -595,17 +618,79 @@ class Interpreter(Generic[V]):
         # A Frame has no rollback operation for an abandoned staged region.
         # Host __exit__ hooks still run, but suppression cannot resume that trace.
         self._abandoned_staging = False
+        self._cleanup_depth = 0
+        self._protected_scopes: list[Construct[V] | None] = []
+        self._completion: _CompletionKind | None = None
+        self._then_completion: dict[IfConstruct[V], _CompletionKind | None] = {}
 
     def _reject_finalized(self, op: str, *, cleanup: bool = False) -> None:
         """Reject finalized or abandoned traces, allowing native exit cleanup
         after abandonment so the original exception can keep propagating."""
-        if self._abandoned_staging and not cleanup:
+        if self._abandoned_staging and not (cleanup or self._cleanup_depth):
             raise InterpreterError("cannot resume a trace after an exception abandoned a staged construct")
         if self._finalized:
             raise InterpreterError(
                 f"{op}: the trace interpreter is closed — one trace, one close; "
                 "every event and frame operation is rejected after finalization"
             )
+
+    def suite_active(self) -> bool:
+        """Whether the current source path can execute another statement.
+
+        This guard surrounds source rows, never branch switches or construct
+        closes. Thus termination skips host effects without losing collection
+        of the alternative staged path. It uses no Python exception sentinel.
+        """
+        self._reject_finalized("source suite")
+        return self._completion is None
+
+    @contextmanager
+    def protected_scope(self) -> Iterator[None]:
+        """Track native try/finally ownership independently of IR constructs."""
+        self._protected_scopes.append(self.current_construct())
+        try:
+            yield
+        finally:
+            self._protected_scopes.pop()
+
+    @contextmanager
+    def cleanup_scope(self) -> Iterator[None]:
+        """Run required native finally cleanup even after staging was abandoned.
+
+        The explicit lexical scope, not the ambient exception indicator, owns
+        this exemption. Cleanup uses host events only after abandonment; normal
+        resumption and successful finalization still reject the invalid trace.
+        """
+        self._cleanup_depth += 1
+        try:
+            yield
+        finally:
+            self._cleanup_depth -= 1
+
+    def _complete(self, completion: _CompletionKind, target: Construct[V] | None = None) -> None:
+        # Frame.return_ emits immediately and has no capture/emit split. Moving
+        # it past finally would change source spans and non-SSA returned values.
+        # Reject this boundary before emission rather than publish incorrect IR.
+        # A break/continue inside a loop enclosed by a try/with does not leave
+        # that cleanup scope. Only owners between the source and target count.
+        crossed = (
+            self._construct_stack
+            if target is None
+            else self._construct_stack[self._construct_stack.index(target) + 1 :]
+        )
+        crossed_set = set(crossed)
+        crosses_finally = any(
+            target is None or owner is target or owner in crossed_set for owner in self._protected_scopes
+        )
+        if crosses_finally or any(isinstance(c, WithConstruct) and not c.is_staged() for c in crossed):
+            # A host manager may suppress this diagnostic. It must not turn the
+            # missing transfer into a successfully published fallthrough trace.
+            self._abandoned_staging = True
+            raise InterpreterError(
+                f"staged {completion.value} across native cleanup is unsupported: "
+                "place the transfer after the with or try/finally scope"
+            )
+        self._completion = completion
 
     def collected_statement(self) -> bool:
         """Whether any statement-position event has been collected yet.
@@ -727,7 +812,8 @@ class Interpreter(Generic[V]):
         plumbing, not user code).
         """
         self._reject_finalized("span")
-        self._sema.note_span(self._source_file or "", lineno, col)
+        if not self._abandoned_staging:
+            self._sema.note_span(self._source_file or "", lineno, col)
 
     def _leading_comments(self, comments: list[str]) -> None:
         """Forward a source-comment event to the active Frame.
@@ -739,7 +825,7 @@ class Interpreter(Generic[V]):
         close and its result binding must not reject.
         """
         self._reject_finalized("comments")
-        self._current_frame().sema_frame.add_leading_comments(comments)
+        self._frame().add_leading_comments(comments)
 
     # Instrumented locals
     def _route_bind(self, name: str, value: object) -> object:
@@ -760,8 +846,7 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("bind")
         self._note_statement()
-        frame = self._current_frame()
-        result = frame.sema_frame.bind(self, name, value)
+        result = self._frame().bind(self, name, value)
         stored: object
         match result:
             case HostBinding():
@@ -826,6 +911,10 @@ class Interpreter(Generic[V]):
         return self._frames[-1]
 
     def _frame(self) -> Frame[V]:
+        if self._abandoned_staging and self._cleanup_depth:
+            # Cleanup must execute Python side effects without adding events to
+            # the invalid language Frame. NullFrame is the existing host policy.
+            return cast(Frame[V], NullFrame())
         return self._current_frame().sema_frame
 
     # Rewritten event operations
@@ -854,7 +943,9 @@ class Interpreter(Generic[V]):
 
         The host ``return`` runs only during host execution: the generated
         ``if rt.in_host_mode(): return`` guard suppresses it while a staged
-        Construct is open. The ``__return__`` frame-locals entry is diagnostic
+        Construct is open. A staged return completes the current source path;
+        generated suite guards skip its suffix while branch switches still
+        collect alternatives. The ``__return__`` frame-locals entry is diagnostic
         state for the direct/test API; the host ``return`` carries the value
         in production, so nothing in the interpreter or the Frame reads it
         back.
@@ -863,6 +954,8 @@ class Interpreter(Generic[V]):
         self._reject_pending_result("return")
         self._check_return_lifetime(values)
         self._note_statement()
+        if not self.in_host_mode():
+            self._complete(_CompletionKind.RETURN)
         frame = self._current_frame()
         if len(values) == 0:
             frame.ns["__return__"] = _LocalBinding(None, False)
@@ -909,7 +1002,7 @@ class Interpreter(Generic[V]):
                 pending.extend(mapping.keys())
                 pending.extend(mapping.values())
 
-    def begin_for(self, iterable: object) -> Iterable[object]:
+    def begin_for(self, iterable: object, *, has_else: bool = False) -> Iterable[object]:
         """Prepare a ``for`` iterable and install its Construct.
 
         Host execution receives the original iterable. Staged execution
@@ -925,6 +1018,7 @@ class Interpreter(Generic[V]):
         opened = self._frame().create_for_construct(self, iterable)
         if opened is not None:
             self._construct_stack.append(opened.construct)
+            self._reject_staged_loop_else(opened.construct, has_else)
             return opened.construct.iterations()
         # The Frame's decline is the proof the value is a host iterable (the
         # generated ``for`` iterates the original when nothing is staged).
@@ -932,7 +1026,7 @@ class Interpreter(Generic[V]):
         self._construct_stack.append(construct)
         return construct.iterations()
 
-    def eval_bool(self, thunk: Callable[[], object]) -> bool:
+    def eval_bool(self, thunk: Callable[[], object], *, has_else: bool = False) -> bool:
         """Resolve a ``while`` predicate through its lazy-staging Construct.
 
         The source rewriter hoists one stable thunk per source loop, so thunk
@@ -949,7 +1043,18 @@ class Interpreter(Generic[V]):
             construct = created if created is not None else WhileConstruct[V]()
             self._construct_stack.append(construct)
             self._while_sites[thunk] = construct
-        return construct.test(thunk)
+        active = construct.test(thunk)
+        self._reject_staged_loop_else(construct, has_else)
+        return active
+
+    def _reject_staged_loop_else(self, construct: Construct[V], has_else: bool) -> None:
+        if has_else and construct.is_staged():
+            self._abandoned_staging = True
+            raise InterpreterError(
+                f"a staged {construct.kind} loop cannot have an 'else' suite — "
+                "the alternate break path is not collected; restructure "
+                "the loop or keep the predicate a host value"
+            )
 
     def _is_open(self, construct: Construct[V]) -> bool:
         return any(entry is construct for entry in self._construct_stack)
@@ -1008,6 +1113,8 @@ class Interpreter(Generic[V]):
         top = self._top_if_construct()
         top.enter_else()
         if top.is_staged():
+            self._then_completion[top] = self._completion
+            self._completion = None
             pair = self._if_branch_locals.get(top)
             stashed = self._branch_locals[-1] if self._branch_locals else None
             if pair is None or pair[0] is not stashed:
@@ -1166,9 +1273,11 @@ class Interpreter(Generic[V]):
                     binding.is_host,
                 )
 
-    def eval_and(self, a: object, thunk: Callable[[], object]) -> object:
+    def eval_and(self, a: object, thunk: Callable[[], object], *, predicate: bool = False) -> object:
         """Evaluate ``and`` with a lazy right-hand thunk.
 
+        In predicate context, a host short circuit returns its truth decision;
+        value context returns the selected operand without another truth test.
         Rejected while a pending result construct is on top before the thunk
         runs: no legal result binding can consume the result, so evaluating
         the right-hand side during the result-binding phase is rejected up
@@ -1178,15 +1287,19 @@ class Interpreter(Generic[V]):
         self._reject_pending_result("and")
         if self._frame().is_staged(a):
             return self._frame().logical_and(a, thunk())
-        return a if not a else thunk()
+        if not a:
+            return False if predicate else a
+        return thunk()
 
-    def eval_or(self, a: object, thunk: Callable[[], object]) -> object:
+    def eval_or(self, a: object, thunk: Callable[[], object], *, predicate: bool = False) -> object:
         """Evaluate ``or`` with a lazy right-hand thunk (as ``eval_and``)."""
         self._reject_finalized("or")
         self._reject_pending_result("or")
         if self._frame().is_staged(a):
             return self._frame().logical_or(a, thunk())
-        return a if a else thunk()
+        if a:
+            return True if predicate else a
+        return thunk()
 
     def eval_not(self, a: object) -> object:
         """Evaluate host negation or the Frame's staged negation."""
@@ -1239,6 +1352,9 @@ class Interpreter(Generic[V]):
         cannot resume because its partially emitted state cannot be rolled back.
         """
         self._abandoned_staging |= construct.is_staged()
+        self._completion = None
+        if isinstance(construct, IfConstruct):
+            self._then_completion.pop(construct, None)
         if self._construct_stack and self._construct_stack[-1] is construct:
             self._construct_stack.pop()
         else:
@@ -1365,6 +1481,7 @@ class Interpreter(Generic[V]):
                     f"the staged {target.kind} Construct does not implement the "
                     "transfer callbacks (on_break/on_continue)"
                 )
+            self._complete(_CompletionKind.BREAK if keyword == "break" else _CompletionKind.CONTINUE, target)
             if keyword == "break":
                 target.on_break(self)
             else:
@@ -1414,13 +1531,7 @@ class Interpreter(Generic[V]):
                 "exit_construct cannot close a pending result construct — "
                 "result bindings must finish it first"
             )
-        staged = top.is_staged()
-        if else_follows and staged:
-            raise InterpreterError(
-                f"a staged {top.kind} loop cannot have an 'else' suite — the "
-                "alternate break path is not collected; restructure "
-                "the loop or keep the predicate a host value"
-            )
+        self._reject_staged_loop_else(top, else_follows)
         self._finalize_construct(top)
 
     def _finalize_construct(self, top: Construct[V]) -> CloseResult:
@@ -1444,11 +1555,21 @@ class Interpreter(Generic[V]):
             self._forget_while_site(top)
         if isinstance(top, IfConstruct) and top.is_staged():
             self._settle_staged_if_branches(top, result)
+        elif (
+            top.kind in _LOOP_KINDS
+            and top.is_staged()
+            and top.transfer_target_action() is TransferTargetAction.ACCEPT
+        ):
+            # A representative iteration may terminate, but the runtime loop
+            # may execute zero iterations; its following source stays live.
+            self._completion = None
         return result
 
     def _settle_staged_if_branches(self, top: IfConstruct[V], result: CloseResult) -> None:
         """Drop or commit the staged if's per-branch locals mappings at its close."""
         pair = self._if_branch_locals.pop(top, None)
+        active_completion = self._completion
+        then_completion = self._then_completion.pop(top, None)
         if pair is not None:
             active = self._branch_locals.pop()
             if pair[1] is None:
@@ -1456,8 +1577,21 @@ class Interpreter(Generic[V]):
             else:
                 then_mapping = pair[0]
                 then, else_ = then_mapping, active
+            if pair[1] is None:
+                then_completion, active_completion = active_completion, None
             if isinstance(result, Closed) and result.branches is BranchDisposition.COMMIT:
-                self._merge_branch_locals(then, else_)
+                if then_completion is None and active_completion is None:
+                    self._merge_branch_locals(then, else_)
+                elif then_completion is None or active_completion is None:
+                    # Only a reachable branch contributes bindings at the join.
+                    live = then if then_completion is None else (else_ or {})
+                    target = self._branch_locals[-1] if self._branch_locals else self._current_frame().ns
+                    target.update(live)
+        self._completion = (
+            _CompletionKind.BRANCHES
+            if then_completion is not None and active_completion is not None
+            else None
+        )
 
     def in_host_mode(self) -> bool:
         """Return whether no staged Construct is active."""

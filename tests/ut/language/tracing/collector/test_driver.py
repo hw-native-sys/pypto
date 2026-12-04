@@ -1980,5 +1980,116 @@ def test_prepared_body_cache_preserves_source_identity(tmp_path):
     assert collector.instrument(second).fn.__code__ is second_trace.fn.__code__
 
 
+@pytest.mark.parametrize(
+    "site", ["if", "while", "filter", "ternary", "conditional_predicate", "not", "not_predicate", "match"]
+)
+@pytest.mark.parametrize("operator", ["and", "or"])
+def test_predicate_short_circuit_does_not_retest_selected_operand(site, operator):
+    class Flip:
+        def __init__(self):
+            self.calls = 0
+
+        def __bool__(self):
+            self.calls += 1
+            return (self.calls == 1) == (operator == "or")
+
+    def if_kernel(x):
+        if operator == "and":
+            if x and False:
+                return True
+        elif x or True:
+            return True
+        return False
+
+    def while_kernel(x):
+        if operator == "and":
+            while x and False:
+                return True
+        else:
+            while x or True:
+                return True
+        return False
+
+    def filter_kernel(x):
+        if operator == "and":
+            return bool([i for i in [1] if x and False])
+        return bool([i for i in [1] if x or True])
+
+    def ternary_kernel(x):
+        if operator == "and":
+            return True if x and False else False
+        return True if x or True else False
+
+    def conditional_predicate_kernel(x):
+        if (x and False) if operator == "and" else (x or True):
+            return True
+        return False
+
+    def not_predicate_kernel(x):
+        if operator == "and":
+            if not (x and False):
+                return True
+        elif not (x or True):
+            return True
+        return False
+
+    def not_kernel(x):
+        if operator == "and":
+            return not (x and False)
+        return not (x or True)
+
+    def match_kernel(x):
+        match operator:
+            case "and" if x and False:
+                return True
+            case "or" if x or True:
+                return True
+            case _:
+                return False
+
+    kernel = {
+        "if": if_kernel,
+        "while": while_kernel,
+        "filter": filter_kernel,
+        "ternary": ternary_kernel,
+        "conditional_predicate": conditional_predicate_kernel,
+        "not_predicate": not_predicate_kernel,
+        "not": not_kernel,
+        "match": match_kernel,
+    }[site]
+    native, traced = Flip(), Flip()
+    expected = kernel(native)
+    assert collector.instrument(kernel)(traced) == expected
+    # Value-producing not has a second truth test in native Python; predicate
+    # not is compiled directly as control flow and tests the operand once.
+    assert traced.calls == native.calls == (2 if site == "not" else 1)
+
+
+def test_nested_predicate_and_operand_value_contexts_remain_distinct():
+    class FalseOnce:
+        def __init__(self):
+            self.calls = 0
+
+        def __bool__(self):
+            self.calls += 1
+            return self.calls != 1
+
+    def kernel(x):
+        if (x and 1) or False:
+            return "wrong"
+        return x
+
+    value = FalseOnce()
+    assert collector.instrument(kernel)(value) is value
+    assert value.calls == 1
+
+    def value_kernel(x):
+        return x and 1
+
+    value = FalseOnce()
+    assert collector.instrument(value_kernel)(value) is value
+    assert value.calls == 1
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
