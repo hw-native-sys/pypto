@@ -17,11 +17,9 @@ collective with ``core_num > 1`` (new HOST builtin AIV grid), and verifies:
 - Per-lane signal self-clear (each active block's lane returns to 0)
 - No deadlock at ``active_blocks > 1``
 
-Shape mirrors ``test_l3_host_tensor_broadcast_reduce_scatter_multicore.py``
-modeled on the broadcast / reduce_scatter multicore shape, adapted for the push family's destination-slice partition.
+Shape mirrors ``test_l3_host_tensor_broadcast_reduce_scatter_multicore.py``,
+adapted for the push family's destination-slice partition.
 """
-
-import sys
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -237,9 +235,7 @@ class TestL3HostTensorAllGatherMulticore:
         self, test_config, device_ids, n_ranks, core_num, size, signal_stride
     ):
         if len(device_ids) < n_ranks:
-            pytest.skip(
-                f"multicore host allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}"
-            )
+            pytest.skip(f"multicore host allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
         inputs = torch.stack(
             [
@@ -257,9 +253,7 @@ class TestL3HostTensorAllGatherMulticore:
             signal_outputs,
             config=RunConfig(
                 platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks], num_sub_workers=0
-                ),
+                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
             ),
         )
         compiled(inputs, outputs, signal_outputs, config=RunConfig(platform=test_config.platform))
@@ -303,9 +297,7 @@ class TestL3HostTensorAllToAllMulticore:
         self, test_config, device_ids, n_ranks, core_num, size, signal_stride
     ):
         if len(device_ids) < n_ranks:
-            pytest.skip(
-                f"multicore host all_to_all P={n_ranks} needs {n_ranks} devices, got {device_ids}"
-            )
+            pytest.skip(f"multicore host all_to_all P={n_ranks} needs {n_ranks} devices, got {device_ids}")
 
         # inputs[rank, dest, :] is the payload rank sends to dest.
         inputs = torch.stack(
@@ -333,9 +325,7 @@ class TestL3HostTensorAllToAllMulticore:
             signal_outputs,
             config=RunConfig(
                 platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks], num_sub_workers=0
-                ),
+                distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
             ),
         )
         compiled(inputs, outputs, signal_outputs, config=RunConfig(platform=test_config.platform))

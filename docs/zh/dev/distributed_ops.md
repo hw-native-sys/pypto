@@ -714,14 +714,16 @@ rank 的分块。`core_num` 必须是
 **类型约定。** 推导器由两条执行路径共用，因此接受两者所需的形式：`local_data`
 可以是普通 `Tensor` **或** `DistributedTensor`（HOST builtin 经 `[1, SIZE]` 的
 `DistributedTensor` 暂存窗口提交；InCore 传入普通分块）；`target` 必须是窗口绑定的
-`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 可以是 **`[NR]` 或 `[NR, 1]`**
-的 INT32；且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程
-数据竞争。
+`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 必须是 INT32，形状为 **`[NR]`**
+或 **`[NR, signal_stride]`**（`signal_stride` 为正整型常量）——上文所述的路径限制仍然生效
+（HOST 的 rank-2 形状需 `signal_stride >= core_num`；InCore 固定要求 `[NR, 1]`）；
+且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程数据竞争。
 
 InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
 为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
 而一维 `[NR]` 仅适用于 HOST。为 ring `allreduce` 设计的信号（`[2*(NR-1), NR]`）
-在两条路径上都不能与本集合通信算子共用，应给它独立的窗口。
+在 InCore 路径上不能与本集合通信算子共用；在 HOST 路径上也不能共用当 `NR != 2`；
+在 `NR = 2` 时该形状等于 `[NR, 2]`，HOST 仅在 `core_num <= 2` 时接受。
 
 ### `pld.tensor.reduce_scatter`
 
