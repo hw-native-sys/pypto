@@ -361,6 +361,8 @@ class Before:
         else:
             next_tile = pl.yield_(fallback)
         for i, (carry,) in pl.range({stop}, init_values=({seed},)):
+            with pl.reg_scope():
+                prefix = pl.reg.load(carry, 0, lanes=64)
             result = pl.yield_(next_tile)
         with pl.reg_scope():
             _ = pl.reg.load(result, {offset}, lanes=64)
