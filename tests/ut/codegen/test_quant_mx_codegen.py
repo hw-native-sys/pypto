@@ -262,8 +262,8 @@ class TestQuantMxCodegen:
         ("case", "slot_num", "planner"),
         [
             pytest.param("direct", 4, passes.MemoryPlanner.PYPTO, id="direct-4"),
-            # Quantizing the RHS and passing its scale to the cube uses both
-            # orientations of a boxed Vec scale with no preassigned address.
+            # The MX matmul nested in store must select PyPTO address planning
+            # across the AIV/AIC group even when the caller requests PTOAS.
             pytest.param("direct", 4, passes.MemoryPlanner.PTOAS, id="direct-4-ptoas"),
             pytest.param("none", 4, passes.MemoryPlanner.PYPTO, id="none-4"),
             pytest.param("split", 4, passes.MemoryPlanner.PYPTO, id="split-4"),
@@ -349,6 +349,8 @@ class TestQuantMxCodegen:
                 and "blayout=col_major, slayout=col_major" in line
                 for line in mlir.splitlines()
             )
+        assert "pto.tget_scale_addr" not in mlir
+        assert "pto.alloc_tile addr =" in mlir
         scale_pops = [line for line in mlir.splitlines() if "pto.tpop" in line and "f8E8M0" in line]
         assert len(scale_pops) == (1 if case == "split" else 2)
         assert all("fractal=32" in line for line in scale_pops)
