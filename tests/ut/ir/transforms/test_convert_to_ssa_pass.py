@@ -427,9 +427,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
@@ -438,9 +436,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
@@ -457,9 +453,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 y: pl.Scalar[pl.INT64] = 1
                 while x < n:
@@ -470,9 +464,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 y_0: pl.Scalar[pl.INT64] = 1
                 for x_iter_1, y_iter_1 in pl.while_(init_values=(x_0, y_0)):
@@ -491,9 +483,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     y: pl.Scalar[pl.INT64] = 0
@@ -505,9 +495,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
@@ -529,9 +517,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 init_sum: pl.Scalar[pl.INT64] = 0
                 for i, (sum_val,) in pl.range(5, init_values=(init_sum,)):
                     x: pl.Scalar[pl.INT64] = 0
@@ -544,9 +530,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 init_sum_0: pl.Scalar[pl.INT64] = 0
                 for i_0, (sum_val,) in pl.range(0, 5, 1, init_values=(init_sum_0,)):
                     x_0: pl.Scalar[pl.INT64] = 0
@@ -567,9 +551,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     init_acc: pl.Scalar[pl.INT64] = x
@@ -582,9 +564,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n_0: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_iter_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_iter_1 < n_0)
@@ -605,9 +585,7 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x: pl.Scalar[pl.INT64] = 0
                 while x < n:
                     x = x + 1
@@ -619,9 +597,7 @@ class TestWhileLoops:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]
-            ) -> pl.Tensor[[1], pl.INT64]:
+            def main(self, n: pl.Scalar[pl.INT64], destination: pl.Out[pl.Tensor[[1], pl.INT64]]):
                 x_0: pl.Scalar[pl.INT64] = 0
                 for (x_1,) in pl.while_(init_values=(x_0,)):
                     pl.cond(x_1 < n)
@@ -2321,9 +2297,7 @@ class TestScopeTransparentToSSA:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(
-                self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     with pl.scope():
                         prefix = n + 1
@@ -2357,9 +2331,7 @@ class TestScopeTransparentToSSA:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     for j in pl.range(n):
                         last = n + j
@@ -2371,9 +2343,7 @@ class TestScopeTransparentToSSA:
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(
-                self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     for j, (incoming,) in pl.range(n, init_values=(n,)):
                         updated = n + j

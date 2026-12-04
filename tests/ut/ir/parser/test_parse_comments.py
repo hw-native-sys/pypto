@@ -65,9 +65,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # annotate
                 y = x
                 return pl.write(destination, [0], y)
@@ -79,9 +77,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 y = x  # trailing
                 return pl.write(destination, [0], y)
 
@@ -92,9 +88,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 """hello world"""
                 y = x
                 return pl.write(destination, [0], y)
@@ -106,9 +100,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 """doc"""
                 # hash
                 y = x
@@ -121,9 +113,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 y = x
                 # main loop
                 for i in pl.range(16):  # tiles
@@ -152,9 +142,7 @@ class TestAttachInParsedProgram:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # check positivity
                 if x > 0.0:  # positive
                     # print x
@@ -189,9 +177,7 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:
                 @pl.function
-                def main(
-                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-                ) -> pl.Tensor[[1], pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail
@@ -208,9 +194,7 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(
-                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-                ) -> pl.Tensor[[1], pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     y = x
                     return pl.write(destination, [0], y)
                     # trailing after return
@@ -221,9 +205,7 @@ class TestTailOfBlockWarning:
             @pl.program
             class P:  # noqa: F841
                 @pl.function
-                def main(
-                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-                ) -> pl.Tensor[[1], pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     if x > 0.0:
                         y = x
                         # tail in then
@@ -242,9 +224,7 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(
-                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-                ) -> pl.Tensor[[1], pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     for i in pl.range(4):
                         x = x + 1.0
                         # tail of first for
@@ -269,9 +249,7 @@ class TestSiblingBlockAttribution:
             @pl.program
             class P:
                 @pl.function
-                def main(
-                    self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-                ) -> pl.Tensor[[1], pl.FP32]:
+                def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                     if x > 0.0:
                         y = x
                         # tail in first if
@@ -297,9 +275,7 @@ class TestWrappedHeaderComments:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 for i in pl.range(
                     4,
                     # wrap comment
@@ -321,9 +297,7 @@ class TestRoundTripIdempotency:
         @pl.program
         class P:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
-            ) -> pl.Tensor[[1], pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]):
                 # outer
                 y = x  # trailing
                 return pl.write(destination, [0], y)

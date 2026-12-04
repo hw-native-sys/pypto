@@ -73,9 +73,7 @@ def test_tensor_dim_dynamic_extent_is_preserved():
     @pl.program
     class Before:
         @pl.function
-        def main(
-            self, x: pl.Tensor[[rows, 16], pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-        ) -> pl.Tensor[[1], pl.INDEX]:
+        def main(self, x: pl.Tensor[[rows, 16], pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
             return pl.write(destination, [0], pl.tensor.dim(x, 0))
 
     ir.assert_structural_equal(passes.simplify()(Before), Before)
@@ -236,13 +234,13 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], pl.const(3, pl.INDEX) + pl.const(4, pl.INDEX))
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], pl.const(7, pl.INDEX))
 
         after = passes.simplify()(Before)
@@ -254,13 +252,13 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], pl.const(3, pl.INDEX) * pl.const(4, pl.INDEX))
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], pl.const(12, pl.INDEX))
 
         after = passes.simplify()(Before)
@@ -272,7 +270,7 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(
                     destination, [0], (pl.const(2, pl.INDEX) + pl.const(3, pl.INDEX)) * pl.const(4, pl.INDEX)
                 )
@@ -280,7 +278,7 @@ class TestConstantFolding:
         @pl.program
         class Expected:
             @pl.function
-            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], pl.const(20, pl.INDEX))
 
         after = passes.simplify()(Before)
@@ -2591,9 +2589,7 @@ class TestUnreachableBranchArithmetic:
                 return owner
 
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 width = pl.cast(pl.const(0, pl.INT64), pl.INDEX)
                 owner = self.lookup(query, width)
                 return pl.write(destination, [0], owner)
@@ -2603,9 +2599,7 @@ class TestUnreachableBranchArithmetic:
             @pl.program
             class Expected:
                 @pl.function
-                def main(
-                    self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-                ) -> pl.Tensor[[1], pl.INDEX]:
+                def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                     return pl.write(destination, [0], pl.const(0, pl.INDEX))
 
         else:
@@ -2613,9 +2607,7 @@ class TestUnreachableBranchArithmetic:
             @pl.program
             class Expected:
                 @pl.function
-                def main(
-                    self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-                ) -> pl.Tensor[[1], pl.INDEX]:
+                def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                     # Pre-SSA multi-assignment bindings are deliberately not propagated.
                     value: pl.Scalar[pl.INDEX] = -1
                     value = 0
@@ -2635,9 +2627,7 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     owner: pl.Scalar[pl.INDEX] = query
                 else:
@@ -2647,9 +2637,7 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 owner: pl.Scalar[pl.INDEX] = query
                 return pl.write(destination, [0], owner)
 
@@ -2663,9 +2651,7 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if False:
                     _unused: pl.Scalar[pl.INDEX] = query % pl.const(0, pl.INDEX)
                 return pl.write(destination, [0], query)
@@ -2673,9 +2659,7 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 return pl.write(destination, [0], query)
 
         after = passes.simplify()(Before)
@@ -2739,9 +2723,7 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if take_then:
                     owner: pl.Scalar[pl.INDEX] = query // pl.const(0, pl.INDEX)
                 else:
@@ -3383,7 +3365,7 @@ class Before:
                 query: pl.Scalar[pl.INDEX],
                 cond: pl.Scalar[pl.BOOL],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 if cond:
                     owner: pl.Scalar[pl.INDEX] = query
                 else:
@@ -5145,9 +5127,7 @@ class TestEffectfulYieldsKeepControlFlow:
         @pl.program
         class Before:
             @pl.function
-            def main(
-                self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     value = pl.yield_(pl.tensor.read(t, [0]) + 1)
                 else:
@@ -5157,9 +5137,7 @@ class TestEffectfulYieldsKeepControlFlow:
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     value = pl.yield_(pl.tensor.read(t, [0]) + 1)
                 else:

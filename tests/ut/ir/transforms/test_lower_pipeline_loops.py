@@ -309,7 +309,7 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 for i, (a,) in pl.pipeline(0, 10, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
@@ -323,7 +323,7 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 for i, (a,) in pl.range(0, 8, 4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     b_1: pl.Scalar[pl.INDEX] = b + (i + 1)
@@ -354,7 +354,7 @@ class TestLowerPipelineMechanics:
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 for i, (a,) in pl.pipeline(0, n, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
@@ -369,7 +369,7 @@ class TestLowerPipelineMechanics:
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 unroll_main_end: pl.Scalar[pl.INDEX] = 0 + (n - 0) // 4 * 4
                 for i, (a,) in pl.range(0, unroll_main_end, 4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
@@ -492,7 +492,7 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 for i, (a,) in pl.pipeline(0, 3, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
@@ -506,7 +506,7 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 # Tail-only: iter-arg `a` seeds from init value s0 (clone 0 at i=0).
                 b: pl.Scalar[pl.INDEX] = s0 + 0
                 b_1: pl.Scalar[pl.INDEX] = b + 1
@@ -584,7 +584,7 @@ class TestLowerPipelineMechanics:
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 for i, (a,) in pl.pipeline(0, n, 2, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
@@ -599,7 +599,7 @@ class TestLowerPipelineMechanics:
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 # main_end = 0 + ceil_div(n-0, 2)//4 * (4*2) = 0 + (n-0+1)//2//4 * 8
                 unroll_main_end: pl.Scalar[pl.INDEX] = 0 + (n - 0 + 1) // 2 // 4 * 8
                 for i, (a,) in pl.range(0, unroll_main_end, 8, init_values=(s0,)):

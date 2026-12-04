@@ -48,7 +48,7 @@ TensorBody = Callable[..., ir.Expr]  # (ib, in_vars[, extras]) -> final tensor v
 TileBody = Callable[..., ir.Expr]  # (ib, tile_vars[, extras]) -> final tile var
 
 
-def _zeros(rank: int) -> list[int]:
+def _zeros(rank: int) -> list[int | ir.Expr]:
     return [0] * rank
 
 

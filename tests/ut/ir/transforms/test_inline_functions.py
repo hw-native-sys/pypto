@@ -3141,9 +3141,7 @@ class TestInlineFunctionsNestedCallSites:
                 return bumped
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     with pl.scope(mode=pl.ScopeMode.MANUAL):
                         idx = n + 1
@@ -3155,9 +3153,7 @@ class TestInlineFunctionsNestedCallSites:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     with pl.scope(mode=pl.ScopeMode.MANUAL):
                         idx = n + 1
@@ -3245,18 +3241,14 @@ class TestInlineFunctionsNestedCallSites:
                 return m
 
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
-            ) -> pl.Tensor[[1], pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 k: pl.Scalar[pl.INT32] = self.half(n) + 1
                 return pl.write(destination, [0], k)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
-            ) -> pl.Tensor[[1], pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 m_inline: pl.Scalar[pl.INT32] = n // 2
                 t_arg: pl.Scalar[pl.INT32] = m_inline
                 k: pl.Scalar[pl.INT32] = t_arg + 1
@@ -3276,9 +3268,7 @@ class TestInlineFunctionsNestedCallSites:
                 return m
 
             @pl.function
-            def main(
-                self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
-            ) -> pl.Tensor[[1], pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 k: pl.Scalar[pl.INT32] = self.half(self.half(n))
                 return pl.write(destination, [0], k)
 
@@ -3303,7 +3293,7 @@ class TestInlineFunctionsNestedCallSites:
                 a: pl.Tensor[[1], pl.INT32],
                 n: pl.Scalar[pl.INT32],
                 destination: pl.Out[pl.Tensor[[1], pl.INT32]],
-            ) -> pl.Tensor[[1], pl.INT32]:
+            ):
                 for _i in pl.range(self.half(n)):
                     _t: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 return pl.write(destination, [0], n)
@@ -3739,18 +3729,14 @@ class TestInlineFunctionsParamRebinding:
                 return m
 
             @pl.function
-            def main(
-                self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 y: pl.Scalar[pl.INDEX] = self.dbl(k + 1)
                 return pl.write(destination, [0], y)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 m: pl.Scalar[pl.INDEX] = (k + 1) * 2
                 y: pl.Scalar[pl.INDEX] = m
                 return pl.write(destination, [0], y)
@@ -3774,9 +3760,7 @@ class TestInlineFunctionsParamRebinding:
                 return n
 
             @pl.function
-            def main(
-                self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 m: pl.Scalar[pl.INDEX] = self.bump(k)
                 s: pl.Scalar[pl.INDEX] = k + m
                 return pl.write(destination, [0], s)
@@ -3784,9 +3768,7 @@ class TestInlineFunctionsParamRebinding:
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 n_inline0: pl.Scalar[pl.INDEX] = k  # call-site temporary
                 n_inline0 = n_inline0 + 1  # rebinding stays callee-local
                 m: pl.Scalar[pl.INDEX] = n_inline0
@@ -5430,7 +5412,7 @@ class TestInlineFunctionsReservedDelimiter:
                 requests: pl.Scalar[pl.INDEX],
                 tokens: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 first = self.wrapper(requests, tokens)
                 second = self.wrapper(tokens, requests)
                 return pl.write(destination, [0], first + second)
@@ -5443,7 +5425,7 @@ class TestInlineFunctionsReservedDelimiter:
                 requests: pl.Scalar[pl.INDEX],
                 tokens: pl.Scalar[pl.INDEX],
                 destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            ):
                 first_group_base = (requests + 16) // 16 * 16
                 first_group_end = first_group_base + 4 * tokens
                 first_base = (first_group_end + 15) // 16 * 16
@@ -5473,18 +5455,14 @@ class TestInlineFunctionsReservedDelimiter:
                 return t__inline_arg_v0
 
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 result = self.helper(x)
                 return pl.write(destination, [0], result)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
-            ) -> pl.Tensor[[1], pl.INDEX]:
+            def main(self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 first = x + 1
                 second = first * 2
                 third = second + 3

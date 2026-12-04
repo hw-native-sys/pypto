@@ -207,8 +207,8 @@ def test_signature_only_extern_tuple_outputs_feed_later_kernels(tmp_path, core_t
         y_result: pl.Out[pl.Tensor],
         z_result: pl.Out[pl.Tensor],
     ):
-        y = pl.create_tensor(y_result.shape, dtype=pl.INT8)
-        z = pl.create_tensor(z_result.shape, dtype=pl.FP32)
+        y = pl.create_tensor([_PAIR_ROWS, _PAIR_COLS], dtype=_PAIR_DTYPE)
+        z = pl.create_tensor([_PAIR_ROWS, 1], dtype=pl.FP32)
         quantized, scales = pair(a, y, z)
         y_result = consume_y(quantized, y_result)
         z_result = consume_z(scales, z_result)
