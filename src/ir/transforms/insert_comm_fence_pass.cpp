@@ -147,6 +147,11 @@ class KernelCacheAccess : public IRVisitor {
     IRVisitor::VisitStmt(stmt);
   }
 
+  void InspectOperand(const ExprPtr& expr) {
+    operands_only_ = true;
+    VisitExpr(expr);
+  }
+
   void InspectYields(const ControlFlowBodyPtr& body) {
     operands_only_ = true;
     for (const auto& value : body->yield_values_) VisitExpr(value);
@@ -161,6 +166,24 @@ class KernelCacheAccess : public IRVisitor {
   }
 
  private:
+  // A loop evaluates its initial values at entry. Later uses of a carry read
+  // the current SSA value, including when it initializes a nested loop.
+  void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
+
+  void VisitInitialValues(const std::vector<IterArgPtr>& args) {
+    for (const auto& arg : args) VisitExpr(arg->initValue_);
+  }
+
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    VisitInitialValues(loop->iter_args_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    VisitInitialValues(loop->iter_args_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
   void VisitExpr_(const CallPtr& call) override {
     const auto* entry = LookupOpEntry(call->op_);
     if (!entry) {
@@ -507,7 +530,10 @@ class GetPayloadAcquires : public IRMutator {
       return AnalyzeLoop(loop->body_, pending, false);
     }
     if (auto loop = As<WhileStmt>(stmt)) {
-      return AnalyzeLoop(loop->body_, pending, consumer);
+      // Only the condition is re-evaluated on the back edge.
+      KernelCacheAccess condition(program_, definitions_);
+      condition.InspectOperand(loop->condition_);
+      return AnalyzeLoop(loop->body_, pending, condition.cached_payload);
     }
     if (IsA<BreakStmt>(stmt)) return {std::nullopt, pending, false};
     if (IsA<ContinueStmt>(stmt)) {
@@ -754,20 +780,16 @@ class InsertCommMarkers : public IRMutator {
                  ? WaitPurity::kPureWithAcquire
                  : WaitPurity::kPureWithoutAcquire;
     }
-    if (auto for_ = As<ForStmt>(stmt)) {
-      // Loop bounds are control expressions evaluated each iteration; a GM read
-      // there must disqualify the loop — the deferred invalidate could otherwise
-      // be observed by a stale cached load.
-      if (ExprMayRead(for_->start_) || ExprMayRead(for_->stop_) || ExprMayRead(for_->step_)) {
-        return WaitPurity::kNotPure;
-      }
-      return ClassifyWaitPurity(for_->body_);
-    }
-    if (auto while_ = As<WhileStmt>(stmt)) {
-      if (ExprMayRead(while_->condition_)) return WaitPurity::kNotPure;
-      return ClassifyWaitPurity(while_->body_);
-    }
+    if (auto loop = As<ForStmt>(stmt)) return ClassifyWaitLoop(loop);
+    if (auto loop = As<WhileStmt>(stmt)) return ClassifyWaitLoop(loop);
     return ClassifyWaitLeaf(LeafCall(stmt));
+  }
+
+  template <typename LoopPtr>
+  WaitPurity ClassifyWaitLoop(const LoopPtr& loop) {
+    KernelCacheAccess header(program_, definitions_);
+    header.InspectOperands(loop);
+    return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
   }
 
   bool ExprMayRead(const ExprPtr& expr) const {
