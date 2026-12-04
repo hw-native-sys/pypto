@@ -231,9 +231,13 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
             bm = pl.load(b, [0, 0], [256, 256], target_memory=pl.Mem.Mat)
             sam = pl.load(sa, [0, 0], [64, 8], target_memory=pl.Mem.Mat)
             sbm = pl.load(sb, [0, 0], [8, 256], target_memory=pl.Mem.Mat)
-            a0 = pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+            a0: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[0], pl.Mem.Left] = (
+                pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+            )
             b0 = pl.tile.extract(bm, 0, 0, [128, 256], target_memory=pl.Mem.Right)
-            a1 = pl.tile.extract(am, 0, 128, [64, 128], target_memory=pl.Mem.Left)
+            a1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[1], pl.Mem.Left] = (
+                pl.tile.extract(am, 0, 128, [64, 128], target_memory=pl.Mem.Left)
+            )
             b1 = pl.tile.extract(bm, 128, 0, [128, 256], target_memory=pl.Mem.Right)
             sa0 = pl.tile.extract(sam, 0, 0, [64, 4], target_memory=pl.Mem.LeftScale)
             sb0 = pl.tile.extract(sbm, 0, 0, [4, 256], target_memory=pl.Mem.RightScale)
