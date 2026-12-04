@@ -39,6 +39,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
@@ -245,7 +246,26 @@ ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const Exp
   size_t nodes = 0;
   if (!CollectWidthOperands(expr, bindings, used, nodes)) return {};
   if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
-  return {used.empty() ? expr : transform_utils::Substitute(expr, used), nodes};
+  // Width bindings are already expanded in definition order. Substitute them
+  // as leaves: walking a tensor actual's type can re-enter its own dimension
+  // binding (rows -> tensor.dim(profile, 0), where profile has shape [rows, ...]).
+  class WidthSubstituter : public IRMutator {
+   public:
+    explicit WidthSubstituter(const std::unordered_map<const Var*, ExprPtr>& values) : values_(values) {}
+
+   protected:
+    ExprPtr VisitExpr_(const VarPtr& var) override {
+      auto found = values_.find(var.get());
+      return found == values_.end() ? var : found->second;
+    }
+    ExprPtr VisitExpr_(const IterArgPtr& var) override {
+      return VisitExpr_(std::static_pointer_cast<const Var>(var));
+    }
+
+   private:
+    const std::unordered_map<const Var*, ExprPtr>& values_;
+  } substitute(used);
+  return {used.empty() ? expr : substitute.VisitExpr(expr), nodes};
 }
 
 ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,
