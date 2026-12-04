@@ -1181,13 +1181,13 @@ _DimValue = ShapeDim | _ScalarExpr | None
 
 @dataclass
 class _RuntimeDim:
-    """Snapshot and identity of one runtime scalar binding used as a slice extent."""
+    """Snapshot and identity of one runtime scalar binding used as a tensor extent."""
 
     value: _DimValue = None
     extent: DynDim | None = None
 
 
-_DimBinding = _DimValue | _RuntimeDim
+_DimBinding = _RuntimeDim | None
 _BoundShapeDims = dict[int, tuple[_ScalarExpr, DynDim]]
 
 
@@ -1550,16 +1550,38 @@ def _update_local_tensor_meta(
             local.pop(named.id, None)
 
 
-def _slice_runtime_extent(expr: ast.expr, bindings: Mapping[str, _DimBinding], fallback: DynDim) -> DynDim:
-    """Share slice lengths only when they read the same unchanged scalar binding."""
+def _runtime_extent(expr: ast.expr | None, bindings: Mapping[str, _DimBinding], fallback: DynDim) -> DynDim:
+    """Share extents only when they read the same unchanged scalar binding."""
     binding = bindings.get(expr.id) if isinstance(expr, ast.Name) else None
-    if not isinstance(binding, _RuntimeDim):
+    if binding is None:
         return fallback
     # Rebindings and control-flow joins replace this identity. Its extent can
     # be shared across source tensors without claiming equality to their bounds.
     if binding.extent is None:
         binding.extent = fallback
     return binding.extent
+
+
+def _inline_allocation_shape(
+    shape: tuple[ShapeDim, ...],
+    node: ast.expr | None,
+    bindings: Mapping[str, _DimBinding],
+    owner: str,
+    call: ast.Call,
+) -> tuple[ShapeDim, ...]:
+    """Bind allocation sizes to the runtime scalars used by the inline body.
+
+    Descriptor reads remain calls until inlining substitutes the actual tensors.
+    Only a repeated scalar binding proves two allocation extents share an IR value.
+    """
+    base = f"create_l{call.lineno}_c{call.col_offset}"
+    extents = list(shape)
+    for axis, dim in enumerate(shape):
+        if isinstance(dim, DynDim):
+            expr = node.elts[axis] if isinstance(node, (ast.List, ast.Tuple)) else None
+            extent = replace(synthesized_dyn_dim(owner, base, axis), static_bound=dim.static_bound)
+            extents[axis] = _runtime_extent(expr, bindings, extent)
+    return tuple(extents)
 
 
 def _update_dim_values(
@@ -1601,7 +1623,7 @@ def _update_dim_values(
                 and isinstance(elt, ast.Name)
                 and axis < len(unpack_meta.shape)
             ):
-                dim_values[elt.id] = unpack_meta.actual_dim(axis)
+                dim_values[elt.id] = _RuntimeDim(unpack_meta.actual_dim(axis))
                 continue
             _forget_names(elt, dim_values)
 
@@ -2406,7 +2428,7 @@ def extract_local_tensor_metas(
             # A name bound to a dim: pl.tensor.dim(P, k) / P.shape[k] / k-th of P.shape
             if elt.id in dim_values:
                 value = dim_values[elt.id]
-                return value.value if isinstance(value, _RuntimeDim) else value
+                return value.value if value is not None else None
             # Direct DynVar reference (e.g. M used as a shape entry).
             anchors = dynvar_anchors.get(elt.id)
             dim = _alias_dim(anchors[0] if anchors else None, local)
@@ -2457,10 +2479,8 @@ def extract_local_tensor_metas(
         """
         node = scope.fold(node)
         whole = _resolve_whole_shape(node, local, scope)
-        if whole is not None:
+        if whole is not None or not isinstance(node, (ast.List, ast.Tuple)):
             return whole
-        if not isinstance(node, (ast.List, ast.Tuple)):
-            return None
         dims: list[ShapeDim] = []
         bound_dims: _BoundShapeDims = {}
         for i, elt in enumerate(node.elts):
@@ -2502,7 +2522,8 @@ def extract_local_tensor_metas(
         # A runtime-sized extent (``pl.create_tensor([n, 128], ...)`` where ``n``
         # is read from a tensor) synthesizes a dynamic dim rather than dropping
         # the meta -- the allocation itself is runtime-sized either way.
-        shape = _resolve_shape(_call_operand(call, 0, "shape"), target)
+        shape_node = scope.fold(_call_operand(call, 0, "shape"))
+        shape = _resolve_shape(shape_node, target)
         dtype_val = _resolve_dtype(_call_operand(call, 1, "dtype"))
         # An omitted layout is ND. One that does not resolve declines the meta:
         # claiming ND for it would silently mis-declare every dep it reaches.
@@ -2513,12 +2534,14 @@ def extract_local_tensor_metas(
         # Allocations have a known layout, including default ND. A downstream
         # annotation may fill omitted parameter layouts, but cannot change storage.
         return TensorMeta(
-            shape=shape,
+            shape=(
+                _inline_allocation_shape(shape, shape_node, dim_values, func_def.name, call)
+                if caller_func_type == "inline"
+                else shape
+            ),
             dtype=dtype_val,
             layout=layout,
-            inexact_axes=_shape_inexact_axes(
-                scope.fold(_call_operand(call, 0, "shape")), shape, resolve_slice_int
-            ),
+            inexact_axes=_shape_inexact_axes(shape_node, shape, resolve_slice_int),
         )
 
     def _window_meta(call: ast.Call, target: str | None = None) -> TensorMeta | None:
@@ -2629,7 +2652,7 @@ def extract_local_tensor_metas(
             # symbolic equality; numeric values still need a literal proof.
             if v is None or (isinstance(v, int) and resolve_slice_int(elt) is None):
                 inexact_axes.add(len(dims))
-                runtime_dims[len(dims)] = _slice_runtime_extent(
+                runtime_dims[len(dims)] = _runtime_extent(
                     elt,
                     dim_values,
                     synthesized_dyn_dim(

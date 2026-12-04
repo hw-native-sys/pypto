@@ -1136,5 +1136,56 @@ def test_external_signatures_split_through_inline_helper(tmp_path, difference):
     assert "orchestration/entry.cpp" in files
 
 
+@pytest.mark.parametrize(
+    "allocation",
+    [
+        "length = pl.tensor.dim(x, 0)\n    out = pl.create_tensor([length, 8], dtype=pl.FP32)",
+        "out = pl.create_tensor([x.shape[0], 8], dtype=pl.FP32)",
+        "length, width = x.shape\n    out = pl.create_tensor([length, width], dtype=pl.FP32)",
+        "out = pl.create_tensor(x.shape, dtype=pl.FP32)",
+    ],
+    ids=["dim", "subscript", "unpack", "whole-shape"],
+)
+def test_inline_dim_read_does_not_constrain_shared_callee(tmp_path, ascend_backend, allocation):
+    cpp = _write_kernel(tmp_path)
+    module_path = tmp_path / "shared_stage.py"
+    module_path.write_text(
+        f"""import pypto.language as pl
+
+@pl.jit.extern(core_type="aiv", source={str(cpp)!r})
+def copy(x: pl.Tensor, out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+@pl.jit.inline
+def stage(out: pl.Tensor, src: pl.Tensor):
+    return copy(src, out)
+
+@pl.jit.inline
+def first(x: pl.Tensor):
+    {allocation}
+    return stage(out, x)
+
+@pl.jit.inline
+def second(x: pl.Tensor):
+    {allocation}
+    return stage(out, x)
+
+@pl.jit
+def entry(x: pl.Tensor[[64, 8], pl.FP32], n: pl.Scalar[pl.INDEX], m: pl.Scalar[pl.INDEX]):
+    u = x[:n, :]
+    v = x[:m, :]
+    a = first(u)
+    b = second(v)
+    return a, b
+"""
+    )
+    entry = _load_jit_module(module_path).entry
+    program = entry.specialize()
+    assert program.get_function("stage") is not None
+    assert program.get_function("stage__2") is None
+    generated = tmp_path / "generated"
+    entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    assert (generated / "orchestration" / "entry.cpp").is_file()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
