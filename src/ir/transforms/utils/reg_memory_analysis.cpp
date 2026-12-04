@@ -185,6 +185,7 @@ class InitializationChecker : public IRVisitor {
     const auto rows =
         1 + std::min(valid_rows - 1, (std::numeric_limits<int64_t>::max() - origin - width) / pitch);
     AddRectangle(*rectangle, rows);
+    if (auto var = AsVarLike(expr)) rectangle_sources_.insert_or_assign(var.get(), *rectangle);
     for (int64_t row = 1; row < std::min(rows, kMaxTrackedRegStrideBlocks); ++row) {
       const int64_t row_begin = origin + row * pitch;
       Add(base, row_begin, row_begin + width);
@@ -195,6 +196,12 @@ class InitializationChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     // Check RHS reads before crediting the assignment's produced output.
     IRVisitor::VisitStmt_(stmt);
+    // Track the producer through SSA aliases. The proof still lives in
+    // rectangles_ and must be active on the path where the alias is read.
+    if (auto source = AsVarLike(op_predicates::GetBufferAliasSource(stmt->value_))) {
+      auto proof = rectangle_sources_.find(source.get());
+      if (proof != rectangle_sources_.end()) rectangle_sources_.emplace(stmt->var_.get(), proof->second);
+    }
     auto call = As<Call>(stmt->value_);
     if (!call || ResolveVFCall(call, program_)) return;  // Alias returns establish no new initialization.
     if (IsOp(call, "reg.full_mask")) {
@@ -254,7 +261,7 @@ class InitializationChecker : public IRVisitor {
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
       const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(Contains(effect.root.get(), tile, begin, end, stride), call->span_)
+        CHECK_SPAN(Contains(effect.root.get(), effect.target, tile, begin, end, stride), call->span_)
             << "reg.load reads an uninitialized interval";
       } else {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -391,6 +398,8 @@ class InitializationChecker : public IRVisitor {
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
   std::map<Rectangle, int64_t> rectangles_;
+  // SSA alias provenance carries geometry only, independent of path-local facts.
+  std::map<const Var*, Rectangle> rectangle_sources_;
   std::vector<std::pair<Rectangle, int64_t>> rectangle_journal_;
 
   void AddRectangle(const Rectangle& rectangle, int64_t rows) {
@@ -404,10 +413,17 @@ class InitializationChecker : public IRVisitor {
   // A contiguous load needs one initialized interval. A strided load may skip
   // gaps. Advance across all whole blocks covered by each initialized interval
   // so checking a large load costs work per interval, not per lane or block.
-  bool Contains(const Var* root, const TileTypePtr& tile, int64_t begin, int64_t end, int64_t stride) const {
+  bool Contains(const Var* root, const ExprPtr& target, const TileTypePtr& tile, int64_t begin, int64_t end,
+                int64_t stride) const {
     auto state = initialized_.find(root);
     if (state == initialized_.end()) return false;
     auto rectangle = GetRectangle(tile);
+    if (auto var = AsVarLike(target)) {
+      auto source = rectangle_sources_.find(var.get());
+      if (source != rectangle_sources_.end() && std::get<0>(source->second) == root) {
+        rectangle = source->second;
+      }
+    }
     const auto proof = rectangle ? rectangles_.find(*rectangle) : rectangles_.end();
     const int64_t block_bytes = 32;
     const int64_t step = stride * block_bytes;

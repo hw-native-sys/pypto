@@ -293,6 +293,17 @@ def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile(rows, firs
     initialize(ir.Program([kernel], "PartialRows", SPAN))
 
 
+def test_strided_load_preserves_later_row_proofs_through_slice():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[512, 16], pl.FP32]):
+        loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
+        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        with pl.reg_scope():
+            _value = pl.reg.load(view, lanes=16, block_stride=2)
+
+    initialize(ir.Program([kernel], "SlicedPartialRows", SPAN))
+
+
 def test_strided_load_rejects_an_uninitialized_last_block():
     program = memory_program(
         writes=(0,), active=56, block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2
