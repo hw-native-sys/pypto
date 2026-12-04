@@ -152,42 +152,38 @@ class FixpipeEpilogueVisitor : public IRVisitor {
       return;
     }
 
+    const auto* handler = backend_->GetHandler();
+    if (!handler) return;
     const auto& src_dtype = source_type->dtype_;
     const auto& dst_dtype = target_type->dtype_;
 
     const auto target_view = tile_view_semantics::GetEffectiveTileView(*target_type);
-    if (move && target_view.slayout == TileLayout::none_box && !handler_->SupportsUnboxedMatWriteback()) {
+    if (move && target_view.slayout == TileLayout::none_box && !handler->SupportsUnboxedMatWriteback()) {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
                                 "unboxed Acc-to-Mat TMOV requires target support for ND/DN writeback",
                                 call->span_);
       return;
     }
     if (!has_scale) {
-      if (!handler_->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
+      if (!handler->SupportsUnscaledMatWriteback(src_dtype, dst_dtype, !move || pre_relu || phased_move)) {
         diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
                                   call->op_->name_ + " has no unscaled FIXPIPE writeback from " +
                                       src_dtype.ToString() + " to " + dst_dtype.ToString() + " on " +
-                                      handler_->GetPtoTargetArch(),
+                                      handler->GetPtoTargetArch(),
                                   call->span_);
       }
       return;
     }
 
-    constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
-    const bool packed_control = HasPackedFixpipeControl(call);
-    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat, packed_control)) return;
+    const auto support = backend_->CheckOpSupport(call);
+    if (support.status != backend::OpSupportStatus::Unsupported) return;
 
-    diagnostics_.emplace_back(
-        DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
-        "a '" + src_dtype.ToString() + "' cube accumulator cannot be " + (move ? "moved" : "assembled") +
-            " into a '" + dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
-            handler_->GetPtoTargetArch() + "' backend (function '" + func_name_ +
-            "'): the fix-pipe has no scale-bearing " + src_dtype.ToString() + " -> " + dst_dtype.ToString() +
-            " mode. Supported Mat targets from a '" + src_dtype.ToString() + "' accumulator here are " +
-            DescribeFixpipePreQuantTargets(*handler_, src_dtype, kMat, packed_control) +
-            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move "
-            "that to Mat.",
-        call->span_);
+    diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
+                              "a '" + src_dtype.ToString() + "' cube accumulator cannot be " +
+                                  (move ? "moved" : "assembled") + " into a '" + dst_dtype.ToString() +
+                                  "' Mat tile with a pre_quant scale on the '" + handler->GetPtoTargetArch() +
+                                  "' backend (function '" + func_name_ + "'): " + support.reason,
+                              call->span_);
   }
 
   std::vector<Diagnostic>& diagnostics_;

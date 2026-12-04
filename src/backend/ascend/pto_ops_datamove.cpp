@@ -52,6 +52,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/verifier.h"
 #include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
@@ -1470,21 +1471,29 @@ static std::string MakeTMovX2ZzCodegenPTO(const CallPtr& op, codegen::CodegenBas
   return "";
 }
 
-bool SupportsAscendExtractPreQuant(AscendPtoTarget target, const DataType& src, const DataType& dst) {
-  // CheckTMovAccToMat on A2/A3 accepts only signed INT8 from an FP32 Acc.
-  if (target == AscendPtoTarget::kA2A3 && src == DataType::FP32) return dst == DataType::INT8;
-  // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
-  if (target == AscendPtoTarget::kA5 && dst == DataType::HF8) return false;
-  return SupportsAscendGmPreQuant(target, src, dst);
+static OpSupportResult CheckMatScaleSupport(const Backend& backend, const CallPtr& call,
+                                            const ir::TileTypePtr& src, const ir::TileTypePtr& dst) {
+  const auto& handler = *backend.GetHandler();
+  constexpr auto dest = BackendHandler::FixpipeDest::kMat;
+  const bool packed = ir::HasPackedFixpipeControl(call);
+  if (handler.SupportsFixpipePreQuant(src->dtype_, dst->dtype_, dest, packed)) {
+    return {OpSupportStatus::Supported, ""};
+  }
+  return {OpSupportStatus::Unsupported,
+          "the fix-pipe has no scale-bearing " + src->dtype_.ToString() + " -> " + dst->dtype_.ToString() +
+              " mode. Supported Mat targets from a '" + src->dtype_.ToString() + "' accumulator here are " +
+              ir::DescribeFixpipePreQuantTargets(handler, src->dtype_, dest, packed) +
+              ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move that to "
+              "Mat."};
 }
 
-bool SupportsAscendMatPreQuant(const DataType& src, const DataType& dst) {
-  // PTOAS 0.65 resolves the typed scale overload for the validated DEQF16 path.
-  return src == DataType::INT32 && dst == DataType::FP16;
+static bool HasMatScale(const CallPtr& call) {
+  return ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
+         ir::GetFixpipeScaleOperand(call) || ir::GetFixpipeScalarOperand(call);
 }
 
-static OpSupportResult CheckAssembleSupport(const CallPtr& call) {
-  if (!ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant")) return {OpSupportStatus::Supported, ""};
+static OpSupportResult CheckAssembleSupport(const Backend& backend, const CallPtr& call) {
+  if (!HasMatScale(call)) return {OpSupportStatus::Supported, ""};
   if (call->args_.size() < 2 || !call->args_[0] || !call->args_[1]) {
     return {OpSupportStatus::Unknown, "tile.assemble requires target and source tiles"};
   }
@@ -1496,13 +1505,7 @@ static OpSupportResult CheckAssembleSupport(const CallPtr& call) {
   if (src->GetMemorySpace() != ir::MemorySpace::Acc || dst->GetMemorySpace() != ir::MemorySpace::Mat) {
     return {OpSupportStatus::Unsupported, "pre_quant requires an Acc-to-Mat writeback"};
   }
-  if (SupportsAscendMatPreQuant(src->dtype_, dst->dtype_)) return {OpSupportStatus::Supported, ""};
-  return {OpSupportStatus::Unsupported,
-          "the fix-pipe has no scale-bearing " + src->dtype_.ToString() + " -> " + dst->dtype_.ToString() +
-              " mode. Supported Mat targets from a '" + src->dtype_.ToString() + "' accumulator here are " +
-              (SupportsAscendMatPreQuant(src->dtype_, DataType::FP16) ? "fp16" : "none") +
-              ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move that to "
-              "Mat."};
+  return CheckMatScaleSupport(backend, call, src, dst);
 }
 
 void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
@@ -1990,32 +1993,75 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
                                                       " Mat bias into a " + dst->dtype_.ToString() +
                                                       " Bias tile"};
           }
+          if (HasMatScale(call) && src->GetMemorySpace() == ir::MemorySpace::Acc &&
+              dst->GetMemorySpace() == ir::MemorySpace::Mat) {
+            return CheckMatScaleSupport(backend, call, src, dst);
+          }
           return {OpSupportStatus::Supported, ""};
         })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
           auto& codegen = AsPto(codegen_base);
-          if (const auto scale = ir::GetFixpipeScaleOperand(op)) {
-            const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
-            const auto dst = codegen.GetCurrentResultTileType();
+          const auto scale = ir::GetFixpipeScaleOperand(op);
+          const auto scalar = ir::GetFixpipeScalarOperand(op);
+          const auto constant = ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant");
+          const auto phase = static_cast<ir::STPhase>(op->GetKwarg<int>("st_phase", 0));
+          const bool relu = op->GetKwarg<bool>("pre_relu", false);
+          const auto dst = codegen.GetCurrentResultTileType();
+          const auto& src = op->args_[0];
+          if (scale || scalar || constant || relu || phase != ir::STPhase::kUnspecified ||
+              op->HasKwarg("dtype")) {
+            const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
+            const auto expected = scale ? pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen)
+                                        : entry.GetDeduceType()(op->args_, op->kwargs_);
+            const auto acc = As<ir::TileType>(src->GetType());
+            codegen.RequireFixpipeMoveShape(src, op->span_);
             CHECK_SPAN(dst && ir::structural_equal(ir::CloneTypeWithoutMemRef(dst), expected), op->span_)
-                << "tile.move with a FIXPIPE scale requires the deduced NZ Mat destination";
-            const auto& acc = op->args_[0];
-            // The scaled TMOV overload types each input individually in PTO assembly.
-            std::string line = "pto.tmov ins(" + codegen.GetExprAsCode(acc) + " : " +
-                               codegen.GetExprTypeAnnotation(acc) + ", " + codegen.GetExprAsCode(scale) +
-                               " : " + codegen.GetExprTypeAnnotation(scale) + ") outs(" +
-                               codegen.GetCurrentResultTarget() + " : " +
-                               codegen.GetCurrentResultTileBufTypeString() + ")";
-            if (op->GetKwarg<bool>("pre_relu", false)) {
-              line += " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+                << "tile.move with FIXPIPE requires the deduced Mat destination";
+            const auto* handler = codegen.GetBackendHandler();
+            const auto view = ir::tile_view_semantics::GetEffectiveTileView(*dst);
+            CHECK_SPAN(view.slayout != ir::TileLayout::none_box || handler->SupportsUnboxedMatWriteback(),
+                       op->span_)
+                << "tile.move unboxed Acc-to-Mat writeback requires target support for ND/DN";
+            std::string attrs;
+            auto add_attr = [&](const std::string& attr) {
+              if (!attrs.empty()) attrs += ", ";
+              attrs += attr;
+            };
+            if (phase != ir::STPhase::kUnspecified) {
+              add_attr("stPhase = #pto<st_phase " + ir::STPhaseToPTOString(phase) + ">");
             }
-            codegen.Emit(line);
+            if (relu) add_attr("reluPreMode = #pto<relu_pre_mode normal_relu>");
+            if (scalar || constant) {
+              CHECK_SPAN(handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_,
+                                                          BackendHandler::FixpipeDest::kMat,
+                                                          ir::HasPackedFixpipeControl(op)),
+                         op->span_)
+                  << "tile.move has no scalar FIXPIPE mode for " << acc->dtype_.ToString() << " -> "
+                  << dst->dtype_.ToString() << " on " << handler->GetPtoTargetArch();
+              const auto word = pto_ops_detail::EmitFixpipeScalarWord(codegen, dst->dtype_, constant, scalar);
+              // The custom assembly parses a third operand as a tile; select the scalar segment explicitly.
+              add_attr("operandSegmentSizes = array<i32: 1, 1, 0, 1>");
+              codegen.Emit("\"pto.tmov\"(" + codegen.GetExprAsCode(src) + ", " +
+                           codegen.GetCurrentResultTarget() + ", " + word + ") <{" + attrs + "}> : (" +
+                           codegen.GetExprTypeAnnotation(src) + ", " +
+                           codegen.GetCurrentResultTileBufTypeString() + ", i64) -> ()");
+            } else {
+              CHECK_SPAN(scale || handler->SupportsUnscaledMatWriteback(
+                                      acc->dtype_, dst->dtype_, relu || phase != ir::STPhase::kUnspecified),
+                         op->span_)
+                  << "tile.move has no native unscaled Acc-to-Mat conversion on this target";
+              std::string ins = codegen.GetExprAsCode(src) + " : " + codegen.GetExprTypeAnnotation(src);
+              if (scale)
+                ins += ", " + codegen.GetExprAsCode(scale) + " : " + codegen.GetExprTypeAnnotation(scale);
+              codegen.Emit("pto.tmov ins(" + ins + ") outs(" + codegen.GetCurrentResultTarget() + " : " +
+                           codegen.GetCurrentResultTileBufTypeString() + ")" +
+                           (attrs.empty() ? "" : " {" + attrs + "}"));
+            }
             return std::string("");
           }
-          INTERNAL_CHECK_SPAN(op->args_.size() == 1, op->span_)
-              << "tile.move expects a tile and an optional FIXPIPE scale tile";
-          CHECK_SPAN(!op->HasKwarg("dtype") && !op->GetKwarg<bool>("pre_relu", false), op->span_)
-              << "tile.move dtype and pre_relu require a FIXPIPE scale tile";
+          if (dst && dst->memory_space_ == ir::MemorySpace::Scaling) {
+            pto_ops_detail::ValidateFixpipeBuffer(op, dst, codegen);
+          }
 
           // Under memory_planner=PtoAS there is no baked address (AllocateMemoryAddr
           // and the reuse-packer's not_inplace_safe gate are both skipped). A
@@ -2064,7 +2110,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
 
   if (ShouldRegister(exclude_ops, "tile.assemble")) {
     backend.RegisterOp("tile.assemble")
-        .f_check_support(CheckAssembleSupport)
+        .f_check_support([&backend](const CallPtr& call) { return CheckAssembleSupport(backend, call); })
         .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeTileAssembleCodegenPTO(pto_target, op, codegen);
         });
@@ -2082,7 +2128,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return MakeGatherRowCodegenPTO(pto_target, op, codegen);
   });
 
-  auto emit_extract = [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+  auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     const auto channel_scale = ir::GetFixpipeScaleOperand(op);
     const auto runtime_scale = ir::GetFixpipeScalarOperand(op);

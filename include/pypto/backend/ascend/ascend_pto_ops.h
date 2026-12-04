@@ -30,9 +30,6 @@ enum class AscendPtoTarget { kA2A3, kA5 };
 [[nodiscard]] bool SupportsAscendVecFp8NzStore(AscendPtoTarget target);
 [[nodiscard]] bool SupportsAscendAccToGmDtype(const DataType& dtype);
 [[nodiscard]] bool SupportsAscendGmPreQuant(AscendPtoTarget target, const DataType& src, const DataType& dst);
-[[nodiscard]] bool SupportsAscendExtractPreQuant(AscendPtoTarget target, const DataType& src,
-                                                 const DataType& dst);
-[[nodiscard]] bool SupportsAscendMatPreQuant(const DataType& src, const DataType& dst);
 
 /**
  * @brief Register shared PTO ops other than the target-specific select and cast families
