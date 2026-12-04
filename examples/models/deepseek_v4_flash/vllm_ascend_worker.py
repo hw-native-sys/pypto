@@ -17,7 +17,7 @@ import torch
 import torch.distributed as dist
 from vllm.compilation import monitor
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import ensure_model_parallel_initialized, init_distributed_environment
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
@@ -25,6 +25,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes
+from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.worker.worker import NPUWorker
 
@@ -61,6 +62,24 @@ def _validate_sampling(params: SamplingParams | None) -> None:
 class DeepSeekPyPTOAscendWorker(NPUWorker):
     """Run vLLM's scheduled text requests with one private PyPTO KV cache per rank."""
 
+    def _init_worker_distributed_environment(self) -> None:
+        # The executor needs vLLM's parallel group coordinators for rank metadata
+        # and IPC. The compiled model exchanges device tensors through SHMEM.
+        parallel = self.parallel_config
+        if dist.is_initialized() and dist.get_backend() != "gloo":
+            raise RuntimeError("Start the PyPTO DeepSeek worker with a fresh or Gloo WORLD process group")
+        init_batch_invariance()
+        init_distributed_environment(
+            parallel.world_size, self.rank, self.distributed_init_method, self.local_rank, backend="gloo"
+        )
+        ensure_model_parallel_initialized(
+            parallel.tensor_parallel_size,
+            parallel.pipeline_parallel_size,
+            parallel.prefill_context_parallel_size,
+            parallel.decode_context_parallel_size,
+            backend="gloo",
+        )
+
     def init_device(self) -> None:
         config = self.vllm_config
         model = config.model_config
@@ -69,6 +88,7 @@ class DeepSeekPyPTOAscendWorker(NPUWorker):
         if (
             parallel.tensor_parallel_size != 8
             or parallel.world_size != 8
+            or parallel.data_parallel_size != 1
             or scheduler.max_num_seqs != 1
             or scheduler.async_scheduling
             or scheduler.enable_chunked_prefill
@@ -79,7 +99,7 @@ class DeepSeekPyPTOAscendWorker(NPUWorker):
             or not 1 <= model.max_model_len <= 256
         ):
             raise ValueError(
-                "PyPTO worker requires TP8 with one sequence, no speculative decoding, "
+                "PyPTO worker requires TP8, DP1 and one sequence, no speculative decoding, "
                 "prefix caching, chunked prefill, KV transfer, LoRA or async scheduling"
             )
         compilation = config.compilation_config
@@ -102,8 +122,7 @@ class DeepSeekPyPTOAscendWorker(NPUWorker):
         self._runner: Runner | None = None
         self._request_id: str | None = None
         self._previous_token: int | None = None
-        # Reuse Ascend's device setup and WORLD/TP construction. The PyPTO
-        # runner supplies the model state and all KV allocations for this worker.
+        # Ascend sets the current NPU and calls our Gloo initialization hook.
         self.device = self._init_device()
 
     def load_model(self) -> None:
@@ -116,9 +135,9 @@ class DeepSeekPyPTOAscendWorker(NPUWorker):
             raise ValueError(
                 "Set additional_config.pypto_deepseek_v4 artifacts, inputs, sidecar and runtime paths"
             )
-        group = get_tp_group().cpu_group
-        if dist.get_backend() != "hccl" or dist.get_backend(group) != "gloo":
-            raise RuntimeError("PyPTO worker requires HCCL WORLD and vLLM's Gloo TP CPU group")
+        group = dist.group.WORLD
+        if group is None or dist.get_backend(group) != "gloo":
+            raise RuntimeError("PyPTO DeepSeek requires an initialized Gloo WORLD")
         runner = Runner(
             Path(paths["artifacts"]),
             Path(paths["inputs"]),

@@ -13,6 +13,7 @@ import os
 from unittest.mock import patch
 
 import pypto.torch
+import torch.distributed as dist
 from pypto.jit.decorator import JITFunction
 from pypto.runtime import ChipWorker
 from pypto.runtime.kernel_compiler import KernelCompiler
@@ -27,6 +28,17 @@ def prebuilt_only(*args, **kwargs):
 
 class ValidationWorker(DeepSeekPyPTOAscendWorker):
     """Observe actual graph reuse in every vLLM worker process."""
+
+    def init_device(self) -> None:
+        # Exercise the real executor bootstrap with HCCL group creation disabled,
+        # including temporary groups that would disappear before result collection.
+        def reject_hccl(*args, **kwargs):
+            raise AssertionError("PyPTO DeepSeek attempted to create an HCCL process group")
+
+        plugins = dist.Backend._plugins
+        if "HCCL" in plugins:
+            plugins["HCCL"] = plugins["HCCL"]._replace(creator_fn=reject_hccl)
+        super().init_device()
 
     def load_model(self) -> None:
         ChipWorker.init = prebuilt_only
@@ -52,8 +64,11 @@ class ValidationWorker(DeepSeekPyPTOAscendWorker):
         self._forward_steps += 1
         return token
 
-    def validation_result(self) -> dict[str, int]:
+    def validation_result(self) -> dict[str, int | str]:
         assert self._runner is not None
+        assert self._runner.gloo_group is dist.group.WORLD
+        backend = dist.get_backend()
+        assert backend == "gloo"
         assert all(len(w.peer_bases) == 8 for w in self._runner.windows)
         graphs = [
             entry.aclgraph
@@ -62,6 +77,7 @@ class ValidationWorker(DeepSeekPyPTOAscendWorker):
         ]
         assert len(graphs) == len(self._acl_graphs) and all(graph is not None for graph in graphs)
         return {
+            "world_backend": backend,
             "rank": self.rank,
             "pid": os.getpid(),
             "forward_steps": self._forward_steps,

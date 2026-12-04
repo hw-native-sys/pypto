@@ -447,7 +447,7 @@ runtime 完整编译测试 kernel，但不验证设备执行。执行用例被�
 每个 `pld.DistributedTensor` 参数使用 `ShmemWindow.as_torch_tensor()` 返回的连续视图。
 例如 `tput_chip(x, src, dst)` 只传声明中的参数。编译器记录每个生成的 `CommContext`
 对应的张量。运行时校验视图所属窗口，填充上下文槽，并保留窗口直到异步任务或图回放退役。
-默认使用 Gloo WORLD。接入 vLLM Ascend 时，可给 `acquire_gloo_shmem_window`
+已有 Gloo WORLD 时可直接使用。对于使用 HCCL WORLD 的 vLLM Ascend worker，可给 `acquire_gloo_shmem_window`
 传入 `gloo_group=get_tp_group().cpu_group`。该组必须使用 Gloo，且成员和 rank
 顺序与 WORLD 一致。NPUSHMEM 使用该组的 Store 引导进程内的共享堆，vLLM 的 HCCL
 WORLD 保持原样。各 rank 必须以相同顺序建窗。worker 在同一进程持有窗口并将视图传给
@@ -601,7 +601,10 @@ worker，用于 43 层 DeepSeek-V4-Flash W8A8 模型。它自行持有压缩 KV 
 支持单序列 greedy，要求 prompt 恰好为 128 token，每步 decode 为一个 token。
 先在 CPU 上准备权重、输入、包含 LM head 的 prefill 产物及 decode 产物，再运行
 `tests/st/runtime/kernel/vllm_native_deepseek_probe.py --backend pypto`。
-验证 worker 会拒绝上卡过程中的编译。
+该 worker 复用 vLLM Ascend 0.20.2rc1 原有的建组逻辑，指定 Gloo 作为 WORLD
+和模型并行组的后端，直接使用 Gloo WORLD
+引导 SHMEM、同步各 worker 并广播采样得到的 token。设备内核通过 SHMEM 传输模型张量。
+验证 worker 会拒绝创建 HCCL 进程组，也会拒绝上卡过程中的编译。
 
 该后端的启动入口在导入 vLLM 前关闭 `VLLM_ASCEND_APPLY_DSV4_PATCH`：
 Ascend 原生 DeepSeek 混合缓存管理器要求多个 vLLM 缓存组，而此 worker 自持

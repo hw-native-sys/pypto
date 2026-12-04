@@ -563,8 +563,8 @@ In-process SHMEM kernels use the ordinary `@pl.jit` call interface after
 example, `tput_chip(x, src, dst)` passes only the declared arguments. The
 compiler records which tensor supplies each generated `CommContext`; the
 runtime checks the backing window, fills the context slots and retains its
-owner until asynchronous work or graph replay retires. Use Gloo for the default
-WORLD group by default. When integrating with vLLM Ascend, supply its TP CPU
+owner until asynchronous work or graph replay retires. Use Gloo WORLD directly
+when available. For a vLLM Ascend worker with HCCL WORLD, supply its TP CPU
 group as `gloo_group=get_tp_group().cpu_group` to `acquire_gloo_shmem_window`.
 It must use Gloo and match WORLD membership and rank order. This gives
 NPUSHMEM the Gloo Store for its process-wide heap and preserves vLLM's HCCL
@@ -749,7 +749,11 @@ eight-rank worker for the 43-layer DeepSeek-V4-Flash W8A8 model. It owns compres
 KV buffers and accepts one greedy sequence with exactly 128 prompt tokens and
 one token per decode step. Prepare weights, inputs, and prefill-with-LM-head and
 decode artifacts on CPU before running `tests/st/runtime/kernel/vllm_native_deepseek_probe.py`
-with `--backend pypto`. The validation worker rejects device-time compilation.
+with `--backend pypto`. The worker uses the standard vLLM Ascend 0.20.2rc1 group
+coordinator to initialize WORLD and model-parallel groups with Gloo. It uses Gloo
+WORLD directly to bootstrap SHMEM, synchronize workers and
+broadcast the sampled token. Device kernels move model tensors through SHMEM.
+The validation worker rejects HCCL process group creation and device-time compilation.
 
 The launcher disables `VLLM_ASCEND_APPLY_DSV4_PATCH` before importing vLLM for
 this backend: Ascend's native DeepSeek hybrid cache coordinator requires multiple
