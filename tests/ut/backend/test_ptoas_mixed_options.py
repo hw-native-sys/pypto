@@ -8,14 +8,16 @@
 # -----------------------------------------------------------------------------------------------------------
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
-from pypto.backend import BackendType, pto_backend
+from pypto.backend import BackendType, _ptoas_buffer_sync, pto_backend
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.runtime.debug import pto_rebuild
 
 
@@ -139,3 +141,196 @@ def test_buffer_id_sync_marker_requires_a5_pto():
             output_dir="unused",
             skip_ptoas=True,
         )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("spelling", ["custom", "generic-with-comment", "generic-with-escape"])
+@pytest.mark.ptoas_compile
+def test_dynamic_manual_owner_compiles_and_replays_without_automatic_ids(tmp_path, ascend_backend, spelling):
+    binary = find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is required to check dynamic manual Buffer-ID ownership")
+
+    # The allocator in PTOAS 0.79 otherwise puts two extra static pairs around
+    # the load/store, nesting ID 0 whenever the dynamic operand also equals 0.
+    def token(op, endpoint):
+        if spelling == "custom":
+            return f'pto.{op}_buf_dyn "{endpoint}", %id, 0'
+        dialect = r"\70to" if spelling == "generic-with-escape" else "pto"
+        comment = " // pipeline token\n      " if spelling == "generic-with-comment" else ""
+        return (
+            f'"{dialect}.{op}_buf_dyn"{comment}(%id) '
+            f"{{op_type = #pto.pipe_event_type<{endpoint}>, mode = 0 : i32}} : (index) -> ()"
+        )
+
+    static_peer = """func.func @static_peer() {
+    pto.get_buf "TMATMUL", 31, 0
+    pto.rls_buf "TMATMUL", 31, 0
+    return
+  }"""
+    module = f"""module attributes {{pto.target_arch = "a5"}} {{
+{PTOAS_BUFFER_ID_SYNC_MARKER}
+  func.func private @external()
+  {static_peer if spelling == "custom" else ""}
+  func.func @reuse(%src: !pto.partition_tensor_view<1x64xf32>,
+                   %dst: !pto.partition_tensor_view<1x64xf32>, %id: index) {{
+    %tile = pto.alloc_tile : !pto.tile_buf<vec, 1x64xf32>
+    {token("get", "TLOAD")}
+    pto.tload ins(%src : !pto.partition_tensor_view<1x64xf32>) outs(%tile : !pto.tile_buf<vec, 1x64xf32>)
+    {token("rls", "TLOAD")}
+    {token("get", "TSTORE_VEC")}
+    pto.tstore ins(%tile : !pto.tile_buf<vec, 1x64xf32>) outs(%dst : !pto.partition_tensor_view<1x64xf32>)
+    {token("rls", "TSTORE_VEC")}
+    return
+  }}
+}}
+"""
+    compiled = pto_backend._compile_pto_module(module, "reuse", str(tmp_path), passes.MemoryPlanner.PTOAS)
+    replayed = tmp_path / "replayed.cpp"
+    pto_rebuild._run_ptoas(binary, tmp_path / "ptoas/reuse.pto", replayed)
+    for cpp in (compiled, replayed.read_text()):
+        if spelling == "custom":
+            assert "get_buf(PIPE_M, 31, 0)" in cpp
+            assert "rls_buf(PIPE_M, 31, 0)" in cpp
+        for pipe in ("MTE2", "MTE3"):
+            for op in ("get_buf", "rls_buf"):
+                assert cpp.count(f"{op}(PIPE_{pipe},") == 1
+                assert f"{op}(PIPE_{pipe}, 0," not in cpp
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is required to compile the mixed kernel")
+def test_outlined_manual_peers_keep_dynamic_token_ownership(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self,
+            a: pl.Tensor[[16, 16], pl.FP16],
+            b: pl.Tensor[[16, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            token: pl.Scalar[pl.INDEX],
+        ):
+            peer = pl.import_peer_buffer(name="c2v")
+            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=True)
+            local = pl.reserve_buffer(name="c2v", size=2048)
+            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=True)
+            lhs = pl.move(pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Left)
+            rhs = pl.move(pl.load(b, [0, 0], [16, 16], target_memory=pl.Mem.Mat), target_memory=pl.Mem.Right)
+            pl.system.get_buf(token, pipe=pl.PipeType.M)
+            acc = pl.matmul(lhs, rhs)
+            pl.system.rls_buf(token, pipe=pl.PipeType.M)
+            pl.system.get_buf(token, pipe=pl.PipeType.FIX)
+            pl.tpush_to_aiv(acc, split=0)
+            pl.system.rls_buf(token, pipe=pl.PipeType.FIX)
+            received = pl.tpop_from_aic(shape=[16, 16], dtype=pl.FP32, split=0)
+            pl.system.get_buf(token, pipe=pl.PipeType.MTE3)
+            pl.store(received, [0, 0], out)
+            pl.system.rls_buf(token, pipe=pl.PipeType.MTE3)
+            pl.tfree_to_aic(received)
+
+    ir.compile(Program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, dump_passes=False)
+    (module,) = (tmp_path / "ptoas").glob("*.pto")
+    pto = module.read_text()
+    assert PTOAS_BUFFER_ID_SYNC_MARKER in pto.splitlines()
+    assert pto.count("pto.get_buf_dyn ") == pto.count("pto.rls_buf_dyn ") == 3
+    for core, pipes in [("aic", ["M", "FIX"]), ("aiv", ["MTE3"])]:
+        (wrapper,) = (tmp_path / "kernels" / core).glob("*.cpp")
+        text = wrapper.read_text()
+        _, _, start, end = pto_backend._find_ptoas_function(wrapper.stem, text)
+        body = text[start:end]
+        for op in ("get_buf", "rls_buf"):
+            assert body.count(f"{op}(") == len(pipes)
+            for pipe in pipes:
+                assert re.search(rf"{op}\(PIPE_{pipe},\s*[a-zA-Z_]\w*,\s*0\)", body)
+
+
+def test_auto_only_and_default_event_do_not_probe_manual_ownership(tmp_path):
+    path = tmp_path / "group.pto"
+    path.write_text("module {}")
+    flags = ["--enable-bufid_sync", "--pto-level=level2"]
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("unused", path, flags) == flags
+    path.write_text('pto.get_buf_dyn "TLOAD", %id, 0')
+    flags = ["--enable-insert-sync", "--pto-level=level3"]
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("unused", path, flags) == flags
+
+
+def test_token_mention_in_comment_of_empty_module_preserves_bufid(tmp_path, monkeypatch):
+    path = tmp_path / "group.pto"
+    path.write_text('// pto.get_buf_dyn\n#loc = loc("pto.rls_buf_dyn":1:1)\nmodule {}')
+    flags = ["--enable-bufid_sync", "--pto-level=level2"]
+    monkeypatch.setattr(_ptoas_buffer_sync, "_emit_ir", lambda *args: "module {\n}\n")
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "target",
+    [
+        "",
+        'attributes {pto.target_arch = "a2a3"}',
+        'attributes {pto.target_arch = "a5", pto.backend = "vpto"}',
+    ],
+)
+def test_replay_keeps_manual_bufid_target_check(tmp_path, target):
+    binary = find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is required to resolve the edited module target")
+    path = tmp_path / "edited.pto"
+    path.write_text(f"""module {target} {{
+{PTOAS_BUFFER_ID_SYNC_MARKER}
+  func.func @manual(%src: !pto.partition_tensor_view<1x64xf32>, %dst: !pto.partition_tensor_view<1x64xf32>) {{
+    %tile = pto.alloc_tile : !pto.tile_buf<vec, 1x64xf32>
+    pto.get_buf "TLOAD", 31, 0
+    pto.tload ins(%src : !pto.partition_tensor_view<1x64xf32>) outs(%tile : !pto.tile_buf<vec, 1x64xf32>)
+    pto.rls_buf "TLOAD", 31, 0
+    pto.get_buf "TSTORE_VEC", 31, 0
+    pto.tstore ins(%tile : !pto.tile_buf<vec, 1x64xf32>) outs(%dst : !pto.partition_tensor_view<1x64xf32>)
+    pto.rls_buf "TSTORE_VEC", 31, 0
+    return
+  }}
+}}
+""")
+    with pytest.raises(ValueError, match="requires A5 PTO code generation with the EmitC backend"):
+        pto_rebuild._run_ptoas(binary, path, tmp_path / "edited.cpp")
+
+
+@pytest.mark.parametrize("patched", [False, True])
+def test_replay_rechecks_mixed_manual_ownership_after_edit(tmp_path, monkeypatch, patched):
+    flags = ["--enable-bufid_sync", "--pto-level=level3"]
+    dynamic = "    pto.get_buf_dyn[#pto.pipe_event_type<TLOAD>, %arg0, 0]"
+    static = "    pto.get_buf[#pto.pipe_event_type<TLOAD>, 0, 0]"
+    path = tmp_path / "group.pto"
+    path.write_text(f"""module attributes {{pto.target_arch = "a5", pto.backend = "emitc"}} {{
+{PTOAS_BUFFER_ID_SYNC_MARKER}
+  func.func private @external()
+  func.func @manual(%arg0: index) {{
+{dynamic}
+{static}
+    return
+  }}
+  func.func @peer() {{
+    return
+  }}
+}}
+""")
+    calls = []
+
+    def emit_ir(binary, source, inspect_flags):
+        calls.append(inspect_flags)
+        if "--enable-bufid_sync" not in inspect_flags:
+            return source
+        probe = source if patched else source.replace("    pto.tload", f"{static}\n    pto.tload")
+        return probe
+
+    monkeypatch.setattr(_ptoas_buffer_sync, "_emit_ir", emit_ir)
+    # One manually inserted static op protects its entire function on v0.79.
+    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
+    assert calls == [["--pto-level=level3"]]
+    path.write_text(path.read_text().replace(static + "\n", ""))
+    if patched:
+        assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags) == flags
+    else:
+        with pytest.raises(ValueError, match="only dynamic manual Buffer-IDs"):
+            _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", path, flags)
+    assert calls[-1] == ["--pto-arch=a5", "--pto-level=level2", "--enable-bufid_sync"]

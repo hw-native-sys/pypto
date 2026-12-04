@@ -552,10 +552,18 @@ Phase 4 — Normalize hand-written mixed Group ABIs:
 | CUBE or VECTOR | `tile.move` (same-side) | By source tile's `memory_space` |
 | VECTOR | All other `tile.*` ops (`tile.add`, `tile.exp`, `tile.sub`, etc.) | Always VECTOR (op name) |
 | VECTOR | `pld.tile.put`, `pld.tile.get`, `pld.tensor.put`, `pld.tensor.get` | Declared `set_core_affinity(VECTOR)` — TPUT/TGET stream through a VEC staging tile, which ptoas enforces |
-| SHARED | Non-tile ops, function calls, control flow, scalar ops | — |
+| CUBE | `system.get_buf`, `system.rls_buf` on `M`, `MTE1`, or `FIX` | The pipe selects AIC |
+| VECTOR | `system.get_buf`, `system.rls_buf` on `V` or `MTE3` | The pipe selects AIV |
+| SHARED before placement | `system.get_buf`, `system.rls_buf` on `MTE2` | Both cores have this pipe. Each token needs one owner. |
+| SHARED | Other non-tile ops, function calls, control flow, scalar ops | Fallback when no more specific affinity rule applies |
 | SHARED | `pld.system.notify`, `pld.system.wait` | Core-agnostic by ISA (pure scalar/GM), so no affinity is declared. `notify` also declares `set_no_duplicate()` (both `NotifyOp` forms) — a cube-lane copy can release the peer before the vector lane's TPUT lands the data; `wait` does not, since it *blocks* and its cube-lane copy is load-bearing |
 | MIXED | Compound statements containing both CUBE and VECTOR children | — |
 | VECTOR | Region-local, intrinsically SHARED no-duplicate call without a stated lane | Pass-local lexical placement |
+
+On A5, an explicitly typed AIC or AIV function selects the owning core for `MTE2`. In a mixed
+`InCore` kernel, place both `get_buf` and `rls_buf` inside `pl.split_aiv` to
+select AIV. The pass rejects an `MTE2` token outside that region before splitting.
+[A5 manual buffer tokens](../../api/system.md#a5-manual-buffer-tokens)
 
 Region placement keeps `pld.system.notify` off AIC. It preserves duplicate-safe
 `wait`, stated lane affinity, and both boundary endpoints. The map is internal to

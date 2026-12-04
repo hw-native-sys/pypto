@@ -83,21 +83,21 @@ def test_valid_return_var_after_for():
     iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
-    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
     for_stmt = ir.ForStmt(
         loop_var,
         ir.ConstInt(0, DataType.INT64, span),
         ir.ConstInt(10, DataType.INT64, span),
         ir.ConstInt(1, DataType.INT64, span),
         [iter_arg],
-        yield_stmt,
+        body,
         [result_var],
         span,
     )
     # result_var is defined by the for loop — using it after is valid
     ret = ir.ReturnStmt([result_var], span)
-    body = ir.SeqStmts([for_stmt, ret], span)
-    func = ir.Function("valid_rv", [a], [ir.ScalarType(DataType.INT64)], body, span)
+    func_body = ir.SeqStmts([for_stmt, ret], span)
+    func = ir.Function("valid_rv", [a], [ir.ScalarType(DataType.INT64)], func_body, span)
     program = ir.Program([func], "prog", span)
 
     assert len(_errors(passes.PropertyVerifierRegistry.verify(_use_after_def_props(), program))) == 0

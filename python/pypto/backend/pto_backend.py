@@ -253,10 +253,9 @@ def _run_ptoas(
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
-    if ptoas_flags:
-        cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags))
-
     try:
+        if ptoas_flags:
+            cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags))
         result = subprocess.run(
             cmd,
             capture_output=True,

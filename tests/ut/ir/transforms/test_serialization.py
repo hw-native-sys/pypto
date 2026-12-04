@@ -674,17 +674,17 @@ class TestStatementSerialization:
         assert isinstance(increment, ir.Add)
         assert increment.left is restored.iter_args[0]
 
-    def test_serialize_yield_stmt(self):
+    def test_serialize_control_flow_body(self):
         """Test serialization of ControlFlowBody."""
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         y = ir.Var("y", ir.ScalarType(DataType.INT64), ir.Span.unknown())
 
-        yield_stmt = ir.ControlFlowBody([], [x, y], ir.Span.unknown(), ir.Span.unknown())
+        body = ir.ControlFlowBody([], [x, y], ir.Span.unknown(), ir.Span.unknown())
 
-        data = ir.serialize(yield_stmt)
+        data = ir.serialize(body)
         restored = ir.deserialize(data)
 
-        ir.assert_structural_equal(yield_stmt, restored, enable_auto_mapping=True)
+        ir.assert_structural_equal(body, restored, enable_auto_mapping=True)
 
     def test_serialize_return_stmt(self):
         """Test serialization of ReturnStmt."""

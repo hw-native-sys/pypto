@@ -24,6 +24,7 @@ from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
+from pypto.runtime import ExecutionMode
 from pypto.runtime._vpto import ptoas_flags_for_source
 from test_reg_codegen import SPAN, build_kernel
 
@@ -568,43 +569,75 @@ def test_fifo_writeback_and_reshape_pass_the_same_receive_to_both_adapters():
 
 
 @pytest.mark.ptoas_compile
-def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path):
+@pytest.mark.parametrize("buffer_id_sync", [False, True], ids=["event", "bufid"])
+@pytest.mark.parametrize("manual_tokens", [False, True], ids=["automatic", "manual"])
+def test_ptoas_orders_store_completion_before_fifo_credit(tmp_path, buffer_id_sync, manual_tokens):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is required to verify FIFO release ordering")
+
     @pl.program
-    class WithPeer:
-        @pl.function(type=pl.FunctionType.AIC)
-        def producer(self):
-            peer = pl.import_peer_buffer(name="c2v", peer_func="consumer")
-            pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
-
-        @pl.function(type=pl.FunctionType.AIV)
-        def consumer(self, out: pl.Out[pl.Tensor[[4, 64], pl.FP32]]) -> pl.Tensor[[4, 64], pl.FP32]:
-            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
-            pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
-            received = pl.tpop_from_aic(shape=[4, 64], dtype=pl.FP32, split=0)
+    class WithTokens:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self,
+            a: pl.Tensor[[16, 16], pl.FP16],
+            b: pl.Tensor[[16, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
+            peer = pl.import_peer_buffer(name="c2v")
+            pl.aic_initialize_pipe(
+                peer, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=buffer_id_sync
+            )
+            local = pl.reserve_buffer(name="c2v", size=2048)
+            pl.aiv_initialize_pipe(
+                local, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=buffer_id_sync
+            )
+            lhs = pl.load(a, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            acc = pl.matmul(lhs, rhs)
+            pl.tpush_to_aiv(acc, split=0)
+            received = pl.tpop_from_aic(shape=[16, 16], dtype=pl.FP32, split=0)
             flat = pl.reshape(received, [256])
+            if manual_tokens:
+                pl.system.get_buf(7, pipe=pl.PipeType.V)
             with pl.reg_scope():
-                val = pl.reg.load(flat, lanes=64)
-                doubled = pl.reg.add(val, val)
-                written = pl.reg.store(flat, value=doubled)
-            tile = pl.reshape(written, [4, 64])
-            out = pl.store(tile, [0, 0], out)
-            pl.tfree_to_aic(received, split=0)
-            return out
+                value = pl.reg.load(flat, lanes=64)
+                written = pl.reg.store(flat, value=pl.reg.add(value, value))
+            if manual_tokens:
+                pl.system.rls_buf(7, pipe=pl.PipeType.V)
+            pl.store(pl.reshape(written, [16, 16]), [0, 0], out)
+            pl.tfree_to_aic(received)
 
-    with passes.PassContext([]):
-        program = passes.init_mem_ref()(WithPeer)
-    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
-    compile_vf_bundle(bundle, tmp_path)
-    (helper,) = bundle.helpers
-    caller = (tmp_path / "caller.cpp").read_text()
-    body = caller[caller.index("TPOP<") : caller.index("TFREE<")]
-    vf, store = body.index(helper.adapter_symbol), body.index("TSTORE(")
-    assert re.search(r"wait_flag\(PIPE_V, PIPE_MTE3, EVENT_ID\d+\)", body[vf:store])
-    assert re.search(
-        r"set_flag\(PIPE_MTE3, PIPE_V, (EVENT_ID\d+)\);.*?wait_flag\(PIPE_MTE3, PIPE_V, \1\);",
-        body[store:],
-        re.DOTALL,
-    )
+    # Buffer-ID insertion skips a caller with manual tokens, so it cannot protect the FIFO credit.
+    unsupported = buffer_id_sync and manual_tokens
+    with pytest.raises(RuntimeError, match="ptoas_buffer_id_sync=False") if unsupported else nullcontext():
+        ir.compile(
+            WithTokens,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            dump_passes=False,
+        )
+    if unsupported:
+        return
+
+    (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
+    cpp = wrapper.read_text()
+    body = cpp[cpp.index("TPOP<") : cpp.index("TFREE<")]
+    vf, store = body.index("_tile_adapter("), body.index("TSTORE(")
+    if manual_tokens:
+        assert body.index("get_buf(PIPE_V, 7, 0)") < vf < body.index("rls_buf(PIPE_V, 7, 0)") < store
+    if buffer_id_sync:
+        assert re.search(
+            r"rls_buf\(PIPE_MTE3, (\d+), 0\);.*?get_buf\(PIPE_V, \1, 0\);", body[store:], re.DOTALL
+        )
+    else:
+        assert re.search(r"wait_flag\(PIPE_V, PIPE_MTE3, EVENT_ID\d+\)", body[vf:store])
+        assert re.search(
+            r"set_flag\(PIPE_MTE3, PIPE_V, (EVENT_ID\d+)\);.*?wait_flag\(PIPE_MTE3, PIPE_V, \1\);",
+            body[store:],
+            re.DOTALL,
+        )
 
 
 def fifo_program(body, *, slot_size=1024, reserved=2048):

@@ -297,7 +297,7 @@ class TestReferenceEquality:
         # Different types, so not equal
         assert not ir.structural_equal(assign, other_stmt)
 
-    def test_yield_stmt_structural_equal(self):
+    def test_control_flow_body_structural_equal(self):
         """Test structural equality of ControlFlowBody nodes."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
@@ -306,15 +306,15 @@ class TestReferenceEquality:
         x2 = ir.Var("x", ir.ScalarType(dtype), span)
         y2 = ir.Var("y", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [x1, y1], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x2, y2], span, span)
+        body1 = ir.ControlFlowBody([], [x1, y1], span, span)
+        body2 = ir.ControlFlowBody([], [x2, y2], span, span)
 
         # Different variable pointers, so not equal without auto_mapping
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=False)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=False)
         # With auto_mapping, they should be equal
-        ir.assert_structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
+        ir.assert_structural_equal(body1, body2, enable_auto_mapping=True)
 
-    def test_yield_stmt_different_vars_not_equal(self):
+    def test_control_flow_body_different_vars_not_equal(self):
         """Test ControlFlowBody nodes with different vars are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
@@ -322,33 +322,33 @@ class TestReferenceEquality:
         y = ir.Var("y", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [x, y], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x, z], span, span)
+        body1 = ir.ControlFlowBody([], [x, y], span, span)
+        body2 = ir.ControlFlowBody([], [x, z], span, span)
 
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2)
+        assert not ir.structural_equal(body1, body2)
 
-    def test_yield_stmt_empty_vs_non_empty_not_equal(self):
+    def test_control_flow_body_empty_vs_non_empty_not_equal(self):
         """Test ControlFlowBody nodes with empty and non-empty value lists are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
 
-        yield_stmt1 = ir.ControlFlowBody([], [], span, span)
-        yield_stmt2 = ir.ControlFlowBody([], [x], span, span)
+        body1 = ir.ControlFlowBody([], [], span, span)
+        body2 = ir.ControlFlowBody([], [x], span, span)
 
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2)
+        assert not ir.structural_equal(body1, body2)
 
-    def test_yield_stmt_different_from_base_stmt_not_equal(self):
+    def test_control_flow_body_different_from_base_stmt_not_equal(self):
         """Test ControlFlowBody and different Stmt type are not equal."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
         y = ir.Var("y", ir.ScalarType(dtype), span)
 
-        yield_stmt = ir.ControlFlowBody([], [x], span, span)
+        body = ir.ControlFlowBody([], [x], span, span)
         other_stmt = ir.AssignStmt(x, y, span)
 
-        assert not ir.structural_equal(yield_stmt, other_stmt)
+        assert not ir.structural_equal(body, other_stmt)
 
 
 class TestHashEqualityConsistency:
@@ -865,42 +865,42 @@ class TestAutoMapping:
         hash_without_auto2 = ir.structural_hash(assign2, enable_auto_mapping=False)
         assert hash_without_auto1 != hash_without_auto2
 
-    def test_auto_mapping_with_yield_stmt(self):
+    def test_auto_mapping_with_control_flow_body(self):
         """Test auto mapping with ControlFlowBody."""
         # Build: yield x, y
         x1 = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         y1 = ir.Var("y", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt1 = ir.ControlFlowBody([], [x1, y1], ir.Span.unknown(), ir.Span.unknown())
+        body1 = ir.ControlFlowBody([], [x1, y1], ir.Span.unknown(), ir.Span.unknown())
 
         # Build: yield a, b
         a = ir.Var("a", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         b = ir.Var("b", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
+        body2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
 
-        ir.assert_structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=False)
+        ir.assert_structural_equal(body1, body2, enable_auto_mapping=True)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=False)
 
-        hash_with_auto1 = ir.structural_hash(yield_stmt1, enable_auto_mapping=True)
-        hash_with_auto2 = ir.structural_hash(yield_stmt2, enable_auto_mapping=True)
+        hash_with_auto1 = ir.structural_hash(body1, enable_auto_mapping=True)
+        hash_with_auto2 = ir.structural_hash(body2, enable_auto_mapping=True)
         assert hash_with_auto1 == hash_with_auto2
 
-        hash_without_auto1 = ir.structural_hash(yield_stmt1, enable_auto_mapping=False)
-        hash_without_auto2 = ir.structural_hash(yield_stmt2, enable_auto_mapping=False)
+        hash_without_auto1 = ir.structural_hash(body1, enable_auto_mapping=False)
+        hash_without_auto2 = ir.structural_hash(body2, enable_auto_mapping=False)
         assert hash_without_auto1 != hash_without_auto2
 
-    def test_auto_mapping_yield_stmt_different_length(self):
+    def test_auto_mapping_control_flow_body_different_length(self):
         """Test auto mapping with ControlFlowBody where list lengths differ."""
         # Build: yield x
         x1 = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt1 = ir.ControlFlowBody([], [x1], ir.Span.unknown(), ir.Span.unknown())
+        body1 = ir.ControlFlowBody([], [x1], ir.Span.unknown(), ir.Span.unknown())
 
         # Build: yield a, b
         a = ir.Var("a", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         b = ir.Var("b", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        yield_stmt2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
+        body2 = ir.ControlFlowBody([], [a, b], ir.Span.unknown(), ir.Span.unknown())
 
         # Different lengths should not be equal
-        assert not ir.structural_equal(yield_stmt1, yield_stmt2, enable_auto_mapping=True)
+        assert not ir.structural_equal(body1, body2, enable_auto_mapping=True)
 
 
 class TestAssertStructuralEqual:

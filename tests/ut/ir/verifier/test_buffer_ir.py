@@ -492,7 +492,7 @@ def test_control_flow_buffer_slots_are_rejected(kind, nested):
     source, result = _var("source", type_), _var("result", type_)
     condition = ir.ConstBool(True, SPAN)
     if kind == "if":
-        body = ir.IfStmt(
+        stmt = ir.IfStmt(
             condition,
             ir.ControlFlowBody([], [source], SPAN, SPAN),
             ir.ControlFlowBody([], [source], SPAN, SPAN),
@@ -501,21 +501,21 @@ def test_control_flow_buffer_slots_are_rejected(kind, nested):
         )
     else:
         carry = ir.IterArg("carry", type_, source, SPAN)
-        yield_stmt = ir.ControlFlowBody([], [carry], SPAN, SPAN)
+        body = ir.ControlFlowBody([], [carry], SPAN, SPAN)
         if kind == "for":
-            body = ir.ForStmt(
+            stmt = ir.ForStmt(
                 _var("i", ir.ScalarType(DataType.INDEX)),
                 _int(0),
                 _int(2),
                 _int(1),
                 [carry],
-                yield_stmt,
+                body,
                 [result],
                 SPAN,
             )
         else:
-            body = ir.WhileStmt(condition, [carry], yield_stmt, [result], SPAN)
-    _assert_error(_program(body, [source]), "return_vars")
+            stmt = ir.WhileStmt(condition, [carry], body, [result], SPAN)
+    _assert_error(_program(stmt, [source]), "return_vars")
 
 
 def test_buffer_yield_is_rejected_without_return_vars():
