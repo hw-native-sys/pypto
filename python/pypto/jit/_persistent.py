@@ -14,9 +14,9 @@ import os
 import re
 import tempfile
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from functools import cache, lru_cache
 from pathlib import Path
@@ -30,7 +30,7 @@ from pypto._identity import digest_record, fingerprint_extra_sources
 from pypto.pypto_core import DataType
 
 from ._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind, check_directory
-from ._toolchain import capture_toolchain
+from ._toolchain import SdkRoot, capture_toolchain
 from .artifact_cache import ArtifactLookup, ArtifactStore, BuildFailure, LookupStatus
 from .cache import CacheKey
 
@@ -216,6 +216,19 @@ def _fallback_private_root(cache_root: Path, process_id: int) -> Path:
     raise OSError("No private temporary directory outside the artifact cache root")
 
 
+@dataclass(frozen=True)
+class PersistentTarget:
+    """Resolved execution target and pre-captured extern SDK state for one lookup."""
+
+    platform: str
+    runtime_name: str
+    distributed: bool
+    contract: ArtifactExecutionMode = ArtifactExecutionMode.PROGRAM
+    lookup_only: bool = False
+    sdk_roots: Mapping[str, SdkRoot] | None = None
+    source_before: str | None = None
+
+
 def resolve_persistent(
     owner: Any,
     object_key: Any,
@@ -223,11 +236,7 @@ def resolve_persistent(
     build: Callable[..., Any],
     source: Callable[[], str],
     *,
-    platform: str,
-    runtime_name: str,
-    distributed: bool,
-    contract: ArtifactExecutionMode = ArtifactExecutionMode.PROGRAM,
-    lookup_only: bool = False,
+    target: PersistentTarget,
 ) -> Any:
     """Capture identity before object lookup; keep policy out of content keys."""
     from pypto.runtime._artifact_runtime import bind_artifact, restore_artifact  # noqa: PLC0415
@@ -236,10 +245,10 @@ def resolve_persistent(
     from pypto.runtime._prebuilt import ready_spec  # noqa: PLC0415
 
     with time_stage("lookup_ns"):
-        identity = capture_toolchain(platform, runtime_name)
+        identity = capture_toolchain(target.platform, target.runtime_name)
         extra = fingerprint_extra_sources(config.extra_source_paths, config.extra_fingerprint)
     if not identity.usable or extra.digest is None:
-        if lookup_only:
+        if target.lookup_only:
             raise RuntimeError("Kernel capture requires a prepared specialization with usable cache identity")
         reason = extra.failure or "; ".join(f"{f.component}: {f.reason}" for f in identity.failures)
         _bypass(reason)
@@ -247,14 +256,14 @@ def resolve_persistent(
     specialization: str | None = None
     specialization_failure: str | None = None
     with time_stage("lookup_ns"):
-        kind = BuildKind.DISTRIBUTED if distributed else BuildKind.SINGLE_CHIP
-        source_before = source()
+        kind = BuildKind.DISTRIBUTED if target.distributed else BuildKind.SINGLE_CHIP
+        source_before = target.source_before or source()
         try:
             specialization = _specialization_digest(object_key)
         except Exception as exc:
             specialization_failure = f"Specialization identity unavailable: {exc}"
     if specialization_failure is not None:
-        if lookup_only:
+        if target.lookup_only:
             raise RuntimeError("Kernel capture requires a prepared specialization with usable cache identity")
         # Same fallback as an unusable toolchain identity above: record the
         # bypass and fall back to a plain, uncached build. Outside the timing
@@ -270,7 +279,7 @@ def resolve_persistent(
             extra.digest,
             specialization,
             kind,
-            contract,
+            target.contract,
             semantic,
             config.root,
             config.readonly,
@@ -279,13 +288,13 @@ def resolve_persistent(
         if cached is not None:
             record_stats(object_hits=1)
             return cached
-        if lookup_only:
+        if target.lookup_only:
             raise RuntimeError("Kernel specialization is not prepared; call it outside capture first")
         key = ArtifactKey(
             identity,
             digest_record((source_before, extra.digest)),
             digest_record((specialization, kind.value, semantic)),
-            contract=contract,
+            contract=target.contract,
         )
         assert config.root is not None
         # Avoid tempfile's write probes under a readonly TMPDIR. The usual
@@ -304,9 +313,9 @@ def resolve_persistent(
             ArtifactState.GENERATED,
             kind,
             ("distributed_meta.json", "orchestration/host_orch.py")
-            if distributed
+            if target.distributed
             else ("compiled_meta.json", "kernel_config.py"),
-            execution_capabilities=ExecutionCapabilities((contract,)),
+            execution_capabilities=ExecutionCapabilities((target.contract,)),
         )
         ready = store.lookup_ready(key, spec)
         _event(ready.status)
@@ -317,7 +326,7 @@ def resolve_persistent(
                 ready.handle,
                 private_root / f"run-{uuid.uuid4().hex}",
                 _validated_manifest=ready.manifest,
-                consumer=contract,
+                consumer=target.contract,
             )
             owner._artifact_objects[compatible] = compiled
             return compiled
@@ -334,7 +343,7 @@ def resolve_persistent(
                 handle,
                 private_root / f"run-{uuid.uuid4().hex}",
                 _validated_manifest=ready.manifest if ready.handle is not None else initial.manifest,
-                consumer=contract,
+                consumer=target.contract,
             )
             owner._artifact_objects[compatible] = compiled
             return compiled
@@ -344,7 +353,7 @@ def resolve_persistent(
         compiled = build(output_dir=str(directory))
         with time_stage("build_ns"):
             try:
-                package_generated_sources(directory, kind)
+                package_generated_sources(directory, kind, sdk_roots=target.sdk_roots)
             except UnsupportedArtifactInput as exc:
                 raise _PrivateBuild(compiled, str(exc)) from exc
             # Mutable sources may change while compilation or a competing
@@ -372,7 +381,7 @@ def resolve_persistent(
             bind_artifact(compiled, store, result.handle, private_root / f"run-{uuid.uuid4().hex}")
         else:
             compiled = restore_artifact(
-                store, result.handle, private_root / f"run-{uuid.uuid4().hex}", consumer=contract
+                store, result.handle, private_root / f"run-{uuid.uuid4().hex}", consumer=target.contract
             )
         owner._artifact_objects[compatible] = compiled
         return compiled

@@ -66,6 +66,7 @@ import re
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pypto._artifact_contract import ArtifactExecutionMode
@@ -88,6 +89,7 @@ from pypto.runtime.comm_domain import DomainTensor
 from . import _arguments, _ast_analysis, _call_binding, _tensor_meta
 from ._signature_variants import build_contexts as _build_signature_contexts
 from ._source import cache_in_snapshot, capture_namespaces
+from ._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
 from .cache import CacheKey, compute_source_hash, make_cache_key
 from .specializer import (
     DynDim,
@@ -362,7 +364,7 @@ def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
 
 
 @functools.lru_cache(maxsize=512)
-def _persistent_dynamic_digest(static: str, values: tuple[tuple[int, str, str], ...]) -> str:
+def _persistent_dynamic_digest(static: str, values: tuple[tuple[Any, ...], ...]) -> str:
     return digest_record(("source", static, values))
 
 
@@ -390,6 +392,7 @@ class _CachedDepGraph:
     bindings: tuple[tuple[_call_binding.DepBinding, ...], ...]
     source_hash: str | None
     layout_dependencies: tuple[tuple[Any, tuple[str, ...]], ...]
+    has_extern_include_dirs: bool
     layouts: _CachedLayouts | None = None
     persistent_source_hash: str | None = None
 
@@ -667,7 +670,10 @@ class JITFunction:
         layout_dependencies = tuple(
             (dep._func, names) for dep in deps_topo if (names := _layout_dependency_names(dep._func))
         )
-        state = _CachedDepGraph(graph, bindings, source_hash, layout_dependencies)
+        has_extern_include_dirs = source_hash is None and any(
+            fn._func_type == "extern" and fn._external_include_dirs for fn in (self, *deps_topo)
+        )
+        state = _CachedDepGraph(graph, bindings, source_hash, layout_dependencies, has_extern_include_dirs)
         # Discovered wrappers own live provider inputs and declaration files.
         # cache_in_snapshot already pins their graph for this compilation.
         if not any(dep._external_binding is not None for dep in deps_topo):
@@ -1264,9 +1270,17 @@ class JITFunction:
         # compile-time value is part of what gets compiled, so the key has to
         # identify it too.
         constexpr_bindings = self._resolve_constexpr_bindings(specialization.constexpr_values)
+        sdk_roots = None
+        persistent_digest = None
+        if cache_config.enabled and self._get_dep_graph_state().has_extern_include_dirs:
+            # Both parts of the artifact key must use the same SDK identities.
+            # The ordinary in-memory source hash recursively reads all includes.
+            sdk_roots = identified_sdk_roots()
+            persistent_digest = self._persistent_source_digest(sdk_roots=sdk_roots)
         key = make_cache_key(
             source_hash=_request_source_hash(
-                self._get_source_hash(), self._constexpr_identity_records(constexpr_bindings)
+                persistent_digest or self._get_source_hash(),
+                self._constexpr_identity_records(constexpr_bindings),
             ),
             param_names=specialization.param_names,
             tensor_shapes={n: m.static_shape() for n, m in specialization.tensor_meta.items()},
@@ -1297,23 +1311,23 @@ class JITFunction:
 
         with self._cache_lock:
             if cache_config.enabled:
-                from ._persistent import resolve_persistent  # noqa: PLC0415
+                from ._persistent import PersistentTarget, resolve_persistent  # noqa: PLC0415
 
-                consumer_options: dict[str, Any] = {}
-                if _contract is not None:
-                    consumer_options["contract"] = _contract
-                if _lookup_only:
-                    consumer_options["lookup_only"] = True
                 compiled = resolve_persistent(
                     self,
                     key,
                     cache_config,
                     build,
                     self._persistent_source_digest,
-                    platform=target_platform,
-                    runtime_name=runtime_implementation_name(runtime, target_platform),
-                    distributed=self._func_type == "host",
-                    **consumer_options,
+                    target=PersistentTarget(
+                        platform=target_platform,
+                        runtime_name=runtime_implementation_name(runtime, target_platform),
+                        distributed=self._func_type == "host",
+                        contract=_contract or ArtifactExecutionMode.PROGRAM,
+                        lookup_only=_lookup_only,
+                        sdk_roots=sdk_roots,
+                        source_before=persistent_digest,
+                    ),
                 )
             elif key in self._cache:
                 record_stats(object_hits=1)
@@ -1324,7 +1338,7 @@ class JITFunction:
                 compiled = self._cache[key] = build()
         return compiled, ordered_args, run_config
 
-    def _persistent_source_digest(self) -> str:
+    def _persistent_source_digest(self, *, sdk_roots: Mapping[str, SdkRoot] | None = None) -> str:
         """Memoize immutable graph content; refresh folded constants and externs."""
         state = self._get_dep_graph_state()
         functions = [self, *state.graph.deps]
@@ -1342,7 +1356,7 @@ class JITFunction:
                     fn._external_core_type,
                     fn._external_dual_aiv_dispatch,
                     tuple(fn._external_source_paths()),
-                    tuple(fn._external_include_dirs),
+                    (),  # Retain the empty field for previously cached graphs without include dirs.
                 )
                 for fn in functions
             ]
@@ -1367,11 +1381,21 @@ class JITFunction:
                     values.append((index, f"<annotation:{name}>", source))
             if fn._func_type == "extern":
                 values.append((index, "<extern-return>", extern_return_annotation_fingerprint(fn._func)))
-                external = external_source_digest(
-                    fn._external_source_paths(),
-                    include_dirs=fn._external_include_dirs,
-                    metadata=(*fn._external_source_paths(), *fn._external_include_dirs),
-                )
+                sources = fn._external_source_paths()
+                local_dirs: list[str] = []
+                include_records: list[str | tuple[str, ...]] = []
+                for path in fn._external_include_dirs:
+                    if sdk_roots is None:
+                        sdk_roots = identified_sdk_roots()
+                    ref = classify_include_dir(Path(path), sdk_roots)
+                    if ref is None:
+                        local_dirs.append(path)
+                        include_records.append(path)
+                    else:
+                        include_records.append(("<sdk>", *ref))
+                if include_records:
+                    values.append((index, "<include_dirs>", tuple(include_records)))
+                external = external_source_digest(sources, include_dirs=local_dirs, metadata=sources)
                 values.append((index, "<extern>", external))
         return _persistent_dynamic_digest(state.persistent_source_hash, tuple(values))
 
