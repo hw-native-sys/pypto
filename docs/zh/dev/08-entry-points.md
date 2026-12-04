@@ -269,7 +269,6 @@ compiled = ir.compile(program, **CompileOptions(execution_mode=ExecutionMode.ONB
 Buffer-ID 分析、分配和插入，替换 event 标志。仅支持
 `BackendType.Ascend950`（A5）；A2/A3 请求在 pass/codegen 前报错。
 
-
 ```python
 from pypto import ir, passes
 from pypto.backend import BackendType
