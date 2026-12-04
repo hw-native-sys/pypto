@@ -56,7 +56,7 @@ after = passes.insert_mx_scale_addr()(passes.infer_tile_memory_space()(program))
 
 ### 保守的绑定复用
 
-`tget_scale_addr` 会原地修改物理 scale buffer 地址（`dst_addr = src_addr >> SHIFT_MX_ADDR`）。在 scale 消费者之后重复相同绑定，会使 PTOAS 尝试跨越该消费者，将绑定前移到最初的 Mat→Scale 填充之前；PTOAS 0.70 会拒绝这种前移。因此，pass 仅在直线代码中分别保留 Left 和 Right 侧最近的 scale/data 绑定。
+内部绑定记录 scale 和 payload 的配对关系。pass 在直线代码中为左右两侧分别复用最近一次相同绑定。
 
 由于别名（alias）可能共享可变 buffer，仅比较 SSA 身份还不够。不同的配对会替换该侧状态；任何接收或产生 Left/LeftScale 或 Right/RightScale tile 的非 MX 操作都会使对应侧失效。未知调用和控制流边界会清空两侧状态。Mat 加载和 Acc 存储不会使这些绑定失效。状态只占常量空间，遍历仍为线性复杂度。
 
@@ -65,7 +65,7 @@ after = passes.insert_mx_scale_addr()(passes.infer_tile_memory_space()(program))
 ### 直接抽取到 L0 scale buffer
 
 对于由 `tile.extract` 直接生成的 scale tile，codegen 在发射 `textract` 之前将目标与
-对应的 MX data 操作数配对。在 level3 中，`tmov` 和 `textract` 的 scale 目的地址均在分配时按
+对应的 MX data 操作数配对。含 MX Cube 的程序即使请求 PTOAS planner 也会使用 PyPTO 地址规划。在 level3 中，`tmov` 和 `textract` 的 scale 目的地址均在分配时按
 `payload_byte_address >> 4` 设置。常量地址在编译期折叠，动态地址生成 `arith.shrui`。
 盒式 L0 子视图的逻辑 MemRef 偏移不同于物理分形偏移，因此从有效的 tile 描述符取得物理地址。
 直接 scale 抽取要求先定义配对的 data tile，且 scale 结果直接传给配对的 MX 绑定（中间不经过别名），
@@ -82,4 +82,3 @@ after = passes.insert_mx_scale_addr()(passes.infer_tile_memory_space()(program))
 
 - 算子注册与类型检查：`src/ir/op/tile_ops/matmul_mx.cpp`
 - MX 操作数 memory space 求解：[`InferTileMemorySpace`](22-infer_tile_memory_space.md)
-- PTOAS 可能把 `tget_scale_addr` 重排到 Mat→Scale `tmov` 之前（`PTOA5NormalizeTMovPass`）

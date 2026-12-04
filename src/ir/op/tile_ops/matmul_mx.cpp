@@ -547,8 +547,7 @@ static void CheckScaleAddressTypes(const TileTypePtr& dst_type, const TileTypePt
 REGISTER_OP("tile.tget_scale_addr")
     .set_op_category("TileOp")
     .set_description(
-        "Bind an inferred MX scale-tile address from a Left/Right data tile (A5): "
-        "dst_addr = src_addr >> SHIFT_MX_ADDR. Maps to pto.tget_scale_addr.")
+        "Pair the A5 scale allocation with its Left/Right payload: dst_addr = src_addr >> SHIFT_MX_ADDR.")
     .add_argument("dst_scale", "Resolved LeftScale/RightScale destination tile (FP8E8M0 only)")
     .add_argument(
         "src", "Resolved Left/Right MX data tile (FP8E4M3FN, FP8E5M2, or packed FP4) whose address is scaled")

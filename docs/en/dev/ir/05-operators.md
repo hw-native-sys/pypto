@@ -455,7 +455,7 @@ Cube uses separate `TileType::ScaleLeft` and `TileType::ScaleRight` buffers. The
 
 #### MX / Ascend950: PTOAS constraints
 
-PTOAS uses one `loc=scaling`. EmitC recovers the side. UINT8 in that location selects Fixpipe scaling, so promote during the shape-matched Mat-to-scale `tmov`. Reshape flat `[1,G]` scales to the logical A or B shape while they are still UINT8 in Mat. With PTOAS-managed allocation (level2), `PTOA5NormalizeTMovPass` moves `tget_scale_addr` before a Mat-to-scale `tmov` fill. For direct `textract` of packed FP8E8M0 scales, codegen binds the destination before the write (or statically pairs the allocation). Codegen emits logical rank-2 `make_tensor_view` with `#pto.layout` (PTOAS InferPTOLayout and EmitC map it to physical packing). PTOAS supports `pto.tmatmul.mx`, `.acc`, `.bias`, `pto.tget_scale_addr`, and `pto.tquant.mx` via [LowerCompositeOps](../passes/15-lower_composite_ops.md).
+PTOAS uses one `loc=scaling`. EmitC recovers the side. UINT8 in that location selects Fixpipe scaling, so promote during the shape-matched Mat-to-scale `tmov`. Reshape flat `[1,G]` scales to the logical A or B shape while they are still UINT8 in Mat. MX Cube programs select PyPTO address planning even when the requested planner is PTOAS. Codegen assigns the scale address before any Mat-to-scale move or direct scale extraction.
 
 ### Tile-only GEMV family (A2/A3)
 

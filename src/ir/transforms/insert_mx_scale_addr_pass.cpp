@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -64,6 +65,23 @@ bool IsResolvedMxScaleDataPair(const VarPtr& scale, const VarPtr& data) {
   const bool is_right = *scale_space == MemorySpace::RightScale && *data_space == MemorySpace::Right;
   return is_left || is_right;
 }
+
+// Mixed-pipe options survive outlining and can otherwise switch both halves
+// back to level2 after the MX program selected PyPTO's address planner.
+class MxPipePlannerRewriter : public IRMutator {
+ protected:
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    if (!(IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe")) ||
+        !call->GetKwarg<bool>(kAttrPtoasPlanMemory, false)) {
+      return IRMutator::VisitExpr_(call);
+    }
+    auto updated = MutableCopy(call);
+    for (auto& [key, value] : updated->kwargs_) {
+      if (key == kAttrPtoasPlanMemory) value = false;
+    }
+    return updated;
+  }
+};
 
 class MxScaleAddrInserter : public IRMutator {
  public:
@@ -323,7 +341,10 @@ FunctionPtr TransformInsertMxScaleAddr(const FunctionPtr& func) {
   auto new_body = inserter.RewriteBody(func->body_);
   if (new_body.get() == func->body_.get()) return func;
   auto updated = MutableCopy(func);
-  updated->body_ = new_body;
+  updated->body_ = MxPipePlannerRewriter().VisitStmt(new_body);
+  for (auto& [key, value] : updated->attrs_) {
+    if (key == kAttrPtoasPlanMemory) value = false;
+  }
   return updated;
 }
 
