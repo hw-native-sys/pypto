@@ -72,6 +72,8 @@ _PROBE = (
 def uses_mx_cube(program: ir.Program, *, packed_fp4_only: bool = False) -> bool:
     """Find MX Cube consumers before or after tensor-to-tile lowering."""
 
+    pending: list[ir.Call] = []
+
     class Finder(ir.IRVisitor):
         found = False
 
@@ -82,11 +84,15 @@ def uses_mx_cube(program: ir.Program, *, packed_fp4_only: bool = False) -> bool:
                     isinstance(arg.type, ir.TileType) and arg.type.dtype in _PACKED_DTYPES for arg in op.args
                 )
             if not self.found:
-                super().visit_call(op)
+                pending.append(op)
 
     finder = Finder()
     for func in program.functions.values():
         finder.visit_stmt(func.body)
+        # Expand each call outside its Python visitor callback so the native
+        # dispatcher invokes the override again for nested calls, e.g. store(matmul_mx(...)).
+        while pending and not finder.found:
+            ir.IRVisitor.visit_call(finder, pending.pop())
         if finder.found:
             return True
     return False
