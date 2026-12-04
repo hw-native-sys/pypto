@@ -1499,6 +1499,43 @@ class TestVecExtractPlacement:
     slice. A slice whose storage may be written keeps the consumer-site extract,
     which is the only placement that reads what the view would have read."""
 
+    def test_deferred_yield_extract_stays_inside_trailing_split_aiv_scope(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[16, 8], pl.FP32], out: pl.Out[pl.Tensor[[16, 1], pl.FP32]]
+            ) -> pl.Tensor[[16, 1], pl.FP32]:
+                pl.func_attr({"split_aiv": True})
+                local = pl.tile.load(x, [0, 0], [16, 8], target_memory=pl.Mem.Vec)
+                seed = pl.tile.load(x, [0, 0], [16, 1], target_memory=pl.Mem.Vec)
+                for _i, (_carry,) in pl.range(2, init_values=(seed,)):
+                    for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                        head = pl.tile.slice(local, [16, 1], [0, 1])
+                        _padded = pl.tile.fillpad_inplace(local, pad_value=0)
+                    result = pl.yield_(head)
+                return pl.tile.store(result, [0, 0], out)
+
+        # The source write requires a consumer-site copy. The yield reads the
+        # slice after the write, while the copy still executes in the split region.
+        after = _run_pass(Before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.AivSplitValid)
+        assert [d.message for d in passes.PropertyVerifierRegistry.verify(props, after)] == []
+        kernel = after.get_function("kernel")
+        assert kernel is not None
+        assert isinstance(kernel.body, ir.SeqStmts)
+        loop = kernel.body.stmts[2]
+        assert isinstance(loop, ir.ForStmt)
+        (region,) = loop.body.stmts.stmts
+        assert isinstance(region, ir.SplitAivScopeStmt)
+        assert isinstance(region.body, ir.SeqStmts)
+        extract = region.body.stmts[-1]
+        assert isinstance(extract, ir.AssignStmt)
+        assert isinstance(extract.value, ir.Call)
+        assert extract.value.op.name == ir.get_op("tile.extract").name
+        ir.assert_structural_equal(loop.body.yield_values[0], extract.var)
+
     def test_extract_stays_in_the_split_aiv_region_that_defines_the_slice(self):
         """A slice written in a ``NONE`` region and consumed in the next
         ``UP_DOWN`` region is extracted inside ``NONE``. A consumer-site extract

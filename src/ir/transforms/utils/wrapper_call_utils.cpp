@@ -62,16 +62,16 @@ class CallVisitor : public IRVisitor {
     // Spmd and Group dispatchers flatten wrapper calls; orchestration executes branches.
     const bool executable = binding_wrapper_ && IsOrchestrationLike(binding_wrapper_->func_type_);
     if (const auto literal = executable ? As<ConstBool>(stmt->condition_) : nullptr) {
-      const auto selected = literal->value_ ? stmt->then_body_ : stmt->else_body_.value_or(nullptr);
-      if (selected) VisitStmt(selected);
+      const auto selected = literal->value_ ? stmt->then_body_ : stmt->else_body_;
+      VisitControlFlowBody(selected);
       return;
     }
     const auto condition = executable ? AliasOrigin(stmt->condition_) : nullptr;
     if (!condition) return IRVisitor::VisitStmt_(stmt);
     auto [it, inserted] = guards_.try_emplace(condition.get(), true);
-    if (it->second) VisitStmt(stmt->then_body_);
+    if (it->second) VisitControlFlowBody(stmt->then_body_);
     if (inserted) it->second = false;
-    if (!it->second && stmt->else_body_) VisitStmt(*stmt->else_body_);
+    if (!it->second) VisitControlFlowBody(stmt->else_body_);
     if (inserted) guards_.erase(it);
   }
 

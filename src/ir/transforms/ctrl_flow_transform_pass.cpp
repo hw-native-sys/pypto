@@ -52,13 +52,6 @@ static ExprPtr MakeAndExpr(const ExprPtr& left, const ExprPtr& right, const Span
   return std::make_shared<And>(left, right, DataType::BOOL, span);
 }
 
-static StmtPtr MakeSeq(std::vector<StmtPtr> stmts, const Span& span) {
-  if (stmts.size() == 1) {
-    return stmts[0];
-  }
-  return std::make_shared<SeqStmts>(std::move(stmts), span);
-}
-
 static std::vector<StmtPtr> FlattenToVec(const StmtPtr& stmt) {
   if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(stmt)) {
     return seq->stmts_;
@@ -187,6 +180,10 @@ static std::vector<ExprPtr> ResolveYieldAtEscape(const std::vector<ExprPtr>& ori
 struct BodyResult {
   std::vector<StmtPtr> stmts;
   std::vector<ExprPtr> yield_values;
+
+  ControlFlowBodyPtr ToBody(const Span& span) && {
+    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(yield_values), span);
+  }
 };
 
 struct SplitAt {
@@ -198,51 +195,9 @@ struct SplitAt {
         post(stmts.begin() + static_cast<ptrdiff_t>(i) + 1, stmts.end()) {}
 };
 
-static std::shared_ptr<const YieldStmt> FindTrailingYield(const StmtPtr& body) {
-  if (auto yield = std::dynamic_pointer_cast<const YieldStmt>(body)) {
-    return yield;
-  }
-  if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(body)) {
-    if (!seq->stmts_.empty()) {
-      return FindTrailingYield(seq->stmts_.back());
-    }
-  }
-  return nullptr;
-}
-
-static std::vector<StmtPtr> RemoveTrailingYieldToVec(const StmtPtr& body) {
-  auto flat = FlattenToVec(body);
-  if (!flat.empty()) {
-    if (std::dynamic_pointer_cast<const YieldStmt>(flat.back())) {
-      flat.pop_back();
-    }
-  }
-  return flat;
-}
-
-struct DecomposedBody {
-  std::vector<StmtPtr> stmts;
-  std::vector<ExprPtr> yield_values;
-  bool had_yield;
-};
-
-static DecomposedBody DecomposeBody(const StmtPtr& body) {
-  auto trailing = FindTrailingYield(body);
-  auto stmts = RemoveTrailingYieldToVec(body);
-  auto values = trailing ? trailing->value_ : std::vector<ExprPtr>{};
-  return {std::move(stmts), std::move(values), trailing != nullptr};
-}
-
-static StmtPtr BuildFinalBody(BodyResult result, bool had_yield, const Span& span) {
-  if (!result.yield_values.empty() || had_yield) {
-    result.stmts.push_back(std::make_shared<YieldStmt>(std::move(result.yield_values), span));
-  }
-  return MakeSeq(std::move(result.stmts), span);
-}
-
 /// Check if a branch ends directly with the given target kind (break or continue).
-static bool BranchEndsWith(const StmtPtr& branch, ObjectKind target) {
-  auto flat = FlattenToVec(branch);
+static bool BranchEndsWith(const ControlFlowBodyPtr& branch, ObjectKind target) {
+  const auto& flat = branch->stmts_->stmts_;
   return !flat.empty() && flat.back()->GetKind() == target;
 }
 
@@ -272,12 +227,12 @@ static std::vector<StmtPtr> CollectNormalPath(const std::shared_ptr<const IfStmt
                                               bool escape_in_then, const std::vector<StmtPtr>& post) {
   std::vector<StmtPtr> normal_stmts;
   if (escape_in_then) {
-    if (if_stmt->else_body_.has_value()) {
-      auto flat = FlattenToVec(*if_stmt->else_body_);
+    if (if_stmt->HasElse()) {
+      auto flat = if_stmt->else_body_->stmts_->stmts_;
       normal_stmts.insert(normal_stmts.end(), flat.begin(), flat.end());
     }
   } else {
-    auto flat = FlattenToVec(if_stmt->then_body_);
+    auto flat = if_stmt->then_body_->stmts_->stmts_;
     normal_stmts.insert(normal_stmts.end(), flat.begin(), flat.end());
   }
   normal_stmts.insert(normal_stmts.end(), post.begin(), post.end());
@@ -295,21 +250,12 @@ static BodyResult BuildEscapeIfStmt(const std::shared_ptr<const IfStmt>& if_stmt
   auto phi_vars = CreatePhiVars(escape_values, name_counter, span);
   auto phi_exprs = VarsToExprs(phi_vars);
 
-  // Build escape branch: prefix stmts + yield
-  std::vector<StmtPtr> escape_parts(escape_prefix_stmts.begin(), escape_prefix_stmts.end());
-  escape_parts.push_back(std::make_shared<YieldStmt>(escape_values, if_stmt->span_));
-  auto escape_body = MakeSeq(std::move(escape_parts), if_stmt->span_);
+  auto escape_body = std::make_shared<ControlFlowBody>(escape_prefix_stmts, escape_values, if_stmt->span_);
+  auto normal_body = std::move(normal_result).ToBody(if_stmt->span_);
+  auto then_body = escape_in_then ? escape_body : normal_body;
+  auto else_body = escape_in_then ? normal_body : escape_body;
 
-  // Build normal branch: stmts + yield
-  std::vector<StmtPtr> normal_parts(normal_result.stmts.begin(), normal_result.stmts.end());
-  normal_parts.push_back(std::make_shared<YieldStmt>(std::move(normal_result.yield_values), if_stmt->span_));
-  auto normal_body = MakeSeq(std::move(normal_parts), if_stmt->span_);
-
-  StmtPtr then_body = escape_in_then ? escape_body : normal_body;
-  StmtPtr else_body = escape_in_then ? normal_body : escape_body;
-
-  auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, then_body, std::make_optional(else_body),
-                                         phi_vars, if_stmt->span_);
+  auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, then_body, else_body, phi_vars, if_stmt->span_);
 
   std::vector<StmtPtr> result(pre.begin(), pre.end());
   result.push_back(new_if);
@@ -340,17 +286,16 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
     auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt);
     if (!if_stmt) continue;
 
-    auto then_scan = scanner.Scan(if_stmt->then_body_);
+    auto then_scan = scanner.Scan(if_stmt->then_body_->stmts_);
     bool else_has_continue = false;
-    if (if_stmt->else_body_.has_value()) {
-      else_has_continue = scanner.Scan(*if_stmt->else_body_).has_continue;
+    if (if_stmt->HasElse()) {
+      else_has_continue = scanner.Scan(if_stmt->else_body_->stmts_).has_continue;
     }
 
     if (!then_scan.has_continue && !else_has_continue) continue;
 
     bool then_ends = BranchEndsWith(if_stmt->then_body_, ObjectKind::ContinueStmt);
-    bool else_ends =
-        if_stmt->else_body_.has_value() && BranchEndsWith(*if_stmt->else_body_, ObjectKind::ContinueStmt);
+    bool else_ends = if_stmt->HasElse() && BranchEndsWith(if_stmt->else_body_, ObjectKind::ContinueStmt);
 
     SplitAt split(stmts, i);
 
@@ -372,11 +317,11 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
           ProcessBodyForContinue(normal_stmts, iter_args, normal_yield_values, name_counter, span);
 
       if (original_yield_values.empty()) {
-        auto empty_body = std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, if_stmt->span_);
-        auto filled_body = MakeSeq(std::move(normal_result.stmts), if_stmt->span_);
-        StmtPtr then_body = escape_in_then ? static_cast<StmtPtr>(empty_body) : filled_body;
-        StmtPtr else_body = escape_in_then ? filled_body : static_cast<StmtPtr>(empty_body);
-        auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, then_body, std::make_optional(else_body),
+        auto empty_body = std::make_shared<ControlFlowBody>(if_stmt->span_);
+        auto filled_body = std::move(normal_result).ToBody(if_stmt->span_);
+        ControlFlowBodyPtr then_body = escape_in_then ? empty_body : filled_body;
+        ControlFlowBodyPtr else_body = escape_in_then ? filled_body : empty_body;
+        auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, then_body, else_body,
                                                std::vector<VarPtr>{}, if_stmt->span_);
         split.pre.push_back(new_if);
         return BodyResult{std::move(split.pre), {}};
@@ -388,24 +333,23 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
 
     // CASE B: continue nested inside a branch (not at end)
     {
-      auto process_branch = [&](const StmtPtr& branch, bool has_target) -> BodyResult {
-        auto decomposed = DecomposeBody(branch);
-        auto& vals = decomposed.had_yield ? decomposed.yield_values : original_yield_values;
+      auto process_branch = [&](const ControlFlowBodyPtr& branch, bool has_target) -> BodyResult {
+        auto& vals = branch->yield_values_.empty() ? original_yield_values : branch->yield_values_;
         if (!has_target) {
           // No continue in this branch: yield values must only reference vars
           // available at the escape point (split.pre), not vars defined in
           // split.post (which come after the IfStmt).
           auto resolved = ResolveYieldAtEscape(vals, split.pre, iter_args);
-          return {std::move(decomposed.stmts), std::move(resolved)};
+          return {branch->stmts_->stmts_, std::move(resolved)};
         }
-        return ProcessBodyForContinue(decomposed.stmts, iter_args, vals, name_counter, span);
+        return ProcessBodyForContinue(branch->stmts_->stmts_, iter_args, vals, name_counter, span);
       };
 
       auto then_result = process_branch(if_stmt->then_body_, then_scan.has_continue);
 
       BodyResult else_result;
-      if (if_stmt->else_body_.has_value()) {
-        else_result = process_branch(*if_stmt->else_body_, else_has_continue);
+      if (if_stmt->HasElse()) {
+        else_result = process_branch(if_stmt->else_body_, else_has_continue);
       } else {
         auto resolved = ResolveYieldAtEscape(original_yield_values, split.pre, iter_args);
         else_result = {{}, std::move(resolved)};
@@ -418,14 +362,12 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
         auto phi_vars = CreatePhiVars(ref_values, name_counter, span);
         auto phi_exprs = VarsToExprs(phi_vars);
 
-        then_result.stmts.push_back(std::make_shared<YieldStmt>(std::move(then_result.yield_values), span));
-        auto new_then = MakeSeq(std::move(then_result.stmts), span);
+        auto new_then = std::move(then_result).ToBody(span);
 
-        else_result.stmts.push_back(std::make_shared<YieldStmt>(std::move(else_result.yield_values), span));
-        auto new_else = MakeSeq(std::move(else_result.stmts), span);
+        auto new_else = std::move(else_result).ToBody(span);
 
-        auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, new_then, std::make_optional(new_else),
-                                               phi_vars, if_stmt->span_);
+        auto new_if =
+            std::make_shared<IfStmt>(if_stmt->condition_, new_then, new_else, phi_vars, if_stmt->span_);
         split.pre.push_back(new_if);
 
         if (!split.post.empty()) {
@@ -437,11 +379,8 @@ static BodyResult ProcessBodyForContinue(const std::vector<StmtPtr>& stmts,
       }
 
       // No yield values — just restructure
-      auto new_then = MakeSeq(std::move(then_result.stmts), span);
-      std::optional<StmtPtr> new_else;
-      if (if_stmt->else_body_.has_value()) {
-        new_else = MakeSeq(std::move(else_result.stmts), span);
-      }
+      auto new_then = std::move(then_result).ToBody(span);
+      auto new_else = std::move(else_result).ToBody(span);
       auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, new_then, new_else, std::vector<VarPtr>{},
                                              if_stmt->span_);
       split.pre.push_back(new_if);
@@ -501,17 +440,16 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
     auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt);
     if (!if_stmt) continue;
 
-    auto then_scan = scanner.Scan(if_stmt->then_body_);
+    auto then_scan = scanner.Scan(if_stmt->then_body_->stmts_);
     bool else_has_break = false;
-    if (if_stmt->else_body_.has_value()) {
-      else_has_break = scanner.Scan(*if_stmt->else_body_).has_break;
+    if (if_stmt->HasElse()) {
+      else_has_break = scanner.Scan(if_stmt->else_body_->stmts_).has_break;
     }
 
     if (!then_scan.has_break && !else_has_break) continue;
 
     bool then_ends = BranchEndsWith(if_stmt->then_body_, ObjectKind::BreakStmt);
-    bool else_ends =
-        if_stmt->else_body_.has_value() && BranchEndsWith(*if_stmt->else_body_, ObjectKind::BreakStmt);
+    bool else_ends = if_stmt->HasElse() && BranchEndsWith(if_stmt->else_body_, ObjectKind::BreakStmt);
 
     // CASE A: break at end of a branch → use CollectNormalPath
     if (then_ends || else_ends) {
@@ -536,21 +474,20 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
     {
       SplitAt split(stmts, i);
 
-      auto process_branch = [&](const StmtPtr& branch, bool has_target) -> BodyResult {
-        auto decomposed = DecomposeBody(branch);
-        auto& vals = decomposed.had_yield ? decomposed.yield_values : original_yield_values;
+      auto process_branch = [&](const ControlFlowBodyPtr& branch, bool has_target) -> BodyResult {
+        auto& vals = branch->yield_values_.empty() ? original_yield_values : branch->yield_values_;
         if (!has_target) {
           auto resolved = ResolveYieldAtEscape(vals, split.pre, iter_args);
-          return {std::move(decomposed.stmts), std::move(resolved)};
+          return {branch->stmts_->stmts_, std::move(resolved)};
         }
-        return ProcessBodyForBreak(decomposed.stmts, break_var, iter_args, vals, name_counter, span);
+        return ProcessBodyForBreak(branch->stmts_->stmts_, break_var, iter_args, vals, name_counter, span);
       };
 
       auto then_result = process_branch(if_stmt->then_body_, then_scan.has_break);
 
       BodyResult else_result;
-      if (if_stmt->else_body_.has_value()) {
-        else_result = process_branch(*if_stmt->else_body_, else_has_break);
+      if (if_stmt->HasElse()) {
+        else_result = process_branch(if_stmt->else_body_, else_has_break);
       } else {
         auto resolved = ResolveYieldAtEscape(original_yield_values, split.pre, iter_args);
         else_result = {{}, std::move(resolved)};
@@ -562,18 +499,12 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       auto phi_vars = CreatePhiVars(ref_values, name_counter, span);
       auto phi_exprs = VarsToExprs(phi_vars);
 
-      if (!then_result.yield_values.empty()) {
-        then_result.stmts.push_back(std::make_shared<YieldStmt>(std::move(then_result.yield_values), span));
-      }
-      auto new_then = MakeSeq(std::move(then_result.stmts), span);
+      auto new_then = std::move(then_result).ToBody(span);
 
-      if (!else_result.yield_values.empty()) {
-        else_result.stmts.push_back(std::make_shared<YieldStmt>(std::move(else_result.yield_values), span));
-      }
-      auto new_else = MakeSeq(std::move(else_result.stmts), span);
+      auto new_else = std::move(else_result).ToBody(span);
 
-      auto new_if = std::make_shared<IfStmt>(if_stmt->condition_, new_then, std::make_optional(new_else),
-                                             phi_vars, if_stmt->span_);
+      auto new_if =
+          std::make_shared<IfStmt>(if_stmt->condition_, new_then, new_else, phi_vars, if_stmt->span_);
 
       split.pre.push_back(new_if);
 
@@ -581,18 +512,15 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
       if (!split.post.empty()) {
         auto post_result =
             ProcessBodyForBreak(split.post, break_var, iter_args, phi_exprs, name_counter, span);
-        post_result.stmts.push_back(std::make_shared<YieldStmt>(std::move(post_result.yield_values), span));
-        auto guarded_body = MakeSeq(std::move(post_result.stmts), span);
+        auto guarded_body = std::move(post_result).ToBody(span);
 
-        auto guard_else =
-            std::make_shared<YieldStmt>(std::vector<ExprPtr>(phi_exprs.begin(), phi_exprs.end()), span);
+        auto guard_else = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, phi_exprs, span);
 
         auto guard_phi_vars = CreatePhiVars(phi_exprs, name_counter, span);
         auto guard_phi_exprs = VarsToExprs(guard_phi_vars);
 
-        auto guard_if =
-            std::make_shared<IfStmt>(MakeNot(break_var, span), guarded_body,
-                                     std::make_optional<StmtPtr>(guard_else), guard_phi_vars, span);
+        auto guard_if = std::make_shared<IfStmt>(MakeNot(break_var, span), guarded_body, guard_else,
+                                                 guard_phi_vars, span);
         split.pre.push_back(guard_if);
         return BodyResult{std::move(split.pre), std::move(guard_phi_exprs)};
       }
@@ -611,7 +539,7 @@ static BodyResult ProcessBodyForBreak(const std::vector<StmtPtr>& stmts, const V
 class CtrlFlowTransformMutator : public IRMutator {
  public:
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
 
     // Only process sequential for loops
     if (op->kind_ != ForKind::Sequential) {
@@ -619,7 +547,7 @@ class CtrlFlowTransformMutator : public IRMutator {
     }
 
     BreakContinueScanner scanner;
-    auto scan = scanner.Scan(new_body);
+    auto scan = scanner.Scan(new_body->stmts_);
 
     if (!scan.has_break && !scan.has_continue) {
       return RebuildForIfChanged(op, new_body);
@@ -633,10 +561,10 @@ class CtrlFlowTransformMutator : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
 
     BreakContinueScanner scanner;
-    auto scan = scanner.Scan(new_body);
+    auto scan = scanner.Scan(new_body->stmts_);
 
     if (!scan.has_break && !scan.has_continue) {
       if (new_body.get() != op->body_.get()) {
@@ -661,7 +589,7 @@ class CtrlFlowTransformMutator : public IRMutator {
     return auto_name::BuildName(base_name, "", role, name_counter_++);
   }
 
-  static StmtPtr RebuildForIfChanged(const ForStmtPtr& op, const StmtPtr& new_body) {
+  static StmtPtr RebuildForIfChanged(const ForStmtPtr& op, const ControlFlowBodyPtr& new_body) {
     if (new_body.get() == op->body_.get()) {
       return op;
     }
@@ -670,27 +598,26 @@ class CtrlFlowTransformMutator : public IRMutator {
     return result;
   }
 
-  BodyResult ProcessBodyForBreakAndContinue(const DecomposedBody& decomposed,
+  BodyResult ProcessBodyForBreakAndContinue(const ControlFlowBodyPtr& body,
                                             const std::vector<IterArgPtr>& iter_args, const VarPtr& break_var,
                                             bool also_has_continue, const Span& span) {
     if (also_has_continue) {
       auto continue_result =
-          ProcessBodyForContinue(decomposed.stmts, iter_args, decomposed.yield_values, name_counter_, span);
+          ProcessBodyForContinue(body->stmts_->stmts_, iter_args, body->yield_values_, name_counter_, span);
       return ProcessBodyForBreak(continue_result.stmts, break_var, iter_args, continue_result.yield_values,
                                  name_counter_, span);
     }
-    return ProcessBodyForBreak(decomposed.stmts, break_var, iter_args, decomposed.yield_values, name_counter_,
+    return ProcessBodyForBreak(body->stmts_->stmts_, break_var, iter_args, body->yield_values_, name_counter_,
                                span);
   }
 
   // --------------------------------------------------------------------------
   // ForStmt with only continue
   // --------------------------------------------------------------------------
-  StmtPtr LowerForWithContinue(const ForStmtPtr& op, const StmtPtr& body) {
-    auto decomposed = DecomposeBody(body);
-    auto result = ProcessBodyForContinue(decomposed.stmts, op->iter_args_, decomposed.yield_values,
+  StmtPtr LowerForWithContinue(const ForStmtPtr& op, const ControlFlowBodyPtr& body) {
+    auto result = ProcessBodyForContinue(body->stmts_->stmts_, op->iter_args_, body->yield_values_,
                                          name_counter_, op->span_);
-    auto final_body = BuildFinalBody(std::move(result), decomposed.had_yield, op->span_);
+    auto final_body = std::move(result).ToBody(op->span_);
 
     auto new_for = MutableCopy(op);
     new_for->body_ = final_body;
@@ -700,7 +627,7 @@ class CtrlFlowTransformMutator : public IRMutator {
   // --------------------------------------------------------------------------
   // ForStmt with break (and possibly continue)
   // --------------------------------------------------------------------------
-  StmtPtr LowerForWithBreak(const ForStmtPtr& op, const StmtPtr& body, bool also_has_continue) {
+  StmtPtr LowerForWithBreak(const ForStmtPtr& op, const ControlFlowBodyPtr& body, bool also_has_continue) {
     Span span = op->span_;
 
     auto bool_type = std::make_shared<ScalarType>(DataType::BOOL);
@@ -711,7 +638,7 @@ class CtrlFlowTransformMutator : public IRMutator {
         FreshInternalName(GetAutoNamingBase(op->loop_var_->name_hint_), "idx"), loop_var_type, span);
 
     VarSubstituter sub(op->loop_var_->UniqueId(), loop_var);
-    auto substituted_body = sub.VisitStmt(body);
+    auto substituted_body = sub.VisitControlFlowBody(body);
 
     // Choose comparison based on step sign: Lt for positive step, Gt for negative step.
     // Non-const steps (rare in practice) default to Lt (positive direction).
@@ -720,13 +647,10 @@ class CtrlFlowTransformMutator : public IRMutator {
                                                                      : MakeLt(loop_var, op->stop_, span);
     ExprPtr while_cond = MakeAndExpr(loop_bound_cond, MakeNot(break_var, span), span);
 
-    auto decomposed = DecomposeBody(substituted_body);
     auto processed =
-        ProcessBodyForBreakAndContinue(decomposed, op->iter_args_, break_var, also_has_continue, span);
+        ProcessBodyForBreakAndContinue(substituted_body, op->iter_args_, break_var, also_has_continue, span);
 
-    // The YieldStmt must terminate the loop body (SSA-form invariant: any
-    // For/While/If with non-empty return_vars_ ends with a YieldStmt). The
-    // counter-advance must happen BEFORE the yield. To keep the yield reading
+    // Preserve the
     // pre-increment values regardless of whether yielded expressions reference
     // the loop counter (e.g. `pl.yield_(acc + i)` where `i` is the loop var),
     // we materialize any non-Var yielded expression into a temp BEFORE the
@@ -750,15 +674,14 @@ class CtrlFlowTransformMutator : public IRMutator {
     }
 
     auto iter_adv = std::make_shared<AssignStmt>(loop_var, MakeAdd(loop_var, op->step_, span), span);
-    auto guarded_adv = std::make_shared<IfStmt>(MakeNot(break_var, span), iter_adv, std::nullopt,
-                                                std::vector<VarPtr>{}, span);
+    auto guarded_adv = std::make_shared<IfStmt>(
+        MakeNot(break_var, span),
+        std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{iter_adv}, std::vector<ExprPtr>{}, span),
+        std::make_shared<ControlFlowBody>(span), std::vector<VarPtr>{}, span);
     processed.stmts.push_back(guarded_adv);
 
-    if (!trailing_yield_values.empty() || decomposed.had_yield) {
-      processed.stmts.push_back(std::make_shared<YieldStmt>(std::move(trailing_yield_values), span));
-    }
-
-    auto final_body = MakeSeq(std::move(processed.stmts), span);
+    auto final_body =
+        std::make_shared<ControlFlowBody>(std::move(processed.stmts), std::move(trailing_yield_values), span);
 
     std::vector<StmtPtr> init_stmts;
     init_stmts.push_back(std::make_shared<AssignStmt>(loop_var, op->start_, span));
@@ -772,11 +695,10 @@ class CtrlFlowTransformMutator : public IRMutator {
   // --------------------------------------------------------------------------
   // WhileStmt with only continue
   // --------------------------------------------------------------------------
-  StmtPtr LowerWhileWithContinue(const WhileStmtPtr& op, const StmtPtr& body) {
-    auto decomposed = DecomposeBody(body);
-    auto result = ProcessBodyForContinue(decomposed.stmts, op->iter_args_, decomposed.yield_values,
+  StmtPtr LowerWhileWithContinue(const WhileStmtPtr& op, const ControlFlowBodyPtr& body) {
+    auto result = ProcessBodyForContinue(body->stmts_->stmts_, op->iter_args_, body->yield_values_,
                                          name_counter_, op->span_);
-    auto final_body = BuildFinalBody(std::move(result), decomposed.had_yield, op->span_);
+    auto final_body = std::move(result).ToBody(op->span_);
 
     auto new_while = MutableCopy(op);
     new_while->body_ = final_body;
@@ -786,7 +708,8 @@ class CtrlFlowTransformMutator : public IRMutator {
   // --------------------------------------------------------------------------
   // WhileStmt with break (and possibly continue)
   // --------------------------------------------------------------------------
-  StmtPtr LowerWhileWithBreak(const WhileStmtPtr& op, const StmtPtr& body, bool also_has_continue) {
+  StmtPtr LowerWhileWithBreak(const WhileStmtPtr& op, const ControlFlowBodyPtr& body,
+                              bool also_has_continue) {
     Span span = op->span_;
 
     auto bool_type = std::make_shared<ScalarType>(DataType::BOOL);
@@ -794,10 +717,8 @@ class CtrlFlowTransformMutator : public IRMutator {
 
     ExprPtr new_condition = MakeAndExpr(op->condition_, MakeNot(break_var, span), span);
 
-    auto decomposed = DecomposeBody(body);
-    auto processed =
-        ProcessBodyForBreakAndContinue(decomposed, op->iter_args_, break_var, also_has_continue, span);
-    auto final_body = BuildFinalBody(std::move(processed), decomposed.had_yield, span);
+    auto processed = ProcessBodyForBreakAndContinue(body, op->iter_args_, break_var, also_has_continue, span);
+    auto final_body = std::move(processed).ToBody(span);
 
     std::vector<StmtPtr> init_stmts;
     init_stmts.push_back(std::make_shared<AssignStmt>(break_var, MakeConstBool(false, span), span));

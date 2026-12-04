@@ -248,7 +248,6 @@ class LoweringBuilder {
   // Wrap a sequence of body stmts into a single StmtPtr: pass through a sole
   // stmt, wrap multiple into a SeqStmts, and synthesise an empty SeqStmts
   // when the body is empty (a no-op body is still a valid loop / if branch).
-  static StmtPtr WrapBodyStmts(std::vector<StmtPtr> body_stmts, const Span& span);
 
   std::string base_name_;
   std::size_t& temp_counter_;

@@ -430,19 +430,19 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
       // A fixed metadata decision and fixed incoming scalar values select the
       // same value on replay. Runtime scalars and tensor contents stay excluded.
       auto condition = owner_->ProveExpr(op->condition_);
-      if (!condition || !op->else_body_.has_value()) return;
-      auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-      auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
-      if (!then_yield || !else_yield || then_yield->value_.size() != op->return_vars_.size() ||
-          else_yield->value_.size() != op->return_vars_.size()) {
+      if (!condition || !op->HasElse()) return;
+      auto then_yield = op->then_body_;
+      auto else_yield = op->else_body_;
+      if (!then_yield || !else_yield || then_yield->yield_values_.size() != op->return_vars_.size() ||
+          else_yield->yield_values_.size() != op->return_vars_.size()) {
         return;
       }
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
         auto var = AsVarLike(op->return_vars_[i]);
         if (!var || !As<ScalarType>(var->GetType()) || IsTaskIdScalar(var->GetType())) continue;
         auto proof = condition;
-        MergeProof(proof, owner_->ProveExpr(then_yield->value_[i]));
-        MergeProof(proof, owner_->ProveExpr(else_yield->value_[i]));
+        MergeProof(proof, owner_->ProveExpr(then_yield->yield_values_[i]));
+        MergeProof(proof, owner_->ProveExpr(else_yield->yield_values_[i]));
         if (proof) owner_->invariant_.try_emplace(var.get(), std::move(*proof));
       }
     }

@@ -1537,6 +1537,7 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
     assert prepare["env"]["CI_COMMENT_TIERS_ENABLED"] == "true"
 
 
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "ci-full.yml"])
 @pytest.mark.parametrize(
     "case,event_name,expected",
     [
@@ -1547,15 +1548,19 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
         ("version", "workflow_dispatch", ("false", "false", "true")),
         ("same-version", "workflow_dispatch", ("false", "false", "false")),
         ("299-files", "pull_request", ("true", "true", "false")),
-        ("300-files", "pull_request", ("false", "true", "true")),
+        # A capped file list requires both pinned version reads even when the
+        # returned paths omit toolchain/versions.env.
+        ("300-files", "pull_request", ("false", "true", "false")),
+        ("300-files-version", "pull_request", ("false", "true", "true")),
+        ("300-files-missing-version", "pull_request", ("false", "true", "true")),
         ("missing-files", "workflow_dispatch", ("false", "true", "true")),
         ("empty", "workflow_dispatch", ("false", "true", "true")),
         ("unavailable", "workflow_dispatch", ("false", "true", "true")),
         ("missing-version", "workflow_dispatch", ("false", "true", "true")),
     ],
 )
-def test_classification_uses_pinned_comparison(tmp_path, case, event_name, expected):
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())
+def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, event_name, expected):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text())
     classify = next(s for s in workflow["jobs"]["changes"]["steps"] if s.get("id") == "classify")
     assert "inputs.base_sha" in classify["env"]["PR_BASE_SHA"]
     assert "inputs.head_sha" in classify["env"]["PR_HEAD_SHA"]
@@ -1566,8 +1571,8 @@ def test_classification_uses_pinned_comparison(tmp_path, case, event_name, expec
         files[0]["previous_filename"] = "src/example.cpp"
     elif case in {"version", "same-version", "missing-version"}:
         files = [{"filename": "toolchain/versions.env"}]
-    elif case in {"299-files", "300-files"}:
-        files *= int(case.split("-")[0])
+    elif case == "299-files" or case.startswith("300-files"):
+        files *= int(case.split("-", 1)[0])
     elif case == "empty":
         files = []
     comparison = {} if case == "missing-files" else {"files": files}
@@ -1597,12 +1602,11 @@ def test_classification_uses_pinned_comparison(tmp_path, case, event_name, expec
         "repos/$REPO/contents/toolchain/versions.env?ref=$PR_BASE_SHA")
           printf 'PTOAS_VERSION=1\n' ;;
         "repos/$REPO/contents/toolchain/versions.env?ref=$PR_HEAD_SHA")
-          [ "$CI_TEST_CASE" != missing-version ] || return 1
-          if [ "$CI_TEST_CASE" = same-version ]; then
-            printf '# changed comment\nPTOAS_VERSION=1\n'
-          else
-            printf 'PTOAS_VERSION=2\n'
-          fi ;;
+          case "$CI_TEST_CASE" in
+            missing-version|300-files-missing-version) return 1 ;;
+            same-version|300-files) printf '# changed comment\nPTOAS_VERSION=1\n' ;;
+            *) printf 'PTOAS_VERSION=2\n' ;;
+          esac ;;
         *) return 99 ;;
       esac
     }
@@ -1616,6 +1620,9 @@ def test_classification_uses_pinned_comparison(tmp_path, case, event_name, expec
     calls = calls_file.read_text().splitlines()
     assert calls[0] == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1"
     assert all("/pulls/" not in call for call in calls)
+    if case.startswith("300-files"):
+        version_path = f"repos/{REPO}/contents/toolchain/versions.env"
+        assert calls[1:] == [f"{version_path}?ref={BASE}", f"{version_path}?ref={HEAD}"]
 
 
 @pytest.fixture

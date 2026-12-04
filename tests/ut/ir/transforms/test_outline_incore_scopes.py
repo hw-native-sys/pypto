@@ -3966,7 +3966,7 @@ class TestOutlineScopeInControlFlow:
 
     @staticmethod
     def _stmts(node) -> list[ir.Stmt]:
-        body = node.body
+        body = node.body.stmts if isinstance(node.body, ir.ControlFlowBody) else node.body
         assert isinstance(body, ir.SeqStmts), f"expected a SeqStmts body, got {type(body).__name__}"
         return list(body.stmts)
 
@@ -4061,7 +4061,7 @@ class TestOutlineScopeInControlFlow:
         if_stmt = self._stmts(After.get_function("main"))[0]
         assert isinstance(if_stmt, ir.IfStmt), f"expected an IfStmt, got {type(if_stmt).__name__}"
         assert not if_stmt.return_vars
-        assert isinstance(if_stmt.then_body, ir.SeqStmts)
+        assert isinstance(if_stmt.then_body.stmts, ir.SeqStmts)
         inner = self._loop(list(if_stmt.then_body.stmts)[1])
         assert len(inner.iter_args) == 1
         assert len(inner.return_vars) == 1
@@ -4477,7 +4477,7 @@ class Expected:
         assert loop.iter_args[0].name_hint.startswith("writers")
         assert loop.iter_args[1].name_hint.startswith("scratch")
         # The submit inside the body now reads the carry, not the pre-loop value.
-        assert loop.iter_args[1].name_hint in python_print(loop.body)
+        assert loop.iter_args[1].name_hint in python_print(loop.body.stmts)
 
     def test_nested_loops_thread_the_carry_out_of_both(self):
         """An inner-loop carry re-emerges as the outer loop's carry."""
@@ -4581,8 +4581,8 @@ class Expected:
         # The source had no `else`; one is synthesised so the untaken path still
         # produces a value — the tensor as it was before the `if`.
         else_body = if_stmt.else_body
-        assert else_body is not None
-        assert self._bound_name(stmts[0]) in python_print(else_body)
+        assert if_stmt.has_else()
+        assert self._name(else_body.yield_values[0]) == self._bound_name(stmts[0])
         assert self._name(self._call_args(stmts[2])[0]) == if_stmt.return_vars[0].name_hint
 
     def test_scope_outside_control_flow_is_unchanged(self):

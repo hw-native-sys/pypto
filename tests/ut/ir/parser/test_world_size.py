@@ -59,7 +59,7 @@ def _find_world_size_calls(func: ir.Function) -> list[ir.Call]:
             visit_expr(stmt.start)
             visit_expr(stmt.stop)
             visit_expr(stmt.step)
-            walk(stmt.body)
+            walk(stmt.body.stmts)
 
     walk(func.body)
     return found

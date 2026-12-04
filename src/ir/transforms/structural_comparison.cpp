@@ -541,7 +541,7 @@ class Projection {
     PROJECT_NODE(UnaryExpr)
     PROJECT_NODE(AssignStmt)
     PROJECT_NODE(IfStmt)
-    PROJECT_NODE(YieldStmt)
+    PROJECT_NODE(ControlFlowBody)
     PROJECT_NODE(ReturnStmt)
     PROJECT_NODE(ForStmt)
     PROJECT_NODE(WhileStmt)

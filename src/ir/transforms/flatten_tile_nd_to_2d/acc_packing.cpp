@@ -205,20 +205,6 @@ bool HasPartialValidShape(const TileTypePtr& tile) {
 /// `SeqStmts` / `ScopeStmt` nesting only: a yield inside a nested If / For /
 /// While terminates *that* construct, so attributing it here would wire the
 /// wrong carry edge.
-void CollectOwnYields(const StmtPtr& body, std::vector<YieldStmtPtr>* out) {
-  if (!body) return;
-  if (auto yield = As<YieldStmt>(body)) {
-    out->push_back(yield);
-    return;
-  }
-  if (auto seq = As<SeqStmts>(body)) {
-    for (const auto& child : seq->stmts_) CollectOwnYields(child, out);
-    return;
-  }
-  if (auto scope = As<ScopeStmt>(body)) {
-    CollectOwnYields(scope->body_, out);
-  }
-}
 
 /// Phase A + B: collect the alias graph, the use classification and the
 /// accumulator seeds, then close the graph with union-find.
@@ -395,10 +381,6 @@ class ChainCollector {
       } else if (auto while_stmt = As<WhileStmt>(stmt)) {
         RecordOtherUses(while_stmt->condition_);
         HandleLoop(while_stmt);
-      } else if (auto yield = As<YieldStmt>(stmt)) {
-        if (handled_yields_.count(yield.get()) == 0) {
-          for (const auto& value : yield->value_) RecordOtherUses(value);
-        }
       } else if (auto ret = As<ReturnStmt>(stmt)) {
         for (const auto& value : ret->value_) RecordOtherUses(value);
       } else if (auto eval = As<EvalStmt>(stmt)) {
@@ -546,11 +528,7 @@ class ChainCollector {
 
   template <typename LoopPtr>
   void HandleLoop(const LoopPtr& loop) {
-    std::vector<YieldStmtPtr> yields;
-    CollectOwnYields(loop->body_, &yields);
-    const bool matched = yields.size() == 1 && loop->return_vars_.size() == loop->iter_args_.size() &&
-                         yields[0]->value_.size() == loop->iter_args_.size();
-
+    const auto& yields = loop->body_->yield_values_;
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& iter_arg = loop->iter_args_[i];
       NoteVar(iter_arg);
@@ -567,53 +545,31 @@ class ChainCollector {
         NoteVar(return_var);
         declared_return_vars_.insert(return_var.get());
         Union(return_var.get(), iter_arg.get());
-        if (!matched) Poison(return_var.get());
       }
-      if (!matched) {
-        Poison(iter_arg.get());
-        continue;
-      }
-      if (auto yielded = AsVarLike(yields[0]->value_[i])) {
+
+      if (auto yielded = AsVarLike(yields[i])) {
         NoteVar(yielded);
         Union(iter_arg.get(), yielded.get());
         AddUse(yielded.get(), UseKind::kCarry, nullptr);
       } else {
-        RecordOtherUses(yields[0]->value_[i]);
+        RecordOtherUses(yields[i]);
         Poison(iter_arg.get());
       }
     }
 
-    for (const auto& yield : yields) {
-      if (!matched) {
-        for (const auto& value : yield->value_) RecordOtherUses(value);
-      }
-      handled_yields_.insert(yield.get());
-    }
-    Walk(FlattenToStmts(loop->body_));
+    Walk(loop->body_->stmts_->stmts_);
   }
 
   void HandleIf(const IfStmtPtr& if_stmt) {
     RecordOtherUses(if_stmt->condition_);
-    std::vector<YieldStmtPtr> then_yields;
-    std::vector<YieldStmtPtr> else_yields;
-    CollectOwnYields(if_stmt->then_body_, &then_yields);
-    if (if_stmt->else_body_.has_value()) CollectOwnYields(*if_stmt->else_body_, &else_yields);
-
     const size_t arity = if_stmt->return_vars_.size();
-    const bool matched = arity == 0 || (then_yields.size() == 1 && then_yields[0]->value_.size() == arity &&
-                                        if_stmt->else_body_.has_value() && else_yields.size() == 1 &&
-                                        else_yields[0]->value_.size() == arity);
-
     for (size_t i = 0; i < arity; ++i) {
       const auto& return_var = if_stmt->return_vars_[i];
       NoteVar(return_var);
       declared_return_vars_.insert(return_var.get());
-      if (!matched) {
-        Poison(return_var.get());
-        continue;
-      }
-      for (const auto* arm : {&then_yields, &else_yields}) {
-        auto value = (*arm)[0]->value_[i];
+
+      for (const auto& arm : {if_stmt->then_body_, if_stmt->else_body_}) {
+        auto value = arm->yield_values_[i];
         if (auto yielded = AsVarLike(value)) {
           NoteVar(yielded);
           Union(return_var.get(), yielded.get());
@@ -625,17 +581,8 @@ class ChainCollector {
       }
     }
 
-    for (auto* arm : {&then_yields, &else_yields}) {
-      for (const auto& yield : *arm) {
-        if (!matched) {
-          for (const auto& value : yield->value_) RecordOtherUses(value);
-        }
-        handled_yields_.insert(yield.get());
-      }
-    }
-
-    Walk(FlattenToStmts(if_stmt->then_body_));
-    if (if_stmt->else_body_.has_value()) Walk(FlattenToStmts(*if_stmt->else_body_));
+    Walk(if_stmt->then_body_->stmts_->stmts_);
+    if (if_stmt->HasElse()) Walk(if_stmt->else_body_->stmts_->stmts_);
   }
 
   std::unordered_map<const Var*, const Var*> parent_;
@@ -645,7 +592,6 @@ class ChainCollector {
   std::unordered_map<const Var*, std::vector<UseRecord>> uses_;
   std::unordered_set<const Var*> poisoned_;
   std::unordered_set<const Var*> declared_return_vars_;
-  std::unordered_set<const YieldStmt*> handled_yields_;
   std::vector<AccSeed> seeds_;
 };
 

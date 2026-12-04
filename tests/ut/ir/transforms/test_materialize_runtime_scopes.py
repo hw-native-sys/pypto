@@ -51,6 +51,8 @@ def _count_runtime_scopes(func) -> int:
         if stmt is None:
             return 0
         count = 1 if isinstance(stmt, ir.RuntimeScopeStmt) else 0
+        if isinstance(stmt, ir.ControlFlowBody):
+            return walk(stmt.stmts)
         if isinstance(stmt, ir.SeqStmts):
             count += sum(walk(s) for s in stmt.stmts)
         elif isinstance(stmt, (ir.RuntimeScopeStmt, ir.ForStmt, ir.WhileStmt)):

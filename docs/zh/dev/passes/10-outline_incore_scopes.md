@@ -441,7 +441,7 @@ passes.def("outline_incore_scopes", &pass::OutlineIncoreScopes, "Outline InCore 
 
 - 单赋值确保清晰的输入/输出分析
 - 无变量遮蔽简化了作用域分析
-- 控制流中的 YieldStmt 被正确处理
+- 控制流中的 ControlFlowBody::yield_values_ 被正确处理
 
 如果 IR 不是 SSA 形式，**请先运行 ConvertToSSA**。
 

@@ -193,7 +193,7 @@ Codegen **refuses** a region it cannot describe rather than degrading it, becaus
 | `F` in `[2, 16]` | ptoas' `multi_tile_buf` slot-count bounds |
 | Memory space is Vec, Mat or Acc | The spaces ptoas accepts for a slot |
 | Static valid shape | A region declares one static extent for all its slots |
-| Not carried into a phi | A tile that is yielded, or used as a nested loop's `init_values`, makes that phi share its MemRef. Both reach the phi the same way — one through a `YieldStmt`, the other through `IterArg::initValue_`. Checked through **alias roots**: `InitMemRef` shares one MemRef across a bare `a = b` tile copy and across a view / in-place result, so yielding an alias carries the original's slot just as yielding it directly would |
+| Not carried into a phi | A tile that is yielded, or used as a nested loop's `init_values`, makes that phi share its MemRef. Both reach the phi the same way — one through a `ControlFlowBody::yield_values_`, the other through `IterArg::initValue_`. Checked through **alias roots**: `InitMemRef` shares one MemRef across a bare `a = b` tile copy and across a view / in-place result, so yielding an alias carries the original's slot just as yielding it directly would |
 | Not consumed by a view / in-place op | Such a result *is* its source's buffer, so it would land on the same allocation with a different `tile_buf` type |
 | Constant `step > 0`, constant `start >= 0`; for `step > 1`, a constant `stop <= INT64_MAX - (step - 1)` | See below |
 | No enclosing pipeline loop was declined | See below |

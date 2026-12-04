@@ -596,13 +596,13 @@ class _StmtKindCollector(ir.IRVisitor):
 
     def visit_for_stmt(self, op: ir.ForStmt) -> None:
         self.for_count += 1
-        self._walk_stmt(op.body)
+        self._walk_stmt(op.body.stmts)
 
     def visit_if_stmt(self, op: ir.IfStmt) -> None:
         self.if_count += 1
-        self._walk_stmt(op.then_body)
-        if op.else_body is not None:
-            self._walk_stmt(op.else_body)
+        self._walk_stmt(op.then_body.stmts)
+        if op.has_else():
+            self._walk_stmt(op.else_body.stmts)
 
     def _walk_stmt(self, stmt: ir.Stmt) -> None:
         # The nanobind trampoline's base implementation does not redispatch
@@ -728,12 +728,12 @@ class _StmtProbe(ir.IRVisitor):
 
     def visit_for_stmt(self, op: ir.ForStmt) -> None:
         self.for_stops.append(op.stop)
-        self._walk_stmt(op.body)
+        self._walk_stmt(op.body.stmts)
 
     def visit_if_stmt(self, op: ir.IfStmt) -> None:
-        self._walk_stmt(op.then_body)
-        if op.else_body is not None:
-            self._walk_stmt(op.else_body)
+        self._walk_stmt(op.then_body.stmts)
+        if op.has_else():
+            self._walk_stmt(op.else_body.stmts)
 
     def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
         self.assign_values.append(op.value)
@@ -867,14 +867,14 @@ class _GuardProbe(ir.IRVisitor):
 
     def visit_for_stmt(self, op: ir.ForStmt) -> None:
         self._loops.append(op)
-        self._walk_stmt(op.body)
+        self._walk_stmt(op.body.stmts)
         self._loops.pop()
 
     def visit_if_stmt(self, op: ir.IfStmt) -> None:
         self._guards.append(op.condition)
-        self._walk_stmt(op.then_body)
-        if op.else_body is not None:
-            self._walk_stmt(op.else_body)
+        self._walk_stmt(op.then_body.stmts)
+        if op.has_else():
+            self._walk_stmt(op.else_body.stmts)
         self._guards.pop()
 
     def visit_assign_stmt(self, op: ir.AssignStmt) -> None:
@@ -1569,11 +1569,11 @@ def test_allreduce_mesh_chunks_non_aligned_and_larger_than_ub(size):
                 collect_loops(child)
         elif isinstance(stmt, ir.ForStmt):
             loops.append(stmt)
-            collect_loops(stmt.body)
+            collect_loops(stmt.body.stmts)
         elif isinstance(stmt, ir.IfStmt):
-            collect_loops(stmt.then_body)
-            if stmt.else_body is not None:
-                collect_loops(stmt.else_body)
+            collect_loops(stmt.then_body.stmts)
+            if stmt.has_else():
+                collect_loops(stmt.else_body.stmts)
 
     func = After.get_function("reduce_step")
     assert func is not None
@@ -2691,11 +2691,11 @@ def test_ring_allreduce_accepts_arbitrary_lengths(size, n_ranks):
                 collect_loops(child)
         elif isinstance(stmt, ir.ForStmt):
             loops.append(stmt)
-            collect_loops(stmt.body)
+            collect_loops(stmt.body.stmts)
         elif isinstance(stmt, ir.IfStmt):
-            collect_loops(stmt.then_body)
-            if stmt.else_body is not None:
-                collect_loops(stmt.else_body)
+            collect_loops(stmt.then_body.stmts)
+            if stmt.has_else():
+                collect_loops(stmt.else_body.stmts)
 
     func = After.get_function("reduce_step")
     assert func is not None

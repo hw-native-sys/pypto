@@ -37,9 +37,9 @@ def _lanes(program):
     assert isinstance(function.body, ir.SeqStmts)
     branch = function.body.stmts[-1]
     assert isinstance(branch, ir.IfStmt)
-    assert isinstance(branch.then_body, ir.SeqStmts)
-    assert isinstance(branch.else_body, ir.SeqStmts)
-    return branch.then_body, branch.else_body
+    assert isinstance(branch.then_body.stmts, ir.SeqStmts)
+    assert isinstance(branch.else_body.stmts, ir.SeqStmts)
+    return branch.then_body.stmts, branch.else_body.stmts
 
 
 def _assert_empty_tile(type_):
@@ -205,10 +205,8 @@ class Before:
     merged = branch.return_vars[0]
     _assert_empty_tile(merged.type)
     for body in [branch.then_body, branch.else_body]:
-        assert isinstance(body, ir.SeqStmts)
-        yielded = body.stmts[-1]
-        assert isinstance(yielded, ir.YieldStmt)
-        ir.assert_structural_equal(merged.type, yielded.value[0].type)
+        yielded = body
+        ir.assert_structural_equal(merged.type, yielded.yield_values[0].type)
     result = next(
         stmt
         for stmt in replay.stmts
@@ -243,7 +241,7 @@ def test_replay_if_preserves_join_metadata_with_different_branch_memrefs():
     original = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.IfStmt))
     # Branch-local storage is not part of the join type. Model an explicit
     # producer allocation below the DSL parser; type verification stays enabled.
-    assert isinstance(original.then_body, ir.SeqStmts)
+    assert isinstance(original.then_body.stmts, ir.SeqStmts)
     producer = original.then_body.stmts[0]
     assert isinstance(producer, ir.AssignStmt) and isinstance(producer.value, ir.Call)
     allocated_type = ir.TileType(
@@ -251,13 +249,14 @@ def test_replay_if_preserves_join_metadata_with_different_branch_memrefs():
     )
     allocated = ir.Var(producer.var.name_hint, allocated_type, producer.span)
     call = producer.value
-    then_body = ir.SeqStmts(
+    then_body = ir.ControlFlowBody(
         [
             ir.AssignStmt(
                 allocated, ir.Call(call.op, call.args, call.kwargs, allocated_type, call.span), producer.span
-            ),
-            ir.YieldStmt([allocated], original.span),
+            )
         ],
+        [allocated],
+        original.span,
         original.span,
     )
     branch = ir.IfStmt(original.condition, then_body, original.else_body, original.return_vars, original.span)
@@ -282,13 +281,12 @@ def test_replay_if_preserves_join_metadata_with_different_branch_memrefs():
     assert isinstance(merged.type, ir.TileType)
     assert isinstance(original.return_vars[0].type, ir.TileType)
     assert merged.type.memref is original.return_vars[0].type.memref
-    assert isinstance(branch.then_body, ir.SeqStmts)
-    assert isinstance(branch.else_body, ir.SeqStmts)
-    then_yield = branch.then_body.stmts[-1]
-    else_yield = branch.else_body.stmts[-1]
-    assert isinstance(then_yield, ir.YieldStmt) and isinstance(else_yield, ir.YieldStmt)
-    then_type = then_yield.value[0].type
-    else_type = else_yield.value[0].type
+    assert isinstance(branch.then_body.stmts, ir.SeqStmts)
+    assert isinstance(branch.else_body.stmts, ir.SeqStmts)
+    then_yield = branch.then_body
+    else_yield = branch.else_body
+    then_type = then_yield.yield_values[0].type
+    else_type = else_yield.yield_values[0].type
     assert isinstance(then_type, ir.TileType) and isinstance(else_type, ir.TileType)
     assert then_type.memref is not else_type.memref
 
@@ -318,7 +316,7 @@ class Before:
     function = before.get_function("main_aiv")
     assert function is not None and isinstance(function.body, ir.SeqStmts)
     original = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.IfStmt))
-    assert isinstance(original.else_body, ir.SeqStmts)
+    assert isinstance(original.else_body.stmts, ir.SeqStmts)
     store = original.else_body.stmts[0]
     assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
     # Explicit store results retain the common join type, while the destination
@@ -333,13 +331,19 @@ class Before:
     else_body = ir.SeqStmts(
         [
             ir.AssignStmt(store.var, ir.Call(call.op, args, call.kwargs, call.type, call.span), store.span),
-            *original.else_body.stmts[1:],
+            *original.else_body.stmts.stmts[1:],
         ],
         original.span,
     )
-    branch = ir.IfStmt(original.condition, original.then_body, else_body, original.return_vars, original.span)
+    branch = ir.IfStmt(
+        original.condition,
+        original.then_body,
+        original.else_body.with_stmts(else_body),
+        original.return_vars,
+        original.span,
+    )
     if same_destination:
-        assert isinstance(original.then_body, ir.SeqStmts)
+        assert isinstance(original.then_body.stmts, ir.SeqStmts)
         then_store = original.then_body.stmts[0]
         assert isinstance(then_store, ir.AssignStmt) and isinstance(then_store.value, ir.Call)
         then_call = then_store.value
@@ -352,27 +356,24 @@ class Before:
                     ir.Call(then_call.op, then_args, then_call.kwargs, then_call.type, then_call.span),
                     then_store.span,
                 ),
-                *original.then_body.stmts[1:],
+                *original.then_body.stmts.stmts[1:],
             ],
             original.span,
         )
-        branch = ir.IfStmt(original.condition, then_body, else_body, original.return_vars, original.span)
+        branch = ir.IfStmt(
+            original.condition,
+            original.then_body.with_stmts(then_body),
+            original.else_body.with_stmts(else_body),
+            original.return_vars,
+            original.span,
+        )
     if scope_kind != "plain":
         marker_call = _ir_core.create_op_call("tile.get_block_idx", [], {}, original.span)
         marker_result = ir.Var("marker_join", marker_call.type, original.span)
 
         def wrap_scope(replay_body):
-            assert isinstance(replay_body, ir.SeqStmts)
-            yielded = replay_body.stmts[-1]
-            assert isinstance(yielded, ir.YieldStmt)
             marker = ir.Var("branch_marker", marker_call.type, original.span)
-            tail: ir.Stmt = ir.SeqStmts(
-                [
-                    ir.AssignStmt(marker, marker_call, original.span),
-                    ir.YieldStmt([*yielded.value, marker], yielded.span),
-                ],
-                original.span,
-            )
+            tail: ir.Stmt = ir.AssignStmt(marker, marker_call, original.span)
             if scope_kind in ("split", "nested"):
                 tail = ir.SplitAivScopeStmt(
                     pl.SplitMode.NONE, name_hint="normalization_scope", body=tail, span=original.span
@@ -381,7 +382,7 @@ class Before:
                 tail = ir.RuntimeScopeStmt(
                     manual=True, name_hint="normalization_scope", body=tail, span=original.span
                 )
-            return ir.SeqStmts([*replay_body.stmts[:-1], tail], original.span)
+            return replay_body.append_stmt(tail).with_yield_values([*replay_body.yield_values, marker])
 
         branch = ir.IfStmt(
             original.condition,
@@ -417,10 +418,9 @@ class Before:
     branch = next(stmt for stmt in replay.stmts if isinstance(stmt, ir.IfStmt))
 
     def terminal_body(replay_body):
-        assert isinstance(replay_body, ir.SeqStmts)
         if scope_kind == "plain":
-            return replay_body
-        scope = replay_body.stmts[-1]
+            return replay_body.stmts
+        scope = next(s for s in replay_body.stmts.stmts if isinstance(s, ir.ScopeStmt))
         if scope_kind in ("runtime", "nested"):
             assert isinstance(scope, ir.RuntimeScopeStmt)
             assert scope.manual and scope.name_hint == "normalization_scope"
@@ -430,13 +430,11 @@ class Before:
             assert scope.split == pl.SplitMode.NONE and scope.count == 2
             assert scope.name_hint == "normalization_scope"
             scope = scope.body
-        assert isinstance(scope, ir.SeqStmts)
-        marker = scope.stmts[0]
-        yielded = scope.stmts[-1]
+        marker = ir.flatten_to_stmts(scope)[0]
         assert isinstance(marker, ir.AssignStmt) and isinstance(marker.value, ir.Call)
         assert marker.value.op.name == _ir_core.get_op("tile.get_block_idx").name
-        assert isinstance(yielded, ir.YieldStmt) and yielded.value[1] is marker.var
-        return scope
+        assert replay_body.yield_values[1] is marker.var
+        return ir.SeqStmts(ir.flatten_to_stmts(scope), scope.span)
 
     then_body = terminal_body(branch.then_body)
     else_body = terminal_body(branch.else_body)
@@ -452,15 +450,14 @@ class Before:
             )
         return
     ir.assert_structural_equal(branch.return_vars[0].type, original.return_vars[0].type)
-    view = else_body.stmts[-2]
+    view = else_body.stmts[-1]
     assert isinstance(view, ir.AssignStmt) and isinstance(view.value, ir.Call)
     assert view.value.op.name == _ir_core.get_op("tensor.view").name
     replay_function = program.get_function("main_aiv")
     assert replay_function is not None
     assert view.value.args[0] is replay_function.params[3]
-    yielded = else_body.stmts[-1]
-    assert isinstance(yielded, ir.YieldStmt)
-    assert yielded.value[0] is view.var
+    yielded = branch.else_body
+    assert yielded.yield_values[0] is view.var
 
 
 @pytest.mark.parametrize("kind", ["tile", "tensor"])
@@ -503,18 +500,19 @@ class Before:
         )
 
         def rebuild_tile(body):
-            assert isinstance(body, ir.SeqStmts)
+            assert isinstance(body, ir.ControlFlowBody)
             producer = body.stmts[0]
             assert isinstance(producer, ir.AssignStmt) and isinstance(producer.value, ir.Call)
             value = ir.Var(producer.var.name_hint, join_type, producer.span)
             call = producer.value
-            return ir.SeqStmts(
+            return ir.ControlFlowBody(
                 [
                     ir.AssignStmt(
                         value, ir.Call(call.op, call.args, call.kwargs, join_type, call.span), producer.span
-                    ),
-                    ir.YieldStmt([value], original.span),
+                    )
                 ],
+                [value],
+                original.span,
                 original.span,
             )
 
@@ -525,19 +523,16 @@ class Before:
         params[3] = (destination, function.param_directions[3])
 
         def rebuild_store(body, destination):
-            assert isinstance(body, ir.SeqStmts)
+            assert isinstance(body, ir.ControlFlowBody)
             store = body.stmts[0]
             assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
             value = ir.Var(store.var.name_hint, join_type, store.span)
             call = store.value
             args = [*call.args[:2], destination]
-            return ir.SeqStmts(
-                [
-                    ir.AssignStmt(
-                        value, ir.Call(call.op, args, call.kwargs, join_type, call.span), store.span
-                    ),
-                    ir.YieldStmt([value], original.span),
-                ],
+            return ir.ControlFlowBody(
+                [ir.AssignStmt(value, ir.Call(call.op, args, call.kwargs, join_type, call.span), store.span)],
+                [value],
+                original.span,
                 original.span,
             )
 

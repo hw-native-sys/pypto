@@ -120,16 +120,16 @@ class Operands : public var_collectors::VarDefUseCollector {
     --conditional_depth_;
   }
   void VisitStmt_(const IfStmtPtr& stmt) override {
-    auto lhs = transform_utils::GetLastYieldStmt(stmt->then_body_);
-    auto rhs = stmt->else_body_ ? transform_utils::GetLastYieldStmt(*stmt->else_body_) : nullptr;
+    auto lhs = stmt->then_body_;
+    auto rhs = stmt->else_body_;
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       const auto& result = stmt->return_vars_[i];
       objects.emplace(result.get(), result);
       if (!As<TileType>(result->GetType())) continue;
-      CHECK_SPAN(lhs && rhs && i < lhs->value_.size() && i < rhs->value_.size(), stmt->span_)
+      CHECK_SPAN(lhs && rhs && i < lhs->yield_values_.size() && i < rhs->yield_values_.size(), stmt->span_)
           << "Register Tile branch results require yields from both arms";
-      auto left = AsVarLike(lhs->value_[i]);
-      auto right = AsVarLike(rhs->value_[i]);
+      auto left = AsVarLike(lhs->yield_values_[i]);
+      auto right = AsVarLike(rhs->yield_values_[i]);
       CHECK_SPAN(left && right, stmt->span_) << "Register Tile branch yields must be named views";
       aliases[result.get()] = left;
       branch_sources.emplace_back(left, right);
@@ -143,8 +143,8 @@ class Operands : public var_collectors::VarDefUseCollector {
   const std::set<const Var*>* available_;
   size_t conditional_depth_ = 0;
   void LoopAliases(const std::vector<IterArgPtr>& args, const std::vector<VarPtr>& results,
-                   const StmtPtr& body) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+                   const ControlFlowBodyPtr& body) {
+    const auto& yield = body;
     for (size_t i = 0; i < args.size(); ++i) {
       objects.emplace(args[i].get(), args[i]);
       if (As<TileType>(args[i]->GetType())) {
@@ -152,9 +152,9 @@ class Operands : public var_collectors::VarDefUseCollector {
         CHECK_SPAN(seed, args[i]->span_) << "Register Tile loop seed must be an external view";
         aliases[args[i].get()] = seed;
         if (i < results.size()) aliases[results[i].get()] = args[i];
-        CHECK_SPAN(yield && i < yield->value_.size(), args[i]->span_)
+        CHECK_SPAN(yield && i < yield->yield_values_.size(), args[i]->span_)
             << "Register Tile loop carries require explicit yields";
-        auto next = AsVarLike(yield->value_[i]);
+        auto next = AsVarLike(yield->yield_values_[i]);
         CHECK_SPAN(next, args[i]->span_) << "Register Tile loop yields must be named views";
         branch_sources.emplace_back(seed, next);
       }

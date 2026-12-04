@@ -454,7 +454,7 @@ class TestTypeResolver:
     def test_tileview_field_rejects_pl_yield_pre_flight(self):
         """``pl.yield_()`` is rejected before the delegated parser is even called.
 
-        ``parse_yield_call`` emits an ``ir.YieldStmt`` to the builder as a side
+        ``parse_yield_call`` records the control-flow body's yield values as a side
         effect of expression parsing. Type-annotation parsing must stay pure,
         so the AST shape is checked up front and rejected before delegation.
         """

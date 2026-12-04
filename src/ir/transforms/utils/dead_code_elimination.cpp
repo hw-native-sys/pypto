@@ -127,14 +127,14 @@ void CollectAllAssignStmts(const std::vector<StmtPtr>& stmts,
       assigns.push_back(assign);
     }
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(for_stmt->body_), assigns);
+      CollectAllAssignStmts(for_stmt->body_->stmts_->stmts_, assigns);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(if_stmt->then_body_), assigns);
-      if (if_stmt->else_body_.has_value()) {
-        CollectAllAssignStmts(FlattenBody(if_stmt->else_body_.value()), assigns);
+      CollectAllAssignStmts(if_stmt->then_body_->stmts_->stmts_, assigns);
+      if (if_stmt->HasElse()) {
+        CollectAllAssignStmts(if_stmt->else_body_->stmts_->stmts_, assigns);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectAllAssignStmts(FlattenBody(while_stmt->body_), assigns);
+      CollectAllAssignStmts(while_stmt->body_->stmts_->stmts_, assigns);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       CollectAllAssignStmts(FlattenBody(scope_stmt->body_), assigns);
     }
@@ -226,13 +226,15 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
 
   for (const auto& stmt : stmts) {
     // Live-root: non-candidate leaf statements contribute their refs. For
-    // AssignStmt/EvalStmt/ReturnStmt/YieldStmt we use the full subtree
+    // AssignStmt/EvalStmt/ReturnStmt we use the full subtree
     // collector because they have no nested bodies — it is equivalent to
     // walking their direct Expr fields.
     bool is_leaf = As<SimtLaunchStmt>(stmt) || std::dynamic_pointer_cast<const AssignStmt>(stmt) ||
                    std::dynamic_pointer_cast<const EvalStmt>(stmt) ||
-                   std::dynamic_pointer_cast<const ReturnStmt>(stmt) ||
-                   std::dynamic_pointer_cast<const YieldStmt>(stmt);
+                   std::dynamic_pointer_cast<const ReturnStmt>(stmt);
+    transform_utils::ForEachControlFlowBody(stmt, [&](const ControlFlowBodyPtr& body) {
+      for (const auto& value : body->yield_values_) collect_expr_refs(value);
+    });
     if (is_leaf && !is_removable(stmt)) {
       DceVarDefUseCollector collector;
       collector.VisitStmt(stmt);
@@ -248,17 +250,17 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
       collect_expr_refs(for_stmt->stop_);
       collect_expr_refs(for_stmt->step_);
       collect_iter_arg_refs(for_stmt);
-      FindLiveRootsRecursiveImpl(FlattenBody(for_stmt->body_), is_removable, live);
+      FindLiveRootsRecursiveImpl(for_stmt->body_->stmts_->stmts_, is_removable, live);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       collect_expr_refs(if_stmt->condition_);
-      FindLiveRootsRecursiveImpl(FlattenBody(if_stmt->then_body_), is_removable, live);
-      if (if_stmt->else_body_.has_value()) {
-        FindLiveRootsRecursiveImpl(FlattenBody(if_stmt->else_body_.value()), is_removable, live);
+      FindLiveRootsRecursiveImpl(if_stmt->then_body_->stmts_->stmts_, is_removable, live);
+      if (if_stmt->HasElse()) {
+        FindLiveRootsRecursiveImpl(if_stmt->else_body_->stmts_->stmts_, is_removable, live);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
       collect_expr_refs(while_stmt->condition_);
       collect_iter_arg_refs(while_stmt);
-      FindLiveRootsRecursiveImpl(FlattenBody(while_stmt->body_), is_removable, live);
+      FindLiveRootsRecursiveImpl(while_stmt->body_->stmts_->stmts_, is_removable, live);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       // ScopeStmt's own attrs_ can reference Vars defined in the enclosing
       // scope:
@@ -311,44 +313,44 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
       if (is_removable(stmt) && !live.count(assign->var_.get())) continue;
       result.push_back(stmt);
     } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto original = FlattenBody(for_stmt->body_);
+      auto original = for_stmt->body_->stmts_->stmts_;
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
       if (SameFlattenedBody(filtered, original)) {
         result.push_back(stmt);
         continue;
       }
       auto new_for = MutableCopy(for_stmt);
-      new_for->body_ = MakeBody(filtered, for_stmt->span_);
+      new_for->body_ = for_stmt->body_->WithStmts(filtered);
       result.push_back(new_for);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto then_orig = FlattenBody(if_stmt->then_body_);
+      auto then_orig = if_stmt->then_body_->stmts_->stmts_;
       auto filtered_then = FilterDeadCodeImpl(then_orig, is_removable, live);
       bool then_unchanged = SameFlattenedBody(filtered_then, then_orig);
       bool else_unchanged = true;
-      std::optional<StmtPtr> filtered_else;
-      if (if_stmt->else_body_.has_value()) {
-        auto else_orig = FlattenBody(if_stmt->else_body_.value());
+      auto filtered_else = if_stmt->else_body_;
+      if (if_stmt->HasElse()) {
+        auto else_orig = if_stmt->else_body_->stmts_->stmts_;
         auto fe = FilterDeadCodeImpl(else_orig, is_removable, live);
         else_unchanged = SameFlattenedBody(fe, else_orig);
-        filtered_else = MakeBody(fe, if_stmt->span_);
+        filtered_else = if_stmt->else_body_->WithStmts(fe);
       }
       if (then_unchanged && else_unchanged) {
         result.push_back(stmt);
         continue;
       }
       auto new_if = MutableCopy(if_stmt);
-      new_if->then_body_ = MakeBody(filtered_then, if_stmt->span_);
+      new_if->then_body_ = if_stmt->then_body_->WithStmts(filtered_then);
       new_if->else_body_ = filtered_else;
       result.push_back(new_if);
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto original = FlattenBody(while_stmt->body_);
+      auto original = while_stmt->body_->stmts_->stmts_;
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
       if (SameFlattenedBody(filtered, original)) {
         result.push_back(stmt);
         continue;
       }
       auto new_while = MutableCopy(while_stmt);
-      new_while->body_ = MakeBody(filtered, while_stmt->span_);
+      new_while->body_ = while_stmt->body_->WithStmts(filtered);
       result.push_back(new_while);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto original = FlattenBody(scope_stmt->body_);
@@ -431,20 +433,20 @@ void MarkBinderTypeRefsLive(const std::vector<StmtPtr>& stmts, std::unordered_se
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
       mark_all(for_stmt->iter_args_);
       mark_all(for_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(for_stmt->body_), live);
+      MarkBinderTypeRefsLive(for_stmt->body_->stmts_->stmts_, live);
       continue;
     }
     if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
       mark_all(while_stmt->iter_args_);
       mark_all(while_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(while_stmt->body_), live);
+      MarkBinderTypeRefsLive(while_stmt->body_->stmts_->stmts_, live);
       continue;
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       mark_all(if_stmt->return_vars_);
-      MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(if_stmt->then_body_), live);
-      if (if_stmt->else_body_.has_value()) {
-        MarkBinderTypeRefsLive(transform_utils::FlattenToStmts(*if_stmt->else_body_), live);
+      MarkBinderTypeRefsLive(if_stmt->then_body_->stmts_->stmts_, live);
+      if (if_stmt->HasElse()) {
+        MarkBinderTypeRefsLive(if_stmt->else_body_->stmts_->stmts_, live);
       }
       continue;
     }
@@ -534,44 +536,7 @@ bool IsRemovableScalarAssign(const StmtPtr& stmt) {
 // return_vars, and ForStmt / WhileStmt loop-carried slots.
 // ============================================================================
 
-/// Filter a branch's trailing YieldStmt in place, keeping only `kept_indices`.
-/// When `kept_indices` is empty, the trailing YieldStmt is removed entirely.
-/// Only touches the enclosing control flow's yield; scope contents and their
-/// metadata stay in place even when every slot disappears.
-void FilterTrailingYieldSlots(std::vector<StmtPtr>& branch, const std::vector<size_t>& kept_indices) {
-  if (branch.empty()) return;
-  auto tail = transform_utils::RewriteLastYieldStmt(branch.back(), [&](const YieldStmtPtr& yield) -> StmtPtr {
-    if (kept_indices.empty()) return nullptr;
-    auto result = MutableCopy(yield);
-    result->value_.clear();
-    result->value_.reserve(kept_indices.size());
-    for (size_t idx : kept_indices) {
-      INTERNAL_CHECK_SPAN(idx < yield->value_.size(), yield->span_)
-          << "Internal error: yield index " << idx << " out of range " << yield->value_.size();
-      result->value_.push_back(yield->value_[idx]);
-    }
-    return result;
-  });
-  if (tail) {
-    branch.back() = std::move(tail);
-  } else {
-    branch.pop_back();
-  }
-}
-
-/// Resolve the trailing spine once per body, rather than once for every slot.
-/// Pre-SSA loops can have implicit carries without a yield; callers retain
-/// those slots until ConvertToSSA supplies their terminator.
-YieldStmtPtr GetYieldForSlots(const std::vector<StmtPtr>& body, size_t slots, const Span& span) {
-  auto yield = body.empty() ? nullptr : transform_utils::GetLastYieldStmt(body.back());
-  if (yield && slots != 0) {
-    INTERNAL_CHECK_SPAN(yield->value_.size() == slots, span)
-        << "Internal error: control-flow yield must match its " << slots << " result slots";
-  }
-  return yield;
-}
-
-/// True when the trailing `YieldStmt` of @p body feeds slot @p slot with an
+/// True when the yield operand list of @p body feeds slot @p slot with an
 /// expression containing a `Call` / `Submit`.
 ///
 /// Dropping a slot deletes that expression, and until `FlattenCallExpr` runs a
@@ -579,9 +544,9 @@ YieldStmtPtr GetYieldForSlots(const std::vector<StmtPtr>& body, size_t slots, co
 /// The IR has no purity annotations, so an effect there keeps the slot alive,
 /// matching how `IsRemovableScalarAssign` refuses to drop a call-backed
 /// assignment.
-bool YieldSlotHasCallLike(const YieldStmtPtr& yield, size_t slot) {
-  if (!yield || slot >= yield->value_.size()) return false;
-  return ExprContainsCallLike(yield->value_[slot]);
+bool YieldSlotHasCallLike(const ControlFlowBodyPtr& yield, size_t slot) {
+  if (!yield || slot >= yield->yield_values_.size()) return false;
+  return ExprContainsCallLike(yield->yield_values_[slot]);
 }
 
 /// MutableCopy + replace body, dispatching on concrete ScopeStmt subtype.
@@ -639,7 +604,7 @@ StmtPtr RebuildScopeWithBody(const std::shared_ptr<const ScopeStmt>& scope_stmt,
 /// Walk `stmts` and drop every yielded slot whose consuming Var* is not in
 /// `live_uses`: an IfStmt's `return_vars_[i]`, or a loop's carried slot (both
 /// `iter_args_[i]` and `return_vars_[i]` unused), plus the matching slot from
-/// the trailing YieldStmt that feeds it. Recurses into nested branches, scope
+/// the yield operand that feeds it. Recurses into nested branches, scope
 /// bodies, and loop bodies. Sets `*changed` when any node was rewritten (used
 /// by the fixed-point loop in EliminateDeadYieldSlots).
 std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts,
@@ -672,7 +637,7 @@ bool IsTaskIdCarrier(const TypePtr& type) {
 template <typename LoopT>
 StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
                               const std::unordered_set<const Var*>& live_uses, bool* changed) {
-  auto original = FlattenBody(loop->body_);
+  auto original = loop->body_->stmts_->stmts_;
   auto rewritten = RewriteDeadYieldSlotsOnce(original, live_uses, changed);
 
   INTERNAL_CHECK_SPAN(loop->iter_args_.size() == loop->return_vars_.size(), loop->span_)
@@ -685,7 +650,7 @@ StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
   kept_indices.reserve(loop->iter_args_.size());
   new_iter_args.reserve(loop->iter_args_.size());
   new_return_vars.reserve(loop->return_vars_.size());
-  auto yield = GetYieldForSlots(rewritten, loop->return_vars_.size(), loop->span_);
+  auto yield = loop->body_;
   for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
     if (!yield || live_uses.count(loop->iter_args_[i].get()) ||
         live_uses.count(loop->return_vars_[i].get()) || IsTaskIdCarrier(loop->iter_args_[i]->GetType()) ||
@@ -700,12 +665,12 @@ StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
   if (!dropped_any && SameFlattenedBody(rewritten, original)) return loop;
 
   if (dropped_any) {
-    FilterTrailingYieldSlots(rewritten, kept_indices);
     *changed = true;
   }
   auto new_loop = MutableCopy(loop);
-  new_loop->body_ = MakeBody(rewritten, loop->span_);
+  new_loop->body_ = loop->body_->WithStmts(std::move(rewritten));
   if (dropped_any) {
+    new_loop->body_ = transform_utils::SelectYieldSlots(new_loop->body_, kept_indices);
     new_loop->iter_args_ = std::move(new_iter_args);
     new_loop->return_vars_ = std::move(new_return_vars);
   }
@@ -722,15 +687,15 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
       // Recurse into branches first so a dead inner phi observed in this same
       // pass also gets cleared. The outer fixed-point still iterates until
       // convergence; the inner recursion just shortens the iteration count.
-      auto then_stmts = FlattenBody(if_stmt->then_body_);
+      auto then_stmts = if_stmt->then_body_->stmts_->stmts_;
       auto new_then = RewriteDeadYieldSlotsOnce(then_stmts, live_uses, changed);
       std::optional<std::vector<StmtPtr>> else_stmts;
       std::optional<std::vector<StmtPtr>> new_else;
       // Both optionals are engaged together, so compare them here: a branch with
       // no else body is trivially unchanged.
       bool else_unchanged = true;
-      if (if_stmt->else_body_.has_value()) {
-        else_stmts = FlattenBody(if_stmt->else_body_.value());
+      if (if_stmt->HasElse()) {
+        else_stmts = if_stmt->else_body_->stmts_->stmts_;
         new_else = RewriteDeadYieldSlotsOnce(*else_stmts, live_uses, changed);
         else_unchanged = SameFlattenedBody(*new_else, *else_stmts);
       }
@@ -740,10 +705,8 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
       std::vector<VarPtr> new_return_vars;
       kept_indices.reserve(if_stmt->return_vars_.size());
       new_return_vars.reserve(if_stmt->return_vars_.size());
-      auto then_yield = GetYieldForSlots(new_then, if_stmt->return_vars_.size(), if_stmt->span_);
-      auto else_yield = new_else.has_value()
-                            ? GetYieldForSlots(*new_else, if_stmt->return_vars_.size(), if_stmt->span_)
-                            : nullptr;
+      auto then_yield = if_stmt->then_body_;
+      auto else_yield = if_stmt->else_body_;
       for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
         const bool branch_effect = YieldSlotHasCallLike(then_yield, i) || YieldSlotHasCallLike(else_yield, i);
         if (!then_yield || !else_yield || live_uses.count(if_stmt->return_vars_[i].get()) || branch_effect) {
@@ -760,23 +723,13 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
         continue;
       }
 
-      if (dropped_any) {
-        FilterTrailingYieldSlots(new_then, kept_indices);
-        if (new_else.has_value()) FilterTrailingYieldSlots(*new_else, kept_indices);
-        // Removing every synthetic phi yield can leave an engaged but empty
-        // else, which prints as `else: pass` but reparses as no else. Reset the
-        // optional here; non-empty branches and surviving phis stay intact.
-        if (new_else.has_value() && new_else->empty() && new_return_vars.empty()) {
-          new_else.reset();
-        }
-        *changed = true;
-      }
-
       auto new_if = MutableCopy(if_stmt);
-      new_if->then_body_ = MakeBody(new_then, if_stmt->span_);
-      new_if->else_body_ =
-          new_else.has_value() ? std::optional<StmtPtr>(MakeBody(*new_else, if_stmt->span_)) : std::nullopt;
+      new_if->then_body_ = if_stmt->then_body_->WithStmts(std::move(new_then));
+      if (new_else) new_if->else_body_ = if_stmt->else_body_->WithStmts(std::move(*new_else));
       if (dropped_any) {
+        *changed = true;
+        new_if->then_body_ = transform_utils::SelectYieldSlots(new_if->then_body_, kept_indices);
+        new_if->else_body_ = transform_utils::SelectYieldSlots(new_if->else_body_, kept_indices);
         new_if->return_vars_ = std::move(new_return_vars);
       }
       result.push_back(new_if);

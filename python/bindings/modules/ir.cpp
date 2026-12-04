@@ -416,6 +416,24 @@ std::vector<ExprPtr> NormalizeShapeSequence(const nb::sequence& shape) {
   return exprs;
 }
 
+template <typename BodyPtr>
+nb::tuple CloneForPython(const BodyPtr& body, const std::vector<std::pair<VarPtr, ExprPtr>>& var_map_pairs) {
+  std::unordered_map<const Var*, ExprPtr> seed_map;
+  for (const auto& [orig, replacement] : var_map_pairs) {
+    seed_map[orig.get()] = replacement;
+  }
+  auto result = DeepClone(body, seed_map);
+  // Convert raw-pointer-keyed map to shared_ptr-keyed map for Python
+  std::vector<std::pair<VarPtr, VarPtr>> out_pairs;
+  out_pairs.reserve(result.var_map.size());
+  for (const auto& [raw_ptr, new_var] : result.var_map) {
+    // Find the original VarPtr from the raw pointer — wrap as non-owning shared_ptr
+    // Since Python holds the original IR tree alive, the raw pointer is valid
+    out_pairs.emplace_back(std::shared_ptr<const Var>(std::shared_ptr<const Var>{}, raw_ptr), new_var);
+  }
+  return nb::make_tuple(result.cloned_body, out_pairs);
+}
+
 void BindIR(nb::module_& m) {
   nb::module_ ir = m.def_submodule("ir", "PyPTO IR (Intermediate Representation) module");
 
@@ -1808,22 +1826,56 @@ void BindIR(nb::module_& m) {
                         nb::arg("value"), nb::arg("span"), "Create an assignment statement");
   BindFields<AssignStmt>(assign_stmt_class);
 
+  // SeqStmts - const shared_ptr
+  auto seq_stmts_class =
+      nb::class_<SeqStmts, Stmt>(ir, "SeqStmts", "Sequence of statements: a sequence of statements");
+  seq_stmts_class.def(nb::init<const std::vector<StmtPtr>&, const Span&>(), nb::arg("stmts"), nb::arg("span"),
+                      "Create a sequence of statements");
+  seq_stmts_class.def(
+      "__getitem__",
+      [](const std::shared_ptr<const SeqStmts>& self, int index) -> StmtPtr {
+        int size = static_cast<int>(self->stmts_.size());
+        if (index < -size || index >= size) {
+          throw pypto::IndexError("SeqStmts index " + std::to_string(index) + " out of range [" +
+                                  std::to_string(-size) + ", " + std::to_string(size - 1) + "]");
+        }
+        if (index < 0) index += size;
+        return self->stmts_[index];
+      },
+      nb::arg("index"), "Get statement by index, supports negative indexing");
+  BindFields<SeqStmts>(seq_stmts_class);
+
+  auto body_class = nb::class_<ControlFlowBody, IRNode>(ir, "ControlFlowBody",
+                                                        "Branch or loop statements and result operands");
+  body_class
+      .def(nb::init<const SeqStmtsPtr&, std::vector<ExprPtr>, Span, Span>(), nb::arg("stmts"),
+           nb::arg("yield_values"), nb::arg("span"), nb::arg("yield_span") = Span::unknown(),
+           "Create a flat statement sequence with positional yield operands")
+      .def(nb::init<std::vector<StmtPtr>, std::vector<ExprPtr>, const Span&, Span>(), nb::arg("stmts"),
+           nb::arg("yield_values"), nb::arg("span"), nb::arg("yield_span") = Span::unknown(),
+           "Create a flat statement sequence with positional yield operands")
+      .def(nb::init<const Span&>(), nb::arg("span"), "Create an empty branch or loop body")
+      .def("is_empty", &ControlFlowBody::IsEmpty, "Whether the body has no statements or yield operands")
+      .def("append_stmt", &ControlFlowBody::AppendStmt, nb::arg("stmt"),
+           "Append a statement before the yield operands")
+      .def("prepend_stmt", &ControlFlowBody::PrependStmt, nb::arg("stmt"), "Prepend a statement to the body")
+      .def("with_stmts", nb::overload_cast<const SeqStmtsPtr&>(&ControlFlowBody::WithStmts, nb::const_),
+           nb::arg("stmts"), "Replace the statement sequence, preserving the yield operands and their span")
+      .def("with_stmts", nb::overload_cast<std::vector<StmtPtr>>(&ControlFlowBody::WithStmts, nb::const_),
+           nb::arg("stmts"), "Replace the statement sequence, preserving the yield operands and their span")
+      .def("with_yield_values", &ControlFlowBody::WithYieldValues, nb::arg("values"),
+           nb::arg("span") = nb::none(), "Replace the yield operands and optionally their source span");
+  BindFields<ControlFlowBody>(body_class);
+
   // IfStmt - const shared_ptr
   auto if_stmt_class = nb::class_<IfStmt, Stmt>(
       ir, "IfStmt", "Conditional statement: if condition then then_body else else_body");
-  if_stmt_class.def(nb::init<const ExprPtr&, const StmtPtr&, const std::optional<StmtPtr>&,
+  if_stmt_class.def(nb::init<const ExprPtr&, const ControlFlowBodyPtr&, const ControlFlowBodyPtr&,
                              const std::vector<VarPtr>&, const Span&>(),
-                    nb::arg("condition"), nb::arg("then_body"), nb::arg("else_body") = nb::none(),
-                    nb::arg("return_vars"), nb::arg("span"),
-                    "Create a conditional statement with then and else branches (else_body can be None)");
+                    nb::arg("condition"), nb::arg("then_body"), nb::arg("else_body"), nb::arg("return_vars"),
+                    nb::arg("span"), "Create a conditional statement with then and else branches");
+  if_stmt_class.def("has_else", &IfStmt::HasElse, "Whether the else branch contains statements or results");
   BindFields<IfStmt>(if_stmt_class);
-
-  // YieldStmt - const shared_ptr
-  auto yield_stmt_class = nb::class_<YieldStmt, Stmt>(ir, "YieldStmt", "Yield statement: yield value");
-  yield_stmt_class.def(nb::init<const std::vector<ExprPtr>&, const Span&>(), nb::arg("value"),
-                       nb::arg("span"), "Create a yield statement with a list of expressions");
-  yield_stmt_class.def(nb::init<const Span&>(), nb::arg("span"), "Create a yield statement without values");
-  BindFields<YieldStmt>(yield_stmt_class);
 
   // ReturnStmt - const shared_ptr
   auto return_stmt_class = nb::class_<ReturnStmt, Stmt>(ir, "ReturnStmt", "Return statement: return value");
@@ -1851,7 +1903,7 @@ void BindIR(nb::module_& m) {
   for_stmt_class.def(
       "__init__",
       [](ForStmt* self, const VarPtr& loop_var, const ExprPtr& start, const ExprPtr& stop,
-         const ExprPtr& step, const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+         const ExprPtr& step, const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
          const std::vector<VarPtr>& return_vars, const Span& span, ForKind kind,
          const nb::object& attrs_or_none, HardwareLoopPolicy hardware_loop_policy) {
         auto attrs = ConvertAttrsFromPython(attrs_or_none);
@@ -1879,7 +1931,7 @@ void BindIR(nb::module_& m) {
   // WhileStmt - const shared_ptr
   auto while_stmt_class =
       nb::class_<WhileStmt, Stmt>(ir, "WhileStmt", "While loop statement: while condition: body");
-  while_stmt_class.def(nb::init<const ExprPtr&, const std::vector<IterArgPtr>&, const StmtPtr&,
+  while_stmt_class.def(nb::init<const ExprPtr&, const std::vector<IterArgPtr>&, const ControlFlowBodyPtr&,
                                 const std::vector<VarPtr>&, const Span&>(),
                        nb::arg("condition"), nb::arg("iter_args"), nb::arg("body"), nb::arg("return_vars"),
                        nb::arg("span"), "Create a while loop statement");
@@ -2133,25 +2185,6 @@ void BindIR(nb::module_& m) {
         return kwargs_to_pydict(self->attrs_);
       },
       scope_attrs_doc);
-
-  // SeqStmts - const shared_ptr
-  auto seq_stmts_class =
-      nb::class_<SeqStmts, Stmt>(ir, "SeqStmts", "Sequence of statements: a sequence of statements");
-  seq_stmts_class.def(nb::init<const std::vector<StmtPtr>&, const Span&>(), nb::arg("stmts"), nb::arg("span"),
-                      "Create a sequence of statements");
-  seq_stmts_class.def(
-      "__getitem__",
-      [](const std::shared_ptr<const SeqStmts>& self, int index) -> StmtPtr {
-        int size = static_cast<int>(self->stmts_.size());
-        if (index < -size || index >= size) {
-          throw pypto::IndexError("SeqStmts index " + std::to_string(index) + " out of range [" +
-                                  std::to_string(-size) + ", " + std::to_string(size - 1) + "]");
-        }
-        if (index < 0) index += size;
-        return self->stmts_[index];
-      },
-      nb::arg("index"), "Get statement by index, supports negative indexing");
-  BindFields<SeqStmts>(seq_stmts_class);
 
   auto simt_scope_class = nb::class_<SimtScopeStmt, Stmt>(
       ir, "SimtScopeStmt", "Transient per-thread SIMT region with implicit captures");
@@ -2637,24 +2670,6 @@ void BindIR(nb::module_& m) {
       nb::arg("stmt"), "Collect all AssignStmt LHS variables (definition sites) from a statement tree.");
 
   ir.def(
-      "find_yield_stmt",
-      [](const StmtPtr& body) -> nb::object {
-        auto result = transform_utils::FindYieldStmt(body);
-        if (!result) return nb::none();
-        return nb::cast(result);
-      },
-      nb::arg("body"), "Find the first YieldStmt inside a statement body (searches through SeqStmts).");
-
-  ir.def(
-      "get_last_yield_stmt",
-      [](const StmtPtr& body) -> nb::object {
-        auto result = transform_utils::GetLastYieldStmt(body);
-        if (!result) return nb::none();
-        return nb::cast(result);
-      },
-      nb::arg("body"), "Find the trailing YieldStmt in a statement body (checks only the last element).");
-
-  ir.def(
       "substitute_expr",
       [](const ExprPtr& expr, const std::vector<std::pair<VarPtr, VarPtr>>& var_map_pairs) {
         std::unordered_map<const Var*, VarPtr> var_map;
@@ -2679,32 +2694,19 @@ void BindIR(nb::module_& m) {
       "Substitute variable references in a statement subtree using a list of (original_var, replacement_var) "
       "pairs.");
 
-  ir.def(
-      "deep_clone",
-      [](const StmtPtr& body, const std::vector<std::pair<VarPtr, ExprPtr>>& var_map_pairs) -> nb::tuple {
-        std::unordered_map<const Var*, ExprPtr> seed_map;
-        for (const auto& [orig, replacement] : var_map_pairs) {
-          seed_map[orig.get()] = replacement;
-        }
-        auto result = DeepClone(body, seed_map);
-        // Convert raw-pointer-keyed map to shared_ptr-keyed map for Python
-        std::vector<std::pair<VarPtr, VarPtr>> out_pairs;
-        out_pairs.reserve(result.var_map.size());
-        for (const auto& [raw_ptr, new_var] : result.var_map) {
-          // Find the original VarPtr from the raw pointer — wrap as non-owning shared_ptr
-          // Since Python holds the original IR tree alive, the raw pointer is valid
-          out_pairs.emplace_back(std::shared_ptr<const Var>(std::shared_ptr<const Var>{}, raw_ptr), new_var);
-        }
-        return nb::make_tuple(result.cloned_body, out_pairs);
-      },
-      nb::arg("body"), nb::arg("var_map") = std::vector<std::pair<VarPtr, ExprPtr>>{},
-      "Deep-clone a statement subtree, creating fresh Var objects at definition sites.\n\n"
-      "var_map seeds the substitution: each (original_var, replacement_expr) pair\n"
-      "replaces references to original_var with replacement_expr inside the clone.\n\n"
-      "Returns a tuple of (cloned_body, def_var_map) where def_var_map is a list of\n"
-      "(original_var, cloned_var) pairs for the definition sites freshly cloned by\n"
-      "the traversal. Seeded entries from var_map are NOT included — use the\n"
-      "caller's own substitution map for those.");
+  ir.def("deep_clone", &CloneForPython<StmtPtr>, nb::arg("body"),
+         nb::arg("var_map") = std::vector<std::pair<VarPtr, ExprPtr>>{},
+         "Deep-clone a statement subtree, creating fresh Var objects at definition sites.\n\n"
+         "var_map seeds the substitution: each (original_var, replacement_expr) pair\n"
+         "replaces references to original_var with replacement_expr inside the clone.\n\n"
+         "Returns a tuple of (cloned_body, def_var_map) where def_var_map is a list of\n"
+         "(original_var, cloned_var) pairs for the definition sites freshly cloned by\n"
+         "the traversal. Seeded entries from var_map are NOT included — use the\n"
+         "caller's own substitution map for those.");
+
+  ir.def("deep_clone", &CloneForPython<ControlFlowBodyPtr>, nb::arg("body"),
+         nb::arg("var_map") = std::vector<std::pair<VarPtr, ExprPtr>>{},
+         "Clone control-flow statements and yields with a shared variable map.");
 
   ir.def("returned_param_indices", &return_lineage::ReturnedParamIndices, nb::arg("func"), nb::arg("program"),
          "Trace each return to its external parameter.");

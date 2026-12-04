@@ -118,6 +118,7 @@ set(PYPTO_SOURCES
     src/ir/op_registry.cpp
     src/ir/program.cpp
     src/ir/simt_analysis.cpp
+    src/ir/control_flow_body.cpp
     src/ir/stmt.cpp
     src/ir/type.cpp
 

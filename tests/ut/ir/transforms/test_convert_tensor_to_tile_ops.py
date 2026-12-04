@@ -4774,7 +4774,7 @@ class Before:
                 carried = loop.iter_arg("carried", dma_dst)
                 final = loop.return_var("final")
                 ib.let("stored", tile_ops.store(src, [0], carried))
-                ib.emit(ir.YieldStmt([scalar_dst], ir.Span.unknown()))
+                ib.set_yield([scalar_dst], ir.Span.unknown())
             ib.let("scalar_stored", tensor_ops.write(scalar_dst, [0], val))
             ib.return_stmt(final)
         program = ir.Program([f.get_result()], f"{loop_kind.title()}AliasMixedStores", ir.Span.unknown())

@@ -28,7 +28,7 @@ class TestForStmt:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert for_stmt is not None
         assert for_stmt.span.filename == "test.py"
@@ -36,7 +36,7 @@ class TestForStmt:
         assert isinstance(for_stmt.start, ir.ConstInt)
         assert isinstance(for_stmt.stop, ir.ConstInt)
         assert isinstance(for_stmt.step, ir.ConstInt)
-        assert isinstance(for_stmt.body, ir.AssignStmt)
+        assert isinstance(for_stmt.body.stmts.stmts[0], ir.AssignStmt)
 
     def test_for_stmt_has_attributes(self):
         """Test that ForStmt has loop_var, start, stop, step, and body attributes."""
@@ -49,14 +49,16 @@ class TestForStmt:
         assign1 = ir.AssignStmt(loop_var, start, span)
         assign2 = ir.AssignStmt(loop_var, stop, span)
         body_seq = ir.SeqStmts([assign1, assign2], span)
-        for_stmt = ir.ForStmt(loop_var, start, stop, step, [], body_seq, [], span)
+        for_stmt = ir.ForStmt(
+            loop_var, start, stop, step, [], ir.ControlFlowBody(body_seq, [], span), [], span
+        )
 
         assert for_stmt.loop_var is not None
         assert for_stmt.start is not None
         assert for_stmt.stop is not None
         assert for_stmt.step is not None
-        assert isinstance(for_stmt.body, ir.SeqStmts)
-        assert len(for_stmt.body.stmts) == 2
+        assert isinstance(for_stmt.body.stmts, ir.SeqStmts)
+        assert len(for_stmt.body.stmts.stmts) == 2
         assert cast(ir.Var, for_stmt.loop_var).name_hint == "i"
         assert cast(ir.ConstInt, for_stmt.start).value == 0
         assert cast(ir.ConstInt, for_stmt.stop).value == 10
@@ -72,7 +74,7 @@ class TestForStmt:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert isinstance(for_stmt, ir.Stmt)
         assert isinstance(for_stmt, ir.IRNode)
@@ -87,7 +89,7 @@ class TestForStmt:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         # Attempting to modify should raise AttributeError
         with pytest.raises(AttributeError):
@@ -113,10 +115,10 @@ class TestForStmt:
         step = ir.ConstInt(1, dtype, span)
         # Empty body should use a SeqStmts with empty list
         empty_body = ir.SeqStmts([], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], empty_body, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody(empty_body, [], span), [], span)
 
-        assert isinstance(for_stmt.body, ir.SeqStmts)
-        assert len(for_stmt.body.stmts) == 0
+        assert isinstance(for_stmt.body.stmts, ir.SeqStmts)
+        assert len(for_stmt.body.stmts.stmts) == 0
 
     def test_for_stmt_with_different_expression_types(self):
         """Test ForStmt with different expression types for start, stop, step."""
@@ -129,7 +131,7 @@ class TestForStmt:
         assign = ir.AssignStmt(i, x, span)
 
         # Test with Var expressions
-        for_stmt1 = ir.ForStmt(i, x, y, z, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, x, y, z, [], ir.ControlFlowBody([assign], [], span), [], span)
         assert isinstance(for_stmt1.start, ir.Var)
         assert isinstance(for_stmt1.stop, ir.Var)
         assert isinstance(for_stmt1.step, ir.Var)
@@ -138,14 +140,18 @@ class TestForStmt:
         start_const = ir.ConstInt(0, dtype, span)
         stop_const = ir.ConstInt(10, dtype, span)
         step_const = ir.ConstInt(1, dtype, span)
-        for_stmt2 = ir.ForStmt(i, start_const, stop_const, step_const, [], assign, [], span)
+        for_stmt2 = ir.ForStmt(
+            i, start_const, stop_const, step_const, [], ir.ControlFlowBody([assign], [], span), [], span
+        )
         assert isinstance(for_stmt2.start, ir.ConstInt)
         assert isinstance(for_stmt2.stop, ir.ConstInt)
         assert isinstance(for_stmt2.step, ir.ConstInt)
 
         # Test with binary expression
         add_expr = ir.Add(x, y, dtype, span)
-        for_stmt3 = ir.ForStmt(i, start_const, add_expr, step_const, [], assign, [], span)
+        for_stmt3 = ir.ForStmt(
+            i, start_const, add_expr, step_const, [], ir.ControlFlowBody([assign], [], span), [], span
+        )
         assert isinstance(for_stmt3.stop, ir.Add)
 
     def test_for_stmt_with_multiple_statements(self):
@@ -162,10 +168,10 @@ class TestForStmt:
         assign2 = ir.AssignStmt(x, y, span)
         assign3 = ir.AssignStmt(y, i, span)
         body_seq = ir.SeqStmts([assign1, assign2, assign3], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body_seq, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody(body_seq, [], span), [], span)
 
-        assert isinstance(for_stmt.body, ir.SeqStmts)
-        assert len(for_stmt.body.stmts) == 3
+        assert isinstance(for_stmt.body.stmts, ir.SeqStmts)
+        assert len(for_stmt.body.stmts.stmts) == 3
         assert isinstance(for_stmt.body.stmts[0], ir.AssignStmt)
         assert isinstance(for_stmt.body.stmts[1], ir.AssignStmt)
         assert isinstance(for_stmt.body.stmts[2], ir.AssignStmt)
@@ -184,16 +190,34 @@ class TestForStmt:
         assign = ir.AssignStmt(i, start, span)
 
         # ForStmt with empty return_vars
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
         assert len(for_stmt1.return_vars) == 0
 
         # ForStmt with single return variable
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [x], span)
+        for_stmt2 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x]],
+            ir.ControlFlowBody([assign], [start], span),
+            [x],
+            span,
+        )
         assert len(for_stmt2.return_vars) == 1
         assert for_stmt2.return_vars[0].name_hint == "x"
 
         # ForStmt with multiple return variables
-        for_stmt3 = ir.ForStmt(i, start, stop, step, [], assign, [x, y, z], span)
+        for_stmt3 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x, y, z]],
+            ir.ControlFlowBody([assign], [x, y, z], span),
+            [x, y, z],
+            span,
+        )
         assert len(for_stmt3.return_vars) == 3
         assert for_stmt3.return_vars[0].name_hint == "x"
         assert for_stmt3.return_vars[1].name_hint == "y"
@@ -218,16 +242,27 @@ class TestForStmt:
         iter_arg2 = ir.IterArg("arg2", ir.ScalarType(dtype), init_value2, span)
 
         # ForStmt with empty iter_args
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
         assert len(for_stmt1.iter_args) == 0
 
         # ForStmt with single iter_arg
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [iter_arg1], assign, [], span)
+        for_stmt2 = ir.ForStmt(
+            i, start, stop, step, [iter_arg1], ir.ControlFlowBody([assign], [iter_arg1], span), [x], span
+        )
         assert len(for_stmt2.iter_args) == 1
         assert for_stmt2.iter_args[0].name_hint == "arg1"
 
         # ForStmt with multiple iter_args
-        for_stmt3 = ir.ForStmt(i, start, stop, step, [iter_arg1, iter_arg2], assign, [], span)
+        for_stmt3 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [iter_arg1, iter_arg2],
+            ir.ControlFlowBody([assign], [iter_arg1, iter_arg2], span),
+            [x, i],
+            span,
+        )
         assert len(for_stmt3.iter_args) == 2
         assert for_stmt3.iter_args[0].name_hint == "arg1"
         assert for_stmt3.iter_args[1].name_hint == "arg2"
@@ -245,14 +280,18 @@ class TestForStmtHash:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span)
+        for_stmt1 = ir.ForStmt(
+            i1, start1, stop1, step1, [], ir.ControlFlowBody([assign1], [], span), [], span
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span)
+        for_stmt2 = ir.ForStmt(
+            i2, start2, stop2, step2, [], ir.ControlFlowBody([assign2], [], span), [], span
+        )
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -269,8 +308,8 @@ class TestForStmtHash:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(j, start, stop, step, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(j, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -289,8 +328,8 @@ class TestForStmtHash:
         step2 = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start1, span)
 
-        for_stmt1 = ir.ForStmt(i, start1, stop1, step1, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(i, start2, stop2, step2, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start1, stop1, step1, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(i, start2, stop2, step2, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -308,8 +347,8 @@ class TestForStmtHash:
         assign1 = ir.AssignStmt(i, start, span)
         assign2 = ir.AssignStmt(i, x, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign1, [], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign2, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign1], [], span), [], span)
+        for_stmt2 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign2], [], span), [], span)
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -327,9 +366,36 @@ class TestForStmtHash:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [x], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [y], span)
-        for_stmt3 = ir.ForStmt(i, start, stop, step, [], assign, [x, y], span)
+        for_stmt1 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x]],
+            ir.ControlFlowBody([assign], [start], span),
+            [x],
+            span,
+        )
+        for_stmt2 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [y]],
+            ir.ControlFlowBody([assign], [start], span),
+            [y],
+            span,
+        )
+        for_stmt3 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x, y]],
+            ir.ControlFlowBody([assign], [start, start], span),
+            [x, y],
+            span,
+        )
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -349,8 +415,17 @@ class TestForStmtHash:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [x], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x]],
+            ir.ControlFlowBody([assign], [start], span),
+            [x],
+            span,
+        )
 
         hash1 = ir.structural_hash(for_stmt1)
         hash2 = ir.structural_hash(for_stmt2)
@@ -369,14 +444,18 @@ class TestForStmtEquality:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span)
+        for_stmt1 = ir.ForStmt(
+            i1, start1, stop1, step1, [], ir.ControlFlowBody([assign1], [], span), [], span
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span)
+        for_stmt2 = ir.ForStmt(
+            i2, start2, stop2, step2, [], ir.ControlFlowBody([assign2], [], span), [], span
+        )
 
         ir.assert_structural_equal(for_stmt1, for_stmt2)
 
@@ -391,8 +470,8 @@ class TestForStmtEquality:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(j, start, stop, step, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(j, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
         with pytest.raises(ValueError, match="binding:"):
@@ -411,8 +490,8 @@ class TestForStmtEquality:
         step2 = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start1, span)
 
-        for_stmt1 = ir.ForStmt(i, start1, stop1, step1, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(i, start2, stop2, step2, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start1, stop1, step1, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(i, start2, stop2, step2, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
 
@@ -428,8 +507,8 @@ class TestForStmtEquality:
         assign1 = ir.AssignStmt(i, start, span)
         assign2 = ir.AssignStmt(i, x, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign1, [], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign2, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign1], [], span), [], span)
+        for_stmt2 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign2], [], span), [], span)
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
 
@@ -444,8 +523,8 @@ class TestForStmtEquality:
         assign = ir.AssignStmt(i, start, span)
 
         empty_body = ir.SeqStmts([], span)
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], empty_body, [], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody(empty_body, [], span), [], span)
+        for_stmt2 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
 
@@ -458,9 +537,9 @@ class TestForStmtEquality:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
         x = ir.Var("x", ir.ScalarType(dtype), span)
-        other_stmt = ir.YieldStmt([x], span)
+        other_stmt = ir.ControlFlowBody([], [x], span, span)
 
         assert not ir.structural_equal(for_stmt, other_stmt)
 
@@ -476,9 +555,36 @@ class TestForStmtEquality:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [x], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [y], span)
-        for_stmt3 = ir.ForStmt(i, start, stop, step, [], assign, [x, y], span)
+        for_stmt1 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x]],
+            ir.ControlFlowBody([assign], [start], span),
+            [x],
+            span,
+        )
+        for_stmt2 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [y]],
+            ir.ControlFlowBody([assign], [start], span),
+            [y],
+            span,
+        )
+        for_stmt3 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x, y]],
+            ir.ControlFlowBody([assign], [start, start], span),
+            [x, y],
+            span,
+        )
 
         ir.assert_structural_equal(for_stmt1, for_stmt2)
         assert not ir.structural_equal(for_stmt1, for_stmt3)
@@ -495,8 +601,17 @@ class TestForStmtEquality:
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
 
-        for_stmt1 = ir.ForStmt(i, start, stop, step, [], assign, [], span)
-        for_stmt2 = ir.ForStmt(i, start, stop, step, [], assign, [x], span)
+        for_stmt1 = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
+        for_stmt2 = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [ir.IterArg(v.name_hint + "_iter", v.type, start, span) for v in [x]],
+            ir.ControlFlowBody([assign], [start], span),
+            [x],
+            span,
+        )
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
 
@@ -512,7 +627,16 @@ class TestForStmtAutoMapping:
         stop1 = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step1 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign1 = ir.AssignStmt(i1, start1, ir.Span.unknown())
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], ir.Span.unknown())
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         # Build: for j in range(0, 10, 1): j = 0
         j = ir.Var("j", ir.ScalarType(DataType.INT64), ir.Span.unknown())
@@ -520,7 +644,16 @@ class TestForStmtAutoMapping:
         stop2 = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step2 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign2 = ir.AssignStmt(j, start2, ir.Span.unknown())
-        for_stmt2 = ir.ForStmt(j, start2, stop2, step2, [], assign2, [], ir.Span.unknown())
+        for_stmt2 = ir.ForStmt(
+            j,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         ir.assert_structural_equal(for_stmt1, for_stmt2, enable_auto_mapping=True)
         ir.assert_structural_equal(for_stmt1, for_stmt2, enable_auto_mapping=False)
@@ -541,7 +674,16 @@ class TestForStmtAutoMapping:
         stop1 = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step1 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign1 = ir.AssignStmt(i1, start1, ir.Span.unknown())
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], ir.Span.unknown())
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         # Build: for j in range(0, 20, 1): j = 0
         j = ir.Var("j", ir.ScalarType(DataType.INT64), ir.Span.unknown())
@@ -549,7 +691,16 @@ class TestForStmtAutoMapping:
         stop2 = ir.ConstInt(20, DataType.INT64, ir.Span.unknown())
         step2 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign2 = ir.AssignStmt(j, start2, ir.Span.unknown())
-        for_stmt2 = ir.ForStmt(j, start2, stop2, step2, [], assign2, [], ir.Span.unknown())
+        for_stmt2 = ir.ForStmt(
+            j,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         # Different stop values should not be equal
         assert not ir.structural_equal(for_stmt1, for_stmt2, enable_auto_mapping=True)
@@ -563,7 +714,16 @@ class TestForStmtAutoMapping:
         stop1 = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step1 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign1 = ir.AssignStmt(i1, start1, ir.Span.unknown())
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [i1, x1], ir.Span.unknown())
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [ir.IterArg("carry", start1.type, start1, start1.span) for _ in range(2)],
+            ir.ControlFlowBody([assign1], [start1, start1], ir.Span.unknown()),
+            [i1, x1],
+            ir.Span.unknown(),
+        )
 
         # Build: for j in range(0, 10, 1): j = 0 return j, y
         j = ir.Var("j", ir.ScalarType(DataType.INT64), ir.Span.unknown())
@@ -572,7 +732,16 @@ class TestForStmtAutoMapping:
         stop2 = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step2 = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         assign2 = ir.AssignStmt(j, start2, ir.Span.unknown())
-        for_stmt2 = ir.ForStmt(j, start2, stop2, step2, [], assign2, [j, y], ir.Span.unknown())
+        for_stmt2 = ir.ForStmt(
+            j,
+            start2,
+            stop2,
+            step2,
+            [ir.IterArg("carry", start2.type, start2, start2.span) for _ in range(2)],
+            ir.ControlFlowBody([assign2], [start2, start2], ir.Span.unknown()),
+            [j, y],
+            ir.Span.unknown(),
+        )
 
         ir.assert_structural_equal(for_stmt1, for_stmt2, enable_auto_mapping=True)
         ir.assert_structural_equal(for_stmt1, for_stmt2, enable_auto_mapping=False)
@@ -604,7 +773,7 @@ class TestForKind:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert for_stmt.kind == ir.ForKind.Sequential
 
@@ -617,7 +786,9 @@ class TestForKind:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span, ir.ForKind.Parallel)
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span, ir.ForKind.Parallel
+        )
 
         assert for_stmt.kind == ir.ForKind.Parallel
 
@@ -630,7 +801,9 @@ class TestForKind:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span, ir.ForKind.Sequential)
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span, ir.ForKind.Sequential
+        )
 
         assert for_stmt.kind == ir.ForKind.Sequential
 
@@ -643,7 +816,7 @@ class TestForKind:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         assign = ir.AssignStmt(i, start, span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         with pytest.raises(AttributeError):
             for_stmt.kind = ir.ForKind.Parallel  # type: ignore
@@ -661,14 +834,34 @@ class TestForKindHash:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span, ir.ForKind.Parallel)
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span, ir.ForKind.Parallel)
+        for_stmt2 = ir.ForStmt(
+            i2,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         assert ir.structural_hash(for_stmt1) == ir.structural_hash(for_stmt2)
 
@@ -681,14 +874,34 @@ class TestForKindHash:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span, ir.ForKind.Sequential)
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], span),
+            [],
+            span,
+            ir.ForKind.Sequential,
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span, ir.ForKind.Parallel)
+        for_stmt2 = ir.ForStmt(
+            i2,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         assert ir.structural_hash(for_stmt1) != ir.structural_hash(for_stmt2)
 
@@ -705,14 +918,34 @@ class TestForKindEquality:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span, ir.ForKind.Parallel)
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span, ir.ForKind.Parallel)
+        for_stmt2 = ir.ForStmt(
+            i2,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         ir.assert_structural_equal(for_stmt1, for_stmt2)
 
@@ -725,14 +958,34 @@ class TestForKindEquality:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span, ir.ForKind.Sequential)
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], span),
+            [],
+            span,
+            ir.ForKind.Sequential,
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span, ir.ForKind.Parallel)
+        for_stmt2 = ir.ForStmt(
+            i2,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         assert not ir.structural_equal(for_stmt1, for_stmt2)
 
@@ -745,14 +998,34 @@ class TestForKindEquality:
         stop1 = ir.ConstInt(10, dtype, span)
         step1 = ir.ConstInt(1, dtype, span)
         assign1 = ir.AssignStmt(i1, start1, span)
-        for_stmt1 = ir.ForStmt(i1, start1, stop1, step1, [], assign1, [], span, ir.ForKind.Sequential)
+        for_stmt1 = ir.ForStmt(
+            i1,
+            start1,
+            stop1,
+            step1,
+            [],
+            ir.ControlFlowBody([assign1], [], span),
+            [],
+            span,
+            ir.ForKind.Sequential,
+        )
 
         i2 = ir.Var("i", ir.ScalarType(dtype), span)
         start2 = ir.ConstInt(0, dtype, span)
         stop2 = ir.ConstInt(10, dtype, span)
         step2 = ir.ConstInt(1, dtype, span)
         assign2 = ir.AssignStmt(i2, start2, span)
-        for_stmt2 = ir.ForStmt(i2, start2, stop2, step2, [], assign2, [], span, ir.ForKind.Parallel)
+        for_stmt2 = ir.ForStmt(
+            i2,
+            start2,
+            stop2,
+            step2,
+            [],
+            ir.ControlFlowBody([assign2], [], span),
+            [],
+            span,
+            ir.ForKind.Parallel,
+        )
 
         with pytest.raises(ValueError, match=r"root\.kind"):
             ir.assert_structural_equal(for_stmt1, for_stmt2)
@@ -832,14 +1105,14 @@ def test_hardware_loop_policy_identity_and_mutation():
     i = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
     zero, stop, step = [ir.ConstInt(n, DataType.INDEX, span) for n in (0, 8, 1)]
     body = ir.EvalStmt(zero, span)
-    auto = ir.ForStmt(i, zero, stop, step, [], body, [], span)
+    auto = ir.ForStmt(i, zero, stop, step, [], ir.ControlFlowBody([body], [], span), [], span)
     require = ir.ForStmt(
         i,
         zero,
         stop,
         step,
         [],
-        body,
+        ir.ControlFlowBody([body], [], span),
         [],
         span,
         hardware_loop_policy=ir.HardwareLoopPolicy.Require,
@@ -872,7 +1145,7 @@ def _policy_loop():
         ir.ConstInt(8, DataType.INDEX, span),
         ir.ConstInt(1, DataType.INDEX, span),
         [],
-        ir.SeqStmts([], span),
+        ir.ControlFlowBody(ir.SeqStmts([], span), [], span),
         [],
         span,
     )
@@ -957,7 +1230,7 @@ def test_simplify_eliminates_empty_loop_and_preserves_initial_carry(policy, stop
         ir.ConstInt(stop, DataType.INDEX, span),
         ir.ConstInt(1, DataType.INDEX, span),
         [carry],
-        ir.YieldStmt([ir.ConstInt(99, DataType.INDEX, span)], span),
+        ir.ControlFlowBody([], [ir.ConstInt(99, DataType.INDEX, span)], span, span),
         [result],
         span,
         hardware_loop_policy=policy,

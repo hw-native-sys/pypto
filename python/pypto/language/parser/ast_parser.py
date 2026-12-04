@@ -735,7 +735,7 @@ class ASTParser:
 
                 # Emit yield statement
                 yield_span = self.span_tracker.get_span(stmt.value)
-                self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                self.builder.set_yield(yield_exprs, yield_span)
                 self.control.track_yield_var(var_name, yield_exprs)
 
                 # Don't register in scope yet - will be done when if statement completes
@@ -1298,7 +1298,7 @@ class ASTParser:
 
                         # Emit yield statement
                         yield_span = self.span_tracker.get_span(stmt.value)
-                        self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                        self.builder.set_yield(yield_exprs, yield_span)
                         self.control.track_yield_var(var_name, yield_exprs)
 
                         # Don't register in scope yet - will be done when loop/if completes
@@ -1732,7 +1732,7 @@ class ASTParser:
             self.scopes.handle_set_cache_policy(stmt)
             return
 
-        # Special case: bare pl.yield_() emits a YieldStmt via parse_yield_call.
+        # Special case: bare pl.yield_() sets body yield values via parse_yield_call.
         # Do not create an additional EvalStmt for the returned expression.
         if (
             isinstance(stmt.value, ast.Call)

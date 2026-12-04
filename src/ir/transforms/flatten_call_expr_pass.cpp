@@ -27,6 +27,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -62,7 +63,7 @@ class FlattenCallExprMutator : public IRMutator {
   StmtPtr VisitStmt_(const ForStmtPtr& op) override;
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override;
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override;
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override;
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override;
   StmtPtr VisitStmt_(const InCoreScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const HierarchyScopeStmtPtr& op) override;
@@ -294,17 +295,8 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const IfStmtPtr& op) {
     new_condition = ExtractCallToTemp(new_condition);
   }
 
-  // Flatten then/else through FlattenScopeBody so a single-statement
-  // (non-SeqStmts) branch still materializes its hoisted temporaries
-  // (issue #1708). FlattenScopeBody saves/restores the surrounding pending
-  // stmts, so the condition's hoisted temps are preserved for the parent
-  // SeqStmts across both branches.
-  auto new_then = FlattenScopeBody(op->then_body_);
-
-  std::optional<StmtPtr> new_else;
-  if (op->else_body_.has_value()) {
-    new_else = FlattenScopeBody(op->else_body_.value());
-  }
+  auto new_then = VisitControlFlowBody(op->then_body_);
+  auto new_else = VisitControlFlowBody(op->else_body_);
 
   auto result = MutableCopy(op);
   result->condition_ = new_condition;
@@ -328,7 +320,7 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const ForStmtPtr& op) {
   // SeqStmts so they are not dropped. A bare-call loop body whose args needed
   // hoisting otherwise lost the materializing AssignStmts (issue #1708:
   // rank-slice temps became undefined free vars by codegen → runtime KeyError).
-  auto new_body = FlattenScopeBody(op->body_);
+  auto new_body = VisitControlFlowBody(op->body_);
 
   auto result = MutableCopy(op);
   result->start_ = new_start;
@@ -353,7 +345,7 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const WhileStmtPtr& op) {
 
   // Body temporaries still belong inside the loop, including for a bare
   // single-statement body. Preserve any pending statements from the caller.
-  auto new_body = FlattenScopeBody(op->body_);
+  auto new_body = VisitControlFlowBody(op->body_);
 
   auto result = MutableCopy(op);
   result->condition_ = new_condition;
@@ -394,38 +386,22 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const ReturnStmtPtr& op) {
   return result;
 }
 
-StmtPtr FlattenCallExprMutator::VisitStmt_(const YieldStmtPtr& op) {
-  // Note: Don't clear pending_stmts_, preserve previous state so the enclosing
-  // SeqStmts visitor inserts our extracted temporaries before the YieldStmt.
-  // A yield is always the trailing statement of its loop / branch body, so the
-  // temporaries land inside that body, where the yielded value is computed.
-
-  std::vector<ExprPtr> new_values;
-  new_values.reserve(op->value_.size());
-  bool changed = false;
-
-  for (const auto& value : op->value_) {
-    auto visited = VisitExpr(value);
-
-    // Same rationale as the ReturnStmt case above: a `yield call(...)` reaches
-    // the rest of the pipeline as a YieldStmt-wrapped Call, and passes that walk
-    // top-level AssignStmt/EvalStmt to rewrite operations silently skip it. That
-    // leaves, for instance, a `tensor.add` carried by a loop unconverted by
-    // ConvertTensorToTileOps while its operands become Tiles (issue #2229).
-    if (As<Call>(visited) || As<Submit>(visited)) {
-      visited = ExtractCallToTemp(visited);
-      changed = true;
-    } else if (visited.get() != value.get()) {
-      changed = true;
-    }
-    new_values.push_back(visited);
+ControlFlowBodyPtr FlattenCallExprMutator::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  auto outer_pending = std::move(pending_stmts_);
+  pending_stmts_.clear();
+  auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
+  auto values = body->yield_values_;
+  for (auto& value : values) {
+    value = VisitExpr(value);
+    if (As<Call>(value) || As<Submit>(value)) value = ExtractCallToTemp(value);
   }
-
-  if (!changed) {
-    return op;
+  auto result = body;
+  if (stmts != body->stmts_ || values != body->yield_values_) {
+    result = std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
   }
-  auto result = MutableCopy(op);
-  result->value_ = std::move(new_values);
+  // Yield operands may reference definitions inside the trailing scope.
+  result = transform_utils::AppendInTrailingScope(result, pending_stmts_);
+  pending_stmts_ = std::move(outer_pending);
   return result;
 }
 

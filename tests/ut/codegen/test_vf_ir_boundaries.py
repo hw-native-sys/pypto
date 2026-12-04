@@ -24,7 +24,7 @@ def _loop(kind=ir.ForKind.Sequential):
         ir.ConstInt(8, DataType.INDEX, span),
         ir.ConstInt(1, DataType.INDEX, span),
         [],
-        ir.EvalStmt(ir.ConstInt(0, DataType.INDEX, span), span),
+        ir.ControlFlowBody([ir.EvalStmt(ir.ConstInt(0, DataType.INDEX, span), span)], [], span),
         [],
         span,
         kind=kind,

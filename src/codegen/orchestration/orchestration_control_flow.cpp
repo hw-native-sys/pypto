@@ -223,7 +223,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const ForStmtPtr& for_stmt) {
       // the iter_arg and the return_var emit names through it. The loop
       // body's ``array.update_element`` calls already alias their LHS to
       // the input array's emit name (see HandleArrayUpdateElementAssign),
-      // so writes land in-place on the carry array. The matching YieldStmt
+      // so writes land in-place on the carry array. The matching yield assignment
       // is skipped via name-equality below — no value copy is needed.
       //
       // Distinct from the TaskId array-carry path above: that path is
@@ -245,7 +245,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const ForStmtPtr& for_stmt) {
       // array (an ``array.create`` result or an enclosing loop's ArrayType
       // carry), reuse it directly — no fresh declaration and no
       // slot-by-slot copy-in are needed, and the matching yield self-copy
-      // is skipped in VisitStmt_(YieldStmtPtr). Otherwise (e.g. an
+      // is skipped in EmitYieldAssignments. Otherwise (e.g. an
       // ArrayType function parameter) fall back to a fresh backing array
       // initialised by a slot-by-slot copy.
       std::string carry_name;
@@ -331,8 +331,8 @@ void OrchestrationStmtCodegen::VisitStmt_(const ForStmtPtr& for_stmt) {
       }
     } else {
       // Trivial yield: preserve the legacy aliasing — both names route to
-      // the init's emit name. YieldStmt for this slot will be a self-assign
-      // and skipped (see VisitStmt_(YieldStmtPtr) for the equality guard).
+      // the init's emit name. The yield for this slot will be a self-assign
+      // and skipped (see EmitYieldAssignments for the equality guard).
       emit_name_map_[iter_arg.get()] = init_var_name;
       emit_name_map_[return_var.get()] = init_var_name;
     }
@@ -423,7 +423,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const ForStmtPtr& for_stmt) {
     }
     current_loop_slot_exprs_.push_back(slot_expr);
     ++graph_control_depth_;
-    VisitStmt(for_stmt->body_);
+    VisitControlFlowBody(for_stmt->body_);
     --graph_control_depth_;
     current_loop_slot_exprs_.pop_back();
     current_return_vars_ = saved;
@@ -473,7 +473,39 @@ void OrchestrationStmtCodegen::VisitStmt_(const WhileStmtPtr& while_stmt) {
          "orchestration loops or move the dynamic loop into an InCore kernel.";
 }
 
+void OrchestrationStmtCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& body) {
+  EmitBodyStatements(body->stmts_, body);
+}
+
+// A runtime scope introduces a C++ block. Emit the owner's assignments while
+// tail-local declarations and task-id bindings are still visible. Earlier
+// siblings and nested control-flow owners retain their own yield handling.
+void OrchestrationStmtCodegen::EmitBodyStatements(const StmtPtr& stmt, const ControlFlowBodyPtr& results) {
+  if (results && !results->yield_values_.empty()) {
+    if (auto seq = As<SeqStmts>(stmt);
+        seq && !seq->stmts_.empty() && As<RuntimeScopeStmt>(seq->stmts_.back())) {
+      EmitBatchedAllocTensors(seq->stmts_);
+      for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+        if (!batched_create_stmts_.count(seq->stmts_[i].get())) VisitStmt(seq->stmts_[i]);
+      }
+      EmitBodyStatements(seq->stmts_.back(), results);
+      return;
+    }
+    if (auto scope = As<RuntimeScopeStmt>(stmt)) {
+      EmitRuntimeScope(scope, results);
+      return;
+    }
+  }
+  VisitStmt(stmt);
+  if (results) EmitYieldAssignments(results);
+}
+
 void OrchestrationStmtCodegen::VisitStmt_(const RuntimeScopeStmtPtr& scope) {
+  EmitRuntimeScope(scope, nullptr);
+}
+
+void OrchestrationStmtCodegen::EmitRuntimeScope(const RuntimeScopeStmtPtr& scope,
+                                                const ControlFlowBodyPtr& results) {
   DeclareCompilerDepTaskIdsAtFirstScope();
   DeclareHoistedTaskIdsForScope(scope.get());
   // Snapshot the TaskId / array-carry bindings on entry to EVERY generated
@@ -533,7 +565,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const RuntimeScopeStmtPtr& scope) {
   IndentGuard body_indent(Active());
   PushCppScope();
   if (scope->manual_) ++in_manual_scope_depth_;
-  VisitStmt(scope->body_);
+  EmitBodyStatements(scope->body_, results);
   if (scope->manual_) --in_manual_scope_depth_;
   for (const auto value : tensor_hoist_frames_.back().allocations) {
     PropagateTensorFlag(value, &invalid_tensor_storage_);
@@ -586,7 +618,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const RuntimeScopeStmtPtr& scope) {
 /// backend keeps in-place (array / tensor) return_vars out of the ``scf.if``
 /// results for the same reason (``pto_control_flow_codegen.cpp``).
 ///
-/// Each branch's YieldStmt records the backing array it resolves to (see
+/// Each branch's yield records the backing array it resolves to (see
 /// ``RecordArrayPhiYield``); ``InstallArrayPhiBindings`` then binds the phi
 /// after both branches are emitted. Resolving at yield time — rather than by
 /// pre-scanning the branch — is what lets an array updated under *nested*
@@ -595,7 +627,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const RuntimeScopeStmtPtr& scope) {
 void OrchestrationStmtCodegen::MarkArrayReturnVars(const IfStmtPtr& if_stmt) {
   for (const auto& rv : if_stmt->return_vars_) {
     if (!As<ArrayType>(rv->GetType())) continue;
-    INTERNAL_CHECK_SPAN(if_stmt->else_body_.has_value(), if_stmt->span_)
+    INTERNAL_CHECK_SPAN(if_stmt->HasElse(), if_stmt->span_)
         << "Internal error: IfStmt with ArrayType return_vars requires an else_body to name the "
            "backing array its branches mutate";
     pending_array_phis_.emplace(rv.get(), ArrayPhiBinding{});
@@ -603,7 +635,7 @@ void OrchestrationStmtCodegen::MarkArrayReturnVars(const IfStmtPtr& if_stmt) {
 }
 
 /// Record the backing array one branch yields for an ArrayType phi. Called
-/// from the branch's YieldStmt, where the yielded Var is already bound —
+/// from the branch's yield, where the yielded Var is already bound —
 /// including when it is a nested ``if`` / ``for`` return_var.
 void OrchestrationStmtCodegen::RecordArrayPhiYield(const VarPtr& rv, const ExprPtr& yield_value,
                                                    const Span& span) {
@@ -670,12 +702,8 @@ void OrchestrationStmtCodegen::VisitStmt_(const IfStmtPtr& if_stmt) {
   //      if-entry (an outer iter_arg, or a prior in-body assignment).
   std::string tensor_phi_init = GetExternalTensorName(tensor_phi_param_name_);
   if (tensor_phi_init.empty()) {
-    auto find_in_scope_tensor_var = [&](const StmtPtr& body) -> std::string {
-      // The branch body may be wrapped in an AUTO scope by
-      // MaterializeRuntimeScopes; peek through it to reach the trailing yield.
-      auto y = transform_utils::GetLastYieldStmt(UnwrapAutoScope(body));
-      if (!y) return {};
-      for (const auto& v : y->value_) {
+    auto find_in_scope_tensor_var = [&](const ControlFlowBodyPtr& body) -> std::string {
+      for (const auto& v : body->yield_values_) {
         auto var = AsVarLike(v);
         if (!var) continue;
         if (!AsTensorTypeLike(var->GetType())) continue;
@@ -686,8 +714,8 @@ void OrchestrationStmtCodegen::VisitStmt_(const IfStmtPtr& if_stmt) {
       return {};
     };
     tensor_phi_init = find_in_scope_tensor_var(if_stmt->then_body_);
-    if (tensor_phi_init.empty() && if_stmt->else_body_.has_value()) {
-      tensor_phi_init = find_in_scope_tensor_var(*if_stmt->else_body_);
+    if (tensor_phi_init.empty() && if_stmt->HasElse()) {
+      tensor_phi_init = find_in_scope_tensor_var(if_stmt->else_body_);
     }
   }
 
@@ -737,9 +765,9 @@ void OrchestrationStmtCodegen::VisitStmt_(const IfStmtPtr& if_stmt) {
   VisitScopedBranchBody(if_stmt->then_body_, if_stmt->return_vars_);
 
   const auto& else_body = if_stmt->else_body_;
-  if (else_body.has_value()) {
+  if (if_stmt->HasElse()) {
     EmitIndentedLine("} else {");
-    VisitScopedBranchBody(*else_body, if_stmt->return_vars_);
+    VisitScopedBranchBody(else_body, if_stmt->return_vars_);
   }
 
   EmitIndentedLine("}");
@@ -749,9 +777,9 @@ void OrchestrationStmtCodegen::VisitStmt_(const IfStmtPtr& if_stmt) {
   InstallArrayPhiBindings(if_stmt);
 }
 
-void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
+void OrchestrationStmtCodegen::EmitYieldAssignments(const ControlFlowBodyPtr& body) {
   std::unordered_set<std::string> emitted_dynamic_dep_yields;
-  for (size_t i = 0; i < yield_stmt->value_.size(); ++i) {
+  for (size_t i = 0; i < body->yield_values_.size(); ++i) {
     if (i >= current_return_vars_.size() || !current_return_vars_[i]) {
       // Null slots in current_return_vars_ are placeholders for trivial
       // yields (where the body does not rebind the iter_arg) — skip those.
@@ -760,8 +788,8 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
     const auto& rv = current_return_vars_[i];
     // A carry may be declared outside the loop/branch while its yielded
     // producer was local to a nested scope that has already closed.
-    if (auto stale_tid = FindClosedScopeTaskId(yield_stmt->value_[i])) {
-      CHECK_SPAN(false, yield_stmt->span_)
+    if (auto stale_tid = FindClosedScopeTaskId(body->yield_values_[i])) {
+      CHECK_SPAN(false, body->yield_span_)
           << "Task id '" << stale_tid->name_hint_
           << "' is yielded after the `pl.scope()` that produced it has closed, so the yield "
              "has no runtime value to name. Publish the task id into an array declared outside "
@@ -771,19 +799,19 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
     // enclosing IfStmt binds it once both branches are emitted. Nothing is
     // emitted — the branch already mutated that array in place.
     if (pending_array_phis_.count(rv.get())) {
-      RecordArrayPhiYield(rv, yield_stmt->value_[i], yield_stmt->span_);
+      RecordArrayPhiYield(rv, body->yield_values_[i], body->yield_span_);
       continue;
     }
     auto dyn_it = dynamic_task_id_collections_.find(rv.get());
     if (dyn_it != dynamic_task_id_collections_.end()) {
-      auto yield_var = AsVarLike(yield_stmt->value_[i]);
-      INTERNAL_CHECK_SPAN(yield_var, yield_stmt->span_)
+      auto yield_var = AsVarLike(body->yield_values_[i]);
+      INTERNAL_CHECK_SPAN(yield_var, body->yield_span_)
           << "Internal error: dynamic compiler-dep yield expects a Var value";
       const ManualTaskIdBinding* tid_binding = ResolveManualTaskIdBinding(yield_var.get());
-      INTERNAL_CHECK_SPAN(tid_binding != nullptr, yield_stmt->span_)
+      INTERNAL_CHECK_SPAN(tid_binding != nullptr, body->yield_span_)
           << "Internal error: dynamic compiler-dep yield must resolve to a TaskId";
       auto* scalar_name = std::get_if<std::string>(tid_binding);
-      INTERNAL_CHECK_SPAN(scalar_name, yield_stmt->span_)
+      INTERNAL_CHECK_SPAN(scalar_name, body->yield_span_)
           << "Internal error: dynamic compiler-dep yield expects string-variant TaskId";
       const std::string dedup_key = dyn_it->second.data_name + "\n" + *scalar_name;
       if (!emitted_dynamic_dep_yields.insert(dedup_key).second) {
@@ -817,8 +845,8 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
     auto rv_arr_it = array_carry_vars_.find(rv.get());
     if (rv_arr_it != array_carry_vars_.end()) {
       const auto& rv_arr = rv_arr_it->second;
-      auto yield_var = AsVarLike(yield_stmt->value_[i]);
-      INTERNAL_CHECK_SPAN(yield_var, yield_stmt->span_)
+      auto yield_var = AsVarLike(body->yield_values_[i]);
+      INTERNAL_CHECK_SPAN(yield_var, body->yield_span_)
           << "Internal error: array-carry yield expects a Var value";
       auto inner_it = array_carry_vars_.find(yield_var.get());
       if (inner_it != array_carry_vars_.end()) {
@@ -830,7 +858,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
         if (inner_it->second.array_name == rv_arr.array_name) {
           continue;
         }
-        INTERNAL_CHECK_SPAN(inner_it->second.size == rv_arr.size, yield_stmt->span_)
+        INTERNAL_CHECK_SPAN(inner_it->second.size == rv_arr.size, body->yield_span_)
             << "Internal error: array-carry yield size mismatch (rv=" << rv_arr.size
             << ", yield=" << inner_it->second.size << ")";
         EmitArrayCopyLoop(rv_arr.size, rv_arr.array_name, inner_it->second.array_name, "__yield_i");
@@ -839,13 +867,13 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
         // into its slot). The slot index is the enclosing loop's 0-based
         // ordinal, so non-trivial parallel ranges still index ``arr[0..N-1]``.
         const ManualTaskIdBinding* tid_binding = ResolveManualTaskIdBinding(yield_var.get());
-        INTERNAL_CHECK_SPAN(tid_binding != nullptr, yield_stmt->span_)
+        INTERNAL_CHECK_SPAN(tid_binding != nullptr, body->yield_span_)
             << "Internal error: scalar yield to array carry must resolve to a "
             << "TaskId variable registered in manual_task_id_map_";
         auto* scalar_name = std::get_if<std::string>(tid_binding);
-        INTERNAL_CHECK_SPAN(scalar_name, yield_stmt->span_)
+        INTERNAL_CHECK_SPAN(scalar_name, body->yield_span_)
             << "Internal error: scalar yield to array carry expects string-variant entry";
-        INTERNAL_CHECK_SPAN(!current_loop_slot_exprs_.empty(), yield_stmt->span_)
+        INTERNAL_CHECK_SPAN(!current_loop_slot_exprs_.empty(), body->yield_span_)
             << "Internal error: scalar yield to array carry requires an enclosing loop var";
         EmitIndentedLine(rv_arr.array_name + "[" + current_loop_slot_exprs_.back() + "] = " + *scalar_name +
                          ";");
@@ -853,15 +881,15 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
       continue;
     }
     // Scalar rv: existing path.
-    std::string value_expr = GenerateExprString(yield_stmt->value_[i]);
+    std::string value_expr = GenerateExprString(body->yield_values_[i]);
     // Function tensor params are renamed to ``ext_<name>`` in the emitted
     // C++; if the yield value is a Var aliased to a param's bare name,
     // translate it here. Safe for non-params (returns input unchanged).
     value_expr = GetExternalTensorName(value_expr);
-    auto yield_var = AsVarLike(yield_stmt->value_[i]);
+    auto yield_var = AsVarLike(body->yield_values_[i]);
     // The destination must be in C++ scope, but this write does not read its
     // old backing storage (including values recorded from the other branch).
-    ValidateValueUse(rv, yield_stmt->span_, /*read_storage=*/false);
+    ValidateValueUse(rv, body->yield_span_, /*read_storage=*/false);
     std::string lhs_name = GetVarName(rv);
     if (AsTensorTypeLike(rv->GetType())) {
       const auto destination = tensor_yield_values_.find(rv.get());
@@ -884,7 +912,7 @@ void OrchestrationStmtCodegen::VisitStmt_(const YieldStmtPtr& yield_stmt) {
     // across phases.
     if (auto rv_array_ty = As<ArrayType>(rv->GetType())) {
       auto extent_const = As<ConstInt>(rv_array_ty->extent());
-      INTERNAL_CHECK_SPAN(extent_const, yield_stmt->span_)
+      INTERNAL_CHECK_SPAN(extent_const, body->yield_span_)
           << "Internal error: ArrayType rv extent must be ConstInt for slot-by-slot yield copy";
       const int64_t N = extent_const->value_;
       EmitArrayCopyLoop(N, lhs_name, value_expr, "__yield_i");
@@ -944,7 +972,7 @@ void OrchestrationStmtCodegen::EmitArrayFillLoop(int64_t extent, const std::stri
                    ") " + dst_array + "[" + index_var + "] = " + value_expr + ";");
 }
 
-void OrchestrationStmtCodegen::VisitScopedBranchBody(const StmtPtr& body,
+void OrchestrationStmtCodegen::VisitScopedBranchBody(const ControlFlowBodyPtr& body,
                                                      const std::vector<VarPtr>& return_vars) {
   IndentGuard indent_guard(Active());
   PushCppScope();
@@ -954,7 +982,7 @@ void OrchestrationStmtCodegen::VisitScopedBranchBody(const StmtPtr& body,
   auto saved = current_return_vars_;
   current_return_vars_.assign(return_vars.begin(), return_vars.end());
   ++graph_control_depth_;
-  VisitStmt(body);
+  VisitControlFlowBody(body);
   --graph_control_depth_;
   current_return_vars_ = saved;
 

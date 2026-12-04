@@ -233,13 +233,13 @@ class FuseCreateAssembleMutator : public IRMutator {
     auto for_stmt = As<ForStmt>(stmt);
     if (!for_stmt || for_stmt->iter_args_.empty()) return stmt;
 
-    auto yield = GetTrailingYield(for_stmt->body_);
-    if (!yield || yield->value_.size() != for_stmt->iter_args_.size()) return stmt;
+    auto yield = for_stmt->body_;
+    if (!yield || yield->yield_values_.size() != for_stmt->iter_args_.size()) return stmt;
 
     std::vector<bool> is_pass_through(for_stmt->iter_args_.size(), false);
     bool any = false;
     for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
-      auto yielded = AsVarLike(yield->value_[i]);
+      auto yielded = AsVarLike(yield->yield_values_[i]);
       if (yielded && yielded.get() == for_stmt->iter_args_[i].get()) {
         is_pass_through[i] = true;
         any = true;
@@ -259,10 +259,10 @@ class FuseCreateAssembleMutator : public IRMutator {
       }
       new_iter_args.push_back(for_stmt->iter_args_[i]);
       new_return_vars.push_back(for_stmt->return_vars_[i]);
-      new_yield_values.push_back(yield->value_[i]);
+      new_yield_values.push_back(yield->yield_values_[i]);
     }
 
-    auto new_body = ReplaceTrailingYield(for_stmt->body_, new_yield_values, yield->span_);
+    auto new_body = for_stmt->body_->WithYieldValues(std::move(new_yield_values));
     if (!body_subst.empty()) {
       new_body = transform_utils::Substitute(new_body, body_subst);
     }
@@ -278,13 +278,13 @@ class FuseCreateAssembleMutator : public IRMutator {
     auto while_stmt = As<WhileStmt>(stmt);
     if (!while_stmt || while_stmt->iter_args_.empty()) return stmt;
 
-    auto yield = GetTrailingYield(while_stmt->body_);
-    if (!yield || yield->value_.size() != while_stmt->iter_args_.size()) return stmt;
+    auto yield = while_stmt->body_;
+    if (!yield || yield->yield_values_.size() != while_stmt->iter_args_.size()) return stmt;
 
     std::vector<bool> is_pass_through(while_stmt->iter_args_.size(), false);
     bool any = false;
     for (size_t i = 0; i < while_stmt->iter_args_.size(); ++i) {
-      auto yielded = AsVarLike(yield->value_[i]);
+      auto yielded = AsVarLike(yield->yield_values_[i]);
       if (yielded && yielded.get() == while_stmt->iter_args_[i].get()) {
         is_pass_through[i] = true;
         any = true;
@@ -304,10 +304,10 @@ class FuseCreateAssembleMutator : public IRMutator {
       }
       new_iter_args.push_back(while_stmt->iter_args_[i]);
       new_return_vars.push_back(while_stmt->return_vars_[i]);
-      new_yield_values.push_back(yield->value_[i]);
+      new_yield_values.push_back(yield->yield_values_[i]);
     }
 
-    auto new_body = ReplaceTrailingYield(while_stmt->body_, new_yield_values, yield->span_);
+    auto new_body = while_stmt->body_->WithYieldValues(std::move(new_yield_values));
     if (!body_subst.empty()) {
       new_body = transform_utils::Substitute(new_body, body_subst);
     }
@@ -317,35 +317,6 @@ class FuseCreateAssembleMutator : public IRMutator {
     new_while->body_ = std::move(new_body);
     new_while->return_vars_ = std::move(new_return_vars);
     return new_while;
-  }
-
-  static YieldStmtPtr GetTrailingYield(const StmtPtr& body) {
-    if (auto seq = As<SeqStmts>(body)) {
-      if (seq->stmts_.empty()) return nullptr;
-      return As<YieldStmt>(seq->stmts_.back());
-    }
-    return As<YieldStmt>(body);
-  }
-
-  static StmtPtr ReplaceTrailingYield(const StmtPtr& body, const std::vector<ExprPtr>& new_values,
-                                      const Span& span) {
-    if (As<YieldStmt>(body)) {
-      if (new_values.empty()) {
-        return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
-      }
-      return std::make_shared<YieldStmt>(new_values, span);
-    }
-    if (auto seq = As<SeqStmts>(body)) {
-      std::vector<StmtPtr> stmts = seq->stmts_;
-      if (!stmts.empty() && As<YieldStmt>(stmts.back())) {
-        stmts.pop_back();
-        if (!new_values.empty()) {
-          stmts.push_back(std::make_shared<YieldStmt>(new_values, span));
-        }
-      }
-      return SeqStmts::Flatten(std::move(stmts), seq->span_);
-    }
-    return body;
   }
 
   [[nodiscard]] const Var* ResolveVar(const Var* var) const {

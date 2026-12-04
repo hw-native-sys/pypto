@@ -387,7 +387,7 @@ class TestFallback:
         """``InitMemRef`` shares one MemRef across a bare ``v = t`` tile copy, so
         yielding the *alias* carries the candidate's slot into the phi just as
         yielding ``t`` would. Recording only the names that literally appear in the
-        ``YieldStmt`` misses it, and the region reaches codegen anyway."""
+        yield operands misses it, and the region reaches codegen anyway."""
 
         @pl.program
         class Before:
@@ -443,7 +443,7 @@ class TestFallback:
 
     def test_load_carried_into_a_nested_loops_iter_arg(self):
         """A nested loop's ``init_values`` reach the phi through ``IterArg.initValue_``
-        rather than a ``YieldStmt``, but bind the same way. Slotting the initializer
+        and bind the same way as yield operands. Slotting the initializer
         used to leave the inner init pointing at the pre-substitution Var, which fails
         SSA verification; the loop must be declined instead."""
 
@@ -1996,14 +1996,14 @@ class Before:
                 _index(2),
                 _index(1),
                 [],
-                function.body,
+                ir.ControlFlowBody([function.body], [], _S),
                 [],
                 _S,
             )
         else:
             step = ir.IterArg("step", ir.ScalarType(DataType.INDEX), _index(0), _S)
             next_step = ir.Add(step, _index(1), DataType.INDEX, _S)
-            body = ir.SeqStmts([function.body, ir.YieldStmt([next_step], _S)], _S)
+            body = ir.ControlFlowBody([function.body], [next_step], _S, _S)
             loop = ir.WhileStmt(
                 ir.Lt(step, _index(2), DataType.BOOL, _S),
                 [step],

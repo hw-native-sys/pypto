@@ -273,12 +273,12 @@ class PriorWriterCollector {
 
   void AnalyzeIf(const IfStmtPtr& stmt) {
     const auto prior_writes = active_writes_;
-    AnalyzeScope(stmt->then_body_);
-    if (work_remaining_ == 0 || !stmt->else_body_.has_value() || !stmt->else_body_.value()) return;
+    AnalyzeScope(stmt->then_body_->stmts_);
+    if (work_remaining_ == 0 || !stmt->HasElse()) return;
 
     const auto then_writes = active_writes_;
     active_writes_ = prior_writes;
-    AnalyzeScope(stmt->else_body_.value());
+    AnalyzeScope(stmt->else_body_->stmts_);
     active_writes_ = MergeWrites(then_writes, active_writes_);
   }
 
@@ -287,9 +287,9 @@ class PriorWriterCollector {
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) AnalyzeScope(child);
     } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      AnalyzeScope(for_stmt->body_);
+      AnalyzeScope(for_stmt->body_->stmts_);
     } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      AnalyzeScope(while_stmt->body_);
+      AnalyzeScope(while_stmt->body_->stmts_);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
       AnalyzeIf(if_stmt);
     } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {

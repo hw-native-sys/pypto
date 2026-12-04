@@ -62,19 +62,13 @@ namespace narrow_loop_carry {
 
 namespace {
 
-/// Values of the statement list's terminating ``YieldStmt``, if it has one.
-std::vector<ExprPtr> TrailingYieldValues(const StmtPtr& body) {
-  auto yield = transform_utils::GetLastYieldStmt(body);
-  return yield ? yield->value_ : std::vector<ExprPtr>{};
-}
-
 /// Recognize a split-K update that runs directly before the loop's yield and
 /// overwrites its input on the first iteration of a statically nonempty loop.
 AssignStmtPtr FindPredicatedInitUpdate(const ForStmtPtr& loop) {
   if (loop->kind_ != ForKind::Sequential && loop->kind_ != ForKind::Pipeline) return nullptr;
-  auto body = As<SeqStmts>(loop->body_);
-  if (!body || body->stmts_.size() < 2 || !As<YieldStmt>(body->stmts_.back())) return nullptr;
-  auto update = As<AssignStmt>(body->stmts_[body->stmts_.size() - 2]);
+  const auto& stmts = loop->body_->stmts_->stmts_;
+  if (stmts.empty()) return nullptr;
+  auto update = As<AssignStmt>(stmts.back());
   auto call = update ? As<Call>(update->value_) : nullptr;
   if (!IsOp(call, "tile.matmul_acc") || call->args_.size() != 4) return nullptr;
 
@@ -228,11 +222,11 @@ class ScopeIndex : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     for (const auto& rv : op->return_vars_) Define(rv.get());
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
-    if (op->else_body_) VisitStmt(*op->else_body_);
-    if (!op->else_body_) return;
-    const auto then_values = TrailingYieldValues(op->then_body_);
-    const auto else_values = TrailingYieldValues(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (!op->HasElse()) return;
+    VisitControlFlowBody(op->else_body_);
+    const auto& then_values = op->then_body_->yield_values_;
+    const auto& else_values = op->else_body_->yield_values_;
     if (then_values.size() != op->return_vars_.size() || else_values.size() != then_values.size()) return;
     for (size_t i = 0; i < then_values.size(); ++i) {
       if (IsMatmulResult(then_values[i]) && IsMatmulResult(else_values[i])) {
@@ -252,7 +246,7 @@ class ScopeIndex : public IRVisitor {
     VisitExpr(op->step_);
     EnterLoop(op, [&] {
       Define(op->loop_var_.get());
-      VisitStmt(op->body_);
+      VisitControlFlowBody(op->body_);
     });
   }
 
@@ -260,7 +254,7 @@ class ScopeIndex : public IRVisitor {
     for (const auto& rv : op->return_vars_) Define(rv.get());
     EnterLoop(op, [&] {
       VisitExpr(op->condition_);
-      VisitStmt(op->body_);
+      VisitControlFlowBody(op->body_);
     });
   }
 
@@ -348,8 +342,8 @@ class CarryAnalyzer : public IRVisitor {
   void Decide(const LoopPtr& loop, const AssignStmtPtr& predicated_update = nullptr) {
     const auto& iter_args = loop->iter_args_;
     if (iter_args.empty()) return;
-    const auto yields = TrailingYieldValues(loop->body_);
-    if (yields.size() != iter_args.size() || loop->return_vars_.size() != iter_args.size()) return;
+    const auto yields = loop->body_->yield_values_;
+    if (yields.size() != iter_args.size()) return;
 
     for (size_t i = 0; i < iter_args.size(); ++i) {
       if (tensor_mode_) {
@@ -555,7 +549,7 @@ class CarryRewriter : public IRMutator {
 
     // A phi is typed from the then branch (ConvertTensorToTileOps and the DSL parser
     // agree on that), so follow it there rather than inventing a merge.
-    const auto then_yield = TrailingYieldValues(if_stmt->then_body_);
+    const auto then_yield = if_stmt->then_body_->yield_values_;
     if (then_yield.size() != if_stmt->return_vars_.size()) return rebuilt;
 
     std::vector<VarPtr> new_return_vars;
@@ -622,11 +616,11 @@ class CarryRewriter : public IRMutator {
   }
 
   static StmtPtr RebuildLoopLike(const ForStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
+                                 const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
     return loop_repair::RebuildForStmt(loop, iter_args, body, return_vars);
   }
   static StmtPtr RebuildLoopLike(const WhileStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
+                                 const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
     return loop_repair::RebuildWhileStmt(loop, iter_args, body, return_vars);
   }
 
@@ -662,7 +656,7 @@ class CarryRewriter : public IRMutator {
       carries_moved = true;
     }
 
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
     auto new_return_vars = RetypeReturnVars(new_body, op->return_vars_);
     if (!carries_moved && new_body.get() == op->body_.get() && new_return_vars == op->return_vars_ &&
         prologue.empty()) {
@@ -678,8 +672,9 @@ class CarryRewriter : public IRMutator {
   /// Re-type a loop's ``return_vars`` from its (re-typed) yields, and record each
   /// replacement so later statements re-deduce through the new type rather than merely
   /// substituting the var.
-  std::vector<VarPtr> RetypeReturnVars(const StmtPtr& new_body, const std::vector<VarPtr>& return_vars) {
-    const auto new_yields = TrailingYieldValues(new_body);
+  std::vector<VarPtr> RetypeReturnVars(const ControlFlowBodyPtr& new_body,
+                                       const std::vector<VarPtr>& return_vars) {
+    const auto new_yields = new_body->yield_values_;
     std::vector<VarPtr> new_return_vars = return_vars;
     if (new_yields.size() != return_vars.size()) return new_return_vars;
     for (size_t i = 0; i < return_vars.size(); ++i) {

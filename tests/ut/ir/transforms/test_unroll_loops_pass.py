@@ -127,13 +127,13 @@ class TestBasicUnroll:
         func = _unroll_and_ssa(Before).get_function("main")
         assert func is not None
         branch = ir.flatten_to_stmts(func.body)[0]
-        assert isinstance(branch, ir.IfStmt) and branch.else_body is not None
+        assert isinstance(branch, ir.IfStmt) and branch.has_else()
         for arm, slot in ((branch.then_body, 1), (branch.else_body, 0)):
-            load, *aliases, yielded = ir.flatten_to_stmts(arm)
+            load, *aliases = arm.stmts.stmts
             assert _declared_slot(load) == slot
             assert aliases and all(_declared_slot(alias) == slot for alias in aliases)
-            assert isinstance(yielded, ir.YieldStmt) and isinstance(aliases[-1], ir.AssignStmt)
-            assert any(value is aliases[-1].var for value in yielded.value)
+            assert isinstance(aliases[-1], ir.AssignStmt)
+            assert any(value is aliases[-1].var for value in arm.yield_values)
 
     def test_unrolled_branches_yield_their_own_last_tile(self):
         buf = pl.MemRef("buf", slots=2)
@@ -159,13 +159,13 @@ class TestBasicUnroll:
         func = _unroll_and_ssa(Before).get_function("main")
         assert func is not None
         branch, ret = ir.flatten_to_stmts(func.body)
-        assert isinstance(branch, ir.IfStmt) and branch.else_body is not None
+        assert isinstance(branch, ir.IfStmt) and branch.has_else()
         for arm, slots in ((branch.then_body, [0, 1]), (branch.else_body, [0, 1, 0])):
-            *loads, yielded = ir.flatten_to_stmts(arm)
+            loads = arm.stmts.stmts
             assert [_declared_slot(load) for load in loads] == slots
             last = loads[-1]
-            assert isinstance(last, ir.AssignStmt) and isinstance(yielded, ir.YieldStmt)
-            assert yielded.value[0] is last.var
+            assert isinstance(last, ir.AssignStmt)
+            assert arm.yield_values[0] is last.var
         assert isinstance(ret, ir.ReturnStmt) and isinstance(ret.value[0], ir.Call)
         assert ret.value[0].args[0] is branch.return_vars[0]
 

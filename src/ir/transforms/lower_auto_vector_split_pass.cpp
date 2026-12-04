@@ -103,9 +103,9 @@ std::vector<StmtPtr> LowerExplicitRegions(const std::vector<StmtPtr>& stmts) {
       continue;
     }
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto new_body = LowerExplicitRegions(transform_utils::FlattenToStmts(for_stmt->body_));
+      auto new_body = LowerExplicitRegions(for_stmt->body_->stmts_->stmts_);
       auto new_for = MutableCopy(for_stmt);
-      new_for->body_ = loop_repair::MakeBody(new_body, for_stmt->span_);
+      new_for->body_ = for_stmt->body_->WithStmts(std::move(new_body));
       result.push_back(new_for);
       continue;
     }
@@ -114,21 +114,21 @@ std::vector<StmtPtr> LowerExplicitRegions(const std::vector<StmtPtr>& stmts) {
     // A region must never reach the codegen
     // guard (which rejects any live SplitAivScopeStmt).
     if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto new_body = LowerExplicitRegions(transform_utils::FlattenToStmts(while_stmt->body_));
+      auto new_body = LowerExplicitRegions(while_stmt->body_->stmts_->stmts_);
       auto new_while = MutableCopy(while_stmt);
-      new_while->body_ = loop_repair::MakeBody(new_body, while_stmt->span_);
+      new_while->body_ = while_stmt->body_->WithStmts(std::move(new_body));
       result.push_back(new_while);
       continue;
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto new_then = LowerExplicitRegions(transform_utils::FlattenToStmts(if_stmt->then_body_));
-      std::optional<StmtPtr> new_else;
-      if (if_stmt->else_body_.has_value()) {
-        auto new_else_stmts = LowerExplicitRegions(transform_utils::FlattenToStmts(*if_stmt->else_body_));
-        new_else = loop_repair::MakeBody(new_else_stmts, if_stmt->span_);
+      auto new_then = LowerExplicitRegions(if_stmt->then_body_->stmts_->stmts_);
+      auto new_else = if_stmt->else_body_;
+      if (if_stmt->HasElse()) {
+        auto new_else_stmts = LowerExplicitRegions(if_stmt->else_body_->stmts_->stmts_);
+        new_else = if_stmt->else_body_->WithStmts(std::move(new_else_stmts));
       }
       auto new_if = MutableCopy(if_stmt);
-      new_if->then_body_ = loop_repair::MakeBody(new_then, if_stmt->span_);
+      new_if->then_body_ = if_stmt->then_body_->WithStmts(std::move(new_then));
       new_if->else_body_ = new_else;
       result.push_back(new_if);
       continue;
@@ -250,15 +250,14 @@ CoreAffinity RollupAffinity(const std::vector<StmtPtr>& stmts) {
     } else if (auto eval = std::dynamic_pointer_cast<const EvalStmt>(stmt)) {
       if (auto call = AsCall(eval->expr_)) result = ClassifyCallAffinity(call);
     } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      result = RollupAffinity(transform_utils::FlattenToStmts(for_stmt->body_));
+      result = RollupAffinity(for_stmt->body_->stmts_->stmts_);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      result = RollupAffinity(transform_utils::FlattenToStmts(if_stmt->then_body_));
-      if (if_stmt->else_body_.has_value()) {
-        result =
-            CombineAffinity(result, RollupAffinity(transform_utils::FlattenToStmts(*if_stmt->else_body_)));
+      result = RollupAffinity(if_stmt->then_body_->stmts_->stmts_);
+      if (if_stmt->HasElse()) {
+        result = CombineAffinity(result, RollupAffinity(if_stmt->else_body_->stmts_->stmts_));
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      result = RollupAffinity(transform_utils::FlattenToStmts(while_stmt->body_));
+      result = RollupAffinity(while_stmt->body_->stmts_->stmts_);
     } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       // Include scopes so an unoutlined mixed AUTO body cannot evade the diagnostic.
       result = RollupAffinity(transform_utils::FlattenToStmts(scope->body_));

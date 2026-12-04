@@ -29,7 +29,6 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::codegen {
@@ -100,16 +99,16 @@ class ScopeOperands : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitStmt_(const IfStmtPtr& stmt) override {
-    auto then_yield = transform_utils::GetLastYieldStmt(stmt->then_body_);
-    auto else_yield = stmt->else_body_ ? transform_utils::GetLastYieldStmt(*stmt->else_body_) : nullptr;
+    auto then_yield = stmt->then_body_;
+    auto else_yield = stmt->else_body_ ? stmt->else_body_ : nullptr;
     for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
       if (!As<TileType>(stmt->return_vars_[i]->GetType())) continue;
-      INTERNAL_CHECK_SPAN(
-          then_yield && else_yield && i < then_yield->value_.size() && i < else_yield->value_.size(),
-          stmt->span_)
+      INTERNAL_CHECK_SPAN(then_yield && else_yield && i < then_yield->yield_values_.size() &&
+                              i < else_yield->yield_values_.size(),
+                          stmt->span_)
           << "Internal error: register Tile branch result requires yields from both arms";
-      auto then_value = AsVarLike(then_yield->value_[i]);
-      auto else_value = AsVarLike(else_yield->value_[i]);
+      auto then_value = AsVarLike(then_yield->yield_values_[i]);
+      auto else_value = AsVarLike(else_yield->yield_values_[i]);
       INTERNAL_CHECK_SPAN(then_value && else_value, stmt->span_)
           << "Internal error: register Tile branch yields require variables";
       aliases.emplace(stmt->return_vars_[i].get(), then_value);

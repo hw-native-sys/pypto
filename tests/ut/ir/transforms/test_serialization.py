@@ -530,7 +530,13 @@ class TestStatementSerialization:
         then_body = ir.AssignStmt(z, x, ir.Span.unknown())
         else_body = ir.AssignStmt(z, y, ir.Span.unknown())
 
-        if_stmt = ir.IfStmt(cond, then_body, else_body, [], ir.Span.unknown())
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([then_body], [], ir.Span.unknown()),
+            ir.ControlFlowBody([else_body], [], ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(if_stmt)
         restored = ir.deserialize(data)
@@ -547,7 +553,13 @@ class TestStatementSerialization:
         then_body = ir.AssignStmt(z, x, ir.Span.unknown())
 
         # IfStmt with nullopt else_body (using constructor that only takes then_body)
-        if_stmt = ir.IfStmt(cond, then_body, None, [], ir.Span.unknown())
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([then_body], [], ir.Span.unknown()),
+            ir.ControlFlowBody(ir.Span.unknown()),
+            [],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(if_stmt)
         restored = ir.deserialize(data)
@@ -556,8 +568,8 @@ class TestStatementSerialization:
         # Check structural equality
         ir.assert_structural_equal(if_stmt, restored, enable_auto_mapping=True)
 
-        # Verify that else_body is None in the restored version
-        assert restored_if_stmt.else_body is None
+        # The omitted else branch stays empty after deserialization.
+        assert not restored_if_stmt.has_else()
 
     def test_serialize_for_stmt(self):
         """Test serialization of ForStmt."""
@@ -570,7 +582,9 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -595,7 +609,16 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [iter_arg1, iter_arg2], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i,
+            start,
+            stop,
+            step,
+            [iter_arg1, iter_arg2],
+            ir.ControlFlowBody([body], [iter_arg1, iter_arg2], ir.Span.unknown()),
+            [ir.Var("out1", x.type, x.span), ir.Var("out2", x.type, x.span)],
+            ir.Span.unknown(),
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -619,7 +642,9 @@ class TestStatementSerialization:
 
         body = ir.AssignStmt(x, ir.Add(x, i, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
@@ -636,7 +661,7 @@ class TestStatementSerialization:
         carried = ir.IterArg("carried", ir.ScalarType(dtype), initial, span)
         result = ir.Var("result", ir.ScalarType(dtype), span)
         condition = ir.Lt(carried, limit, DataType.BOOL, span)
-        body = ir.YieldStmt([ir.Add(carried, ir.ConstInt(1, dtype, span), dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(carried, ir.ConstInt(1, dtype, span), dtype, span)], span, span)
         loop = ir.WhileStmt(condition, [carried], body, [result], span)
 
         restored = ir.deserialize(ir.serialize(loop))
@@ -644,17 +669,17 @@ class TestStatementSerialization:
         ir.assert_structural_equal(loop, restored, enable_auto_mapping=True)
         assert isinstance(restored.condition, ir.Lt)
         assert restored.condition.left is restored.iter_args[0]
-        assert isinstance(restored.body, ir.YieldStmt)
-        increment = restored.body.value[0]
+        assert isinstance(restored.body, ir.ControlFlowBody)
+        increment = restored.body.yield_values[0]
         assert isinstance(increment, ir.Add)
         assert increment.left is restored.iter_args[0]
 
     def test_serialize_yield_stmt(self):
-        """Test serialization of YieldStmt."""
+        """Test serialization of ControlFlowBody."""
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
         y = ir.Var("y", ir.ScalarType(DataType.INT64), ir.Span.unknown())
 
-        yield_stmt = ir.YieldStmt([x, y], ir.Span.unknown())
+        yield_stmt = ir.ControlFlowBody([], [x, y], ir.Span.unknown(), ir.Span.unknown())
 
         data = ir.serialize(yield_stmt)
         restored = ir.deserialize(data)
@@ -764,7 +789,7 @@ class TestFunctionSerialization:
         body = ir.SeqStmts(
             [
                 ir.AssignStmt(result, ir.Add(x, y, DataType.INT64, ir.Span.unknown()), ir.Span.unknown()),
-                ir.YieldStmt([result], ir.Span.unknown()),
+                ir.ReturnStmt([result], ir.Span.unknown()),
             ],
             ir.Span.unknown(),
         )
@@ -812,7 +837,7 @@ class TestFunctionSerialization:
         """Test serialization of Program."""
         # Create a simple function
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())
-        body = ir.YieldStmt([x], ir.Span.unknown())
+        body = ir.ReturnStmt([x], ir.Span.unknown())
 
         func = ir.Function(
             "identity", [x], [ir.ScalarType(DataType.INT64)], body, ir.Span.unknown(), ir.FunctionType.InCore
@@ -925,8 +950,8 @@ class TestEdgeCases:
 
     def test_serialize_empty_collections(self):
         """Test serialization with empty collections."""
-        # YieldStmt with empty value list
-        yield_empty = ir.YieldStmt([], ir.Span.unknown())
+        # ControlFlowBody with empty value list
+        yield_empty = ir.ControlFlowBody([], [], ir.Span.unknown(), ir.Span.unknown())
         data = ir.serialize(yield_empty)
         restored = ir.deserialize(data)
         ir.assert_structural_equal(yield_empty, restored, enable_auto_mapping=True)
@@ -950,7 +975,9 @@ class TestEdgeCases:
         stop = ir.ConstInt(10, DataType.INT64, ir.Span.unknown())
         step = ir.ConstInt(1, DataType.INT64, ir.Span.unknown())
         body = ir.AssignStmt(i, start, ir.Span.unknown())
-        for_stmt_empty = ir.ForStmt(i, start, stop, step, [], body, [], ir.Span.unknown())
+        for_stmt_empty = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([body], [], ir.Span.unknown()), [], ir.Span.unknown()
+        )
         data = ir.serialize(for_stmt_empty)
         restored = ir.deserialize(data)
         ir.assert_structural_equal(for_stmt_empty, restored)
@@ -1371,7 +1398,7 @@ class TestLeadingCommentsRoundTrip:
             else:
                 out.append(list(stmt.leading_comments))
                 if isinstance(stmt, ir.ForStmt):
-                    out.extend(_collect(stmt.body))
+                    out.extend(_collect(stmt.body.stmts))
             return out
 
         func = list(restored.functions.values())[0]

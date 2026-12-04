@@ -156,66 +156,66 @@ class TestAssignStmt:
         assert isinstance(assign4.value, ir.Add)
 
 
-class TestYieldStmt:
-    """Test YieldStmt class."""
+class TestControlFlowBody:
+    """Test ControlFlowBody class."""
 
-    def test_yield_stmt_creation_with_value(self):
-        """Test creating a YieldStmt instance with a value."""
+    def test_body_creation_with_value(self):
+        """Test creating a ControlFlowBody instance with a value."""
         span = ir.Span("test.py", 1, 1, 1, 10)
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
-        yield_stmt = ir.YieldStmt([x], span)
+        body = ir.ControlFlowBody([], [x], span, span)
 
-        assert yield_stmt is not None
-        assert yield_stmt.span.filename == "test.py"
-        assert len(yield_stmt.value) == 1
-        assert isinstance(yield_stmt.value[0], ir.Var)
-        assert yield_stmt.value[0].name_hint == "x"
+        assert body is not None
+        assert body.span.filename == "test.py"
+        assert len(body.yield_values) == 1
+        assert isinstance(body.yield_values[0], ir.Var)
+        assert body.yield_values[0].name_hint == "x"
 
-    def test_yield_stmt_creation_without_value(self):
-        """Test creating a YieldStmt instance without a value."""
+    def test_body_creation_without_value(self):
+        """Test creating a ControlFlowBody instance without a value."""
         span = ir.Span("test.py", 1, 1, 1, 10)
-        yield_stmt = ir.YieldStmt(span)
+        body = ir.ControlFlowBody(span)
 
-        assert yield_stmt is not None
-        assert yield_stmt.span.filename == "test.py"
-        assert len(yield_stmt.value) == 0
+        assert body is not None
+        assert body.span.filename == "test.py"
+        assert len(body.yield_values) == 0
 
-    def test_yield_stmt_has_value_attribute(self):
-        """Test that YieldStmt has value attribute."""
+    def test_body_has_value_attribute(self):
+        """Test that ControlFlowBody has value attribute."""
         span = ir.Span("test.py", 10, 5, 10, 15)
         dtype = DataType.INT64
         a = ir.Var("a", ir.ScalarType(dtype), span)
-        yield_stmt = ir.YieldStmt([a], span)
+        body = ir.ControlFlowBody([], [a], span, span)
 
-        assert len(yield_stmt.value) == 1
-        assert isinstance(yield_stmt.value[0], ir.Var)
-        assert yield_stmt.value[0].name_hint == "a"
+        assert len(body.yield_values) == 1
+        assert isinstance(body.yield_values[0], ir.Var)
+        assert body.yield_values[0].name_hint == "a"
 
-    def test_yield_stmt_is_stmt(self):
-        """Test that YieldStmt is an instance of Stmt."""
+    def test_body_is_stmt(self):
+        """Test that ControlFlowBody inherits directly from IRNode."""
         span = ir.Span.unknown()
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
-        yield_stmt = ir.YieldStmt([x], span)
+        body = ir.ControlFlowBody([], [x], span, span)
 
-        assert isinstance(yield_stmt, ir.Stmt)
-        assert isinstance(yield_stmt, ir.IRNode)
+        assert not isinstance(body, ir.Stmt)
+        assert isinstance(body, ir.IRNode)
 
-    def test_yield_stmt_immutability(self):
-        """Test that YieldStmt attributes are immutable."""
+    def test_body_immutability(self):
+        """Test that ControlFlowBody attributes are immutable."""
         span = ir.Span("test.py", 1, 1, 1, 5)
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
         y = ir.Var("y", ir.ScalarType(dtype), span)
-        yield_stmt = ir.YieldStmt([x], span)
+        body = ir.ControlFlowBody([], [x], span, span)
 
         # Attempting to modify should raise AttributeError
         with pytest.raises(AttributeError):
-            yield_stmt.value = [y]  # type: ignore
+            body.yield_values = [y]  # type: ignore
 
-    def test_yield_stmt_with_multiple_vars(self):
-        """Test YieldStmt with multiple variables."""
+    def test_body_with_multiple_vars(self):
+        """Test ControlFlowBody with multiple variables."""
         span = ir.Span("test.py", 1, 1, 1, 10)
         dtype = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dtype), span)
@@ -223,28 +223,28 @@ class TestYieldStmt:
         z = ir.Var("z", ir.ScalarType(dtype), span)
 
         # Test with single Var
-        yield_stmt1 = ir.YieldStmt([x], span)
-        assert len(yield_stmt1.value) == 1
-        assert isinstance(yield_stmt1.value[0], ir.Var)
-        assert yield_stmt1.value[0].name_hint == "x"
+        body1 = ir.ControlFlowBody([], [x], span, span)
+        assert len(body1.yield_values) == 1
+        assert isinstance(body1.yield_values[0], ir.Var)
+        assert body1.yield_values[0].name_hint == "x"
 
         # Test with multiple Vars
-        yield_stmt2 = ir.YieldStmt([x, y], span)
-        assert len(yield_stmt2.value) == 2
-        assert isinstance(yield_stmt2.value[0], ir.Var)
-        assert isinstance(yield_stmt2.value[1], ir.Var)
-        assert yield_stmt2.value[0].name_hint == "x"
-        assert yield_stmt2.value[1].name_hint == "y"
+        body2 = ir.ControlFlowBody([], [x, y], span, span)
+        assert len(body2.yield_values) == 2
+        assert isinstance(body2.yield_values[0], ir.Var)
+        assert isinstance(body2.yield_values[1], ir.Var)
+        assert body2.yield_values[0].name_hint == "x"
+        assert body2.yield_values[1].name_hint == "y"
 
         # Test with three Vars
-        yield_stmt3 = ir.YieldStmt([x, y, z], span)
-        assert len(yield_stmt3.value) == 3
-        assert isinstance(yield_stmt3.value[0], ir.Var)
-        assert isinstance(yield_stmt3.value[1], ir.Var)
-        assert isinstance(yield_stmt3.value[2], ir.Var)
-        assert yield_stmt3.value[0].name_hint == "x"
-        assert yield_stmt3.value[1].name_hint == "y"
-        assert yield_stmt3.value[2].name_hint == "z"
+        body3 = ir.ControlFlowBody([], [x, y, z], span, span)
+        assert len(body3.yield_values) == 3
+        assert isinstance(body3.yield_values[0], ir.Var)
+        assert isinstance(body3.yield_values[1], ir.Var)
+        assert isinstance(body3.yield_values[2], ir.Var)
+        assert body3.yield_values[0].name_hint == "x"
+        assert body3.yield_values[1].name_hint == "y"
+        assert body3.yield_values[2].name_hint == "z"
 
 
 class TestReturnStmt:

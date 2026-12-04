@@ -310,7 +310,7 @@ class ConstantScalarFillLoopCanonicalizer : public IRMutator {
       return nullptr;
     }
 
-    auto body_stmts = FlattenToStmts(loop->body_);
+    auto body_stmts = loop->body_->stmts_->stmts_;
     if (body_stmts.empty()) return nullptr;
 
     std::vector<StmtPtr> rewritten;
@@ -686,6 +686,19 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
                                   std::vector<std::optional<Span>>& scalar_store_spans,
                                   std::vector<std::optional<Span>>& simt_store_spans);
 
+YieldAliasInfo AnalyzeStmtAliases(const ControlFlowBodyPtr& body, AliasOriginMap& origin_map,
+                                  std::vector<bool>& has_read, std::vector<bool>& has_write,
+                                  std::vector<std::optional<Span>>& dma_store_spans,
+                                  std::vector<std::optional<Span>>& scalar_store_spans,
+                                  std::vector<std::optional<Span>>& simt_store_spans) {
+  AnalyzeStmtAliases(body->stmts_, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
+                     simt_store_spans);
+  YieldAliasInfo info;
+  info.has_yield = !body->yield_values_.empty();
+  for (const auto& value : body->yield_values_) info.origins.push_back(GetAliasOrigins(value, origin_map));
+  return info;
+}
+
 void BindLoopOrigins(const std::vector<IterArgPtr>& iter_args, const std::vector<ParamOrigins>& origins,
                      AliasOriginMap& origin_map) {
   for (size_t i = 0; i < iter_args.size(); ++i) {
@@ -697,7 +710,7 @@ void BindLoopOrigins(const std::vector<IterArgPtr>& iter_args, const std::vector
   }
 }
 
-std::vector<ParamOrigins> AnalyzeLoopCarriedOrigins(const StmtPtr& body,
+std::vector<ParamOrigins> AnalyzeLoopCarriedOrigins(const ControlFlowBodyPtr& body,
                                                     const std::vector<IterArgPtr>& iter_args,
                                                     const AliasOriginMap& origin_map,
                                                     std::vector<bool>& has_read, std::vector<bool>& has_write,
@@ -821,7 +834,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
     auto then_yield = AnalyzeStmtAliases(if_stmt->then_body_, then_map, has_read, has_write, dma_store_spans,
                                          scalar_store_spans, simt_store_spans);
     YieldAliasInfo else_yield;
-    if (auto else_body = if_stmt->else_body_.value_or(nullptr)) {
+    if (auto else_body = if_stmt->else_body_; if_stmt->HasElse()) {
       auto else_map = origin_map;
       else_yield = AnalyzeStmtAliases(else_body, else_map, has_read, has_write, dma_store_spans,
                                       scalar_store_spans, simt_store_spans);
@@ -875,16 +888,6 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
       UpdateTensorAliasOrigin(while_stmt->return_vars_[i], origins, origin_map);
     }
     return {};
-  }
-
-  if (auto yield = As<YieldStmt>(stmt)) {
-    YieldAliasInfo info;
-    info.has_yield = true;
-    info.origins.reserve(yield->value_.size());
-    for (const auto& value : yield->value_) {
-      info.origins.push_back(GetAliasOrigins(value, origin_map));
-    }
-    return info;
   }
 
   return {};

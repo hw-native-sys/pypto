@@ -263,7 +263,11 @@ def test_shared_window_size_is_rechecked_in_each_lexical_scope(use, escape):
     use_stmt = ir.EvalStmt(operand, SPAN)
     then_body = ir.SeqStmts([ir.AssignStmt(size, _int(2048), SPAN), use_stmt], SPAN)
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), then_body, use_stmt if escape == "sibling_branch" else None, [], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody(then_body, [], SPAN),
+        ir.ControlFlowBody([use_stmt] if escape == "sibling_branch" else [], [], SPAN),
+        [],
+        SPAN,
     )
     body = ir.SeqStmts([branch, use_stmt], SPAN) if escape == "after_branch" else branch
     diagnostics = _verify(_program(body))
@@ -408,26 +412,16 @@ def test_function_attributes_cannot_hide_buffer_references(form):
 @pytest.mark.parametrize("scope_type", [ir.InCoreScopeStmt, ir.RuntimeScopeStmt, ir.ClusterScopeStmt])
 def test_scope_attributes_cannot_hide_buffer_references(scope_type, form):
     source = _var("source")
-    carrier = ir.ForStmt(
-        _var("i", ir.ScalarType(DataType.INDEX)),
-        _int(0),
-        _int(2),
-        _int(1),
-        [],
-        ir.ReturnStmt(SPAN),
-        [],
-        SPAN,
-        attrs={"hidden_buffer": _hidden_buffer_attr(source, form)},
-    )
-    # Scope attrs have no public mutation API. ForStmt supplies the same span,
-    # body and attrs wire fields; scope readers ignore its extra loop fields.
-    # Replace only the MessagePack node-kind string, without an optional Python
-    # MessagePack dependency or manually encoding buffer/attribute descriptors.
-    payload = bytes(ir.serialize(carrier))
-    marker = b"\xa4type\xa7ForStmt"
-    kind = scope_type.__name__.encode()
-    assert len(kind) < 32 and payload.count(marker) == 1
-    restored = ir.deserialize(payload.replace(marker, b"\xa4type" + bytes([0xA0 + len(kind)]) + kind))
+    kind = ir.ScopeKind[scope_type.__name__.removesuffix("ScopeStmt")]
+    builder = ir.IRBuilder()
+    with builder.function("test"):
+        with builder.scope(
+            kind,
+            manual=False if kind == ir.ScopeKind.Runtime else None,
+            attrs=[("hidden_buffer", _hidden_buffer_attr(source, form))],
+        ) as scope:
+            builder.emit(ir.ReturnStmt(SPAN))
+    restored = scope.get_result()
     assert isinstance(restored, scope_type)
     _assert_error(_program(restored), "Scope attribute 'hidden_buffer'")
 
@@ -440,7 +434,7 @@ def test_for_attributes_cannot_hide_buffer_references():
         _int(2),
         _int(1),
         [],
-        ir.YieldStmt(SPAN),
+        ir.ControlFlowBody(SPAN),
         [],
         SPAN,
         attrs={"hidden_buffer": [source]},
@@ -499,11 +493,15 @@ def test_control_flow_buffer_slots_are_rejected(kind, nested):
     condition = ir.ConstBool(True, SPAN)
     if kind == "if":
         body = ir.IfStmt(
-            condition, ir.YieldStmt([source], SPAN), ir.YieldStmt([source], SPAN), [result], SPAN
+            condition,
+            ir.ControlFlowBody([], [source], SPAN, SPAN),
+            ir.ControlFlowBody([], [source], SPAN, SPAN),
+            [result],
+            SPAN,
         )
     else:
         carry = ir.IterArg("carry", type_, source, SPAN)
-        yield_stmt = ir.YieldStmt([carry], SPAN)
+        yield_stmt = ir.ControlFlowBody([], [carry], SPAN, SPAN)
         if kind == "for":
             body = ir.ForStmt(
                 _var("i", ir.ScalarType(DataType.INDEX)),
@@ -522,16 +520,22 @@ def test_control_flow_buffer_slots_are_rejected(kind, nested):
 
 def test_buffer_yield_is_rejected_without_return_vars():
     source = _var("source")
-    branch = ir.IfStmt(ir.ConstBool(True, SPAN), ir.YieldStmt([source], SPAN), None, [], SPAN)
-    _assert_error(_program(branch, [source]), "Yield values")
+    with pytest.raises(ValueError, match="yield"):
+        ir.IfStmt(
+            ir.ConstBool(True, SPAN),
+            ir.ControlFlowBody([], [source], SPAN),
+            ir.ControlFlowBody(SPAN),
+            [],
+            SPAN,
+        )
 
 
 def test_scalar_control_flow_can_write_outer_buffers():
     source, destination = _var("source"), _var("destination")
     carry = ir.IterArg("carry", ir.ScalarType(DataType.INDEX), _int(0), SPAN)
     result = _var("result", carry.type)
-    body = ir.SeqStmts(
-        [ir.EvalStmt(_call("buffer.copy", [source, destination]), SPAN), ir.YieldStmt([carry], SPAN)], SPAN
+    body = ir.ControlFlowBody(
+        [ir.EvalStmt(_call("buffer.copy", [source, destination]), SPAN)], [carry], SPAN, SPAN
     )
     loop = ir.ForStmt(_var("i", carry.type), _int(0), _int(2), _int(1), [carry], body, [result], SPAN)
     assert _verify(_program(loop, [source, destination])) == []
@@ -570,7 +574,11 @@ def test_use_before_definition_is_checked_by_existing_verifier():
 def test_branch_local_allocation_cannot_escape_a_region_without_results():
     destination, local = _var("destination"), _var("local")
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), ir.AssignStmt(local, _allocation(local.type), SPAN), None, [], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody([ir.AssignStmt(local, _allocation(local.type), SPAN)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
     )
     use = ir.EvalStmt(_call("buffer.copy", [local, destination]), SPAN)
     _assert_error(_program(ir.SeqStmts([branch, use], SPAN), [destination]), "local", rule="UseAfterDefCheck")

@@ -92,7 +92,7 @@ class ScalarFloorDivModPlanner : public ir::IRVisitor {
     const bool inserted = start && ConstIntFitsDtype(start->value_, start->dtype()) &&
                           loop_lower_bounds_.try_emplace(var, start->value_).second;
     if (inserted) visited_types_.emplace_back();
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     if (inserted) {
       visited_types_.pop_back();
       loop_lower_bounds_.erase(var);

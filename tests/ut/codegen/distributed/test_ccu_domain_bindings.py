@@ -143,6 +143,17 @@ def _assert_local_bindings(source):
                     else stmt.orelse
                 )
                 execute(branch, env)
+            elif isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Tuple):
+                if isinstance(stmt.value, ast.Tuple):
+                    # Control-flow results are assigned together. Read each
+                    # source before changing any of the destination bindings.
+                    env.update(
+                        {
+                            target.id: value(expr, env)
+                            for target, expr in zip(stmt.targets[0].elts, stmt.value.elts, strict=True)
+                            if isinstance(target, ast.Name) and isinstance(expr, (ast.Name, ast.Constant))
+                        }
+                    )
             elif isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
                 expr = stmt.value
                 if (
@@ -591,14 +602,13 @@ def test_registration_cannot_be_interleaved_with_rank_submissions(ascend_backend
 
         def visit_for_stmt(self, op):
             assert self.registration is not None
-            assert isinstance(op.body, ir.SeqStmts)
             return ir.ForStmt(
                 op.loop_var,
                 op.start,
                 op.stop,
                 op.step,
                 op.iter_args,
-                ir.SeqStmts([self.registration, *op.body.stmts], op.span),
+                op.body.prepend_stmt(self.registration),
                 op.return_vars,
                 op.span,
             )

@@ -30,6 +30,53 @@ def _verify(program):
     return passes.PropertyVerifierRegistry.verify(props, program)
 
 
+def test_unmatched_final_producer_in_yield():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            lhs: pl.Tile[[1, 128], pl.FP32, pl.Mem.Mat],
+            rhs: pl.Tile[[128, 64], pl.FP32, pl.Mem.Mat],
+            cond: pl.Scalar[pl.BOOL],
+        ):
+            if cond:
+                _result = pl.yield_(pl.tile.gemv(lhs, rhs, acc_phase=pl.AccPhase.Partial))
+            else:
+                _result = pl.yield_(pl.tile.gemv(lhs, rhs, acc_phase=pl.AccPhase.Final))
+
+    # The producer exists only in the else body's yield expression. Report it
+    # at that region's exit exactly once.
+    diagnostics = _verify(Prog)
+    assert len(diagnostics) == 1
+    assert "must be consumed exactly once" in diagnostics[0].message
+    assert "before yielding from a control-flow region" in diagnostics[0].message
+
+
+@pytest.mark.parametrize("producer_phase", [pl.AccPhase.Partial, pl.AccPhase.Final])
+def test_final_store_in_yield(producer_phase):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            lhs: pl.Tile[[1, 128], pl.FP32, pl.Mem.Mat],
+            rhs: pl.Tile[[128, 64], pl.FP32, pl.Mem.Mat],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+        ):
+            for _i, (dst,) in pl.range(2, init_values=(out,)):
+                acc = pl.tile.gemv(lhs, rhs, acc_phase=producer_phase)
+                _result = pl.yield_(pl.tile.store(acc, [0, 0], dst, st_phase=pl.STPhase.Final))
+
+    # The store executes before the back edge, in the same region as its producer.
+    diagnostics = _verify(Prog)
+    if producer_phase == pl.AccPhase.Final:
+        assert diagnostics == []
+    else:
+        assert len(diagnostics) == 1
+        assert "must consume the exact SSA value" in diagnostics[0].message
+
+
 def _verify_storage(program):
     """Use the real storage passes before checking alias-dependent ordering."""
     backend.reset_for_testing()

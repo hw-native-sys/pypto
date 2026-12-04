@@ -61,14 +61,18 @@ def make_copy(*, stride: int | ir.Var = 32, dtype=DataType.FP32, dims=(32, 2, 1)
                 ir.AssignStmt(y, simt.thread_idx(ir.SimtAxis.Y), SPAN),
                 ir.IfStmt(
                     ir.Lt(x, n, DataType.BOOL, SPAN),
-                    ir.SeqStmts(
-                        [
-                            ir.AssignStmt(value, simt.load(a, [y, x]), SPAN),
-                            ir.EvalStmt(simt.store(b, [y, x], value), SPAN),
-                        ],
+                    ir.ControlFlowBody(
+                        ir.SeqStmts(
+                            [
+                                ir.AssignStmt(value, simt.load(a, [y, x]), SPAN),
+                                ir.EvalStmt(simt.store(b, [y, x], value), SPAN),
+                            ],
+                            SPAN,
+                        ),
+                        [],
                         SPAN,
                     ),
-                    None,
+                    ir.ControlFlowBody(SPAN),
                     [],
                     SPAN,
                 ),

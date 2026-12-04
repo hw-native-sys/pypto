@@ -842,7 +842,7 @@ class TensorConversionAnalysis : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     AddYieldFlows(op->then_body_, op->return_vars_);
-    if (op->else_body_) AddYieldFlows(*op->else_body_, op->return_vars_);
+    if (op->HasElse()) AddYieldFlows(op->else_body_, op->return_vars_);
     IRVisitor::VisitStmt_(op);
   }
 
@@ -894,15 +894,15 @@ class TensorConversionAnalysis : public IRVisitor {
     if (As<TileType>(var->GetType())) MarkTile(var.get());
   }
 
-  void AddYieldFlows(const StmtPtr& body, const std::vector<VarPtr>& targets) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+  void AddYieldFlows(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& targets) {
+    const auto& yield = body;
     if (!yield) return;
-    for (size_t i = 0; i < targets.size() && i < yield->value_.size(); ++i) {
-      AddFlow(yield->value_[i], targets[i]);
+    for (size_t i = 0; i < targets.size() && i < yield->yield_values_.size(); ++i) {
+      AddFlow(yield->yield_values_[i], targets[i]);
     }
   }
 
-  void AddLoopFlows(const StmtPtr& body, const std::vector<IterArgPtr>& iter_args,
+  void AddLoopFlows(const ControlFlowBodyPtr& body, const std::vector<IterArgPtr>& iter_args,
                     const std::vector<VarPtr>& returns) {
     std::vector<VarPtr> targets;
     targets.reserve(iter_args.size());
@@ -971,38 +971,33 @@ class TensorToTileMutator : public TypePropagatingMutator {
     INTERNAL_CHECK_SPAN(result, op->span_) << "Internal error: if conversion changed statement kind";
     yield_tile_targets_ = std::move(saved_targets);
     if (cache_policies_.empty() || !result->else_body_) return result;
-    auto then_yield = transform_utils::GetLastYieldStmt(result->then_body_);
-    auto else_yield = transform_utils::GetLastYieldStmt(*result->else_body_);
+    auto then_yield = result->then_body_;
+    auto else_yield = result->else_body_;
     if (!then_yield || !else_yield) return result;
-    for (size_t i = 0;
-         i < result->return_vars_.size() && i < then_yield->value_.size() && i < else_yield->value_.size();
+    for (size_t i = 0; i < result->return_vars_.size() && i < then_yield->yield_values_.size() &&
+                       i < else_yield->yield_values_.size();
          ++i) {
       // The merged GM handle can carry only a policy shared by both paths.
-      auto policy = GetCachePolicy(then_yield->value_[i]);
-      if (policy && policy == GetCachePolicy(else_yield->value_[i])) {
-        InheritCachePolicy(result->return_vars_[i], then_yield->value_[i]);
+      auto policy = GetCachePolicy(then_yield->yield_values_[i]);
+      if (policy && policy == GetCachePolicy(else_yield->yield_values_[i])) {
+        InheritCachePolicy(result->return_vars_[i], then_yield->yield_values_[i]);
       }
     }
     return result;
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    auto result = As<YieldStmt>(IRMutator::VisitStmt_(op));
-    auto values = result->value_;
-    std::vector<StmtPtr> stmts;
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    auto result = IRMutator::VisitControlFlowBody(op);
+    auto values = result->yield_values_;
+    auto stmts = result->stmts_->stmts_;
     for (size_t i = 0; i < values.size() && i < yield_tile_targets_.size(); ++i) {
       if (yield_tile_targets_[i] && AsTensorTypeLike(values[i]->GetType())) {
         values[i] = LoadTensorOperand(values[i], op->span_, stmts);
       }
       values[i] = PackColumnView(values[i], stmts, op->span_);
     }
-    if (values != result->value_) {
-      auto copy = MutableCopy(result);
-      copy->value_ = std::move(values);
-      result = std::move(copy);
-    }
-    stmts.push_back(result);
-    return SeqStmts::Flatten(std::move(stmts), op->span_);
+    if (values == result->yield_values_) return result;
+    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), op->span_, op->yield_span_);
   }
 
   /// Honour a ``pl.set_cache_policy`` declaration on a ``tile.load`` that was
@@ -1313,14 +1308,14 @@ class TensorToTileMutator : public TypePropagatingMutator {
         TypePropagatingMutator::VisitStmt_(LoopPtr(loop)));
     INTERNAL_CHECK_SPAN(converted, op->span_) << "Internal error: loop conversion changed statement kind";
     if (!cache_policies_.empty()) {
-      auto yield = transform_utils::GetLastYieldStmt(converted->body_);
+      auto yield = converted->body_;
       if (yield) {
-        for (size_t i = 0; i < converted->return_vars_.size() && i < yield->value_.size(); ++i) {
+        for (size_t i = 0; i < converted->return_vars_.size() && i < yield->yield_values_.size(); ++i) {
           // A zero-trip loop returns its initializer. Only propagate a policy
           // shared by both that value and the yielded GM handle.
           auto initial_policy = GetCachePolicy(converted->iter_args_[i]->initValue_);
-          if (initial_policy && initial_policy == GetCachePolicy(yield->value_[i])) {
-            InheritCachePolicy(converted->return_vars_[i], yield->value_[i]);
+          if (initial_policy && initial_policy == GetCachePolicy(yield->yield_values_[i])) {
+            InheritCachePolicy(converted->return_vars_[i], yield->yield_values_[i]);
           }
         }
       }
@@ -1765,10 +1760,9 @@ std::optional<ReturnedAssembleLoopRewrite> RewriteReturnedAssembleLoopToStore(
     }
 
     const auto& old_iter_arg = for_stmt->iter_args_[0];
-    auto body_stmts = FlattenToStmts(for_stmt->body_);
+    auto body_stmts = for_stmt->body_->stmts_->stmts_;
 
     AssignStmtPtr assemble_assign;
-    YieldStmtPtr yield_stmt;
     for (const auto& body_stmt : body_stmts) {
       auto assign = As<AssignStmt>(body_stmt);
       if (assign) {
@@ -1795,20 +1789,14 @@ std::optional<ReturnedAssembleLoopRewrite> RewriteReturnedAssembleLoopToStore(
         }
       }
 
-      if (auto yield = As<YieldStmt>(body_stmt)) {
-        if (yield->value_.size() != 1 || yield_stmt) return std::nullopt;
-        yield_stmt = yield;
-        continue;
-      }
-
       if (StmtUsesVar(body_stmt, old_iter_arg.get())) {
         return std::nullopt;
       }
     }
 
-    if (!assemble_assign || !yield_stmt) return std::nullopt;
+    if (!assemble_assign) return std::nullopt;
 
-    auto yielded_var = As<Var>(yield_stmt->value_[0]);
+    auto yielded_var = As<Var>(for_stmt->body_->yield_values_.front());
     if (!yielded_var || yielded_var.get() != assemble_assign->var_.get()) {
       return std::nullopt;
     }
@@ -1834,12 +1822,7 @@ std::optional<ReturnedAssembleLoopRewrite> RewriteReturnedAssembleLoopToStore(
         new_body_stmts.push_back(std::move(new_assign));
         continue;
       }
-      if (body_stmt == yield_stmt) {
-        auto new_yield = MutableCopy(yield_stmt);
-        new_yield->value_ = std::vector<ExprPtr>{store_var};
-        new_body_stmts.push_back(std::move(new_yield));
-        continue;
-      }
+
       new_body_stmts.push_back(body_stmt);
     }
 
@@ -1847,7 +1830,7 @@ std::optional<ReturnedAssembleLoopRewrite> RewriteReturnedAssembleLoopToStore(
                                                 for_stmt->return_vars_[0]->span_);
     auto new_for_stmt = MutableCopy(for_stmt);
     new_for_stmt->iter_args_ = std::vector<IterArgPtr>{new_iter_arg};
-    new_for_stmt->body_ = SeqStmts::Flatten(std::move(new_body_stmts), for_stmt->body_->span_);
+    new_for_stmt->body_ = for_stmt->body_->WithStmts(std::move(new_body_stmts))->WithYieldValues({store_var});
     new_for_stmt->return_vars_ = std::vector<VarPtr>{new_return_var};
 
     std::optional<size_t> dead_init_stmt_index;

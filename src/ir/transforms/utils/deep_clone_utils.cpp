@@ -309,5 +309,13 @@ DeepCloneResult DeepClone(const StmtPtr& body, const std::unordered_map<const Va
   return {cloned, mutator.GetVarMap()};
 }
 
+DeepCloneBodyResult DeepClone(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, ExprPtr>& var_map, bool clone_def_vars,
+                              const std::function<std::string(const std::string&)>& fresh_name) {
+  DeepCloneMutator mutator(var_map, clone_def_vars, fresh_name);
+  auto cloned = mutator.VisitControlFlowBody(body);
+  return {cloned, mutator.GetVarMap()};
+}
+
 }  // namespace ir
 }  // namespace pypto

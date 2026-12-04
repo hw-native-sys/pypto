@@ -70,7 +70,7 @@ class TestBasic:
         # InitMemRef's constants-only simplifier must retain storage-bearing
         # control flow while avoiding invalid bounds in its unreachable arm.
         assert len(branches) == 1
-        assert branches[0].else_body is not None
+        assert branches[0].has_else()
 
     def test_simple_load_add_store(self):
         """load-add-store sequence: Vec tiles get unique MemRefs, params get DDR."""
@@ -1695,8 +1695,8 @@ class TestDynamicValidShape:
         condition = ir.Eq(flag, ir.ConstInt(0, idx, span), ir.DataType.BOOL, span)
         if_stmt = ir.IfStmt(
             condition,
-            ir.YieldStmt([seed], span),
-            ir.YieldStmt([updated], span),
+            ir.ControlFlowBody([], [seed], span, span),
+            ir.ControlFlowBody([], [updated], span, span),
             [phi_var],
             span,
         )

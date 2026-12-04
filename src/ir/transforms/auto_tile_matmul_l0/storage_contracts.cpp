@@ -160,7 +160,7 @@ class SnapshotIndex : public IRVisitor {
       // iterations. Do not assume initializer lineage for all body reads.
       storage_[arg.get()] = UnknownStorage(arg);
     }
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
   }
 
@@ -170,14 +170,14 @@ class SnapshotIndex : public IRVisitor {
       storage_[arg.get()] = UnknownStorage(arg);
     }
     VisitExpr(op->condition_);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
-    if (op->else_body_) VisitStmt(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
     for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
   }
 

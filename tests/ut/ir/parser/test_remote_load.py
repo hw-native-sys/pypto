@@ -54,7 +54,7 @@ def _find_call(func: ir.Function, op_name: str) -> ir.Call:
             for s in stmt.stmts:
                 walk(s)
         if isinstance(stmt, ir.ForStmt):
-            walk(stmt.body)
+            walk(stmt.body.stmts)
 
     walk(func.body)
     assert found, f"no {op_name} call found in function body"

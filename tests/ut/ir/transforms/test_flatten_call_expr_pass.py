@@ -1281,10 +1281,10 @@ class TestFlattenCallInReturn:
 
 
 class TestFlattenCallInYield:
-    """Tests for flattening Call expressions that appear directly inside YieldStmt.
+    """Tests for flattening Call expressions that appear directly in yield values.
 
     Regression tests for issue #2229: `pl.yield_(some_call(...))` (no intermediate
-    variable) used to leave a YieldStmt-wrapped Call untouched. Passes that rewrite
+    variable) used to leave a yielded Call untouched. Passes that rewrite
     operations walk top-level AssignStmt/EvalStmt, so they silently skipped it — a
     `tensor.add` carried by a loop stayed `tensor.add` through
     ConvertTensorToTileOps while its operands became Tiles, and the tensor-level
@@ -1366,6 +1366,38 @@ class TestFlattenCallInYield:
                     t__tmp_v1: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(t__tmp_v1)
                 return out
+
+        After = passes.flatten_call_expr()(Before)
+        ir.assert_structural_equal(After, NormalizeIR(Expected))
+
+    def test_call_in_if_yield_stays_in_runtime_scope(self):
+        """The extracted tensor read must be in the C++ scope that declares its index."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, a: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.FP32]:
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        result = pl.yield_(pl.tensor.read(a, [idx]))
+                else:
+                    result = pl.yield_(pl.tensor.read(a, [0]))
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, a: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.FP32]:
+                if n > 0:
+                    with pl.scope(mode=pl.ScopeMode.MANUAL):
+                        idx = n + 1
+                        t__tmp_v0 = pl.tensor.read(a, [idx])
+                        result = pl.yield_(t__tmp_v0)
+                else:
+                    t__tmp_v1 = pl.tensor.read(a, [0])
+                    result = pl.yield_(t__tmp_v1)
+                return result
 
         After = passes.flatten_call_expr()(Before)
         ir.assert_structural_equal(After, NormalizeIR(Expected))

@@ -139,7 +139,7 @@ arithmetic does not wrap.
 
 | Header | Utilities |
 | ------ | --------- |
-| `transform_utils.h` | `Substitute`, `CollectDefVars`, `FindYieldStmt`, `FlattenToStmts`, `IsComputeTensorOp` |
+| `transform_utils.h` | `Substitute`, `CollectDefVars`, `ForEachControlFlowBody`, `FlattenToStmts`, `IsComputeTensorOp` |
 | `loop_state_repair.h` | `BuildDefMap`, loop rebuild helpers, `StripDeadIterArgs` |
 | `scope_outline_utils.h` | `VarCollector`, `ScopeOutliner`, `ScopeKindAbsenceVerifier` |
 | `deferred_wait_contract.h` | `ContainsDeferredWait`, `DeferredWaitContractValidator`, `kMaxDeferredConditionsPerWaiter` |

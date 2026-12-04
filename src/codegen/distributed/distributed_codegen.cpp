@@ -1107,8 +1107,9 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   std::string step = current_expr_value_;
   current_expr_value_ = "";
 
-  const auto seq = ir::As<ir::SeqStmts>(op->body_);
-  const auto dispatch = start == "0" && step == "1" ? RankLoopDispatch(seq) : nullptr;
+  const auto seq = op->body_->stmts_;
+  const auto dispatch =
+      op->iter_args_.empty() && start == "0" && step == "1" ? RankLoopDispatch(seq) : nullptr;
   auto gv = dispatch ? std::dynamic_pointer_cast<const ir::GlobalVar>(dispatch->op_) : nullptr;
   auto callee = gv ? program_->GetFunction(gv->name_) : nullptr;
   std::map<size_t, std::string> columns;
@@ -1130,81 +1131,102 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
       columns.emplace(i, column);
     }
   }
+  if (columns.empty()) {
+    EmitLoop("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):", op->iter_args_,
+             op->body_, op->return_vars_);
+    return;
+  }
   emitter_.EmitLine("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):");
   emitter_.IncreaseIndent();
 
-  if (!columns.empty()) {
-    for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
-      auto it = columns.find(i);
-      if (it == columns.end()) {
-        VisitStmt(seq->stmts_[i]);
-        continue;
-      }
-      const auto& col = it->second;
-      auto name = SanitizeName(ir::As<ir::AssignStmt>(seq->stmts_[i])->var_->name_hint_);
-      auto target = "tensors[\"" + name + "\"]";
-      emitter_.EmitLine("if " + col + " is None:");
-      emitter_.IncreaseIndent();
+  for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
+    auto it = columns.find(i);
+    if (it == columns.end()) {
       VisitStmt(seq->stmts_[i]);
-      emitter_.DecreaseIndent();
-      emitter_.EmitLine("else:");
-      emitter_.EmitLine("    " + target + " = " + col + "[0][" + loop_var + "]");
-      rank_wire_args_[name] = col + "[1][" + loop_var + "] if " + col + " is not None else " + target;
+      continue;
     }
-    VisitStmt(seq->stmts_.back());
-    rank_wire_args_.clear();
-  } else if (op->body_) {
-    VisitStmt(op->body_);
-  } else {
-    emitter_.EmitLine("pass");
+    const auto& col = it->second;
+    auto name = SanitizeName(ir::As<ir::AssignStmt>(seq->stmts_[i])->var_->name_hint_);
+    auto target = "tensors[\"" + name + "\"]";
+    emitter_.EmitLine("if " + col + " is None:");
+    emitter_.IncreaseIndent();
+    VisitStmt(seq->stmts_[i]);
+    emitter_.DecreaseIndent();
+    emitter_.EmitLine("else:");
+    emitter_.EmitLine("    " + target + " = " + col + "[0][" + loop_var + "]");
+    rank_wire_args_[name] = col + "[1][" + loop_var + "] if " + col + " is not None else " + target;
   }
-
+  VisitStmt(seq->stmts_.back());
+  rank_wire_args_.clear();
   emitter_.DecreaseIndent();
 }
 
-void DistributedCodegen::VisitStmt_(const ir::IfStmtPtr& op) {
-  INTERNAL_CHECK(op != nullptr) << "Internal error: null IfStmt";
-
-  // ConvertToSSA always appends an else carrying the phi's incoming values
-  // (convert_to_ssa_pass.cpp:936-939), so a phi is always defined on both paths.
-  INTERNAL_CHECK_SPAN(op->return_vars_.empty() || op->else_body_.has_value(), op->span_)
-      << "Internal error: IfStmt with return_vars_ must carry an else_body "
-         "holding the phi's incoming values";
-
+void DistributedCodegen::VisitStmt_(const ir::WhileStmtPtr& op) {
   VisitExpr(op->condition_);
-  const std::string condition = current_expr_value_;
-  current_expr_value_ = "";
+  const auto condition = std::exchange(current_expr_value_, "");
+  EmitLoop("while " + condition + ":", op->iter_args_, op->body_, op->return_vars_);
+}
 
-  // Merge each branch's yield into the phi name so post-if consumers see one
-  // name instead of a branch-local SSA name (issue #2180).
-  auto emit_yields = [&](const ir::StmtPtr& body) {
-    const auto yld = ir::transform_utils::GetLastYieldStmt(ir::transform_utils::UnwrapAutoScope(body));
-    if (!yld) return;
-    for (size_t i = 0; i < op->return_vars_.size() && i < yld->value_.size(); ++i) {
-      if (external_windows_.count(op->return_vars_[i].get())) continue;
-      VisitExpr(yld->value_[i]);
-      const std::string val = current_expr_value_;
-      current_expr_value_ = "";
-      const std::string phi = SanitizeName(op->return_vars_[i]->name_hint_);
-      if (ir::AsTensorTypeLike(op->return_vars_[i]->GetType())) {
-        emitter_.EmitLine("tensors[\"" + phi + "\"] = tensors[\"" + val + "\"]");
-      } else {
-        emitter_.EmitLine(phi + " = " + val);
-      }
+void DistributedCodegen::EmitLoop(const std::string& header, const std::vector<ir::IterArgPtr>& args,
+                                  const ir::ControlFlowBodyPtr& body,
+                                  const std::vector<ir::VarPtr>& results) {
+  std::vector<ir::VarPtr> carries(args.begin(), args.end());
+  std::vector<ir::ExprPtr> seeds;
+  seeds.reserve(args.size());
+  for (const auto& arg : args) seeds.push_back(arg->initValue_);
+  EmitBindings(carries, seeds);
+  emitter_.EmitLine(header);
+  emitter_.IncreaseIndent();
+  EmitRegion(body, carries);
+  emitter_.DecreaseIndent();
+  EmitBindings(results, std::vector<ir::ExprPtr>(args.begin(), args.end()));
+}
+
+bool DistributedCodegen::EmitBindings(const std::vector<ir::VarPtr>& targets,
+                                      const std::vector<ir::ExprPtr>& values) {
+  std::ostringstream lhs, rhs;
+  for (size_t i = 0; i < targets.size(); ++i) {
+    if (external_windows_.count(targets[i].get())) continue;
+    if (lhs.tellp() > 0) {
+      lhs << ", ";
+      rhs << ", ";
     }
-  };
+    const auto name = SanitizeName(targets[i]->name_hint_);
+    VisitExpr(values[i]);
+    const auto value = std::exchange(current_expr_value_, "");
+    if (ir::AsTensorTypeLike(targets[i]->GetType())) {
+      lhs << "tensors[\"" << name << "\"]";
+      rhs << "tensors[\"" << value << "\"]";
+    } else {
+      lhs << name;
+      rhs << value;
+    }
+  }
+  // Evaluate all sources before updating carries (a loop may swap two values).
+  if (lhs.tellp() == 0) return false;
+  emitter_.EmitLine(lhs.str() + " = " + rhs.str());
+  return true;
+}
 
+void DistributedCodegen::EmitRegion(const ir::ControlFlowBodyPtr& body,
+                                    const std::vector<ir::VarPtr>& targets) {
+  VisitStmt(body->stmts_);
+  const bool bound = EmitBindings(targets, body->yield_values_);
+  if (!bound && body->stmts_->stmts_.empty()) emitter_.EmitLine("pass");
+}
+
+void DistributedCodegen::VisitStmt_(const ir::IfStmtPtr& op) {
+  VisitExpr(op->condition_);
+  const auto condition = std::exchange(current_expr_value_, "");
   emitter_.EmitLine("if " + condition + ":");
   emitter_.IncreaseIndent();
-  VisitStmt(op->then_body_);
-  emit_yields(op->then_body_);
+  EmitRegion(op->then_body_, op->return_vars_);
   emitter_.DecreaseIndent();
 
-  if (op->else_body_.has_value()) {
+  if (op->HasElse()) {
     emitter_.EmitLine("else:");
     emitter_.IncreaseIndent();
-    VisitStmt(*op->else_body_);
-    emit_yields(*op->else_body_);
+    EmitRegion(op->else_body_, op->return_vars_);
     emitter_.DecreaseIndent();
   }
 }
@@ -1351,6 +1373,10 @@ void DistributedCodegen::VisitExpr_(const ir::VarPtr& op) {
       return;
     }
   }
+  current_expr_value_ = SanitizeName(op->name_hint_);
+}
+
+void DistributedCodegen::VisitExpr_(const ir::IterArgPtr& op) {
   current_expr_value_ = SanitizeName(op->name_hint_);
 }
 
@@ -1885,13 +1911,12 @@ void RejectNestedTensorCreate(const ir::StmtPtr& stmt, const std::string& contai
                                      << container
                                      << "). Pre-init hoisting requires static, unconditional allocation.";
   if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    RejectNestedTensorCreate(if_stmt->then_body_, "if-then");
-    if (if_stmt->else_body_.has_value()) {
-      RejectNestedTensorCreate(*if_stmt->else_body_,  // NOLINT(bugprone-unchecked-optional-access)
-                               "if-else");
+    RejectNestedTensorCreate(if_stmt->then_body_->stmts_, "if-then");
+    if (if_stmt->HasElse()) {
+      RejectNestedTensorCreate(if_stmt->else_body_->stmts_, "if-else");
     }
   } else if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    RejectNestedTensorCreate(for_stmt->body_, "for-loop");
+    RejectNestedTensorCreate(for_stmt->body_->stmts_, "for-loop");
   } else if (auto seq = std::dynamic_pointer_cast<const ir::SeqStmts>(stmt)) {
     for (const auto& s : seq->stmts_) RejectNestedTensorCreate(s, container);
   }
@@ -1914,13 +1939,13 @@ void CollectCommDomainScopes(const ir::StmtPtr& stmt, std::vector<ir::CommDomain
     return;
   }
   if (auto for_stmt = std::dynamic_pointer_cast<const ir::ForStmt>(stmt)) {
-    CollectCommDomainScopes(for_stmt->body_, out);
+    CollectCommDomainScopes(for_stmt->body_->stmts_, out);
     return;
   }
   if (auto if_stmt = std::dynamic_pointer_cast<const ir::IfStmt>(stmt)) {
-    CollectCommDomainScopes(if_stmt->then_body_, out);
-    if (if_stmt->else_body_.has_value()) {
-      CollectCommDomainScopes(*if_stmt->else_body_, out);  // NOLINT(bugprone-unchecked-optional-access)
+    CollectCommDomainScopes(if_stmt->then_body_->stmts_, out);
+    if (if_stmt->HasElse()) {
+      CollectCommDomainScopes(if_stmt->else_body_->stmts_, out);
     }
   }
 }

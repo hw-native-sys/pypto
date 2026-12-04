@@ -276,12 +276,7 @@ std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(
     return std::nullopt;
   }
 
-  std::vector<StmtPtr> body_stmts;
-  if (auto seq = As<SeqStmts>(loop->body_)) {
-    body_stmts = seq->stmts_;
-  } else {
-    body_stmts.push_back(loop->body_);
-  }
+  const auto& body_stmts = loop->body_->stmts_->stmts_;
 
   AssignStmtPtr candidate;
   CallPtr candidate_call;
@@ -393,11 +388,11 @@ std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(
   if (store_like_calls != 1 || !drain_assign || !drain_call) return std::nullopt;
 
   // Canonical loop-carried drain: target IterArg i -> drain result -> yield i.
-  auto yield = transform_utils::GetLastYieldStmt(loop->body_);
-  if (!yield || yield->value_.size() != loop->iter_args_.size()) return std::nullopt;
+  auto yield = loop->body_;
+  if (!yield || yield->yield_values_.size() != loop->iter_args_.size()) return std::nullopt;
   std::optional<size_t> yield_index;
-  for (size_t i = 0; i < yield->value_.size(); ++i) {
-    auto value = AsVarLike(yield->value_[i]);
+  for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
+    auto value = AsVarLike(yield->yield_values_[i]);
     if (value && value.get() == drain_assign->var_.get()) {
       if (yield_index) return std::nullopt;
       yield_index = i;

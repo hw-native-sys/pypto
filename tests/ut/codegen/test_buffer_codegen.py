@@ -136,8 +136,8 @@ def _gm_program(
     dst, dst_alloc = _alloc("dst", address=_int(4096) if addressed else None)
     branch = ir.IfStmt(
         condition,
-        _eval("buffer.add", dst, rhs, dst),
-        _eval("buffer.copy", lhs, dst),
+        ir.ControlFlowBody([_eval("buffer.add", dst, rhs, dst)], [], SPAN),
+        ir.ControlFlowBody([_eval("buffer.copy", lhs, dst)], [], SPAN),
         [],
         SPAN,
     )
@@ -237,14 +237,18 @@ def test_native_gm_runtime_windows_and_valid_casts_remain_inside_loop(tmp_path):
         _int(2),
         _int(1),
         [],
-        ir.SeqStmts(
-            [
-                ir.AssignStmt(column, ir.Mul(index, _int(16), DataType.INDEX, SPAN), SPAN),
-                allocation,
-                _eval("buffer.set_validshape", buffer, _window(rows, 32)),
-                _eval("buffer.load", source, _window(0, column), _window(rows, 32), buffer),
-                _eval("buffer.store", buffer, _window(0, column), _window(rows, 32), output),
-            ],
+        ir.ControlFlowBody(
+            ir.SeqStmts(
+                [
+                    ir.AssignStmt(column, ir.Mul(index, _int(16), DataType.INDEX, SPAN), SPAN),
+                    allocation,
+                    _eval("buffer.set_validshape", buffer, _window(rows, 32)),
+                    _eval("buffer.load", source, _window(0, column), _window(rows, 32), buffer),
+                    _eval("buffer.store", buffer, _window(0, column), _window(rows, 32), output),
+                ],
+                SPAN,
+            ),
+            [],
             SPAN,
         ),
         [],
@@ -339,7 +343,14 @@ def test_gm_tensor_carries_cannot_enter_legacy_control_flow_emission():
     result = ir.Var("result", tensor.type, SPAN)
     _, allocation = _alloc("buffer")
     loop = ir.ForStmt(
-        _scalar("i"), _int(0), _int(2), _int(1), [carry], ir.YieldStmt([carry], SPAN), [result], SPAN
+        _scalar("i"),
+        _int(0),
+        _int(2),
+        _int(1),
+        [carry],
+        ir.ControlFlowBody([], [carry], SPAN, SPAN),
+        [result],
+        SPAN,
     )
     with pytest.raises(ValueError, match="only scalar region results and carries"):
         _emit(_program([allocation, loop], [tensor]))
@@ -429,7 +440,7 @@ def _dynamic_loop_program(addressed, metadata=True):
         stmts.append(_eval("buffer.set_validshape", destination, ir.MakeTuple([extent, _int(32)], SPAN)))
     stmts.append(_eval("buffer.copy", destination, source))
     body = ir.SeqStmts(stmts, SPAN)
-    loop = ir.ForStmt(index, _int(0), count, _int(1), [], body, [], SPAN)
+    loop = ir.ForStmt(index, _int(0), count, _int(1), [], ir.ControlFlowBody(body, [], SPAN), [], SPAN)
     return _program([loop], [count])
 
 
@@ -468,8 +479,8 @@ def test_scalar_if_results_remain_ssa_while_buffer_writes_use_the_existing_handl
     destination, destination_alloc = _alloc("destination")
     branch = ir.IfStmt(
         condition,
-        ir.SeqStmts([_eval("buffer.mul", source, source, destination), ir.YieldStmt([_int(1)], SPAN)], SPAN),
-        ir.SeqStmts([_eval("buffer.copy", source, destination), ir.YieldStmt([_int(2)], SPAN)], SPAN),
+        ir.ControlFlowBody([_eval("buffer.mul", source, source, destination)], [_int(1)], SPAN, SPAN),
+        ir.ControlFlowBody([_eval("buffer.copy", source, destination)], [_int(2)], SPAN, SPAN),
         [selected],
         SPAN,
     )
@@ -507,29 +518,30 @@ def test_codegen_rejects_undefined_buffer_operands():
 def test_buffer_referenced_only_in_region_attributes_cannot_bypass_validation(owner, wrapped):
     hidden = ir.Var("hidden", _type(), SPAN)
     reference = ir.Add(hidden, _int(1), DataType.INDEX, SPAN) if wrapped else hidden
-    carrier = ir.ForStmt(
-        _scalar("i"),
-        _int(0),
-        _int(2),
-        _int(1),
-        [],
-        ir.EvalStmt(_int(0), SPAN),
-        [],
-        SPAN,
-        attrs={"hidden_buffer": reference},
-    )
     if owner == "ForStmt":
-        region = carrier
+        region = ir.ForStmt(
+            _scalar("i"),
+            _int(0),
+            _int(2),
+            _int(1),
+            [],
+            ir.ControlFlowBody([ir.EvalStmt(_int(0), SPAN)], [], SPAN),
+            [],
+            SPAN,
+            attrs={"hidden_buffer": reference},
+        )
     else:
-        # Scope attrs are compiler metadata with no public mutation API. Their
-        # readers consume the shared span/body/attrs fields and ignore the
-        # extra loop fields, so change just the serialized node-kind string.
-        payload = bytes(ir.serialize(carrier))
-        marker = b"\xa4type\xa7ForStmt"
-        kind = owner.encode()
-        assert len(kind) < 32 and payload.count(marker) == 1
-        region = ir.deserialize(payload.replace(marker, b"\xa4type" + bytes([0xA0 + len(kind)]) + kind))
-        assert isinstance(region, ir.ScopeStmt)
+        kind = ir.ScopeKind[owner.removesuffix("ScopeStmt")]
+        builder = ir.IRBuilder()
+        with builder.function("test"):
+            with builder.scope(
+                kind,
+                name_hint="region",
+                manual=False if kind == ir.ScopeKind.Runtime else None,
+                attrs=[("hidden_buffer", reference)],
+            ) as scope:
+                builder.emit(ir.EvalStmt(_int(0), SPAN))
+        region = scope.get_result()
     # A scalar wrapper may report its illegal operand before the attribute
     # diagnostic. Both forms must reach BufferIR instead of legacy emission.
     with pytest.raises(ValueError, match="Invalid Buffer IR.*cannot carry buffer handles"):
@@ -608,7 +620,9 @@ def test_buffer_referenced_only_in_gm_memref_cannot_bypass_validation(field):
 def test_non_index_for_induction_fails_before_emission(dtype):
     index = _scalar("i", dtype)
     _, allocation = _alloc("storage", _type(valid=(-1, 32)), [index])
-    loop = ir.ForStmt(index, _int(0), _int(16), _int(1), [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        index, _int(0), _int(16), _int(1), [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires an INDEX for-loop induction variable"):
         _emit(_program([loop]))
 
@@ -619,7 +633,9 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
     step_param = _scalar("step", dtype)
     step = ir.Add(step_param, _int(1, dtype), dtype, SPAN) if expression else step_param
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
         _emit(_program([loop], [step_param]))
 
@@ -627,7 +643,9 @@ def test_runtime_for_step_fails_before_emission(dtype, expression):
 @pytest.mark.parametrize("step", [_int(0), _int(-1), ir.Neg(_int(1), DataType.INDEX, SPAN)])
 def test_nonpositive_for_step_fails_before_emission(step):
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(_scalar("i"), _int(0), _int(16), step, [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), _int(16), step, [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires a provably positive constant for-loop step"):
         _emit(_program([loop]))
 
@@ -640,7 +658,14 @@ def test_native_positive_constant_for_step_with_runtime_bounds(tmp_path, dtype, 
     source, source_alloc = _alloc("source")
     destination, destination_alloc = _alloc("destination")
     loop = ir.ForStmt(
-        _scalar("i"), start, stop, step, [], _eval("buffer.copy", source, destination), [], SPAN
+        _scalar("i"),
+        start,
+        stop,
+        step,
+        [],
+        ir.ControlFlowBody([_eval("buffer.copy", source, destination)], [], SPAN),
+        [],
+        SPAN,
     )
     text = _emit(_program([source_alloc, destination_alloc, loop], [start, stop]))
     assert text.index("scf.for") < text.index("pto.tmov")
@@ -650,7 +675,9 @@ def test_native_positive_constant_for_step_with_runtime_bounds(tmp_path, dtype, 
 def test_unsigned_for_bound_fails_before_emission():
     stop = _scalar("stop", DataType.UINT8)
     _, allocation = _alloc("storage")
-    loop = ir.ForStmt(_scalar("i"), _int(0), stop, _int(1), [], allocation, [], SPAN)
+    loop = ir.ForStmt(
+        _scalar("i"), _int(0), stop, _int(1), [], ir.ControlFlowBody([allocation], [], SPAN), [], SPAN
+    )
     with pytest.raises(ValueError, match="requires INDEX or signed integer for-loop bounds"):
         _emit(_program([loop], [stop]))
 
@@ -725,13 +752,14 @@ def test_native_scalar_loop_carries_preserve_explicit_buffer_writes(tmp_path, lo
     result = _scalar("result")
     source, source_alloc = _alloc("source", _type(valid=(-1, -1)), [_int(16), _int(32)])
     destination, destination_alloc = _alloc("destination", _type(valid=(-1, -1)), [_int(16), _int(32)])
-    body = ir.SeqStmts(
+    body = ir.ControlFlowBody(
         [
             _eval("buffer.mul", source, source, destination),
             ir.AssignStmt(next_value, ir.Add(carried, _int(1), DataType.INDEX, SPAN), SPAN),
             _eval("buffer.copy", destination, source),
-            ir.YieldStmt([next_value], SPAN),
         ],
+        [next_value],
+        SPAN,
         SPAN,
     )
     if loop_kind == "for":
@@ -845,7 +873,15 @@ def test_native_explicit_buffer_stage_handles_empty_and_scalar_only_kernels(tmp_
     condition = _scalar("condition", DataType.BOOL)
     value = _scalar("value")
     body = (
-        [ir.IfStmt(condition, ir.AssignStmt(value, _int(2), SPAN), None, [], SPAN)]
+        [
+            ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([ir.AssignStmt(value, _int(2), SPAN)], [], SPAN),
+                ir.ControlFlowBody(SPAN),
+                [],
+                SPAN,
+            )
+        ]
         if with_scalar_body
         else []
     )
@@ -877,7 +913,7 @@ def test_loop_floor_divmod_uses_prepared_truncation(ir_stage):
         count,
         _int(1),
         [],
-        ir.AssignStmt(_scalar("r"), remainder, SPAN),
+        ir.ControlFlowBody([ir.AssignStmt(_scalar("r"), remainder, SPAN)], [], SPAN),
         [],
         SPAN,
     )

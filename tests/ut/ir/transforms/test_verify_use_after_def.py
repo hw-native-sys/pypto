@@ -83,7 +83,7 @@ def test_valid_return_var_after_for():
     iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
-    yield_stmt = ir.YieldStmt([iter_arg], span)
+    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
     for_stmt = ir.ForStmt(
         loop_var,
         ir.ConstInt(0, DataType.INT64, span),
@@ -143,7 +143,7 @@ def test_invalid_loop_var_used_after_loop():
         ir.ConstInt(10, DataType.INT64, span),
         ir.ConstInt(1, DataType.INT64, span),
         [],
-        for_body,
+        ir.ControlFlowBody([for_body], [], span),
         [],
         span,
     )
@@ -310,7 +310,7 @@ def test_valid_then_only_leak_visible_after_if():
 
     # x is defined only in the then-branch, no else branch, no return_vars
     def_x = ir.AssignStmt(x, a, span)
-    if_stmt = ir.IfStmt(cond, def_x, None, [], span)
+    if_stmt = ir.IfStmt(cond, ir.ControlFlowBody([def_x], [], span), ir.ControlFlowBody(span), [], span)
     # use x after the if — UseAfterDef should NOT flag this
     use_x = ir.AssignStmt(y, x, span)
     ret = ir.ReturnStmt([a], span)
@@ -407,7 +407,13 @@ def test_lexical_mode_restores_body_definitions_without_changing_legacy_leaks(le
     local = ir.Var("local", type_, span)
     definition = ir.AssignStmt(local, outer, span)
     if kind == "if":
-        scope = ir.IfStmt(ir.ConstBool(True, span), definition, None, [], span)
+        scope = ir.IfStmt(
+            ir.ConstBool(True, span),
+            ir.ControlFlowBody([definition], [], span),
+            ir.ControlFlowBody(span),
+            [],
+            span,
+        )
     elif kind == "for":
         scope = ir.ForStmt(
             ir.Var("i", type_, span),
@@ -415,12 +421,14 @@ def test_lexical_mode_restores_body_definitions_without_changing_legacy_leaks(le
             ir.ConstInt(1, DataType.INDEX, span),
             ir.ConstInt(1, DataType.INDEX, span),
             [],
-            definition,
+            ir.ControlFlowBody([definition], [], span),
             [],
             span,
         )
     else:
-        scope = ir.WhileStmt(ir.ConstBool(True, span), [], definition, [], span)
+        scope = ir.WhileStmt(
+            ir.ConstBool(True, span), [], ir.ControlFlowBody([definition], [], span), [], span
+        )
     body = ir.SeqStmts([scope, ir.EvalStmt(local, span), ir.EvalStmt(outer, span)], span)
     errors = _scope_mode_errors(body, [outer], lexical=lexical)
     assert len(errors) == int(lexical)
@@ -435,8 +443,8 @@ def test_sibling_branch_cannot_see_then_definition(lexical):
     local = ir.Var("local", outer.type, span)
     branch = ir.IfStmt(
         ir.ConstBool(True, span),
-        ir.AssignStmt(local, outer, span),
-        ir.EvalStmt(local, span),
+        ir.ControlFlowBody([ir.AssignStmt(local, outer, span)], [], span),
+        ir.ControlFlowBody([ir.EvalStmt(local, span)], [], span),
         [],
         span,
     )
@@ -456,8 +464,12 @@ def test_lexical_mode_restores_deep_scopes_and_large_enclosing_environment():
         sibling = ir.Var(f"sibling_{depth}", type_, span)
         body = ir.IfStmt(
             ir.ConstBool(True, span),
-            body,
-            ir.SeqStmts([ir.AssignStmt(sibling, params[depth], span), ir.EvalStmt(sibling, span)], span),
+            ir.ControlFlowBody([body], [], span),
+            ir.ControlFlowBody(
+                ir.SeqStmts([ir.AssignStmt(sibling, params[depth], span), ir.EvalStmt(sibling, span)], span),
+                [],
+                span,
+            ),
             [],
             span,
         )
@@ -477,7 +489,7 @@ def test_lexical_mode_preserves_while_carry_and_outer_bindings():
     loop = ir.WhileStmt(
         ir.Gt(carry, ir.ConstInt(0, DataType.INDEX, span), DataType.BOOL, span),
         [carry],
-        ir.SeqStmts([ir.EvalStmt(outer, span), ir.YieldStmt([carry], span)], span),
+        ir.ControlFlowBody([ir.EvalStmt(outer, span)], [carry], span, span),
         [result],
         span,
     )

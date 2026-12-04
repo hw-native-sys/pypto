@@ -60,7 +60,9 @@ def _for_stmts(stmt) -> list[ir.ForStmt]:
     def walk(node) -> None:
         if node is None:
             return
-        if isinstance(node, ir.ForStmt):
+        if isinstance(node, ir.ControlFlowBody):
+            walk(node.stmts)
+        elif isinstance(node, ir.ForStmt):
             found.append(node)
             walk(node.body)
         elif isinstance(node, ir.SeqStmts):

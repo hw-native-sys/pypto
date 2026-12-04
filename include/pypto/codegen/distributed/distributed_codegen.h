@@ -137,6 +137,7 @@ class DistributedCodegen : public CodegenBase {
   void VisitStmt_(const ir::EvalStmtPtr& op) override;
   void VisitStmt_(const ir::ReturnStmtPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
+  void VisitStmt_(const ir::WhileStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::CommDomainScopeStmtPtr& op) override;
@@ -145,6 +146,7 @@ class DistributedCodegen : public CodegenBase {
   void VisitExpr_(const ir::CallPtr& op) override;
   void VisitExpr_(const ir::SubmitPtr& op) override;
   void VisitExpr_(const ir::VarPtr& op) override;
+  void VisitExpr_(const ir::IterArgPtr& op) override;
   void VisitExpr_(const ir::ConstIntPtr& op) override;
   void VisitExpr_(const ir::ConstFloatPtr& op) override;
   void VisitExpr_(const ir::ConstBoolPtr& op) override;
@@ -188,6 +190,11 @@ class DistributedCodegen : public CodegenBase {
   void VisitExpr_(const ir::CastPtr& op) override;
 
  private:
+  bool EmitBindings(const std::vector<ir::VarPtr>& targets, const std::vector<ir::ExprPtr>& values);
+  void EmitRegion(const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& targets);
+  void EmitLoop(const std::string& header, const std::vector<ir::IterArgPtr>& args,
+                const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& results);
+
   // Code structure emission
   void EmitImports();
   void EmitExternalWindowArgs(const ir::FunctionPtr& func);

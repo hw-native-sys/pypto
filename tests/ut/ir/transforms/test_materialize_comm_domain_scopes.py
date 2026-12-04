@@ -77,7 +77,7 @@ def _find_window_calls(func: ir.Function) -> list[ir.AssignStmt]:
             for s in stmt.stmts:
                 walk(s)
         if isinstance(stmt, ir.ForStmt):
-            walk(stmt.body)
+            walk(stmt.body.stmts)
         if isinstance(stmt, ir.ScopeStmt):
             walk(stmt.body)
 
@@ -106,7 +106,7 @@ def _get_comm_domain_scopes(func: ir.Function) -> list[ir.CommDomainScopeStmt]:
             for s in stmt.stmts:
                 walk(s)
         if isinstance(stmt, ir.ForStmt):
-            walk(stmt.body)
+            walk(stmt.body.stmts)
         if isinstance(stmt, ir.ScopeStmt):
             walk(stmt.body)
 
@@ -122,9 +122,9 @@ def _flatten_stmts(stmt: ir.Stmt) -> list[ir.Stmt]:
     if isinstance(stmt, ir.ScopeStmt):
         result.extend(_flatten_stmts(stmt.body))
     if isinstance(stmt, ir.ForStmt):
-        result.extend(_flatten_stmts(stmt.body))
+        result.extend(_flatten_stmts(stmt.body.stmts))
     if isinstance(stmt, ir.WhileStmt):
-        result.extend(_flatten_stmts(stmt.body))
+        result.extend(_flatten_stmts(stmt.body.stmts))
     return result
 
 

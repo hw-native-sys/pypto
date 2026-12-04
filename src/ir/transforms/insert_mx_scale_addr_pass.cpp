@@ -79,6 +79,11 @@ class MxScaleAddrInserter : public IRMutator {
   // SeqStmts, so if/for/while (and even the function body) may be a bare AssignStmt.
   // SeqStmts bodies use VisitStmt_(SeqStmts); bare MX matmul assigns are wrapped
   // into a SeqStmts with the inserted bindings (same pattern as InsertCommFence).
+  ControlFlowBodyPtr RewriteBody(const ControlFlowBodyPtr& body) {
+    auto stmts = EnsureFlatSeqStmts(RewriteBody(body->stmts_), body->stmts_);
+    return stmts == body->stmts_ ? body : body->WithStmts(stmts);
+  }
+
   StmtPtr RewriteBody(const StmtPtr& body) {
     ClearBindings();
     if (As<SeqStmts>(body)) return VisitStmt(body);
@@ -139,12 +144,11 @@ class MxScaleAddrInserter : public IRMutator {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto new_then = RewriteBody(op->then_body_);
-    std::optional<StmtPtr> new_else = op->else_body_;
-    if (op->else_body_.has_value()) new_else = RewriteBody(op->else_body_.value());
+    auto new_else = op->else_body_;
+    if (op->HasElse()) new_else = RewriteBody(op->else_body_);
     ClearBindings();
     const bool then_changed = new_then.get() != op->then_body_.get();
-    const bool else_changed =
-        op->else_body_.has_value() && new_else.has_value() && new_else->get() != op->else_body_->get();
+    const bool else_changed = op->HasElse() && new_else.get() != op->else_body_.get();
     if (!then_changed && !else_changed) return op;
     auto result = MutableCopy(op);
     result->then_body_ = std::move(new_then);
@@ -243,7 +247,7 @@ class MxScaleAddrInserter : public IRMutator {
   }
 
   template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op, const StmtPtr& body) {
+  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
     auto new_body = RewriteBody(body);
     ClearBindings();
     if (new_body.get() == body.get()) return op;

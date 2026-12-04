@@ -820,13 +820,8 @@ def test_legalize_packed_dn_cast_preserves_loop_backedge(dtype, loop_kind):
     alias = ir.Var("alias", carry_type, span)
     converted = ir.Var("converted", cast_type, span)
     result = ir.Var("result", carry_type, span)
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(alias, argument, span),
-            ir.AssignStmt(converted, cast, span),
-            ir.YieldStmt([converted], span),
-        ],
-        span,
+    body = ir.ControlFlowBody(
+        [ir.AssignStmt(alias, argument, span), ir.AssignStmt(converted, cast, span)], [converted], span, span
     )
     if loop_kind == "for":
         loop = ir.ForStmt(
@@ -868,7 +863,7 @@ def test_legalize_packed_dn_cast_preserves_loop_backedge(dtype, loop_kind):
     binder = packed_loop.iter_args[0]
     assert isinstance(binder.type, ir.TileType)
     assert binder.type.memref is storage
-    assert isinstance(packed_loop.body, ir.SeqStmts)
+    assert isinstance(packed_loop.body.stmts, ir.SeqStmts)
     binding = packed_loop.body.stmts[0]
     assert isinstance(binding, ir.AssignStmt)
     assert binding.value is binder

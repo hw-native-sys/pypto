@@ -59,8 +59,7 @@ HALF_ROWS = ROWS_PER_CORE // 2
 # ---------------------------------------------------------------------------------------------
 # The layer body, in two arms. They are written out in full rather than selected by a Python
 # ``if`` INSIDE the spmd body on purpose: a Python ``if`` in a device region is not folded, it
-# becomes IR control flow, and an if-body whose tail is a loop with non-empty return_vars is
-# rejected ("control-flow body tail must be YieldStmt").
+# becomes IR control flow and changes the workload under test.
 # ---------------------------------------------------------------------------------------------
 
 

@@ -52,7 +52,6 @@ namespace ir {
 namespace {
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
-const auto& GetLastYieldStmt = transform_utils::GetLastYieldStmt;
 
 StmtPtr FinalizeNestedTpopTfrees(const StmtPtr& stmt, core_affinity::CoreSide side,
                                  const std::unordered_map<const Var*, VarPtr>& tpop_var_remap,
@@ -206,7 +205,8 @@ class NestedFifoValidator : public IRVisitor {
 
 std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, core_affinity::CoreSide side,
                                             const std::unordered_map<const Var*, VarPtr>& tpop_var_remap,
-                                            bool reject_escaping_borrows, const ProgramPtr& program) {
+                                            bool reject_escaping_borrows, const ProgramPtr& program,
+                                            std::vector<ExprPtr>& yield_values, const Span& yield_span) {
   std::vector<StmtPtr> normalized_inputs;
   normalized_inputs.reserve(stmts.size());
   for (const auto& stmt : stmts) {
@@ -329,20 +329,22 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
   std::function<void(const StmtPtr&, TpopVarRemap&)> propagate_stmt_aliases_into;
   std::function<TpopVarRemap(const std::vector<StmtPtr>&, const TpopVarRemap&)> build_body_alias_map;
   auto propagate_if_return_aliases_into = [&](const IfStmtPtr& if_stmt, TpopVarRemap& remap) {
-    auto then_map = build_body_alias_map(FlattenBody(if_stmt->then_body_), remap);
-    auto then_yield = GetLastYieldStmt(if_stmt->then_body_);
+    auto then_map = build_body_alias_map(if_stmt->then_body_->stmts_->stmts_, remap);
+    auto then_yield = if_stmt->then_body_;
     auto else_map = remap;
-    YieldStmtPtr else_yield;
-    if (if_stmt->else_body_) {
-      else_map = build_body_alias_map(FlattenBody(*if_stmt->else_body_), remap);
-      else_yield = GetLastYieldStmt(*if_stmt->else_body_);
+    ControlFlowBodyPtr else_yield;
+    if (if_stmt->HasElse()) {
+      else_map = build_body_alias_map(if_stmt->else_body_->stmts_->stmts_, remap);
+      else_yield = if_stmt->else_body_;
     }
     for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
       const auto& result = if_stmt->return_vars_[i];
-      auto left = result_roots(then_yield && i < then_yield->value_.size() ? then_yield->value_[i] : nullptr,
-                               then_map, result->GetType());
-      auto right = result_roots(else_yield && i < else_yield->value_.size() ? else_yield->value_[i] : nullptr,
-                                else_map, result->GetType());
+      auto left = result_roots(
+          then_yield && i < then_yield->yield_values_.size() ? then_yield->yield_values_[i] : nullptr,
+          then_map, result->GetType());
+      auto right = result_roots(
+          else_yield && i < else_yield->yield_values_.size() ? else_yield->yield_values_[i] : nullptr,
+          else_map, result->GetType());
       for (size_t j = 0; j < left.size(); ++j) {
         if (left[j] == right[j]) continue;
         CHECK_SPAN(!reject_escaping_borrows, if_stmt->span_)
@@ -354,23 +356,22 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
     }
   };
 
-  auto propagate_loop_return_aliases_into = [&](const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  auto propagate_loop_return_aliases_into = [&](const std::vector<IterArgPtr>& iter_args,
+                                                const ControlFlowBodyPtr& body,
                                                 const std::vector<VarPtr>& return_vars, TpopVarRemap& remap) {
     TpopVarRemap body_map = remap;
     for (const auto& iter_arg : iter_args) {
       bind_roots(iter_arg, result_roots(iter_arg->initValue_, remap, iter_arg->GetType()), body_map);
     }
-    body_map = build_body_alias_map(FlattenBody(body), body_map);
-    auto yield_stmt = GetLastYieldStmt(body);
-    if (!yield_stmt) return;
-    for (size_t i = 0; i < return_vars.size() && i < yield_stmt->value_.size(); ++i) {
+    body_map = build_body_alias_map(body->stmts_->stmts_, body_map);
+    for (size_t i = 0; i < return_vars.size() && i < body->yield_values_.size(); ++i) {
       // The backedge SSA value may be defined only in the loop body. A zero-trip
       // result instead takes the initial value, so both paths must agree.
       const auto& result = return_vars[i];
-      auto yielded = result_roots(yield_stmt->value_[i], body_map, result->GetType());
+      auto yielded = result_roots(body->yield_values_[i], body_map, result->GetType());
       if (reject_escaping_borrows && i < iter_args.size()) {
         auto initial = result_roots(iter_args[i]->initValue_, remap, result->GetType());
-        CHECK_SPAN(initial == yielded, yield_stmt->span_)
+        CHECK_SPAN(initial == yielded, body->yield_span_)
             << "FIFO-backed Tile loop carry must preserve the same received slot, including zero iterations; "
                "materialize independent Tile storage before carrying a different buffer";
       }
@@ -473,10 +474,9 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
     }
 
     const auto& stmt = normalized_inputs[i];
-    const auto yield = As<YieldStmt>(stmt);
     const auto ret = As<ReturnStmt>(stmt);
-    if (reject_escaping_borrows && (yield || ret)) {
-      for (const auto& value : yield ? yield->value_ : ret->value_) {
+    if (reject_escaping_borrows && ret) {
+      for (const auto& value : ret->value_) {
         check_escape(value, local_tpop_var_remap, stmt->span_);
       }
     }
@@ -503,6 +503,24 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
 
   if (tpop_order.empty()) {
     return normalized_inputs;
+  }
+
+  // Body results are read after the last statement. Hold each borrowed slot
+  // until its exported view can be copied, including slots reached through tuples.
+  const auto exit = normalized_inputs.size();
+  var_collectors::VarDefUseCollector yielded;
+  for (const auto& value : yield_values) {
+    if (reject_escaping_borrows) check_escape(value, local_tpop_var_remap, yield_span);
+    yielded.VisitExpr(value);
+  }
+  for (const Var* ref : yielded.var_uses) {
+    if (auto tuple = tuple_roots.find(ref); tuple != tuple_roots.end()) {
+      for (const auto& root : tuple->second) {
+        if (root) chains.at(root.get()).last_use_idx = exit;
+      }
+    }
+    auto chain = chains.find(CanonicalizeTpopRef(ref, local_tpop_var_remap));
+    if (chain != chains.end()) chain->second.last_use_idx = exit;
   }
 
   std::vector<bool> remove_existing_tfree(normalized_inputs.size(), false);
@@ -538,48 +556,40 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
   for (size_t i = 0; i < normalized_inputs.size(); ++i) {
     auto deferred_it = deferred_tfrees.find(i);
     const bool has_deferred = deferred_it != deferred_tfrees.end();
-    auto result_stmt = normalized_inputs[i];
-    const auto yield = As<YieldStmt>(result_stmt);
-    const bool is_terminator = yield != nullptr;
-    if (has_deferred && is_terminator) {
-      // A branch/loop-local receive cannot outlive its release. Materialize
-      // Tile-only yield values before the frees, so later phi lowering reads
-      // independent storage. Copy the yielded view, not just its FIFO root.
-      // RegScope functions already reject these escapes above.
-      auto copied_yield = MutableCopy(yield);
-      for (auto& value : copied_yield->value_) {
-        VarPtr received;
-        if (!try_resolve_canonical_tpop(value, local_tpop_var_remap, &received)) continue;
-        auto tile = As<TileType>(received->GetType());
-        INTERNAL_CHECK_SPAN(tile && tile->memory_space_.has_value(), yield->span_)
-            << "Internal error: received Tile must have a memory space before FIFO yield materialization";
-        // Only Vec receives have a supported same-space materialization here.
-        // AIC receives reside in Mat: copying them would emit Mat-to-Mat TMOV,
-        // which is unsupported on A2/A3. Do not assume a legal copy on another
-        // backend without a corresponding lowering and lifetime contract.
-        CHECK_SPAN(tile->memory_space_ == MemorySpace::Vec, yield->span_)
-            << "Yielding a branch/loop-local FIFO-backed Tile is only supported in Vec memory; "
-               "consume the Mat receive inside its defining branch or loop before yielding";
-        auto copy = OpRegistry::GetInstance().Create(
-            "tile.move", {value}, {{"target_memory", std::any(*tile->memory_space_)}}, yield->span_);
-        auto source = AsVarLike(value);
-        auto name =
-            auto_name::AddQualifier(source ? source->name_hint_ : received->name_hint_, "fifo_result");
-        auto copied = std::make_shared<Var>(name, copy->GetType(), yield->span_);
-        result.push_back(std::make_shared<AssignStmt>(copied, copy, yield->span_));
-        value = copied;
-      }
-      result_stmt = copied_yield;
-      // Keep YieldStmt last: downstream control-flow passes require it to be
-      // the terminator even when the last FIFO consumer was a yielded value.
-      result.insert(result.end(), deferred_it->second.begin(), deferred_it->second.end());
-    }
     if (!remove_existing_tfree[i]) {
-      result.push_back(result_stmt);
+      result.push_back(normalized_inputs[i]);
     }
-    if (has_deferred && !is_terminator) {
+    if (has_deferred) {
       result.insert(result.end(), deferred_it->second.begin(), deferred_it->second.end());
     }
+  }
+  if (auto frees = deferred_tfrees.find(exit); frees != deferred_tfrees.end()) {
+    // A branch/loop-local receive cannot outlive its release. Materialize
+    // Tile-only yield values before the frees, so later phi lowering reads
+    // independent storage. Copy the yielded view, not just its FIFO root.
+    // RegScope functions already reject these escapes above.
+    for (auto& value : yield_values) {
+      VarPtr received;
+      if (!try_resolve_canonical_tpop(value, local_tpop_var_remap, &received)) continue;
+      auto tile = As<TileType>(received->GetType());
+      INTERNAL_CHECK_SPAN(tile && tile->memory_space_.has_value(), yield_span)
+          << "Internal error: received Tile must have a memory space before FIFO yield materialization";
+      // Only Vec receives have a supported same-space materialization here.
+      // AIC receives reside in Mat: copying them would emit Mat-to-Mat TMOV,
+      // which is unsupported on A2/A3. Do not assume a legal copy on another
+      // backend without a corresponding lowering and lifetime contract.
+      CHECK_SPAN(tile->memory_space_ == MemorySpace::Vec, yield_span)
+          << "Yielding a branch/loop-local FIFO-backed Tile is only supported in Vec memory; "
+             "consume the Mat receive inside its defining branch or loop before yielding";
+      auto copy = OpRegistry::GetInstance().Create(
+          "tile.move", {value}, {{"target_memory", std::any(*tile->memory_space_)}}, yield_span);
+      auto source = AsVarLike(value);
+      auto name = auto_name::AddQualifier(source ? source->name_hint_ : received->name_hint_, "fifo_result");
+      auto copied = std::make_shared<Var>(name, copy->GetType(), yield_span);
+      result.push_back(std::make_shared<AssignStmt>(copied, copy, yield_span));
+      value = copied;
+    }
+    result.insert(result.end(), frees->second.begin(), frees->second.end());
   }
   return result;
 }
@@ -610,7 +620,9 @@ std::vector<StmtPtr> FinalizeTpopTfrees(const std::vector<StmtPtr>& stmts, core_
     finder.VisitStmt(stmt);
     if (finder.found) break;
   }
-  auto finalized = FinalizeTpopTfreesImpl(stmts, side, tpop_var_remap, finder.found, program);
+  std::vector<ExprPtr> no_yields;
+  auto finalized =
+      FinalizeTpopTfreesImpl(stmts, side, tpop_var_remap, finder.found, program, no_yields, Span::unknown());
   if (finder.found) {
     NestedFifoValidator validator;
     for (const auto& stmt : finalized) validator.VisitStmt(stmt);
@@ -625,25 +637,25 @@ namespace {
 StmtPtr FinalizeNestedTpopTfrees(const StmtPtr& stmt, core_affinity::CoreSide side,
                                  const std::unordered_map<const Var*, VarPtr>& tpop_var_remap,
                                  bool reject_escaping_borrows, const ProgramPtr& program) {
-  if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-    auto new_body = tpop_tfree::FinalizeTpopTfreesImpl(FlattenBody(for_stmt->body_), side, tpop_var_remap,
-                                                       reject_escaping_borrows, program);
-    return loop_repair::RebuildForStmt(for_stmt, loop_repair::MakeBody(new_body, for_stmt->span_));
+  auto finalize_body = [&](const ControlFlowBodyPtr& body) {
+    auto values = body->yield_values_;
+    auto stmts =
+        tpop_tfree::FinalizeTpopTfreesImpl(body->stmts_->stmts_, side, tpop_var_remap,
+                                           reject_escaping_borrows, program, values, body->yield_span_);
+    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
+                                             body->yield_span_);
+  };
+  if (auto loop = As<ForStmt>(stmt)) {
+    return loop_repair::RebuildForStmt(loop, finalize_body(loop->body_));
   }
-  if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    auto new_then = tpop_tfree::FinalizeTpopTfreesImpl(FlattenBody(if_stmt->then_body_), side, tpop_var_remap,
-                                                       reject_escaping_borrows, program);
-    std::optional<std::vector<StmtPtr>> new_else;
-    if (const auto& else_body = if_stmt->else_body_) {
-      new_else = tpop_tfree::FinalizeTpopTfreesImpl(FlattenBody(*else_body), side, tpop_var_remap,
-                                                    reject_escaping_borrows, program);
-    }
-    return loop_repair::RebuildIfStmt(if_stmt, new_then, new_else);
+  if (auto branch = As<IfStmt>(stmt)) {
+    auto result = MutableCopy(branch);
+    result->then_body_ = finalize_body(branch->then_body_);
+    if (branch->HasElse()) result->else_body_ = finalize_body(branch->else_body_);
+    return result;
   }
-  if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-    auto new_body = tpop_tfree::FinalizeTpopTfreesImpl(FlattenBody(while_stmt->body_), side, tpop_var_remap,
-                                                       reject_escaping_borrows, program);
-    return loop_repair::RebuildWhileStmt(while_stmt, loop_repair::MakeBody(new_body, while_stmt->span_));
+  if (auto loop = As<WhileStmt>(stmt)) {
+    return loop_repair::RebuildWhileStmt(loop, finalize_body(loop->body_));
   }
   return stmt;
 }

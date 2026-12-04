@@ -850,6 +850,28 @@ class TestDistributedCodegen:
         assert code.count("TensorArgType.OUTPUT_EXISTING") == 2
 
 
+def test_distributed_loop_yields_update_scalar_carries():
+    @pl.program
+    class Program:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def main(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tensor[[1], pl.FP32]:
+            for _, (first, second) in pl.range(3, init_values=(1, 2)):
+                left, right = pl.yield_(second, first)
+            for (count,) in pl.while_(init_values=(left,)):
+                pl.cond(count < right)
+                result = pl.yield_(count + 1)  # noqa: F841
+            return x
+
+    emitted = codegen.DistributedCodegen().generate(Program)
+    assert "first, second = 1, 2" in emitted
+    assert "first, second = second, first" in emitted
+    assert "left, right = first, second" in emitted
+    assert "count = left" in emitted
+    assert re.search(r"while \(?count < right\)?:", emitted)
+    assert re.search(r"count = \(?count \+ 1\)?", emitted)
+    assert "result = count" in emitted
+
+
 class TestSubWorkerSourceGeneration:
     """Test _emit_sub_worker_module for correct param names and imports."""
 

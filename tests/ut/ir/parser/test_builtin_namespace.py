@@ -49,7 +49,7 @@ def _iter_stmts(stmt: ir.Stmt):
     if isinstance(stmt, ir.ScopeStmt):
         yield from _iter_stmts(stmt.body)
     if isinstance(stmt, ir.ForStmt):
-        yield from _iter_stmts(stmt.body)
+        yield from _iter_stmts(stmt.body.stmts)
 
 
 _BARRIER_SRC = """

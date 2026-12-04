@@ -57,25 +57,6 @@ struct FunctionCtxPlan {
   }
 };
 
-// Return the yield that terminates a structured control-flow branch.  The
-// branch body may be wrapped in a SeqStmts or in one of the transparent scope
-// statements inserted by earlier passes.  This intentionally does not change
-// IfStmt lowering: it only lets this pass recover an already-existing context
-// when both branches yield the same DistributedTensor backing/context.
-[[nodiscard]] inline YieldStmtPtr FindBranchYield(const StmtPtr& body) {
-  if (!body) return nullptr;
-  if (auto yield = As<YieldStmt>(body)) return yield;
-  if (auto seq = As<SeqStmts>(body)) {
-    for (auto it = seq->stmts_.rbegin(); it != seq->stmts_.rend(); ++it) {
-      if (auto yield = FindBranchYield(*it)) return yield;
-    }
-  }
-  if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(body)) {
-    return FindBranchYield(scope->body_);
-  }
-  return nullptr;
-}
-
 /// Index of the argument whose communication context @p call inherits.
 ///
 /// Two builtin families bind a fresh SSA var to a DistributedTensor that
@@ -202,18 +183,16 @@ class DistParamAliasCollector : public IRVisitor {
     // Visit the branches first so aliases created inside each branch are
     // available when the merged return var is inspected below.
     IRVisitor::VisitStmt_(op);
-    if (!op || !op->else_body_.has_value()) return;
-    auto then_yield = FindBranchYield(op->then_body_);
-    auto else_yield = FindBranchYield(*op->else_body_);
-    if (!then_yield || !else_yield) return;
+    if (!op->HasElse()) return;
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
 
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       const auto& return_var = op->return_vars_[i];
       if (!return_var || !As<DistributedTensorType>(return_var->GetType())) continue;
-      if (i >= then_yield->value_.size() || i >= else_yield->value_.size()) continue;
 
-      auto then_ctx = LookupCtx(then_yield->value_[i]);
-      auto else_ctx = LookupCtx(else_yield->value_[i]);
+      auto then_ctx = LookupCtx(then_yield->yield_values_[i]);
+      auto else_ctx = LookupCtx(else_yield->yield_values_[i]);
       if (!then_ctx || !else_ctx) continue;
       CHECK_SPAN(then_ctx.get() == else_ctx.get(), op->span_)
           << "Assigning a different DistributedTensor in each branch of an `if` is not supported: '"
@@ -293,15 +272,14 @@ class DistParamAliasCollector : public IRVisitor {
   /// A yield this pass cannot trace at all leaves the seed in place; that value
   /// came from an op with no modelled ctx lineage, and rejecting it here would
   /// turn programs that compile today into hard errors.
-  void ValidateLoopCarries(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body, const Span& span) {
-    auto yield = FindBranchYield(body);
-    if (!yield) return;
-    for (size_t i = 0; i < iter_args.size() && i < yield->value_.size(); ++i) {
+  void ValidateLoopCarries(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
+                           const Span& span) {
+    for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (!iter_arg) continue;
       auto seeded = alias_to_ctx.find(iter_arg.get());
       if (seeded == alias_to_ctx.end()) continue;
-      auto yield_ctx = LookupCtx(yield->value_[i]);
+      auto yield_ctx = LookupCtx(body->yield_values_[i]);
       if (!yield_ctx) continue;
       CHECK_SPAN(yield_ctx.get() == seeded->second.get(), span)
           << "Rebinding loop-carried DistributedTensor '" << iter_arg->name_hint_

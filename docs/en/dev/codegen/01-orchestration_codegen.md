@@ -49,7 +49,7 @@ The main code generator. Visits each IR statement and emits corresponding C++:
 - **AssignStmt** → tensor operations, function calls, or alias generation
 - **ForStmt** → `for` loop with iter_arg initialization and yield updates
 - **IfStmt** → conditional blocks with `SIMPLER_SCOPE` per branch and return variable handling
-- **YieldStmt** → variable reassignment for loop-carried values
+- **ControlFlowBody::yield_values_** → variable reassignment for loop-carried values
 
 The private `orchestration_stmt_codegen.h` declares the visitor and owns its shared
 state. Its method implementations are organized under `src/codegen/orchestration/`:
@@ -492,7 +492,7 @@ for (int64_t i = 0; i < 4; i += 1) {
 }
 ```
 
-Iter_args are initialized before the loop. `YieldStmt` updates are emitted at the end of each iteration.
+Iter_args are initialized before the loop. `ControlFlowBody::yield_values_` updates are emitted at the end of each iteration.
 
 An `IterArg::initValue_` is usually an SSA `Var`, but any expression is legal —
 a scalar carry seeded by a constant (`acc: pl.Scalar[pl.INT64] = 0` before the
@@ -549,7 +549,7 @@ aliases its result onto its input's emit name, so both branches mutate the same
 storage and the merge is a no-op. A raw C array could not be declared from its
 type nor assigned anyway — asking `GetCppType` for one is an internal error.
 
-Instead, each branch's `YieldStmt` records the backing array it resolves to, and
+Instead, each branch's `ControlFlowBody::yield_values_` records the backing array it resolves to, and
 the phi's emit name is bound onto it once both branches are emitted, so reads
 after the `if` resolve straight to that array:
 
@@ -750,7 +750,7 @@ the *enclosing* scope must survive the restore. This is the loop-carry of a
 `manual_scope`-produced TaskId into an `Array[TASK_ID]` (issue #1811) — e.g. a
 `pl.parallel` array carry threaded from an outer `pl.range` loop's backing
 store, where each iteration writes one slot (`carry[n] = prod_tid`). The
-enclosing loop's `YieldStmt`, emitted *after* the `SIMPLER_SCOPE(MANUAL)` block,
+enclosing loop’s yield assignment, emitted before the trailing runtime scope closes,
 references that carry; wiping it would drop the loop-carried TaskIds and trip
 the *scalar yield to array carry* `INTERNAL_CHECK`. On exit codegen therefore
 preserves array carries whose backing storage is enclosing-scope-valid (named by

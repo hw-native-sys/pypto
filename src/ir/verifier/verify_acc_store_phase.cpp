@@ -156,8 +156,8 @@ class AccStorePhaseVisitor : public IRVisitor {
     ScanExpr(op->condition_);
     BreakRegion("before entering an if statement");
     AnalyzeIsolatedRegion(op->then_body_, "before leaving an if branch");
-    if (op->else_body_.has_value()) {
-      AnalyzeIsolatedRegion(*op->else_body_, "before leaving an else branch");
+    if (op->HasElse()) {
+      AnalyzeIsolatedRegion(op->else_body_, "before leaving an else branch");
     }
     for (const auto& var : op->return_vars_) {
       if (var) var_tokens_.erase(var.get());
@@ -209,10 +209,12 @@ class AccStorePhaseVisitor : public IRVisitor {
   void VisitStmt_(const RuntimeScopeStmtPtr& op) override { AnalyzeScope(op); }
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override { AnalyzeScope(op); }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    if (op) {
-      for (const auto& value : op->value_) ScanExpr(value);
-    }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    if (!op) return;
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    // Yield operands execute in the current region and may consume its final producer.
+    for (const auto& value : op->yield_values_) ScanExpr(value);
     FlushPending("before yielding from a control-flow region");
   }
 
@@ -428,11 +430,24 @@ class AccStorePhaseVisitor : public IRVisitor {
   }
 
   void AnalyzeIsolatedRegion(const StmtPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitStmt(body);
+    });
+  }
+
+  void AnalyzeIsolatedRegion(const ControlFlowBodyPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitControlFlowBody(body);
+    });
+  }
+
+  template <typename VisitBody>
+  void WithIsolatedPending(const std::string& exit_description, const VisitBody& visit_body) {
     auto outer_pending = std::move(pending_);
     auto outer_storage = std::move(pending_storage_);
     pending_.clear();
     pending_storage_.clear();
-    if (body) VisitStmt(body);
+    visit_body();
     FlushPending(exit_description);
     pending_ = std::move(outer_pending);
     pending_storage_ = std::move(outer_storage);

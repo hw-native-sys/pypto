@@ -697,17 +697,17 @@ class SliceCollector : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
     IRVisitor::VisitStmt_(op);
-    if (op->return_vars_.empty() || !op->else_body_.has_value()) return;
-    auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-    auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
+    if (op->return_vars_.empty() || !op->HasElse()) return;
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
     if (!then_yield || !else_yield) return;
-    if (then_yield->value_.size() != op->return_vars_.size()) return;
-    if (else_yield->value_.size() != op->return_vars_.size()) return;
+    if (then_yield->yield_values_.size() != op->return_vars_.size()) return;
+    if (else_yield->yield_values_.size() != op->return_vars_.size()) return;
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-      const SliceInfo* then_window = LookupWindow(then_yield->value_[i]);
-      const SliceInfo* else_window = LookupWindow(else_yield->value_[i]);
+      const SliceInfo* then_window = LookupWindow(then_yield->yield_values_[i]);
+      const SliceInfo* else_window = LookupWindow(else_yield->yield_values_[i]);
       if (!then_window || !else_window || !SameWindow(*then_window, *else_window)) continue;
-      BindControlFlowWindow(op->return_vars_[i], then_yield->value_[i]);
+      BindControlFlowWindow(op->return_vars_[i], then_yield->yield_values_[i]);
     }
   }
 
@@ -749,14 +749,14 @@ class SliceCollector : public IRVisitor {
   /// Both are single hash lookups over the map already built — no fixpoint, and
   /// the back edge is never traversed as a *binding* edge, so `windows` stays
   /// acyclic and the sweep stays O(N).
-  void ResolveLoopEdges(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  void ResolveLoopEdges(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                         const std::vector<VarPtr>& return_vars, bool back_edge_taken) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
-    if (!yield || yield->value_.size() != iter_args.size()) return;
+    const auto& yield = body;
+    if (!yield || yield->yield_values_.size() != iter_args.size()) return;
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (!iter_arg) continue;
-      const SliceInfo* carried = LookupWindow(yield->value_[i]);
+      const SliceInfo* carried = LookupWindow(yield->yield_values_[i]);
       if (back_edge_taken && carried) {
         auto used = carried_acc_uses_.find(iter_arg.get());
         if (used != carried_acc_uses_.end()) {
@@ -765,7 +765,7 @@ class SliceCollector : public IRVisitor {
       }
       const SliceInfo* initial = LookupWindow(iter_arg);
       if (i < return_vars.size() && carried && initial && SameWindow(*carried, *initial)) {
-        BindControlFlowWindow(return_vars[i], yield->value_[i]);
+        BindControlFlowWindow(return_vars[i], yield->yield_values_[i]);
       }
     }
   }
@@ -1013,12 +1013,14 @@ class SliceStorageAnalysis : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
     if (!op) return;
-    for (const auto& value : op->value_) {
+    for (const auto& value : op->yield_values_) {
       if (auto var = AsVarLike(value)) uses_[var.get()].vec_operand = true;
     }
-    IRVisitor::VisitStmt_(op);
+    for (const auto& value : op->yield_values_) VisitExpr(value);
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
@@ -1036,7 +1038,7 @@ class SliceStorageAnalysis : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
     RecordMergeEdges(op->then_body_, op->return_vars_);
-    if (op->else_body_.has_value()) RecordMergeEdges(*op->else_body_, op->return_vars_);
+    if (op->HasElse()) RecordMergeEdges(op->else_body_, op->return_vars_);
     IRVisitor::VisitStmt_(op);
   }
 
@@ -1085,7 +1087,7 @@ class SliceStorageAnalysis : public IRVisitor {
 
   /// A loop IterArg names its initializer's storage on entry and its yielded
   /// value's on every later trip. The loop result can name either one.
-  void RecordLoopEdges(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  void RecordLoopEdges(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                        const std::vector<VarPtr>& return_vars) {
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
@@ -1094,18 +1096,18 @@ class SliceStorageAnalysis : public IRVisitor {
       Union(iter_arg, iter_arg->initValue_);
       if (i < return_vars.size()) Union(return_vars[i], iter_arg);
     }
-    auto yield = transform_utils::GetLastYieldStmt(body);
+    const auto& yield = body;
     if (!yield) return;
-    for (size_t i = 0; i < yield->value_.size(); ++i) {
-      if (i < iter_args.size() && iter_args[i]) Union(iter_args[i], yield->value_[i]);
+    for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
+      if (i < iter_args.size() && iter_args[i]) Union(iter_args[i], yield->yield_values_[i]);
     }
   }
 
-  void RecordMergeEdges(const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+  void RecordMergeEdges(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
+    const auto& yield = body;
     if (!yield) return;
-    for (size_t i = 0; i < yield->value_.size() && i < return_vars.size(); ++i) {
-      Union(return_vars[i], yield->value_[i]);
+    for (size_t i = 0; i < yield->yield_values_.size() && i < return_vars.size(); ++i) {
+      Union(return_vars[i], yield->yield_values_[i]);
     }
   }
 
@@ -1184,8 +1186,10 @@ VarPtr CopyCoefficientColumn(const VarPtr& operand, const ExprPtr& base, const E
   auto value = std::make_shared<Var>(operand->name_hint_ + "_coeff_value", read->GetType(), span);
   auto write_index = std::make_shared<MakeTuple>(std::vector<ExprPtr>{row, zero}, span);
   auto write = registry.Create("tile.write", {dest, write_index, value}, span);
-  auto body = SeqStmts::Flatten(
-      {std::make_shared<AssignStmt>(value, read, span), std::make_shared<EvalStmt>(write, span)}, span);
+  auto body =
+      std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{std::make_shared<AssignStmt>(value, read, span),
+                                                             std::make_shared<EvalStmt>(write, span)},
+                                        std::vector<ExprPtr>{}, span);
   stmts.push_back(std::make_shared<ForStmt>(row, zero, valid[0], one, std::vector<IterArgPtr>{}, body,
                                             std::vector<VarPtr>{}, span));
   if (tile_view_semantics::ShapeExprListsEquivalent(As<MakeTuple>(shape)->elements_, valid)) return dest;
@@ -1526,27 +1530,22 @@ class CanonicalizeMutator : public IRMutator {
     return SeqStmts::Flatten(std::move(rewrite->extracts), eval->span_);
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    auto base = IRMutator::VisitStmt_(op);
-    auto yield = As<YieldStmt>(base);
-    if (!yield) return base;
-
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    auto yield = IRMutator::VisitControlFlowBody(op);
     std::vector<StmtPtr> extracts;
-    std::vector<ExprPtr> new_values = yield->value_;
-    for (size_t i = 0; i < yield->value_.size(); ++i) {
-      auto value = AsVarLike(yield->value_[i]);
+    std::vector<ExprPtr> new_values = yield->yield_values_;
+    for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
+      auto value = AsVarLike(yield->yield_values_[i]);
       auto it = value ? slices_.find(value.get()) : slices_.end();
       if (it == slices_.end() || !NeedsAlignedVecMaterialization(it->second)) continue;
       auto extract = BuildOperandExtract(value, it->second, MemorySpace::Vec, yield->span_);
       extracts.push_back(extract);
       new_values[i] = extract->var_;
     }
-    if (extracts.empty()) return base;
+    if (extracts.empty()) return yield;
 
-    auto new_yield = MutableCopy(yield);
-    new_yield->value_ = std::move(new_values);
-    extracts.push_back(new_yield);
-    return SeqStmts::Flatten(std::move(extracts), yield->span_);
+    // A deferred Vec copy feeding a yield still belongs to the trailing split region.
+    return transform_utils::AppendInTrailingScope(yield->WithYieldValues(std::move(new_values)), extracts);
   }
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override { return MaterializeLoopInitsAndVisit(op); }
@@ -1899,7 +1898,7 @@ class CanonicalizeMutator : public IRMutator {
   }
 
   /// Materialize unaligned slice initializers before a loop and substitute the
-  /// fresh aligned buffers through that loop's IterArgs.  YieldStmt handling
+  /// fresh aligned buffers through that loop's IterArgs.  Yield operand handling
   /// above performs the same conversion for values carried to later iterations.
   template <typename LoopStmtPtr>
   StmtPtr MaterializeLoopInitsAndVisit(const LoopStmtPtr& op) {

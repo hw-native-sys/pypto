@@ -218,7 +218,17 @@ def test_shape_annotation_cannot_launder_a_scalar_or_shadow_into_metadata(shadow
         [(out, public_ir.ParamDirection.InOut), profile, width],
         [out_type],
         public_ir.SeqStmts(
-            [public_ir.IfStmt(condition, task(), task(), [], s), public_ir.ReturnStmt([out], s)], s
+            [
+                public_ir.IfStmt(
+                    condition,
+                    public_ir.ControlFlowBody([task()], [], s),
+                    public_ir.ControlFlowBody([task()], [], s),
+                    [],
+                    s,
+                ),
+                public_ir.ReturnStmt([out], s),
+            ],
+            s,
         ),
         s,
         public_ir.FunctionType.Graph,
@@ -292,7 +302,13 @@ def test_explicit_dim_call_and_posthoist_scalar_are_independently_reproved():
         public_ir.SeqStmts(
             [
                 public_ir.AssignStmt(width, dim, s),
-                public_ir.IfStmt(condition, task("then_result"), task("else_result"), [], s),
+                public_ir.IfStmt(
+                    condition,
+                    public_ir.ControlFlowBody([task("then_result")], [], s),
+                    public_ir.ControlFlowBody([task("else_result")], [], s),
+                    [],
+                    s,
+                ),
                 public_ir.ReturnStmt([out], s),
             ],
             s,
@@ -330,7 +346,13 @@ def test_explicit_dim_call_and_posthoist_scalar_are_independently_reproved():
             [tensor],
             public_ir.SeqStmts(
                 [
-                    public_ir.IfStmt(condition, task("post_then"), task("post_else"), [], s),
+                    public_ir.IfStmt(
+                        condition,
+                        public_ir.ControlFlowBody([task("post_then")], [], s),
+                        public_ir.ControlFlowBody([task("post_else")], [], s),
+                        [],
+                        s,
+                    ),
                     public_ir.ReturnStmt([out], s),
                 ],
                 s,

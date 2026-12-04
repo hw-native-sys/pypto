@@ -32,6 +32,7 @@ namespace pypto {
 namespace codegen {
 
 using ir::As;
+using ir::ControlFlowBodyPtr;
 using ir::EvalStmtPtr;
 using ir::ForStmtPtr;
 using ir::IfStmtPtr;
@@ -40,7 +41,6 @@ using ir::StmtPtr;
 using ir::TensorType;
 using ir::TileType;
 using ir::WhileStmtPtr;
-using ir::YieldStmtPtr;
 
 /// Join a vector of strings with ", " separator
 static std::string JoinCommaSep(const std::vector<std::string>& items) {
@@ -82,15 +82,15 @@ void PTOCodegen::VisitStmt_(const EvalStmtPtr& op) {
   VisitExpr(op->expr_);
 }
 
-void PTOCodegen::VisitStmt_(const YieldStmtPtr& op) {
-  INTERNAL_CHECK(op != nullptr) << "Internal error: null YieldStmt";
+void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
+  VisitStmt(op->stmts_);
 
-  if (op->value_.empty()) {
+  if (op->yield_values_.empty()) {
     return;
   }
 
   std::vector<std::string> yielded_values;
-  for (const auto& expr : op->value_) {
+  for (const auto& expr : op->yield_values_) {
     // Tensors are mutable references: a branch may yield either a freshly
     // stored-into tensor (bound to its tensor_view) or the unchanged input (a
     // param bound only to its base ptr). Normalize tensor yields to the
@@ -159,21 +159,6 @@ std::shared_ptr<const ir::ScopeStmt> AsScope(const StmtPtr& s) {
   return std::dynamic_pointer_cast<const ir::ScopeStmt>(s);
 }
 
-// Find the YieldStmt terminating a branch body (last yield, recursing through the
-// trailing SeqStmts and any scope wrappers). Used to recover the per-slot yield
-// source so a branch-local producer can be re-pointed at the phi handle.
-YieldStmtPtr FindBranchYield(const StmtPtr& body) {
-  if (!body) return nullptr;
-  if (auto y = As<ir::YieldStmt>(body)) return y;
-  if (auto seq = As<ir::SeqStmts>(body)) {
-    for (auto it = seq->stmts_.rbegin(); it != seq->stmts_.rend(); ++it) {
-      if (auto y = FindBranchYield(*it)) return y;
-    }
-  }
-  if (auto scope = AsScope(body)) return FindBranchYield(scope->body_);
-  return nullptr;
-}
-
 // True when `var` is defined lexically inside `body` — an AssignStmt result, a
 // loop iter-arg/return-var, or a nested control-flow return-var — i.e. a
 // branch-local value whose handle can be safely re-pointed at the phi buffer. A
@@ -216,7 +201,7 @@ bool IsDefinedInBranch(const ir::Var* var, const StmtPtr& body) {
     for (const auto& rv : for_stmt->return_vars_) {
       if (rv.get() == var) return true;
     }
-    return IsDefinedInBranch(var, for_stmt->body_);
+    return IsDefinedInBranch(var, for_stmt->body_->stmts_);
   }
   if (auto while_stmt = As<ir::WhileStmt>(body)) {
     for (const auto& ia : while_stmt->iter_args_) {
@@ -225,14 +210,14 @@ bool IsDefinedInBranch(const ir::Var* var, const StmtPtr& body) {
     for (const auto& rv : while_stmt->return_vars_) {
       if (rv.get() == var) return true;
     }
-    return IsDefinedInBranch(var, while_stmt->body_);
+    return IsDefinedInBranch(var, while_stmt->body_->stmts_);
   }
   if (auto if_stmt = As<ir::IfStmt>(body)) {
     for (const auto& rv : if_stmt->return_vars_) {
       if (rv.get() == var) return true;
     }
-    if (IsDefinedInBranch(var, if_stmt->then_body_)) return true;
-    return if_stmt->else_body_.has_value() && IsDefinedInBranch(var, *if_stmt->else_body_);
+    if (IsDefinedInBranch(var, if_stmt->then_body_->stmts_)) return true;
+    return if_stmt->HasElse() && IsDefinedInBranch(var, if_stmt->else_body_->stmts_);
   }
   if (auto scope = AsScope(body)) return IsDefinedInBranch(var, scope->body_);
   return false;
@@ -258,14 +243,14 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     // Simple scf.if (no return values)
     EmitStructural("scf.if " + condition + " {");
     IncreaseIndent();
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     DecreaseIndent();
 
     const auto& else_body = op->else_body_;
-    if (else_body) {
+    if (op->HasElse()) {
       EmitStructural("} else {");
       IncreaseIndent();
-      VisitStmt(*else_body);
+      VisitControlFlowBody(else_body);
       DecreaseIndent();
     }
     EmitStructural("}");
@@ -280,8 +265,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     std::vector<std::string> scf_return_names;
     std::vector<std::string> scf_return_types;
     std::vector<std::pair<std::string, AllocTileFields>> deferred_tile_valid_shapes;
-    const auto then_yield = FindBranchYield(op->then_body_);
-    const auto else_yield = op->else_body_ ? FindBranchYield(*op->else_body_) : nullptr;
+    const auto then_yield = op->then_body_;
+    const auto else_yield = op->else_body_;
 
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       const auto& return_var = op->return_vars_[i];
@@ -300,10 +285,12 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
               << "Register Tile branch result lacks a prepared external handle";
           continue;
         }
-        const auto then_value =
-            then_yield && i < then_yield->value_.size() ? ir::AsVarLike(then_yield->value_[i]) : nullptr;
-        const auto else_value =
-            else_yield && i < else_yield->value_.size() ? ir::AsVarLike(else_yield->value_[i]) : nullptr;
+        const auto then_value = then_yield && i < then_yield->yield_values_.size()
+                                    ? ir::AsVarLike(then_yield->yield_values_[i])
+                                    : nullptr;
+        const auto else_value = else_yield && i < else_yield->yield_values_.size()
+                                    ? ir::AsVarLike(else_yield->yield_values_[i])
+                                    : nullptr;
         if (!tile_type->memref_) {
           // If both arms yield the same already-bound descriptor, it dominates
           // the join. Keep its TPOP provenance and runtime valid shape so a
@@ -405,7 +392,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       }
     }
 
-    CHECK(op->else_body_.has_value()) << "IfStmt with return_vars requires else_body";
+    CHECK(op->HasElse()) << "IfStmt with return_vars requires else_body";
 
     for (const auto& [tile_buf, fields] : deferred_tile_valid_shapes) {
       INTERNAL_CHECK_SPAN(!fields.valid_row_ssa.empty() && !fields.valid_col_ssa.empty(), op->span_)
@@ -430,8 +417,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     std::vector<std::string> inplace_return_ssa(op->return_vars_.size());
     std::vector<std::string> inplace_return_comm_ctx(op->return_vars_.size());
 
-    auto emit_branch = [&](const StmtPtr& body, const char* branch_name) {
-      const YieldStmtPtr yield = FindBranchYield(body);
+    auto emit_branch = [&](const ControlFlowBodyPtr& body, const char* branch_name) {
+      const auto& yield = body;
       // Fix #1956: under memory_planner=PTOAS, MemoryReuse (which would alias the
       // branch yields onto the phi return_var's canonical MemRef via
       // YieldFixupMutator) is skipped. Without it, each branch's tile producer
@@ -442,22 +429,22 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       // leave the bindings untouched.
       if (!emit_tile_addr_ && yield) {
         for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-          if (i >= yield->value_.size()) continue;
+          if (i >= yield->yield_values_.size()) continue;
           if (returns_via_scf[i]) continue;
           if (!As<TileType>(op->return_vars_[i]->GetType())) continue;
-          auto src = ir::AsVarLike(yield->value_[i]);
+          auto src = ir::AsVarLike(yield->yield_values_[i]);
           if (!src) continue;
           auto src_tile = As<TileType>(src->GetType());
           if (src_tile && !src_tile->memref_) continue;
           // Only re-point a branch-local producer; an outer var yielded through
           // the branch is read elsewhere and must keep its own handle.
-          if (!IsDefinedInBranch(src.get(), body)) continue;
+          if (!IsDefinedInBranch(src.get(), body->stmts_)) continue;
           auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
           if (phi_it != fs_.var_to_mlir.end()) BindVarToMlir(src, phi_it->second);
         }
       }
       fs_.yield_buffer.clear();
-      VisitStmt(body);
+      VisitControlFlowBody(body);
       auto branch_yields = fs_.yield_buffer;
       CHECK(branch_yields.size() == op->return_vars_.size())
           << "IfStmt " << branch_name << "-branch yield count (" << branch_yields.size()
@@ -466,8 +453,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       std::vector<std::string> ssa_yields;
       ssa_yields.reserve(scf_return_types.size());
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-        auto yielded_tile =
-            yield && i < yield->value_.size() ? As<TileType>(yield->value_[i]->GetType()) : nullptr;
+        auto yielded_tile = yield && i < yield->yield_values_.size()
+                                ? As<TileType>(yield->yield_values_[i]->GetType())
+                                : nullptr;
         if (returns_via_scf[i]) {
           auto value = branch_yields[i];
           if (auto tile_type = As<TileType>(op->return_vars_[i]->GetType())) {
@@ -497,8 +485,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // back to the plain expr lowering above, so keying off the yielded SSA
             // would miss it.
             std::string comm_ctx;
-            if (yield && i < yield->value_.size()) {
-              if (auto src = ir::AsVarLike(yield->value_[i])) comm_ctx = GetCommCtxSSAFor(src.get());
+            if (yield && i < yield->yield_values_.size()) {
+              if (auto src = ir::AsVarLike(yield->yield_values_[i])) comm_ctx = GetCommCtxSSAFor(src.get());
             }
             INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
                 << "Internal error: IfStmt " << branch_name << "-branch DistributedTensor return_var '"
@@ -598,9 +586,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     EmitStructural("} else {");
     IncreaseIndent();
     const auto& else_body = op->else_body_;
-    INTERNAL_CHECK_SPAN(else_body.has_value(), op->span_)
+    INTERNAL_CHECK_SPAN(op->HasElse(), op->span_)
         << "Internal error: IfStmt with return_vars has no else_body";
-    emit_branch(*else_body, "else");
+    emit_branch(else_body, "else");
     DecreaseIndent();
     EmitStructural("}");
 
@@ -773,7 +761,7 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     IncreaseIndent();
 
     fs_.yield_buffer.clear();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
     fs_.yield_buffer.clear();
 
@@ -818,7 +806,7 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     IncreaseIndent();
 
     fs_.yield_buffer.clear();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     // Filter yield_buffer to keep only SSA value iter_arg entries
@@ -934,7 +922,7 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     IncreaseIndent();
 
     fs_.yield_buffer.clear();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     Emit("scf.yield");
@@ -1015,7 +1003,7 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
 
     // Visit body
     fs_.yield_buffer.clear();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     // Filter yield_buffer to keep only SSA value iter_arg entries

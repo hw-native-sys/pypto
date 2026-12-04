@@ -504,10 +504,7 @@ class TestCanonicalizeIOOrder:
         ir.assert_structural_equal(After, Expected)
 
     def test_yield_terminator_stays_last_after_store_sinks(self):
-        """A trailing ``YieldStmt`` is peeled off the region, the remaining
-        non-terminator stmts are priority-sorted, then the terminator is
-        re-appended last — so a sunk ``tile.store`` can never end up after the
-        yield (which would make the store unreachable).
+        """Priority sorting can sink a tile.store while preserving the branch yield.
 
         Body in source order is ``[load t, store(t), nxt = acc + i, yield(nxt)]``.
         Categories of the 3 non-terminators: ``t``=Load(1), ``store``=Store(3),
@@ -723,7 +720,7 @@ class TestCanonicalizeIOOrder:
         # The transient Pipeline marker must be demoted to Sequential.
         assert loop.kind == ir.ForKind.Sequential
 
-        body = loop.body
+        body = loop.body.stmts
         assert isinstance(body, ir.SeqStmts)
         stmts = list(body.stmts)
         assert len(stmts) == 6

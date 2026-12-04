@@ -11,7 +11,6 @@
 
 #include <any>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,7 +24,6 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
-#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 
 namespace pypto {
@@ -192,39 +190,12 @@ class InsertAutoScopeMutator : public IRMutator {
     return out;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    auto base = IRMutator::VisitStmt_(op);
-    if (manual_depth_ > 0) return base;
-    auto for_stmt = As<ForStmt>(base);
-    if (!for_stmt || !for_stmt->body_ || IsAutoScope(for_stmt->body_)) return base;
-    auto copy = MutableCopy(for_stmt);
-    copy->body_ = WrapAutoOrCompilerManual(for_stmt->body_);
-    return copy;
-  }
-
-  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
-    auto base = IRMutator::VisitStmt_(op);
-    if (manual_depth_ > 0) return base;
-    auto if_stmt = As<IfStmt>(base);
-    if (!if_stmt) return base;
-
-    bool changed = false;
-    StmtPtr then_body = if_stmt->then_body_;
-    if (then_body && !IsAutoScope(then_body)) {
-      then_body = WrapAutoOrCompilerManual(then_body);
-      changed = true;
-    }
-    std::optional<StmtPtr> else_body = if_stmt->else_body_;
-    if (else_body.has_value() && *else_body && !IsAutoScope(*else_body)) {
-      else_body = WrapAutoOrCompilerManual(*else_body);
-      changed = true;
-    }
-    if (!changed) return base;
-
-    auto copy = MutableCopy(if_stmt);
-    copy->then_body_ = std::move(then_body);
-    copy->else_body_ = std::move(else_body);
-    return copy;
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto result = IRMutator::VisitControlFlowBody(body);
+    if (manual_depth_ > 0 || result->IsEmpty() || IsAutoScope(result->stmts_)) return result;
+    const auto& children = result->stmts_->stmts_;
+    StmtPtr executable = children.size() == 1 ? children.front() : result->stmts_;
+    return result->WithStmts(std::vector<StmtPtr>{WrapAutoOrCompilerManual(executable)});
   }
 
  private:

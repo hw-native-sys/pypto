@@ -12,23 +12,21 @@
 <param_direction> ::= "In" | "Out" | "InOut"
 <type_list>  ::= <type> { "," <type> }
 
-<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt> | <yield_stmt>
+<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt>
                | <eval_stmt> | <seq_stmts> | <scope_stmt>
                | <break_stmt> | <continue_stmt>
 
 <assign_stmt> ::= <var> "=" <expr>
-<if_stmt>    ::= "if" <expr> ":" <stmt_list> [ "else" ":" <stmt_list> ] [ "return" <var_list> ]
+<if_stmt>    ::= "if" <expr> ":" <control_flow_body> [ "else" ":" <control_flow_body> ] [ "return" <var_list> ]
 <for_stmt>   ::= "for" <var> [ "," "(" <iter_arg_list> ")" ] "in"
                  ( "range" | "pl.range" ) "(" <expr> "," <expr> "," <expr>
-                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <stmt_list>
-                 [ <return_assignments> ]
-<while_stmt> ::= "while" <expr> ":" <stmt_list>
+                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <control_flow_body>
+<while_stmt> ::= "while" <expr> ":" <control_flow_body>
                | "for" "(" <iter_arg_list> ")" "in" "pl.while_"
                  "(" "init_values" "=" "(" <expr_list> ")" ")" ":"
-                 "pl.cond" "(" <expr> ")" <stmt_list>
-                 [ <return_assignments> ]
+                 "pl.cond" "(" <expr> ")" <control_flow_body>
 
-<yield_stmt> ::= "yield" [ <var_list> ]
+<control_flow_body> ::= { <stmt> } [ <var_list> "=" "pl.yield_" "(" <expr_list> ")" ]
 <return_stmt> ::= "return" [ <var_list> ]
 <eval_stmt>  ::= <expr>
 <seq_stmts>  ::= <stmt> { ";" <stmt> }
@@ -195,7 +193,7 @@ for_stmt = ir.ForStmt(i, start, stop, step, [sum_iter], body, [sum_final], span)
 | 节点类型 | 字段 | 说明 |
 | -------- | ---- | ---- |
 | **AssignStmt** | `var_` (DefField), `value_` (UsualField) | 变量赋值 |
-| **IfStmt** | `condition_`, `then_stmts_`, `else_stmts_`, `return_vars_` | 条件分支 |
+| **IfStmt** | `condition_`, `then_body_`, `else_body_`, `return_vars_` | 条件分支 |
 | **ForStmt** | `loop_var_` (DefField), `start_`, `stop_`, `step_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField), `kind_` | 带可选迭代参数的 for 循环 |
 | **WhileStmt** | `condition_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField) | 带条件和迭代参数的 while 循环 |
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，`None` 表示不切分） | InCore 区域；由 `OutlineIncoreScopes` 提取为 `Function(InCore)` |
@@ -205,7 +203,6 @@ for_stmt = ir.ForStmt(i, start, stop, step, [sum_iter], body, [sum_final], span)
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_`（`SplitMode`，永不为 `None`）, `count_`（= 2） | 显式 AIV 切分区域（`pl.split_aiv`）；可嵌套；由 `LowerAutoVectorSplit` 下降、`ExpandMixedKernel` 消费并擦除 |
 | **GraphScopeStmt** | `name_hint_`, `body_` | 可录制的编排区域（`pl.graph`）；`name_hint_` 必填 —— 它决定 `OutlineGraphScopes` 提取出的函数名，进而决定运行时的 graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator 运行时区域（`SIMPLER_SCOPE`）；`manual_=true` 选择手工依赖模式 |
-| **YieldStmt** | `values_` | 在循环迭代中产出值 |
 | **EvalStmt** | `expr_` | 为副作用求值表达式 |
 | **SimtScopeStmt** | `block_dims_`, `body_` | 临时每线程执行 region，在 SSA 前提取为 helper/launch |
 | **SimtLaunchStmt** | `callee_`, `block_dims_`, `args_`, `results_` (DefField), `result_param_indices_` | 启动无返回值 SIMT helper 并定义更新后的存储版本，见[标量 SIMT IR](11-simt.md) |
@@ -267,7 +264,9 @@ while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 **属性：** `condition_` 每次迭代都会求值；支持 SSA iter_args/return_vars；DSL 使用 `pl.cond()` 作为第一条语句。
 
 - 不带 iter_args 的自然语法通过 ConvertToSSA Pass 转换为 SSA
-- 存在 iter_args 时，循环体必须以 YieldStmt 结尾，并且尾部之前的位置不允许再出现 YieldStmt——yield 是作用域的终结语句。同一规则同样适用于 `return_vars_` 非空的 ForStmt / IfStmt。在 SSA 形式下由 `SSAVerify` 强制（参见 `99-verifier.md`，错误码 `MISPLACED_YIELD`）。
+每个分支和循环体都是一个 `ControlFlowBody` IR 节点。其 `stmts_` 始终是扁平的 `SeqStmts`，即使只有零条或一条语句。随后求值的 `yield_values_` 按位置对应 `return_vars_`。循环的 `iter_args_` 也必须具有相同长度。构造函数检查这些约束。缺省的 else 分支由空的控制流体表示。
+
+解析器将 `pl.yield_()` 的位置保存在 `yield_span_` 中。打印器在运行时作用域或 split_aiv 块外、所属分支或循环体的末尾输出 yield。
 
 ### ScopeStmt 详细说明
 
@@ -654,7 +653,7 @@ add_func = program.get_function("add")  # Access by name
 | **一元运算** | 5 | Abs, Neg, Not, BitNot, Cast |
 | **调用/访问** | 2 | Call, TupleGetItemExpr |
 | **操作** | 2 | Op, GlobalVar |
-| **语句** | 19 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, YieldStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
+| **语句** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
 | **类型** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
 | **函数** | 2 | Function, Program |
 

@@ -65,7 +65,7 @@ def _find_calls_in_func(func: ir.Function, op_name: str) -> list[ir.Call]:
             for s in stmt.stmts:
                 walk(s)
         if isinstance(stmt, ir.ForStmt):
-            walk(stmt.body)
+            walk(stmt.body.stmts)
         if isinstance(stmt, ir.ReturnStmt):
             for v in stmt.value:
                 visit(v)

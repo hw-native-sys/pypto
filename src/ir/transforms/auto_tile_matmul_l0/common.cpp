@@ -128,8 +128,8 @@ void SiblingUseCounter::VisitExpr_(const IterArgPtr& op) { VisitVarLike_(op); }
 
 void SiblingUseCounter::VisitStmt_(const IfStmtPtr& op) {
   VisitExpr(op->condition_);
-  VisitStmt(op->then_body_);
-  if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
+  VisitControlFlowBody(op->then_body_);
+  if (op->HasElse()) VisitControlFlowBody(op->else_body_);
 }
 
 void SiblingUseCounter::VisitStmt_(const ForStmtPtr& op) {
@@ -143,7 +143,7 @@ void SiblingUseCounter::VisitStmt_(const ForStmtPtr& op) {
   // Only body metadata is rebuilt by the canonical retiled clone. Header
   // references remain ordinary external uses and must not be discounted.
   const size_t begin = metadata_position_;
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
   if (begin != metadata_position_) {
     for (const auto& result : op->return_vars_) {
       metadata_ranges_.emplace(result.get(), std::make_pair(begin, metadata_position_));
@@ -154,7 +154,7 @@ void SiblingUseCounter::VisitStmt_(const ForStmtPtr& op) {
 void SiblingUseCounter::VisitStmt_(const WhileStmtPtr& op) {
   for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg->initValue_);
   VisitExpr(op->condition_);
-  VisitStmt(op->body_);
+  VisitControlFlowBody(op->body_);
 }
 
 void SiblingUseCounter::VisitExpr_(const CallPtr& op) {

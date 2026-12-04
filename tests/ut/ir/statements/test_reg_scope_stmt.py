@@ -109,8 +109,8 @@ def test_simplify_preserves_reg_scope_when_eliminating_dead_values(dead_body):
     else:
         body = ir.IfStmt(
             condition,
-            ir.YieldStmt([value], span),
-            ir.YieldStmt([value], span),
+            ir.ControlFlowBody([], [value], span, span),
+            ir.ControlFlowBody([], [value], span, span),
             [unused],
             span,
         )

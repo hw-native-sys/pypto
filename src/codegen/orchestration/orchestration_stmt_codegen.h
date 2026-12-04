@@ -164,7 +164,10 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void VisitStmt_(const ir::SeqStmtsPtr& seq) override;
 
-  void VisitStmt_(const ir::YieldStmtPtr& yield_stmt) override;
+  void VisitControlFlowBody(const ir::ControlFlowBodyPtr& body) override;
+  void EmitBodyStatements(const ir::StmtPtr& stmts, const ir::ControlFlowBodyPtr& results);
+  void EmitYieldAssignments(const ir::ControlFlowBodyPtr& body);
+  void EmitRuntimeScope(const ir::RuntimeScopeStmtPtr& scope, const ir::ControlFlowBodyPtr& results);
 
   void VisitStmt_(const ir::EvalStmtPtr& eval) override;
 
@@ -520,7 +523,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   void GenerateSubmitReturnAliases(const ir::CallPtr& call, int task_idx, const ir::Var* result_var);
 
-  void VisitScopedBranchBody(const ir::StmtPtr& body, const std::vector<ir::VarPtr>& return_vars);
+  void VisitScopedBranchBody(const ir::ControlFlowBodyPtr& body, const std::vector<ir::VarPtr>& return_vars);
 
   void HandleTensorAssembleAssign(const ir::AssignStmtPtr& assign, const ir::CallPtr& call);
   void HandleTensorWriteAssign(const ir::AssignStmtPtr& assign, const ir::CallPtr& call);
@@ -638,7 +641,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   /// ``CheckTaskIdSlotValueInScope`` can test emit-name aliases in O(1).
   std::unordered_set<std::string> live_manual_task_id_emit_names_;
   /// Records the C++ array allocation backing a TaskId carry that holds an
-  /// array of task ids (not a scalar). Used by ``YieldStmt`` to decide how
+  /// array of task ids (not a scalar). Used by the yield emitter to decide how
   /// to write into the carry:
   ///   * Parallel ForStmt rv: yield writes one slot ``arr[<loop_var>] = value``
   ///   * Sequential ForStmt rv whose body yields an array: yield copies
@@ -703,7 +706,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   /// the current hoist sink. Names are globally unique across the function.
   std::unordered_map<std::string, int> hoisted_carry_body_indents_;
   /// Stack of 0-based slot expressions for the enclosing ForStmts. Pushed
-  /// when entering a ForStmt body and popped on exit. Used by ``YieldStmt``
+  /// when entering a ForStmt body and popped on exit. Used by the yield emitter
   /// to emit ``arr[<slot>] = value`` for Parallel inner array writes. The
   /// expression is ``(loop_var - start) / step``, peephole-simplified to
   /// just ``loop_var`` when start=0 and step=1.

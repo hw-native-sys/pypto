@@ -97,7 +97,6 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/lower_l2/ccu_collectives.h"
 
@@ -285,7 +284,7 @@ class ValueSourceIndex : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     AddYields(op->return_vars_, op->then_body_);
-    if (op->else_body_.has_value()) AddYields(op->return_vars_, *op->else_body_);
+    if (op->HasElse()) AddYields(op->return_vars_, op->else_body_);
     IRVisitor::VisitStmt_(op);
   }
 
@@ -301,17 +300,17 @@ class ValueSourceIndex : public IRVisitor {
 
  private:
   template <typename VarPtrT>
-  void AddYields(const std::vector<VarPtrT>& vars, const StmtPtr& body) {
+  void AddYields(const std::vector<VarPtrT>& vars, const ControlFlowBodyPtr& body) {
     if (vars.empty()) return;
-    auto yield = transform_utils::GetLastYieldStmt(body);
-    INTERNAL_CHECK(yield && yield->value_.size() == vars.size())
+    const auto& yield = body;
+    INTERNAL_CHECK(yield && yield->yield_values_.size() == vars.size())
         << "Internal error: a control-flow body binding " << vars.size()
         << " values must end in a matching yield";
-    for (size_t i = 0; i < vars.size(); ++i) sources[vars[i].get()].push_back(yield->value_[i]);
+    for (size_t i = 0; i < vars.size(); ++i) sources[vars[i].get()].push_back(yield->yield_values_[i]);
   }
 
   void AddLoop(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
-               const StmtPtr& body, const Span& span) {
+               const ControlFlowBodyPtr& body, const Span& span) {
     for (const auto& iter_arg : iter_args) sources[iter_arg.get()].push_back(iter_arg->initValue_);
     AddYields(iter_args, body);
     // A loop that runs zero times returns its initializer, and the trip count

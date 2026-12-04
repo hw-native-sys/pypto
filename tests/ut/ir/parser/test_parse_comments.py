@@ -135,7 +135,7 @@ class TestAttachInParsedProgram:
             else:
                 body_stmts.append(s)
 
-        _flatten(for_stmt.body)
+        _flatten(for_stmt.body.stmts)
         assert body_stmts[0].leading_comments == ["body"]
 
     def test_if_else_branches(self):
@@ -162,10 +162,10 @@ class TestAttachInParsedProgram:
                 return block.stmts[0]
             return block
 
-        assert _first_of(if_stmt.then_body).leading_comments == ["print x"]
+        assert _first_of(if_stmt.then_body.stmts).leading_comments == ["print x"]
         # else body first stmt gets "fallback" (the comment above `else:` attaches to first else stmt)
-        assert if_stmt.else_body is not None
-        assert _first_of(if_stmt.else_body).leading_comments == ["fallback"]
+        assert if_stmt.has_else()
+        assert _first_of(if_stmt.else_body.stmts).leading_comments == ["fallback"]
 
 
 class TestTailOfBlockWarning:
@@ -237,7 +237,7 @@ class TestSiblingBlockAttribution:
         # The second for-loop's first body stmt should carry the leading comment.
         for_stmts = [s for s in stmts if isinstance(s, ir.ForStmt)]
         assert len(for_stmts) == 2
-        second_body = for_stmts[1].body
+        second_body = for_stmts[1].body.stmts
         first = second_body.stmts[0] if isinstance(second_body, ir.SeqStmts) else second_body
         assert "leading for y" in first.leading_comments
         # The "tail of first for" must NOT leak into the second loop's body.
@@ -261,7 +261,7 @@ class TestSiblingBlockAttribution:
         stmts = _body_stmts(P)
         if_stmts = [s for s in stmts if isinstance(s, ir.IfStmt)]
         assert len(if_stmts) == 2
-        second_then = if_stmts[1].then_body
+        second_then = if_stmts[1].then_body.stmts
         first = second_then.stmts[0] if isinstance(second_then, ir.SeqStmts) else second_then
         assert "leading in second if" in first.leading_comments
         assert "tail in first if" not in first.leading_comments
@@ -287,7 +287,7 @@ class TestWrappedHeaderComments:
         for_stmt = next(s for s in stmts if isinstance(s, ir.ForStmt))
         assert "wrap comment" in for_stmt.leading_comments
         # The wrap comment must NOT attach to the inner body stmt.
-        body = for_stmt.body
+        body = for_stmt.body.stmts
         first = body.stmts[0] if isinstance(body, ir.SeqStmts) else body
         assert "wrap comment" not in first.leading_comments
 

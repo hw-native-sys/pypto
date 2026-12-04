@@ -40,14 +40,10 @@
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
 namespace pypto::ir {
-
-// Re-export FindYieldStmt from transform_utils so existing consumers compile unchanged.
-using transform_utils::FindYieldStmt;
 
 inline std::optional<MemRefPtr> GetTypeMemRef(const TypePtr& type) {
   if (auto shaped_type = std::dynamic_pointer_cast<const ShapedType>(type)) {

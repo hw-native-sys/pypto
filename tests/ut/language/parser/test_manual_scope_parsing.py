@@ -674,6 +674,9 @@ def _all_calls(stmt):
     calls: list = []
 
     def _walk(s):
+        if isinstance(s, ir.ControlFlowBody):
+            _walk(s.stmts)
+            return
         if s is None:
             return
         if isinstance(s, ir.SeqStmts):

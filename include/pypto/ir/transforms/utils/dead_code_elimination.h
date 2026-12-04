@@ -48,7 +48,7 @@ std::vector<StmtPtr> EliminateDeadCode(const std::vector<StmtPtr>& stmts);
 ///   - LHS Var is not transitively used by any preserved statement
 ///
 /// Preserves every other statement kind: AssignStmts with non-scalar LHS,
-/// Call-containing AssignStmts, EvalStmt, ReturnStmt, YieldStmt, and the
+/// Call-containing AssignStmts, EvalStmt, ReturnStmt, and the
 /// control-flow nodes themselves (ForStmt/IfStmt/WhileStmt/ScopeStmt). The
 /// bodies of those control-flow nodes are filtered recursively, so nested
 /// scalar assignments remain eligible for removal.
@@ -58,7 +58,7 @@ std::vector<StmtPtr> EliminateDeadCode(const std::vector<StmtPtr>& stmts);
 std::vector<StmtPtr> EliminateDeadScalarAssignments(const std::vector<StmtPtr>& stmts);
 
 /// Drop the yielded slots nobody reads, and the matching slot from every
-/// trailing `YieldStmt` that feeds them. Two node kinds carry such slots:
+/// body’s yield operand list that feeds them. Two node kinds carry such slots:
 ///
 ///   - `IfStmt`: slot `i` is dead when `return_vars_[i]` has no use in the
 ///     surrounding statement list.
@@ -100,7 +100,7 @@ std::vector<StmtPtr> EliminateDeadScalarAssignments(const std::vector<StmtPtr>& 
 /// collected by `VarDefUseCollector` over the entire statement list. That
 /// collector already handles ScopeStmt attrs (`manual_dep_edges` /
 /// `task_id_var` / `arg_direction_overrides_vars`), `Submit::deps_`, and every
-/// `YieldStmt::value_` slot — so all known channels through which a Var can be
+/// `ControlFlowBody::yield_values_` slot — so all known channels through which a Var can be
 /// referenced are covered.
 std::vector<StmtPtr> EliminateDeadYieldSlots(const std::vector<StmtPtr>& stmts);
 

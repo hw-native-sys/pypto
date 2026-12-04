@@ -752,16 +752,8 @@ static IRNodePtr DeserializeIfStmt(const msgpack::object& fields_obj, msgpack::z
   auto condition =
       std::static_pointer_cast<const Expr>(ctx.DeserializeNode(GET_FIELD_OBJ("condition"), zone));
 
-  // Deserialize then_body as single StmtPtr
-  auto then_body =
-      std::static_pointer_cast<const Stmt>(ctx.DeserializeNode(GET_FIELD_OBJ("then_body"), zone));
-
-  // Deserialize else_body as optional StmtPtr
-  std::optional<StmtPtr> else_body;
-  auto else_obj_opt = GetOptionalFieldObj(fields_obj, "else_body", ctx);
-  if (else_obj_opt.has_value()) {
-    else_body = std::static_pointer_cast<const Stmt>(ctx.DeserializeNode(*else_obj_opt, zone));
-  }
+  auto then_body = As<ControlFlowBody>(ctx.DeserializeNode(GET_FIELD_OBJ("then_body"), zone));
+  auto else_body = As<ControlFlowBody>(ctx.DeserializeNode(GET_FIELD_OBJ("else_body"), zone));
 
   std::vector<VarPtr> return_vars;
   auto return_vars_obj = GET_FIELD_OBJ("return_vars");
@@ -776,13 +768,15 @@ static IRNodePtr DeserializeIfStmt(const msgpack::object& fields_obj, msgpack::z
                                   DeserializeLeadingComments(fields_obj));
 }
 
-// Deserialize YieldStmt
-static IRNodePtr DeserializeYieldStmt(const msgpack::object& fields_obj, msgpack::zone& zone,
-                                      DeserializerContext& ctx) {
+// Deserialize ControlFlowBody
+static IRNodePtr DeserializeControlFlowBody(const msgpack::object& fields_obj, msgpack::zone& zone,
+                                            DeserializerContext& ctx) {
   auto span = ctx.DeserializeSpan(GET_FIELD_OBJ("span"));
 
+  auto stmts = As<SeqStmts>(ctx.DeserializeNode(GET_FIELD_OBJ("stmts"), zone));
+  auto yield_span = ctx.DeserializeSpan(GET_FIELD_OBJ("yield_span"));
   std::vector<ExprPtr> value;
-  auto value_obj = GET_FIELD_OBJ("value");
+  auto value_obj = GET_FIELD_OBJ("yield_values");
   if (value_obj.type == msgpack::type::ARRAY) {
     for (uint32_t i = 0; i < value_obj.via.array.size; ++i) {
       value.push_back(
@@ -790,7 +784,7 @@ static IRNodePtr DeserializeYieldStmt(const msgpack::object& fields_obj, msgpack
     }
   }
 
-  return std::make_shared<YieldStmt>(value, span, DeserializeLeadingComments(fields_obj));
+  return std::make_shared<ControlFlowBody>(stmts, std::move(value), span, yield_span);
 }
 
 // Deserialize ReturnStmt
@@ -829,7 +823,7 @@ static IRNodePtr DeserializeForStmt(const msgpack::object& fields_obj, msgpack::
   }
 
   // Deserialize body as single StmtPtr
-  auto body = std::static_pointer_cast<const Stmt>(ctx.DeserializeNode(GET_FIELD_OBJ("body"), zone));
+  auto body = As<ControlFlowBody>(ctx.DeserializeNode(GET_FIELD_OBJ("body"), zone));
 
   std::vector<VarPtr> return_vars;
   auto return_vars_obj = GET_FIELD_OBJ("return_vars");
@@ -901,7 +895,7 @@ static IRNodePtr DeserializeWhileStmt(const msgpack::object& fields_obj, msgpack
       std::static_pointer_cast<const Expr>(ctx.DeserializeNode(GET_FIELD_OBJ("condition"), zone));
 
   // Deserialize body as single StmtPtr
-  auto body = std::static_pointer_cast<const Stmt>(ctx.DeserializeNode(GET_FIELD_OBJ("body"), zone));
+  auto body = As<ControlFlowBody>(ctx.DeserializeNode(GET_FIELD_OBJ("body"), zone));
 
   std::vector<VarPtr> return_vars;
   auto return_vars_obj = GET_FIELD_OBJ("return_vars");
@@ -1461,7 +1455,7 @@ static TypeRegistrar _cast_registrar("Cast", DeserializeCast);
 
 static TypeRegistrar _assign_stmt_registrar("AssignStmt", DeserializeAssignStmt);
 static TypeRegistrar _if_stmt_registrar("IfStmt", DeserializeIfStmt);
-static TypeRegistrar _yield_stmt_registrar("YieldStmt", DeserializeYieldStmt);
+static TypeRegistrar _control_flow_body_registrar("ControlFlowBody", DeserializeControlFlowBody);
 static TypeRegistrar _return_stmt_registrar("ReturnStmt", DeserializeReturnStmt);
 static TypeRegistrar _for_stmt_registrar("ForStmt", DeserializeForStmt);
 static TypeRegistrar _while_stmt_registrar("WhileStmt", DeserializeWhileStmt);

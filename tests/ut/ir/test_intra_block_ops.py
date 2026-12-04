@@ -506,7 +506,7 @@ class Expected:
     def record_owners(stmt: ir.Stmt, loop: ir.ForStmt | None = None):
         for child in ir.flatten_to_stmts(stmt):
             if isinstance(child, ir.ForStmt):
-                record_owners(child.body, child)
+                record_owners(child.body.stmts, child)
                 continue
             call = (
                 child.expr

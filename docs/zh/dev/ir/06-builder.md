@@ -61,7 +61,7 @@ with ib.function("sum_to_n") as f:
         sum_final = loop.return_var("sum_final")
 
         add_expr = ir.Add(sum_iter, i, DataType.INT64, ir.Span.unknown())
-        ib.emit(ir.YieldStmt([add_expr], ir.Span.unknown()))
+        ib.set_yield([add_expr], ir.Span.unknown())
 
     result = loop.output()  # Get first return variable
 
@@ -80,10 +80,10 @@ with ib.function("max") as f:
 
     with ib.if_stmt(condition) as if_builder:
         if_builder.return_var("phi_result", ir.ScalarType(DataType.INT64))
-        ib.emit(ir.YieldStmt([x], ir.Span.unknown()))
+        ib.set_yield([x], ir.Span.unknown())
 
         if_builder.else_()
-        ib.emit(ir.YieldStmt([y], ir.Span.unknown()))
+        ib.set_yield([y], ir.Span.unknown())
 
     result = if_builder.output()
 
@@ -183,7 +183,7 @@ ib.AddReturnVar(ib.Var("sum_final", std::make_shared<ScalarType>(DataType::INT64
 
 // Loop body
 auto add_expr = std::make_shared<Add>(sum_iter, i, DataType::INT64, here(__LINE__));
-ib.Emit(std::make_shared<YieldStmt>(std::vector<ExprPtr>{add_expr}, here(__LINE__)));
+ib.SetYield({add_expr}, here(__LINE__));
 
 // End loop and function
 ib.EndForLoop(here(__LINE__));

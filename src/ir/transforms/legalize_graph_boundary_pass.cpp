@@ -1018,9 +1018,9 @@ class GraphNodeCounter : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    const auto then_nodes = CountSubtree([&] { VisitStmt(op->then_body_); });
-    const auto else_nodes =
-        op->else_body_ ? CountSubtree([&] { VisitStmt(*op->else_body_); }) : std::pair<size_t, size_t>{};
+    const auto then_nodes = CountSubtree([&] { VisitControlFlowBody(op->then_body_); });
+    const auto else_nodes = op->else_body_ ? CountSubtree([&] { VisitControlFlowBody(op->else_body_); })
+                                           : std::pair<size_t, size_t>{};
     const size_t maximum = std::max(then_nodes.second, else_nodes.second);
     for (const auto& var : op->return_vars_) VisitExpr(var);
     CHECK_SPAN(maximum == 0 || invariant_.IsInvariant(op->condition_), op->span_)
@@ -1717,8 +1717,8 @@ class ReturnOnlyPhiCollector : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    VisitStmt(op->then_body_);
-    if (op->else_body_.has_value()) VisitStmt(*op->else_body_);
+    VisitControlFlowBody(op->then_body_);
+    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
     for (const auto& var : op->return_vars_) {
       if (var && AsTensorTypeLike(var->GetType())) candidates.push_back(var);
     }
@@ -1747,30 +1747,24 @@ class ReturnOnlyPhiRewriter : public IRMutator {
 
     // The return now uses the caller's descriptor. Remove the dead phi
     // positions as well, leaving the branch calls and other results intact.
-    auto prune_yield = [&](const StmtPtr& branch) {
-      auto body = transform_utils::RewriteLastYieldStmt(branch, [&](const YieldStmtPtr& yield) -> StmtPtr {
-        std::vector<ExprPtr> values;
-        std::vector<StmtPtr> statements;
-        size_t live_index = 0;
-        for (size_t i = 0; i < yield->value_.size(); ++i) {
-          if (live_index < live_slots.size() && live_slots[live_index] == i) {
-            values.push_back(yield->value_[i]);
-            ++live_index;
-          } else if (As<Call>(yield->value_[i]) || As<Submit>(yield->value_[i])) {
-            statements.push_back(std::make_shared<EvalStmt>(yield->value_[i], yield->span_));
-          }
+    auto prune_yield = [&](const ControlFlowBodyPtr& yield) {
+      auto statements = yield->stmts_->stmts_;
+      std::vector<ExprPtr> values;
+      size_t live_index = 0;
+      for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
+        if (live_index < live_slots.size() && live_slots[live_index] == i) {
+          values.push_back(yield->yield_values_[i]);
+          ++live_index;
+        } else if (As<Call>(yield->yield_values_[i]) || As<Submit>(yield->yield_values_[i])) {
+          statements.push_back(std::make_shared<EvalStmt>(yield->yield_values_[i], yield->span_));
         }
-        if (!values.empty()) {
-          statements.push_back(std::make_shared<YieldStmt>(std::move(values), yield->span_));
-        }
-        return statements.empty() ? nullptr : SeqStmts::Flatten(std::move(statements), yield->span_);
-      });
-      return body ? body : std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, branch->span_);
+      }
+      return yield->WithStmts(std::move(statements))->WithYieldValues(std::move(values));
     };
     auto result = MutableCopy(rewritten);
     result->return_vars_ = std::move(live_results);
     result->then_body_ = prune_yield(rewritten->then_body_);
-    if (rewritten->else_body_) result->else_body_ = prune_yield(*rewritten->else_body_);
+    if (rewritten->HasElse()) result->else_body_ = prune_yield(rewritten->else_body_);
     return result;
   }
 

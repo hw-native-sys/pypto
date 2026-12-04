@@ -183,7 +183,7 @@ class PipelineMembershipTagger : public IRMutator {
  *   `return_vars` when iter_args exist).
  * Dynamic bounds (start and/or stop are runtime Exprs) → a cascaded
  *   `if rem == k` dispatch for k in [1, factor); each branch body is a bare
- *   `SeqStmts` of k cloned bodies (followed by a `YieldStmt` when iter_args
+ *   `SeqStmts` of k cloned bodies (followed by a yield operands when iter_args
  *   exist). Step must always be a compile-time constant.
  *
  * `iter_args` are supported: loop-carried state threads sequentially through the
@@ -215,7 +215,7 @@ class LowerPipelineMutator : public IRMutator {
     }
 
     // Recurse into the body first so nested pipeline-marked loops are lowered too.
-    auto inner_body = VisitStmt(op->body_);
+    auto inner_body = VisitControlFlowBody(op->body_);
 
     // Step must always be static — the main loop's stride and per-clone offsets
     // both depend on `factor * step` being a compile-time integer.
@@ -244,7 +244,7 @@ class LowerPipelineMutator : public IRMutator {
   /// CanonicalizeIOOrder to cluster (the loop never executes). Demote kind to
   /// Sequential and strip `pipeline_stages` together so the bidirectional
   /// invariant `kind == Pipeline ⇔ pipeline_stages attr present` stays whole.
-  StmtPtr DemoteToSequential(const ForStmtPtr& op, const StmtPtr& inner_body) {
+  StmtPtr DemoteToSequential(const ForStmtPtr& op, const ControlFlowBodyPtr& inner_body) {
     auto cleaned = MutableCopy(op);
     cleaned->body_ = inner_body;
     cleaned->kind_ = ForKind::Sequential;
@@ -261,7 +261,7 @@ class LowerPipelineMutator : public IRMutator {
    *  - substitutes original iter_args with `initial_iter_substitutes` (when k == 0)
    *    or with the previous clone's yielded expressions (when k > 0)
    *  - is DeepCloned with `clone_def_vars=true` so nested definitions get fresh SSA vars
-   *  - has its trailing `YieldStmt` (if any) stripped into the next clone's substitution
+   *  - has its trailing yield operands (if any) stripped into the next clone's substitution
    *
    * Returns the concatenated body (a `SeqStmts` of the stripped clones) paired with
    * the last clone's yielded expressions. For loops without iter_args, the yield
@@ -272,8 +272,9 @@ class LowerPipelineMutator : public IRMutator {
     std::vector<ExprPtr> final_yields;  // last clone's yielded expressions
   };
 
-  ReplicatedRegion ReplicateBody(const ForStmtPtr& op, const StmtPtr& body, int64_t n_clones, int64_t step,
-                                 const ExprPtr& base, const std::vector<ExprPtr>& initial_iter_substitutes) {
+  ReplicatedRegion ReplicateBody(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t n_clones,
+                                 int64_t step, const ExprPtr& base,
+                                 const std::vector<ExprPtr>& initial_iter_substitutes) {
     Span sp = op->span_;
     INTERNAL_CHECK_SPAN(initial_iter_substitutes.size() == op->iter_args_.size(), sp)
         << "Internal error: iter substitute count mismatch";
@@ -319,12 +320,12 @@ class LowerPipelineMutator : public IRMutator {
    * Body is a SeqStmts of `factor` clones threading iter_args sequentially. When
    * the original loop has iter_args, the main loop gets fresh iter_args seeded
    * from the originals' init values; each clone consumes the previous clone's
-   * yield, and the body ends with a YieldStmt of the last clone's yields to feed
+   * yield, and the body ends with a yield operands of the last clone's yields to feed
    * the next outer iteration. `main_return_vars` controls the ForStmt's
    * return_vars (may be the original return_vars or fresh ones, depending on
    * whether a tail follows).
    */
-  StmtPtr BuildMainLoop(const ForStmtPtr& op, const StmtPtr& body, int64_t factor, int64_t step,
+  StmtPtr BuildMainLoop(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t factor, int64_t step,
                         const ExprPtr& main_start, const ExprPtr& main_stop,
                         const std::vector<VarPtr>& main_return_vars) {
     Span sp = op->span_;
@@ -343,12 +344,8 @@ class LowerPipelineMutator : public IRMutator {
 
     auto region = ReplicateBody(op, body, factor, step, new_loop_var, initial_substitutes);
 
-    // Body = replicated clones, followed by YieldStmt(last_yields) when iter_args exist.
-    std::vector<StmtPtr> body_parts = {region.body};
-    if (!op->iter_args_.empty()) {
-      body_parts.push_back(std::make_shared<YieldStmt>(region.final_yields, sp));
-    }
-    auto new_body = SeqStmts::Flatten(std::move(body_parts), sp);
+    auto new_body = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{region.body},
+                                                      std::move(region.final_yields), sp);
 
     ExprPtr new_step = MakeConstIndex(factor * step, sp);
     // Post-lowering marker: kind stays Pipeline, attr is downgraded to 1 (the
@@ -370,12 +367,13 @@ class LowerPipelineMutator : public IRMutator {
    * Iter-args of the source loop are substituted directly with `iter_init_values`
    * for the first clone and with the previous clone's yields for subsequent
    * clones. Callers thread loop-carried state explicitly — either by wiring
-   * `final_yields` into the enclosing IfStmt's `YieldStmt` (dynamic cascade) or
+   * `final_yields` into the enclosing IfStmt's yield operands (dynamic cascade) or
    * by emitting `AssignStmt`s that bind the outer loop's `return_vars` to the
    * final yields (static tail after a main loop).
    */
-  ReplicatedRegion BuildTailSeq(const ForStmtPtr& op, const StmtPtr& body, int64_t k_clones, int64_t step,
-                                const ExprPtr& base_index, const std::vector<ExprPtr>& iter_init_values) {
+  ReplicatedRegion BuildTailSeq(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t k_clones,
+                                int64_t step, const ExprPtr& base_index,
+                                const std::vector<ExprPtr>& iter_init_values) {
     return ReplicateBody(op, body, k_clones, step, base_index, iter_init_values);
   }
 
@@ -389,8 +387,8 @@ class LowerPipelineMutator : public IRMutator {
    * yields bind to the outer loop's `return_vars` via trailing `AssignStmt`s so
    * downstream references to those vars stay valid.
    */
-  StmtPtr LowerStatic(const ForStmtPtr& op, const StmtPtr& body, int64_t factor, int64_t start, int64_t stop,
-                      int64_t step) {
+  StmtPtr LowerStatic(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t factor, int64_t start,
+                      int64_t stop, int64_t step) {
     int64_t trip = ComputeStaticTripCount(start, stop, step);
     if (trip == 0) {
       return DemoteToSequential(op, body);
@@ -453,7 +451,7 @@ class LowerPipelineMutator : public IRMutator {
    * the first-cut scope (static bounds handle negative step via
    * ComputeStaticTripCount).
    */
-  StmtPtr LowerDynamic(const ForStmtPtr& op, const StmtPtr& body, int64_t factor, int64_t step) {
+  StmtPtr LowerDynamic(const ForStmtPtr& op, const ControlFlowBodyPtr& body, int64_t factor, int64_t step) {
     Span sp = op->span_;
     INTERNAL_CHECK_SPAN(step > 0, sp) << "LowerPipelineLoops: dynamic bounds require a positive step, got "
                                       << step << ". Use static bounds for negative-step loops.";
@@ -501,7 +499,7 @@ class LowerPipelineMutator : public IRMutator {
     auto rem_assign = std::make_shared<AssignStmt>(rem_var, rem_value, sp);
 
     // Fall-through (rem == 0) state expressions — the main loop's return_vars
-    // passed through unchanged. Used as the innermost else's YieldStmt and as
+    // passed through unchanged. Used as the innermost else's yield operands and as
     // the seed for each branch's tail iter_args.
     std::vector<ExprPtr> main_return_exprs = ReturnVarsAsExprs(main_return_vars);
     bool has_iter_args = !op->iter_args_.empty();
@@ -510,7 +508,7 @@ class LowerPipelineMutator : public IRMutator {
     // IfStmt's else points at the previously-built IfStmt. With iter_args,
     // every IfStmt carries return_vars (fresh at inner levels, the original
     // outer return_vars at the outermost level) and every branch ends with a
-    // YieldStmt — including the innermost else, which yields main_return_exprs
+    // yield operands — including the innermost else, which yields main_return_exprs
     // for the rem == 0 case. Each branch body is a bare SeqStmts of k cloned
     // bodies (the IfStmt provides the enclosing scope that declares its
     // return_vars; no inner ForStmt wrapper is required).
@@ -522,25 +520,12 @@ class LowerPipelineMutator : public IRMutator {
       // live branch starts from the same post-main state.
       auto region = BuildTailSeq(op, body, k, step, main_end_var, main_return_exprs);
 
-      std::vector<StmtPtr> then_parts = {region.body};
-      if (has_iter_args) {
-        then_parts.push_back(std::make_shared<YieldStmt>(region.final_yields, sp));
-      }
-      auto then_body = SeqStmts::Flatten(std::move(then_parts), sp);
-
-      std::optional<StmtPtr> else_body;
-      if (k == factor - 1) {
-        // Innermost: rem == 0 fall-through yields the main-loop state.
-        if (has_iter_args) else_body = std::make_shared<YieldStmt>(main_return_exprs, sp);
-      } else {
-        INTERNAL_CHECK_SPAN(inner.has_value(), sp)
-            << "Internal error: inner IfStmt must be built by the previous iteration";
-        std::vector<StmtPtr> else_parts = {*inner};
-        if (has_iter_args) {
-          else_parts.push_back(std::make_shared<YieldStmt>(ReturnVarsAsExprs(inner_return_vars), sp));
-        }
-        else_body = SeqStmts::Flatten(std::move(else_parts), sp);
-      }
+      auto then_body = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{region.body},
+                                                         std::move(region.final_yields), sp);
+      std::vector<StmtPtr> else_stmts;
+      if (inner) else_stmts.push_back(*inner);
+      auto else_body = std::make_shared<ControlFlowBody>(
+          std::move(else_stmts), inner ? ReturnVarsAsExprs(inner_return_vars) : main_return_exprs, sp);
 
       // return_vars: original names at the outermost level (k == 1); fresh at inner levels.
       std::vector<VarPtr> my_return_vars;

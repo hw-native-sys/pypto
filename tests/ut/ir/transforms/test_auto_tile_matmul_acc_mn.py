@@ -410,18 +410,18 @@ class _PeelToPredicate(ir.IRMutator):
 
     def visit_if_stmt(self, op: ir.IfStmt) -> ir.Stmt:
         stmt = super().visit_if_stmt(op)
-        if not isinstance(stmt, ir.IfStmt) or len(stmt.return_vars) != 1 or stmt.else_body is None:
+        if not isinstance(stmt, ir.IfStmt) or len(stmt.return_vars) != 1 or not stmt.has_else():
             return stmt
         arms = []
         prefixes = []
         for body in (stmt.then_body, stmt.else_body):
-            if not isinstance(body, ir.SeqStmts) or len(body.stmts) not in (2, 4):
+            if len(body.stmts.stmts) not in (1, 3):
                 return stmt
-            assign = body.stmts[-2]
+            assign = body.stmts.stmts[-1]
             if not isinstance(assign, ir.AssignStmt) or not isinstance(assign.value, ir.Call):
                 return stmt
             arms.append(assign.value)
-            prefixes.append(list(body.stmts[:-2]))
+            prefixes.append(body.stmts.stmts[:-1])
         seed_call, acc_call = arms
         if seed_call.op.name != _TILE_MATMUL_OP or acc_call.op.name != _TILE_MATMUL_ACC_OP:
             return stmt
@@ -1611,10 +1611,10 @@ def test_k_only_canonical_fold_preserves_declared_operand_slots(planner, operand
     assert isinstance(before_func.body, ir.SeqStmts) and isinstance(after_func.body, ir.SeqStmts)
     before_loop, after_loop = before_func.body.stmts[1], after_func.body.stmts[1]
     assert isinstance(before_loop, ir.ForStmt) and isinstance(after_loop, ir.ForStmt)
-    assert isinstance(before_loop.body, ir.SeqStmts) and isinstance(after_loop.body, ir.SeqStmts)
+    assert isinstance(before_loop.body.stmts, ir.SeqStmts) and isinstance(after_loop.body.stmts, ir.SeqStmts)
     # Compare both complete load definitions, not just their printed shapes:
     # MemRef identity, selected slot, view, and load operands must all survive.
-    for old, new in zip(before_loop.body.stmts[:2], after_loop.body.stmts[:2], strict=True):
+    for old, new in zip(before_loop.body.stmts.stmts[:2], after_loop.body.stmts.stmts[:2], strict=True):
         ir.assert_structural_equal(old, new)
     assert "slots=2" in ir.python_print(after)
     # For this shape ordinary per-call tiling also declines M/N placement into

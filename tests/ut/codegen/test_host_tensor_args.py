@@ -209,14 +209,16 @@ def test_nested_yields_use_the_nearest_control_statement(kind):
     statements = [stmt for stmt in statements if not isinstance(stmt, ir.ReturnStmt)]
     condition = ir.ConstBool(False, span)
     if kind == "if":
-        body = ir.SeqStmts([*statements, ir.YieldStmt([control], span)], span)
-        inner = ir.IfStmt(condition, body, ir.YieldStmt([control], span), [result], span)
-        outer = ir.IfStmt(condition, ir.SeqStmts([inner, ir.YieldStmt([], span)], span), None, [], span)
+        body = ir.ControlFlowBody([*statements], [control], span, span)
+        inner = ir.IfStmt(condition, body, ir.ControlFlowBody([], [control], span, span), [result], span)
+        outer = ir.IfStmt(
+            condition, ir.ControlFlowBody([inner], [], span, span), ir.ControlFlowBody(span), [], span
+        )
     else:
         carry = ir.IterArg("carry", control.type, control, span)
-        body = ir.SeqStmts([*statements, ir.YieldStmt([carry], span)], span)
+        body = ir.ControlFlowBody([*statements], [carry], span, span)
         inner = ir.WhileStmt(condition, [carry], body, [result], span)
-        outer = ir.WhileStmt(condition, [], ir.SeqStmts([inner, ir.YieldStmt([], span)], span), [], span)
+        outer = ir.WhileStmt(condition, [], ir.ControlFlowBody([inner], [], span, span), [], span)
     function = ir.Function(
         "main",
         list(zip(template.params, template.param_directions, strict=True)),

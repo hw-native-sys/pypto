@@ -516,8 +516,10 @@ class ScratchRetirementCollector : public IRVisitor {
     VisitUse(op->initValue_, Use::Reject);
   }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    for (const auto& value : op->value_) VisitUse(value, Use::Reject);
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    for (const auto& value : op->yield_values_) VisitUse(value, Use::Reject);
   }
 
   void VisitStmt_(const ReturnStmtPtr& op) override {

@@ -104,7 +104,7 @@ def _is_index_expr_type(t: "ir.Type | None") -> bool:
 def _is_pl_yield_call(node: ast.expr) -> bool:
     """Detect ``pl.yield_(...)`` / bare ``yield_(...)`` call nodes.
 
-    ``parse_yield_call`` emits an ``ir.YieldStmt`` to the builder as a side
+    ``parse_yield_call`` sets control-flow body results as a side
     effect — incompatible with the pure-expression contract type-annotation
     parsing assumes.
     """
@@ -2260,14 +2260,14 @@ class TypeResolver:
                 self._dyn_var_cache[name] = cached
             return cached
         if self._parse_expression is not None:
-            # Pre-flight: pl.yield_() emits an ir.YieldStmt to the builder as a side
+            # Pre-flight: pl.yield_() sets control-flow body results as a side
             # effect during parsing. Type-annotation parsing must stay pure, so reject
             # the call before delegation rather than after — otherwise the spurious
-            # YieldStmt is already in the builder when we throw.
+            # yield is already recorded when we throw.
             if _is_pl_yield_call(node):
                 raise ParserTypeError(
                     "TileView field cannot contain pl.yield_() — it would emit a "
-                    "YieldStmt as a side effect of type annotation parsing.",
+                    "yield values as a side effect of type annotation parsing.",
                     span=self._get_span(node),
                     hint="Use a pure index expression (constants, vars, arithmetic, pl.max/pl.min, ...).",
                 )

@@ -83,14 +83,10 @@ def aiv_payload_stmts(aiv: ir.Function) -> list[ir.Stmt]:
         and s.expr.op.name == ir.get_op("system.aiv_initialize_pipe").name
     )
     assert body.index(setup) < body.index(branch)
-    inactive = branch.else_body
-    if isinstance(inactive, ir.SeqStmts):
-        assert len(inactive.stmts) == 1
-        inactive = inactive.stmts[0]
+    (inactive,) = branch.else_body.stmts.stmts
     assert isinstance(inactive, ir.ReturnStmt)
     assert all(any(value is param for param in aiv.params) for value in inactive.value)
-    assert isinstance(branch.then_body, ir.SeqStmts)
-    return branch.then_body.stmts
+    return branch.then_body.stmts.stmts
 
 
 def test_early_pass_order():
@@ -941,8 +937,8 @@ def test_nested_vf_tuple_projection_keeps_pipe_storage_live():
             return super().visit_assign_stmt(op)
 
         def visit_if_stmt(self, op: ir.IfStmt) -> ir.Stmt:
-            statements = op.then_body.stmts if isinstance(op.then_body, ir.SeqStmts) else [op.then_body]
-            body = ir.SeqStmts([*self.projections, *statements], op.span)
+            statements = op.then_body.stmts.stmts
+            body = op.then_body.with_stmts([*self.projections, *statements])
             return ir.IfStmt(op.condition, body, op.else_body, op.return_vars, op.span)
 
     # Authored VF calls may defer projection until a branch. Outlining normally
@@ -1181,7 +1177,7 @@ for outer in pl.unroll(1, 3):
         def visit_for_stmt(self, op: ir.ForStmt) -> ir.Stmt:
             assert op.loop_var.name_hint == "outer"
             inner = InnerBound(op.loop_var)
-            body = inner.visit_stmt(op.body)
+            body = inner.visit_control_flow_body(op.body)
             assert inner.changed
             return ir.ForStmt(
                 op.loop_var,
@@ -1353,10 +1349,8 @@ def test_vf_tuple_control_flow_result_keeps_pipe_storage_live(region, different_
                     add = ir.Call(ir.get_op("tile.add"), [arg, arg], arg.type, op.span)
                     right_stmts.append(ir.AssignStmt(local, add, op.span))
                     second_call = ir.Call(op.value.op, [local], op.var.type, op.span)
-                right_stmts.extend(
-                    [ir.AssignStmt(right, second_call, op.span), ir.YieldStmt([right], op.span)]
-                )
-                right_body = ir.SeqStmts(right_stmts, op.span)
+                right_stmts.append(ir.AssignStmt(right, second_call, op.span))
+                right_body = ir.ControlFlowBody(right_stmts, [right], op.span, op.span)
                 if region == "loop":
                     # Zero trips select the first call, a nonempty loop selects
                     # its last call. Project the whole tuple only after the join.
@@ -1370,9 +1364,7 @@ def test_vf_tuple_control_flow_result_keeps_pipe_storage_live(region, different_
                         index, zero, caller.params[0], one, [carry], right_body, [op.var], op.span
                     )
                     return ir.SeqStmts([seed, loop], op.span)
-                then = ir.SeqStmts(
-                    [ir.AssignStmt(left, op.value, op.span), ir.YieldStmt([left], op.span)], op.span
-                )
+                then = ir.ControlFlowBody([ir.AssignStmt(left, op.value, op.span)], [left], op.span, op.span)
                 return ir.IfStmt(condition, then, right_body, [op.var], op.span)
             return super().visit_assign_stmt(op)
 

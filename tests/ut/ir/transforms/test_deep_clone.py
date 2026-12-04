@@ -168,13 +168,13 @@ class TestDeepCloneLoopCarries:
         scalar = ir.ScalarType(DataType.INDEX)
         seed = ir.Var("seed", scalar, span)
         carry = ir.IterArg("carry", scalar, seed, span)
-        body = ir.YieldStmt([carry, carry], span)
+        body = ir.ControlFlowBody([], [carry, carry], span, span)
 
         replacement = seed if substitute else carry
         cloned, var_map = ir.deep_clone(body, var_map=[(carry, seed)] if substitute else [])
 
-        assert isinstance(cloned, ir.YieldStmt)
-        assert all(value is replacement for value in cloned.value)
+        assert isinstance(cloned, ir.ControlFlowBody)
+        assert all(value is replacement for value in cloned.yield_values)
         assert not var_map
 
     def test_external_iter_arg_in_type_is_preserved(self):
@@ -200,7 +200,7 @@ class TestDeepCloneLoopCarries:
         outer = ir.IterArg("outer", scalar, zero, span)
         inner = ir.IterArg("inner", scalar, outer, span)
         result = ir.Var("result", scalar, span)
-        body = ir.YieldStmt([inner], span)
+        body = ir.ControlFlowBody([], [inner], span, span)
         if loop_kind == "for":
             before = ir.ForStmt(ir.Var("i", scalar, span), zero, one, one, [inner], body, [result], span)
         else:
@@ -213,8 +213,8 @@ class TestDeepCloneLoopCarries:
         new_inner = cloned.iter_args[0]
         assert new_inner is not inner
         assert new_inner.initValue is outer
-        assert isinstance(cloned.body, ir.YieldStmt)
-        assert cloned.body.value[0] is new_inner
+        assert isinstance(cloned.body, ir.ControlFlowBody)
+        assert cloned.body.yield_values[0] is new_inner
         if loop_kind == "while":
             assert isinstance(cloned, ir.WhileStmt)
             assert isinstance(cloned.condition, ir.Lt)
@@ -421,14 +421,14 @@ class TestDeepCloneIterArgScope:
         tile_type = ir.TileType([stop], DataType.FP32, None, view, None)
         initial_tile = ir.Var("initial_tile", tile_type, span)
         tile_state = ir.IterArg("tile", tile_type, initial_tile, span)
-        body = ir.YieldStmt([ir.Add(state, one, DataType.INDEX, span), tile_state], span)
+        body = ir.ControlFlowBody([], [ir.Add(state, one, DataType.INDEX, span), tile_state], span, span)
         returns = [ir.Var("result", scalar, span), ir.Var("tile_result", tile_type, span)]
         owned = [state, tile_state]
         if reverse:
             # Type references need not follow iter-arg list order.
             owned.reverse()
             returns.reverse()
-            body = ir.YieldStmt(list(reversed(body.value)), span)
+            body = ir.ControlFlowBody([], list(reversed(body.yield_values)), span, span)
         if loop_kind == "for":
             loop = ir.ForStmt(ir.Var("i", scalar, span), zero, stop, one, owned, body, returns, span)
         else:
@@ -447,11 +447,11 @@ class TestDeepCloneIterArgScope:
         assert isinstance(fresh_tile.type, ir.TileType)
         assert fresh_tile.type.tile_view is not None
         assert fresh_tile.type.tile_view.valid_shape[0] is fresh
-        assert isinstance(second.body, ir.YieldStmt)
-        yielded_state = second.body.value[scalar_index]
+        assert isinstance(second.body, ir.ControlFlowBody)
+        yielded_state = second.body.yield_values[scalar_index]
         assert isinstance(yielded_state, ir.Add)
         assert yielded_state.left is fresh
-        assert second.body.value[tile_index] is fresh_tile
+        assert second.body.yield_values[tile_index] is fresh_tile
         if isinstance(second, ir.WhileStmt):
             assert isinstance(second.condition, ir.Lt)
             assert second.condition.left is fresh

@@ -180,7 +180,9 @@ def test_composite_lowering_retains_while_condition_tuple_atomic():
     storage = ir.Var("storage", ir.TensorType([1], DataType.INT32), SPAN)
     one = ir.ConstInt(1, DataType.INT32, SPAN)
     pair = ir.MakeTuple([simt.atomic_add(storage, [0], one), ir.ConstBool(False, SPAN)], SPAN)
-    loop = ir.WhileStmt(ir.TupleGetItemExpr(pair, 1, SPAN), [], ir.SeqStmts([], SPAN), [], SPAN)
+    loop = ir.WhileStmt(
+        ir.TupleGetItemExpr(pair, 1, SPAN), [], ir.ControlFlowBody(ir.SeqStmts([], SPAN), [], SPAN), [], SPAN
+    )
     function = ir.Function(
         "helper", [(storage, ir.ParamDirection.InOut)], [], loop, SPAN, ir.FunctionType.SIMT
     )
@@ -196,8 +198,14 @@ def test_simplify_does_not_reuse_effectful_branch_constraints():
     def predicate():
         return ir.Eq(simt.atomic_add(storage, [0], one), zero, DataType.BOOL, SPAN)
 
-    nested = ir.IfStmt(predicate(), ir.EvalStmt(simt.threadfence(), SPAN), None, [], SPAN)
-    body = ir.IfStmt(predicate(), nested, None, [], SPAN)
+    nested = ir.IfStmt(
+        predicate(),
+        ir.ControlFlowBody([ir.EvalStmt(simt.threadfence(), SPAN)], [], SPAN),
+        ir.ControlFlowBody(SPAN),
+        [],
+        SPAN,
+    )
+    body = ir.IfStmt(predicate(), ir.ControlFlowBody([nested], [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN)
     function = ir.Function(
         "helper", [(storage, ir.ParamDirection.InOut)], [], body, SPAN, ir.FunctionType.SIMT
     )

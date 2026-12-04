@@ -239,8 +239,9 @@ def test_host_dispatch_worker_does_not_bind_callee_constexpr():
     assert host_func is not None
     loop = host_func.body
     assert isinstance(loop, ir.ForStmt)
-    assert isinstance(loop.body, ir.EvalStmt)
-    call = loop.body.expr
+    (evaluation,) = loop.body.stmts.stmts
+    assert isinstance(evaluation, ir.EvalStmt)
+    call = evaluation.expr
     assert isinstance(call, ir.Call)
     assert len(call.args) == 0
     assert call.attrs["worker"] is loop.loop_var

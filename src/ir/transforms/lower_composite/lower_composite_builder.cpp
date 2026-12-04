@@ -305,7 +305,7 @@ void LoweringBuilder::EmitFor(const std::string& loop_var_name, const ExprPtr& s
   auto loop_var = std::make_shared<Var>(MakeTempName(loop_var_name), start->GetType(), span);
   LoweringBuilder body_builder(base_name_, temp_counter_, /*nested=*/true);
   body_fn(body_builder, loop_var);
-  auto body_stmt = WrapBodyStmts(body_builder.TakeStmts(), span);
+  auto body_stmt = std::make_shared<ControlFlowBody>(body_builder.TakeStmts(), std::vector<ExprPtr>{}, span);
   stmts_.push_back(std::make_shared<ForStmt>(loop_var, start, stop, step, std::vector<IterArgPtr>{},
                                              body_stmt, std::vector<VarPtr>{}, span));
 }
@@ -321,8 +321,8 @@ ExprPtr LoweringBuilder::EmitForReduce(
   ExprPtr yield_val = body_fn(body_builder, loop_var, iter_arg);
   INTERNAL_CHECK_SPAN(yield_val, span)
       << "EmitForReduce body_fn must return the next iteration's accumulator value";
-  body_builder.stmts_.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{yield_val}, span));
-  auto body_stmt = WrapBodyStmts(body_builder.TakeStmts(), span);
+  auto body_stmt =
+      std::make_shared<ControlFlowBody>(body_builder.TakeStmts(), std::vector<ExprPtr>{yield_val}, span);
   auto return_var =
       std::make_shared<Var>(MakeTempName(loop_var_name + "_final"), init_value->GetType(), span);
   stmts_.push_back(std::make_shared<ForStmt>(loop_var, start, stop, step, std::vector<IterArgPtr>{iter_arg},
@@ -334,13 +334,13 @@ void LoweringBuilder::EmitIf(const ExprPtr& cond, const std::function<void(Lower
                              const std::function<void(LoweringBuilder&)>& else_fn, const Span& span) {
   LoweringBuilder then_builder(base_name_, temp_counter_, /*nested=*/true);
   then_fn(then_builder);
-  auto then_body = WrapBodyStmts(then_builder.TakeStmts(), span);
+  auto then_body = std::make_shared<ControlFlowBody>(then_builder.TakeStmts(), std::vector<ExprPtr>{}, span);
 
-  std::optional<StmtPtr> else_body = std::nullopt;
+  ControlFlowBodyPtr else_body = std::make_shared<ControlFlowBody>(span);
   if (else_fn) {
     LoweringBuilder else_builder(base_name_, temp_counter_, /*nested=*/true);
     else_fn(else_builder);
-    else_body = WrapBodyStmts(else_builder.TakeStmts(), span);
+    else_body = std::make_shared<ControlFlowBody>(else_builder.TakeStmts(), std::vector<ExprPtr>{}, span);
   }
   stmts_.push_back(std::make_shared<IfStmt>(cond, then_body, else_body, std::vector<VarPtr>{}, span));
 }
@@ -354,18 +354,18 @@ ExprPtr LoweringBuilder::EmitIfExpr(const ExprPtr& cond,
   LoweringBuilder then_builder(base_name_, temp_counter_, /*nested=*/true);
   ExprPtr then_val = then_fn(then_builder);
   INTERNAL_CHECK_SPAN(then_val, span) << "EmitIfExpr then_fn must return the yielded value";
-  then_builder.stmts_.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{then_val}, span));
-  auto then_body = WrapBodyStmts(then_builder.TakeStmts(), span);
+  auto then_body =
+      std::make_shared<ControlFlowBody>(then_builder.TakeStmts(), std::vector<ExprPtr>{then_val}, span);
 
   LoweringBuilder else_builder(base_name_, temp_counter_, /*nested=*/true);
   ExprPtr else_val = else_fn(else_builder);
   INTERNAL_CHECK_SPAN(else_val, span) << "EmitIfExpr else_fn must return the yielded value";
-  else_builder.stmts_.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{else_val}, span));
-  auto else_body = WrapBodyStmts(else_builder.TakeStmts(), span);
+  auto else_body =
+      std::make_shared<ControlFlowBody>(else_builder.TakeStmts(), std::vector<ExprPtr>{else_val}, span);
 
   auto return_var = std::make_shared<Var>(MakeTempName("if_res"), then_val->GetType(), span);
-  stmts_.push_back(std::make_shared<IfStmt>(cond, then_body, std::optional<StmtPtr>(else_body),
-                                            std::vector<VarPtr>{return_var}, span));
+  stmts_.push_back(
+      std::make_shared<IfStmt>(cond, then_body, else_body, std::vector<VarPtr>{return_var}, span));
   return return_var;
 }
 
@@ -374,12 +374,6 @@ std::vector<StmtPtr> LoweringBuilder::TakeStmts() { return std::move(stmts_); }
 std::string LoweringBuilder::MakeTempName(const std::string& qualifier) {
   return auto_name::BuildName(auto_name::GetBaseName(base_name_), qualifier, "tmp",
                               static_cast<int>(temp_counter_++));
-}
-
-StmtPtr LoweringBuilder::WrapBodyStmts(std::vector<StmtPtr> body_stmts, const Span& span) {
-  if (body_stmts.empty()) return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
-  if (body_stmts.size() == 1) return body_stmts.front();
-  return std::make_shared<SeqStmts>(std::move(body_stmts), span);
 }
 
 }  // namespace lower_composite

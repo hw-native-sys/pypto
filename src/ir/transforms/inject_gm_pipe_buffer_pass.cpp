@@ -161,13 +161,13 @@ void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
           }
         }
         if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-          walk(FlattenBody(for_stmt->body_));
+          walk(for_stmt->body_->stmts_->stmts_);
         } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-          walk(FlattenBody(if_stmt->then_body_));
+          walk(if_stmt->then_body_->stmts_->stmts_);
           const auto& else_body = if_stmt->else_body_;
-          if (else_body.has_value()) walk(FlattenBody(*else_body));
+          if (!else_body->IsEmpty()) walk(else_body->stmts_->stmts_);
         } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-          walk(FlattenBody(while_stmt->body_));
+          walk(while_stmt->body_->stmts_->stmts_);
         } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
           walk(FlattenBody(scope->body_));
         }
@@ -237,6 +237,11 @@ StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<st
     }
     return nullptr;
   };
+  auto rewrite_body = [&](const ControlFlowBodyPtr& region) {
+    auto stmts = EnsureFlatSeqStmts(
+        RewriteCallsForGMBuffer(region->stmts_, modified_funcs, gm_param, prepend), region->stmts_);
+    return stmts == region->stmts_ ? region : region->WithStmts(stmts);
+  };
   // Dispatch on statement kind, recursing into control-flow and scope bodies.
   for (const auto& stmt : stmts) {
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
@@ -259,7 +264,7 @@ StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<st
     // Control-flow and scope statements: recurse into the body, and rebuild
     // the node only when that body changed.
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = RewriteCallsForGMBuffer(for_stmt->body_, modified_funcs, gm_param, prepend);
+      auto nb = rewrite_body(for_stmt->body_);
       if (nb != for_stmt->body_) {
         auto new_for = MutableCopy(for_stmt);
         new_for->body_ = nb;
@@ -269,17 +274,9 @@ StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<st
         new_stmts.push_back(stmt);
       }
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = RewriteCallsForGMBuffer(if_stmt->then_body_, modified_funcs, gm_param, prepend);
-      std::optional<StmtPtr> ne;
-      const auto& else_body = if_stmt->else_body_;
-      if (else_body.has_value()) {
-        ne = RewriteCallsForGMBuffer(*else_body, modified_funcs, gm_param, prepend);
-      }
-      bool body_changed = (nt != if_stmt->then_body_);
-      if (!body_changed && ne.has_value() && else_body.has_value()) {
-        body_changed = (*ne != *else_body);
-      }
-      if (body_changed) {
+      auto nt = rewrite_body(if_stmt->then_body_);
+      auto ne = rewrite_body(if_stmt->else_body_);
+      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
         auto new_if = MutableCopy(if_stmt);
         new_if->then_body_ = nt;
         new_if->else_body_ = ne;
@@ -289,7 +286,7 @@ StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<st
         new_stmts.push_back(stmt);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = RewriteCallsForGMBuffer(while_stmt->body_, modified_funcs, gm_param, prepend);
+      auto nb = rewrite_body(while_stmt->body_);
       if (nb != while_stmt->body_) {
         auto new_while = MutableCopy(while_stmt);
         new_while->body_ = nb;
@@ -370,6 +367,11 @@ StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
     return std::make_pair(StmtPtr{}, ExprPtr{});
   };
 
+  auto rewrite_body = [&](const ControlFlowBodyPtr& region) {
+    auto rewritten = RewriteCallsWithPerCallGMBuffer(region->stmts_, modified_funcs, scratch, span, counter);
+    auto stmts = EnsureFlatSeqStmts(rewritten, region->stmts_);
+    return stmts == region->stmts_ ? region : region->WithStmts(stmts);
+  };
   // Dispatch on statement kind, threading each call's allocation in front of
   // the statement that uses it.
   for (const auto& stmt : stmts) {
@@ -397,7 +399,7 @@ StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
     // Control-flow and scope statements: recurse into the body, and rebuild
     // the node only when that body changed.
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = RewriteCallsWithPerCallGMBuffer(for_stmt->body_, modified_funcs, scratch, span, counter);
+      auto nb = rewrite_body(for_stmt->body_);
       if (nb != for_stmt->body_) {
         auto new_for = MutableCopy(for_stmt);
         new_for->body_ = nb;
@@ -407,17 +409,9 @@ StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
         new_stmts.push_back(stmt);
       }
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = RewriteCallsWithPerCallGMBuffer(if_stmt->then_body_, modified_funcs, scratch, span, counter);
-      std::optional<StmtPtr> ne;
-      const auto& else_body = if_stmt->else_body_;
-      if (else_body.has_value()) {
-        ne = RewriteCallsWithPerCallGMBuffer(*else_body, modified_funcs, scratch, span, counter);
-      }
-      bool body_changed = (nt != if_stmt->then_body_);
-      if (!body_changed && ne.has_value() && else_body.has_value()) {
-        body_changed = (*ne != *else_body);
-      }
-      if (body_changed) {
+      auto nt = rewrite_body(if_stmt->then_body_);
+      auto ne = rewrite_body(if_stmt->else_body_);
+      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
         auto new_if = MutableCopy(if_stmt);
         new_if->then_body_ = nt;
         new_if->else_body_ = ne;
@@ -427,7 +421,7 @@ StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
         new_stmts.push_back(stmt);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = RewriteCallsWithPerCallGMBuffer(while_stmt->body_, modified_funcs, scratch, span, counter);
+      auto nb = rewrite_body(while_stmt->body_);
       if (nb != while_stmt->body_) {
         auto new_while = MutableCopy(while_stmt);
         new_while->body_ = nb;
