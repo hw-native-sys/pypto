@@ -101,6 +101,15 @@ def decode(w: pl.Tensor, hidden: pl.InOut[pl.Tensor]):
 显式前驱约束的是这次调用的外层任务，不会进入已录制 Definition 的内部边。
 Graph 函数仍然写入调用方提供的张量，不能向调用方返回新计算的值或图内任务号。
 运行时在一次编排执行中复用 Definition。
+
+`with pl.graph("layer", prestage_roots=True):` 允许 A3 HBG 在唯一前驱 Graph 完成前
+准备符合条件的根任务。图体完整接纳后，后继 Graph 的 S 检查直接前驱的所有 kernel
+均已完成全部 block 的放置或执行完成。更早且尚未完成的 Graph 也必须完整接纳；其他更早任务
+在根任务所需核类型上保留优先权，其余外层前驱必须完成。实际计算仍等待全部外部依赖。
+该提示默认为 `False`，参数必须是布尔字面量，
+不支持的拓扑沿用普通调度。A5 忽略该提示，TMR 展开区域时丢弃它。
+要求完成语义的 native kernel 会禁止这种提前准备。
+
 若希望在 A5 Graph Calendar 在线 PGO 中让标量实参不同但计算开销相近的多次运行共享同一份
 调度计划，可在 `pl.graph("layer", calendar_hash=bucket)`、`pl.submit(layer, ..., calendar_hash=bucket)`
 或直接 Graph 调用 `layer(..., calendar_hash=bucket)` 上传入整数标量表达式作为 `calendar_hash`

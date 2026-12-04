@@ -2124,11 +2124,12 @@ class ScopeParser:
         # rejected: a Graph does not place a kernel or accept a predicate.
         keywords: dict[str, ast.keyword] = {}
         for kw in context_expr.keywords:
-            if kw.arg not in ("deps", "dumps", "calendar_hash"):
+            if kw.arg not in ("deps", "dumps", "calendar_hash", "prestage_roots"):
                 raise ParserSyntaxError(
                     f"pl.graph() got unexpected keyword argument '{kw.arg or '**kwargs'}'",
                     span=span,
-                    hint="Use a region name, optional `deps=[...]` / `dumps=[...]` / `calendar_hash=...`, "
+                    hint="Use a region name, optional `deps=[...]` / `dumps=[...]` / `calendar_hash=...` / "
+                    "`prestage_roots=True`, "
                     "and an optional `as done` completion capture.",
                 )
             if kw.arg in keywords:
@@ -2164,6 +2165,16 @@ class ScopeParser:
             construct="pl.graph",
             calendar_hash=calendar_hash,
         )
+        prestage = keywords.get("prestage_roots")
+        if prestage is not None:
+            if not isinstance(prestage.value, ast.Constant) or not isinstance(prestage.value.value, bool):
+                raise ParserTypeError(
+                    "pl.graph() prestage_roots must be a boolean literal (True/False)",
+                    span=self.services.span_tracker.get_span(prestage.value),
+                    hint="Use prestage_roots=True to permit speculative root preparation.",
+                )
+            if prestage.value.value:
+                scope_attrs = [*(scope_attrs or []), ("prestage_roots", True)]
         tid_var = self.emit_scope_task_id_placeholder(scope_attrs, span)
         exported = self.parse_scope_body(stmt, ir.ScopeKind.Graph, span, name_hint=name, attrs=scope_attrs)
         if tid_var is not None and capture_name is not None:
