@@ -138,7 +138,7 @@ Mat 到 Left/Right 的 `buffer.copy` 发射为 `pto.tmov`。
 
 ### 共享原生发射
 
-Tile 与 Buffer 共用[原生元数据和格式化器](../passes/58-lower_tile_to_buffer.md#共享原生发射)。
+Tile 与 Buffer 共用[原生元数据和格式化器](../passes/59-lower_tile_to_buffer.md#shared-native-emission)。
 
 ### 类结构
 
@@ -441,6 +441,10 @@ PTOAS 继续检查两端配置和切分方式。预留缓冲区与 FIFO 槽位�
 | `TensorType` | `!pto.ptr<dtype>` | 生成 `pto.make_tensor_view` |
 | `ScalarType` | `dtype` (如 `f32`) | 直接用作 `%argN` |
 | `TileType` | 不允许作为参数 | 必须在内部计算 |
+
+Tile 和 Buffer 入口均在已证明来源的 GM 张量指针上输出 `{pypto.gm_origin = N : i64}`。
+同一签名中，不同组号证明存储互不相交，组号相同或任一参数未标注时仍可能重叠。
+`0` 表示外部存储，正整数标识内部 `tensor.create` 分配。参见 [AnnotateGmOrigins](../passes/58-annotate_gm_origins.md)。
 
 ## 代码生成细节
 

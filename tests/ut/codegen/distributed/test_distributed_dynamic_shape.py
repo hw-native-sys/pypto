@@ -69,7 +69,7 @@ def test_distributed_tensor_dynamic_nr_pto_codegen():
 
     # Locate the trailing index param in the touch function signature without
     # hardcoding its ordinal — arg position can shift if param layout changes.
-    func_sig_match = re.search(r"func\.func @touch[^{]+?(%arg\d+): index", mlir_code, re.DOTALL)
+    func_sig_match = re.search(r"func\.func @touch\([^\n)]*?(%arg\d+): index\)", mlir_code)
     assert func_sig_match is not None, "touch must declare a trailing index param for NR"
     nr_ssa = func_sig_match.group(1)
 

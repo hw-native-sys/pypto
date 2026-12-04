@@ -895,6 +895,9 @@ def legalize_graph_boundary() -> Pass:
     and replay and covers the whole invocation; recorded-local TaskIds cannot escape.
     """
 
+def annotate_gm_origins() -> Pass:
+    """Record proven GM allocation-origin groups on InCore tensor parameters."""
+
 def materialize_valid_shape_symbols() -> Pass:
     """Materialize a Scalar[INDEX] parameter per unbindable device-kernel valid_shape symbol.
 
@@ -1213,6 +1216,7 @@ __all__ = [
     "materialize_dist_tensor_ctx",
     "legalize_graph_boundary",
     "materialize_valid_shape_symbols",
+    "annotate_gm_origins",
     "lower_tile_to_buffer",
     "select_buffer_ir_functions",
     "flatten_call_expr",

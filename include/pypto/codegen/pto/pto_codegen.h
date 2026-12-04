@@ -1025,6 +1025,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Generate PTO-ISA MLIR for a single function
    */
   void GenerateFunction(const ir::FunctionPtr& func);
+  void EmitGmTensorParameterType(const ir::FunctionPtr& func, size_t param_index, DataType dtype);
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
   // path never enters Tile/MemRef allocation or handle discovery.

@@ -222,6 +222,15 @@ inline CallPtr AsCallOrSubmitView(const ExprPtr& expr) {
   return count;
 }
 
+/// Length of the positional caller-supplied prefix. Batch analyses can query
+/// it once per site rather than scanning the trailing CommCtxs per operand.
+[[nodiscard]] inline size_t CallerSuppliedArgCount(const CallPtr& call, const FunctionPtr& callee) {
+  if (!call || !callee) return 0;
+  const size_t ctx = TrailingCommCtxParamCount(callee);
+  if (call->args_.size() < ctx || call->args_.size() > callee->params_.size()) return 0;
+  return call->args_.size() - ctx;
+}
+
 /// The argument @p call passes for callee parameter @p param_index, or null.
 ///
 /// Resolves region 1 of the ``Submit::args_`` mapping documented on
@@ -237,12 +246,7 @@ inline CallPtr AsCallOrSubmitView(const ExprPtr& expr) {
 /// splits the same three regions in ``GenerateSubmitReturnAliases``.
 [[nodiscard]] inline ExprPtr CallerSuppliedArg(const CallPtr& call, const FunctionPtr& callee,
                                                size_t param_index) {
-  if (!call || !callee) return nullptr;
-  const size_t ctx = TrailingCommCtxParamCount(callee);
-  if (call->args_.size() < ctx || call->args_.size() > callee->params_.size()) return nullptr;
-  const size_t caller_supplied = call->args_.size() - ctx;
-  if (param_index >= caller_supplied) return nullptr;
-  return call->args_[param_index];
+  return param_index < CallerSuppliedArgCount(call, callee) ? call->args_[param_index] : nullptr;
 }
 
 /// Constant-evaluate @p expr if it is a ``ConstInt``, or a ``Neg`` of one;

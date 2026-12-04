@@ -311,6 +311,9 @@ Pass MaterializeDistTensorCtx();
  */
 Pass MaterializeValidShapeSymbols();
 
+/// Record proven allocation-origin groups on final InCore tensor parameters.
+Pass AnnotateGmOrigins();
+
 /**
  * @brief Replace planned device Tile storage with explicit Buffer IR.
  *

@@ -171,6 +171,7 @@ struct PassProperties {
 | ClassifyIterArgCarry | CallDirectionsResolved, RuntimeScopesMaterialized | IterArgCarryClassified, RuntimeScopesMaterialized | — |
 | InsertCommFence | SplitIncoreOrch | — | — |
 | MaterializeValidShapeSymbols | — | — | — |
+| AnnotateGmOrigins | — | — | — |
 
 The table lists every registered pass, in `Default`-strategy execution order. Update the row
 here whenever you add a pass or change its declaration.
@@ -546,7 +547,8 @@ The PTO-oriented tile stage of `Default` is:
 41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md) (inserts AUTO RuntimeScopeStmt so orchestration codegen emits SIMPLER_SCOPE 1:1)
 42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md) (stamps each ForStmt iter_arg as trivial alias / rebind carry, and sizes manual-scope TaskId fence arrays)
 43. [`InsertCommFence`](56-insert_comm_fence.md) (inserts a whole-tensor system.cacheinvalid + GM system.fence between each publishing write and the pld.system.notify that releases it; runs after every statement-reordering pass so the inserted ops stay adjacent to their notify through codegen)
-44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md) (runs dead last; turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
+44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md) (turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
+45. [`AnnotateGmOrigins`](58-annotate_gm_origins.md) (records proven GM allocation origins on the final kernel parameters)
 
 [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) repairs
 backend-constrained elementwise tile ops using registered layout metadata.
@@ -576,8 +578,8 @@ so the call might have observable side effects. The DCE step recurses into
 `ForStmt`/`IfStmt`/`WhileStmt`/`ScopeStmt` bodies so nested dead scalars
 are cleaned up as well.
 
-With `enable_buffer_ir=True`, the final [LowerTileToBuffer](58-lower_tile_to_buffer.md)
-pass runs after `MaterializeValidShapeSymbols` and replaces planned device Tile
+With `enable_buffer_ir=True`, the final [LowerTileToBuffer](59-lower_tile_to_buffer.md)
+pass runs after `AnnotateGmOrigins` and replaces planned device Tile
 storage with verified explicit Buffer operations. This migration option must
 remain unchanged between constructing and running the pass manager.
 
@@ -624,4 +626,4 @@ print(p.get_produced_properties())   # {SSAForm}
 fallback, then invalidates the lowered property. Pass order is unchanged.
 
 The default Buffer rollout selects complete supported kernels before storage
-legalization; see [whole-kernel selection](58-lower_tile_to_buffer.md#default-whole-kernel-selection).
+legalization; see [whole-kernel selection](59-lower_tile_to_buffer.md#default-whole-kernel-selection).

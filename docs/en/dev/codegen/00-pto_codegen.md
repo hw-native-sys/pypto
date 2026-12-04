@@ -161,7 +161,7 @@ destination as the first input, as PTOAS requires. `buffer.extract` renders as
 
 ### Shared native emission
 
-Tile and Buffer share [native metadata and formatting](../passes/58-lower_tile_to_buffer.md#shared-native-emission).
+Tile and Buffer share [native metadata and formatting](../passes/59-lower_tile_to_buffer.md#shared-native-emission).
 
 ### Class Structure
 
@@ -474,6 +474,11 @@ not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 | `TensorType` | `!pto.ptr<dtype>` | Generate `pto.make_tensor_view` |
 | `ScalarType` | `dtype` (e.g., `f32`) | Direct usage as `%argN` |
 | `TileType` | Not allowed as parameter | Must be computed internally |
+
+Tile and Buffer entries emit `{pypto.gm_origin = N : i64}` on GM tensor pointers with proven provenance.
+Distinct groups within a signature prove disjoint storage. Equal groups or a missing annotation allow overlap.
+Group `0` denotes external storage. Positive groups identify internal `tensor.create` allocations.
+See [AnnotateGmOrigins](../passes/58-annotate_gm_origins.md).
 
 ## Code Generation Details
 

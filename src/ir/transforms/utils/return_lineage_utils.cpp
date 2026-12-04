@@ -14,12 +14,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -32,6 +35,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/gm_origin_analysis.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -42,6 +46,82 @@ namespace pypto {
 namespace ir {
 namespace return_lineage {
 
+using ParamIndex = size_t;
+
+// A formal slot names an actual argument; a fresh slot owns the allocation it
+// describes. Distinct calls instantiate that allocation at different sites.
+struct FormalParamSlot {
+  ParamIndex index;
+
+  bool operator==(const FormalParamSlot& other) const { return index == other.index; }
+  bool operator!=(const FormalParamSlot& other) const { return index != other.index; }
+};
+
+struct FreshAllocSlot {
+  VarPtr allocation;
+
+  bool operator==(const FreshAllocSlot& other) const { return allocation == other.allocation; }
+  bool operator!=(const FreshAllocSlot& other) const { return allocation != other.allocation; }
+};
+
+using StorageReturnSlot = std::variant<FormalParamSlot, FreshAllocSlot>;
+template <typename Slot>
+using ReturnMap = std::vector<std::optional<Slot>>;
+template <typename Slot>
+using ReturnMapCache = std::unordered_map<const Function*, ReturnMap<Slot>>;
+
+struct StorageTraceState {
+  explicit StorageTraceState(std::unordered_set<const Function*> acyclic)
+      : acyclic_callees(std::move(acyclic)) {}
+
+  const std::unordered_set<const Function*> acyclic_callees;
+  ReturnMapCache<StorageReturnSlot> return_maps;
+  ReturnMapCache<StorageReturnSlot> tuple_maps;
+
+  void RecordAllocation(const VarPtr& var) { allocations.emplace(var.get(), var); }
+
+  std::optional<StorageReturnSlot> FindAllocation(const Var* root) const {
+    auto it = allocations.find(root);
+    if (it == allocations.end()) return std::nullopt;
+    return FreshAllocSlot{it->second};
+  }
+
+  // An inline create has no defining Var. Cache its analysis-only root so
+  // separate return queries for the same expression agree on its allocation.
+  const Var* InlineAllocationRoot(const CallPtr& create) {
+    auto& root = inline_allocations[create];
+    if (!root) {
+      root = std::make_shared<Var>("gm_allocation", create->GetType(), create->span_);
+      RecordAllocation(root);
+    }
+    return root.get();
+  }
+
+  bool IsCallResult(const Var* var) const { return call_results.count(var) != 0; }
+
+  // Returning two views of a local allocation retains one caller identity. A
+  // loop revisiting the same call site conservatively retains that identity.
+  VarPtr Instantiate(const ExprPtr& site, const VarPtr& local) {
+    auto& instance = instances[{site, local}];
+    if (!instance) {
+      instance = std::make_shared<Var>(local->name_hint_, local->GetType(), site->span_);
+      call_results.insert(instance.get());
+      RecordAllocation(instance);
+    }
+    return instance;
+  }
+
+ private:
+  std::unordered_map<const Var*, VarPtr> allocations;
+  std::unordered_map<CallPtr, VarPtr> inline_allocations;
+  std::unordered_set<const Var*> call_results;
+  std::map<std::pair<ExprPtr, VarPtr>, VarPtr> instances;
+};
+
+StorageTraceSession::StorageTraceSession(std::unordered_set<const Function*> acyclic_callees)
+    : state_(std::make_unique<StorageTraceState>(std::move(acyclic_callees))) {}
+StorageTraceSession::~StorageTraceSession() = default;
+
 namespace {
 
 using op_predicates::IsBuiltinOp;
@@ -51,15 +131,25 @@ using op_predicates::IsBuiltinOp;
 struct CallLikeView {
   OpPtr op;
   const std::vector<ExprPtr>* args = nullptr;
+  ExprPtr site;
 };
 
 CallLikeView AsCallLike(const ExprPtr& expr) {
-  if (auto call = As<Call>(expr)) return {call->op_, &call->args_};
-  if (auto submit = As<Submit>(expr)) return {submit->op_, &submit->args_};
+  if (auto call = As<Call>(expr)) return {call->op_, &call->args_, expr};
+  if (auto submit = As<Submit>(expr)) return {submit->op_, &submit->args_, expr};
   return {};
 }
 
-using ParamIndexMap = std::unordered_map<const Var*, size_t>;
+using ParamIndexMap = std::unordered_map<const Var*, ParamIndex>;
+
+template <typename Slot>
+Slot MakeFormalSlot(ParamIndex index) {
+  if constexpr (std::is_same_v<Slot, StorageReturnSlot>) {
+    return FormalParamSlot{index};
+  } else {
+    return index;
+  }
+}
 
 ParamIndexMap IndexParams(const std::vector<VarPtr>& params) {
   ParamIndexMap result;
@@ -72,7 +162,8 @@ ParamIndexMap IndexParams(const std::vector<VarPtr>& params) {
 // a declaration contract, not an inference from the set of writable arguments.
 // A missing contract is unambiguous only for a complete, ordered set of writable
 // parameters; subsets and reordered results require explicit references.
-std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPtr& func) {
+template <typename Slot = ParamIndex>
+ReturnMap<Slot> ExternalReturnedParamIndices(const FunctionPtr& func) {
   std::vector<VarPtr> returned;
   if (func->HasAttr(kAttrExternalReturnParams)) {
     returned = func->GetAttr<std::vector<VarPtr>>(kAttrExternalReturnParams);
@@ -91,7 +182,7 @@ std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPt
       << " entries. Declare the returned tensor parameters explicitly with " << kAttrExternalReturnParams;
 
   const auto param_indices = IndexParams(func->params_);
-  std::vector<std::optional<size_t>> result;
+  ReturnMap<Slot> result;
   result.reserve(returned.size());
   for (size_t i = 0; i < returned.size(); ++i) {
     auto it = param_indices.find(returned[i].get());
@@ -111,7 +202,7 @@ std::vector<std::optional<size_t>> ExternalReturnedParamIndices(const FunctionPt
           << "External kernel '" << func->name_ << "' return " << i
           << " has a different shape from its returned parameter at axis " << axis;
     }
-    result.emplace_back(it->second);
+    result.emplace_back(MakeFormalSlot<Slot>(it->second));
   }
   return result;
 }
@@ -223,26 +314,48 @@ class BodyIndexCollector : public IRVisitor {
   bool collect_if_merges_;
 };
 
-// Cross-function memo + cycle guard, shared by the recursive tracer. The
-// Results depend on the callee and its callees in an unchanged Program. The
-// thread_local cache bounds work to one body walk per distinct function reached
-// from the outermost function, batched query, or explicit cache scope.
+struct StorageQuery {
+  StorageTraceState& session;
+  const Function* caller;
+};
+
+// Share value return maps and recursion guards across nested SSA queries.
+// Storage summaries instead belong to the session installed for one query.
 struct TraceContext {
   std::vector<const Function*> call_stack;
   std::unordered_set<const Function*> active_functions;
-  std::unordered_map<const Function*, std::vector<std::optional<size_t>>> memo;
+  ReturnMapCache<ParamIndex> memo;
   std::unordered_map<const Function*, size_t> trailing_ctx_counts;
   std::optional<structural_comparison_detail::TypeComparisonCache> type_comparisons;
   size_t query_depth = 0;
   bool require_terminal_returns = false;
   // Strict queries must not reuse maps computed without recursive validation.
-  std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_memo;
+  ReturnMapCache<ParamIndex> strict_memo;
 
-  std::unordered_map<const Function*, std::vector<std::optional<size_t>>> strict_tuple_memo;
+  ReturnMapCache<ParamIndex> strict_tuple_memo;
 
-  auto& ReturnMaps(bool project_tuple = false) {
-    if (project_tuple) return strict_tuple_memo;
-    return require_terminal_returns ? strict_memo : memo;
+  const StorageQuery* storage = nullptr;
+
+  bool CanSummarize(const Function* function) const {
+    return !active_functions.count(function) &&
+           (!storage || storage->session.acyclic_callees.count(function));
+  }
+
+  bool CanTraceInlineValues() const { return require_terminal_returns || storage; }
+
+  const Function* StorageOwner() const {
+    if (!storage) return nullptr;
+    return call_stack.empty() ? storage->caller : call_stack.back();
+  }
+
+  template <typename Slot>
+  ReturnMapCache<Slot>& ReturnMaps(bool project_tuple) {
+    if constexpr (std::is_same_v<Slot, StorageReturnSlot>) {
+      return project_tuple ? storage->session.tuple_maps : storage->session.return_maps;
+    } else {
+      if (project_tuple) return strict_tuple_memo;
+      return require_terminal_returns ? strict_memo : memo;
+    }
   }
 
   void ClearCache() {
@@ -266,7 +379,7 @@ using TraceQueryGuard = ScopedTraceCache;
 // Map a callee parameter back to its actual argument using Submit::args_'s
 // prefix / omitted-Out gap / CommCtx suffix contract. Call's full coverage is
 // the gap==0 case; wrapper Call views use this same compact-list mapping.
-ExprPtr ParamArgument(const CallLikeView& call, const FunctionPtr& callee, size_t param_index) {
+ExprPtr ParamArgument(const CallLikeView& call, const FunctionPtr& callee, ParamIndex param_index) {
   if (!call.args || param_index >= callee->params_.size()) return nullptr;
   const auto& args = *call.args;
   auto& counts = Ctx().trailing_ctx_counts;
@@ -280,26 +393,72 @@ ExprPtr ParamArgument(const CallLikeView& call, const FunctionPtr& callee, size_
   return args[param_index - (callee->params_.size() - args.size())];
 }
 
-std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& func,
-                                                            const ProgramPtr& program,
-                                                            bool project_tuple = false);
+ExprPtr ResolveReturnSlot(const CallLikeView& call, const FunctionPtr& callee, ParamIndex formal) {
+  return ParamArgument(call, callee, formal);
+}
+
+ExprPtr ResolveReturnSlot(const CallLikeView& call, const FunctionPtr& callee,
+                          const StorageReturnSlot& slot) {
+  if (const auto* formal = std::get_if<FormalParamSlot>(&slot)) {
+    return ParamArgument(call, callee, formal->index);
+  }
+  return Ctx().storage->session.Instantiate(call.site, std::get<FreshAllocSlot>(slot).allocation);
+}
+
+template <typename Slot = ParamIndex>
+ReturnMap<Slot> ReturnedSlotsImpl(const FunctionPtr& func, const ProgramPtr& program,
+                                  bool project_tuple = false);
 
 // Avoid copying an entire tuple return map for each TupleGetItem in a batch.
-// TraceQueryGuard or the enclosing function query owns the reference lifetime.
-const std::vector<std::optional<size_t>>& CachedReturnedParamIndices(const FunctionPtr& func,
-                                                                     const ProgramPtr& program,
-                                                                     bool project_tuple = false) {
-  static const std::vector<std::optional<size_t>> empty;
-  if (!func || !func->body_) return empty;
+template <typename Slot = ParamIndex>
+const ReturnMap<Slot>& CachedReturnedSlots(const FunctionPtr& func, const ProgramPtr& program,
+                                           bool project_tuple = false) {
+  static const ReturnMap<Slot> empty;
   auto& ctx = Ctx();
-  if (ctx.active_functions.count(func.get()) != 0) {
-    return empty;
-  }
-  if (auto it = ctx.ReturnMaps(project_tuple).find(func.get()); it != ctx.ReturnMaps(project_tuple).end()) {
+  if (!func || !func->body_ || !ctx.CanSummarize(func.get())) return empty;
+  auto& maps = ctx.ReturnMaps<Slot>(project_tuple);
+  if (auto it = maps.find(func.get()); it != maps.end()) {
     return it->second;
   }
-  auto result = ReturnedParamIndicesImpl(func, program, project_tuple);
-  return ctx.ReturnMaps(project_tuple).emplace(func.get(), std::move(result)).first->second;
+  auto result = ReturnedSlotsImpl<Slot>(func, program, project_tuple);
+  return maps.emplace(func.get(), std::move(result)).first->second;
+}
+
+ReturnMap<ParamIndex> ReturnedParamIndicesImpl(const FunctionPtr& func, const ProgramPtr& program,
+                                               bool project_tuple = false) {
+  return ReturnedSlotsImpl<ParamIndex>(func, program, project_tuple);
+}
+
+const ReturnMap<ParamIndex>& CachedReturnedParamIndices(const FunctionPtr& func, const ProgramPtr& program,
+                                                        bool project_tuple = false) {
+  return CachedReturnedSlots<ParamIndex>(func, program, project_tuple);
+}
+
+// A single tuple-valued return occupies one flat slot. For an element query,
+// project it separately, including for inferred tuple signatures. A scalar
+// query may follow a call only when its flat map has exactly one result.
+template <typename Slot>
+ExprPtr ResolveCallResultImpl(const CallLikeView& call, const FunctionPtr& callee, const ProgramPtr& program,
+                              std::optional<size_t> position) {
+  bool project_tuple = false;
+  if (position) {
+    const bool can_project = Ctx().CanTraceInlineValues() && As<Call>(call.site);
+    if (HasSingleTupleReturn(callee) && !can_project) return nullptr;
+    project_tuple = HasSingleTupleReturn(callee) ||
+                    (can_project && callee->return_types_.empty() && As<TupleType>(call.site->GetType()) &&
+                     CachedReturnedSlots<Slot>(callee, program).size() == 1);
+  }
+  const auto& map = CachedReturnedSlots<Slot>(callee, program, project_tuple);
+  const size_t pos = position.value_or(0);
+  if ((!position && map.size() != 1) || pos >= map.size()) return nullptr;
+  const auto& slot = map[pos];
+  return slot ? ResolveReturnSlot(call, callee, *slot) : nullptr;
+}
+
+ExprPtr ResolveCallResult(const CallLikeView& call, const FunctionPtr& callee, const ProgramPtr& program,
+                          std::optional<size_t> position = std::nullopt) {
+  if (Ctx().storage) return ResolveCallResultImpl<StorageReturnSlot>(call, callee, program, position);
+  return ResolveCallResultImpl<ParamIndex>(call, callee, program, position);
 }
 
 struct VarLineage {
@@ -314,10 +473,19 @@ struct LineageMemo {
   // Only the leading roots are formals; trailing designated local definitions
   // are valid storage origins and must not be rejected as rebound parameters.
   std::optional<size_t> formal_param_count;
+  const StorageAliases* storage_aliases = nullptr;
   VarRootMap var_roots;
   std::unordered_map<const Expr*, VarLineage> expr_roots;
   TupleSourceMap tuple_sources;
   std::unordered_map<const Var*, std::unordered_map<int64_t, VarLineage>> tuple_control_roots;
+
+  // Value rewrites must also preserve descriptor metadata; storage-only users
+  // can accept any descriptor of the same proven root at an induction step.
+  bool PreservesCarry(const VarLineage& initial, const VarLineage& yielded) const {
+    return initial.root == yielded.root &&
+           (storage_aliases || (initial.returned_type && yielded.returned_type &&
+                                structural_equal(initial.returned_type, yielded.returned_type)));
+  }
 
   // Cached roots name the assumption they actually depend on. Successful
   // proofs discharge their own induction and retain only observed ancestor
@@ -436,20 +604,7 @@ ExprPtr ResolveTupleElement(const ExprPtr& tuple, int64_t position, const BodyIn
   if (IsBuiltinOp(call.op->name_)) return nullptr;
   auto callee = program ? program->GetFunction(call.op->name_) : nullptr;
   if (!callee) return nullptr;
-  // A single TupleType return occupies one flat slot. Strict HOST tracing
-  // may ask for its separate element map through ordinary Calls. For an
-  // unannotated Call, distinguish one inferred tuple value from flat results
-  // using the flat map's arity and the parser's inferred Call type.
-  const bool can_project = Ctx().require_terminal_returns && As<Call>(source);
-  const bool declared_tuple = callee->return_types_.size() == 1 && As<TupleType>(callee->return_types_[0]);
-  if (declared_tuple && !can_project) return nullptr;
-  const bool inferred_tuple = can_project && callee->return_types_.empty() &&
-                              As<TupleType>(source->GetType()) &&
-                              CachedReturnedParamIndices(callee, program).size() == 1;
-  const auto& ret_map = CachedReturnedParamIndices(callee, program, declared_tuple || inferred_tuple);
-  if (pos >= ret_map.size() || !ret_map[pos]) return nullptr;
-  size_t mapped = ret_map[pos].value();  // NOLINT(bugprone-unchecked-optional-access)
-  return ParamArgument(call, callee, mapped);
+  return ResolveCallResult(call, callee, program, pos);
 }
 
 // Tuple aliases and nested projections can share arbitrarily long prefixes.
@@ -514,11 +669,7 @@ bool IsUniqueFormalSelfWriteback(const Var* var, const BodyIndexCollector& index
   if (IsBuiltinOp(call.op->name_)) return false;
   auto callee = program ? program->GetFunction(call.op->name_) : nullptr;
   if (!callee || callee->return_types_.size() != 1) return false;
-  const auto& mapping = CachedReturnedParamIndices(callee, program);
-  if (mapping.size() != 1) return false;
-  const auto& parameter = mapping.front();
-  if (!parameter.has_value()) return false;
-  return ParamArgument(call, callee, *parameter).get() == var;
+  return ResolveCallResult(call, callee, program).get() == var;
 }
 
 std::optional<size_t> WritebackArgument(const CallPtr& call) {
@@ -550,7 +701,7 @@ std::optional<VarLineage> TraceTupleControlElement(const ExprPtr& tuple, int64_t
                                                    const BodyIndexCollector& index,
                                                    const ParamIndexMap& param_indices,
                                                    const ProgramPtr& program, LineageMemo& memo) {
-  if (!Ctx().require_terminal_returns || position < 0) return std::nullopt;
+  if ((!Ctx().require_terminal_returns && !memo.storage_aliases) || position < 0) return std::nullopt;
   const auto source = AsVarLike(ResolveTupleSource(tuple, index, program, memo.tuple_sources));
   if (!source) return std::nullopt;
   auto merge = index.tuple_merge_srcs.find(source.get());
@@ -587,8 +738,7 @@ std::optional<VarLineage> TraceTupleControlElement(const ExprPtr& tuple, int64_t
     slots[position] = {initial.root, initial.returned_type, proof};
     const auto yielded = trace_element(carry->second.second);
     memo.active_proof = enclosing_proof;
-    if (yielded.root == initial.root && yielded.returned_type && initial.returned_type &&
-        structural_equal(yielded.returned_type, initial.returned_type)) {
+    if (memo.PreservesCarry(initial, yielded)) {
       memo.AcceptProof(proof);
       result = {initial.root, initial.returned_type, proof};
     } else {
@@ -635,6 +785,10 @@ VarLineage TraceVar(const Var* var, const BodyIndexCollector& index, const Param
           index.var_def.count(var) && !IsUniqueFormalSelfWriteback(var, index, program, memo.tuple_sources)) {
         return finish(nullptr);
       }
+      if (memo.storage_aliases) {
+        const auto rep = memo.storage_aliases->find(var);
+        if (rep != memo.storage_aliases->end()) return finish(rep->second);
+      }
       return finish(var);
     }
 
@@ -664,9 +818,7 @@ VarLineage TraceVar(const Var* var, const BodyIndexCollector& index, const Param
         // induction when the yield traces back through the same prefix.
         finish(initial.root, initial.returned_type, proof);
         auto yielded = TraceExpr(yield_it->second, index, param_indices, program, memo);
-        const bool preserved = yielded.root == initial.root && yielded.returned_type &&
-                               initial.returned_type &&
-                               structural_equal(yielded.returned_type, initial.returned_type);
+        const bool preserved = memo.PreservesCarry(initial, yielded);
         roots[var] = provisional;
         memo.active_proof = enclosing_proof;
         if (!preserved) {
@@ -687,10 +839,34 @@ VarLineage TraceVar(const Var* var, const BodyIndexCollector& index, const Param
       continue;
     }
 
+    if (memo.storage_aliases && Ctx().storage->session.IsCallResult(var)) return finish(var);
     auto def_it = index.var_def.find(var);
     if (def_it == index.var_def.end() || !def_it->second) return finish(nullptr);
     const auto& value = def_it->second->value_;
 
+    if (memo.storage_aliases) {
+      const auto call = As<Call>(value);
+      if (call && !As<GlobalVar>(call->op_) && IsOp(call, "tensor.create")) {
+        Ctx().storage->session.RecordAllocation(def_it->second->var_);
+        return finish(var);
+      }
+      const auto view = memo.storage_aliases->find(var);
+      if (view != memo.storage_aliases->end()) {
+        path.back().second = true;
+        var = view->second;
+        continue;
+      }
+      if (auto source = GetGmViewStorageSource(call, HasOrchestrationBody(Ctx().StorageOwner()));
+          source && AsTensorTypeLike(var->GetType())) {
+        path.back().second = true;
+        if (auto source_var = AsVarLike(source)) {
+          var = source_var.get();
+          continue;
+        }
+        auto lineage = TraceExpr(source, index, param_indices, program, memo);
+        return finish(lineage.root, lineage.returned_type, lineage.proof);
+      }
+    }
     if (auto rhs_var = AsVarLike(value)) {
       path.back().second = true;
       var = rhs_var.get();
@@ -752,10 +928,7 @@ VarLineage TraceVar(const Var* var, const BodyIndexCollector& index, const Param
         // Single-result user call: continue from the arg the callee returns.
         auto callee = program ? program->GetFunction(op_name) : nullptr;
         if (!callee) return finish(nullptr);
-        const auto& ret_map = CachedReturnedParamIndices(callee, program);
-        if (ret_map.size() != 1 || !ret_map[0]) return finish(nullptr);
-        size_t mapped = ret_map[0].value();  // NOLINT(bugprone-unchecked-optional-access)
-        auto source = ParamArgument(call, callee, mapped);
+        auto source = ResolveCallResult(call, callee, program);
         auto arg_var = AsVarLike(source);
         path.back().second = true;
         if (!arg_var) {
@@ -792,22 +965,27 @@ VarLineage TraceExpr(const ExprPtr& expr, const BodyIndexCollector& index, const
     if (auto merged = TraceTupleControlElement(projection->tuple_, projection->index_, index, param_indices,
                                                program, memo)) {
       lineage = *merged;
-    } else if (Ctx().require_terminal_returns || !transform_utils::ExprContainsCallLike(expr)) {
+    } else if (Ctx().CanTraceInlineValues() || !transform_utils::ExprContainsCallLike(expr)) {
       auto selected =
           ResolveTupleElement(projection->tuple_, projection->index_, index, program, memo.tuple_sources);
       lineage = TraceExpr(selected, index, param_indices, program, memo);
     }
-  } else if (Ctx().require_terminal_returns) {
-    // Raw HOST binding analyzes the callee without rewriting it. A direct
-    // call has no SSA result Var, but uses the same return and writeback
-    // contracts as assigned calls. Normalization must keep its side effects.
+  } else if (Ctx().CanTraceInlineValues()) {
+    // Read-only queries can inspect an inline producer without erasing it.
+    // Its writeback or storage view has the same source as an assigned call.
     if (const auto call = As<Call>(expr); call && AsTensorTypeLike(call->GetType())) {
-      if (const auto aliased = WritebackArgument(call)) {
+      const auto* owner = Ctx().StorageOwner();
+      const auto source = owner ? GetGmViewStorageSource(call, HasOrchestrationBody(owner)) : nullptr;
+      if (owner && !As<GlobalVar>(call->op_) && IsOp(call, "tensor.create")) {
+        lineage = {Ctx().storage->session.InlineAllocationRoot(call), call->GetType()};
+      } else if (source) {
+        lineage = TraceExpr(source, index, param_indices, program, memo);
+      } else if (const auto aliased = WritebackArgument(call)) {
         lineage = TraceExpr(call->args_[*aliased], index, param_indices, program, memo);
         lineage.returned_type = call->GetType();
       } else if (!IsBuiltinOp(call->op_->name_)) {
-        auto source = ResolveTupleElement(expr, 0, index, program, memo.tuple_sources);
-        lineage = TraceExpr(source, index, param_indices, program, memo);
+        auto result = ResolveTupleElement(expr, 0, index, program, memo.tuple_sources);
+        lineage = TraceExpr(result, index, param_indices, program, memo);
       }
     }
   }
@@ -816,30 +994,47 @@ VarLineage TraceExpr(const ExprPtr& expr, const BodyIndexCollector& index, const
   return lineage;
 }
 
-std::vector<std::optional<size_t>> TraceIndexedExprsToParamIndices(
-    const std::vector<ExprPtr>& exprs, const BodyIndexCollector& index, const ParamIndexMap& param_indices,
-    const ProgramPtr& program, std::optional<size_t> formal_param_count = std::nullopt) {
+template <typename Slot>
+std::optional<Slot> ClassifyRoot(const Var* root, const ParamIndexMap& param_indices) {
+  if (auto it = param_indices.find(root); it != param_indices.end()) {
+    return MakeFormalSlot<Slot>(it->second);
+  }
+  if constexpr (std::is_same_v<Slot, StorageReturnSlot>) return Ctx().storage->session.FindAllocation(root);
+  return std::nullopt;
+}
+
+template <typename Slot = ParamIndex>
+ReturnMap<Slot> TraceIndexedExprsToSlots(const std::vector<ExprPtr>& exprs, const BodyIndexCollector& index,
+                                         const ParamIndexMap& param_indices, const ProgramPtr& program,
+                                         std::optional<size_t> formal_param_count = std::nullopt,
+                                         const StorageAliases* storage_aliases = nullptr) {
   TraceQueryGuard query_guard;
-  std::vector<std::optional<size_t>> result;
+  ReturnMap<Slot> result;
   result.reserve(exprs.size());
   LineageMemo memo;
   memo.formal_param_count = formal_param_count;
+  // A recursive storage query uses the callee's formals as distinct symbolic
+  // roots. A top-level query supplies its caller-specific alias map instead.
+  const StorageAliases no_aliases;
+  if constexpr (std::is_same_v<Slot, StorageReturnSlot>) {
+    if (!storage_aliases) storage_aliases = &no_aliases;
+  }
+  memo.storage_aliases = storage_aliases;
   // Callees and return sites share the same exact type projections within
   // the enclosing trace scope.
   auto& type_comparisons = Ctx().type_comparisons;
   if (!type_comparisons) type_comparisons.emplace();
   for (const auto& expr : exprs) {
-    std::optional<size_t> idx;
+    std::optional<Slot> slot;
     if (expr) {
       auto lineage = TraceExpr(expr, index, param_indices, program, memo);
-      if (lineage.root && (!AsTensorTypeLike(expr->GetType()) ||
+      if (lineage.root && (storage_aliases || !AsTensorTypeLike(expr->GetType()) ||
                            (lineage.returned_type &&
                             type_comparisons->Equal(lineage.returned_type, lineage.root->GetType())))) {
-        auto param_it = param_indices.find(lineage.root);
-        if (param_it != param_indices.end()) idx = param_it->second;
+        slot = ClassifyRoot<Slot>(lineage.root, param_indices);
       }
     }
-    result.push_back(idx);
+    result.push_back(std::move(slot));
   }
   return result;
 }
@@ -866,10 +1061,9 @@ std::vector<std::optional<size_t>> TraceIndexedExprsToParamIndices(
 // map, and re-map each position through the call's args back onto ``params``.
 // Returns {} when the shape is not a recognisable forward; callers then keep
 // their previous behaviour.
-std::vector<std::optional<size_t>> ExpandForwardedTupleVar(const Var* tuple_var,
-                                                           const BodyIndexCollector& index,
-                                                           const ParamIndexMap& param_indices,
-                                                           const ProgramPtr& program) {
+template <typename Slot>
+ReturnMap<Slot> ExpandForwardedTupleVar(const Var* tuple_var, const BodyIndexCollector& index,
+                                        const ParamIndexMap& param_indices, const ProgramPtr& program) {
   // Walk SSA var-to-var aliases down to the statement that defines the tuple.
   const Var* var = tuple_var;
   std::unordered_set<const Var*> seen;
@@ -885,7 +1079,7 @@ std::vector<std::optional<size_t>> ExpandForwardedTupleVar(const Var* tuple_var,
     }
     // A literal tuple construction: each element traces on its own.
     if (auto make_tuple = As<MakeTuple>(value)) {
-      return TraceIndexedExprsToParamIndices(make_tuple->elements_, index, param_indices, program);
+      return TraceIndexedExprsToSlots<Slot>(make_tuple->elements_, index, param_indices, program);
     }
     call = AsCallLike(value);
     break;
@@ -894,25 +1088,24 @@ std::vector<std::optional<size_t>> ExpandForwardedTupleVar(const Var* tuple_var,
 
   auto callee = program ? program->GetFunction(call.op->name_) : nullptr;
   if (!callee) return {};
-  auto inner_map = ReturnedParamIndicesImpl(callee, program);
+  const auto& inner_map = CachedReturnedSlots<Slot>(callee, program);
   if (inner_map.empty()) return {};
 
   std::vector<ExprPtr> forwarded_args(inner_map.size());
   for (size_t pos = 0; pos < inner_map.size(); ++pos) {
-    if (!inner_map[pos]) continue;
-    size_t mapped = inner_map[pos].value();  // NOLINT(bugprone-unchecked-optional-access)
-    forwarded_args[pos] = ParamArgument(call, callee, mapped);
+    const auto& slot = inner_map[pos];
+    if (slot) forwarded_args[pos] = ResolveReturnSlot(call, callee, *slot);
   }
   // Args may themselves be assemble / loop-carry chains, so trace them through
   // the same batch path as ordinary returns.
-  return TraceIndexedExprsToParamIndices(forwarded_args, index, param_indices, program);
+  return TraceIndexedExprsToSlots<Slot>(forwarded_args, index, param_indices, program);
 }
 
 // Group/Spmd wrappers may end in the inner kernel call with no top-level
 // ReturnStmt; their return values are the inner call's by construction. Map
 // each inner return position to the wrapper param passed as the matching arg.
-std::vector<std::optional<size_t>> MapWrapperReturnToParams(const FunctionPtr& wrapper,
-                                                            const ProgramPtr& program) {
+template <typename Slot>
+ReturnMap<Slot> MapWrapperReturnSlots(const FunctionPtr& wrapper, const ProgramPtr& program) {
   if (!program || wrapper->return_types_.empty()) return {};
   CallPtr returning_call;
   FunctionPtr returning_callee;
@@ -924,34 +1117,32 @@ std::vector<std::optional<size_t>> MapWrapperReturnToParams(const FunctionPtr& w
   }
   if (!returning_call) return {};
 
-  auto inner_map = ReturnedParamIndicesImpl(returning_callee, program);
+  const auto& inner_map = CachedReturnedSlots<Slot>(returning_callee, program);
   if (inner_map.size() != wrapper->return_types_.size()) return {};
 
-  std::unordered_map<const Var*, size_t> param_to_index;
-  for (size_t i = 0; i < wrapper->params_.size(); ++i) param_to_index[wrapper->params_[i].get()] = i;
-
-  std::vector<std::optional<size_t>> result(inner_map.size());
+  const auto param_indices = IndexParams(wrapper->params_);
+  ReturnMap<Slot> result(inner_map.size());
+  const auto call = AsCallLike(returning_call);
   for (size_t pos = 0; pos < inner_map.size(); ++pos) {
-    if (!inner_map[pos]) continue;
-    size_t mapped = inner_map[pos].value();  // NOLINT(bugprone-unchecked-optional-access)
-    if (auto arg_var = AsVarLike(ParamArgument(AsCallLike(returning_call), returning_callee, mapped))) {
-      if (auto it = param_to_index.find(arg_var.get()); it != param_to_index.end()) {
-        result[pos] = it->second;
-      }
+    const auto& slot = inner_map[pos];
+    if (!slot) continue;
+    if (auto arg = AsVarLike(ResolveReturnSlot(call, returning_callee, *slot))) {
+      result[pos] = ClassifyRoot<Slot>(arg.get(), param_indices);
     }
   }
   return result;
 }
 
-std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& func,
-                                                            const ProgramPtr& program, bool project_tuple) {
+template <typename Slot>
+ReturnMap<Slot> ReturnedSlotsImpl(const FunctionPtr& func, const ProgramPtr& program, bool project_tuple) {
   if (!func || !func->body_) return {};
 
   auto& ctx = Ctx();
-  if (ctx.active_functions.count(func.get()) != 0) {
+  if (!ctx.CanSummarize(func.get())) {
     return {};
   }
-  if (auto it = ctx.ReturnMaps(project_tuple).find(func.get()); it != ctx.ReturnMaps(project_tuple).end()) {
+  auto& maps = ctx.ReturnMaps<Slot>(project_tuple);
+  if (auto it = maps.find(func.get()); it != maps.end()) {
     return it->second;
   }
 
@@ -969,18 +1160,19 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     }
   } guard{ctx, func.get(), is_top_level};
 
-  auto record = [&](std::vector<std::optional<size_t>> result) {
-    if (!is_top_level || ctx.query_depth != 0) ctx.ReturnMaps(project_tuple).emplace(func.get(), result);
+  auto record = [&](ReturnMap<Slot> result) {
+    if (!is_top_level || ctx.query_depth != 0) maps.emplace(func.get(), result);
     return result;
   };
 
   if (func->HasAttr(kAttrExternalSource)) {
     if (project_tuple) return record({});
-    return record(ExternalReturnedParamIndices(func));
+    return record(ExternalReturnedParamIndices<Slot>(func));
   }
 
-  // Graph boundary analyses do not propagate tensor roots through If merges yet.
-  BodyIndexCollector index(/*collect_if_merges=*/func->func_type_ != FunctionType::Graph);
+  // Graph value rewrites cannot return a computed descriptor on cache replay;
+  // storage summaries only describe an alias and can join both branches.
+  BodyIndexCollector index(/*collect_if_merges=*/ctx.storage || func->func_type_ != FunctionType::Graph);
   index.VisitStmt(func->body_);
   if (index.returns.size() != 0) {
     auto tail = func->body_;
@@ -999,7 +1191,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     // Host-callable helpers still require normalized return control flow.
     const bool kernel_writeback = IsInCoreType(func->func_type_) || IsWrapperType(func->func_type_);
     const bool terminal_return = kernel_writeback || (index.returns.size() == 1 && As<ReturnStmt>(tail));
-    CHECK_SPAN(!ctx.require_terminal_returns || terminal_return, func->span_)
+    CHECK_SPAN(!ctx.require_terminal_returns || ctx.storage || terminal_return, func->span_)
         << "Distributed HOST tensor result binding requires a single terminal return in '" << func->name_
         << "'; normalize return control flow before code generation";
     // Before control-flow normalization, a preorder return is not a fixed
@@ -1007,12 +1199,12 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     // canonicalizing a caller here would erase the helper before HOST's
     // later recursive validation can inspect its competing return paths.
     if (!terminal_return) {
-      return record(std::vector<std::optional<size_t>>(func->return_types_.size()));
+      return record(ReturnMap<Slot>(func->return_types_.size()));
     }
   }
   if (!index.first_return || index.first_return->value_.empty()) {
     if (IsWrapperType(func->func_type_)) {
-      return record(MapWrapperReturnToParams(func, program));
+      return record(MapWrapperReturnSlots<Slot>(func, program));
     }
     return record({});
   }
@@ -1035,7 +1227,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
   // The strict HOST query binds the same elements when a single tuple value
   // implements a flat return signature. Other consumers keep the existing
   // flat expansion, which may rewrite returns and must preserve effects.
-  const bool strict_flat_tuple = ctx.require_terminal_returns && declared_arity > 1 && tuple_type &&
+  const bool strict_flat_tuple = ctx.CanTraceInlineValues() && declared_arity > 1 && tuple_type &&
                                  tuple_type->types_.size() == declared_arity;
   if (project_tuple || strict_flat_tuple) {
     if (index.returns.size() != 1 || !tuple_type) return record({});
@@ -1045,7 +1237,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
       projections.push_back(
           std::make_shared<TupleGetItemExpr>(rets[0], static_cast<int>(i), index.first_return->span_));
     }
-    return record(TraceIndexedExprsToParamIndices(projections, index, param_indices, program));
+    return record(TraceIndexedExprsToSlots<Slot>(projections, index, param_indices, program));
   }
   if (index.returns.size() > 1) {
     // Trace all branch returns in one batch, sharing the indexed body and
@@ -1053,16 +1245,16 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     // canonicalized; taking the first core branch would silently guess.
     const size_t arity = rets.size();
     if (declared_arity != 0 && arity != declared_arity) {
-      return record(std::vector<std::optional<size_t>>(declared_arity));
+      return record(ReturnMap<Slot>(declared_arity));
     }
     std::vector<ExprPtr> values;
     values.reserve(index.returns.size() * arity);
     for (const auto& ret : index.returns) {
-      if (ret->value_.size() != arity) return record(std::vector<std::optional<size_t>>(arity));
+      if (ret->value_.size() != arity) return record(ReturnMap<Slot>(arity));
       values.insert(values.end(), ret->value_.begin(), ret->value_.end());
     }
-    const auto maps = TraceIndexedExprsToParamIndices(values, index, param_indices, program);
-    std::vector<std::optional<size_t>> result(arity);
+    const auto maps = TraceIndexedExprsToSlots<Slot>(values, index, param_indices, program);
+    ReturnMap<Slot> result(arity);
     std::copy_n(maps.begin(), arity, result.begin());
     for (size_t offset = arity; offset < maps.size(); offset += arity) {
       for (size_t pos = 0; pos < arity; ++pos) {
@@ -1075,12 +1267,12 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     if (auto tuple_var = AsVarLike(rets[0])) {
       if (auto tuple_ty = As<TupleType>(tuple_var->GetType());
           tuple_ty && tuple_ty->types_.size() == declared_arity) {
-        auto expanded = ExpandForwardedTupleVar(tuple_var.get(), index, param_indices, program);
+        auto expanded = ExpandForwardedTupleVar<Slot>(tuple_var.get(), index, param_indices, program);
         if (expanded.size() == declared_arity) return record(expanded);
       }
     }
   }
-  return record(TraceIndexedExprsToParamIndices(rets, index, param_indices, program));
+  return record(TraceIndexedExprsToSlots<Slot>(rets, index, param_indices, program));
 }
 
 std::vector<std::optional<size_t>> TraceBodyExprsToParamIndices(
@@ -1091,7 +1283,7 @@ std::vector<std::optional<size_t>> TraceBodyExprsToParamIndices(
 
   BodyIndexCollector index(trace_if_merges);
   index.VisitStmt(body);
-  return TraceIndexedExprsToParamIndices(exprs, index, IndexParams(params), program, formal_param_count);
+  return TraceIndexedExprsToSlots<ParamIndex>(exprs, index, IndexParams(params), program, formal_param_count);
 }
 
 }  // namespace
@@ -1269,6 +1461,35 @@ std::vector<std::optional<size_t>> TraceExprsToParamIndices(
     const std::vector<ExprPtr>& exprs, const StmtPtr& body, const std::vector<VarPtr>& params,
     const ProgramPtr& program, std::optional<size_t> formal_param_count, bool trace_if_merges) {
   return TraceBodyExprsToParamIndices(exprs, body, params, program, trace_if_merges, formal_param_count);
+}
+
+std::vector<VarPtr> TraceExprsToStorageRoots(const std::vector<ExprPtr>& exprs, const Function* caller,
+                                             const std::vector<VarPtr>& params, const ProgramPtr& program,
+                                             size_t formal_param_count, const StorageAliases& storage_aliases,
+                                             StorageTraceSession& session) {
+  if (!caller->body_) return std::vector<VarPtr>(exprs.size());
+
+  const StorageQuery query{*session.state_, caller};
+  struct RestoreQuery {
+    const StorageQuery* previous;
+    ~RestoreQuery() { Ctx().storage = previous; }
+  } scope{std::exchange(Ctx().storage, &query)};
+  BodyIndexCollector index(/*collect_if_merges=*/true);
+  index.VisitStmt(caller->body_);
+  const auto slots = TraceIndexedExprsToSlots<StorageReturnSlot>(exprs, index, IndexParams(params), program,
+                                                                 formal_param_count, &storage_aliases);
+  std::vector<VarPtr> roots;
+  roots.reserve(slots.size());
+  for (const auto& slot : slots) {
+    if (!slot) {
+      roots.push_back(nullptr);
+    } else if (const auto* formal = std::get_if<FormalParamSlot>(&*slot)) {
+      roots.push_back(params[formal->index]);
+    } else {
+      roots.push_back(std::get<FreshAllocSlot>(*slot).allocation);
+    }
+  }
+  return roots;
 }
 
 std::vector<std::optional<size_t>> TraceToParamIndicesForOutlining(const std::vector<VarPtr>& vars,

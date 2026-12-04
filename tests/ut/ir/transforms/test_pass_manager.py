@@ -84,6 +84,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "ClassifyIterArgCarry",
     "InsertCommFence",
     "MaterializeValidShapeSymbols",
+    "AnnotateGmOrigins",
     "IRVerifier",
     "LowerTileToBuffer",
 ]

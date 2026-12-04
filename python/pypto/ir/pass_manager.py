@@ -313,10 +313,10 @@ class PassManager:
             # Give every device-kernel valid_shape symbol that the kernel cannot
             # bind (not a physical tensor dim, not a scalar param) a leading
             # Scalar[INDEX] parameter, fed from the caller's actual valid extent.
-            # Runs dead last: it only extends signatures and call arg lists, and
-            # by here both are final, so no later pass has to account for the
-            # appended parameter.
             passes.materialize_valid_shape_symbols,
+            # Origin keys refer to final IR parameter positions, including any
+            # leading scalar added by MaterializeValidShapeSymbols.
+            passes.annotate_gm_origins,
         )
         return tensor_prefix_passes + tensor_only_passes + tile_pto_passes
 

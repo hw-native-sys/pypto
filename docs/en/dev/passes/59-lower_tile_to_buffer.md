@@ -278,7 +278,7 @@ with passes.PassContext([], enable_buffer_ir=True):
     lowered = manager.run_passes(program)
 ```
 
-`LowerTileToBuffer` runs after `MaterializeValidShapeSymbols`. Storage repair
+`LowerTileToBuffer` runs after `AnnotateGmOrigins`. Storage repair
 and `VerifyTileStorage` precede address placement. PYPTO and DSA_RP provide final
 effective byte addresses; PTOAS provides allocation identities without addresses.
 The pass rechecks storage closure even when automatic verification is disabled.
@@ -565,7 +565,7 @@ The current recipes support straight-line kernels, branches and loops with
 rank-2 dense Vec FP16/BF16/FP32/INT32 tiles with explicit storage views, use-site windows, static or runtime valid extents, ordinary packed ND GM tensors,
 and default load/store policies, plus the cube path above: Mat loads, Mat to
 Left/Right copies and extracts, matmul/matmul_acc and Acc stores. It converts allocation, create, load, store,
-move, already legalized aliases, and the [typed elementwise recipes](../ir/05-operators.md#typed-buffer-elementwise-recipes).
+move, already legalized aliases, and the [typed elementwise recipes](../ir/05-tensor-tile-ops.md#typed-buffer-elementwise-recipes).
 GM load/store preserve matching element types without casts. `add`/`mul` support
 FP16/FP32/INT32; BF16 transfer support does not imply arithmetic support.
 Scalar recipe inputs are converted explicitly to the destination dtype before

@@ -45,10 +45,15 @@ struct TensorParameterView {
   std::vector<Stride> strides;
 };
 
+struct EntryParameter {
+  size_t decl_index;
+  ir::VarPtr var;
+};
+
 struct EntryParameterPlan {
-  // Position in this vector is the native argument index. All declared arguments
-  // keep their ABI slot, including unused tensors and raw workspaces.
-  std::vector<ir::VarPtr> abi_order;
+  // Native ABI order, including unused tensors and raw workspaces, paired with
+  // each parameter's declaration index for looking up declaration-ordered attrs.
+  std::vector<EntryParameter> abi_order;
   std::vector<TensorParameterView> views;
 };
 

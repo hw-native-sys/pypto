@@ -1370,6 +1370,13 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   }
 }
 
+void PTOCodegen::EmitGmTensorParameterType(const FunctionPtr& func, size_t param_index, DataType dtype) {
+  stream_ << "!pto.ptr<" << GetTypeString(dtype) << ">";
+  if (const auto origin = ir::GetParamGmOrigin(func, param_index)) {
+    stream_ << " {pypto.gm_origin = " << *origin << " : i64}";
+  }
+}
+
 void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
@@ -1827,7 +1834,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   bool first_param = true;
   for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
-    const auto& param = parameters.abi_order[i];
+    const auto& [decl_index, param] = parameters.abi_order[i];
     const auto name = "%arg" + std::to_string(i);
     BindVarToMlir(param, name);
     if (!first_param) stream_ << ", ";
@@ -1839,7 +1846,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         INTERNAL_CHECK_SPAN(extent && tensor_type->dtype_ == DataType::INT64, param->span_)
             << "FFTS workspace must be a statically sized INT64 tensor";
       }
-      stream_ << "!pto.ptr<" << GetTypeString(tensor_type->dtype_) << ">";
+      EmitGmTensorParameterType(func, decl_index, tensor_type->dtype_);
     } else if (auto scalar_type = As<ScalarType>(param->GetType())) {
       stream_ << GetTypeString(scalar_type->dtype_);
     } else if (ir::IsA<ir::CommCtxType>(param->GetType())) {
