@@ -1800,21 +1800,20 @@ class TopDownRetargeter {
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitBranchStorage(scope->body_, allocations);
     } else if (auto branch = As<IfStmt>(stmt)) {
-      VisitBranchStorage(branch->then_body_->stmts_, allocations);
-      const auto else_body = branch->else_body_;
+      const auto& then_body = branch->then_body_;
+      const auto& else_body = branch->else_body_;
+      VisitBranchStorage(then_body->stmts_, allocations);
       if (else_body) VisitBranchStorage(else_body->stmts_, allocations);
-      auto then_yield = branch->then_body_;
-      auto else_yield = else_body ? else_body : nullptr;
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
         auto result = branch->return_vars_[i];
         auto result_tile = CurrentTileType(result);
         if (!result_tile) continue;
-        CHECK_SPAN(branch->HasElse() && then_yield && else_yield && i < then_yield->yield_values_.size() &&
-                       i < else_yield->yield_values_.size(),
+        CHECK_SPAN(branch->HasElse() && then_body && else_body && i < then_body->yield_values_.size() &&
+                       i < else_body->yield_values_.size(),
                    branch->span_)
             << "Buffer IR storage legalization requires both arms to yield every tile result";
-        auto then_var = AsVarLike(then_yield->yield_values_[i]);
-        auto else_var = AsVarLike(else_yield->yield_values_[i]);
+        auto then_var = AsVarLike(then_body->yield_values_[i]);
+        auto else_var = AsVarLike(else_body->yield_values_[i]);
         auto then_tile = then_var ? CurrentTileType(then_var) : nullptr;
         auto else_tile = else_var ? CurrentTileType(else_var) : nullptr;
         CHECK_SPAN(then_tile && else_tile, branch->span_)
@@ -1836,7 +1835,7 @@ class TopDownRetargeter {
         auto target = std::make_shared<MemRef>(base, static_cast<int64_t>(0), size, result->span_);
         allocations->push_back(CreateAllocStatement(target, *memory));
         PlanRewrite(result, target, memory);
-        RetargetBranchProducer(then_var, branch->then_body_->stmts_, target, memory);
+        RetargetBranchProducer(then_var, then_body->stmts_, target, memory);
         RetargetBranchProducer(else_var, else_body->stmts_, target, memory);
       }
     }

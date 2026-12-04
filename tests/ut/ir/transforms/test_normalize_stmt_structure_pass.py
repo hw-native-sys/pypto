@@ -194,18 +194,14 @@ def test_for_body_flattens_nested_seqstmts():
         ir.Add(iter_arg, loop_var, DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
 
     # Before: loop body's first child is itself a SeqStmts (one nesting level).
     Before = make_program(
-        ir.ControlFlowBody(
-            [ir.SeqStmts([assign], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
-        )
+        ir.ControlFlowBody([ir.SeqStmts([assign], span)], body.yield_values, span, body.yield_span)
     )
     # Expected: nested SeqStmts absorbed into a single flat loop body.
-    Expected = make_program(
-        ir.ControlFlowBody([assign], yield_stmt.yield_values, span, yield_stmt.yield_span)
-    )
+    Expected = make_program(ir.ControlFlowBody([assign], body.yield_values, span, body.yield_span))
 
     with passes.PassContext([], passes.VerificationLevel.NONE):
         After = passes.normalize_stmt_structure()(Before)
@@ -283,7 +279,7 @@ def test_while_body_flattens_nested_seqstmts():
         ir.Add(iter_arg, ir.ConstInt(1, DataType.INT64, span), DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
 
     def make_program(body: ir.ControlFlowBody) -> ir.Program:
         while_stmt = ir.WhileStmt(condition, [iter_arg], body, [rv], span)
@@ -293,14 +289,10 @@ def test_while_body_flattens_nested_seqstmts():
 
     # Before: loop body's first child is itself a SeqStmts (one nesting level).
     Before = make_program(
-        ir.ControlFlowBody(
-            [ir.SeqStmts([assign], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
-        )
+        ir.ControlFlowBody([ir.SeqStmts([assign], span)], body.yield_values, span, body.yield_span)
     )
     # Expected: nested SeqStmts absorbed into a single flat loop body.
-    Expected = make_program(
-        ir.ControlFlowBody([assign], yield_stmt.yield_values, span, yield_stmt.yield_span)
-    )
+    Expected = make_program(ir.ControlFlowBody([assign], body.yield_values, span, body.yield_span))
 
     with passes.PassContext([], passes.VerificationLevel.NONE):
         After = passes.normalize_stmt_structure()(Before)
@@ -350,16 +342,16 @@ def test_idempotence_on_malformed_loop_body():
         ir.Add(iter_arg, iter_arg, DataType.INT64, span),
         span,
     )
-    yield_stmt = ir.ControlFlowBody([], [iter_arg], span, span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
 
     # Before != Expected: loop body has a nested SeqStmts that must be flattened.
     Before = make_program(
         ir.ControlFlowBody(
-            [ir.SeqStmts([assign_a, assign_b], span)], yield_stmt.yield_values, span, yield_stmt.yield_span
+            [ir.SeqStmts([assign_a, assign_b], span)], body.yield_values, span, body.yield_span
         )
     )
     Expected = make_program(
-        ir.ControlFlowBody([assign_a, assign_b], yield_stmt.yield_values, span, yield_stmt.yield_span)
+        ir.ControlFlowBody([assign_a, assign_b], body.yield_values, span, body.yield_span)
     )
 
     with passes.PassContext([], passes.VerificationLevel.NONE):

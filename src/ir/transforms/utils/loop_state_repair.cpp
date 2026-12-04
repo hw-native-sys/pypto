@@ -213,9 +213,9 @@ SlotCarriers BranchCarriers(const IfStmtPtr& if_stmt) {
   SlotCarriers slots(num_slots, nullptr);
   std::vector<bool> conflicting(num_slots, false);
 
-  auto absorb = [&](const ControlFlowBodyPtr& yield_stmt) {
-    for (size_t i = 0; i < num_slots && i < yield_stmt->yield_values_.size(); ++i) {
-      auto iter_arg = As<IterArg>(yield_stmt->yield_values_[i]);
+  auto absorb = [&](const ControlFlowBodyPtr& body) {
+    for (size_t i = 0; i < num_slots && i < body->yield_values_.size(); ++i) {
+      auto iter_arg = As<IterArg>(body->yield_values_[i]);
       if (!iter_arg) continue;
       if (!slots[i]) {
         slots[i] = iter_arg;
@@ -233,25 +233,24 @@ SlotCarriers BranchCarriers(const IfStmtPtr& if_stmt) {
   return slots;
 }
 
-/// Replace every value of `yield_stmt` that references an undefined Var with
+/// Replace each yield value in `body` that references an undefined Var with
 /// the iter_arg carrying that slot. Slots with no known carrier are left alone.
-ControlFlowBodyPtr ReplaceDanglingYieldValues(const ControlFlowBodyPtr& yield_stmt,
-                                              const SlotCarriers& carriers,
+ControlFlowBodyPtr ReplaceDanglingYieldValues(const ControlFlowBodyPtr& body, const SlotCarriers& carriers,
                                               const std::unordered_set<const Var*>& defined_vars) {
   std::vector<ExprPtr> new_values;
-  new_values.reserve(yield_stmt->yield_values_.size());
-  for (size_t i = 0; i < yield_stmt->yield_values_.size(); ++i) {
+  new_values.reserve(body->yield_values_.size());
+  for (size_t i = 0; i < body->yield_values_.size(); ++i) {
     var_collectors::VarDefUseCollector collector;
-    collector.VisitExpr(yield_stmt->yield_values_[i]);
+    collector.VisitExpr(body->yield_values_[i]);
     bool has_undefined = std::any_of(collector.var_uses.begin(), collector.var_uses.end(),
                                      [&](const Var* ref) { return !defined_vars.count(ref); });
     if (has_undefined && i < carriers.size() && carriers[i]) {
       new_values.push_back(carriers[i]);
     } else {
-      new_values.push_back(yield_stmt->yield_values_[i]);
+      new_values.push_back(body->yield_values_[i]);
     }
   }
-  return yield_stmt->WithYieldValues(std::move(new_values));
+  return body->WithYieldValues(std::move(new_values));
 }
 
 ControlFlowBodyPtr FixDanglingYieldsInScope(const ControlFlowBodyPtr& body, const SlotCarriers& carriers,

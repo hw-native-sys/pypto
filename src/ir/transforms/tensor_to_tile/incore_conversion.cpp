@@ -989,15 +989,16 @@ class TensorToTileMutator : public TypePropagatingMutator {
   ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
     auto result = IRMutator::VisitControlFlowBody(op);
     auto values = result->yield_values_;
-    auto stmts = result->stmts_->stmts_;
+    std::vector<StmtPtr> appended;
     for (size_t i = 0; i < values.size() && i < yield_tile_targets_.size(); ++i) {
       if (yield_tile_targets_[i] && AsTensorTypeLike(values[i]->GetType())) {
-        values[i] = LoadTensorOperand(values[i], op->span_, stmts);
+        values[i] = LoadTensorOperand(values[i], op->span_, appended);
       }
-      values[i] = PackColumnView(values[i], stmts, op->span_);
+      values[i] = PackColumnView(values[i], appended, op->span_);
     }
-    if (values == result->yield_values_) return result;
-    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), op->span_, op->yield_span_);
+    if (values == result->yield_values_ && appended.empty()) return result;
+    // Column packing can lower to vector reads and writes, so keep it in the trailing scope.
+    return transform_utils::AppendInTrailingScope(result->WithYieldValues(std::move(values)), appended);
   }
 
   /// Honour a ``pl.set_cache_policy`` declaration on a ``tile.load`` that was
