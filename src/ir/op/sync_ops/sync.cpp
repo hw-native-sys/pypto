@@ -16,7 +16,6 @@
 
 #include "pypto/core/any_cast.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
@@ -101,8 +100,9 @@ TypePtr DeduceBufferLockType(const std::vector<ExprPtr>& args,
     CHECK(!has_pipe) << name << " has duplicate pipe";
     has_pipe = true;
     const int pipe = AnyCast<int>(value, key);
-    CHECK(pipe == static_cast<int>(PipeType::M) || pipe == static_cast<int>(PipeType::FIX))
-        << name << " currently supports only PIPE_M and PIPE_FIX";
+    CHECK(pipe >= static_cast<int>(PipeType::MTE1) && pipe <= static_cast<int>(PipeType::FIX) &&
+          pipe != static_cast<int>(PipeType::S))
+        << name << " has unsupported buffer token pipe " << pipe << "; use MTE1, MTE2, MTE3, M, V or FIX";
   }
   CHECK(has_pipe) << name << " requires a pipe";
   return GetUnknownType();
@@ -160,24 +160,23 @@ REGISTER_OP("system.wait_flag")
       return DeducePipelineFlagType(args, kwargs, "system.wait_flag");
     });
 
-// Only the matrix and FIX pipeline forms are exposed. Both execute on AIC;
-// pin them there even when authored in a mixed InCore region.
+// The owning core depends on the pipe. A token must never be duplicated across AIC and AIV.
 REGISTER_OP("system.get_buf")
-    .set_description("Acquire an A5 buffer token on the matrix or FIX pipeline (mode 0)")
+    .set_description("Acquire an A5 buffer token on the named pipeline (mode 0)")
     .set_op_category("SyncOp")
     .add_argument("buf_id", "Static or dynamic INDEX buffer ID in [0, 31]")
     .set_attr<int>("pipe")
-    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .set_no_duplicate()
     .f_deduce_type([](const auto& args, const auto& kwargs) {
       return DeduceBufferLockType(args, kwargs, "system.get_buf");
     });
 
 REGISTER_OP("system.rls_buf")
-    .set_description("Release an A5 buffer token on the matrix or FIX pipeline (mode 0)")
+    .set_description("Release an A5 buffer token on the named pipeline (mode 0)")
     .set_op_category("SyncOp")
     .add_argument("buf_id", "Static or dynamic INDEX buffer ID in [0, 31]")
     .set_attr<int>("pipe")
-    .set_core_affinity(core_affinity::CoreAffinity::CUBE)
+    .set_no_duplicate()
     .f_deduce_type([](const auto& args, const auto& kwargs) {
       return DeduceBufferLockType(args, kwargs, "system.rls_buf");
     });

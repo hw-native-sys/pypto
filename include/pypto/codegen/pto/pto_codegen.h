@@ -607,6 +607,7 @@ class PTOCodegen : public CodegenBase {
   /// Model returning a VF-borrowed slot on PIPE_V for PTOAS dependency insertion.
   void EmitVFC2VRelease(const ir::ExprPtr& tile);
   void RecordExplicitPipeFlag() { fs_.has_explicit_pipe_flags = true; }
+  void RecordManualBufferToken() { fs_.has_manual_buffer_tokens = true; }
   void RecordVecReservation(const std::string& handle, int base, int size) {
     fs_.vec_reservations[handle] = {base, static_cast<int64_t>(base) + size};
   }
@@ -1342,6 +1343,7 @@ class PTOCodegen : public CodegenBase {
     std::map<int, C2VBuffer> c2v_buffers;
     std::set<std::string> vf_received_tiles;
     bool has_explicit_pipe_flags = false;
+    bool has_manual_buffer_tokens = false;
     /// Subview roots eligible for descriptor initialization, not general mutation.
     /// Cached at emission time independently of full-span storage alias identity.
     std::set<std::string> locally_bound_subview_names;
@@ -1490,6 +1492,7 @@ class PTOCodegen : public CodegenBase {
       c2v_buffers.clear();
       vf_received_tiles.clear();
       has_explicit_pipe_flags = false;
+      has_manual_buffer_tokens = false;
       locally_bound_subview_names.clear();
 
       temp_counter = 0;
