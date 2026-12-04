@@ -518,16 +518,27 @@ class InitializationChecker : public IRVisitor {
         BindSelectionAlias(stmt->return_vars_[i], carry);
         continue;
       }
+      if (As<TupleType>(carry->GetType())) {
+        if (trips == 1) {
+          BindSelectionAlias(carry, carry->initValue_);
+        } else {
+          MergeTupleFields(carry, carry->initValue_, backedge);
+        }
+        continue;
+      }
       if (!As<TileType>(carry->GetType())) continue;
       // A plain Tile with the same address can still be a conditional result.
       // Only a proven identity backedge can reuse the initializer's facts.
       changed[i] = true;
-      // A rebinding loop can enter later iterations with a different Tile.
-      // Start those carries without a prefix proof unless entry is single-trip.
+      // Only facts available before the loop can seed all iterations. A
+      // backedge defined inside the loop has no established facts here.
       if (trips == 1) {
         BindSelectionAlias(carry, carry->initValue_);
       } else {
-        selection_roots_[carry.get()] = carry.get();
+        auto seed = ReadRegion(carry->initValue_);
+        auto next = ReadRegion(backedge);
+        RecordSelection(carry, std::min(seed.prefix, next.prefix),
+                        seed.caller_managed && next.caller_managed);
       }
     }
     return changed;
