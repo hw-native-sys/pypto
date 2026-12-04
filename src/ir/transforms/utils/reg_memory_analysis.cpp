@@ -33,6 +33,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 
@@ -103,6 +104,16 @@ class RegisterRoots : public IRVisitor {
       RecordYields(stmt->then_body_);
       RecordYields(stmt->else_body_);
     }
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const ForStmtPtr& stmt) override {
+    RecordYields(stmt->body_);
+    IRVisitor::VisitStmt_(stmt);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& stmt) override {
+    RecordYields(stmt->body_);
     IRVisitor::VisitStmt_(stmt);
   }
 
@@ -366,27 +377,33 @@ class InitializationChecker : public IRVisitor {
     }
   }
   void VisitStmt_(const ForStmtPtr& stmt) override {
-    BindLoopSelectionAliases(stmt->iter_args_, stmt->return_vars_);
     auto start = As<ConstInt>(stmt->start_), stop = As<ConstInt>(stmt->stop_),
          step = As<ConstInt>(stmt->step_);
     if (start && stop && step &&
         ((step->value_ > 0 && start->value_ >= stop->value_) ||
          (step->value_ < 0 && start->value_ <= stop->value_))) {
+      BindLoopSelections(stmt, int64_t{0});
       return;
     }
     auto checkpoint = journal_.size();
     // Static nonempty loops execute the body at least once; one traversal is
     // sufficient for the currently supported static access intervals. Unknown
     // trip counts may be zero, so their writes cannot establish outgoing facts.
+    auto trips = transform_utils::EvalConstTripCount(stmt);
+    auto changed = BindLoopSelections(stmt, trips);
     IRVisitor::VisitStmt_(stmt);
-    if (!(start && stop && step && step->value_ != 0)) Undo(checkpoint);
+    auto exits = ReadLoopExits(stmt, changed);
+    if (!trips || *trips == 0) Undo(checkpoint);
+    PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, trips.value_or(0) > 0);
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
-    BindLoopSelectionAliases(stmt->iter_args_, stmt->return_vars_);
     // Validate reads inside the body, but assume no guaranteed iteration.
     auto checkpoint = journal_.size();
+    auto changed = BindLoopSelections(stmt, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
+    auto exits = ReadLoopExits(stmt, changed);
     Undo(checkpoint);
+    PublishLoopExits(stmt->iter_args_, stmt->return_vars_, exits, false);
   }
 
  private:
@@ -447,12 +464,47 @@ class InitializationChecker : public IRVisitor {
     tuple_selection_roots_[result.get()] = std::make_shared<const std::vector<const Var*>>(std::move(roots));
   }
 
-  void BindLoopSelectionAliases(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results) {
-    // InitMemRef gives the carry and result the initializer's storage. Keep
-    // the selection identity as well, including on the zero-trip path.
-    for (size_t i = 0; i < carries.size(); ++i) {
-      BindSelectionAlias(carries[i], carries[i]->initValue_);
-      if (i < results.size()) BindSelectionAlias(results[i], carries[i]);
+  template <typename LoopPtr>
+  std::vector<bool> BindLoopSelections(const LoopPtr& stmt, std::optional<int64_t> trips) {
+    std::vector<bool> changed(stmt->return_vars_.size());
+    for (size_t i = 0; i < changed.size(); ++i) {
+      const auto& carry = stmt->iter_args_[i];
+      if (!SelectionRoot(carry->initValue_)) continue;
+      const auto& backedge = stmt->body_->yield_values_[i];
+      if (trips == 0 || backedge.get() == carry.get() || backedge == carry->initValue_) {
+        BindSelectionAlias(carry, carry->initValue_);
+        BindSelectionAlias(stmt->return_vars_[i], carry);
+        continue;
+      }
+      changed[i] = true;
+      // A rebinding loop can enter later iterations with a different Tile.
+      // Start those carries without a prefix proof unless entry is single-trip.
+      if (trips == 1) {
+        BindSelectionAlias(carry, carry->initValue_);
+      } else {
+        selection_roots_[carry.get()] = carry.get();
+      }
+    }
+    return changed;
+  }
+
+  template <typename LoopPtr>
+  [[nodiscard]] std::vector<std::optional<int64_t>> ReadLoopExits(const LoopPtr& stmt,
+                                                                  const std::vector<bool>& changed) const {
+    std::vector<std::optional<int64_t>> exits(changed.size());
+    for (size_t i = 0; i < changed.size(); ++i) {
+      if (changed[i]) exits[i] = ReadRegion(stmt->body_->yield_values_[i]).prefix;
+    }
+    return exits;
+  }
+
+  void PublishLoopExits(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
+                        const std::vector<std::optional<int64_t>>& exits, bool nonempty) {
+    for (size_t i = 0; i < results.size(); ++i) {
+      if (!exits[i]) continue;
+      // After rollback, the seed represents the zero-trip path.
+      auto prefix = nonempty ? *exits[i] : std::min(*exits[i], ReadRegion(carries[i]->initValue_).prefix);
+      RecordSelection(results[i], prefix);
     }
   }
 
@@ -487,21 +539,35 @@ class InitializationChecker : public IRVisitor {
     std::vector<YieldRegion> regions(stmt->return_vars_.size());
     if (regions.empty()) return regions;
     for (size_t i = 0; i < regions.size(); ++i) {
-      auto tile = As<TileType>(body->yield_values_[i]->GetType());
-      auto& region = regions[i];
-      region.root = Root(body->yield_values_[i]);
-      region.origin = TileByteOrigin(tile);
-      if (!region.root || !region.origin) continue;
-      auto state = initialized_.find(region.root);
-      if (state == initialized_.end()) continue;
-      auto it = state->second.upper_bound(*region.origin);
-      if (it == state->second.begin()) continue;
-      // Summarize only the contiguous initialized prefix. Looking up one
-      // interval per yield keeps nested joins from copying entire range maps.
+      regions[i] = ReadRegion(body->yield_values_[i]);
+    }
+    return regions;
+  }
+
+  [[nodiscard]] YieldRegion ReadRegion(const ExprPtr& value) const {
+    auto tile = As<TileType>(value->GetType());
+    YieldRegion region{Root(value), TileByteOrigin(tile), 0};
+    if (!region.root || !region.origin) return region;
+    auto state = initialized_.find(region.root);
+    if (state == initialized_.end()) return region;
+    auto it = state->second.upper_bound(*region.origin);
+    if (it != state->second.begin()) {
+      // One interval lookup bounds the work at each exit.
       region.prefix =
           std::min(DenseTileBytes(tile), std::max(int64_t{0}, std::prev(it)->second - *region.origin));
     }
-    return regions;
+    return region;
+  }
+
+  void RecordSelection(const VarPtr& result, int64_t prefix) {
+    selection_roots_[result.get()] = result.get();
+    auto tile = As<TileType>(result->GetType());
+    auto begin = TileByteOrigin(tile);
+    if (!begin) return;
+    prefix = std::min(prefix, DenseTileBytes(tile));
+    if (prefix <= std::numeric_limits<int64_t>::max() - *begin) {
+      Add(result.get(), *begin, *begin + prefix);
+    }
   }
 
   void MergeYields(const IfStmtPtr& stmt, const std::vector<YieldRegion>& then_exits,
@@ -520,12 +586,7 @@ class InitializationChecker : public IRVisitor {
         }
         continue;
       }
-      selection_roots_[result.get()] = result.get();
-      if (!begin) continue;
-      const int64_t prefix = std::min({then_exit.prefix, else_exit.prefix, DenseTileBytes(tile)});
-      if (prefix <= std::numeric_limits<int64_t>::max() - *begin) {
-        Add(result.get(), *begin, *begin + prefix);
-      }
+      RecordSelection(result, std::min(then_exit.prefix, else_exit.prefix));
     }
   }
 
