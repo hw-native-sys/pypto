@@ -186,11 +186,11 @@ class AccessCollector : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& op) override {
     const StructuredPath parent = current_path_;
     current_path_ = {next_path_id_++, parent.in_loop};
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     current_path_ = parent;
-    if (op->else_body_) {
+    if (op->HasElse()) {
       current_path_ = {next_path_id_++, parent.in_loop};
-      VisitStmt(*op->else_body_);
+      VisitControlFlowBody(op->else_body_);
       current_path_ = parent;
     }
   }
@@ -198,14 +198,14 @@ class AccessCollector : public IRVisitor {
   void VisitStmt_(const ForStmtPtr& op) override {
     const StructuredPath parent = current_path_;
     current_path_ = {next_path_id_++, true};
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     current_path_ = parent;
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
     const StructuredPath parent = current_path_;
     current_path_ = {next_path_id_++, true};
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     current_path_ = parent;
   }
 

@@ -77,7 +77,7 @@ class UseCollector : public IRVisitor {
         VisitExpr(iter_arg->initValue_);
       }
     }
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
     // Skip loop_var_, iter_args_ (as vars), return_vars_ — definition sites
   }
 
@@ -89,16 +89,16 @@ class UseCollector : public IRVisitor {
       }
     }
     if (op->condition_) VisitExpr(op->condition_);
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
     // Skip iter_args_ (as vars), return_vars_ — definition sites
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
     if (op->condition_) VisitExpr(op->condition_);
-    if (op->then_body_) VisitStmt(op->then_body_);
-    if (op->else_body_.has_value() && *op->else_body_) {
-      VisitStmt(*op->else_body_);
+    if (op->then_body_) VisitControlFlowBody(op->then_body_);
+    if (op->HasElse() && op->else_body_) {
+      VisitControlFlowBody(op->else_body_);
     }
     // Skip return_vars_ — definition sites
   }
@@ -132,7 +132,7 @@ class UnusedVarChecker : public IRVisitor {
 
   void VisitStmt_(const ForStmtPtr& op) override {
     if (!op) return;
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
     if (check_return_vars_) {
       for (const auto& rv : op->return_vars_) {
         CheckUnused(rv);
@@ -142,7 +142,7 @@ class UnusedVarChecker : public IRVisitor {
 
   void VisitStmt_(const WhileStmtPtr& op) override {
     if (!op) return;
-    if (op->body_) VisitStmt(op->body_);
+    if (op->body_) VisitControlFlowBody(op->body_);
     if (check_return_vars_) {
       for (const auto& rv : op->return_vars_) {
         CheckUnused(rv);
@@ -152,9 +152,9 @@ class UnusedVarChecker : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
-    if (op->then_body_) VisitStmt(op->then_body_);
-    if (op->else_body_.has_value() && *op->else_body_) {
-      VisitStmt(*op->else_body_);
+    if (op->then_body_) VisitControlFlowBody(op->then_body_);
+    if (op->HasElse() && op->else_body_) {
+      VisitControlFlowBody(op->else_body_);
     }
     if (check_return_vars_) {
       for (const auto& rv : op->return_vars_) {

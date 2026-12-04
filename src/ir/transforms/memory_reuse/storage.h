@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
@@ -107,8 +108,7 @@ std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefP
                                              std::optional<MemorySpace> target_memory,
                                              const std::function<ExprPtr(const ExprPtr&)>& visit_expr,
                                              const std::string& name);
-bool IsA5Target();
-bool IsA5Prelu(const CallPtr& call);
+[[nodiscard]] std::optional<backend::OpAliasRule> GetOutputAliasRule(const CallPtr& call);
 const Var* TileMemRefBase(const VarPtr& value);
 
 }  // namespace memory_reuse

@@ -39,6 +39,8 @@ def _first_runtime_scope(stmt):
 
 
 def _first_if(stmt):
+    if isinstance(stmt, ir.ControlFlowBody):
+        return _first_if(stmt.stmts)
     if isinstance(stmt, ir.IfStmt):
         return stmt
     if isinstance(stmt, ir.SeqStmts):
@@ -319,9 +321,9 @@ def test_loop_carried_yield_outside_scope_ok():
     # The scope wraps the per-iteration work; the yield stays a direct for-body
     # child (not swallowed into the scope).
     for_stmt = next(s for s in _flatten_seq(orch.body) if isinstance(s, ir.ForStmt))
-    body_stmts = _flatten_seq(for_stmt.body)
+    body_stmts = for_stmt.body.stmts.stmts
     assert isinstance(body_stmts[0], ir.ScopeStmt)
-    assert isinstance(body_stmts[-1], ir.YieldStmt)
+    assert len(for_stmt.body.yield_values) == 1
     assert len(for_stmt.iter_args) == 1
 
 

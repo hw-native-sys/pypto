@@ -12,11 +12,11 @@
 #include "pypto/backend/common/backend.h"
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/map.h>
-#include <nanobind/stl/optional.h>
-#include <nanobind/stl/shared_ptr.h>
-#include <nanobind/stl/string.h>
-#include <nanobind/stl/vector.h>
+#include <nanobind/stl/map.h>         // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/shared_ptr.h>  // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/string.h>      // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/vector.h>      // IWYU pragma: keep (nanobind type caster)
 
 #include <cstddef>
 #include <cstdint>
@@ -36,11 +36,13 @@
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/dtype.h"
-#include "pypto/ir/memref.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
-#include "pypto/sync/resource_catalog.h"
+#include "pypto/sync/resource_catalog.h"  // IWYU pragma: keep (bound return type)
 
 namespace nb = nanobind;
 
@@ -210,6 +212,17 @@ void BindBackend(nb::module_& m) {
       .def("get_min_l0_tile_dim", &BackendHandler::GetMinL0TileDim,
            "Minimum legal value for L0 tile dimensions m, n, k");
 
+  nb::enum_<backend::OpSupportStatus>(backend_mod, "OpSupportStatus")
+      .value("Supported", backend::OpSupportStatus::Supported)
+      .value("Unsupported", backend::OpSupportStatus::Unsupported)
+      .value("Unknown", backend::OpSupportStatus::Unknown);
+  nb::class_<backend::OpSupportResult>(backend_mod, "OpSupportResult")
+      .def_ro("status", &backend::OpSupportResult::status)
+      .def_ro("reason", &backend::OpSupportResult::reason)
+      .def_prop_ro("supported", [](const backend::OpSupportResult& result) {
+        return result.status == backend::OpSupportStatus::Supported;
+      });
+
   nb::enum_<backend::OpScratchStatus>(backend_mod, "OpScratchStatus")
       .value("Required", backend::OpScratchStatus::Required)
       .value("NotRequired", backend::OpScratchStatus::NotRequired)
@@ -226,6 +239,10 @@ void BindBackend(nb::module_& m) {
 
   // ========== Backend abstract base class ==========
   nb::class_<Backend>(backend_mod, "Backend", "Abstract backend base class")
+      .def("check_op_support", nb::overload_cast<const std::string&>(&Backend::CheckOpSupport, nb::const_),
+           nb::arg("op_name"), "Query operator registration on this backend.")
+      .def("check_op_support", nb::overload_cast<const ir::CallPtr&>(&Backend::CheckOpSupport, nb::const_),
+           nb::arg("call"), "Check operator support for these operands.")
       .def("get_type_name", &Backend::GetTypeName, "Get backend type name")
       .def("get_arch_family", &Backend::GetArchFamily, "Get the architecture family identifier")
       .def("get_registered_op_names", &Backend::GetRegisteredOpNames,
@@ -304,8 +321,7 @@ void BindBackend(nb::module_& m) {
           const nb::dict kwargs = nb::cast<nb::dict>(nb::cast(error.GetCall()).attr("kwargs"));
           const std::string repr = nb::cast<std::string>(nb::repr(kwargs["split"]));
           const std::string message = std::string(error.what()) + ", got " + repr;
-          PyErr_SetString(PyExc_RuntimeError, message.c_str());
-          throw nb::python_error();
+          throw nb::builtin_exception(nb::exception_type::runtime_error, message.c_str());
         }
       },
       nb::arg("func"), nb::arg("backend").none() = nb::none(),

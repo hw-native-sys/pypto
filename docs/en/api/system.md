@@ -13,6 +13,54 @@ The old `bar_v()`, `bar_m()`, and `bar_all()` APIs have been removed.
 Directional event handoffs still use a separate
 `set_flag` / `wait_flag` pair; see [pipeline ordering](../user/language/04-scopes.md#cross-lane-ordering-is-yours-too).
 
+## A5 manual buffer tokens
+
+Use `pl.system.get_buf(buf_id, pipe=...)` before accessing a reusable slot and
+`pl.system.rls_buf(buf_id, pipe=...)` after the access. A token orders work
+across pipelines on the same core. The DSL emits mode 0 for both calls.
+
+| Core | Supported `pl.PipeType` values |
+| ---- | ------------------------------ |
+| AIC | `M`, `FIX`, `MTE1`, `MTE2` |
+| AIV | `V`, `MTE2`, `MTE3` |
+
+The ID can be a static integer in `[0, 31]` or a dynamic `pl.INDEX` scalar
+whose value the author keeps in that range. Assign one ID per independently
+reused slot. Pair every acquire with a release on the same pipe and ID along
+each executed path. Release the ID before acquiring it again on any pipe.
+For example, an AIC kernel can bracket an L0C write on M with one pair and
+the subsequent read on FIX with a second pair using the same ID.
+
+A mode-0 acquire blocks its pipe until earlier releases of that ID complete.
+A release waits for preceding work on its own pipe. Consecutive pairs on the
+same pipe and ID can still require a pipe barrier for dependencies within the
+pipe. CANN mode 1 has a nonblocking acquire and adds a same-ID dependency to
+release. The PyPTO API exposes mode 0 only. Hardware validation of mode 1 and
+framework-managed Mutex ID allocation remain outside this contract.
+[CANN acquire](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_lock.md) ·
+[CANN release](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_unlock.md)
+
+MTE2 belongs to both cores. Use a typed AIC or AIV function to select its
+owner. Inside a mixed `pl.Level.CORE_GROUP` scope of a `@pl.jit` or plain
+`@pl.function`, place an AIV-owned pair in `pl.split_aiv`. Outside that region,
+an MTE2 pair in the mixed scope has ambiguous ownership. Use
+`pl.range` for manual loops. The scheduler rejects tokens inside
+`pl.pipeline`. PTOAS 0.79 lacks a buffer-token endpoint for `PIPE_S`.
+
+With PTOAS 0.79, PTO-ISA `01439aa7` and CANN 9.3, six A5 device cases
+matched their reference exactly over 12 frames each. Each sequence below
+ran with a fixed slot and with two alternating slots. The earlier M/FIX
+tests used PTOAS 0.79 and the earlier AIV tests used a companion 0.74 build.
+[Device tests](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) ·
+[Earlier AIC results](https://github.com/hw-native-sys/pypto/pull/3661) ·
+[Earlier AIV results](https://github.com/hw-native-sys/pypto/pull/3436)
+
+| A5 device case | Evidence in the generated kernel |
+| -------------- | -------------------------------- |
+| AIC L0C reuse | M writes and FIX drains the accumulator with mode-0 tokens and automatic events enabled. |
+| AIC L1 staging and L0C reuse | Manual tokens order the MTE2 → MTE1 → M → FIX handoffs. Explicit flags cover prologue and tail only. |
+| AIV UB reuse | Manual tokens order MTE2 → V → MTE3. One explicit MTE3 → S event drains the final store. In the alternating case, input IDs 0/1 and output IDs 2/3 follow separate pairs of physical UB slots. |
+
 ## Explicit AIV lane
 
 `tpush_to_aic` and `tpop_from_aic` accept the optional keyword
@@ -49,6 +97,30 @@ a same-shaped contiguous BF16 Vec mailbox at offset `[0, 0]`. The row pitch
 must be 32-byte aligned. For a mailbox slice, the compiler must also be able
 to prove 32-byte alignment of its base address. The caller supplies the peer
 UB address and orders the producer and consumer with explicit synchronization.
+
+For an A5 single-lane FIXPIPE epilogue, pass `pre_relu=True` to apply ReLU
+before conversion. Pass `pre_quant` as a Python coefficient, an FP32 scalar,
+a raw INT64/UINT64 scalar control word, or a packed `[1, N]` INT64/UINT64
+tile in `pl.Mem.Scaling`. The mailbox dtype selects the conversion. FP32 and INT32 accumulators support INT8, UINT8, FP16 and BF16.
+FP32 also supports FP8E4M3FN and, for whole-tile and destination-window writes,
+HF8. ReLU alone supports FP32 to FP32/FP16/BF16 and INT32 to INT32
+for whole-tile and destination-window writes. The low 32 bits of a raw word
+carry the FP32 coefficient. Set bit 46 for signed INT8 output. A packed table
+uses one word per source column and the PyPTO planner.
+
+| Transfer | Arguments | Geometry |
+| -------- | --------- | -------- |
+| Whole Acc to mailbox | `dst=mailbox` | Same tile shape. Supports `st_phase=pl.STPhase.Final` with a matching Final accumulator. |
+| Source window to mailbox | `dst=mailbox, src_offset=[row, col]` | Reads the full mailbox shape starting at the source origin. The column is a multiple of 16. Packed scales start at word `col`. |
+| Acc to destination window | `dst=mailbox, offset=[row, col]` | Inserts the Acc at this position with the mailbox row pitch. The destination byte offset must be 32-byte aligned. |
+
+The source and mailbox must be fully valid. Window offsets are in bounds at
+runtime. TINSERT and TEXTRACT accept 16-bit unsigned offsets. For a dynamic
+offset, the tile geometry or the expression must bound it to 65,535.
+A dynamic source column requires enough scale words for the entire
+Acc width. The caller signals each destination lane after the writes on FIX
+and waits on the consumer before using the mailbox.
+
 The matrix describes compiler contracts; device execution needs separate
 validation for each architecture.
 

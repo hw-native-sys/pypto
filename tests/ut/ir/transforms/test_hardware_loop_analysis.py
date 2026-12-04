@@ -33,7 +33,9 @@ def loop(
         expr(upper),
         expr(step),
         args,
-        body if body is not None else ir.SeqStmts([], span),
+        body
+        if isinstance(body, ir.ControlFlowBody)
+        else ir.ControlFlowBody([body] if body else [], args, span),
         [ir.Var("out", a.type, span) for a in args],
         span,
         hardware_loop_policy=policy or ir.HardwareLoopPolicy.Auto,
@@ -235,7 +237,7 @@ def test_carry_capabilities(carry_kind):
     typ = types[carry_kind]
     value = ir.Var("initial", typ, span)
     carry = ir.IterArg("carry", typ, value, span)
-    op = loop(iter_args=[carry], body=ir.YieldStmt([carry], span))
+    op = loop(iter_args=[carry])
     p = profile(**{f"allow_{carry_kind}_carry": False})
     assert ir.analyze_hardware_loop(op, p).state == ir.HardwareLoopState.Ineligible
     setattr(p, f"allow_{carry_kind}_carry", True)
@@ -247,7 +249,9 @@ def test_nested_unknown_initializer_is_not_eligible():
     typ = ir.ScalarType(DataType.INDEX)
     initial = ir.Call(ir.Op("unknown_initializer"), [], typ, span)
     carry = ir.IterArg("carry", typ, initial, span)
-    inner = loop(iter_args=[carry], body=ir.YieldStmt([ir.ConstInt(0, DataType.INDEX, span)], span))
+    inner = loop(
+        iter_args=[carry], body=ir.ControlFlowBody([], [ir.ConstInt(0, DataType.INDEX, span)], span, span)
+    )
     outer = loop(body=inner)
     assert ir.analyze_hardware_loop(outer, profile(max_depth=2)).state == ir.HardwareLoopState.Unknown
 

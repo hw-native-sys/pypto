@@ -12,6 +12,50 @@ UB → GM 搬出以及 A5 的 UB → L1 路由，`MTE1` 对应 L1 → L0A/L0B �
 交接仍使用独立的 `set_flag` / `wait_flag` 配对，参见
 [流水线定序](../user/language/04-scopes.md#跨-lane-的定序同样由你负责)。
 
+## A5 manual buffer tokens
+
+A5 手动缓冲区令牌为同一核内不同流水的操作建立执行顺序。访问可复用槽位前调用
+`pl.system.get_buf(buf_id, pipe=...)`，访问后调用 `pl.system.rls_buf(buf_id, pipe=...)`。
+DSL 对获取和释放均使用 mode 0。
+
+| 核 | 支持的 `pl.PipeType` |
+| -- | -------------------- |
+| AIC | `M`、`FIX`、`MTE1`、`MTE2` |
+| AIV | `V`、`MTE2`、`MTE3` |
+
+ID 可以是 `[0, 31]` 内的整数常量，或运行时取值在该范围内的动态 `pl.INDEX`
+标量。作者负责保证动态值的范围，并给独立复用的槽位分配各自的 ID。每条实际执行的
+路径上，获取与释放必须使用相同的流水和 ID，且再次在任意流水上获取同一 ID 前必须先
+释放它。例如，AIC 的 M 流水写入 L0C 前后获取和释放一次，随后 FIX 流水读取该槽位
+前后用同一 ID 再获取和释放一次。
+
+mode 0 的获取会阻塞当前流水，等待此前同 ID 的释放全部完成。释放会等待本流水上
+此前发出的工作完成。在同一流水上连续使用同一 ID 的两对操作时，流水内部存在的
+依赖仍可能需要流水屏障。CANN mode 1 采用非阻塞获取，其释放还会等待此前同 ID
+的释放。PyPTO API 仅公开 mode 0。mode 1 的硬件验证及框架级 Mutex ID 的分配
+不在本接口的支持范围内。
+[CANN 获取语义](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_lock.md) ·
+[CANN 释放语义](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/C-API/sync/asc_unlock.md)
+
+AIC 和 AIV 都有 MTE2。可使用显式指定为 AIC 或 AIV 的函数确定所属核。在
+`@pl.jit` 或普通 `@pl.function` 的混合 `pl.Level.CORE_GROUP` 作用域中，
+将 AIV 的令牌操作放在 `pl.split_aiv` 区域内。混合作用域中位于该区域之外的
+MTE2 令牌没有明确的所属核。手动循环使用 `pl.range`，调度器会拒绝
+`pl.pipeline` 内的令牌操作。PTOAS 0.79 缺少 `PIPE_S` 对应的缓冲区令牌端点。
+
+使用 PTOAS 0.79、PTO-ISA `01439aa7` 和 CANN 9.3，六个 A5 真机用例各运行
+12 帧，结果与参考逐元素完全一致。下表每组均覆盖固定槽位和双槽交替。此前的 M/FIX
+用例使用 PTOAS 0.79，此前的 AIV 用例使用配套的 0.74 版本。
+[设备测试](../../../tests/st/runtime/ops/test_a5_buffer_tokens.py) ·
+[此前 AIC 结果](https://github.com/hw-native-sys/pypto/pull/3661) ·
+[此前 AIV 结果](https://github.com/hw-native-sys/pypto/pull/3436)
+
+| A5 设备用例 | 生成的内核中观察到的同步 |
+| ----------- | ------------------------ |
+| AIC L0C 复用 | M 写入累加器，FIX 读出，使用 mode 0 令牌并启用自动事件。 |
+| AIC L1 暂存与 L0C 复用 | MTE2 → MTE1 → M → FIX 之间的交接使用手动令牌，显式事件仅用于循环前后。 |
+| AIV UB 复用 | MTE2 → V → MTE3 的交接使用手动令牌，最后一次写回由一对显式 MTE3 → S 事件排空。双槽用例的输入 ID 0/1 和输出 ID 2/3 分别对应两组独立的物理 UB 槽位。 |
+
 ## 显式 AIV lane
 
 `tpush_to_aic` 和 `tpop_from_aic` 接受可选关键字 `aiv_subblockid`。
@@ -47,6 +91,22 @@ odd split 3/4 限制。
 `[0, 0]`，行跨度按 32 字节对齐。若 mailbox 是切片，编译器还必须能证明
 其起始地址按 32 字节对齐。调用方负责匹配对端 UB 地址，并显式
 同步生产与消费。
+
+A5 上的单 lane FIXPIPE 写回可用 `pre_relu=True` 在转换前执行 ReLU。
+`pre_quant` 接受 Python 系数、FP32 标量、INT64/UINT64 原始控制字，或 `pl.Mem.Scaling` 中的 `[1, N]` INT64/UINT64
+打包参数 tile。目标 mailbox 的 dtype 决定转换类型。FP32 和 INT32 累加器均可输出
+INT8、UINT8、FP16 和 BF16。FP32 还可输出 FP8E4M3FN，整块写回和目标窗口写回也支持
+HF8。单独启用 ReLU 时，FP32 可输出 FP32、FP16 或 BF16，整块或目标窗口写回还支持 INT32 到 INT32。原始控制字的低 32 位保存 FP32 系数，输出有符号 INT8 时设置第 46 位。
+打包参数按源列索引，每列一个 64 位字，使用 PyPTO 内存规划器。
+
+| 传输 | 参数 | 窗口约束 |
+| ---- | ---- | -------- |
+| 整块写回 | `dst=mailbox` | 源和目标形状相同。Final 累加器可用 `st_phase=pl.STPhase.Final`。 |
+| 源窗口提取 | `dst=mailbox, src_offset=[row, col]` | 从源起点提取与 mailbox 相同形状的窗口。列偏移须为 16 的倍数，打包参数从第 `col` 个字开始读取。 |
+| 目标窗口写入 | `dst=mailbox, offset=[row, col]` | 按 mailbox 的行距将 Acc 写入该位置，目标字节偏移须 32 字节对齐。 |
+
+源和 mailbox 均须完全有效。调用方须保证运行时偏移合法。TINSERT 和 TEXTRACT 使用 16 位无符号坐标，动态偏移的上界须能从窗口尺寸或偏移表达式证明不超过 65,535。使用动态源列时，打包参数须覆盖整个 Acc 宽度。生产端在 FIX 完成写回后通知各目标 lane，消费端须等到同步后读取 mailbox。
+
 该矩阵描述编译器契约；设备执行需要分别验证每个架构。
 
 | 路径 | A3 | A5 |

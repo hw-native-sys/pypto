@@ -53,7 +53,7 @@ def _loop(initials, *, while_loop=False, yielded=None, results=None):
         if results is not None
         else [ir.Var(f"result_{i}", v.type, SPAN) for i, v in enumerate(initials)]
     )
-    body = ir.YieldStmt(list(arguments) if yielded is None else yielded, SPAN)
+    body = ir.ControlFlowBody([], list(arguments) if yielded is None else yielded, SPAN, SPAN)
     if while_loop:
         return ir.WhileStmt(ir.ConstBool(False, SPAN), arguments, body, results, SPAN)
     induction = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
@@ -121,8 +121,8 @@ def test_branch_yields_must_match_declared_storage(same_arm):
     target, other = _tile("target"), _tile("other")
     branch = ir.IfStmt(
         ir.ConstBool(True, SPAN),
-        ir.YieldStmt([target], SPAN),
-        ir.YieldStmt([target if same_arm else other], SPAN),
+        ir.ControlFlowBody([], [target], SPAN, SPAN),
+        ir.ControlFlowBody([], [target if same_arm else other], SPAN, SPAN),
         [target],
         SPAN,
     )
@@ -257,11 +257,11 @@ def test_declared_slot_metadata_is_preserved_at_carry_boundaries():
     assert _verify(_program(_loop([initial, sibling]), [initial, sibling])) == []
 
 
-def test_only_the_trailing_yield_establishes_a_region_boundary():
+def test_branch_requires_result_operands_at_construction():
     initial = _tile("initial")
-    body = ir.SeqStmts([ir.YieldStmt([initial], SPAN), ir.EvalStmt(_int(0), SPAN)], SPAN)
-    branch = ir.IfStmt(ir.ConstBool(True, SPAN), body, body, [initial], SPAN)
-    _assert_error(_program(branch, [initial]), "Every tile branch arm")
+    body = ir.ControlFlowBody([ir.EvalStmt(_int(0), SPAN)], [], SPAN)
+    with pytest.raises(ValueError, match="yield"):
+        ir.IfStmt(ir.ConstBool(True, SPAN), body, body, [initial], SPAN)
 
 
 if __name__ == "__main__":

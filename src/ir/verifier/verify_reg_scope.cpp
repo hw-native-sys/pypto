@@ -280,10 +280,12 @@ class RegionChecker : public IRVisitor {
     IRVisitor::VisitStmt_(op);
     yield_region_ = previous;
   }
-  void VisitStmt_(const YieldStmtPtr& op) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
     auto previous = region_;
     region_ = yield_region_;
-    IRVisitor::VisitStmt_(op);
+    for (const auto& value : op->yield_values_) VisitExpr(value);
     region_ = previous;
   }
   void VisitStmt_(const BreakStmtPtr& op) override {
@@ -533,7 +535,7 @@ class SqueezeStreamChecker : public IRVisitor {
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (!inside_region_) {
-      VisitStmt(loop->body_);
+      VisitControlFlowBody(loop->body_);
       return;
     }
     if (loops_.size() == 4) {
@@ -542,7 +544,7 @@ class SqueezeStreamChecker : public IRVisitor {
     }
     auto outer = state_;
     size_t carry = loop->iter_args_.size();
-    const auto yield = transform_utils::GetLastYieldStmt(loop->body_);
+    const auto yield = loop->body_;
     const bool empty = transform_utils::EvalConstTripCount(loop) == 0;
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& arg = loop->iter_args_[i];
@@ -574,18 +576,18 @@ class SqueezeStreamChecker : public IRVisitor {
     // A carry receives its initializer on entry and its yielded value on the
     // backedge. Record both edges even when the yield refers to a later definition.
     if (yield) {
-      for (size_t i = 0; i < loop->iter_args_.size() && i < yield->value_.size(); ++i) {
+      for (size_t i = 0; i < loop->iter_args_.size() && i < yield->yield_values_.size(); ++i) {
         const auto& arg = loop->iter_args_[i];
         if (IsURegType(arg->GetType())) continue;
-        RecordDependencies(arg.get(), yield->value_[i]);
+        RecordDependencies(arg.get(), yield->yield_values_[i]);
       }
     }
     ++depth_;
-    VisitStmt(loop->body_);
+    VisitControlFlowBody(loop->body_);
     --depth_;
     loops_.pop_back();
     if (carry != loop->iter_args_.size()) {
-      if (!yield || carry >= yield->value_.size() || yield->value_[carry] != state_) {
+      if (!yield || carry >= yield->yield_values_.size() || yield->yield_values_[carry] != state_) {
         Error("Squeeze-store loop must yield its final state", loop->span_);
       }
       state_ = loop->return_vars_[carry];

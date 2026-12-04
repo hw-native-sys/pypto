@@ -181,9 +181,8 @@ def _collect_tile_phi_storage(program: ir.Program):
         def visit_if_stmt(self, op):
             arms = []
             for body in (op.then_body, op.else_body):
-                statements = body.stmts if isinstance(body, ir.SeqStmts) else [body]
-                yielded = next(stmt for stmt in statements if isinstance(stmt, ir.YieldStmt))
-                tile_type = yielded.value[0].type
+                yielded = body
+                tile_type = yielded.yield_values[0].type
                 assert isinstance(tile_type, ir.TileType)
                 arms.append(tile_type.memref)
             self.phis.append((op.return_vars[0], arms))
@@ -229,11 +228,11 @@ def _calls_with_loop_depth(program):
             if isinstance(statement, ir.SeqStmts):
                 pending.extend((child, depth) for child in reversed(statement.stmts))
             elif isinstance(statement, ir.ForStmt):
-                pending.append((statement.body, depth + 1))
+                pending.append((statement.body.stmts, depth + 1))
             elif isinstance(statement, ir.IfStmt):
-                if statement.else_body is not None:
-                    pending.append((statement.else_body, depth))
-                pending.append((statement.then_body, depth))
+                if statement.has_else():
+                    pending.append((statement.else_body.stmts, depth))
+                pending.append((statement.then_body.stmts, depth))
             else:
                 collector.depth = depth
                 collector.visit_stmt(statement)
@@ -516,8 +515,8 @@ def test_ptoas_conditional_dynamic_view_is_not_redeclared_as_allocation(view_kin
             phi = ir.Var("selected_view", view.type, view.span)
             merge = ir.IfStmt(
                 ir.ConstBool(True, view.span),
-                ir.YieldStmt([view], view.span),
-                ir.YieldStmt([view], view.span),
+                ir.ControlFlowBody([], [view], view.span, view.span),
+                ir.ControlFlowBody([], [view], view.span, view.span),
                 [phi],
                 view.span,
             )
@@ -641,11 +640,17 @@ def test_ptoas_nested_mat_phi_does_not_reuse_sibling_branch_declaration(identity
                     return ir.SeqStmts([self.rewrite_body(stmt) for stmt in op.stmts], op.span)
                 return self.visit_stmt(op)
 
+            def rewrite_region(self, body):
+                stmts = [self.rewrite_body(stmt) for stmt in body.stmts.stmts]
+                return body.with_stmts(stmts).with_yield_values(
+                    [self.visit_expr(v) for v in body.yield_values]
+                )
+
             def visit_if_stmt(self, op):
                 result = ir.IfStmt(
                     self.visit_expr(op.condition),
-                    self.rewrite_body(op.then_body),
-                    self.rewrite_body(op.else_body) if op.else_body is not None else None,
+                    self.rewrite_region(op.then_body),
+                    self.rewrite_region(op.else_body),
                     op.return_vars,
                     op.span,
                 )
@@ -655,8 +660,8 @@ def test_ptoas_nested_mat_phi_does_not_reuse_sibling_branch_declaration(identity
                 merged = ir.Var("identity_merged", phi.type, phi.span)
                 following = ir.IfStmt(
                     result.condition,
-                    ir.YieldStmt([phi], phi.span),
-                    ir.YieldStmt([phi], phi.span),
+                    ir.ControlFlowBody([], [phi], phi.span, phi.span),
+                    ir.ControlFlowBody([], [phi], phi.span, phi.span),
                     [merged],
                     phi.span,
                 )
@@ -799,7 +804,13 @@ def test_ptoas_repaired_mat_phi_preserves_partial_view_and_gather_storage():
 
     body = ir.SeqStmts(
         [
-            ir.IfStmt(condition, ir.YieldStmt([base], span), ir.YieldStmt([base], span), [phi], span),
+            ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([], [base], span, span),
+                ir.ControlFlowBody([], [base], span, span),
+                [phi],
+                span,
+            ),
             ir.AssignStmt(
                 sliced,
                 ir.Call(ir.get_op("tile.slice"), [phi, dims(16, 64), dims(16, 0)], slice_type, span),
@@ -899,8 +910,8 @@ def test_ptoas_loop_mat_identity_phi_gather_writes_nonzero_row_subview():
             )
             merge = ir.IfStmt(
                 condition,
-                ir.YieldStmt([carried], result.span),
-                ir.YieldStmt([carried], result.span),
+                ir.ControlFlowBody([], [carried], result.span, result.span),
+                ir.ControlFlowBody([], [carried], result.span, result.span),
                 [phi],
                 result.span,
             )
@@ -1045,7 +1056,13 @@ def test_ptoas_if_alias_fixup_only_coalesces_same_tile_window(memory_space, diff
     reshape = ir.Call(ir.get_op("tile.reshape"), [phi, shape], view_type, span)
     body = ir.SeqStmts(
         [
-            ir.IfStmt(condition, ir.YieldStmt([a], span), ir.YieldStmt([b], span), [phi], span),
+            ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([], [a], span, span),
+                ir.ControlFlowBody([], [b], span, span),
+                [phi],
+                span,
+            ),
             ir.AssignStmt(reshaped, reshape, span),
             ir.AssignStmt(alias, reshaped, span),
             ir.ReturnStmt([alias], span),

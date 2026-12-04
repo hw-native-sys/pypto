@@ -189,9 +189,10 @@ def derive_return_types_from_body(body: ir.Stmt | None) -> list[ir.Type]:
 class ShapeDimAliasExpander(ir.IRMutator):
     """Expand direct dimension-read temporaries only for annotation comparison."""
 
-    def __init__(self, aliases: dict[int, ir.Call]) -> None:
+    def __init__(self, aliases: dict[int, ir.Call], param_dim_symbols: set[int] | None = None) -> None:
         super().__init__()
         self.aliases = aliases
+        self.param_dim_symbols = param_dim_symbols
 
     def views_match(self, lhs: ir.TensorView, rhs: ir.TensorView) -> bool:
         if lhs.layout != rhs.layout or lhs.pad != rhs.pad:
@@ -204,14 +205,24 @@ class ShapeDimAliasExpander(ir.IRMutator):
         return True
 
     def visit_var(self, op: ir.Var) -> ir.Expr:
-        return self.aliases.get(op.unique_id, op)
+        alias = self.aliases.get(op.unique_id)
+        return self.visit_call(alias) if alias is not None else op
 
     def visit_iter_arg(self, op: ir.IterArg) -> ir.Expr:
         return op
 
     def visit_call(self, op: ir.Call) -> ir.Expr:
-        # A dimension read is an atomic shape value. Do not traverse the
-        # tensor operand's type or substitute unrelated scalar computations.
+        # In orchestration, tensor.dim and the symbol read from that axis of
+        # the task argument describe the same extent. Compare in those terms
+        # without rewriting the original annotation or visiting its operand.
+        if self.param_dim_symbols and op.op.name == ir.get_op("tensor.dim").name and len(op.args) == 2:
+            tensor, axis = op.args
+            if isinstance(tensor.type, ir.TensorType) and isinstance(axis, ir.ConstInt):
+                shape = tensor.type.shape
+                if -len(shape) <= axis.value < len(shape):
+                    extent = shape[axis.value]
+                    if isinstance(extent, ir.Var) and extent.unique_id in self.param_dim_symbols:
+                        return extent
         return op
 
 

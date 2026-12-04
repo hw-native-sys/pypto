@@ -133,7 +133,7 @@ auto used = memref_collectors::CollectUsedBasePtrs(func->body_);
 
 | 头文件 | 工具 |
 | ------ | ---- |
-| `transform_utils.h` | `Substitute`、`CollectDefVars`、`FindYieldStmt`、`FlattenToStmts`、`IsComputeTensorOp` |
+| `transform_utils.h` | `Substitute`、`CollectDefVars`、`ForEachControlFlowBody`、`FlattenToStmts`、`IsComputeTensorOp` |
 | `loop_state_repair.h` | `BuildDefMap`、循环重建辅助函数、`StripDeadIterArgs` |
 | `scope_outline_utils.h` | `VarCollector`、`ScopeOutliner`、`ScopeKindAbsenceVerifier` |
 | `deferred_wait_contract.h` | `ContainsDeferredWait`、`DeferredWaitContractValidator`、`kMaxDeferredConditionsPerWaiter` |

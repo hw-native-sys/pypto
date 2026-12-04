@@ -36,7 +36,6 @@
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir {
@@ -311,7 +310,7 @@ class HostBindings : public IRVisitor {
       // window construction. Only the final dispatch selects local handles.
       ++depth_;
       rank_var_ = op->loop_var_.get();
-      for (rank_ = start->value_; rank_ < stop->value_; ++rank_) VisitStmt(op->body_);
+      for (rank_ = start->value_; rank_ < stop->value_; ++rank_) VisitControlFlowBody(op->body_);
       rank_var_ = nullptr;
       --depth_;
     } else {
@@ -333,22 +332,21 @@ class HostBindings : public IRVisitor {
       auto left = DeviceValue(eq->left_);
       auto right = DeviceValue(eq->right_);
       if (left && right) {
-        auto selected = *left == *right ? op->then_body_ : op->else_body_.value_or(nullptr);
-        if (selected) {
-          VisitStmt(selected);
-          // Registration selection is an ordinary SSA phi. Resolve the chosen
-          // handle for each analyzed rank without making the handle a device ID.
-          auto yield = transform_utils::GetLastYieldStmt(transform_utils::UnwrapAutoScope(selected));
-          for (size_t i = 0; yield && i < op->return_vars_.size(); ++i) {
-            const auto& var = op->return_vars_[i];
-            if (!IsA<CcuRegistrationType>(var->GetType())) continue;
-            auto source = AsVarLike(yield->value_.at(i));
-            auto reg = live_registrations_.find(source.get());
-            CHECK_SPAN(reg != live_registrations_.end(), op->span_)
-                << "CCU binding selection must yield a live registration";
-            live_registrations_[var.get()] = reg->second;
-            scope_registrations_[std::get<0>(reg->second)].push_back(var.get());
-          }
+        const bool take_then = *left == *right;
+        if (!take_then && !op->HasElse()) return;
+        const auto& selected = take_then ? op->then_body_ : op->else_body_;
+        VisitControlFlowBody(selected);
+        // The chosen branch's yield operands correspond to the SSA results.
+        // Resolve the registration for this rank without treating it as a device ID.
+        for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+          const auto& var = op->return_vars_[i];
+          if (!IsA<CcuRegistrationType>(var->GetType())) continue;
+          auto source = AsVarLike(selected->yield_values_[i]);
+          auto reg = live_registrations_.find(source.get());
+          CHECK_SPAN(reg != live_registrations_.end(), op->span_)
+              << "CCU binding selection must yield a live registration";
+          live_registrations_[var.get()] = reg->second;
+          scope_registrations_[std::get<0>(reg->second)].push_back(var.get());
         }
         return;
       }
@@ -535,21 +533,20 @@ class Rewrite : public IRMutator {
   using Choices = std::map<int64_t, std::vector<VarPtr>>;
   StmtPtr Select(const ExprPtr& device, Choices::const_iterator it, Choices::const_iterator end,
                  const std::vector<VarPtr>& results, const Span& span) {
-    auto then_body =
-        std::make_shared<YieldStmt>(std::vector<ExprPtr>(it->second.begin(), it->second.end()), span);
+    auto then_body = std::make_shared<ControlFlowBody>(
+        std::vector<StmtPtr>{}, std::vector<ExprPtr>(it->second.begin(), it->second.end()), span, span);
     auto next = std::next(it);
-    StmtPtr else_body;
+    ControlFlowBodyPtr else_body;
     if (std::next(next) == end) {
-      else_body =
-          std::make_shared<YieldStmt>(std::vector<ExprPtr>(next->second.begin(), next->second.end()), span);
+      else_body = std::make_shared<ControlFlowBody>(
+          std::vector<StmtPtr>{}, std::vector<ExprPtr>(next->second.begin(), next->second.end()), span, span);
     } else {
       std::vector<VarPtr> nested;
       nested.reserve(results.size());
       for (size_t i = 0; i < results.size(); ++i) nested.push_back(Fresh(span));
-      else_body = SeqStmts::Flatten(
-          {Select(device, next, end, nested, span),
-           std::make_shared<YieldStmt>(std::vector<ExprPtr>(nested.begin(), nested.end()), span)},
-          span);
+      else_body =
+          std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{Select(device, next, end, nested, span)},
+                                            std::vector<ExprPtr>(nested.begin(), nested.end()), span, span);
     }
     auto condition = std::make_shared<Eq>(
         device, std::make_shared<ConstInt>(it->first, DataType::INDEX, span), DataType::BOOL, span);

@@ -71,6 +71,15 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | No
     if len(args) == 5 and op_name == "tile.extract" and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
             raise ValueError("torch_codegen does not implement packed FIXPIPE control words for tile.extract")
+    if op_name == _ir.get_op("tile.assemble").name:
+        kwargs = dict(op.kwargs or ())
+        if len(args) == 4 or "pre_quant" in kwargs or kwargs.get("pre_relu", False):
+            raise ValueError("torch_codegen does not implement FIXPIPE epilogues for tile.assemble")
+    if op_name == _ir.get_op("tile.move").name and (
+        (op.kwargs and "pre_quant" in dict(op.kwargs))
+        or (len(args) == 2 and isinstance(args[1].type, _ir.ScalarType))
+    ):
+        raise ValueError("torch_codegen does not implement scalar FIXPIPE conversion for tile.move")
     # A vector FIXPIPE epilogue uses packed control words. Ordinary move
     # and store handlers would silently discard the per-channel conversion.
     if (
@@ -936,10 +945,6 @@ def _torch_fn(name: str, nargs: int = 1) -> OpHandler:
     return _handler
 
 
-def _identity() -> OpHandler:
-    return lambda a, _kw: a[0]
-
-
 def _expand_as_target() -> OpHandler:
     # row_expand/col_expand in IR deduce promoted dtype from both operands.
     # Materialize expanded view to avoid aliasing issues with zero-stride expands.
@@ -1072,6 +1077,12 @@ def _handle_slice(a: list[str], _kw: dict[str, Any]) -> str:
     if len(a) >= 4:
         return f"_tensor_slice({a[0]}, {a[2]}, {a[1]}, {a[3]})"
     return f"_tensor_slice({a[0]}, {a[2]}, {a[1]})"
+
+
+def _handle_tile_move(a: list[str], kw: dict[str, Any]) -> str:
+    value = f"torch.relu({a[0]})" if kw.get("pre_relu") else a[0]
+    dtype = kw.get("dtype")
+    return value if dtype is None else f"{value}.to({_torch_dtype(dtype)})"
 
 
 def _handle_tile_extract(a: list[str], kw: dict[str, Any]) -> str:
@@ -1218,7 +1229,13 @@ def _collect_cross_core_split_from_expr(expr: _ir.Expr, out: set[int]) -> None:
         return
 
 
-def _collect_cross_core_split_from_stmt(stmt: _ir.Stmt, out: set[int]) -> None:
+def _collect_cross_core_split_from_stmt(stmt: _ir.Stmt | _ir.ControlFlowBody, out: set[int]) -> None:
+    if isinstance(stmt, _ir.ControlFlowBody):
+        _collect_cross_core_split_from_stmt(stmt.stmts, out)
+        for value in stmt.yield_values:
+            _collect_cross_core_split_from_expr(value, out)
+        return
+
     if isinstance(stmt, _ir.SeqStmts):
         for s in stmt.stmts:
             _collect_cross_core_split_from_stmt(s, out)
@@ -1229,8 +1246,7 @@ def _collect_cross_core_split_from_stmt(stmt: _ir.Stmt, out: set[int]) -> None:
         _collect_cross_core_split_from_expr(expr, out)
         return
 
-    if isinstance(stmt, (_ir.ReturnStmt, _ir.YieldStmt)):
-        # ReturnStmt/YieldStmt carry a (possibly empty) list per the IR contract.
+    if isinstance(stmt, _ir.ReturnStmt):
         for v in stmt.value:
             _collect_cross_core_split_from_expr(v, out)
         return
@@ -1254,7 +1270,7 @@ def _collect_cross_core_split_from_stmt(stmt: _ir.Stmt, out: set[int]) -> None:
     if isinstance(stmt, _ir.IfStmt):
         _collect_cross_core_split_from_expr(stmt.condition, out)
         _collect_cross_core_split_from_stmt(stmt.then_body, out)
-        if stmt.else_body is not None:
+        if stmt.has_else():
             _collect_cross_core_split_from_stmt(stmt.else_body, out)
         return
 
@@ -1463,7 +1479,7 @@ def _register_ops() -> None:  # noqa: PLR0915
     m["tile.create"] = _handle_create
     m["tile.full"] = _handle_full
     m["tile.alloc"] = _handle_create
-    m["tile.move"] = _identity()
+    m["tile.move"] = _handle_tile_move
     m["tile.slice"] = _handle_slice
     m["tile.extract"] = _handle_tile_extract
     m["tile.extract_into"] = lambda a, _kw: (
@@ -1825,11 +1841,11 @@ class TorchCodegen(_ir.IRVisitor):
             self.visit_expr(expr)
         return self._expr_result
 
-    def _emit_body(self, stmt: _ir.Stmt) -> None:
+    def _emit_body(self, body: _ir.ControlFlowBody) -> None:
         """Emit an indented suite, including pass when its IR emits no statements."""
         self._indent += 1
         start = len(self._lines)
-        self.visit_stmt(stmt)
+        self.visit_control_flow_body(body)
         if len(self._lines) == start:
             self._emit("pass")
         self._indent -= 1
@@ -2202,11 +2218,12 @@ class TorchCodegen(_ir.IRVisitor):
     def visit_continue_stmt(self, op: _ir.ContinueStmt) -> None:
         self._emit("continue")
 
-    def visit_yield_stmt(self, op: _ir.YieldStmt) -> None:
-        if self._yield_targets and op.value:
+    def visit_control_flow_body(self, body: _ir.ControlFlowBody) -> None:
+        self.visit_stmt(body.stmts)
+        if self._yield_targets and body.yield_values:
             # Region yields assign simultaneously. Sequential writes corrupt swaps
             # when a later operand reads an earlier target (including scalar carries).
-            values = [self._visit_expr_str(value) for value in op.value]
+            values = [self._visit_expr_str(value) for value in body.yield_values]
             self._emit(f"{', '.join(self._yield_targets)} = {', '.join(values)}")
 
     def visit_for_stmt(self, op: _ir.ForStmt) -> None:
@@ -2250,7 +2267,7 @@ class TorchCodegen(_ir.IRVisitor):
         self._emit(f"if {cond}:")
         self._emit_body(op.then_body)
 
-        if op.else_body is not None:
+        if op.has_else():
             self._emit("else:")
             self._emit_body(op.else_body)
 

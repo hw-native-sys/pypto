@@ -203,5 +203,28 @@ class Program:
     assert "result" in error.message and "after its AUTO runtime scope has closed" in error.message
 
 
+@pytest.mark.parametrize("scope", ["scope", "manual_scope"])
+@pytest.mark.parametrize("allocate_inside", [False, True])
+def test_reassigned_tensor_write_preserves_target_lifetime(scope, allocate_inside):
+    outer_setup = "" if allocate_inside else "            scratch = pl.create_tensor([2], dtype=pl.INT32)\n"
+    inner_setup = (
+        "                scratch = pl.create_tensor([2], dtype=pl.INT32)\n" if allocate_inside else ""
+    )
+    diagnostics = verify(f"""@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        with pl.scope():
+{outer_setup}            with pl.{scope}():
+{inner_setup}                scratch = pl.write(scratch, [0], flag)
+            _ = pl.read(scratch, [0])
+""")
+    if allocate_inside and scope == "scope":
+        (error,) = diagnostics
+        assert "scratch" in error.message and "after its AUTO runtime scope has closed" in error.message
+    else:
+        assert diagnostics == []
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

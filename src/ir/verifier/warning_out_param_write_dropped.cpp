@@ -147,8 +147,8 @@ class DefinitionGraphBuilder : public IRVisitor {
     if (!op) return;
     IRVisitor::VisitStmt_(op);
     VarSet sources = CollectYieldedVars(op->then_body_);
-    if (op->else_body_.has_value()) {
-      VarSet else_vars = CollectYieldedVars(*op->else_body_);
+    if (op->HasElse()) {
+      VarSet else_vars = CollectYieldedVars(op->else_body_);
       sources.insert(else_vars.begin(), else_vars.end());
     }
     for (const auto& rv : op->return_vars_) {
@@ -157,7 +157,7 @@ class DefinitionGraphBuilder : public IRVisitor {
   }
 
  private:
-  /// Collects the Vars every YieldStmt in `body` yields, without descending
+  /// Collects the Vars the control-flow body yields, without descending
   /// into nested *loop* regions — those bind their own results, which the
   /// visitor already recorded on the way in.
   ///
@@ -166,33 +166,17 @@ class DefinitionGraphBuilder : public IRVisitor {
   /// taint and turn a correct write-through into a false warning. Attributing a
   /// branch's yields to the enclosing region instead only widens the taint,
   /// which can only suppress a warning.
-  class YieldVarCollector : public IRVisitor {
-   public:
-    VarSet vars;
-
-   protected:
-    void VisitExpr(const ExprPtr& /*expr*/) override {}
-
-    void VisitStmt_(const YieldStmtPtr& op) override {
-      if (!op) return;
-      for (const auto& value : op->value_) {
-        VarSet value_vars = CollectVars(value);
-        vars.insert(value_vars.begin(), value_vars.end());
-      }
+  static VarSet CollectYieldedVars(const ControlFlowBodyPtr& body) {
+    VarSet result;
+    for (const auto& value : body->yield_values_) {
+      auto vars = CollectVars(value);
+      result.insert(vars.begin(), vars.end());
     }
-
-    void VisitStmt_(const ForStmtPtr& /*op*/) override {}
-    void VisitStmt_(const WhileStmtPtr& /*op*/) override {}
-  };
-
-  static VarSet CollectYieldedVars(const StmtPtr& body) {
-    YieldVarCollector collector;
-    if (body) collector.VisitStmt(body);
-    return collector.vars;
+    return result;
   }
 
   void AddRegionCarry(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
-                      const StmtPtr& body) {
+                      const ControlFlowBodyPtr& body) {
     VarSet sources = CollectYieldedVars(body);
     for (const auto& iter_arg : iter_args) {
       if (!iter_arg) continue;

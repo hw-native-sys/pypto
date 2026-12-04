@@ -78,11 +78,11 @@ def test_continue_stmt_not_equal_to_other_stmt_types():
     continue_stmt = ir.ContinueStmt(span)
     x = ir.Var("x", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-    yield_stmt = ir.YieldStmt([x], span)
+    body = ir.ControlFlowBody([], [x], span, span)
     return_stmt = ir.ReturnStmt([x], span)
 
     assert not ir.structural_equal(continue_stmt, assign)
-    assert not ir.structural_equal(continue_stmt, yield_stmt)
+    assert not ir.structural_equal(continue_stmt, body)
     assert not ir.structural_equal(continue_stmt, return_stmt)
 
 
@@ -105,7 +105,7 @@ class TestContinueInForLoop:
         start = ir.ConstInt(0, dtype, span)
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
-        return ir.ForStmt(i, start, stop, step, [], body, [], span)
+        return ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([body], [], span), [], span)
 
     def test_for_loop_with_continue_body(self):
         """Test ForStmt whose body is a single ContinueStmt."""
@@ -113,7 +113,7 @@ class TestContinueInForLoop:
         continue_stmt = ir.ContinueStmt(span)
         for_stmt = self._make_for_with_body(continue_stmt)
 
-        assert isinstance(for_stmt.body, ir.ContinueStmt)
+        assert isinstance(for_stmt.body.stmts[0], ir.ContinueStmt)
 
     def test_for_loop_with_continue_in_seq(self):
         """Test ForStmt with continue inside a SeqStmts body."""
@@ -125,8 +125,8 @@ class TestContinueInForLoop:
         seq = ir.SeqStmts([assign, continue_stmt], span)
         for_stmt = self._make_for_with_body(seq)
 
-        assert isinstance(for_stmt.body, ir.SeqStmts)
-        assert len(for_stmt.body.stmts) == 2
+        assert isinstance(for_stmt.body.stmts, ir.SeqStmts)
+        assert len(for_stmt.body.stmts.stmts) == 2
         assert isinstance(for_stmt.body.stmts[0], ir.AssignStmt)
         assert isinstance(for_stmt.body.stmts[1], ir.ContinueStmt)
 
@@ -140,11 +140,14 @@ class TestContinueInForLoop:
         i = ir.Var("i", ir.ScalarType(dtype), span)
         cond = ir.Lt(i, ir.ConstInt(3, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        if_stmt = ir.IfStmt(cond, continue_stmt, None, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([continue_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
         for_stmt = self._make_for_with_body(if_stmt)
 
-        assert isinstance(for_stmt.body, ir.IfStmt)
-        assert isinstance(for_stmt.body.then_body, ir.ContinueStmt)
+        nested = for_stmt.body.stmts[0]
+        assert isinstance(nested, ir.IfStmt)
+        assert isinstance(nested.then_body.stmts[0], ir.ContinueStmt)
 
     def test_for_loop_with_continue_python_print(self):
         """Test python_print of a ForStmt containing a conditional continue."""
@@ -156,8 +159,10 @@ class TestContinueInForLoop:
         step = ir.ConstInt(1, dtype, span)
         cond = ir.Lt(i, ir.ConstInt(3, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        if_stmt = ir.IfStmt(cond, continue_stmt, None, [], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([continue_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
         code = for_stmt.as_python()
         assert "for" in code
@@ -176,8 +181,10 @@ class TestContinueInForLoop:
             step = ir.ConstInt(1, dtype, span)
             cond = ir.Lt(i, ir.ConstInt(3, dtype, span), dtype, span)
             cont = ir.ContinueStmt(span)
-            if_stmt = ir.IfStmt(cond, cont, None, [], span)
-            return ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+            if_stmt = ir.IfStmt(
+                cond, ir.ControlFlowBody([cont], [], span), ir.ControlFlowBody(span), [], span
+            )
+            return ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
         ir.assert_structural_equal(make_for_continue(), make_for_continue())
 
@@ -190,13 +197,15 @@ class TestContinueInForLoop:
         stop = ir.ConstInt(10, dtype, span)
         step = ir.ConstInt(1, dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], continue_stmt, [], span)
+        for_stmt = ir.ForStmt(
+            i, start, stop, step, [], ir.ControlFlowBody([continue_stmt], [], span), [], span
+        )
 
         data = ir.serialize(for_stmt)
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.ForStmt)
-        assert isinstance(restored.body, ir.ContinueStmt)
+        assert isinstance(restored.body.stmts[0], ir.ContinueStmt)
         ir.assert_structural_equal(for_stmt, restored)
 
     def test_for_loop_continue_vs_break_not_equal(self):
@@ -218,9 +227,9 @@ class TestContinueInWhileLoop:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        while_stmt = ir.WhileStmt(cond, [], continue_stmt, [], span)
+        while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody([continue_stmt], [], span), [], span)
 
-        assert isinstance(while_stmt.body, ir.ContinueStmt)
+        assert isinstance(while_stmt.body.stmts[0], ir.ContinueStmt)
 
     def test_while_loop_with_conditional_continue(self):
         """Test WhileStmt with conditional continue: while cond: if x < 3: continue."""
@@ -230,11 +239,14 @@ class TestContinueInWhileLoop:
         loop_cond = ir.Lt(x, ir.ConstInt(100, dtype, span), dtype, span)
         skip_cond = ir.Lt(x, ir.ConstInt(3, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        if_stmt = ir.IfStmt(skip_cond, continue_stmt, None, [], span)
-        while_stmt = ir.WhileStmt(loop_cond, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            skip_cond, ir.ControlFlowBody([continue_stmt], [], span), ir.ControlFlowBody(span), [], span
+        )
+        while_stmt = ir.WhileStmt(loop_cond, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
 
-        assert isinstance(while_stmt.body, ir.IfStmt)
-        assert isinstance(while_stmt.body.then_body, ir.ContinueStmt)
+        nested = while_stmt.body.stmts[0]
+        assert isinstance(nested, ir.IfStmt)
+        assert isinstance(nested.then_body.stmts[0], ir.ContinueStmt)
 
     def test_while_loop_with_continue_serialization(self):
         """Test serialization roundtrip of a WhileStmt containing a continue."""
@@ -243,13 +255,13 @@ class TestContinueInWhileLoop:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
-        while_stmt = ir.WhileStmt(cond, [], continue_stmt, [], span)
+        while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody([continue_stmt], [], span), [], span)
 
         data = ir.serialize(while_stmt)
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.WhileStmt)
-        assert isinstance(restored.body, ir.ContinueStmt)
+        assert isinstance(restored.body.stmts[0], ir.ContinueStmt)
         # WhileStmt condition has free vars; use auto-mapping after deserialization
         ir.assert_structural_equal(while_stmt, restored, enable_auto_mapping=True)
 
@@ -260,8 +272,8 @@ class TestContinueInWhileLoop:
         # Share Var instance so pointer-based hash is stable
         x = ir.Var("x", ir.ScalarType(dtype), span)
         cond = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
-        w1 = ir.WhileStmt(cond, [], ir.ContinueStmt(span), [], span)
-        w2 = ir.WhileStmt(cond, [], ir.ContinueStmt(span), [], span)
+        w1 = ir.WhileStmt(cond, [], ir.ControlFlowBody([ir.ContinueStmt(span)], [], span), [], span)
+        w2 = ir.WhileStmt(cond, [], ir.ControlFlowBody([ir.ContinueStmt(span)], [], span), [], span)
 
         assert ir.structural_hash(w1) == ir.structural_hash(w2)
 
@@ -277,10 +289,16 @@ class TestContinueInNestedStructures:
         cond = ir.Lt(x, ir.ConstInt(3, dtype, span), dtype, span)
         continue_stmt = ir.ContinueStmt(span)
         break_stmt = ir.BreakStmt(span)
-        if_stmt = ir.IfStmt(cond, continue_stmt, break_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond,
+            ir.ControlFlowBody([continue_stmt], [], span),
+            ir.ControlFlowBody([break_stmt], [], span),
+            [],
+            span,
+        )
 
-        assert isinstance(if_stmt.then_body, ir.ContinueStmt)
-        assert isinstance(if_stmt.else_body, ir.BreakStmt)
+        assert isinstance(if_stmt.then_body.stmts[0], ir.ContinueStmt)
+        assert isinstance(if_stmt.else_body.stmts[0], ir.BreakStmt)
 
         code = if_stmt.as_python()
         assert "continue" in code
@@ -327,7 +345,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            continue_stmt,
+            ir.ControlFlowBody([continue_stmt], [], span),
             [],
             span,
         )
@@ -337,13 +355,14 @@ class TestContinueInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for,
+            ir.ControlFlowBody([inner_for], [], span),
             [],
             span,
         )
 
-        assert isinstance(outer_for.body, ir.ForStmt)
-        assert isinstance(outer_for.body.body, ir.ContinueStmt)
+        nested = outer_for.body.stmts[0]
+        assert isinstance(nested, ir.ForStmt)
+        assert isinstance(nested.body.stmts[0], ir.ContinueStmt)
 
         # Structural equality
         inner_for2 = ir.ForStmt(
@@ -352,7 +371,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            ir.ContinueStmt(span),
+            ir.ControlFlowBody([ir.ContinueStmt(span)], [], span),
             [],
             span,
         )
@@ -362,7 +381,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for2,
+            ir.ControlFlowBody([inner_for2], [], span),
             [],
             span,
         )
@@ -381,7 +400,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(5, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            ir.ContinueStmt(span),
+            ir.ControlFlowBody([ir.ContinueStmt(span)], [], span),
             [],
             span,
         )
@@ -391,7 +410,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(10, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            inner_for,
+            ir.ControlFlowBody([inner_for], [], span),
             [],
             span,
         )
@@ -400,8 +419,9 @@ class TestContinueInNestedStructures:
         restored = ir.deserialize(data)
 
         assert isinstance(restored, ir.ForStmt)
-        assert isinstance(restored.body, ir.ForStmt)
-        assert isinstance(restored.body.body, ir.ContinueStmt)
+        nested = restored.body.stmts[0]
+        assert isinstance(nested, ir.ForStmt)
+        assert isinstance(nested.body.stmts[0], ir.ContinueStmt)
         ir.assert_structural_equal(outer_for, restored)
 
     def test_conditional_continue_in_for_python_print(self):
@@ -419,7 +439,9 @@ class TestContinueInNestedStructures:
         x = ir.Var("x", ir.ScalarType(dtype), span)
 
         cond = ir.Lt(i, ir.ConstInt(10, dtype, span), dtype, span)
-        if_continue = ir.IfStmt(cond, ir.ContinueStmt(span), None, [], span)
+        if_continue = ir.IfStmt(
+            cond, ir.ControlFlowBody([ir.ContinueStmt(span)], [], span), ir.ControlFlowBody(span), [], span
+        )
         assign = ir.AssignStmt(x, ir.Mul(i, ir.ConstInt(2, dtype, span), dtype, span), span)
         body = ir.SeqStmts([if_continue, assign], span)
 
@@ -429,7 +451,7 @@ class TestContinueInNestedStructures:
             ir.ConstInt(100, dtype, span),
             ir.ConstInt(1, dtype, span),
             [],
-            body,
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
         )

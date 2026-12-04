@@ -26,12 +26,12 @@ class TestWhileStmt:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         condition = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-        while_stmt = ir.WhileStmt(condition, [], assign, [], span)
+        while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert while_stmt is not None
         assert while_stmt.span.filename == "test.py"
         assert isinstance(while_stmt.condition, ir.Lt)
-        assert isinstance(while_stmt.body, ir.AssignStmt)
+        assert isinstance(while_stmt.body.stmts.stmts[0], ir.AssignStmt)
 
     def test_while_stmt_has_attributes(self):
         """Test that WhileStmt has condition, iter_args, body, and return_vars attributes."""
@@ -42,12 +42,12 @@ class TestWhileStmt:
         assign1 = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
         assign2 = ir.AssignStmt(x, ir.Add(x, ir.ConstInt(1, dtype, span), dtype, span), span)
         body_seq = ir.SeqStmts([assign1, assign2], span)
-        while_stmt = ir.WhileStmt(condition, [], body_seq, [], span)
+        while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody(body_seq, [], span), [], span)
 
         assert while_stmt.condition is not None
         assert isinstance(while_stmt.condition, ir.Lt)
-        assert isinstance(while_stmt.body, ir.SeqStmts)
-        assert len(while_stmt.body.stmts) == 2
+        assert isinstance(while_stmt.body.stmts, ir.SeqStmts)
+        assert len(while_stmt.body.stmts.stmts) == 2
         assert len(while_stmt.iter_args) == 0
         assert len(while_stmt.return_vars) == 0
 
@@ -65,18 +65,18 @@ class TestWhileStmt:
 
         # Body updates iter_arg
         x_next = ir.Add(x_iter, ir.ConstInt(1, dtype, span), dtype, span)
-        yield_stmt = ir.YieldStmt([x_next], span)
+        body = ir.ControlFlowBody([], [x_next], span, span)
 
         # Return var captures final value
         x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-        while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+        while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 
         assert len(while_stmt.iter_args) == 1
         assert len(while_stmt.return_vars) == 1
         assert cast(ir.IterArg, while_stmt.iter_args[0]).name_hint == "x"
         assert cast(ir.Var, while_stmt.return_vars[0]).name_hint == "x_final"
-        assert isinstance(while_stmt.body, ir.YieldStmt)
+        assert while_stmt.body.yield_values == [x_next]
 
     def test_while_stmt_is_stmt(self):
         """Test that WhileStmt is an instance of Stmt."""
@@ -85,7 +85,7 @@ class TestWhileStmt:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         condition = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-        while_stmt = ir.WhileStmt(condition, [], assign, [], span)
+        while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         assert isinstance(while_stmt, ir.Stmt)
         assert isinstance(while_stmt, ir.IRNode)
@@ -98,7 +98,7 @@ class TestWhileStmt:
         condition = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         new_condition = ir.Lt(x, ir.ConstInt(20, dtype, span), dtype, span)
         assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-        while_stmt = ir.WhileStmt(condition, [], assign, [], span)
+        while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         # Attempting to modify should raise AttributeError
         with pytest.raises(AttributeError):
@@ -114,15 +114,15 @@ class TestWhileStmt:
         condition = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         assign = ir.AssignStmt(x, ir.Add(x, ir.ConstInt(1, dtype, span), dtype, span), span)
 
-        while_stmt1 = ir.WhileStmt(condition, [], assign, [], span)
-        while_stmt2 = ir.WhileStmt(condition, [], assign, [], span)
+        while_stmt1 = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
+        while_stmt2 = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         # Structural equality
         assert ir.structural_equal(while_stmt1, while_stmt2)
 
         # Different condition
         condition2 = ir.Lt(x, ir.ConstInt(20, dtype, span), dtype, span)
-        while_stmt3 = ir.WhileStmt(condition2, [], assign, [], span)
+        while_stmt3 = ir.WhileStmt(condition2, [], ir.ControlFlowBody([assign], [], span), [], span)
         assert not ir.structural_equal(while_stmt1, while_stmt3)
 
     def test_while_stmt_structural_hash(self):
@@ -133,15 +133,15 @@ class TestWhileStmt:
         condition = ir.Lt(x, ir.ConstInt(10, dtype, span), dtype, span)
         assign = ir.AssignStmt(x, ir.Add(x, ir.ConstInt(1, dtype, span), dtype, span), span)
 
-        while_stmt1 = ir.WhileStmt(condition, [], assign, [], span)
-        while_stmt2 = ir.WhileStmt(condition, [], assign, [], span)
+        while_stmt1 = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
+        while_stmt2 = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
 
         # Structurally equal nodes should have same hash
         assert ir.structural_hash(while_stmt1) == ir.structural_hash(while_stmt2)
 
         # Different condition should have different hash
         condition2 = ir.Lt(x, ir.ConstInt(20, dtype, span), dtype, span)
-        while_stmt3 = ir.WhileStmt(condition2, [], assign, [], span)
+        while_stmt3 = ir.WhileStmt(condition2, [], ir.ControlFlowBody([assign], [], span), [], span)
         assert ir.structural_hash(while_stmt1) != ir.structural_hash(while_stmt3)
 
 

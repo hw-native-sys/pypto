@@ -96,7 +96,7 @@ def test_inline_while_carries_counter_and_store_result(tmp_path, ascend_backend)
     store_name = ir.get_op("tile.store").name
     first, second = [
         stmt
-        for stmt in loop.body.stmts
+        for stmt in loop.body.stmts.stmts
         if isinstance(stmt, ir.AssignStmt)
         and isinstance(stmt.value, ir.Call)
         and stmt.value.op.name == store_name
@@ -104,10 +104,10 @@ def test_inline_while_carries_counter_and_store_result(tmp_path, ascend_backend)
     assert isinstance(first.value, ir.Call) and isinstance(second.value, ir.Call)
     assert first.value.args[-1].same_as(cache_arg)
     assert second.value.args[-1].same_as(first.var)
-    advance, outputs = loop.body.stmts[-2:]
+    advance = loop.body.stmts.stmts[-1]
     assert advance.value.left.same_as(row_arg)
     assert advance.value.right.value == 1
-    carried = dict(zip((arg.unique_id for arg in loop.iter_args), outputs.value, strict=True))
+    carried = dict(zip((arg.unique_id for arg in loop.iter_args), loop.body.yield_values, strict=True))
     assert carried[row_arg.unique_id].same_as(advance.var)
     assert carried[cache_arg.unique_id].same_as(second.var)
     compiled = example.compile(

@@ -71,6 +71,18 @@ inline constexpr size_t kAllocTensorsArgs = 16;
   return false;
 }
 
+/// True when a `tensor.create` call's shape references any variable in @p vars.
+[[nodiscard]] inline bool CreateShapeRefsAnyOf(const CallPtr& call,
+                                               const std::unordered_set<const Var*>& vars) {
+  if (!call || vars.empty()) return false;
+  const auto tensor = AsTensorTypeLike(call->GetType());
+  if (!tensor) return false;
+  for (const auto& extent : tensor->shape_) {
+    if (ExprRefsAnyOf(extent, vars)) return true;
+  }
+  return false;
+}
+
 /// The `core_num` a launch effectively carries.
 ///
 /// `pl.spmd_submit` puts it on the dispatch call; a scope-based `pl.spmd` or
@@ -121,10 +133,19 @@ class GMPipeConsumerIndex {
       INTERNAL_CHECK_SPAN(concrete_use.has_value() && !use->second.ambiguous, graph_call->span_)
           << "Graph GM pipe parameter '" << graph->params_[i]->name_hint_
           << "' must have one concrete launch consumer (or identical repeated launches)";
-      const auto& candidate = *concrete_use;
+      GMPipeCreateUse candidate = *concrete_use;
+      if (candidate.core_num) {
+        std::unordered_map<const Var*, ExprPtr> arg_map;
+        for (size_t k = 0; k < supplied; ++k) {
+          arg_map.emplace(graph->params_[k].get(), graph_call->args_[k]);
+        }
+        if (!arg_map.empty()) {
+          candidate.core_num = transform_utils::Substitute(candidate.core_num, arg_map);
+        }
+      }
       INTERNAL_CHECK_SPAN(!result || SameUse(*result, candidate), graph_call->span_)
           << "One GM pipe allocation cannot bind incompatible Graph launch consumers";
-      result = candidate;
+      result = std::move(candidate);
     }
     INTERNAL_CHECK_SPAN(result.has_value(), graph_call->span_)
         << "Graph call does not supply the injected GM pipe buffer as a tensor parameter";
@@ -209,15 +230,18 @@ class GMPipeConsumerIndex {
           callee->func_type_ == FunctionType::Group || callee->func_type_ == FunctionType::Spmd ||
           callee->func_type_ == FunctionType::AIC || callee->func_type_ == FunctionType::AIV;
       auto core = EffectiveCoreNum(call, callee);
-      // Reconstruct the query at the caller's allocation site. A Graph-local
-      // alias cannot escape its function even though its value is run-stable.
+      // Expand local bindings before leaving the Graph. Resolve then substitutes
+      // caller arguments for the scalar and tensor inputs of the width expression.
       auto width = resource_counts_.Resolve(core, graph_, callee);
+      auto resolved_core = width ? width : resource_counts_.ResolveGraphWidth(core, graph_);
+      const bool width_ok =
+          !core || (width ? graph_replay::IsSafePositiveLaunchWidth(width) : resolved_core != nullptr);
       auto& consumer = found->second;
-      if (!concrete || (core && !graph_replay::IsSafePositiveLaunchWidth(width))) {
+      if (!concrete || !width_ok) {
         consumer.ambiguous = true;
         return;
       }
-      GMPipeCreateUse use{callee, width};
+      GMPipeCreateUse use{callee, resolved_core};
       if (consumer.use && !SameUse(*consumer.use, use)) consumer.ambiguous = true;
       if (!consumer.use) consumer.use = std::move(use);
     }

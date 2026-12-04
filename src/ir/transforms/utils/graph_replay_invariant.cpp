@@ -18,6 +18,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -43,6 +44,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
@@ -110,6 +112,34 @@ namespace {
 constexpr size_t kMaxExpandedWidthNodes = 4096;
 constexpr size_t kOversizedWidth = kMaxExpandedWidthNodes + 1;
 
+template <typename Visitor>
+void VisitBoundaryDimensionBindings(const FunctionPtr& func, Visitor visitor) {
+  // Match GenerateDynamicDimDefs: a scalar or local declaration occupies its
+  // emitted name before tensor parameter extents are considered in order.
+  std::unordered_set<std::string> occupied;
+  for (const auto& param : func->params_) {
+    if (!AsTensorTypeLike(param->GetType())) {
+      occupied.insert(auto_name::GetCompatibleBaseName(param->name_hint_));
+    }
+  }
+  var_collectors::VarDefUseCollector definitions;
+  if (func->body_) definitions.VisitStmt(func->body_);
+  for (const auto* var : definitions.var_defs) {
+    occupied.insert(auto_name::GetCompatibleBaseName(var->name_hint_));
+  }
+  for (const auto& param : func->params_) {
+    const auto tensor = AsTensorTypeLike(param->GetType());
+    if (!tensor) continue;
+    for (size_t axis = 0; axis < tensor->shape_.size(); ++axis) {
+      const auto symbol = As<Var>(tensor->shape_[axis]);
+      if (!symbol) continue;
+      const auto name = auto_name::GetCompatibleBaseName(symbol->name_hint_);
+      // Even an unselected descriptor claims the first binding of this name.
+      if (occupied.insert(name).second) visitor(param, symbol, axis);
+    }
+  }
+}
+
 template <typename Evaluate>
 std::optional<WidthRange> RangeFromCorners(WidthRange a, WidthRange b, Evaluate evaluate) {
   WidthRange result{std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
@@ -162,9 +192,11 @@ std::optional<WidthRange> GetBinaryWidthRange(ObjectKind kind, WidthRange a, Wid
   }
 }
 
-}  // namespace
+using WidthRangeCache = std::unordered_map<const Expr*, std::optional<WidthRange>>;
 
-std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+std::optional<WidthRange> GetCachedWidthRange(const ExprPtr& expr, WidthRangeCache& ranges);
+
+std::optional<WidthRange> ComputeWidthRange(const ExprPtr& expr, WidthRangeCache& ranges) {
   if (!expr) return std::nullopt;
   const auto scalar = As<ScalarType>(expr->GetType());
   if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return std::nullopt;
@@ -180,8 +212,8 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     }
     range = WidthRange{1, max, core};
   } else if (auto binary = As<BinaryExpr>(expr)) {
-    auto left = GetSafeWidthRange(binary->left_);
-    auto right = GetSafeWidthRange(binary->right_);
+    auto left = GetCachedWidthRange(binary->left_, ranges);
+    auto right = GetCachedWidthRange(binary->right_, ranges);
     if (!left || !right) return std::nullopt;
     // Host codegen emits std::min<T>/std::max<T>, converting both operands to T
     // before comparing. A conversion that changes either operand invalidates the proof.
@@ -193,9 +225,9 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
     }
     range = GetBinaryWidthRange(expr->GetKind(), *left, *right);
   } else if (auto cast = As<Cast>(expr)) {
-    range = GetSafeWidthRange(cast->operand_);
+    range = GetCachedWidthRange(cast->operand_, ranges);
   } else if (auto neg = As<Neg>(expr)) {
-    auto operand = GetSafeWidthRange(neg->operand_);
+    auto operand = GetCachedWidthRange(neg->operand_, ranges);
     if (operand && operand->min != std::numeric_limits<int64_t>::min()) {
       range = WidthRange{-operand->max, -operand->min};
     }
@@ -207,14 +239,90 @@ std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
   return range;
 }
 
+std::optional<WidthRange> GetCachedWidthRange(const ExprPtr& expr, WidthRangeCache& ranges) {
+  if (auto it = ranges.find(expr.get()); it != ranges.end()) {
+    return it->second;
+  }
+  auto range = ComputeWidthRange(expr, ranges);
+  ranges.emplace(expr.get(), range);
+  return range;
+}
+
+}  // namespace
+
+std::optional<WidthRange> GetSafeWidthRange(const ExprPtr& expr) {
+  WidthRangeCache ranges;
+  return GetCachedWidthRange(expr, ranges);
+}
+
 bool IsSafePositiveLaunchWidth(const ExprPtr& width) {
   auto range = GetSafeWidthRange(width);
   return range && range->min > 0 && range->max <= std::numeric_limits<int32_t>::max();
 }
 
+std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPtr& graph_func) {
+  std::unordered_set<const Var*> result;
+  if (!graph_func) return result;
+  for (const auto& param : graph_func->params_) {
+    if (!param) continue;
+    const auto scalar = As<ScalarType>(param->GetType());
+    if (!scalar || IsTaskIdScalar(param->GetType())) continue;
+    const auto dtype = scalar->dtype_;
+    if (dtype == DataType::BOOL || dtype.IsInt() || dtype == DataType::INDEX || dtype == DataType::FP32) {
+      result.insert(param.get());
+    }
+  }
+  return result;
+}
+
+bool IsRenderableGraphCoreNum(const ExprPtr& expr,
+                              const std::function<bool(const ExprPtr&)>& is_positive_divisor) {
+  WidthRangeCache ranges;
+  const auto check = [&](const auto& recurse, const ExprPtr& node) -> bool {
+    if (!node) return false;
+    const auto scalar = As<ScalarType>(node->GetType());
+    if (!scalar || !(scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX)) return false;
+    if (As<ConstInt>(node) || AsVarLike(node)) return true;
+    if (auto call = As<Call>(node)) {
+      if (IsResourceCountQuery(call)) return true;
+      return IsOp(call, "tensor.dim") && call->args_.size() == 2 && AsVarLike(call->args_[0]) != nullptr &&
+             As<ConstInt>(call->args_[1]) != nullptr;
+    }
+    // Keep this set aligned with the integer expressions emitted by CodegenBase.
+    switch (node->GetKind()) {
+      case ObjectKind::Add:
+      case ObjectKind::Sub:
+      case ObjectKind::Mul:
+      case ObjectKind::Min:
+      case ObjectKind::Max: {
+        auto binary = As<BinaryExpr>(node);
+        return recurse(recurse, binary->left_) && recurse(recurse, binary->right_);
+      }
+      case ObjectKind::FloorDiv:
+      case ObjectKind::FloorMod: {
+        // A positive divisor rules out division by zero and INT_MIN / -1.
+        // Both operands must also be safe to evaluate, even if their result is known positive.
+        auto binary = As<BinaryExpr>(node);
+        const auto divisor = As<ConstInt>(binary->right_);
+        if ((divisor && divisor->value_ > 0) ||
+            (is_positive_divisor && is_positive_divisor(binary->right_))) {
+          return recurse(recurse, binary->left_) && recurse(recurse, binary->right_);
+        }
+        return GetCachedWidthRange(node, ranges).has_value();
+      }
+      case ObjectKind::Neg:
+      case ObjectKind::Cast:
+        return recurse(recurse, As<UnaryExpr>(node)->operand_);
+      default:
+        return false;
+    }
+  };
+  return check(check, expr);
+}
+
 bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
-                                                 std::unordered_map<const Var*, ExprPtr>& used,
-                                                 size_t& nodes) {
+                                                 std::unordered_map<const Var*, ExprPtr>& used, size_t& nodes,
+                                                 bool allow_boundary_inputs) {
   if (auto var = AsVarLike(expr)) {
     auto it = bindings.find(var.get());
     if (it == bindings.end()) return false;
@@ -224,26 +332,34 @@ bool ResourceCountResolver::CollectWidthOperands(const ExprPtr& expr, const Widt
   }
   nodes = std::min(kOversizedWidth, nodes + 1);
   if (As<ConstInt>(expr) || IsResourceCountQuery(As<Call>(expr))) return true;
+  if (auto call = As<Call>(expr); allow_boundary_inputs && call && IsOp(call, "tensor.dim")) {
+    if (call->args_.size() != 2 || !As<ConstInt>(call->args_[1]) || !AsVarLike(call->args_[0]) ||
+        !AsTensorTypeLike(call->args_[0]->GetType())) {
+      return false;
+    }
+    return CollectWidthOperands(call->args_[0], bindings, used, nodes, allow_boundary_inputs);
+  }
   // Only arithmetic that Host orchestration can emit may be frozen.
   auto type = As<ScalarType>(expr->GetType());
   if (!type || !(type->dtype_.IsInt() || type->dtype_ == DataType::INDEX)) return false;
   if (As<Add>(expr) || As<Sub>(expr) || As<Mul>(expr) || As<FloorDiv>(expr) || As<FloorMod>(expr) ||
       As<Min>(expr) || As<Max>(expr)) {
     auto binary = As<BinaryExpr>(expr);
-    return CollectWidthOperands(binary->left_, bindings, used, nodes) &&
-           CollectWidthOperands(binary->right_, bindings, used, nodes);
+    return CollectWidthOperands(binary->left_, bindings, used, nodes, allow_boundary_inputs) &&
+           CollectWidthOperands(binary->right_, bindings, used, nodes, allow_boundary_inputs);
   }
   if (As<Cast>(expr) || As<Neg>(expr)) {
-    return CollectWidthOperands(As<UnaryExpr>(expr)->operand_, bindings, used, nodes);
+    return CollectWidthOperands(As<UnaryExpr>(expr)->operand_, bindings, used, nodes, allow_boundary_inputs);
   }
   return false;
 }
 
 ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const ExprPtr& expr,
-                                                                       const WidthBindings& bindings) {
+                                                                       const WidthBindings& bindings,
+                                                                       bool allow_boundary_inputs) {
   std::unordered_map<const Var*, ExprPtr> used;
   size_t nodes = 0;
-  if (!CollectWidthOperands(expr, bindings, used, nodes)) return {};
+  if (!CollectWidthOperands(expr, bindings, used, nodes, allow_boundary_inputs)) return {};
   if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
   return {used.empty() ? expr : transform_utils::Substitute(expr, used), nodes};
 }
@@ -257,29 +373,57 @@ ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& c
   return width.expr;
 }
 
+ExprPtr ResourceCountResolver::ResolveGraphWidth(const ExprPtr& expr, const FunctionPtr& graph) const {
+  auto width = ResolveIn(expr, graph, /*allow_boundary_inputs=*/true);
+  return IsRenderableGraphCoreNum(width.expr) ? width.expr : nullptr;
+}
+
 ResourceCountResolver::WidthBinding ResourceCountResolver::ResolveIn(const ExprPtr& expr,
-                                                                     const FunctionPtr& func) const {
+                                                                     const FunctionPtr& func,
+                                                                     bool allow_boundary_inputs) const {
   if (!expr) return {};
   if (IsResourceCountQuery(As<Call>(expr)) || As<ConstInt>(expr)) return {expr, 1};
   if (!func || !func->body_) return {};
-  auto found = widths_.find(func.get());
-  if (found == widths_.end()) {
+  auto& cache = allow_boundary_inputs ? graph_widths_ : widths_;
+  auto found = cache.find(func.get());
+  if (found == cache.end()) {
     class Collector : public IRVisitor {
      public:
+      explicit Collector(bool allow_boundary_inputs) : allow_boundary_inputs_(allow_boundary_inputs) {}
+
       WidthBindings widths;
 
      protected:
       void VisitStmt_(const AssignStmtPtr& op) override {
-        if (auto closed = ExpandWidth(op->value_, widths); closed.expanded_nodes != 0) {
+        if (auto closed = ExpandWidth(op->value_, widths, allow_boundary_inputs_);
+            closed.expanded_nodes != 0) {
           widths.emplace(op->var_.get(), std::move(closed));
         }
         IRVisitor::VisitStmt_(op);
       }
-    } collector;
+
+     private:
+      bool allow_boundary_inputs_;
+    } collector(allow_boundary_inputs);
+    if (allow_boundary_inputs) {
+      auto keyable = CollectConfigKeyableScalarParams(func);
+      for (const auto& param : func->params_) {
+        if (keyable.count(param.get()) != 0 || AsTensorTypeLike(param->GetType())) {
+          collector.widths.emplace(param.get(), WidthBinding{param, 1});
+        }
+      }
+      auto dim_op = OpRegistry::GetInstance().GetOp("tensor.dim");
+      VisitBoundaryDimensionBindings(func, [&](const VarPtr& tensor, const VarPtr& symbol, size_t axis) {
+        auto index = std::make_shared<ConstInt>(static_cast<int64_t>(axis), DataType::INDEX, symbol->span_);
+        auto dim = std::make_shared<Call>(dim_op, std::vector<ExprPtr>{tensor, index}, symbol->GetType(),
+                                          symbol->span_);
+        collector.widths.emplace(symbol.get(), WidthBinding{dim, 3});
+      });
+    }
     collector.VisitStmt(func->body_);
-    found = widths_.emplace(func.get(), std::move(collector.widths)).first;
+    found = cache.emplace(func.get(), std::move(collector.widths)).first;
   }
-  return ExpandWidth(expr, found->second);
+  return ExpandWidth(expr, found->second, allow_boundary_inputs);
 }
 
 ReplayInvariantSet::ReplayInvariantSet(const FunctionPtr& graph_func,
@@ -298,38 +442,24 @@ ReplayInvariantSet::ReplayInvariantSet(const FunctionPtr& graph_func,
 
 void ReplayInvariantSet::SeedBoundaryDimensionSymbols(const FunctionPtr& func) {
   if (!func) return;
-  // Match GenerateDynamicDimDefs: a scalar or local declaration occupies its
-  // emitted name before tensor parameter extents are considered in order.
-  std::unordered_set<std::string> occupied;
-  for (const auto& param : func->params_) {
-    if (!AsTensorTypeLike(param->GetType())) {
-      occupied.insert(auto_name::GetCompatibleBaseName(param->name_hint_));
-    }
-  }
-  var_collectors::VarDefUseCollector definitions;
-  if (func->body_) definitions.VisitStmt(func->body_);
-  for (const auto* var : definitions.var_defs) {
-    occupied.insert(auto_name::GetCompatibleBaseName(var->name_hint_));
-  }
-  for (const auto& param : func->params_) {
-    const auto tensor = AsTensorTypeLike(param->GetType());
-    if (!tensor) continue;
-    for (const auto& extent : tensor->shape_) {
-      const auto symbol = As<Var>(extent);
-      if (!symbol) continue;
-      const auto name = auto_name::GetCompatibleBaseName(symbol->name_hint_);
-      // Even an unselected descriptor claims the first binding of this name.
-      // Only the exact Var from a selected descriptor can acquire the proof.
-      if (!occupied.insert(name).second) continue;
-      auto root = boundary_tensors_.find(param.get());
-      if (root != boundary_tensors_.end()) invariant_.try_emplace(symbol.get(), root->second);
-    }
-  }
+  VisitBoundaryDimensionBindings(func, [this](const VarPtr& tensor, const VarPtr& symbol, size_t) {
+    auto root = boundary_tensors_.find(tensor.get());
+    if (root != boundary_tensors_.end()) invariant_.try_emplace(symbol.get(), root->second);
+  });
 }
 
-void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
+void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
+                                          std::unordered_map<const Var*, CallPtr>& tuple_results,
+                                          ReturnMaps& return_maps) {
   auto var = AsVarLike(op->var_);
-  if (!var || !AsTensorTypeLike(var->GetType())) return;
+  if (!var) return;
+  if (program && As<TupleType>(op->value_->GetType()) != nullptr) {
+    if (auto call_like = transform_utils::AsCallOrSubmitView(op->value_)) {
+      tuple_results[var.get()] = call_like;
+      return;
+    }
+  }
+  if (!AsTensorTypeLike(var->GetType())) return;
   auto aliased = AsVarLike(op->value_);
   if (aliased) {
     auto it = fixed_local_axes_.find(aliased.get());
@@ -387,6 +517,52 @@ void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
     }
   }
 
+  // An in-place kernel writeback rebinds the same boundary tensor to a fresh
+  // SSA name with identical shape; inherit its boundary dim proof.
+  if (program) {
+    auto inherit_from_call = [&](const CallPtr& wb_call, size_t return_pos) -> bool {
+      auto gv = As<GlobalVar>(wb_call->op_);
+      if (!gv) return false;
+      auto callee = program->GetFunction(gv->name_);
+      if (!callee) return false;
+      auto [it, inserted] = return_maps.try_emplace(callee.get());
+      if (inserted) it->second = return_lineage::ExplicitReturnedParamIndices(callee);
+      const auto& ret_map = it->second;
+      if (return_pos >= ret_map.size() || !ret_map[return_pos].has_value()) return false;
+      auto source = AsVarLike(transform_utils::CallerSuppliedArg(wb_call, callee, *ret_map[return_pos]));
+      if (!source) return false;
+      const auto source_type = AsTensorTypeLike(source->GetType());
+      const auto target_type = AsTensorTypeLike(var->GetType());
+      if (!source_type || !target_type || source_type->shape_.size() != target_type->shape_.size() ||
+          !std::equal(source_type->shape_.begin(), source_type->shape_.end(), target_type->shape_.begin(),
+                      [](const auto& lhs, const auto& rhs) {
+                        return structural_equal(lhs, rhs, /*enable_auto_mapping=*/false);
+                      })) {
+        return false;
+      }
+      bool inherited = false;
+      if (auto root = boundary_tensors_.find(source.get()); root != boundary_tensors_.end()) {
+        boundary_tensors_.try_emplace(var.get(), root->second);
+        inherited = true;
+      }
+      if (auto axes_it = fixed_local_axes_.find(source.get()); axes_it != fixed_local_axes_.end()) {
+        fixed_local_axes_.try_emplace(var.get(), axes_it->second);
+        inherited = true;
+      }
+      return inherited;
+    };
+    if (auto call_like = transform_utils::AsCallOrSubmitView(op->value_)) {
+      if (inherit_from_call(call_like, 0)) return;
+    } else if (auto element = As<TupleGetItemExpr>(op->value_)) {
+      auto tuple_var = AsVarLike(element->tuple_);
+      auto it = tuple_var ? tuple_results.find(tuple_var.get()) : tuple_results.end();
+      if (it != tuple_results.end() && element->index_ >= 0 &&
+          inherit_from_call(it->second, static_cast<size_t>(element->index_))) {
+        return;
+      }
+    }
+  }
+
   // A metadata-only view does not read tensor contents. Its dimensions can be
   // recorded only after its boundary source, every shape/offset operand and
   // every resulting extent are proved invariant in SSA definition order.
@@ -407,13 +583,14 @@ void ReplayInvariantSet::TrackTensorAlias(const AssignStmtPtr& op) {
   if (proof) boundary_tensors_.try_emplace(var.get(), std::move(*proof));
 }
 
-void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip_indices) {
+void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip_indices,
+                                 const ProgramPtr& program) {
   if (!body) return;
 
   class Collector : public IRVisitor {
    public:
-    Collector(ReplayInvariantSet* owner, bool include_indices)
-        : owner_(owner), include_indices_(include_indices) {}
+    Collector(ReplayInvariantSet* owner, bool include_indices, const ProgramPtr& program)
+        : owner_(owner), include_indices_(include_indices), program_(program) {}
 
    protected:
     void VisitStmt_(const ForStmtPtr& op) override {
@@ -430,26 +607,69 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
       // A fixed metadata decision and fixed incoming scalar values select the
       // same value on replay. Runtime scalars and tensor contents stay excluded.
       auto condition = owner_->ProveExpr(op->condition_);
-      if (!condition || !op->else_body_.has_value()) return;
-      auto then_yield = transform_utils::GetLastYieldStmt(op->then_body_);
-      auto else_yield = transform_utils::GetLastYieldStmt(*op->else_body_);
-      if (!then_yield || !else_yield || then_yield->value_.size() != op->return_vars_.size() ||
-          else_yield->value_.size() != op->return_vars_.size()) {
+      if (!condition || !op->HasElse()) return;
+      auto then_yield = op->then_body_;
+      auto else_yield = op->else_body_;
+      if (!then_yield || !else_yield || then_yield->yield_values_.size() != op->return_vars_.size() ||
+          else_yield->yield_values_.size() != op->return_vars_.size()) {
         return;
       }
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
         auto var = AsVarLike(op->return_vars_[i]);
-        if (!var || !As<ScalarType>(var->GetType()) || IsTaskIdScalar(var->GetType())) continue;
-        auto proof = condition;
-        MergeProof(proof, owner_->ProveExpr(then_yield->value_[i]));
-        MergeProof(proof, owner_->ProveExpr(else_yield->value_[i]));
-        if (proof) owner_->invariant_.try_emplace(var.get(), std::move(*proof));
+        if (!var) continue;
+        if (As<ScalarType>(var->GetType()) && !IsTaskIdScalar(var->GetType())) {
+          auto proof = condition;
+          MergeProof(proof, owner_->ProveExpr(then_yield->yield_values_[i]));
+          MergeProof(proof, owner_->ProveExpr(else_yield->yield_values_[i]));
+          if (proof) owner_->invariant_.try_emplace(var.get(), std::move(*proof));
+          continue;
+        }
+        const auto target_type = AsTensorTypeLike(var->GetType());
+        if (!target_type) continue;
+        auto then_var = AsVarLike(then_yield->yield_values_[i]);
+        auto else_var = AsVarLike(else_yield->yield_values_[i]);
+        if (!then_var || !else_var) continue;
+        const auto then_type = AsTensorTypeLike(then_var->GetType());
+        const auto else_type = AsTensorTypeLike(else_var->GetType());
+        if (!then_type || !else_type || then_type->shape_.size() != target_type->shape_.size() ||
+            else_type->shape_.size() != target_type->shape_.size()) {
+          continue;
+        }
+        auto shapes_match = [&](const auto& branch_type) {
+          return std::equal(branch_type->shape_.begin(), branch_type->shape_.end(),
+                            target_type->shape_.begin(), [](const auto& lhs, const auto& rhs) {
+                              return structural_equal(lhs, rhs, /*enable_auto_mapping=*/false);
+                            });
+        };
+        if (!shapes_match(then_type) || !shapes_match(else_type)) continue;
+        auto then_bt = owner_->boundary_tensors_.find(then_var.get());
+        auto else_bt = owner_->boundary_tensors_.find(else_var.get());
+        if (then_bt != owner_->boundary_tensors_.end() && else_bt != owner_->boundary_tensors_.end()) {
+          Proof proof = condition;
+          MergeProof(proof, Proof{then_bt->second});
+          MergeProof(proof, Proof{else_bt->second});
+          if (proof) owner_->boundary_tensors_.try_emplace(var.get(), std::move(*proof));
+        }
+        auto then_la = owner_->fixed_local_axes_.find(then_var.get());
+        auto else_la = owner_->fixed_local_axes_.find(else_var.get());
+        if (then_la != owner_->fixed_local_axes_.end() && else_la != owner_->fixed_local_axes_.end() &&
+            then_la->second.size() == target_type->shape_.size() &&
+            else_la->second.size() == target_type->shape_.size()) {
+          std::vector<Proof> axes(target_type->shape_.size());
+          for (size_t a = 0; a < axes.size(); ++a) {
+            Proof proof = condition;
+            MergeProof(proof, then_la->second[a]);
+            MergeProof(proof, else_la->second[a]);
+            axes[a] = std::move(proof);
+          }
+          owner_->fixed_local_axes_[var.get()] = std::move(axes);
+        }
       }
     }
 
     void VisitStmt_(const AssignStmtPtr& op) override {
       IRVisitor::VisitStmt_(op);
-      owner_->TrackTensorAlias(op);
+      owner_->TrackTensorAlias(op, program_, tuple_results_, return_maps_);
       auto var = AsVarLike(op->var_);
       if (!var || As<ScalarType>(var->GetType()) == nullptr) return;
       if (auto proof = owner_->ProveExpr(op->value_)) {
@@ -460,9 +680,13 @@ void ReplayInvariantSet::Collect(const StmtPtr& body, bool include_constant_trip
    private:
     ReplayInvariantSet* owner_;
     bool include_indices_;
+    const ProgramPtr& program_;
+    std::unordered_map<const Var*, CallPtr> tuple_results_;
+    // The program is fixed for this collection. Each callee body is scanned at most once.
+    ReturnMaps return_maps_;
   };
 
-  Collector collector(this, include_constant_trip_indices);
+  Collector collector(this, include_constant_trip_indices, program);
   collector.VisitStmt(body);
 }
 
@@ -530,7 +754,7 @@ ReplayInvariantSet::FixedScalarIndex ReplayInvariantSet::IndexFixedScalarsFromCa
     }
     proof.SeedBoundaryDimensionSymbols(caller);
     // An induction variable in the caller may change between Graph calls.
-    proof.Collect(caller->body_, /*include_constant_trip_indices=*/false);
+    proof.Collect(caller->body_, /*include_constant_trip_indices=*/false, program);
 
     for (const auto& site : calls.sites) {
       const auto* graph = site.graph.get();
@@ -626,6 +850,15 @@ ReplayInvariantSet::Proof ReplayInvariantSet::ProveExpr(const ExprPtr& expr) con
   Checker checker(*this);
   checker.VisitExpr(expr);
   return checker.proof;
+}
+
+std::vector<BoundaryDimensionBinding> CollectBoundaryDimensionBindings(const FunctionPtr& func) {
+  std::vector<BoundaryDimensionBinding> bindings;
+  if (!func) return bindings;
+  VisitBoundaryDimensionBindings(func, [&bindings](const VarPtr& tensor, const VarPtr& symbol, size_t axis) {
+    bindings.push_back(BoundaryDimensionBinding{tensor, symbol, axis});
+  });
+  return bindings;
 }
 
 }  // namespace graph_replay

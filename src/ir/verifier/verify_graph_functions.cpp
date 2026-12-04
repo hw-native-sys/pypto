@@ -356,7 +356,8 @@ class GraphBodyChecker : public IRVisitor {
         func_(std::move(func)),
         diagnostics_(diagnostics),
         invariant_(func_),
-        topology_invariant_(func_, fixed_scalars) {
+        topology_invariant_(func_, fixed_scalars),
+        config_invariant_(func_, graph_replay::CollectConfigKeyableScalarParams(func_)) {
     for (const auto& param : func_->params_) {
       if (As<ScalarType>(param->GetType()) || As<CommCtxType>(param->GetType())) {
         scalar_params_.insert(param.get());
@@ -365,9 +366,11 @@ class GraphBodyChecker : public IRVisitor {
         tensor_root_.insert(param.get());  // a parameter is its own boundary root
       }
     }
-    invariant_.Collect(func_->body_);
+    invariant_.Collect(func_->body_, /*include_constant_trip_indices=*/true, program_);
     topology_invariant_.SeedBoundaryDimensionSymbols(func_);
-    topology_invariant_.Collect(func_->body_);
+    topology_invariant_.Collect(func_->body_, /*include_constant_trip_indices=*/true, program_);
+    config_invariant_.SeedBoundaryDimensionSymbols(func_);
+    config_invariant_.Collect(func_->body_, /*include_constant_trip_indices=*/true, program_);
   }
 
   [[nodiscard]] size_t min_count() const { return counts_.first; }
@@ -419,9 +422,11 @@ class GraphBodyChecker : public IRVisitor {
       auto call = assign ? As<Call>(assign->value_) : nullptr;
       if (call && IsAllocation(call)) {
         batched_.insert(stmt.get());
-        const bool joins_batch = !alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
-                                 alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_,
-                                                                        locally_defined, gm_pipe_consumers_);
+        const bool joins_batch =
+            !alloc_batching::CreateShapeRefsAnyOf(call, locally_defined) &&
+            (!alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
+             alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_, locally_defined,
+                                                    gm_pipe_consumers_));
         if (joins_batch) {
           ++batchable;
         } else {
@@ -528,15 +533,15 @@ class GraphBodyChecker : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    const auto then_nodes = CountSubtree([&] { VisitStmt(op->then_body_); });
-    const auto else_nodes =
-        op->else_body_ ? CountSubtree([&] { VisitStmt(*op->else_body_); }) : std::pair<size_t, size_t>{};
+    const auto then_nodes = CountSubtree([&] { VisitControlFlowBody(op->then_body_); });
+    const auto else_nodes = op->else_body_ ? CountSubtree([&] { VisitControlFlowBody(op->else_body_); })
+                                           : std::pair<size_t, size_t>{};
     const size_t maximum = std::max(then_nodes.second, else_nodes.second);
     for (const auto& var : op->return_vars_) VisitExpr(var);
-    if (maximum != 0 && !topology_invariant_.IsInvariant(op->condition_)) {
+    if (maximum != 0 && !config_invariant_.IsInvariant(op->condition_)) {
       Report(
-          "launches tasks inside a conditional, so the recorded topology depends on the branch "
-          "the first call happened to take.",
+          "launches tasks inside a conditional whose condition cannot be keyed in GraphConfig "
+          "(it depends on in-graph task outputs or tensor data).",
           op->span_);
       return;
     }
@@ -563,10 +568,10 @@ class GraphBodyChecker : public IRVisitor {
     auto tensor = AsTensorTypeLike(op->GetType());
     if (!tensor) return;
     for (const auto& extent : tensor->shape_) {
-      if (IsLiteralScalarExpr(extent)) continue;
+      if (IsLiteralScalarExpr(extent) || config_invariant_.IsInvariant(extent)) continue;
       Report(
-          "allocates a tensor whose shape is not a compile-time constant; recording freezes the "
-          "shape and replay never re-runs the body.",
+          "allocates a tensor whose shape cannot be keyed in GraphConfig (it depends on in-graph "
+          "task outputs or tensor data).",
           op->span_);
       return;
     }
@@ -581,9 +586,9 @@ class GraphBodyChecker : public IRVisitor {
   /// A launch spec is frozen into the recorded node, not patched on replay.
   ///
   /// Replay restores `slot.logical_block_num = source.logical_block_num` from the
-  /// Definition and refreshes only boundary tensors and scalar slots, so a
-  /// `core_num` reading a boundary scalar replays the first call's block count
-  /// and silently leaves the rest of the work unscheduled.
+  /// Definition and refreshes only boundary tensors and scalar slots. A
+  /// keyable scalar used by the launch selects the matching recording, whose
+  /// block count remains fixed for its lifetime.
   void CheckLaunchSpec(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) {
     if (!core_num) return;
     bool too_large = false;
@@ -602,10 +607,12 @@ class GraphBodyChecker : public IRVisitor {
       Report("has a resource-width expression that is too large after expanding local bindings.", span);
       return;
     }
+    if (config_invariant_.IsInvariant(core_num) && graph_replay::IsRenderableGraphCoreNum(core_num)) {
+      return;
+    }
     Report(
-        "launches a task whose core_num is not a compile-time constant or a closed resource-width "
-        "expression; recording freezes the launch "
-        "spec into the node and replay restores it unchanged.",
+        "launches a task whose core_num is neither a safe resource-width expression nor a "
+        "GraphConfig-keyable integer scalar.",
         span);
   }
 
@@ -731,6 +738,7 @@ class GraphBodyChecker : public IRVisitor {
   std::vector<Diagnostic>& diagnostics_;
   graph_replay::ReplayInvariantSet invariant_;
   graph_replay::ReplayInvariantSet topology_invariant_;
+  graph_replay::ReplayInvariantSet config_invariant_;
   graph_replay::ResourceCountResolver resource_counts_;
   std::unordered_set<const Var*> scalar_params_;
   std::unordered_set<const Var*> tensor_params_;

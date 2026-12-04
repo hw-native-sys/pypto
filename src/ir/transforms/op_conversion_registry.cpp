@@ -25,10 +25,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/gather_compare_scratch.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
@@ -69,15 +69,13 @@ constexpr int kCastModeRound = 2;
 
 bool IsConstOne(const ExprPtr& expr) { return IsConstValue(expr, 1); }
 
-const backend::BackendHandler* GetActiveBackendHandler() {
-  return tile_conversion_utils::ActiveBackendHandler();
-}
-
-// A5 index-form gather needs full-tile flat indices; A2A3 keeps the legacy
-// per-row path (see RegisterGatherOps Case 1/2).
-bool IsA5TargetArch() {
-  const auto* handler = GetActiveBackendHandler();
-  return handler != nullptr && handler->GetPtoTargetArch() == "a5";
+// Without flat-index gather, lower each row separately.
+bool SupportsFlatIndexGather() {
+  const auto* ctx = PassContext::Current();
+  const auto* backend =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  return backend && backend->GetExtension<backend::AscendFlatGatherSpec>() != nullptr;
 }
 
 // Detect row-broadcast pattern: [M, N] op [M, 1] or [M, 1] op [M, N]
@@ -1293,9 +1291,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
 
           std::vector<StmtPtr> body_stmts;
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1330,9 +1327,8 @@ void OpConversionRegistry::RegisterMemoryOps() {
           auto store_call = op_reg.Create("tile.store", {col_expand_var, loop_offsets, iter_arg}, span);
           auto store_var = std::make_shared<Var>("expand_clone_d1_store", store_call->GetType(), span);
           body_stmts.push_back(std::make_shared<AssignStmt>(store_var, store_call, span));
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{store_var}, span));
-
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{store_var}, span);
           auto for_stmt = std::make_shared<ForStmt>(loop_var, zero, target_shape[0], one,
                                                     std::vector<IterArgPtr>{iter_arg}, body,
                                                     std::vector<VarPtr>{return_var}, span);
@@ -1852,8 +1848,8 @@ void OpConversionRegistry::RegisterGatherOps() {
           auto row_result = body_builder(lv, ia, body_stmts);
           auto ofs = std::make_shared<MakeTuple>(std::vector<ExprPtr>{lv, zero}, span);
           auto asmbl = emit_to(body_stmts, "tile.assemble", {ia, row_result, ofs}, {}, lname + "_asmbl");
-          body_stmts.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{asmbl}, span));
-          auto body = SeqStmts::Flatten(std::move(body_stmts), span);
+          auto body =
+              std::make_shared<ControlFlowBody>(std::move(body_stmts), std::vector<ExprPtr>{asmbl}, span);
           outer_stmts.push_back(std::make_shared<ForStmt>(
               lv, zero, loop_stop, one, std::vector<IterArgPtr>{ia}, body, std::vector<VarPtr>{rv}, span));
           return rv;
@@ -1949,7 +1945,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t S1 = get_const(input_shape[1], "input.shape[1]");
           int64_t K = get_const(index_shape[1], "index.shape[1]");
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             // INT16 flat-index range guard (same bound as tensor.scatter).
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
@@ -2005,7 +2001,7 @@ void OpConversionRegistry::RegisterGatherOps() {
           int64_t I1K = I1 * K;
           int64_t I0I1 = I0 * I1;
 
-          if (IsA5TargetArch()) {
+          if (SupportsFlatIndexGather()) {
             if (idx_dtype == DataType::INT16) {
               const int64_t kMaxFlat = 32768;
               const int64_t max_rows = S2 == 0 ? kMaxFlat : kMaxFlat / S2;
@@ -2420,9 +2416,8 @@ void OpConversionRegistry::RegisterPagedGatherOps() {
         auto gr_call = op_reg.Create("tile.gather_row", {iter_arg, src, dst_offset, src_offset, row_shapes},
                                      gr_kwargs, span);
         auto gr_var = bind("pg_row", gr_call);
-        body.push_back(std::make_shared<YieldStmt>(std::vector<ExprPtr>{gr_var}, span));
-
-        auto loop_body = SeqStmts::Flatten(std::move(body), span);
+        auto loop_body =
+            std::make_shared<ControlFlowBody>(std::move(body), std::vector<ExprPtr>{gr_var}, span);
         auto for_stmt =
             std::make_shared<ForStmt>(loop_var, zero, rows, one, std::vector<IterArgPtr>{iter_arg}, loop_body,
                                       std::vector<VarPtr>{return_var}, span);

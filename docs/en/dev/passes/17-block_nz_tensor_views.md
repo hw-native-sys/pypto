@@ -413,7 +413,7 @@ and a real `for` loop rather than the burst gap.
 
 The window measured is the one codegen turns into the `pto.partition_view` —
 `valid_shape` when the load carries one, else `shapes`
-(`src/backend/common/pto_ops_memory.cpp`). That view *is* pto-isa's `gShape`, so
+(`src/backend/ascend/pto_ops_memory.cpp`). That view *is* pto-isa's `gShape`, so
 a narrowed `valid_shape` loads **fewer** row fractals and leaves a **larger**
 gap than `shapes` alone would suggest. A `[65552, 64]` INT8 weight read with
 `shapes=[32, 64]` and `valid_shape=[16, 64]` emits

@@ -164,7 +164,7 @@ class Analyzer : public IRVisitor {
                            (As<TileType>(type) && profile_.allow_tile_carry);
       summary_.unsupported_carry |= !allowed;
     }
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     const BodySummary body = summary_;
     in_empty_loop_ = parent_empty;
     results[index] = Qualify(op, profile_, body, id);

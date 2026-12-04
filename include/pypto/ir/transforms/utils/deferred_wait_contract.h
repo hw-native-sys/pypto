@@ -116,6 +116,14 @@ class DeferredWaitContractValidator {
  private:
   explicit DeferredWaitContractValidator(Span span) : span_(std::move(span)) {}
 
+  [[nodiscard]] Result ValidateBody(const ControlFlowBodyPtr& body) const {
+    auto result = ValidateStmt(body->stmts_);
+    for (const auto& value : body->yield_values_) {
+      static_cast<void>(ValidateScalarExpr(value, body->yield_span_, /*allow_tensor_read=*/false));
+    }
+    return result;
+  }
+
   [[nodiscard]] Result ValidateStmt(const StmtPtr& stmt) const {
     if (auto seq = As<SeqStmts>(stmt)) {
       Result total;
@@ -157,7 +165,7 @@ class DeferredWaitContractValidator {
       static_cast<void>(ValidateScalarExpr(loop->start_, stmt->span_, /*allow_tensor_read=*/false));
       static_cast<void>(ValidateScalarExpr(loop->stop_, stmt->span_, /*allow_tensor_read=*/false));
       static_cast<void>(ValidateScalarExpr(loop->step_, stmt->span_, /*allow_tensor_read=*/false));
-      auto body_result = ValidateStmt(loop->body_);
+      auto body_result = ValidateBody(loop->body_);
       // A loop that registers nothing contributes nothing to the budget, so it
       // needs no statically known trip count. Returning before the arithmetic
       // below also keeps `trip_count` out of the divisor when it is unknown.
@@ -181,8 +189,8 @@ class DeferredWaitContractValidator {
     }
     if (auto branch = As<IfStmt>(stmt)) {
       static_cast<void>(ValidateScalarExpr(branch->condition_, stmt->span_, /*allow_tensor_read=*/false));
-      auto then_result = ValidateStmt(branch->then_body_);
-      auto else_result = branch->else_body_.has_value() ? ValidateStmt(*branch->else_body_) : Result{};
+      auto then_result = ValidateBody(branch->then_body_);
+      auto else_result = branch->HasElse() ? ValidateBody(branch->else_body_) : Result{};
       Result result;
       result.has_deferred_wait = then_result.has_deferred_wait || else_result.has_deferred_wait;
       result.static_max_count = std::max(then_result.static_max_count, else_result.static_max_count);
@@ -190,21 +198,7 @@ class DeferredWaitContractValidator {
           then_result.safe_after_registration && else_result.safe_after_registration;
       return result;
     }
-    if (auto yield = As<YieldStmt>(stmt)) {
-      // SSA carries, not user-written statements: ConvertToSSA emits a yield
-      // for a scalar that crosses a branch merge (phi), a loop iteration
-      // (iter_arg), or that escapes the loop defining it. They are bookkeeping,
-      // so they neither register a condition nor count against the budget.
-      // ``allow_tensor_read=false`` keeps a carry from smuggling in a memory
-      // read, and ValidateScalarExpr's tensor-type guard rejects a tile carry
-      // with its own message.
-      for (const auto& value : yield->value_) {
-        static_cast<void>(ValidateScalarExpr(value, stmt->span_, /*allow_tensor_read=*/false));
-      }
-      // Every carry that survives the loop above is pure scalar, so it remains
-      // safe to execute after an earlier registration.
-      return Result{false, 0, true};
-    }
+
     CHECK_SPAN(false, stmt ? stmt->span_ : span_)
         << "deferred waiter body supports only scalar assignments/control flow and "
            "pld.system.defer_wait registrations";

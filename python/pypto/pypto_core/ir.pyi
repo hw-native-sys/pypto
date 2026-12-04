@@ -2138,11 +2138,11 @@ class IfStmt(Stmt):
     condition: Final[Expr]
     """Condition expression."""
 
-    then_body: Final[Stmt]
+    then_body: Final[ControlFlowBody]
     """Then branch statement."""
 
-    else_body: Final[Stmt | None]
-    """Else branch statement (can be None)."""
+    else_body: Final[ControlFlowBody]
+    """Else branch body (empty when omitted)."""
 
     return_vars: Final[list[Var]]
     """Return variables (can be empty)."""
@@ -2150,8 +2150,8 @@ class IfStmt(Stmt):
     def __init__(
         self,
         condition: Expr,
-        then_body: Stmt,
-        else_body: Stmt | None,
+        then_body: ControlFlowBody,
+        else_body: ControlFlowBody,
         return_vars: list[Var],
         span: Span,
     ) -> None:
@@ -2160,36 +2160,37 @@ class IfStmt(Stmt):
         Args:
             condition: Condition expression
             then_body: Then branch statement
-            else_body: Else branch statement (can be None)
+            else_body: Else branch body (empty when omitted)
             return_vars: Return variables (can be empty)
             span: Source location
         """
         ...
+    def has_else(self) -> bool:
+        """Whether the else branch contains statements or yield operands."""
 
-class YieldStmt(Stmt):
-    """Yield statement: yield value."""
+class ControlFlowBody(IRNode):
+    """Statements followed by the result expressions of a branch or loop."""
 
-    value: Final[list[Expr]]
-    """List of variables to yield (can be empty)."""
-
-    @overload
-    def __init__(self, value: list[Expr], span: Span) -> None:
-        """Create a yield statement with a list of variables.
-
-        Args:
-            value: List of variables to yield
-            span: Source location
-        """
-        ...
+    stmts: Final[SeqStmts]
+    yield_values: Final[list[Expr]]
+    yield_span: Final[Span]
 
     @overload
-    def __init__(self, span: Span) -> None:
-        """Create a yield statement without values.
-
-        Args:
-            span: Source location
-        """
-        ...
+    def __init__(
+        self, stmts: SeqStmts | list[Stmt], yield_values: list[Expr], span: Span, yield_span: Span = ...
+    ) -> None: ...
+    @overload
+    def __init__(self, span: Span) -> None: ...
+    def is_empty(self) -> bool:
+        """Whether the body has no statements or yield operands."""
+    def append_stmt(self, stmt: Stmt) -> ControlFlowBody:
+        """Return a body with the statement appended before the yield operands."""
+    def prepend_stmt(self, stmt: Stmt) -> ControlFlowBody:
+        """Return a body with the statement prepended."""
+    def with_stmts(self, stmts: SeqStmts | list[Stmt]) -> ControlFlowBody:
+        """Replace the statements, preserving yield operands and their span."""
+    def with_yield_values(self, values: list[Expr], span: Span | None = None) -> ControlFlowBody:
+        """Replace the yield operands and optionally their source span."""
 
 class ReturnStmt(Stmt):
     """Return statement: return value."""
@@ -2243,7 +2244,7 @@ class ForStmt(Stmt):
     iter_args: Final[list[IterArg]]
     """Iteration arguments (can be empty)."""
 
-    body: Final[Stmt]
+    body: Final[ControlFlowBody]
     """Loop body statement."""
 
     return_vars: Final[list[Var]]
@@ -2265,7 +2266,7 @@ class ForStmt(Stmt):
         stop: Expr,
         step: Expr,
         iter_args: list[IterArg],
-        body: Stmt,
+        body: ControlFlowBody,
         return_vars: list[Var],
         span: Span,
         kind: ForKind = ForKind.Sequential,
@@ -2297,7 +2298,7 @@ class WhileStmt(Stmt):
     iter_args: Final[list[IterArg]]
     """Iteration arguments (can be empty)."""
 
-    body: Final[Stmt]
+    body: Final[ControlFlowBody]
     """Loop body statement."""
 
     return_vars: Final[list[Var]]
@@ -2307,7 +2308,7 @@ class WhileStmt(Stmt):
         self,
         condition: Expr,
         iter_args: list[IterArg],
-        body: Stmt,
+        body: ControlFlowBody,
         return_vars: list[Var],
         span: Span,
     ) -> None:
@@ -2438,6 +2439,9 @@ class STPhase(enum.IntEnum):
 
     Unspecified = 0
     """Do not use the unit-flag protocol."""
+
+    Partial = 2
+    """Check the unit flag and leave it set for another writeback."""
 
     Final = 3
     """Check and clear the unit flag."""
@@ -3365,6 +3369,10 @@ def _create_internal_op_call(
     The descriptor is stored in the result type; runtime values stay in args.
     """
 
+def bind_result_storage(call: Call, destinations: Sequence[MemRef | None]) -> Call:
+    """Bind detached producer results to explicit storage without changing inferred value types."""
+    ...
+
 def set_call_attrs(call: Call, attrs: Mapping[str, object]) -> Call:
     """Return a copy of ``call`` with compiler-internal ``attrs_`` set.
 
@@ -4092,6 +4100,9 @@ class IRBuilder:
         """
 
     # Statement recording
+    def set_yield(self, values: list[Expr], span: Span) -> None:
+        """Set the current control-flow body results."""
+
     def emit(self, stmt: Stmt) -> None:
         """Emit a statement in the current context.
 
@@ -4447,18 +4458,19 @@ def flatten_to_stmts(stmt: Stmt) -> list[Stmt]:
 def collect_def_vars(stmt: Stmt) -> list[Var]:
     """Collect all AssignStmt LHS variables (definition sites) from a statement tree."""
 
-def find_yield_stmt(body: Stmt) -> YieldStmt | None:
-    """Find the first YieldStmt inside a statement body (searches through SeqStmts)."""
-
-def get_last_yield_stmt(body: Stmt) -> YieldStmt | None:
-    """Find the trailing YieldStmt in a statement body (checks only the last element)."""
-
 def substitute_expr(expr: Expr, var_map: list[tuple[Var, Var]]) -> Expr:
     """Substitute variables in an expression using a list of (original_var, replacement_var) pairs."""
 
 def substitute_stmt(body: Stmt, var_map: list[tuple[Var, Var]]) -> Stmt:
     """Substitute variable references in a statement subtree using (original_var, replacement_var) pairs."""
 
+@overload
+def deep_clone(
+    body: ControlFlowBody, var_map: list[tuple[Var, Expr]] = ...
+) -> tuple[ControlFlowBody, list[tuple[Var, Var]]]:
+    """Clone a control-flow body using one variable mapping for statements and yielded values."""
+
+@overload
 def deep_clone(
     body: Stmt,
     var_map: list[tuple[Var, Expr]] = ...,
@@ -4588,7 +4600,8 @@ class IRVisitor:
     def visit_runtime_scope_stmt(self, op: RuntimeScopeStmt) -> None: ...
     def visit_comm_domain_scope_stmt(self, op: CommDomainScopeStmt) -> None: ...
     def visit_seq_stmts(self, op: SeqStmts) -> None: ...
-    def visit_yield_stmt(self, op: YieldStmt) -> None: ...
+    def visit_control_flow_body(self, body: ControlFlowBody) -> None:
+        """Visit the statement sequence, then the yield operands."""
     def visit_return_stmt(self, op: ReturnStmt) -> None: ...
     def visit_eval_stmt(self, op: EvalStmt) -> None: ...
     def visit_simt_launch_stmt(self, op: SimtLaunchStmt) -> None: ...
@@ -4674,7 +4687,8 @@ class IRMutator:
     def visit_runtime_scope_stmt(self, op: RuntimeScopeStmt) -> Stmt: ...
     def visit_comm_domain_scope_stmt(self, op: CommDomainScopeStmt) -> Stmt: ...
     def visit_seq_stmts(self, op: SeqStmts) -> Stmt: ...
-    def visit_yield_stmt(self, op: YieldStmt) -> Stmt: ...
+    def visit_control_flow_body(self, body: ControlFlowBody) -> ControlFlowBody:
+        """Visit the statement sequence, then the yield operands."""
     def visit_return_stmt(self, op: ReturnStmt) -> Stmt: ...
     def visit_eval_stmt(self, op: EvalStmt) -> Stmt: ...
     def visit_simt_launch_stmt(self, op: SimtLaunchStmt) -> Stmt: ...

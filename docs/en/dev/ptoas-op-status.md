@@ -148,8 +148,8 @@ output elements outside the valid rectangle.
 | pto.subview | — | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.set_validshape | .SetValidShape | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | **Buffer IDs (2)** |  |  |  |  |  |  |  |  |
-| pto.get_buf | get_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.get_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
-| pto.rls_buf | rls_buf | internal | ✅ | — | — | — | — | Explicit `pl.system.rls_buf` on A5 M/FIX (mode 0), including dynamic INDEX IDs; CPU codegen/BiSheng validation, no device ST yet |
+| pto.get_buf | get_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.get_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
+| pto.rls_buf | rls_buf | internal | ✅ | — | — | ✅ | — | A5 mode-0 `pl.system.rls_buf` with static or dynamic IDs. [Core/pipe support and device evidence](../api/system.md#a5-manual-buffer-tokens) |
 | **DMA Data Movement (10)** |  |  |  |  |  |  |  |  |
 | pto.tload | TLOAD | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tprefetch | TPREFETCH | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
@@ -275,13 +275,13 @@ output elements outside the valid rectangle.
 | pto.mgather | MGATHER | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | tensor flat-element Vec interface via `pl.gather(src, index=idx)` when src remains in GM; canonical tile Vec/Mat overloads with row/elem coalesce; expanded Vec/Mat matrix pending |
 | pto.mscatter | MSCATTER | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.treshape | TRESHAPE | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
-| pto.tinsert | TINSERT | tile | ✅ | ❌ | ❌ | ✅ | — | emitted by `tile.assemble` / automatic matmul lowering |
+| pto.tinsert | TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | `tile.assemble` and automatic matmul lowering emit TINSERT. Acc-to-Mat windows on A2/A3 and A5 accept a numeric scale, runtime FP32 multiplier or INT64/UINT64 control word. |
 | pto.textract | TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | Includes A5 `tile.extract_into` with an explicit dense L0 destination (CPU codegen/BiSheng validation) |
 | pto.tfillpad | TFILLPAD | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_expand | TFILLPAD_EXPAND | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tfillpad_inplace | TFILLPAD_INPLACE | tile | ✅ | ✅ | ❌ | ❌ | — | emits `pto.tfillpad`; PTOAS planning preserves the destination pad/full validity with a `pto.treshape` alias; allocation-backed results retain runtime validity updates |
-| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
-| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ❌ | ❌ | ❌ | — | MISSING: lacks a complete frontend/codegen/ST path |
+| pto.textract_fp | TEXTRACT_FP / TEXTRACT | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 packed per-column `tile.extract(..., dtype=..., pre_quant=scale_tile)` emits the FP operand of `pto.textract`, lowered to TEXTRACT_FP. |
+| pto.tinsert_fp | TINSERT_FP / TINSERT | tile | ✅ | ✅ | ❌ | ✅ | — | On A2/A3 and A5, `tile.assemble(..., pre_quant=controls)` emits the `fp` operand of `pto.tinsert` for packed per-column controls in `Mem.Scaling`. Device ST checks ReLU, a nonzero row offset and preservation outside the valid window. |
 | **Sorting (2)** |  |  |  |  |  |  |  |  |
 | pto.tsort32 | TSORT32 | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
 | pto.tmrgsort | TMRGSORT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — |  |
@@ -294,7 +294,7 @@ output elements outside the valid rectangle.
 | pto.tsetval | .SetValue | tile | ✅ | ✅ | ❌ | ✅ | — | emitted by `tile.write` |
 | **MX Quantization (6)** |  |  |  |  |  |  |  |  |
 | pto.tget_scale_addr | GetScaleAddr + TASSIGN | tile | ✅ | ✅ | ✅ | ❌ | — | NEW frontend+codegen; Mat→scale `tmov` emitted in source order, PTOAS `PTOA5NormalizeTMovPass` reorders bind-before-fill; see [operators MX constraints](ir/05-operators.md#mx--ascend950-ptoas-constraints) |
-| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.move(..., pre_quant=scale, dtype=...)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |
+| pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 and A5 support packed per-column controls and Partial/Final store phases. A5 also supports ND/DN Mat output. |
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` supports symmetric INT8 and asymmetric UINT8 with one FP32 scale per row. |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 standalone quantization frontend+codegen+hardware ST (`group_axis` A/B), MXFP8 from FP16/BF16/FP32 and MXFP4_E2M1 from FP16/BF16; `pl.tile.quant_mx_raw` also covers the raw TQUANT form |
 | pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A5 `pl.tile.store(..., pre_quant=scale)` uses packed per-column parameters. Hardware ST covers INT32 to FP16. |
@@ -318,7 +318,7 @@ output elements outside the valid rectangle.
 | pto.aiv_initialize_pipe | TPipe / internal init | internal | ✅ | — | — | ✅ | — | emitted automatically by compiler/system lowering |
 | pto.talloc_to_aiv | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
 | pto.talloc_to_aic | TALLOC | internal | ✅ | — | — | — | — | covered by pipe-lifecycle integration |
-| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
+| pto.tpush_to_aiv | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — | A5 FIFO epilogues support scalar and per-column controls with the matching payload dtype. See the [mode table](passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
 | pto.tpush_to_aic | TPUSH | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aic | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.tpop_from_aiv | TPOP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

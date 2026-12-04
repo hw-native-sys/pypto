@@ -336,6 +336,8 @@ void BindIRBuilder(nb::module_& m) {
           "    RuntimeError: If not inside a scope context")
 
       // Statement recording
+      .def("set_yield", &IRBuilder::SetYield, nb::arg("values"), nb::arg("span"),
+           "Set the current control-flow body results")
       .def("emit", &IRBuilder::Emit, nb::arg("stmt"),
            "Emit a statement in the current context.\n\n"
            "Adds a statement to the current context's statement list.\n\n"

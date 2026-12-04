@@ -2105,7 +2105,7 @@ def assemble(
     offset: Sequence[IntLike],
     *,
     atomic: Literal[AtomicType.None_] = ...,
-    pre_quant: float | None = ...,
+    pre_quant: float | Scalar | Tile | None = ...,
     pre_relu: bool = ...,
 ) -> Tile: ...
 def assemble(
@@ -2113,7 +2113,7 @@ def assemble(
     source: object,
     offset: Sequence[IntLike],
     atomic: AtomicType = AtomicType.None_,
-    pre_quant: float | _ir_core.Expr | None = None,
+    pre_quant: float | Scalar | Tile | _ir_core.Expr | None = None,
     pre_relu: bool | _ir_core.Expr = False,
 ) -> Tensor | Tile:
     """Write ``source`` into ``target`` at ``offset``, dispatched by target type.
@@ -2128,22 +2128,18 @@ def assemble(
     target, so they are meaningless without memory spaces to name. See
     [`pypto.language.tile.assemble`][pypto.language.tile.assemble].
     """
-    # Resolve before dispatching: inside a ``@pl.program`` body the parser has
-    # folded these literals into IR nodes, and a folded ``pre_relu=False`` is
-    # truthy as an object -- the Tensor guard below would then reject an explicit
-    # default. The Tile path re-resolves in the op builder, which is idempotent.
-    scale, relu = resolve_fixpipe_epilogue("assemble", pre_quant, pre_relu)
+    if isinstance(target, Tile) and isinstance(source, Tile):
+        _reject_unsupported("assemble", "Tile", atomic=(atomic != AtomicType.None_, _TILE_ATOMIC_REMEDY))
+        return _tile.assemble(target, source, offset, pre_quant=pre_quant, pre_relu=pre_relu)
+    _, relu = resolve_fixpipe_epilogue("assemble", None, pre_relu)
     if isinstance(target, Tensor) and isinstance(source, Tensor):
         _reject_unsupported(
             "assemble",
             "Tensor",
-            pre_quant=(scale is not None, _TENSOR_FIXPIPE_REMEDY),
+            pre_quant=(pre_quant is not None, _TENSOR_FIXPIPE_REMEDY),
             pre_relu=(relu, _TENSOR_FIXPIPE_REMEDY),
         )
         return _tensor.assemble(target, source, offset, atomic=atomic)
-    if isinstance(target, Tile) and isinstance(source, Tile):
-        _reject_unsupported("assemble", "Tile", atomic=(atomic != AtomicType.None_, _TILE_ATOMIC_REMEDY))
-        return _tile.assemble(target, source, offset, pre_quant=scale, pre_relu=relu)
     _raise_type_dispatch_error("assemble", target, source)
 
 

@@ -656,6 +656,21 @@ unknown = ir.UnknownType()
 
 ### MemRef Type Annotations in DSL
 
+Producer storage can also be bound through
+`ir.bind_result_storage(call, destinations)`. This validates an allocating
+Functional-stage producer and returns a new immutable Call with the same op,
+arguments, kwargs, attrs, shapes, dtypes and views, adding the requested
+MemRefs to its Tile result types. A tuple requires exactly one destination per
+result (`None` keeps that result unchanged). Inherited-storage operations,
+unresolved output spaces, and rebinding an already placed producer are rejected.
+The operation does not mutate an existing Call or relocate an SSA variable.
+Storage is represented once in the result type; generic type remapping and
+recorded-call printing preserve the reference and its slot expression.
+Composite MX quantization forwards each bound result to its allocating primitive:
+the raw quantizer for FP8E4M3FN/FP4 payloads, the final cast for FP8E5M2 payloads,
+and the exponent-packing operation for scales. Reinterpretation and transpose
+views retain those allocations.
+
 MemRef can be specified as a positional argument in type annotations within `@pl.program` / `@pl.function` DSL code:
 
 ```python
@@ -744,10 +759,10 @@ result = ir.Var("result", ir.ScalarType(dtype), span)
 zero = ir.ConstInt(0, dtype, span)
 
 condition = ir.Ge(x, zero, dtype, span)
-then_assign = ir.AssignStmt(result, x, span)
-else_assign = ir.AssignStmt(result, ir.Neg(x, dtype, span), span)
+then_body = ir.ControlFlowBody([], [x], span)
+else_body = ir.ControlFlowBody([], [ir.Neg(x, dtype, span)], span)
 
-abs_stmt = ir.IfStmt(condition, then_assign, else_assign, [result], span)
+abs_stmt = ir.IfStmt(condition, then_body, else_body, [result], span)
 ```
 
 ### Example 3: Loop with Accumulation
@@ -763,10 +778,10 @@ one = ir.ConstInt(1, dtype, span)
 
 sum_iter = ir.IterArg("sum", ir.ScalarType(dtype), zero, span)
 add_expr = ir.Add(sum_iter, i, dtype, span)
-yield_stmt = ir.YieldStmt([add_expr], span)
+body = ir.ControlFlowBody([], [add_expr], span)
 sum_final = ir.Var("sum_final", ir.ScalarType(dtype), span)
 
-loop = ir.ForStmt(i, zero, n, one, [sum_iter], yield_stmt, [sum_final], span)
+loop = ir.ForStmt(i, zero, n, one, [sum_iter], body, [sum_final], span)
 ```
 
 ### Example 4: Function with Operator Calls

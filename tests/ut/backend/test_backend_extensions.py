@@ -53,6 +53,49 @@ def test_backend_identity_and_optional_pass_context_target(target_type, name):
     assert ctx.try_get_backend() is ctx.get_backend() is target
 
 
+@pytest.mark.parametrize("target_type", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+def test_name_and_call_support(target_type):
+    target = _target(target_type)
+    is_910 = target_type == backend.BackendType.Ascend910
+    status = backend.OpSupportStatus
+
+    assert target.check_op_support(op_name="tile.cmp").status == status.Supported
+    mx = target.check_op_support("tile.matmul_mx")
+    assert isinstance(mx, backend.OpSupportResult)
+    assert mx.supported == (not is_910)
+    assert mx.reason == ("tile.matmul_mx is not supported on backend '910'" if is_910 else "")
+
+    span = ir.Span.unknown()
+    src = ir.Var("src", ir.TileType([16, 32], DataType.INT32), span)
+    for mode in range(6):
+        call = ir.Call(ir.get_op("tile.cmp"), [src, src], {"cmp_type": mode}, src.type, span)
+        result = target.check_op_support(call=call)
+        supported = mode < 2 or not is_910
+        assert result.status == (status.Supported if supported else status.Unsupported)
+        assert result.supported == supported
+        if supported:
+            assert result.reason == ""
+        else:
+            assert "EQUALITY mask" in result.reason
+
+    unknown = target.check_op_support(_call("tile.cmp"))
+    assert unknown.status == status.Unknown
+    assert not unknown.supported
+    assert unknown.reason
+
+    missing_cmp_type = target.check_op_support(ir.Call(ir.get_op("tile.cmp"), [src, src], {}, src.type, span))
+    assert missing_cmp_type.status == status.Unknown
+    assert not missing_cmp_type.supported
+    assert missing_cmp_type.reason
+
+    bf16_src = ir.Var("bf16_src", ir.TileType([16, 32], DataType.BF16), span)
+    fp32_dst = ir.TileType([16, 32], DataType.FP32)
+    unresolved_move = target.check_op_support(ir.Call(ir.get_op("tile.move"), [bf16_src], {}, fp32_dst, span))
+    assert unresolved_move.status == status.Unknown
+    assert not unresolved_move.supported
+    assert unresolved_move.reason
+
+
 @pytest.mark.parametrize("block_op", ["tile.get_block_idx", "buffer.get_block_num"])
 @pytest.mark.parametrize("lane_op", ["tile.get_subblock_idx", "buffer.get_subblock_idx"])
 def test_hidden_parameters_and_target_specific_abi(block_op, lane_op):

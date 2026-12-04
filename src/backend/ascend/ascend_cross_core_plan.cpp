@@ -57,10 +57,15 @@ ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*
     case ir::MemorySpace::Left:
     case ir::MemorySpace::Right:
     case ir::MemorySpace::Mat:
+      // A2/A3 GM->Mat loads require NZ. A5 V2C inserts Vec tiles into the Mat FIFO with
+      // TINSERT_IMPL<TInsertMode::NZ>; Mat->Right converts to ZN later on the AIC.
       result.blayout = ir::TileLayout::col_major;
       result.slayout = ir::TileLayout::row_major;
       return result;
     case ir::MemorySpace::Vec:
+      // A2/A3 GM-backed C2V pops materialize through an ND GlobalTensor. PTO-ISA Vec loads
+      // require matching ND/DN/NZ layouts, so an NZ bridge would generate an invalid load.
+      // The A5 hardware pipe preserves the final Vec view requested by the caller.
       return original_view;
     default:
       INTERNAL_UNREACHABLE << "cross-core move destination must be Vec, Mat, Left, or Right, got "

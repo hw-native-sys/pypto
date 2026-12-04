@@ -338,7 +338,7 @@ def store(
             destination clamp, which is what lets an INT32 accumulator reach an
             FP16 or INT8 tensor without a vector round-trip. ``None`` (default)
             emits no scale at all — distinct from ``1.0``, which still selects
-            the quantizing instruction form. On A5 a packed INT64/UINT64 scale
+            the quantizing instruction form. A packed INT64/UINT64 scale
             tile in ``MemorySpace.Scaling`` supplies per-column parameters for
             a rank-2 ND destination.
         pre_relu: Apply ReLU to the accumulator before quantization and clamping.
@@ -393,8 +393,9 @@ def assemble(
             accumulator land in an FP16 Mat tile the next matmul can read.
             ``None`` (default) emits no scale at all — distinct from ``1.0``,
             which still selects the quantizing instruction form.
-        pre_relu: Apply ReLU inside the same writeback, *after* ``pre_quant`` and
-            the clamp — it reproduces ``maximum(tile * pre_quant, 0)``.
+            An FP32 scalar operand supplies a runtime multiplier. INT64/UINT64
+            scalar operands supply the encoded FIXPIPE word.
+        pre_relu: Apply ReLU to the accumulator before scaling.
 
     Returns:
         Call expression that returns a TileType with the same shape/dtype as target
@@ -402,8 +403,9 @@ def assemble(
     actual_span = _get_span_or_capture(span)
     offset_tuple = _to_make_tuple(offset, actual_span)
 
-    kwargs = _fixpipe_epilogue_kwargs("tile.assemble", pre_quant, pre_relu)
-    return _ir_core.create_op_call("tile.assemble", [target, source, offset_tuple], kwargs, actual_span)
+    args: list[Expr] = [target, source, offset_tuple]
+    kwargs = _fixpipe_epilogue_kwargs("tile.assemble", pre_quant, pre_relu, args=args)
+    return _ir_core.create_op_call("tile.assemble", args, kwargs, actual_span)
 
 
 def mark_remote_written(tile: Expr, *, span: Span | None = None) -> Call:
@@ -505,8 +507,9 @@ def move(
     span: Span | None = None,
     *,
     dtype: DataType | None = None,
-    pre_quant: Expr | None = None,
+    pre_quant: float | Expr | None = None,
     pre_relu: bool | Expr = False,
+    st_phase: STPhase = STPhase.Unspecified,
 ) -> Call:
     """Move tile between memory levels.
 
@@ -519,10 +522,12 @@ def move(
         blayout: Optional block layout for the destination tile
         slayout: Optional scatter layout for the destination tile
         span: Optional source span for debugging (auto-captured if not provided)
-        dtype: Destination element type for per-column Acc-to-Mat writeback.
-        pre_quant: Packed INT64/UINT64 FIXPIPE scale tile in ``MemorySpace.Scaling``
-            for per-column Acc-to-Mat conversion on A5.
-        pre_relu: Apply ReLU to the accumulator before per-column conversion.
+        dtype: Destination element type for scaled Acc-to-Mat writeback.
+        pre_quant: Numeric scale, runtime FP32 scale, or raw INT64/UINT64 control word.
+            A Scaling tile supplies one packed word per column. INT32-to-INT16 on 910 requires
+            raw shift control words. NZ is the default. A5 also supports unboxed ND and DN.
+        pre_relu: Apply ReLU to the accumulator during writeback.
+        st_phase: Check a final accumulator producer, leaving its flag set (Partial) or clearing it (Final).
 
     Returns:
         Call expression that returns a TileType in the target memory space
@@ -536,14 +541,12 @@ def move(
     if slayout is not None:
         kwargs["slayout"] = slayout
 
+    if st_phase != STPhase.Unspecified:
+        kwargs["st_phase"] = int(st_phase)
     args = [tile]
-    if pre_quant is not None:
-        if not isinstance(getattr(pre_quant, "type", None), _ir_core.TileType):
-            raise TypeError("tile.move: pre_quant must be a FIXPIPE scale tile in Mem.Scaling")
-        args.append(pre_quant)
     if dtype is not None:
         kwargs["dtype"] = dtype
-    kwargs.update(_fixpipe_epilogue_kwargs("tile.move", None, pre_relu))
+    kwargs.update(_fixpipe_epilogue_kwargs("tile.move", pre_quant, pre_relu, args=args))
     return _ir_core.create_op_call("tile.move", args, kwargs, actual_span)
 
 
@@ -946,7 +949,7 @@ def extract(
     Args:
         src: Source tile expression (TileType, 2D)
         dtype: Destination dtype. The default preserves the source dtype.
-        pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or an A5
+        pre_quant: Scalar FIXPIPE multiplier for an Acc-to-Mat window, or a
             packed Scaling tile indexed by original accumulator column even for sliced sources.
             Its absolute column offset must be a constant multiple of 16 words.
         pre_relu: Apply ReLU before scaling the accumulator.

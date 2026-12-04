@@ -13,7 +13,7 @@ An orchestration loop carry lowers one of two ways in the generated C++:
 | Classification | Emitted C++ | Why |
 | -------------- | ----------- | --- |
 | **trivial** | iter_arg and return_var both alias the init value's emit name | The runtime dependency tracker keys off `ChipTensor*` identity, and `OUTPUT_EXISTING` / `INOUT` params record the address of the `ChipTensor` lvalue passed in. Materialising a fresh `ChipTensor` for the carry would break dep chains — kernel reads/writes would see a different `&tensor` than the producer. |
-| **rebind** | a mutable carry variable is declared, and the `YieldStmt` assigns back to it | The yield value is a *different* buffer (e.g. a tensor freshly created inside the body). Without the carry, a Python rebind like `current = next` would never propagate to the next iteration or to code after the loop (issue #1286). |
+| **rebind** | a mutable carry variable is declared, and the `ControlFlowBody::yield_values_` assigns back to it | The yield value is a *different* buffer (e.g. a tensor freshly created inside the body). Without the carry, a Python rebind like `current = next` would never propagate to the next iteration or to code after the loop (issue #1286). |
 
 An iter_arg is **trivial** exactly when its yield value lies in the iter_arg's
 *alias class* — the set of Vars naming the same backing buffer. A
@@ -39,14 +39,13 @@ source, so the edges form a forest and the class query is a memoized chain walk
 
 | Rule | Edge |
 | ---- | ---- |
-| `tensor.assemble` | the result aliases `args[0]` (the write target) |
+| `tensor.assemble` and `tensor.write` | the result aliases `args[0]` (the write target) |
 | output-side call | the result aliases the written arg the callee actually *returns* (traced via `return_lineage`, so a GM-scratch Out param never captures the alias) |
 | `TupleGetItemExpr` | `ret_tuple[i]` aliases the i-th output-side arg of the tuple-producing `Call` / `Submit` |
 | nested `ForStmt` | a carry threaded through a nested loop re-emerges as that loop's `return_var`, which aliases the nested loop's init value |
 
-The assemble rule and the output-side rule can never both fire on one assignment:
-`tensor.assemble` is a builtin op, and `DeriveCallDirections` stamps
-`arg_directions` on non-builtin calls only.
+The in-place update rule applies to builtin ops. The output-side rule depends
+on the `arg_directions` that `DeriveCallDirections` stamps on non-builtin calls.
 
 **Which arg is written is read off the *callee's* `ParamDirection`, never the
 call-site `ArgDirection`** — the same source codegen's own alias

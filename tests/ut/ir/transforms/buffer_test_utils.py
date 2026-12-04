@@ -24,8 +24,10 @@ def statements(program: ir.Program) -> Iterator[ir.Stmt]:
             if isinstance(statement, ir.SeqStmts):
                 pending.extend(reversed(statement.stmts))
             elif isinstance(statement, ir.IfStmt):
-                if statement.else_body is not None:
-                    pending.append(statement.else_body)
-                pending.append(statement.then_body)
-            elif isinstance(statement, (ir.ForStmt, ir.WhileStmt, ir.SplitAivScopeStmt, ir.RuntimeScopeStmt)):
+                if statement.has_else():
+                    pending.append(statement.else_body.stmts)
+                pending.append(statement.then_body.stmts)
+            elif isinstance(statement, (ir.ForStmt, ir.WhileStmt)):
+                pending.append(statement.body.stmts)
+            elif isinstance(statement, (ir.SplitAivScopeStmt, ir.RuntimeScopeStmt)):
                 pending.append(statement.body)

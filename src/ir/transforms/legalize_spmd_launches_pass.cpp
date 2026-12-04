@@ -182,15 +182,15 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto condition = VisitExpr(op->condition_);
-    StmtPtr then_body;
-    std::optional<StmtPtr> else_body;
+    ControlFlowBodyPtr then_body;
+    auto else_body = op->else_body_;
     {
       auto constraint = analyzer_->GetConstraintContext(condition);
       then_body = VisitScoped(op->then_body_);
     }
-    if (op->else_body_) {
+    if (op->HasElse()) {
       auto constraint = analyzer_->GetConstraintContext(MakeNot(condition, op->span_));
-      else_body = VisitScoped(*op->else_body_);
+      else_body = VisitScoped(op->else_body_);
     }
     if (condition == op->condition_ && then_body == op->then_body_ && else_body == op->else_body_) return op;
     return std::make_shared<IfStmt>(condition, then_body, else_body, op->return_vars_, op->span_,
@@ -258,9 +258,9 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
     }
   }
 
-  StmtPtr VisitScoped(const StmtPtr& body) {
+  ControlFlowBodyPtr VisitScoped(const ControlFlowBodyPtr& body) {
     const auto mark = bindings_.size();
-    auto result = VisitStmt(body);
+    auto result = VisitControlFlowBody(body);
     UnbindSince(mark);
     return result;
   }
@@ -457,7 +457,6 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
     } else {
       then_stmts.push_back(std::make_shared<EvalStmt>(launch, expr->span_));
     }
-    then_stmts.push_back(std::make_shared<YieldStmt>(then_values, expr->span_));
     if (proven_empty) {
       // Do not leave an unreachable literal zero launch for print/reparse (the
       // source parser correctly rejects that spelling). Keep the empty-path
@@ -470,13 +469,16 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
     }
     // Emit the guard: the non-empty branch runs the launch, the empty branch
     // yields the preallocated outputs.
-    else_stmts.push_back(std::make_shared<YieldStmt>(else_values, expr->span_));
     auto condition =
         MakeGt(count, std::make_shared<ConstInt>(0, As<ScalarType>(count->GetType())->dtype_, expr->span_),
                expr->span_);
-    prefix.push_back(std::make_shared<IfStmt>(condition, SeqStmts::Flatten(then_stmts, expr->span_),
-                                              SeqStmts::Flatten(else_stmts, expr->span_), results,
-                                              expr->span_, comments));
+    prefix.push_back(
+        std::make_shared<IfStmt>(condition,
+                                 std::make_shared<ControlFlowBody>(
+                                     std::move(then_stmts), std::move(then_values), expr->span_, expr->span_),
+                                 std::make_shared<ControlFlowBody>(
+                                     std::move(else_stmts), std::move(else_values), expr->span_, expr->span_),
+                                 results, expr->span_, comments));
     return SeqStmts::Flatten(prefix, expr->span_);
   }
 };

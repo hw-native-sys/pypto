@@ -322,11 +322,11 @@ class TestParserRobustness:
 
         # The four nesting levels (for > for > if > if) all survive parsing
         outer_for = next(s for s in _top_level_stmts(deep_nesting.body) if isinstance(s, ir.ForStmt))
-        inner_for = next(s for s in _top_level_stmts(outer_for.body) if isinstance(s, ir.ForStmt))
-        outer_if = next(s for s in _top_level_stmts(inner_for.body) if isinstance(s, ir.IfStmt))
-        inner_if = next(s for s in _top_level_stmts(outer_if.then_body) if isinstance(s, ir.IfStmt))
-        assert outer_if.else_body is not None
-        assert inner_if.else_body is not None
+        inner_for = next(s for s in _top_level_stmts(outer_for.body.stmts) if isinstance(s, ir.ForStmt))
+        outer_if = next(s for s in _top_level_stmts(inner_for.body.stmts) if isinstance(s, ir.IfStmt))
+        inner_if = next(s for s in _top_level_stmts(outer_if.then_body.stmts) if isinstance(s, ir.IfStmt))
+        assert outer_if.has_else()
+        assert inner_if.has_else()
 
     def test_long_function(self):
         """Test function with many statements."""

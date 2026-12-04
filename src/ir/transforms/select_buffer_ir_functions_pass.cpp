@@ -185,7 +185,7 @@ class BufferKernelSupport : public IRVisitor {
   void VisitStmt(const StmtPtr& stmt) override {
     if (!supported) return;
     if (!As<SeqStmts>(stmt) && !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<ReturnStmt>(stmt) &&
-        !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt) && !As<YieldStmt>(stmt)) {
+        !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt)) {
       supported = false;
       return;
     }
@@ -289,7 +289,7 @@ class BufferKernelSupport : public IRVisitor {
     Region then_region(branch->return_vars_);
     CheckRegion(branch->then_body_, then_region);
     Region else_region(branch->return_vars_);
-    if (branch->else_body_) CheckRegion(*branch->else_body_, else_region);
+    if (branch->HasElse()) CheckRegion(branch->else_body_, else_region);
     for (size_t i = 0; supported && i < branch->return_vars_.size(); ++i) {
       const auto& result = branch->return_vars_[i];
       CheckRegionType(result->GetType());
@@ -304,21 +304,23 @@ class BufferKernelSupport : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const YieldStmtPtr& yield) override {
-    if (!region_ || yield->value_.size() != region_->results.size()) {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& yield) override {
+    VisitStmt(yield->stmts_);
+    if (yield->yield_values_.empty()) return;
+    if (!region_ || yield->yield_values_.size() != region_->results.size()) {
       supported = false;
       return;
     }
     region_->yielded = true;
-    for (size_t i = 0; supported && i < yield->value_.size(); ++i) {
+    for (size_t i = 0; supported && i < yield->yield_values_.size(); ++i) {
       CheckRegionType(region_->results[i]->GetType());
-      VisitExpr(yield->value_[i]);
-      CheckRegionValid(yield->value_[i]->GetType(), region_->results[i]->GetType());
+      VisitExpr(yield->yield_values_[i]);
+      CheckRegionValid(yield->yield_values_[i]->GetType(), region_->results[i]->GetType());
       // A region result cannot export a branch-local window handle. Window
       // carries require scalar metadata and explicit reconstruction first.
-      supported &= !views_.IsWindow(yield->value_[i]);
+      supported &= !views_.IsWindow(yield->yield_values_[i]);
       if (NeedsStableAlias(region_->results[i]->GetType())) {
-        region_->aliases[i] = StableAlias(yield->value_[i]);
+        region_->aliases[i] = StableAlias(yield->yield_values_[i]);
         supported &= region_->aliases[i] != nullptr;
       }
     }
@@ -344,8 +346,9 @@ class BufferKernelSupport : public IRVisitor {
       supported = false;
       return;
     }
-    // Selection must reject metadata that the final lowering cannot carry.
-    if (!StripAttr(call->attrs_, kPipelineMembershipAttr).empty()) {
+    // Storage membership and diagnostic origins do not affect Buffer IR eligibility.
+    // Selection must reject other metadata that the final lowering cannot carry.
+    if (!StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty()) {
       supported = false;
       return;
     }
@@ -652,10 +655,10 @@ class BufferKernelSupport : public IRVisitor {
     return alias == aliases.end() ? nullptr : alias->second;
   }
 
-  void CheckRegion(const StmtPtr& body, Region& region) {
+  void CheckRegion(const ControlFlowBodyPtr& body, Region& region) {
     auto* outer = region_;
     region_ = &region;
-    VisitStmt(body);
+    VisitControlFlowBody(body);
     supported &= region.results.empty() || region.yielded;
     region_ = outer;
   }

@@ -307,7 +307,7 @@ def test_iter_arg_initializer_is_an_outer_reference():
             ir.ConstInt(4, D.INDEX, SPAN),
             ir.ConstInt(1, D.INDEX, SPAN),
             [carry],
-            ir.YieldStmt([carry], SPAN),
+            ir.ControlFlowBody([], [carry], SPAN, SPAN),
             [out],
             SPAN,
         )
@@ -438,7 +438,11 @@ def test_branch_binder_cannot_escape_even_through_cached_dag(escape):
     }[escape]
     then = ir.SeqStmts([ir.AssignStmt(x, ir.ConstInt(1, D.INT64, SPAN), SPAN), ir.EvalStmt(use, SPAN)], SPAN)
     branch = ir.IfStmt(
-        ir.ConstBool(True, SPAN), then, ir.EvalStmt(use, SPAN) if escape == "sibling" else None, [], SPAN
+        ir.ConstBool(True, SPAN),
+        ir.ControlFlowBody(then, [], SPAN),
+        ir.ControlFlowBody([ir.EvalStmt(use, SPAN)] if escape == "sibling" else [], [], SPAN),
+        [],
+        SPAN,
     )
     assert_unsupported(ir.SeqStmts([branch, ir.EvalStmt(use, SPAN)], SPAN))
 
@@ -448,8 +452,8 @@ def test_if_results_bind_after_both_branches_and_shadow_names_are_irrelevant():
         seed, local, result = var(prefix), var(prefix), var(prefix)
         branch = ir.IfStmt(
             ir.ConstBool(True, SPAN),
-            ir.SeqStmts([ir.AssignStmt(local, seed, SPAN), ir.YieldStmt([local], SPAN)], SPAN),
-            ir.YieldStmt([seed], SPAN),
+            ir.ControlFlowBody([ir.AssignStmt(local, seed, SPAN)], [local], SPAN, SPAN),
+            ir.ControlFlowBody([], [seed], SPAN, SPAN),
             [result],
             SPAN,
         )
@@ -459,7 +463,13 @@ def test_if_results_bind_after_both_branches_and_shadow_names_are_irrelevant():
     equal(build("same"), build("renamed"))
     result = var("result")
     assert_unsupported(
-        ir.IfStmt(ir.ConstBool(True, SPAN), ir.YieldStmt([result], SPAN), None, [result], SPAN)
+        ir.IfStmt(
+            ir.ConstBool(True, SPAN),
+            ir.ControlFlowBody([], [result], SPAN, SPAN),
+            ir.ControlFlowBody([], [result], SPAN),
+            [result],
+            SPAN,
+        )
     )
 
 
@@ -472,7 +482,7 @@ def test_loop_binding_lifetimes(loop_kind, invalid):
         first = ir.IterArg(prefix, seed.type, seed, SPAN)
         second = ir.IterArg(prefix, seed.type, first if invalid == "init" else seed, SPAN)
         yielded = output if invalid == "result" else second
-        body = ir.SeqStmts([ir.AssignStmt(local, first, SPAN), ir.YieldStmt([first, yielded], SPAN)], SPAN)
+        body = ir.ControlFlowBody([ir.AssignStmt(local, first, SPAN)], [first, yielded], SPAN, SPAN)
         if loop_kind == "for":
             loop = ir.ForStmt(
                 var(prefix, D.INDEX),
@@ -757,7 +767,9 @@ def test_visibility_error_reports_invalid_use_endpoint(scope, location, before):
     }[location]
     body = ir.SeqStmts([ir.AssignStmt(x, ir.ConstInt(1, D.INT64, SPAN), SPAN), ir.EvalStmt(use, SPAN)], SPAN)
     if scope == "branch":
-        region = ir.IfStmt(ir.ConstBool(True, SPAN), body, None, [], SPAN)
+        region = ir.IfStmt(
+            ir.ConstBool(True, SPAN), ir.ControlFlowBody(body, [], SPAN), ir.ControlFlowBody(SPAN), [], SPAN
+        )
     elif scope == "for":
         region = ir.ForStmt(
             var("i", D.INDEX),
@@ -765,12 +777,12 @@ def test_visibility_error_reports_invalid_use_endpoint(scope, location, before):
             ir.ConstInt(1, D.INDEX, SPAN),
             ir.ConstInt(1, D.INDEX, SPAN),
             [],
-            body,
+            ir.ControlFlowBody(body, [], SPAN),
             [],
             SPAN,
         )
     else:
-        region = ir.WhileStmt(ir.ConstBool(True, SPAN), [], body, [], SPAN)
+        region = ir.WhileStmt(ir.ConstBool(True, SPAN), [], ir.ControlFlowBody(body, [], SPAN), [], SPAN)
     outside = ir.EvalStmt(use, SPAN)
     root = ir.SeqStmts([outside, region] if before else [region, outside], SPAN)
     prefix = f"root.stmts.[{0 if before else 1}].expr"

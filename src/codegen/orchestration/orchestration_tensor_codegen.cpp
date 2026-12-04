@@ -69,7 +69,7 @@ void OrchestrationStmtCodegen::GenerateTensorOpCode(const CallPtr& call, const s
     emit_var = ReserveVarEmitName(assign_var.get());
   }
 
-  if (AsTensorTypeLike(call->GetType()) && !IsOp(call, "tensor.create")) {
+  if (!emit_var.empty() && AsTensorTypeLike(call->GetType()) && !IsOp(call, "tensor.create")) {
     for (const auto& arg : call->args_) {
       if (AsTensorTypeLike(arg->GetType())) {
         RecordTensorSource(emit_var, GetExternalTensorName(TryGetVarName(arg)));
@@ -823,6 +823,24 @@ void OrchestrationStmtCodegen::HandleTensorAssembleAssign(const AssignStmtPtr& a
   std::string target_name = GenerateExprString(call->args_[0]);
   target_name = GetExternalTensorName(target_name);
   emit_name_map_[assign->var_.get()] = target_name;
+}
+
+void OrchestrationStmtCodegen::HandleTensorWriteAssign(const AssignStmtPtr& assign, const CallPtr& call) {
+  INTERNAL_CHECK_SPAN(call->args_.size() == 3, call->span_)
+      << "Internal error: tensor.write expects 3 arguments";
+  std::string target_name = TryGetVarName(call->args_[0]);
+  INTERNAL_CHECK_SPAN(!target_name.empty(), call->span_)
+      << "Internal error: tensor.write target must be a variable";
+
+  GenerateTensorOpCode(call, "", assign->var_);
+  // Reusing the target's name also preserves its storage and AUTO scope checks.
+  emit_name_map_[assign->var_.get()] = GetExternalTensorName(target_name);
+  if (auto target_var = AsVarLike(call->args_[0])) {
+    auto task_id = manual_task_id_map_.find(target_var.get());
+    if (task_id != manual_task_id_map_.end()) {
+      manual_task_id_map_[assign->var_.get()] = task_id->second;
+    }
+  }
 }
 
 }  // namespace codegen

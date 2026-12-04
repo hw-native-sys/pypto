@@ -441,6 +441,13 @@ def test_tile_load_store(explicit_shape):
     assert "_tile_store" in code
 
 
+def test_unscaled_mat_move_reference_preserves_relu_and_cast():
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), _span())
+    call = ir.op.tile.move(acc, ir.MemorySpace.Mat, dtype=DataType.FP16, pre_relu=True)
+    func = _simple_function("relu_move", [acc], ir.ReturnStmt([call], _span()))
+    assert "torch.relu(acc).to(torch.float16)" in torch_codegen(func)
+
+
 @pytest.mark.parametrize("op", ["tile.move", "tile.store"])
 def test_vector_fixpipe_rejected_by_torch_codegen(op):
     acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
@@ -456,6 +463,31 @@ def test_vector_fixpipe_rejected_by_torch_codegen(op):
         call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
     func = _simple_function("per_channel", params, ir.EvalStmt(call, _span()))
     with pytest.raises(ValueError, match=f"does not implement per-channel FIXPIPE conversion for {op}"):
+        torch_codegen(func)
+
+
+@pytest.mark.parametrize("control", ["zero", "relu", "fp32", "int64", "uint64", "per_channel"])
+def test_assemble_fixpipe_epilogues_are_rejected_by_torch_codegen(control):
+    acc_type = DataType.FP32 if control == "relu" else DataType.INT32
+    acc = ir.Var("acc", ir.TileType([16, 32], acc_type, memory_space=ir.MemorySpace.Acc), _span())
+    mat = ir.Var("mat", ir.TileType([16, 32], DataType.FP16, memory_space=ir.MemorySpace.Mat), _span())
+    params = [mat, acc]
+    if control in ("zero", "relu"):
+        call = ir.op.tile.assemble(
+            mat, acc, [0, 0], pre_quant=0.0 if control == "zero" else None, pre_relu=control == "relu"
+        )
+    else:
+        if control == "per_channel":
+            param_type = ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling)
+        else:
+            param_type = ir.ScalarType(
+                {"fp32": DataType.FP32, "int64": DataType.INT64, "uint64": DataType.UINT64}[control]
+            )
+        scale = ir.Var("scale", param_type, _span())
+        params.append(scale)
+        call = ir.op.tile.assemble(mat, acc, [0, 0], pre_quant=scale)
+    func = _simple_function("scaled_insert", params, ir.EvalStmt(call, _span()))
+    with pytest.raises(ValueError, match="does not implement FIXPIPE epilogues for tile.assemble"):
         torch_codegen(func)
 
 
@@ -846,13 +878,7 @@ def test_for_loop_with_iter_args():
     # Body: new_acc = acc + x; yield new_acc
     new_acc = _scalar("new_acc", DataType.FP32)
     add_expr = ir.Add(acc, x, DataType.FP32, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_acc, add_expr, _span()),
-            ir.YieldStmt([new_acc], _span()),
-        ],
-        _span(),
-    )
+    body = ir.ControlFlowBody([ir.AssignStmt(new_acc, add_expr, _span())], [new_acc], _span(), _span())
 
     result = _scalar("result", DataType.FP32)
     for_stmt = ir.ForStmt(i, _int(0), _int(10), _int(1), [acc], body, [result], _span())
@@ -884,12 +910,8 @@ def test_while_loop_with_iter_args():
     one = _int(1)
     new_counter = _scalar("new_counter")
     add_expr = ir.Add(acc, one, DataType.INT64, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_counter, add_expr, _span()),
-            ir.YieldStmt([new_counter], _span()),
-        ],
-        _span(),
+    body = ir.ControlFlowBody(
+        [ir.AssignStmt(new_counter, add_expr, _span())], [new_counter], _span(), _span()
     )
 
     result = _scalar("result")
@@ -914,8 +936,8 @@ def test_if_else_with_return_vars():
     b = _scalar("b", DataType.FP32)
 
     result = _scalar("result", DataType.FP32)
-    then_body = ir.YieldStmt([a], _span())
-    else_body = ir.YieldStmt([b], _span())
+    then_body = ir.ControlFlowBody([], [a], _span(), _span())
+    else_body = ir.ControlFlowBody([], [b], _span(), _span())
 
     if_stmt = ir.IfStmt(cond_var, then_body, else_body, [result], _span())
     func = _simple_function("f", [cond_var, a, b], if_stmt)
@@ -1794,14 +1816,9 @@ def test_binary_ir_expressions():
 
 
 @pytest.mark.parametrize("kind", ["if", "for", "while"])
-@pytest.mark.parametrize("body_kind", ["empty", "yield", "nested_yield"])
-def test_regions_with_no_emitted_statements_execute(kind, body_kind):
-    if body_kind == "empty":
-        body = ir.SeqStmts([], _span())
-    elif body_kind == "yield":
-        body = ir.YieldStmt([], _span())
-    else:
-        body = ir.SeqStmts([ir.SeqStmts([ir.YieldStmt([], _span())], _span())], _span())
+@pytest.mark.parametrize("nested", [True, False])
+def test_regions_with_no_emitted_statements_execute(kind, nested):
+    body = ir.ControlFlowBody([ir.SeqStmts([], _span())] if nested else [], [], _span())
     flag = _scalar("flag", DataType.BOOL)
     if kind == "if":
         region = ir.IfStmt(flag, body, body, [], _span())
@@ -1831,7 +1848,9 @@ def test_break_continue():
         ],
         _span(),
     )
-    for_stmt = ir.ForStmt(i, _int(0), _int(10), _int(1), [], body, [], _span())
+    for_stmt = ir.ForStmt(
+        i, _int(0), _int(10), _int(1), [], ir.ControlFlowBody(body, [], _span()), [], _span()
+    )
     func = _simple_function("f", [], for_stmt)
     code = torch_codegen(func)
     assert "break" in code
@@ -1872,13 +1891,7 @@ def test_numerical_roundtrip_for_loop():
 
     new_acc = _scalar("new_acc", DataType.FP32)
     add_expr = ir.Add(acc, x, DataType.FP32, _span())
-    body = ir.SeqStmts(
-        [
-            ir.AssignStmt(new_acc, add_expr, _span()),
-            ir.YieldStmt([new_acc], _span()),
-        ],
-        _span(),
-    )
+    body = ir.ControlFlowBody([ir.AssignStmt(new_acc, add_expr, _span())], [new_acc], _span(), _span())
 
     result = _scalar("result", DataType.FP32)
     for_stmt = ir.ForStmt(i, _int(0), _int(5), _int(1), [acc], body, [result], _span())
@@ -2020,14 +2033,15 @@ def test_tile_extract_scaled_reference(runtime):
     torch.testing.assert_close(namespace["f"](values, *([-0.5] if runtime else [])), expected)
 
 
-def test_tile_assemble_writes_source():
+@pytest.mark.parametrize("kwargs", [{}, {"pre_relu": False}])
+def test_tile_assemble_writes_source(kwargs):
     """tile.assemble should write source into target at offset."""
     target = _tile_var("target", [8, 8])
     source = _tile_var("source", [4, 4])
     offset = _make_tuple(_int(2), _int(2))
     result = _tile_var("result", [8, 8])
 
-    call = _op_call("tile.assemble", [target, source, offset])
+    call = _op_call("tile.assemble", [target, source, offset], kwargs)
     assign = ir.AssignStmt(result, call, _span())
     ret = ir.ReturnStmt([result], _span())
     body = ir.SeqStmts([assign, ret], _span())

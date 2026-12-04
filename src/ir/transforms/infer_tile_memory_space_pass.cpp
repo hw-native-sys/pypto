@@ -44,7 +44,6 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -52,8 +51,6 @@
 
 namespace pypto {
 namespace ir {
-
-using transform_utils::GetLastYieldStmt;
 
 namespace {
 
@@ -359,22 +356,18 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   /// Copy each yielded value's space onto the matching return_var, and force it
   /// back onto the iter-arg and its init carrier. Shared by ForStmt and WhileStmt.
   void BackPropagateCarries(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
-                            const StmtPtr& body) {
+                            const ControlFlowBodyPtr& body) {
     if (return_vars.empty()) return;
-
-    auto yield_stmt = GetLastYieldStmt(body);
-    if (!yield_stmt) return;
 
     for (size_t i = 0; i < return_vars.size(); ++i) {
       if (!As<TileType>(return_vars[i]->GetType())) continue;
-      if (i >= yield_stmt->value_.size()) continue;
       // AsVarLike (not As<Var>) so a yielded IterArg is matched — the mirror of
       // the init seeding above. A carry held across the loop yields the IterArg
       // itself (the pass-through slot of `pl.yield_(a, b_next)`), and a nested
       // loop may yield the enclosing loop's IterArg. IterArg has its own
       // ObjectKind, so As<Var> returns null for both and the whole slot — the
       // return_var and the iter_arg back-propagation below — is skipped.
-      auto yield_var = AsVarLike(yield_stmt->value_[i]);
+      auto yield_var = AsVarLike(body->yield_values_[i]);
       if (!yield_var) continue;
 
       // Fallback to the TileType annotation handles IfStmt return_vars — they
@@ -434,8 +427,8 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
 
     if (op->return_vars_.empty()) return;
 
-    auto then_yield = GetLastYieldStmt(op->then_body_);
-    auto else_yield = op->else_body_.has_value() ? GetLastYieldStmt(op->else_body_.value()) : nullptr;
+    auto then_yield = op->then_body_;
+    auto else_yield = op->else_body_;
     if (!then_yield && !else_yield) return;
 
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
@@ -468,9 +461,9 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
 
   /// Memory space of `yield`'s value at position `i`: the analyzed space when the
   /// value was visited, else its TileType annotation.
-  std::optional<MemorySpace> YieldMemoryAt(const YieldStmtPtr& yield, size_t i) {
-    if (!yield || i >= yield->value_.size()) return std::nullopt;
-    auto var = AsVarLike(yield->value_[i]);
+  std::optional<MemorySpace> YieldMemoryAt(const ControlFlowBodyPtr& yield, size_t i) {
+    if (!yield || i >= yield->yield_values_.size()) return std::nullopt;
+    auto var = AsVarLike(yield->yield_values_[i]);
     if (!var) return std::nullopt;
     auto it = var_memory_.find(var);
     if (it != var_memory_.end()) return it->second;

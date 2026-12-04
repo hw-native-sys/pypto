@@ -12,23 +12,21 @@ This document provides a complete reference of all IR node types, organized by c
 <param_direction> ::= "In" | "Out" | "InOut"
 <type_list>  ::= <type> { "," <type> }
 
-<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt> | <yield_stmt>
+<stmt>       ::= <assign_stmt> | <if_stmt> | <for_stmt> | <while_stmt> | <return_stmt>
                | <eval_stmt> | <seq_stmts> | <scope_stmt>
                | <break_stmt> | <continue_stmt>
 
 <assign_stmt> ::= <var> "=" <expr>
-<if_stmt>    ::= "if" <expr> ":" <stmt_list> [ "else" ":" <stmt_list> ] [ "return" <var_list> ]
+<if_stmt>    ::= "if" <expr> ":" <control_flow_body> [ "else" ":" <control_flow_body> ] [ "return" <var_list> ]
 <for_stmt>   ::= "for" <var> [ "," "(" <iter_arg_list> ")" ] "in"
                  ( "range" | "pl.range" ) "(" <expr> "," <expr> "," <expr>
-                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <stmt_list>
-                 [ <return_assignments> ]
-<while_stmt> ::= "while" <expr> ":" <stmt_list>
+                 [ "," "init_values" "=" "(" <expr_list> ")" ] ")" ":" <control_flow_body>
+<while_stmt> ::= "while" <expr> ":" <control_flow_body>
                | "for" "(" <iter_arg_list> ")" "in" "pl.while_"
                  "(" "init_values" "=" "(" <expr_list> ")" ")" ":"
-                 "pl.cond" "(" <expr> ")" <stmt_list>
-                 [ <return_assignments> ]
+                 "pl.cond" "(" <expr> ")" <control_flow_body>
 
-<yield_stmt> ::= "yield" [ <var_list> ]
+<control_flow_body> ::= { <stmt> } [ <var_list> "=" "pl.yield_" "(" <expr_list> ")" ]
 <return_stmt> ::= "return" [ <var_list> ]
 <eval_stmt>  ::= <expr>
 <seq_stmts>  ::= <stmt> { ";" <stmt> }
@@ -201,7 +199,7 @@ field from the `Stmt` base class. See [Leading comments on statements](#leading-
 | Node Type | Fields | Description |
 | --------- | ------ | ----------- |
 | **AssignStmt** | `var_` (DefField), `value_` (UsualField) | Variable assignment |
-| **IfStmt** | `condition_`, `then_stmts_`, `else_stmts_`, `return_vars_` | Conditional branching |
+| **IfStmt** | `condition_`, `then_body_`, `else_body_`, `return_vars_` | Conditional branching |
 | **ForStmt** | `loop_var_` (DefField), `start_`, `stop_`, `step_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField), `kind_` | For loop with optional iteration args |
 | **WhileStmt** | `condition_`, `iter_args_` (DefField), `body_`, `return_vars_` (DefField) | While loop with condition and iteration args |
 | **InCoreScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, `None` = no split) | InCore region; outlined to `Function(InCore)` |
@@ -211,7 +209,6 @@ field from the `Stmt` base class. See [Leading comments on statements](#leading-
 | **SplitAivScopeStmt** | `name_hint_`, `body_`, `split_` (`SplitMode`, never `None`), `count_` (= 2) | Explicit AIV-split region (`pl.split_aiv`); nestable; lowered by `LowerAutoVectorSplit`, consumed by `ExpandMixedKernel` |
 | **GraphScopeStmt** | `name_hint_`, `body_` | Recordable orchestration region (`pl.graph`); `name_hint_` is required — it names the function `OutlineGraphScopes` outlines it into, and hence the runtime's graph key |
 | **RuntimeScopeStmt** | `name_hint_`, `body_`, `manual_` | Orchestrator runtime region (`SIMPLER_SCOPE`); `manual_=true` selects manual dependency mode |
-| **YieldStmt** | `values_` | Yield values in loop iteration |
 | **EvalStmt** | `expr_` | Evaluate expression for side effects |
 | **SimtScopeStmt** | `block_dims_`, `body_` | Transient per-thread execution region; outlined before SSA |
 | **SimtLaunchStmt** | `callee_`, `block_dims_`, `args_`, `results_` (DefField), `result_param_indices_` | Launch a void SIMT helper and define updated storage versions; see [Scalar SIMT IR](11-simt.md) |
@@ -303,7 +300,10 @@ while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 **Properties:** `condition_` evaluated each iteration; supports SSA iter_args/return_vars; DSL uses `pl.cond()` as first statement.
 
 - Natural syntax without iter_args is converted to SSA by ConvertToSSA pass
-- Body must end with YieldStmt when iter_args are present, AND no YieldStmt may appear before the trailing position — the yield is the scope's terminator. The same rule applies to ForStmt/IfStmt with non-empty `return_vars_`. Enforced in SSA form by the `SSAVerify` verifier (see `99-verifier.md`, error code `MISPLACED_YIELD`).
+
+Each branch and loop owns a `ControlFlowBody` IR node. Its `stmts_` field always holds a flat `SeqStmts`, including for zero or one statement. The `yield_values_` expressions are evaluated after the statements and correspond positionally to `return_vars_`. Loop `iter_args_` have the same length. Constructors enforce these counts. An omitted else branch has an empty body.
+
+The parser records the source location of `pl.yield_()` in `yield_span_`. The printer emits the yield at the end of the owning branch or loop, outside any runtime scope or split_aiv block.
 
 ### ScopeStmt Details
 
@@ -713,7 +713,7 @@ Functions stored in sorted map for deterministic ordering. GlobalVar names must 
 | **Unary Ops** | 5 | Abs, Neg, Not, BitNot, Cast |
 | **Call/Access** | 2 | Call, TupleGetItemExpr |
 | **Operations** | 2 | Op, GlobalVar |
-| **Statements** | 19 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, YieldStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
+| **Statements** | 18 | SimtScopeStmt, SimtLaunchStmt, AssignStmt, IfStmt, ForStmt, WhileStmt, ReturnStmt, InCoreScopeStmt, ClusterScopeStmt, HierarchyScopeStmt, SpmdScopeStmt, SplitAivScopeStmt, GraphScopeStmt, EvalStmt, SeqStmts, BreakStmt, ContinueStmt, InlineStmt |
 | **Types** | 6 | ScalarType, TensorType, TileType, TupleType, PipeType, UnknownType |
 | **Functions** | 2 | Function, Program |
 

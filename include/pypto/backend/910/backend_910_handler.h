@@ -19,8 +19,10 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
@@ -78,7 +80,7 @@ class Ascend910Handler : public BackendHandler {
   // A2/A3 has no int32 ordering compare; pto-isa substitutes an equality
   // mask instead of failing (pto-isa issue #321).
   [[nodiscard]] bool SupportsOrderingCompareDataType(const DataType& src_dtype) const override {
-    return src_dtype != DataType::INT32;
+    return SupportsAscendOrderingCompare(AscendPtoTarget::kA2A3, src_dtype);
   }
   [[nodiscard]] bool RequiresLevel3TmpScratch() const override {
     return GetAscend910TargetSpec().toolchain.requires_level3_tmp_scratch;
@@ -102,44 +104,37 @@ class Ascend910Handler : public BackendHandler {
   }
   // A2/A3 has no packed fp4 load/store ABI; reject the whole FP4 family.
   [[nodiscard]] bool SupportsIncoreDataType(const DataType& dtype) const override {
-    return dtype.GetBit() != 4 && !dtype.IsPackedFp4();
+    return CheckAscendIncoreDataTypeSupport(GetAscend910TargetSpec(), dtype).status ==
+           OpSupportStatus::Supported;
   }
 
   // A2/A3 store pipe supports bf16 atomic-add (pto-isa set_atomic_bf16).
-  [[nodiscard]] bool SupportsBf16AtomicAdd() const override { return true; }
-
-  // TStoreAccNz2nz uses a 12-bit nSize field and channel split for FP32 C0=8.
-  [[nodiscard]] int GetAccToNzGmStoreMaxCols() const override { return (1 << 12) - 1; }
-
-  // A2/A3 fix-pipe Acc->GM destination whitelist (pto-isa a2a3 CheckAcc2gm,
-  // non-quant branch; ptoas rejects anything else at pto.tstore verification).
-  [[nodiscard]] bool SupportsAccToGmDtype(const DataType& dtype) const override {
-    return dtype == DataType::INT32 || dtype == DataType::FP32 || dtype == DataType::FP16 ||
-           dtype == DataType::BF16;
+  [[nodiscard]] bool SupportsBf16AtomicAdd() const override {
+    return SupportsAscendBf16AtomicAdd(AscendPtoTarget::kA2A3);
   }
 
-  // A2/A3 scale-bearing fix-pipe writeback. Measured against ptoas v0.61, which
-  // verifies these pairs explicitly:
-  //   tinsert: "(src=f32,dst=i8) or (src=i32,dst=i8/f16/i16)"
-  //   tstore : "i8/ui8"  from an f32 accumulator, "i8/ui8/f16" from an i32 one
-  // pto-isa a2a3 `GetScalarPreQuantMode` agrees (QF322B8_PRE / REQ8 / DEQF16).
-  // INT16 (SHIFTS322S16) is excluded per the base-class contract: its payload
-  // is a shift count, not a scale. Notably there is NO scaled f32 -> f16/bf16
-  // here -- that narrowing exists only in the *unscaled* writeback.
-  //
-  // PTOAS 0.65 emits typed scale and index operands for `pto.tinsert`, fixing
-  // the overload ambiguity tracked by PTOAS#1570. Enable the device-supported
-  // DEQF16 path used by the Cube score-reduction chain; keep the Mat contract
-  // narrow until the other dtype pairs have matching compiler/device coverage.
-  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
-                                             FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
-    // CheckTMovAccToMat on A2/A3 accepts only signed INT8 from an FP32 Acc.
-    if (dest == FixpipeDest::kExtractMat && src == DataType::FP32) return dst == DataType::INT8;
-    const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
-    if (src == DataType::INT32) return dst_is_byte || dst == DataType::FP16;
-    if (src == DataType::FP32) return dst_is_byte;
-    return false;
+  // TStoreAccNz2nz uses a 12-bit nSize field and channel split for FP32 C0=8.
+  [[nodiscard]] int GetAccToNzGmStoreMaxCols() const override {
+    return GetAscend910L0Spec().acc_to_nz_gm_store_max_cols;
+  }
+
+  [[nodiscard]] bool SupportsVecFp8NzGmStore() const override {
+    return SupportsAscendVecFp8NzStore(AscendPtoTarget::kA2A3);
+  }
+
+  [[nodiscard]] bool SupportsAccToGmDtype(const DataType& dtype) const override {
+    return SupportsAscendAccToGmDtype(dtype);
+  }
+
+  // A2/A3 TMOV, TINSERT and TEXTRACT accept signed INT8 for FP32 Acc. TSTORE also
+  // accepts UINT8. INT32-to-INT16 Mat writeback uses raw scalar or channel shift words.
+  [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst, FixpipeDest dest,
+                                             bool packed_control) const override {
+    if (dest != FixpipeDest::kGm && packed_control && src == DataType::INT32 && dst == DataType::INT16) {
+      return true;
+    }
+    if (dest != FixpipeDest::kGm && src == DataType::FP32) return dst == DataType::INT8;
+    return SupportsAscendGmPreQuant(AscendPtoTarget::kA2A3, src, dst);
   }
 
   [[nodiscard]] ir::TileView BuildCrossCoreTransferView(ir::MemorySpace dest_ms,
@@ -161,9 +156,7 @@ class Ascend910Handler : public BackendHandler {
 
   [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype,
                                            const DataType& bias_dtype) const override {
-    return (source_dtype == DataType::INT32 && bias_dtype == DataType::INT32) ||
-           (bias_dtype == DataType::FP32 &&
-            (source_dtype == DataType::FP32 || source_dtype == DataType::FP16));
+    return GetAscend910L0Spec().SupportsMatToBiasMove(source_dtype, bias_dtype);
   }
 
   [[nodiscard]] int GetL0FractalAlignment() const override { return GetAscend910L0Spec().fractal_alignment; }

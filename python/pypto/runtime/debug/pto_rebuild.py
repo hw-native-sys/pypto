@@ -33,6 +33,7 @@ import subprocess
 from pathlib import Path
 
 from pypto._environment import env_flag_disabled
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER, get_ptoas_timeout
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _ptoas_binary
@@ -91,7 +92,8 @@ def _run_ptoas(ptoas_bin: str, pto_path: Path, out_cpp: Path) -> None:
     _check_ptoas_version(ptoas_bin)
     timeout = get_ptoas_timeout()
     pto_content = pto_path.read_text(encoding="utf-8")
-    cmd = [ptoas_bin, str(pto_path), "-o", str(out_cpp), *_ptoas_flags(pto_content)]
+    flags = resolve_buffer_id_flags(ptoas_bin, pto_path, _ptoas_flags(pto_content))
+    cmd = [ptoas_bin, str(pto_path), "-o", str(out_cpp), *flags]
     result = subprocess.run(  # noqa: S603 — args are constructed locally, no shell
         cmd,
         capture_output=True,

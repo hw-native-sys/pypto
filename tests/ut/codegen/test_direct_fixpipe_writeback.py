@@ -361,9 +361,7 @@ def test_remote_annotation_does_not_initialize_neighbor():
 
 
 def test_final_partial_writeback_rejected_at_type_deduction():
-    with pytest.raises(
-        InvalidOperationError, match="Final writeback requires the complete split-M destination"
-    ):
+    with pytest.raises(InvalidOperationError, match="Phased writeback requires the complete destination"):
         pl.parse_program("""
 import pypto.language as pl
 @pl.program
@@ -377,7 +375,7 @@ class Program:
 
 
 def test_unsupported_writeback_split_rejected():
-    with pytest.raises(InvalidOperationError, match="requires split=1 or split=0"):
+    with pytest.raises(InvalidOperationError, match="requires split=0, 1 or 2"):
         pl.parse_program("""
 import pypto.language as pl
 @pl.program
@@ -386,7 +384,7 @@ class Program:
     def kernel(self):
         acc = pl.tile.create([64,64],pl.FP32,target_memory=pl.Mem.Acc)
         channel = pl.tile.create([64,256],pl.FP32,target_memory=pl.Mem.Vec)
-        pl.tile.tpush_to_aiv(acc,split=2,dst=channel)
+        pl.tile.tpush_to_aiv(acc,split=3,dst=channel)
 """)
 
 
@@ -397,11 +395,16 @@ class Program:
         ("BF16", "[64, 64]", "split=0, aiv_subblockid=2", "aiv_subblockid must be 0 or 1"),
         ("BF16", "[64, 64]", "split=0, aiv_subblockid=True", "compile-time Python int"),
         ("BF16", "[64, 64]", "split=0, aiv_subblockid=lane", "compile-time Python int"),
-        ("FP32", "[64, 64]", "split=0, aiv_subblockid=0", "requires a BF16 destination"),
-        ("BF16", "[32, 64]", "split=1", "requires a FP32 destination"),
+        ("INT8", "[64, 64]", "split=0, aiv_subblockid=0", "Unsupported unscaled"),
+        ("BF16", "[32, 64]", "split=1", "requires equal source/destination dtype"),
         ("FP32", "[32, 64]", "split=1, aiv_subblockid=0", "aiv_subblockid requires split=0"),
-        ("BF16", "[96, 64]", "split=0, aiv_subblockid=0", "requires a complete destination"),
-        ("BF16", "[96, 64]", "split=0, aiv_subblockid=1, offset=[32, 0]", "requires a complete destination"),
+        (
+            "BF16",
+            "[96, 64]",
+            "split=0, aiv_subblockid=0, st_phase=pl.STPhase.Partial",
+            "complete destination",
+        ),
+        ("BF16", "[96, 64]", "split=0, aiv_subblockid=1, offset=[33, 0]", "exceeds tile capacity"),
     ],
 )
 def test_invalid_direct_bf16_writeback(dtype, dst_shape, options, diagnostic):
@@ -451,6 +454,271 @@ def test_fifo_push_rejects_direct_controls_without_dst(kwargs):
     acc = ir.Var("acc", ir.TileType([64, 64], pl.FP32, memory_space=pl.Mem.Acc), span)
     with pytest.raises(ValueError, match="require an explicit dst"):
         ir.op.tile.tpush_to_aiv(acc, split=1, **kwargs)
+
+
+def _peer_quant_program(
+    *, dst_shape, args, packed=False, final=False, src="INT32", dst="FP16", words=64, layout="nd"
+):
+    scale = (
+        f"packed = pl.tile.move(pl.tile.load(w, [0, 0], [1, {words}], target_memory=pl.Mem.Mat), "
+        "pl.Mem.Scaling)"
+        if packed
+        else ""
+    )
+    annotation = ""
+    if layout != "nd":
+        inner = "row_major" if layout == "nz" else "none_box"
+        annotation = (
+            f": pl.Tile[{dst_shape}, pl.{dst}, pl.Mem.Vec, "
+            f"pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.{inner})]"
+        )
+    inp = "INT8" if src == "INT32" else "BF16"
+    phase = ", acc_phase=pl.AccPhase.Partial" if final else ""
+    accumulate = "acc = pl.tile.matmul_acc(acc, a, b, acc_phase=pl.AccPhase.Final)" if final else ""
+    return pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, x: pl.Tensor[[64, 64], pl.{inp}], w: pl.Tensor[[1, {words}], pl.INT64],
+               factor: pl.Scalar[pl.FP32], raw: pl.Scalar[pl.UINT64]):
+        a = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(a, b{phase})
+        {accumulate}
+        mailbox{annotation} = pl.tile.create({dst_shape}, pl.{dst}, target_memory=pl.Mem.Vec)
+        {scale}
+        pl.tpush_to_aiv(acc, dst=mailbox, {args})
+""")
+
+
+@pytest.mark.parametrize("mode", ["whole", "source", "destination"])
+@pytest.mark.parametrize("packed", [False, True], ids=["scalar", "packed"])
+def test_single_lane_fixpipe_epilogue(tmp_path, mode, packed):
+    shape, options, instruction = {
+        "whole": ([64, 64], ", st_phase=pl.STPhase.Final", "TMOV"),
+        "source": ([32, 32], ", src_offset=[16, 16]", "TEXTRACT"),
+        "destination": ([96, 128], ", offset=[16, 32]", "TINSERT"),
+    }[mode]
+    value = "packed" if packed else "0.5"
+    args = f"split=0, aiv_subblockid=1, pre_quant={value}, pre_relu=True{options}"
+    program = _peer_quant_program(dst_shape=shape, args=args, packed=packed, final=mode == "whole")
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)))
+    mlir = generated_mlir(program)
+    (transfer,) = (line for line in mlir.splitlines() if "single_mode_vec1" in line)
+    assert f"pto.{instruction.lower()}" in transfer
+    assert "normal_relu" in transfer
+    assert ("st_phase final" in transfer) == (mode == "whole")
+    assert ("loc=scaling" in transfer) == packed
+    cpp = compile_native(tmp_path, mlir).read_text()
+    (native,) = (line for line in cpp.splitlines() if "AccToVecMode::SingleModeVec1" in line)
+    assert f"{instruction}<" in native and ("TileType::Scaling" in native) == packed
+
+
+@pytest.mark.parametrize(
+    ("control", "shape", "window", "instruction"),
+    [
+        ("factor", [64, 64], "", "tmov"),
+        ("raw", [32, 32], ", src_offset=[0, 32]", "textract"),
+        ("factor", [96, 128], ", offset=[16, 32]", "tinsert"),
+    ],
+)
+def test_peer_runtime_coefficient_and_raw_word(tmp_path, control, shape, window, instruction):
+    args = f"split=0, aiv_subblockid=1, pre_quant={control}{window}"
+    program = _peer_quant_program(dst_shape=shape, args=args, dst="INT8")
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)))
+    mlir = generated_mlir(program)
+    (transfer,) = (line for line in mlir.splitlines() if "single_mode_vec1" in line)
+    assert f"pto.{instruction}" in transfer
+    # FP32 coefficients include the signed-byte mode bit. Raw words already carry it.
+    assert ("arith.bitcast" in mlir and "arith.ori" in mlir) == (control == "factor")
+    assert "AccToVecMode::SingleModeVec1" in compile_native(tmp_path, mlir).read_text()
+
+
+@pytest.mark.parametrize("dtype", ["INT64", "UINT64"])
+def test_peer_preserves_typed_constant_control_word(tmp_path, dtype):
+    word = 0x3F000000  # Binary32 encoding of 0.5
+    args = f"split=0, aiv_subblockid=0, pre_quant=pl.const({word}, pl.{dtype})"
+    program = _peer_quant_program(dst_shape=[64, 64], args=args)
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)))
+    mlir = generated_mlir(program)
+    assert f"arith.constant {word} : " in mlir
+    cpp = compile_native(tmp_path, mlir).read_text()
+    assert "AccToVecMode::SingleModeVec0" in cpp and str(word) in cpp
+
+
+@pytest.mark.parametrize(("src", "dst", "window"), [("FP32", "FP16", True), ("INT32", "INT32", False)])
+def test_single_lane_relu_without_scale(tmp_path, src, dst, window):
+    args = "split=0, aiv_subblockid=0, pre_relu=True"
+    if window:
+        args += ", src_offset=[16, 32]"
+    program = _peer_quant_program(dst_shape=[32, 32] if window else [64, 64], args=args, src=src, dst=dst)
+    mlir = generated_mlir(program)
+    cpp = compile_native(tmp_path, mlir).read_text()
+    assert "ReluPreMode::NormalRelu" in cpp and "AccToVecMode::SingleModeVec0" in cpp
+
+
+@pytest.mark.parametrize(
+    ("width", "dtype", "literal", "expected"),
+    [
+        (64, "INT8", "0.5", (1 << 46) | 0x3F000000),
+        (32, "UINT8", "-0.0", 0x80000000),
+        (64, "FP16", 'pl._dump.float64("7ff0000000000000")', 0x7F800000),
+        (32, "INT8", 'pl._dump.float64("7ff8000000000000")', (1 << 46) | 0x7FC00000),
+    ],
+    ids=["signed-byte", "window-negative-zero", "infinity", "window-nan"],
+)
+def test_folded_peer_scale_preserves_operand_on_roundtrip(width, dtype, literal, expected):
+    source_offset = "" if width == 64 else ", src_offset=[0, 32]"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, acc: pl.Tile[[64, 64], pl.INT32, pl.Mem.Acc],
+               dst: pl.Tile[[64, {width}], pl.{dtype}, pl.Mem.Vec]):
+        factor: pl.Scalar[pl.FP32] = pl.const({literal}, pl.FP32)
+        pl.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=0, pre_quant=factor{source_offset})
+""")
+    folded = passes.simplify()(program)
+    printed = ir.python_print(folded)
+    assert "pl._dump.call(" in printed
+    restored = pl.parse_program(printed)
+    ir.assert_structural_equal(folded, restored)
+    assert ir.python_print(restored) == printed
+    mlir = generated_mlir(folded)
+    assert f"arith.constant {expected} : i64" in mlir
+    assert "arith.bitcast" not in mlir
+
+
+@pytest.mark.parametrize("extract", [False, True], ids=["destination", "source"])
+@pytest.mark.parametrize(
+    ("column", "valid"),
+    [("65536", False), ("origin", False), ("65504", True), ("(origin % 1024) * 32", True)],
+)
+def test_peer_window_offset_fits_isa_uint16(extract, column, valid):
+    large, small = [16, 65568], [16, 32]
+    acc, mailbox = (large, small) if extract else (small, large)
+    kw = "src_offset" if extract else "offset"
+    program = f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def kernel(self, acc: pl.Tile[{acc}, pl.INT32, pl.Mem.Acc],
+               dst: pl.Tile[{mailbox}, pl.INT8, pl.Mem.Vec], origin: pl.Scalar[pl.INDEX]):
+        pl.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=0, pre_quant=0.5, {kw}=[0, {column}])
+"""
+    if valid:
+        pl.parse_program(program)
+    else:
+        with pytest.raises(InvalidOperationError, match="uint16"):
+            pl.parse_program(program)
+
+
+@pytest.mark.parametrize(
+    "args,shape,src,dst,words,match",
+    [
+        ("split=1, pre_quant=0.5", [32, 64], "INT32", "FP16", 64, "require split=0"),
+        ("split=0, pre_quant=0.5", [64, 64], "INT32", "FP16", 64, "aiv_subblockid"),
+        ("pre_quant=0.5", [64, 64], "FP32", "FP32", 64, "Unsupported direct FIXPIPE scale"),
+        ("src_offset=[0, 16], pre_relu=True", [32, 32], "INT32", "INT32", 64, "for a source window"),
+        ("src_offset=[0, 16], pre_quant=0.5", [64, 32], "FP32", "HF8", 64, "for a source window"),
+        ("src_offset=[0, 16], pre_quant=packed", [32, 32], "INT32", "FP16", 32, "scale word"),
+        ("src_offset=[0, 8], pre_quant=packed", [32, 32], "INT32", "FP16", 64, "multiple of 16"),
+        ("src_offset=[0, 48], pre_quant=0.5", [32, 32], "INT32", "FP16", 64, "exceeds tile"),
+        ("src_offset=[16, 0], offset=[16, 0], pre_quant=0.5", [32, 32], "INT32", "FP16", 64, "combine"),
+        ("offset=[4, 8], pre_quant=0.5", [96, 128], "INT32", "FP16", 64, "multiple of 16"),
+        (
+            "src_offset=[0, 0], st_phase=pl.STPhase.Final, pre_quant=0.5",
+            [32, 32],
+            "INT32",
+            "FP16",
+            64,
+            "whole-tile",
+        ),
+    ],
+)
+def test_single_lane_fixpipe_rejects_invalid_transfers(args, shape, src, dst, words, match):
+    if not args.startswith("split="):
+        args = "split=0, aiv_subblockid=0, " + args
+    with pytest.raises(InvalidOperationError, match=match):
+        _peer_quant_program(
+            dst_shape=shape, args=args, src=src, dst=dst, packed="packed" in args, words=words
+        )
+
+
+@pytest.mark.parametrize(
+    "layout, shape, args, src, dst, packed, instruction",
+    [
+        ("dn", [64, 64], "", "FP32", "FP16", False, "tmov"),
+        ("nz", [64, 64], "pre_quant=packed", "INT32", "FP16", True, "tmov"),
+        ("nz", [96, 128], "offset=[16,32], pre_quant=raw", "INT32", "FP16", False, "tinsert"),
+        ("nd", [32, 32], "src_offset=[16,16]", "FP32", "FP16", False, "textract"),
+        ("nd", [64, 64], "", "INT32", "INT32", False, "tmov"),
+    ],
+)
+def test_native_peer_layouts(tmp_path, layout, shape, args, src, dst, packed, instruction):
+    program = _peer_quant_program(
+        dst_shape=shape,
+        args="split=0, aiv_subblockid=1, " + args,
+        layout=layout,
+        src=src,
+        dst=dst,
+        packed=packed,
+    )
+    mlir = generated_mlir(program)
+    move = next(line for line in mlir.splitlines() if "accToVecMode" in line)
+    assert f"pto.{instruction}" in move
+    block, storage = {
+        "nd": ("row_major", "none_box"),
+        "dn": ("col_major", "none_box"),
+        "nz": ("col_major", "row_major"),
+    }[layout]
+    assert f"blayout={block}, slayout={storage}" in move.split("loc=vec", 1)[1]
+    compile_native(tmp_path, mlir)
+
+
+@pytest.mark.parametrize(
+    "layout, shape, args, src, dst, diagnostic",
+    [
+        ("dn", [96, 128], "split=0, aiv_subblockid=0, offset=[16,32]", "FP32", "FP16", "TINSERT"),
+        ("nz", [32, 32], "split=0, aiv_subblockid=1, src_offset=[16,16]", "FP32", "FP16", "TEXTRACT"),
+        ("dn", [32, 64], "split=1", "FP32", "FP32", "Dual-lane"),
+        ("nz", [64, 64], "split=0, aiv_subblockid=0", "INT32", "INT32", "1024-byte NZ"),
+        ("nd", [64, 32], "split=2, pre_relu=True", "FP32", "FP32", "requires pre_relu=False"),
+        ("nz", [32, 64], "split=1", "FP32", "FP32", "1024-byte NZ"),
+        ("nd", [64, 32], "split=2, pre_quant=raw", "INT32", "FP16", "require split=0"),
+        ("nd", [16, 64], "split=1, src_offset=[16,0]", "FP32", "FP32", "complete source"),
+        ("nd", [64, 64], "split=0, aiv_subblockid=1, pre_quant=raw", "INT32", "INT16", "Unsupported"),
+    ],
+)
+def test_peer_rejects_unaddressable_transfers(layout, shape, args, src, dst, diagnostic):
+    with pytest.raises(InvalidOperationError, match=diagnostic):
+        _peer_quant_program(dst_shape=shape, args=args, src=src, dst=dst, layout=layout)
+
+
+def test_peer_partial_requires_matching_final():
+    program = qk_program(pl.STPhase.Partial, pl.AccPhase.Final)
+    with pytest.raises(pypto.Error, match="AccStorePhaseValid"):
+        lower(program)
+
+
+def test_direct_writeback_rejects_stale_acc_shape():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, x: pl.Tensor[[32, 64], pl.BF16], y: pl.Tensor[[64, 64], pl.BF16]):
+            lhs = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(y, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            prefix = pl.tile.set_validshape(acc, 32, 32)
+            pl.tile.set_validshape(acc, 32, 64)
+            mailbox = pl.tile.create([32, 32], pl.FP16, target_memory=pl.Mem.Vec)
+            pl.tpush_to_aiv(prefix, split=0, dst=mailbox, aiv_subblockid=0, pre_quant=0.5)
+
+    with pytest.raises(ValueError, match="live Acc valid shape"):
+        generated_mlir(Program)
 
 
 if __name__ == "__main__":

@@ -60,11 +60,11 @@ def _collect_calls(stmt: ir.Stmt, op_name: str) -> list[ir.Call]:
             for sub in s.stmts:
                 walk(sub)
         if isinstance(s, ir.ForStmt):
-            walk(s.body)
+            walk(s.body.stmts)
         if isinstance(s, ir.IfStmt):
-            walk(s.then_body)
-            if s.else_body is not None:
-                walk(s.else_body)
+            walk(s.then_body.stmts)
+            if s.has_else():
+                walk(s.else_body.stmts)
 
     walk(stmt)
     return found

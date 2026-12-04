@@ -33,3 +33,26 @@ def without_call_memrefs(program: ir.Program) -> ir.Program:
             )
 
     return NormalizeCalls().visit_program(program)
+
+
+def without_pipeline_metadata(program: ir.Program) -> ir.Program:
+    """Remove transient pipeline hints when an expectation specifies only IR shape.
+
+    Dedicated provenance tests inspect these attrs before memory planning. Shape
+    comparisons retain every other attr, including software-pipeline slot markers.
+    """
+
+    class NormalizeCalls(ir.IRMutator):
+        def visit_call(self, op: ir.Call) -> ir.Expr:
+            call = super().visit_call(op)
+            assert isinstance(call, ir.Call)
+            attrs = {
+                key: value
+                for key, value in call.attrs.items()
+                if key not in {"pipeline_membership", "pipeline_origins"}
+            }
+            if len(attrs) == len(call.attrs):
+                return call
+            return ir.Call(call.op, call.args, call.kwargs, attrs, call.type, call.span)
+
+    return NormalizeCalls().visit_program(program)

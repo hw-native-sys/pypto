@@ -552,10 +552,18 @@ Phase 4 — Normalize hand-written mixed Group ABIs:
 | CUBE or VECTOR | `tile.move` (same-side) | By source tile's `memory_space` |
 | VECTOR | All other `tile.*` ops (`tile.add`, `tile.exp`, `tile.sub`, etc.) | Always VECTOR (op name) |
 | VECTOR | `pld.tile.put`, `pld.tile.get`, `pld.tensor.put`, `pld.tensor.get` | Declared `set_core_affinity(VECTOR)` — TPUT/TGET stream through a VEC staging tile, which ptoas enforces |
-| SHARED | Non-tile ops, function calls, control flow, scalar ops | — |
+| CUBE | `system.get_buf`, `system.rls_buf` on `M`, `MTE1`, or `FIX` | The pipe selects AIC |
+| VECTOR | `system.get_buf`, `system.rls_buf` on `V` or `MTE3` | The pipe selects AIV |
+| SHARED before placement | `system.get_buf`, `system.rls_buf` on `MTE2` | Both cores have this pipe. Each token needs one owner. |
+| SHARED | Other non-tile ops, function calls, control flow, scalar ops | Fallback when no more specific affinity rule applies |
 | SHARED | `pld.system.notify`, `pld.system.wait` | Core-agnostic by ISA (pure scalar/GM), so no affinity is declared. `notify` also declares `set_no_duplicate()` (both `NotifyOp` forms) — a cube-lane copy can release the peer before the vector lane's TPUT lands the data; `wait` does not, since it *blocks* and its cube-lane copy is load-bearing |
 | MIXED | Compound statements containing both CUBE and VECTOR children | — |
 | VECTOR | Region-local, intrinsically SHARED no-duplicate call without a stated lane | Pass-local lexical placement |
+
+On A5, an explicitly typed AIC or AIV function selects the owning core for `MTE2`. In a mixed
+`InCore` kernel, place both `get_buf` and `rls_buf` inside `pl.split_aiv` to
+select AIV. The pass rejects an `MTE2` token outside that region before splitting.
+[A5 manual buffer tokens](../../api/system.md#a5-manual-buffer-tokens)
 
 Region placement keeps `pld.system.notify` off AIC. It preserves duplicate-safe
 `wait`, stated lane affinity, and both boundary endpoints. The map is internal to
@@ -571,7 +579,7 @@ this pass; no call attributes carry placement. See
 **Which carries count as live**: uses in the loop body, the while condition, or
 post-loop uses of the corresponding result seed liveness. A carry used only by
 the while condition stays live even when its final result is unused. An iter_arg
-read only by the loop's own trailing yield is still live when the slot it feeds
+read only by the loop's `ControlFlowBody::yield_values_` is still live when the slot it feeds
 is live — that is exactly the shape of a multi-entry FIFO, whose entry `N` is
 read nowhere but the yield that rotates it
 into entry `N-1`. Liveness therefore closes over the yield instead of being read
@@ -807,6 +815,21 @@ A5 pipe initializers accept `nosplit` and `acc_push_epilogue={layout, quant, rel
 
 `nz2nd` yields an unboxed row-major Vec tile, and `nz2dn` an unboxed column-major tile. `nz2nz` uses a column-major block layout with a row-major sublayout and supports FP32 `no_convert` only.
 
-`no_convert` preserves FP32/INT32. `f32_f16` and `f32_bf16` convert FP32. `deqf16_scalar` and `deqf16_vec` convert INT32 to FP16. `qf322f16_pre_scalar` converts FP32 to FP16. ReLU is `no_relu` or `normal_relu` before quantization. Use an Acc input, `dir_mask=1`, `nosplit=true` and `split=0` for push/pop. Free inherits split and id from pop. Python defaults `nosplit` to true with an epilogue and leaves it omitted otherwise. The ND shorthand uses an FP32 Acc input. `c2v_dtype` selects an FP32, FP16 or BF16 payload and the pop uses the same type. `c2v_dtype` / `pre_relu` exclude a structured epilogue. Scalar controls are FP32. Move packed i64/u64 vector controls from unboxed row-major Mat to Scaling with the same layout. Use a full-valid `[1, N]` with positive `N` divisible by 16 and at least as large as the producer column count. The planner budgets 4 KiB for Scaling, separately from MX sidecars. Keep controls immutable through TPUSH and their allocations live to function end. Use a scalar setter for `deqf16_scalar` and `qf322f16_pre_scalar`, a vector setter for `deqf16_vec`, and no setter for other modes. Configure before TPUSH in the same block and for the same id. Prepare Scaling tiles before the vector setter, or repeat the setter after any operation that produces a Scaling tile. Control flow, another id's setter, and `pre_quant` writeback invalidate state. Pipelines containing setters and their ancestors run sequentially, including stage=1. For a vector-quantized 32×16 tile, pass `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}` to both init calls. Omit `local_slot_num` on A5 and reserve `slot_size * slot_num` bytes on the consumer (2048 here). Set `pl.set_quant_vector(controls, id=0)` before the push and use `split=0` on both endpoints.
+Supported A5 FIFO modes for NZ2ND and NZ2DN
+
+| Acc input | FIFO output | Scalar mode | Per-column mode |
+| --------- | ----------- | ----------- | --------------- |
+| INT32 | INT8 | `req8_scalar` | `req8_vec` |
+| INT32 | UINT8 | `req8_scalar` | — |
+| INT32 | FP16 | `deqf16_scalar` | `deqf16_vec` |
+| INT32 | BF16 | `qs322bf16_pre_scalar` | `qs322bf16_pre_vec` |
+| FP32 | INT8 | `qf322b8_pre_scalar` | `qf322b8_pre_vec` |
+| FP32 | UINT8 | `qf322b8_pre_scalar` | — |
+| FP32 | FP16 | `qf322f16_pre_scalar` | — |
+| FP32 | BF16 | `qf322bf16_pre_scalar` | — |
+| FP32 | HF8 | `qf322hif8_pre_scalar` | — |
+| FP32 | FP8E4M3FN | `qf322fp8_pre_scalar` | — |
+
+`no_convert` preserves FP32/INT32. `f32_f16` and `f32_bf16` convert FP32 without a scale. ReLU is `no_relu` or `normal_relu` before quantization. Use an Acc input, `dir_mask=1`, `nosplit=true` and `split=0` for push/pop. Free inherits split and id from pop. Python defaults `nosplit` to true with an epilogue and leaves it omitted otherwise. The ND shorthand uses an FP32 Acc input. `c2v_dtype` selects an FP32, FP16 or BF16 payload and the pop uses the same type. `c2v_dtype` / `pre_relu` exclude a structured epilogue. Scalar controls are FP32. Move packed i64/u64 vector controls from unboxed row-major Mat to Scaling with the same layout. Use a full-valid `[1, N]` with positive `N` divisible by 16 and at least as large as the producer column count. The planner budgets 4 KiB for Scaling, separately from MX sidecars. Keep controls immutable through TPUSH and their allocations live to function end. Use `pl.set_quant_scalar` for scalar modes and `pl.set_quant_vector` for per-column modes. Signed byte controls set bit 46 in each packed control word. Configure before TPUSH in the same block and for the same id. Prepare Scaling tiles before the vector setter, or repeat the setter after any operation that produces a Scaling tile. Control flow, another id's setter, and `pre_quant` writeback invalidate state. Pipelines containing setters and their ancestors run sequentially, including stage=1. For a vector-quantized 32×16 tile, pass `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}` to both init calls. Omit `local_slot_num` on A5 and reserve `slot_size * slot_num` bytes on the consumer (2048 here). Set `pl.set_quant_vector(controls, id=0)` before the push and use `split=0` on both endpoints.
 
 `MixedKernelExpanded` checks payload type, physical layout, converted slot bytes, local ring capacity and peer ids. Current PTOAS needs one consumer tile type per id. NZ2NZ uses the canonical 512-byte Vec boxing. The verifier checks endpoint counts for straight-line code and simple Boolean branches, including shared arguments across Groups and per-launch bindings for literal Boolean arguments. Each Group that dispatches either Fixpipe endpoint must dispatch its matched peer. The pair may appear together in multiple Groups. It tracks retained slots across nested blocks and checks ring depth and FIFO release order. Place conditional launches in orchestration. Spmd wrappers forward arguments and dispatch their Group directly. For other manual control flow, balance messages on both peers. For an explicit non-ND layout, automatic A5 setup applies the same layout to both inits for Acc-only C2V transfers with `split=0` and no user-authored setup, with or without Buffer IR. For mixed directions, use separate explicit pipes or a row-major move followed by a real transpose. Omitted layouts use legacy transport. Transpose scratch uses its own SSA type. `ir::AccPushEpilogue` survives serialization, comparison/hash and printing. `PipeDirectionMetadata` records `acc_push_layouts`, `has_acc_push`, `has_non_acc_push`, `has_nonzero_split`, and `non_fp32_acc_push`. `CreateInitializePipe` emits the contract on both peers. GlobalTensor FIFO uses a separate contract. `test_c2v_fixpipe.py` covers peer validation, round trips and native PTOAS in both Buffer IR modes. JIT system tests compare non-square DN transpose views with exact integer goldens and a row-major transpose control. Explicit AIC/AIV JIT peers are declared with `jit.incore` and dispatched under `CORE_GROUP`.

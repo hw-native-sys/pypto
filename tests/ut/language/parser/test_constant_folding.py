@@ -32,6 +32,9 @@ def _collect_call_args(func: ir.Function, op_name: str) -> list[list]:
     results: list[list] = []
 
     def visit(node: object) -> None:
+        if isinstance(node, ir.ControlFlowBody):
+            visit(node.stmts)
+            return
         if isinstance(node, ir.AssignStmt) and isinstance(node.value, ir.Call):
             if node.value.op.name == op_name:
                 results.append(list(node.value.args))

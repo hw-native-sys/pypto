@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef SRC_BACKEND_COMMON_PTO_OPS_INTERNAL_H_
-#define SRC_BACKEND_COMMON_PTO_OPS_INTERNAL_H_
+#ifndef SRC_BACKEND_ASCEND_PTO_OPS_INTERNAL_H_
+#define SRC_BACKEND_ASCEND_PTO_OPS_INTERNAL_H_
 
 /**
  * @file pto_ops_internal.h
@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -57,12 +58,18 @@ namespace backend {
 
 // Per-category registration entry points. Each mirrors the RegisterPTOOps
 // signature and registers one op category to the backend (skipping exclude_ops).
-void RegisterElementwiseOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
-void RegisterMemoryOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
-void RegisterDataMoveOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
-void RegisterCrossCoreOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
-void RegisterDistributedOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
-void RegisterPrefetchOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops);
+void RegisterElementwiseOps(Backend& backend, AscendPtoTarget target,
+                            const std::unordered_set<std::string>& exclude_ops);
+void RegisterMemoryOps(Backend& backend, AscendPtoTarget target,
+                       const std::unordered_set<std::string>& exclude_ops);
+void RegisterDataMoveOps(Backend& backend, AscendPtoTarget target,
+                         const std::unordered_set<std::string>& exclude_ops);
+void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget target,
+                          const std::unordered_set<std::string>& exclude_ops);
+void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
+                            const std::unordered_set<std::string>& exclude_ops);
+void RegisterPrefetchOps(Backend& backend, AscendPtoTarget target,
+                         const std::unordered_set<std::string>& exclude_ops);
 
 // Shared PTO codegen helper toolkit. Defined in pto_ops_shared.cpp; each
 // category .cpp pulls in the names it needs via `using pto_ops_detail::X;`
@@ -78,6 +85,8 @@ void CheckArity(const ir::CallPtr& op, std::string_view pto_op_name, size_t arit
 /// Produce the i64 FIXPIPE word from a literal multiplier, FP32 SSA multiplier, or packed i64/u64 SSA word.
 std::string EmitFixpipeScalarWord(codegen::PTOCodegen& codegen, DataType dst_dtype,
                                   std::optional<double> constant, const ir::ExprPtr& operand = nullptr);
+
+void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, codegen::PTOCodegen& codegen);
 
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen);
@@ -152,4 +161,4 @@ std::string EmitIndexOperand(codegen::PTOCodegen& codegen, const ir::ExprPtr& ex
 }  // namespace backend
 }  // namespace pypto
 
-#endif  // SRC_BACKEND_COMMON_PTO_OPS_INTERNAL_H_
+#endif  // SRC_BACKEND_ASCEND_PTO_OPS_INTERNAL_H_

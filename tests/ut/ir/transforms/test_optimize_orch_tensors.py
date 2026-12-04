@@ -1372,7 +1372,7 @@ class Program:
                         ir.ConstInt(2, DataType.INDEX, span),
                         ir.ConstInt(1, DataType.INDEX, span),
                         [carry],
-                        ir.YieldStmt([carry], span),
+                        ir.ControlFlowBody([], [carry], span, span),
                         [result],
                         span,
                     )
@@ -1723,7 +1723,11 @@ class Program:
             yielded = ir.Var("merged", tensor, span)
             body.append(
                 ir.IfStmt(
-                    condition, ir.YieldStmt([carried], span), ir.YieldStmt([other], span), [yielded], span
+                    condition,
+                    ir.ControlFlowBody([], [carried], span, span),
+                    ir.ControlFlowBody([], [other], span, span),
+                    [yielded],
+                    span,
                 )
             )
         if backedge == "writeback":
@@ -1731,8 +1735,7 @@ class Program:
             assembled = ir.Call(ir.Op("tensor.assemble"), [carried, chunk, offset], tensor, span)
             yielded = ir.Var("assembled", tensor, span)
             body.append(ir.AssignStmt(yielded, assembled, span))
-        body.append(ir.YieldStmt([yielded], span))
-        loop_body = ir.SeqStmts(body, span) if len(body) > 1 else body[0]
+        loop_body = ir.ControlFlowBody(body, [yielded], span, span)
         if loop_kind == "for":
             loop = ir.ForStmt(
                 ir.Var("i", ir.ScalarType(DataType.INDEX), span),
@@ -1894,9 +1897,11 @@ class Program:
         condition = ir.Var("condition", ir.ScalarType(DataType.BOOL), span)
         write = ir.AssignStmt(dense, sliced, span)
         if nested:
-            write = ir.IfStmt(condition, write, None, [], span)
+            write = ir.IfStmt(
+                condition, ir.ControlFlowBody([write], [], span), ir.ControlFlowBody(span), [], span
+            )
         statements = [
-            ir.IfStmt(condition, write, None, [], span),
+            ir.IfStmt(condition, ir.ControlFlowBody([write], [], span), ir.ControlFlowBody(span), [], span),
             ir.EvalStmt(ir.Call(ir.GlobalVar("kernel"), [dense], ir.UnknownType(), span), span),
         ]
         with pytest.raises(ValueError, match="consistent physical strides"):
@@ -1915,7 +1920,13 @@ class Program:
                 locals_ = [
                     ir.AssignStmt(ir.Var(f"local{level}_{i}", tensor, span), value, span) for i in range(32)
                 ]
-                body = ir.IfStmt(condition, ir.SeqStmts([*locals_, body], span), None, [], span)
+                body = ir.IfStmt(
+                    condition,
+                    ir.ControlFlowBody([*locals_, body], [], span),
+                    ir.ControlFlowBody(span),
+                    [],
+                    span,
+                )
             func = ir.Function("main", [value, condition], [], body, span, ir.FunctionType.Orchestration)
             before = ir.Program([func], "Nested", span)
             with passes.PassContext([], passes.VerificationLevel.NONE):
@@ -1932,12 +1943,14 @@ class Program:
                 assert isinstance(actual, ir.IfStmt)
                 assert isinstance(expected, ir.IfStmt)
                 ir.assert_structural_equal(actual.condition, expected.condition)
-                assert isinstance(actual.then_body, ir.SeqStmts)
-                assert isinstance(expected.then_body, ir.SeqStmts)
-                for got, want in zip(actual.then_body.stmts[:-1], expected.then_body.stmts[:-1], strict=True):
+                assert isinstance(actual.then_body, ir.ControlFlowBody)
+                assert isinstance(expected.then_body, ir.ControlFlowBody)
+                for got, want in zip(
+                    actual.then_body.stmts.stmts[:-1], expected.then_body.stmts.stmts[:-1], strict=True
+                ):
                     ir.assert_structural_equal(got, want)
-                actual = actual.then_body.stmts[-1]
-                expected = expected.then_body.stmts[-1]
+                actual = actual.then_body.stmts.stmts[-1]
+                expected = expected.then_body.stmts.stmts[-1]
             ir.assert_structural_equal(actual, expected)
             return duration
 
@@ -1966,10 +1979,18 @@ class Program:
             replacement = ir.MakeTuple([sliced], span)
         write = ir.AssignStmt(value, replacement, span)
         if nested:
-            write = ir.IfStmt(condition, write, None, [], span)
+            write = ir.IfStmt(
+                condition, ir.ControlFlowBody([write], [], span), ir.ControlFlowBody(span), [], span
+            )
         read = ir.EvalStmt(ir.Call(ir.GlobalVar("kernel"), [operand], ir.UnknownType(), span), span)
         statements.append(
-            ir.IfStmt(condition, write if write_then else read, read if write_then else write, [], span)
+            ir.IfStmt(
+                condition,
+                ir.ControlFlowBody([write if write_then else read], [], span),
+                ir.ControlFlowBody([read if write_then else write], [], span),
+                [],
+                span,
+            )
         )
         self.assert_stride(self.run_program(kernel, [parent, dense, condition], statements, span), None)
 
@@ -1980,8 +2001,8 @@ class Program:
         condition = ir.Var("condition", ir.ScalarType(DataType.BOOL), span)
         initial = sliced if same_pitch else dense
         statements: list[ir.Stmt] = [ir.AssignStmt(chunk, initial, span)]
-        then_body = ir.AssignStmt(chunk, sliced, span)
-        else_body = ir.AssignStmt(chunk, initial, span) if has_else else None
+        then_body = ir.ControlFlowBody([ir.AssignStmt(chunk, sliced, span)], [], span)
+        else_body = ir.ControlFlowBody([ir.AssignStmt(chunk, initial, span)] if has_else else [], [], span)
         statements.append(ir.IfStmt(condition, then_body, else_body, [], span))
         statements.append(ir.EvalStmt(ir.Call(ir.GlobalVar("kernel"), [chunk], ir.UnknownType(), span), span))
         if same_pitch:
@@ -2063,6 +2084,90 @@ class Program:
                 )
             )
             ir.assert_structural_equal(passes.optimize_orch_tensors()(before), expected)
+
+    @pytest.mark.parametrize("operation", ["reshape", "view"])
+    @pytest.mark.parametrize("source", ["pool", "rank_slice", "both"])
+    def test_graph_flattens_packed_dynamic_inputs(self, operation, source):
+        dispatch = {
+            "pool": "self.dispatch(pool)",
+            "rank_slice": "self.dispatch(table[rank])",
+            "both": "self.dispatch(pool)\n        self.dispatch(table[rank])",
+        }[source]
+        program_source = f"""
+Rows = pl.dynamic("Rows")
+Width = pl.dynamic("Width")
+Batch = pl.dynamic("Batch")
+TableWidth = pl.dynamic("TableWidth")
+Count = pl.dynamic("Count")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[Count], pl.INT32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def dispatch(self, x: pl.Tensor[[Rows, Width], pl.INT32]):
+        flat = pl.tensor.{operation}(x, [Rows * Width])
+        self.kernel(flat)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, table: pl.Tensor[[2, Batch, TableWidth], pl.INT32], rank: pl.Scalar[pl.INDEX],
+             tokens: pl.Scalar[pl.INDEX], capacity: pl.Scalar[pl.INDEX]):
+        pool = pl.tensor.create([tokens, capacity], dtype=pl.INT32)
+        {dispatch}
+"""
+        before = pl.parse_program(program_source)
+        expected_source = program_source.replace(
+            "self.dispatch(table[rank])",
+            "self.dispatch(pl.tensor.slice(table, [1, Batch, TableWidth], [rank, 0, 0], [], [0]))",
+        )
+        if source != "pool":
+            # Flattening a packed slab gives the AIV kernel a unit-stride view.
+            expected_source = expected_source.replace(
+                "pl.Tensor[[Count], pl.INT32]",
+                "pl.Tensor[[Count], pl.INT32, pl.TensorView(stride=[1], layout=pl.TensorLayout.ND)]",
+            )
+        expected = pl.parse_program(expected_source)
+
+        ir.assert_structural_equal(passes.optimize_orch_tensors()(before), expected)
+
+    @pytest.mark.parametrize("path", ["second_call", "branch", "loop_backedge"])
+    def test_graph_reshape_rejects_nonpacked_reaching_input(self, path):
+        dispatch = {
+            "second_call": "self.dispatch(packed)\n        self.dispatch(crop)",
+            "branch": """if choose:
+            selected = pl.yield_(packed)
+        else:
+            selected = pl.yield_(crop)
+        self.dispatch(selected)""",
+            "loop_backedge": """for _, (carried,) in pl.range(2, init_values=(packed,)):
+            self.dispatch(carried)
+            result = pl.yield_(crop)""",
+        }[path]
+        program = pl.parse_program(f"""
+Width = pl.dynamic("Width")
+Cap = pl.dynamic("Cap")
+Count = pl.dynamic("Count")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[Count], pl.INT32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def dispatch(self, x: pl.Tensor[[8, Width], pl.INT32]):
+        self.kernel(pl.tensor.reshape(x, [8 * Width]))
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, packed: pl.Tensor[[8, Cap], pl.INT32], parent: pl.Tensor[[8, Cap + 8], pl.INT32],
+             choose: pl.Scalar[pl.BOOL]):
+        crop = pl.tensor.slice(parent, [8, Cap], [0, 0])
+        {dispatch}
+""")
+        with pytest.raises(
+            ValueError, match="tensor.reshape requires packed ND storage on every reaching path"
+        ):
+            passes.optimize_orch_tensors()(program)
 
     @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
     @pytest.mark.parametrize("conflict", [False, True])

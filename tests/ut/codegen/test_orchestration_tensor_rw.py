@@ -1259,6 +1259,187 @@ class TestTensorReadWriteOffsetCodegen:
             assert expected in task_add_text, code
 
 
+@pytest.mark.parametrize("full_pipeline", [False, True], ids=["direct", "full-pipeline"])
+def test_reassigned_tensor_write_before_conditional_write(full_pipeline):
+    """Issue #3585: both writes and branch yields use the external tensor."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, flag: pl.Scalar[pl.INT32], out: pl.Out[pl.Tensor[[2], pl.INT32]]
+        ) -> pl.Tensor[[2], pl.INT32]:
+            out = pl.write(out, [0], flag)
+            if flag > 0:
+                out = pl.write(out, [1], flag)
+            return out
+
+    if full_pipeline:
+        code = _generate_orch_full_pipeline(Program)
+    else:
+        code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert not re.search(r"\bout_v[12]\b", code), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_sequential_reassigned_tensor_writes_then_read():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, out: pl.InOut[pl.Tensor[[2], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            out = pl.write(out, [0], value)
+            out = pl.write(out, [1], value)
+            _ = pl.read(out, [0])
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert "get_tensor_data<int32_t>(ext_out, 1," in code, code
+
+
+def test_reassigned_rank_zero_tensor_write_then_read():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, out: pl.InOut[pl.Tensor[[], pl.INT32]], value: pl.Scalar[pl.INT32]):
+            out = pl.write(out, [], value)
+            _ = pl.read(out, [])
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert "set_tensor_data<int32_t>(ext_out, 0, nullptr," in code, code
+    assert "get_tensor_data<int32_t>(ext_out, 0, nullptr)" in code, code
+
+
+def test_reassigned_tensor_write_to_slice():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, out: pl.InOut[pl.Tensor[[4], pl.INT32]], value: pl.Scalar[pl.INT32]):
+        window = pl.slice(out, [2], [1])
+        window = pl.write(window, [0], value)
+        _ = pl.read(window, [0])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    assert "Tensor window = ext_out.view(" in code, code
+    assert "set_tensor_data<int32_t>(window, 1, indices_window," in code, code
+    assert "get_tensor_data<int32_t>(window, 1," in code, code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_to_local_tensor_and_if_result():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        scratch = pl.create_tensor([2], dtype=pl.INT32)
+        if flag > 0:
+            scratch = pl.write(scratch, [0], flag)
+            _ = pl.read(scratch, [0])
+        scratch = pl.write(scratch, [1], flag)
+        _ = pl.read(scratch, [1])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    targets = re.findall(r"set_tensor_data<int32_t>\((\w+), 1, indices_\1,", code)
+    assert len(targets) == 2 and targets[0] == "scratch", code
+    # The post-if write and read must agree with the declared merge variable.
+    for target in targets:
+        assert f"get_tensor_data<int32_t>({target}, 1," in code, code
+    assert re.search(rf"\bTensor {targets[1]} = scratch;", code), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_has_trivial_loop_carry():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, out: pl.InOut[pl.Tensor[[2], pl.INT32]], value: pl.Scalar[pl.INT32]
+        ) -> pl.Tensor[[2], pl.INT32]:
+            for i in pl.range(2):
+                out = pl.write(out, [i], value)
+            first = pl.read(out, [0])
+            out = pl.write(out, [1], first)
+            return out
+
+    code = _generate_orch_full_pipeline(Program)
+    assert code.count("set_tensor_data<int32_t>(ext_out, 1,") == 2, code
+    assert "get_tensor_data<int32_t>(ext_out, 1," in code, code
+    assert not re.search(r"^\s*Tensor \w+\s*=", code, re.MULTILINE), code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+@pytest.mark.parametrize("scope_name", ["scope", "manual_scope"])
+def test_reassigned_tensor_write_can_escape_scope_with_enclosing_target(scope_name):
+    program = pl.parse(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        with pl.scope():
+            scratch = pl.create_tensor([2], dtype=pl.INT32)
+            with pl.{scope_name}():
+                scratch = pl.write(scratch, [0], flag)
+            _ = pl.read(scratch, [0])
+""")
+    assert isinstance(program, ir.Program)
+    ssa_program = passes.convert_to_ssa()(program)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.RuntimeScopeLifetimeValid)
+    assert passes.PropertyVerifierRegistry.verify(properties, ssa_program) == []
+    code = _generate_orch_code(ssa_program)
+    assert "set_tensor_data<int32_t>(scratch, 1, indices_scratch," in code, code
+    assert "get_tensor_data<int32_t>(scratch, 1," in code, code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
+def test_reassigned_tensor_write_cannot_escape_scope_with_local_target():
+    program = pl.parse("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, flag: pl.Scalar[pl.INT32]):
+        with pl.scope():
+            scratch = pl.create_tensor([2], dtype=pl.INT32)
+            scratch = pl.write(scratch, [0], flag)
+        _ = pl.read(scratch, [0])
+""")
+    assert isinstance(program, ir.Program)
+    with pytest.raises(ValueError, match="used after its AUTO runtime scope has closed"):
+        _generate_orch_code(passes.convert_to_ssa()(program))
+
+
+def test_reassigned_tensor_write_in_graph_helper():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(self, control: pl.InOut[pl.Tensor[[2], pl.INT32]]) -> pl.Tensor[[2], pl.INT32]:
+            control = pl.write(control, [0], pl.const(2, pl.INT32))
+            control = pl.write(control, [1], pl.const(3, pl.INT32))
+            return control
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, control: pl.InOut[pl.Tensor[[2], pl.INT32]]) -> pl.Tensor[[2], pl.INT32]:
+            result = self.layer(control)
+            return result
+
+    code = _generate_orch_code(passes.convert_to_ssa()(Program))
+    assert "static void pypto_graph_layer(" in code, code
+    assert code.count("set_tensor_data<int32_t>(control, 1, indices_control,") == 2, code
+    assert not _out_of_scope_tensor_refs(code), code
+
+
 class TestWindowScalarReadWriteCodegen:
     """``tensor.read`` / ``tensor.write`` on a ``pld.DistributedTensor`` window.
 
@@ -1297,6 +1478,25 @@ class TestWindowScalarReadWriteCodegen:
         assert "set_tensor_data<float>" in code, (
             f"tensor.write on a window must emit the runtime accessor:\n{code}"
         )
+
+    def test_window_reassigned_scalar_write_then_read(self):
+        @pl.program
+        class ReassignedWindowScalarRW:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                win: pl.InOut[pld.DistributedTensor[[4, 8], pl.FP32]],
+            ) -> pld.DistributedTensor[[4, 8], pl.FP32]:
+                win = pl.tensor.write(win, [1, 2], pl.const(3.0, pl.FP32))
+                _ = pl.tensor.read(win, [0, 0])
+                return win
+
+        with passes.PassContext([]):
+            program = passes.materialize_dist_tensor_ctx()(passes.convert_to_ssa()(ReassignedWindowScalarRW))
+        code = _generate_orch_code(program)
+        assert "set_tensor_data<float>(ext_win, 2," in code, code
+        assert "get_tensor_data<float>(ext_win, 2," in code, code
+        assert not _out_of_scope_tensor_refs(code), code
 
 
 @pytest.mark.parametrize("manual_dep", [False, True])

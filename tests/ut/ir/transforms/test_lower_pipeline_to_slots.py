@@ -14,6 +14,8 @@ PyPTO path builds preload / steady / drain using ordinary loops and the same
 slot MemRefs, with prefetch distance equal to stage count minus one.
 """
 
+import shlex
+
 import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
@@ -23,6 +25,8 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.text_parser import parse
 from pypto.pypto_core import codegen
 from pypto.pypto_core import ir as _ir_core
+
+from .storage_test_utils import without_pipeline_metadata
 
 _PASS_NAME = "LowerPipelineToSlots"
 
@@ -218,17 +222,20 @@ class TestGating:
         assert _slotted_memrefs(after) == {}
         assert _pipeline_loops(after)[0].attrs["pipeline_double_buffer_c"] is True
 
-    def test_pypto_planner_leaves_the_loop_for_replication(self):
-        """Under the default planner no region is emitted, so nothing is bound."""
-        after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PYPTO)
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    def test_pypto_planner_leaves_the_loop_for_replication(self, planner):
+        """Without opt-in PyPTO scheduling, these planners leave replication intact."""
+        after = _run_to_slots(SingleLoad, planner)
         assert _slotted_memrefs(after) == {}
         assert len(_pipeline_loops(after)) == 1, "the loop must stay Pipeline for LowerPipelineLoops"
+        assert "pipeline_origins" not in after.as_python()
 
     def test_ptoas_planner_slots_the_load_and_demotes_the_loop(self):
         """Under PTOAS the load takes a slot and the loop stops being a Pipeline."""
         after = _run_to_slots(SingleLoad, passes.MemoryPlanner.PTOAS)
         assert set(_slotted_memrefs(after)) == {"t"}
         assert _pipeline_loops(after) == [], "a slotted loop carries its ping-pong in the slots"
+        assert "pipeline_origins" not in after.as_python(), "PTOAS does not enter PyPTO memory reuse"
 
     def test_body_is_not_replicated(self):
         """One body, not F copies — the whole point of the transform."""
@@ -387,7 +394,7 @@ class TestFallback:
         """``InitMemRef`` shares one MemRef across a bare ``v = t`` tile copy, so
         yielding the *alias* carries the candidate's slot into the phi just as
         yielding ``t`` would. Recording only the names that literally appear in the
-        ``YieldStmt`` misses it, and the region reaches codegen anyway."""
+        yield operands misses it, and the region reaches codegen anyway."""
 
         @pl.program
         class Before:
@@ -443,7 +450,7 @@ class TestFallback:
 
     def test_load_carried_into_a_nested_loops_iter_arg(self):
         """A nested loop's ``init_values`` reach the phi through ``IterArg.initValue_``
-        rather than a ``YieldStmt``, but bind the same way. Slotting the initializer
+        and bind the same way as yield operands. Slotting the initializer
         used to leave the inner init pointing at the pre-substitution Var, which fails
         SSA verification; the loop must be declined instead."""
 
@@ -858,6 +865,36 @@ class TestSoftwarePipeline:
 
         return Before
 
+    @pytest.mark.parametrize("stage", [2, 4])
+    def test_source_origin_does_not_add_membership_constraints(self, stage):
+        """Slot scheduling keeps source attribution without changing legacy packing."""
+        before = self._program(stage, 8)
+        source_loops = _pipeline_loops(before)
+        assert len(source_loops) == 1
+        source_span = source_loops[0].span
+        after = _run_to_slots(before, passes.MemoryPlanner.PYPTO, software=True)
+        calls = [
+            stmt.value
+            for stmt in _walk_stmts(after)
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.var.type, ir.TileType)
+            and isinstance(stmt.value, ir.Call)
+        ]
+        assert calls
+        for call in calls:
+            assert "pipeline_membership" not in call.attrs
+            origin = shlex.split(call.attrs["pipeline_origins"])
+            assert len(origin) == 7
+            assert int(origin[1]) == stage
+            assert list(map(int, origin[2:6])) == [
+                source_span.begin_line,
+                source_span.begin_column,
+                source_span.end_line,
+                source_span.end_column,
+            ]
+            assert origin[6] == source_span.filename
+        assert "pipeline_origins" not in _plan_memory(after).as_python()
+
     @pytest.mark.parametrize("stage", [2, 3, 4])
     @pytest.mark.parametrize("trips", [4, 5, 64, 65])
     def test_preload_steady_and_drain(self, stage, trips):
@@ -1191,7 +1228,7 @@ class TestSoftwarePipeline:
             enable_software_pipeline=True,
         ):
             after = passes.lower_pipeline_to_slots()(Before)
-        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(without_pipeline_metadata(after), Expected)
 
     def test_forbidden_alias_operand_is_checked_by_value(self):
         @pl.program
@@ -1996,14 +2033,14 @@ class Before:
                 _index(2),
                 _index(1),
                 [],
-                function.body,
+                ir.ControlFlowBody([function.body], [], _S),
                 [],
                 _S,
             )
         else:
             step = ir.IterArg("step", ir.ScalarType(DataType.INDEX), _index(0), _S)
             next_step = ir.Add(step, _index(1), DataType.INDEX, _S)
-            body = ir.SeqStmts([function.body, ir.YieldStmt([next_step], _S)], _S)
+            body = ir.ControlFlowBody([function.body], [next_step], _S, _S)
             loop = ir.WhileStmt(
                 ir.Lt(step, _index(2), DataType.BOOL, _S),
                 [step],

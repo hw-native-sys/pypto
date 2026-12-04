@@ -116,15 +116,15 @@ int64_t ComputeGMPipeWorkspaceElements(const ProgramPtr& program, const Function
       }
 
       if (auto for_stmt = As<ForStmt>(stmt)) {
-        scan_stmts(transform_utils::FlattenToStmts(for_stmt->body_));
+        scan_stmts(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = As<IfStmt>(stmt)) {
-        scan_stmts(transform_utils::FlattenToStmts(if_stmt->then_body_));
+        scan_stmts(if_stmt->then_body_->stmts_->stmts_);
         const auto& else_body = if_stmt->else_body_;
         if (else_body) {
-          scan_stmts(transform_utils::FlattenToStmts(*else_body));
+          scan_stmts(else_body->stmts_->stmts_);
         }
       } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-        scan_stmts(transform_utils::FlattenToStmts(while_stmt->body_));
+        scan_stmts(while_stmt->body_->stmts_->stmts_);
       } else if (auto scope = As<RuntimeScopeStmt>(stmt)) {
         scan_stmts(transform_utils::FlattenToStmts(scope->body_));
       }

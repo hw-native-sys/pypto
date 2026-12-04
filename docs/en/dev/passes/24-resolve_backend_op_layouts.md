@@ -4,7 +4,7 @@ Repairs backend-required tile layouts for elementwise ops. `[N, 1]` col-major ve
 
 ## Overview
 
-After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D form with a known layout. Several PTO elementwise ops (registered in `src/backend/common/pto_ops_elementwise.cpp`) require their tile operands and result to be `row_major`. This pass repairs those local violations at the consumer:
+After `FlattenTileNdTo2D` and `InferTileMemorySpace`, every tile op is in 2-D form with a known layout. Several PTO elementwise ops (registered in `src/backend/ascend/pto_ops_elementwise.cpp`) require their tile operands and result to be `row_major`. This pass repairs those local violations at the consumer:
 
 1. For each `AssignStmt` / `EvalStmt` whose RHS is a `Call`, query `Backend::GetTileLayoutSpec(op_name)`.
 2. Skip if no spec is registered, or if all constrained tile inputs and output already use `row_major`.
@@ -151,7 +151,7 @@ class After:
 | `python/pypto/pypto_core/passes.pyi` (`resolve_backend_op_layouts`) | Type stub |
 | `tests/ut/ir/transforms/test_resolve_backend_op_layouts_pass.py` | Unit tests (binary, unary, scalar-binary on `[N, 1]` vectors, plus matrix layout coercion through `tile.move`) |
 
-Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` in `src/backend/common/pto_ops_elementwise.cpp` (e.g. row-major elementwise ops listed in `RowMajorOps()`, `tile.cast`, `tile.rsqrt`, `tile.cmps`, `tile.sort32`, `tile.mscatter`, ...).
+Layout constraints are registered per op via `BackendOpRegistryEntry::set_input_layout` / `set_output_layout` in `src/backend/ascend/pto_ops_elementwise.cpp` (e.g. row-major elementwise ops listed in `RowMajorOps()`, `tile.cast`, `tile.rsqrt`, `tile.cmps`, `tile.sort32`, `tile.mscatter`, ...).
 
 Every entry of that file's `kSimpleOps` table must name itself in exactly one of two sets, and `CheckSimpleOpLayoutClassified` fails registration otherwise:
 

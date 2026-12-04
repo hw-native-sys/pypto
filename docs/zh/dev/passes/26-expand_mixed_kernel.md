@@ -461,10 +461,17 @@ program_expanded = expand_pass(program)
 | CUBE 或 VECTOR | `tile.move`（同侧） | 按源 tile 的 `memory_space` |
 | VECTOR | 所有其他 `tile.*` 操作（`tile.add`、`tile.exp`、`tile.sub` 等） | 始终为 VECTOR（按操作名） |
 | VECTOR | `pld.tile.put`、`pld.tile.get`、`pld.tensor.put`、`pld.tensor.get` | 显式声明 `set_core_affinity(VECTOR)` —— TPUT/TGET 经由 VEC 暂存 tile 中转，ptoas 强制校验该约束 |
-| SHARED | 非 tile 操作、函数调用、控制流、标量操作 | — |
+| CUBE | `M`、`MTE1` 或 `FIX` 上的 `system.get_buf`、`system.rls_buf` | 这些流水归 AIC |
+| VECTOR | `V` 或 `MTE3` 上的 `system.get_buf`、`system.rls_buf` | 这些流水归 AIV |
+| 放置前为 SHARED | `MTE2` 上的 `system.get_buf`、`system.rls_buf` | 两种核都有该流水，每个令牌必须归属一个核 |
+| SHARED | 其他非 tile 操作、函数调用、控制流、标量操作 | 没有更具体的亲和性规则时使用此默认值 |
 | SHARED | `pld.system.notify`、`pld.system.wait` | 按 ISA 属于核无关操作（纯标量/GM），因此不声明亲和性。`notify` 额外声明了 `set_no_duplicate()`（对两种 `NotifyOp` 形式都生效）—— cube 侧的副本可能在向量 lane 的 TPUT 落盘数据之前就释放对端。`wait` 则不声明：它会*阻塞*，其 cube 侧副本是有实际作用的 |
 | MIXED | 包含 CUBE 和 VECTOR 子语句的复合语句 | — |
 | VECTOR | 区域内、固有亲和性为 SHARED、未声明 lane 的 no-duplicate 调用 | pass 内的区域放置 |
+
+在 A5 上，将函数显式声明为 AIC 或 AIV 即可确定 `MTE2` 令牌的所属核。在混合 `InCore`
+核函数中，将 `get_buf` 和 `rls_buf` 都放入 `pl.split_aiv` 区域即可指定 AIV。该 pass 在拆核前
+会拒绝位于该区域之外的 `MTE2` 令牌。[A5 手动缓冲区令牌](../../api/system.md#a5-manual-buffer-tokens)
 
 区域将 notify 放在 AIV，保留 wait 的双侧行为、显式 lane 声明和边界两端。
 放置映射只存在于本 pass 内，不写入调用属性。共享契约见
@@ -476,7 +483,7 @@ program_expanded = expand_pass(program)
 
 **拆分后的循环状态修复**：在构建 AIC/AIV 函数体时，Pass 会先保留共享的控制流骨架，因此某一侧可能暂时留下多余的 iter_args、缺失的 init value 定义，或引用已被裁剪分支局部值的 yield。Pass 会先在 DCE 前按固定顺序修复这些情况，再在 DCE 后做一次循环状态归一化，因为某些仅用于过渡的共享别名会在 DCE 后消失，进而让相应 iter_arg 变成真正可删除。最后再运行一次 DCE，清理第二次裁剪后暴露出的 init-value 链。
 
-**哪些 carry 算存活**：循环体、while 条件中的引用，以及对应循环结果在循环后的使用，都会作为存活性分析的初始依据。即使最终结果未使用，仅被 while 条件读取的 carry 也必须保留。只被循环自身尾部 yield 读取的 iter_arg，只要它喂入的槽位存活，它本身就存活——多级 FIFO 正是这种形状：第 `N` 级除了把自己轮转进第 `N-1` 级的那条 yield 之外别无读者。因此存活性分析要在 yield 上做闭包，而不是只看函数体；裁剪后还会断言"while 条件和保留下来的 yield 值均不会引用刚被删除的 carry"。删错 carry 会留下一个自由变量，后续没有任何 Pass 会拒绝它，最终由 PTO codegen 以 "no MLIR mapping for MemRef base ..." 报出。
+**哪些 carry 算存活**：循环体、while 条件中的引用，以及对应循环结果在循环后的使用，都会作为存活性分析的初始依据。即使最终结果未使用，仅被 while 条件读取的 carry 也必须保留。只被循环的 `ControlFlowBody::yield_values_` 读取的 iter_arg，只要它喂入的槽位存活，它本身就存活——多级 FIFO 正是这种形状：第 `N` 级除了把自己轮转进第 `N-1` 级的那条 yield 之外别无读者。因此存活性分析要在 yield 上做闭包，而不是只看函数体；裁剪后还会断言"while 条件和保留下来的 yield 值均不会引用刚被删除的 carry"。删错 carry 会留下一个自由变量，后续没有任何 Pass 会拒绝它，最终由 PTO codegen 以 "no MLIR mapping for MemRef base ..." 报出。
 
 **Group 包装函数的参数化返回**：新建的 Group 包装函数在所有
 返回位置都能追踪到参数回写（经 `return_lineage::ReturnedParamIndices`）时，
@@ -695,6 +702,21 @@ A5 两端 init 接受 `nosplit` 和 `acc_push_epilogue={layout, quant, relu}`。
 
 `nz2nd` 生成行优先无分形 Vec tile，`nz2dn` 生成列优先无分形 tile。`nz2nz` 使用列优先块布局、行优先子布局，仅支持 FP32 `no_convert`。
 
-`no_convert` 保持 FP32/INT32。`f32_f16` 和 `f32_bf16` 转换 FP32。`deqf16_scalar` 和 `deqf16_vec` 将 INT32 转为 FP16。`qf322f16_pre_scalar` 将 FP32 转为 FP16。量化前的 ReLU 可选 `no_relu` 或 `normal_relu`。使用 Acc 输入、`dir_mask=1`、`nosplit=true`，push/pop 用 `split=0`。Free 从 pop 继承 split 和 id。提供 epilogue 时 Python 默认 `nosplit=true`，其余情况保留省略。ND 简写要求 FP32 Acc 输入。`c2v_dtype` 选择 FP32、FP16 或 BF16 传输类型，pop 使用相同类型。`c2v_dtype` / `pre_relu` 与结构化 epilogue 互斥。标量控制值为 FP32。向量控制字为 packed i64/u64，从无分形行优先 Mat 移至同布局的 Scaling，与 MX 控制区独立。`[1, N]` 必须完全有效，`N > 0`、为 16 的倍数且覆盖生产者列数。Scaling 的规划预算为 4 KiB，控制字在 TPUSH 完成前不可改写，分配保持到函数结束。`deqf16_scalar` 和 `qf322f16_pre_scalar` 用标量 setter，`deqf16_vec` 用向量 setter，其余模式禁止 setter。配置与同 id 的 TPUSH 在同块且先于 TPUSH。请在向量 setter 前准备 Scaling tile，或在生成 Scaling tile 的操作之后重新调用 setter。控制流、另一 id 的 setter 或 `pre_quant` 写回会使旧状态失效。含 setter 的 pipeline 及祖先（含 stage=1）降为顺序循环。 以 32×16 向量量化为例，两端 init 均传 `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}`，A5 省略 `local_slot_num`，消费者按 `slot_size * slot_num` 保留完整环缓冲区（本例 2048 字节），push 前调用 `pl.set_quant_vector(controls, id=0)`，push/pop 均用 `split=0`。
+A5 FIFO 在 NZ2ND 和 NZ2DN 布局下支持以下模式
+
+| Acc 输入 | FIFO 输出 | 标量模式 | 按列模式 |
+| -------- | --------- | -------- | -------- |
+| INT32 | INT8 | `req8_scalar` | `req8_vec` |
+| INT32 | UINT8 | `req8_scalar` | — |
+| INT32 | FP16 | `deqf16_scalar` | `deqf16_vec` |
+| INT32 | BF16 | `qs322bf16_pre_scalar` | `qs322bf16_pre_vec` |
+| FP32 | INT8 | `qf322b8_pre_scalar` | `qf322b8_pre_vec` |
+| FP32 | UINT8 | `qf322b8_pre_scalar` | — |
+| FP32 | FP16 | `qf322f16_pre_scalar` | — |
+| FP32 | BF16 | `qf322bf16_pre_scalar` | — |
+| FP32 | HF8 | `qf322hif8_pre_scalar` | — |
+| FP32 | FP8E4M3FN | `qf322fp8_pre_scalar` | — |
+
+`no_convert` 保持 FP32/INT32。`f32_f16` 和 `f32_bf16` 转换 FP32，无需 scale。量化前的 ReLU 可选 `no_relu` 或 `normal_relu`。使用 Acc 输入、`dir_mask=1`、`nosplit=true`，push/pop 用 `split=0`。Free 从 pop 继承 split 和 id。提供 epilogue 时 Python 默认 `nosplit=true`，其余情况保留省略。ND 简写要求 FP32 Acc 输入。`c2v_dtype` 选择 FP32、FP16 或 BF16 传输类型，pop 使用相同类型。`c2v_dtype` / `pre_relu` 与结构化 epilogue 互斥。标量控制值为 FP32。向量控制字为 packed i64/u64，从无分形行优先 Mat 移至同布局的 Scaling，与 MX 控制区独立。`[1, N]` 必须完全有效，`N > 0`、为 16 的倍数且覆盖生产者列数。Scaling 的规划预算为 4 KiB，控制字在 TPUSH 完成前不可改写，分配保持到函数结束。标量模式使用 `pl.set_quant_scalar`，按列模式使用 `pl.set_quant_vector`。生成有符号字节时，每个打包控制字需设置第 46 位。配置与同 id 的 TPUSH 在同块且先于 TPUSH。请在向量 setter 前准备 Scaling tile，或在生成 Scaling tile 的操作之后重新调用 setter。控制流、另一 id 的 setter 或 `pre_quant` 写回会使旧状态失效。含 setter 的 pipeline 及祖先（含 stage=1）降为顺序循环。 以 32×16 向量量化为例，两端 init 均传 `dir_mask=1, slot_size=1024, slot_num=2, id=0, nosplit=True, acc_push_epilogue={"layout": "nz2nd", "quant": "deqf16_vec", "relu": "no_relu"}`，A5 省略 `local_slot_num`，消费者按 `slot_size * slot_num` 保留完整环缓冲区（本例 2048 字节），push 前调用 `pl.set_quant_vector(controls, id=0)`，push/pop 均用 `split=0`。
 
 `MixedKernelExpanded` 校验类型、物理布局、转换后槽位字节数、本地环容量及两端 id。当前 PTOAS 要求同 id 使用同一消费者 tile 类型。NZ2NZ 使用 Vec 的 512 字节装箱。验证器检查直线代码和简单布尔分支的端点计数，包括跨 Group 的共享实参与每次调用的布尔字面量绑定。调度任一 Fixpipe 端点的 Group 均须包含其匹配对端。同一对端点可以一起出现在多个 Group 中。跟踪嵌套块内尚未释放的槽位，验证环深度及 FIFO 释放顺序。请在 Orchestration 中编写条件调度。Spmd wrapper 传递实参并直接调度 Group。其他手写控制流由作者保证两端消息配对。自动设置要保留显式非 ND 布局时，A5 要求仅传输 Acc→Vec、`split=0`，且无手写管道设置。两端 init 使用同一布局，Buffer IR 同样适用。双向传输请显式分设管道，或执行行优先 move 后再做实际转置。省略布局时沿用原管道。transpose scratch 使用自身 SSA 类型。序列化、结构比较/哈希和打印保留 `ir::AccPushEpilogue`。`PipeDirectionMetadata` 记录 `acc_push_layouts`、`has_acc_push`、`has_non_acc_push` 、`has_nonzero_split` 和 `non_fp32_acc_push`。`CreateInitializePipe` 在两端写入契约。GlobalTensor FIFO 有独立契约。`test_c2v_fixpipe.py` 覆盖两端校验、往返和两种 Buffer IR 模式的真实 PTOAS 编译。JIT 系统用例以精确整数 golden 和行优先真实转置为对照，核对非方形 DN 转置视图。显式 AIC/AIV JIT 核由 `jit.incore` 声明，由 `CORE_GROUP` 调度。

@@ -92,8 +92,7 @@ def test_python_print_function_with_annotations():
     add = ir.Add(x, y, dtype, span)
     z = ir.Var("z", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(z, add, span)
-    yield_stmt = ir.YieldStmt([z], span)
-    body = ir.SeqStmts([assign, yield_stmt], span)
+    body = ir.SeqStmts([assign, ir.ReturnStmt([z], span)], span)
 
     func = ir.Function("add_func", [x, y], [ir.ScalarType(dtype)], body, span)
     result = func.as_python()
@@ -146,7 +145,7 @@ def test_python_print_if_stmt_basic():
     c1 = ir.ConstInt(1, dtype, span)
     assign = ir.AssignStmt(y, c1, span)
 
-    if_stmt = ir.IfStmt(condition, assign, None, [], span)
+    if_stmt = ir.IfStmt(condition, ir.ControlFlowBody([assign], [], span), ir.ControlFlowBody(span), [], span)
     result = if_stmt.as_python()
 
     assert "if" in result
@@ -168,7 +167,7 @@ def test_python_print_for_stmt_basic():
     mul = ir.Mul(i, c2, dtype, span)
     assign = ir.AssignStmt(x, mul, span)
 
-    for_stmt = ir.ForStmt(i, start, stop, step, [], assign, [], span)
+    for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([assign], [], span), [], span)
     result = for_stmt.as_python()
 
     assert "for" in result
@@ -195,7 +194,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -208,7 +207,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -223,7 +222,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(2, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -237,7 +236,7 @@ def test_python_print_for_range_concise_forms():
         ir.ConstInt(24, dtype, span),
         ir.ConstInt(3, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -259,7 +258,7 @@ def test_python_print_for_range_concise_with_var_bounds():
         ir.ConstInt(8, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -274,7 +273,7 @@ def test_python_print_for_range_concise_with_var_bounds():
         ir.ConstInt(8, dtype, span),
         s,
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
     )
@@ -296,7 +295,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(4, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Unroll,
@@ -310,7 +309,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(16, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Parallel,
@@ -324,7 +323,7 @@ def test_python_print_for_range_concise_unroll_and_parallel():
         ir.ConstInt(16, dtype, span),
         ir.ConstInt(1, dtype, span),
         [],
-        body,
+        ir.ControlFlowBody(body, [], span),
         [],
         span,
         kind=ir.ForKind.Parallel,
@@ -448,30 +447,24 @@ def test_python_print_op_with_attributes():
     assert "b" in result
 
 
-def test_python_print_yield_stmt():
-    """Test yield statement printing."""
+def test_python_print_control_flow_body():
+    """Test printing a control-flow body with a yield operand."""
     span = ir.Span.unknown()
     dtype = DataType.INT64
     x = ir.Var("x", ir.ScalarType(dtype), span)
     y = ir.Var("y", ir.ScalarType(dtype), span)
 
-    # Yield with no values
-    yield_empty = ir.YieldStmt(span)
-    result = yield_empty.as_python()
-    assert "yield_" in result
-
-    # Yield with single value
-    yield_single = ir.YieldStmt([x], span)
-    result = yield_single.as_python()
-    assert "yield_" in result
-    assert "x" in result
-
-    # Yield with multiple values
-    yield_multi = ir.YieldStmt([x, y], span)
-    result = yield_multi.as_python()
-    assert "yield_" in result
-    assert "x" in result
-    assert "y" in result
+    cond = ir.ConstBool(True, span)
+    for values in ([], [x], [x, y]):
+        body = ir.ControlFlowBody([], list(values), span)
+        phis = [ir.Var(f"phi{i}", value.type, span) for i, value in enumerate(values)]
+        text = ir.IfStmt(cond, body, body, phis, span).as_python()
+        if values:
+            assert "yield_(" in text
+            for value in values:
+                assert value.name_hint in text
+        else:
+            assert "pass" in text
 
 
 def test_python_print_seq_stmts():
@@ -701,13 +694,12 @@ def test_python_print_complex_nested_function():
     update_sum = ir.AssignStmt(sum_var, add_expr, span)
 
     # For loop
-    for_stmt = ir.ForStmt(i, start, n, step, [], update_sum, [], span)
+    for_stmt = ir.ForStmt(i, start, n, step, [], ir.ControlFlowBody([update_sum], [], span), [], span)
 
     # Yield sum
-    yield_stmt = ir.YieldStmt([sum_var], span)
 
     # Function body
-    body = ir.SeqStmts([init_sum, for_stmt, yield_stmt], span)
+    body = ir.SeqStmts([init_sum, for_stmt, ir.ReturnStmt([sum_var], span)], span)
     func = ir.Function("loop_sum", [n], [ir.ScalarType(dtype)], body, span)
 
     result = func.as_python()
@@ -949,7 +941,7 @@ def test_python_print_while_stmt_natural():
     add = ir.Add(x, one, dtype, span)
     assign = ir.AssignStmt(x, add, span)
 
-    while_stmt = ir.WhileStmt(condition, [], assign, [], span)
+    while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody([assign], [], span), [], span)
     result = while_stmt.as_python()
 
     assert "while" in result
@@ -974,12 +966,12 @@ def test_python_print_while_stmt_ssa_single_iter_arg():
     # Body: yield x + 1
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     # Return var
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax with pl.while_()
@@ -1012,13 +1004,13 @@ def test_python_print_while_stmt_ssa_multiple_iter_args():
     two = ir.ConstInt(2, dtype, span)
     x_add = ir.Add(x_iter, one, dtype, span)
     y_mul = ir.Mul(y_iter, two, dtype, span)
-    yield_stmt = ir.YieldStmt([x_add, y_mul], span)
+    body = ir.ControlFlowBody([], [x_add, y_mul], span, span)
 
     # Return vars
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
     y_final = ir.Var("y_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], yield_stmt, [x_final, y_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], body, [x_final, y_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax
@@ -1049,11 +1041,11 @@ def test_python_print_while_stmt_with_complex_condition():
     # Body
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     assert "pl.while_" in result
@@ -1076,7 +1068,7 @@ def test_python_print_nested_while_loops():
     inner_condition = ir.Lt(y_iter, three, dtype, span)
     one = ir.ConstInt(1, dtype, span)
     y_add = ir.Add(y_iter, one, dtype, span)
-    inner_yield = ir.YieldStmt([y_add], span)
+    inner_yield = ir.ControlFlowBody([], [y_add], span, span)
     y_final = ir.Var("y_final", ir.ScalarType(dtype), span)
     inner_while = ir.WhileStmt(inner_condition, [y_iter], inner_yield, [y_final], span)
 
@@ -1087,7 +1079,7 @@ def test_python_print_nested_while_loops():
     outer_condition = ir.Lt(x_iter, ten, dtype, span)
     # Outer body contains inner while and yield
     x_add = ir.Add(x_iter, one, dtype, span)
-    outer_body = ir.SeqStmts([inner_while, ir.YieldStmt([x_add], span)], span)
+    outer_body = ir.ControlFlowBody([inner_while], [x_add], span, span)
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
     outer_while = ir.WhileStmt(outer_condition, [x_iter], outer_body, [x_final], span)
 
@@ -1111,7 +1103,7 @@ def test_python_print_program_preserves_function_type():
     tensor_type = ir.TensorType([dim, dim], DataType.FP32)
 
     x = ir.Var("x", tensor_type, span)
-    yield_stmt = ir.YieldStmt([x], span)
+    yield_stmt = ir.ReturnStmt([x], span)
 
     # Create function with InCore type
     func = ir.Function("test_func", [x], [tensor_type], yield_stmt, span, type=ir.FunctionType.InCore)
@@ -1132,7 +1124,7 @@ def test_python_print_program_opaque_function_type():
     span = ir.Span.unknown()
     dtype = DataType.INT64
     x = ir.Var("x", ir.ScalarType(dtype), span)
-    yield_stmt = ir.YieldStmt([x], span)
+    yield_stmt = ir.ReturnStmt([x], span)
 
     # Create function with default Opaque type
     func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], yield_stmt, span)
@@ -1226,8 +1218,7 @@ def test_python_print_concise_preserves_function_signature():
     add = ir.Add(x, y, dtype, span)
     z = ir.Var("z", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(z, add, span)
-    yield_stmt = ir.YieldStmt([z], span)
-    body = ir.SeqStmts([assign, yield_stmt], span)
+    body = ir.SeqStmts([assign, ir.ReturnStmt([z], span)], span)
 
     func = ir.Function("add_func", [x, y], [ir.ScalarType(dtype)], body, span)
     result = func.as_python(concise=True)
@@ -1253,10 +1244,10 @@ def test_python_print_concise_yield_assignment():
     condition = ir.Lt(x_iter, ten, dtype, span)
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.YieldStmt([add], span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 
     verbose_result = while_stmt.as_python()
     concise_result = while_stmt.as_python(concise=True)
@@ -1313,7 +1304,7 @@ def test_python_print_distinct_iter_args_same_name_hint_disambiguated():
         acc = ir.IterArg("acc", scalar_ty, ir.ConstInt(0, dtype, span), span)
         loop_var = ir.Var(loop_name, scalar_ty, span)
         rv = ir.Var(rv_name, scalar_ty, span)
-        body = ir.YieldStmt([ir.Add(acc, one, dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(acc, one, dtype, span)], span, span)
         for_stmt = ir.ForStmt(
             loop_var,
             ir.ConstInt(0, dtype, span),
@@ -1358,7 +1349,7 @@ def test_python_print_distinct_iter_args_disambiguated_at_stmt_root():
         acc = ir.IterArg("acc", scalar_ty, ir.ConstInt(0, dtype, span), span)
         loop_var = ir.Var(loop_name, scalar_ty, span)
         rv = ir.Var(rv_name, scalar_ty, span)
-        body = ir.YieldStmt([ir.Add(acc, one, dtype, span)], span)
+        body = ir.ControlFlowBody([], [ir.Add(acc, one, dtype, span)], span, span)
         return ir.ForStmt(
             loop_var,
             ir.ConstInt(0, dtype, span),
@@ -1398,7 +1389,7 @@ def test_python_print_dangling_iter_arg_use_disambiguated():
     # pointer-identity bug surfaced as a dangling use.
     loop_var = ir.Var("i", scalar_ty, span)
     rv = ir.Var("acc_final", scalar_ty, span)
-    body = ir.YieldStmt([ir.Add(stale_acc, one, dtype, span)], span)
+    body = ir.ControlFlowBody([], [ir.Add(stale_acc, one, dtype, span)], span, span)
     for_stmt = ir.ForStmt(
         loop_var,
         ir.ConstInt(0, dtype, span),

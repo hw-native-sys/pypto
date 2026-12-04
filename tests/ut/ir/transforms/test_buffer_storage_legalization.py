@@ -84,18 +84,12 @@ def _base(expr: ir.Expr) -> int:
     return _memref(expr).base_.unique_id
 
 
-def _yield(body: ir.Stmt) -> ir.YieldStmt:
-    result = ir.get_last_yield_stmt(body)
-    assert result is not None
-    return result
-
-
 def _assert_canonical_arms(storage: _Storage) -> None:
     assert storage.branches
     for branch in storage.branches:
-        assert branch.else_body is not None
+        assert not branch.return_vars or branch.has_else()
         for body in [branch.then_body, branch.else_body]:
-            values = _yield(body).value
+            values = body.yield_values
             for result, value in zip(branch.return_vars, values, strict=True):
                 if isinstance(result.type, ir.TileType):
                     assert _base(result) == _base(value)
@@ -211,21 +205,25 @@ def test_branch_yields_inside_transparent_scopes(planner, scope_kind, fresh_prod
 
     class WrapArms(ir.IRMutator):
         def visit_if_stmt(self, op: ir.IfStmt) -> ir.Stmt:
-            def wrap(body: ir.Stmt) -> ir.Stmt:
+            def wrap(region: ir.ControlFlowBody) -> ir.ControlFlowBody:
                 # An unrelated region's yields must not receive the outer copies.
                 nested = ir.IfStmt(
-                    op.condition, ir.YieldStmt([], op.span), ir.YieldStmt([], op.span), [], op.span
+                    op.condition,
+                    ir.ControlFlowBody([], [], op.span, op.span),
+                    ir.ControlFlowBody([], [], op.span, op.span),
+                    [],
+                    op.span,
                 )
-                body = ir.SeqStmts([nested, body], op.span)
+                body: ir.Stmt = ir.SeqStmts([nested, *region.stmts.stmts], op.span)
                 if scope_kind in ("split", "nested"):
                     body = ir.SplitAivScopeStmt(
                         ir.SplitMode.UP_DOWN, count=2, name_hint="split_arm", body=body, span=op.span
                     )
                 if scope_kind in ("runtime", "nested"):
                     body = ir.RuntimeScopeStmt(manual=True, name_hint="runtime_arm", body=body, span=op.span)
-                return ir.SeqStmts([body], op.span)
+                return region.with_stmts([body])
 
-            assert op.else_body is not None
+            assert op.has_else()
             return ir.IfStmt(op.condition, wrap(op.then_body), wrap(op.else_body), op.return_vars, op.span)
 
     after = _legalize(WrapArms().visit_program(before), planner)
@@ -240,32 +238,26 @@ def test_branch_yields_inside_transparent_scopes(planner, scope_kind, fresh_prod
 
     nested_branches = 0
     for body in (branch.then_body, branch.else_body):
-        assert body is not None
-        scopes = []
-        while isinstance(body, (ir.SeqStmts, ir.SplitAivScopeStmt, ir.RuntimeScopeStmt)):
-            if isinstance(body, ir.SeqStmts):
-                for child in body.stmts:
-                    if isinstance(child, ir.IfStmt):
-                        assert not _yield(child.then_body).value
-                        assert child.else_body is not None and not _yield(child.else_body).value
-                        nested_branches += 1
-                if not fresh_producer and isinstance(body.stmts[-1], ir.YieldStmt):
-                    move = body.stmts[-2]
-                    assert isinstance(move, ir.AssignStmt) and isinstance(move.value, ir.Call)
-                    assert move.value.op.name == _MOVE
-                    assert _yield(body).value[0].same_as(move.var)
-                    assert scopes  # Transfer remains inside the branch's transparent scope.
-                body = body.stmts[-1]
-            else:
-                if isinstance(body, ir.SplitAivScopeStmt):
-                    assert body.split == ir.SplitMode.UP_DOWN and body.count == 2
-                    assert body.name_hint == "split_arm"
-                else:
-                    assert body.manual and body.name_hint == "runtime_arm"
-                scopes.append(type(body))
-                body = body.body
-        assert len(scopes) == (2 if scope_kind == "nested" else 1)
-        assert isinstance(body, ir.YieldStmt)
+        stmts = body.stmts.stmts
+        scope = stmts[0]
+        if scope_kind in ("runtime", "nested"):
+            assert isinstance(scope, ir.RuntimeScopeStmt)
+            assert scope.manual and scope.name_hint == "runtime_arm"
+            scope = scope.body
+        if scope_kind in ("split", "nested"):
+            assert isinstance(scope, ir.SplitAivScopeStmt)
+            assert scope.split == ir.SplitMode.UP_DOWN and scope.count == 2
+            assert scope.name_hint == "split_arm"
+            scope = scope.body
+        if not fresh_producer:
+            move = ir.flatten_to_stmts(scope)[-1]
+            assert isinstance(move, ir.AssignStmt) and isinstance(move.value, ir.Call)
+            assert move.value.op.name == _MOVE
+            assert body.yield_values[0].same_as(move.var)
+        for child in ir.flatten_to_stmts(scope):
+            if isinstance(child, ir.IfStmt):
+                assert not child.then_body.yield_values and not child.else_body.yield_values
+                nested_branches += 1
     assert nested_branches == 2
     with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
         ir.assert_structural_equal(passes.materialize_semantic_aliases()(after), after)
@@ -322,7 +314,7 @@ def _simulate_parallel_moves(loop, expected):
     """Execute the explicit transfer writes using distinct old carry payloads."""
     memory = {_base(argument): i for i, argument in enumerate(loop.iter_args)}
     assert len(memory) == len(loop.iter_args)
-    statements = loop.body.stmts if isinstance(loop.body, ir.SeqStmts) else [loop.body]
+    statements = loop.body.stmts.stmts
     moves = []
     for statement in statements:
         if not isinstance(statement, ir.AssignStmt):
@@ -335,7 +327,7 @@ def _simulate_parallel_moves(loop, expected):
         memory[_base(statement.var)] = memory[source]
         moves.append(statement)
     assert moves, "the permutation must exercise explicit writes"
-    assert [memory[_base(value)] for value in _yield(loop.body).value] == expected
+    assert [memory[_base(value)] for value in loop.body.yield_values] == expected
     assert all(
         _base(result) == _base(argument)
         for result, argument in zip(loop.return_vars, loop.iter_args, strict=True)
@@ -364,7 +356,7 @@ def test_live_loop_input_is_copied_before_any_iteration(planner, while_loop):
     assert _base(entry.value.args[0]) == original
     # The entry copy is outside the body, so a zero-trip For/While still has the
     # original carried value. Neither a body producer nor a writeback may clobber a.
-    body_statements = loop.body.stmts if isinstance(loop.body, ir.SeqStmts) else [loop.body]
+    body_statements = loop.body.stmts.stmts
     assert all(statement is not entry for statement in body_statements)
     assert all(
         _base(statement.var) != original

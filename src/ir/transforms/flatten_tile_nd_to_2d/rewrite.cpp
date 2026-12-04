@@ -246,6 +246,10 @@ VarPtr TryFoldNdAssembleOffset(const CallPtr& call, const AssignStmtPtr& assign,
           span),
   };
 
+  for (size_t i = 3; i < call->args_.size(); ++i) {
+    new_args.push_back(Substitute(call->args_[i], ctx.var_map));
+  }
+
   auto deduced = op_registry.Create("tile.assemble", new_args, call->kwargs_, span);
   CallPtr new_call = std::make_shared<Call>(
       deduced->op_, deduced->args_, deduced->kwargs_, deduced->attrs_,
@@ -409,6 +413,13 @@ ExprPtr PackedRowWindowOffsets(const AccPackingPlan& plan, const ExprPtr& offset
  * post-pass diagnostics, IR traces and `loc()` point at the offending source
  * line rather than the `def` line.
  */
+ControlFlowBodyPtr FinishBody(const ControlFlowBodyPtr& body, std::vector<StmtPtr> statements,
+                              const FlattenContext& ctx) {
+  std::vector<ExprPtr> values;
+  for (const auto& value : body->yield_values_) values.push_back(Substitute(value, ctx.var_map));
+  return body->WithStmts(std::move(statements))->WithYieldValues(std::move(values));
+}
+
 std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenContext& ctx,
                                    const OpRegistry& op_registry) {
   std::vector<StmtPtr> result;
@@ -585,17 +596,6 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       continue;
     }
 
-    // YieldStmt: substitute variables
-    if (auto yield = As<YieldStmt>(stmt)) {
-      std::vector<ExprPtr> new_values;
-      new_values.reserve(yield->value_.size());
-      for (const auto& v : yield->value_) {
-        new_values.push_back(Substitute(v, ctx.var_map));
-      }
-      result.push_back(std::make_shared<YieldStmt>(new_values, yield->span_));
-      continue;
-    }
-
     // SeqStmts: recurse
     if (auto seq = As<SeqStmts>(stmt)) {
       auto inner = TransformBody(seq->stmts_, ctx, op_registry);
@@ -639,24 +639,20 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       auto new_cond = Substitute(if_stmt->condition_, ctx.var_map);
 
       auto then_ctx = ctx;
-      auto then_stmts = FlattenToStmts(if_stmt->then_body_);
+      auto then_stmts = if_stmt->then_body_->stmts_->stmts_;
       auto new_then = TransformBody(then_stmts, then_ctx, op_registry);
-      // Extract yield types before moving the vector
-      auto yield_types = FindYieldTypes(new_then);
-      auto new_then_body = SeqStmts::Flatten(std::move(new_then), if_stmt->then_body_->span_);
-
+      auto new_then_body = FinishBody(if_stmt->then_body_, std::move(new_then), then_ctx);
       FlattenContext else_ctx = ctx;
-      std::optional<StmtPtr> new_else_body;
-      if (if_stmt->else_body_.has_value()) {
-        auto else_stmts = FlattenToStmts(*if_stmt->else_body_);
+      auto new_else_body = if_stmt->else_body_;
+      if (if_stmt->HasElse()) {
+        auto else_stmts = if_stmt->else_body_->stmts_->stmts_;
         auto new_else = TransformBody(else_stmts, else_ctx, op_registry);
-        new_else_body = SeqStmts::Flatten(std::move(new_else), (*if_stmt->else_body_)->span_);
+        new_else_body = FinishBody(if_stmt->else_body_, std::move(new_else), else_ctx);
       }
 
       // Update return_vars types based on yield types (positional matching)
-      if (yield_types.empty() && new_else_body.has_value()) {
-        yield_types = FindYieldTypes(FlattenToStmts(*new_else_body));
-      }
+      std::vector<TypePtr> yield_types;
+      for (const auto& value : new_then_body->yield_values_) yield_types.push_back(value->GetType());
       std::vector<VarPtr> new_return_vars;
       new_return_vars.reserve(if_stmt->return_vars_.size());
       for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
@@ -700,9 +696,9 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         new_iter_args.push_back(new_ia);
       }
 
-      auto body_stmts = FlattenToStmts(for_stmt->body_);
+      auto body_stmts = for_stmt->body_->stmts_->stmts_;
       auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = SeqStmts::Flatten(std::move(new_body_stmts), for_stmt->body_->span_);
+      auto new_body = FinishBody(for_stmt->body_, std::move(new_body_stmts), body_ctx);
 
       // Update return_vars types to match iter_arg types (positional matching)
       std::vector<VarPtr> new_return_vars;
@@ -747,9 +743,9 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       }
 
       auto new_cond = Substitute(while_stmt->condition_, body_ctx.var_map);
-      auto body_stmts = FlattenToStmts(while_stmt->body_);
+      auto body_stmts = while_stmt->body_->stmts_->stmts_;
       auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = SeqStmts::Flatten(std::move(new_body_stmts), while_stmt->body_->span_);
+      auto new_body = FinishBody(while_stmt->body_, std::move(new_body_stmts), body_ctx);
 
       // Update return_vars types to match iter_arg types (positional matching)
       std::vector<VarPtr> new_return_vars;

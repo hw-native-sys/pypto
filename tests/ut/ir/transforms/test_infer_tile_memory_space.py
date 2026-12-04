@@ -4383,15 +4383,15 @@ for n in pl.range(2):
             ]
 
         (loop,) = [stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.ForStmt)]
-        assert isinstance(loop.body, ir.SeqStmts)
+        assert isinstance(loop.body, ir.ControlFlowBody)
         before_loop = kernel.body.stmts[: kernel.body.stmts.index(loop)]
         (panel,) = loads_from(before_loop, lhs_scale)
-        assert not loads_from(loop.body.stmts, lhs_scale)
+        assert not loads_from(loop.body.stmts.stmts, lhs_scale)
         assert not loads_from(before_loop, rhs_scale)
-        assert len(loads_from(loop.body.stmts, rhs_scale)) == 1
+        assert len(loads_from(loop.body.stmts.stmts, rhs_scale)) == 1
         extracts = [
             stmt
-            for stmt in loop.body.stmts
+            for stmt in loop.body.stmts.stmts
             if isinstance(stmt, ir.AssignStmt)
             and isinstance(stmt.value, ir.Call)
             and stmt.value.op.name == _OP_TILE_EXTRACT

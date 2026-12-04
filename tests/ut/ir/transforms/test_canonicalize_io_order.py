@@ -21,13 +21,11 @@ any stale ``pipeline_stages`` attr on exit, so the Expected programs use plain
 ``pl.range`` — matching the post-pass state.
 """
 
-import re
-from typing import cast
-
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
-from pypto.language.parser.text_parser import parse as _parse_text
+
+from .storage_test_utils import without_pipeline_metadata
 
 
 def _run_pass(program: ir.Program) -> ir.Program:
@@ -504,10 +502,7 @@ class TestCanonicalizeIOOrder:
         ir.assert_structural_equal(After, Expected)
 
     def test_yield_terminator_stays_last_after_store_sinks(self):
-        """A trailing ``YieldStmt`` is peeled off the region, the remaining
-        non-terminator stmts are priority-sorted, then the terminator is
-        re-appended last — so a sunk ``tile.store`` can never end up after the
-        yield (which would make the store unreachable).
+        """Priority sorting can sink a tile.store while preserving the branch yield.
 
         Body in source order is ``[load t, store(t), nxt = acc + i, yield(nxt)]``.
         Categories of the 3 non-terminators: ``t``=Load(1), ``store``=Store(3),
@@ -723,7 +718,7 @@ class TestCanonicalizeIOOrder:
         # The transient Pipeline marker must be demoted to Sequential.
         assert loop.kind == ir.ForKind.Sequential
 
-        body = loop.body
+        body = loop.body.stmts
         assert isinstance(body, ir.SeqStmts)
         stmts = list(body.stmts)
         assert len(stmts) == 6
@@ -755,15 +750,13 @@ def _run_lower_then_canon(program: ir.Program) -> ir.Program:
     (LowerPipelineLoops), then reorder (CanonicalizeIOOrder) — the real pipeline
     order — under the conftest's default full verification.
 
-    SkewCrossCorePipeline stamps a transient ``pipeline_membership`` attr on its
-    clones (a MemoryReuse buffer-separation hint, stripped downstream by
-    MemoryReuse); it is not part of the loop *shape* this flow asserts, so re-emit
-    without it before comparing."""
+    The lowering passes stamp transient membership and diagnostic origins for
+    MemoryReuse. This comparison asserts loop shape; remove only those two hints
+    through IR nodes so unrelated Call attributes remain part of the assertion."""
     skewed = passes.skew_cross_core_pipeline()(program)
     lowered = passes.lower_pipeline_loops()(skewed)
     canon = passes.canonicalize_io_order()(lowered)
-    text = re.sub(r',\s*attrs=\{"pipeline_membership":\s*"[^"]*"\}', "", ir.python_print(canon))
-    return cast(ir.Program, _parse_text(text, filename="<strip-membership>"))
+    return without_pipeline_metadata(canon)
 
 
 class TestCanonicalizeCrossCore:

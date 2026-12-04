@@ -238,19 +238,19 @@ class InitializationChecker : public IRVisitor {
     VisitExpr(stmt->condition_);
     if (auto condition = As<ConstBool>(stmt->condition_)) {
       if (condition->value_) {
-        VisitStmt(stmt->then_body_);
-      } else if (stmt->else_body_) {
-        VisitStmt(*stmt->else_body_);
+        VisitControlFlowBody(stmt->then_body_);
+      } else if (stmt->HasElse()) {
+        VisitControlFlowBody(stmt->else_body_);
       }
       return;
     }
     const auto checkpoint = journal_.size();
-    VisitStmt(stmt->then_body_);
+    VisitControlFlowBody(stmt->then_body_);
     // Snapshot only final intervals changed by this arm, not the entire state.
     // Merged-away insertions need no entry: their surviving interval covers
     // them. Incoming facts already survive Undo without being intersected.
     std::map<const Var*, Intervals> then_changes;
-    if (stmt->else_body_) {
+    if (stmt->HasElse()) {
       for (size_t i = checkpoint; i < journal_.size(); ++i) {
         const auto& change = journal_[i];
         if (!change.inserted) continue;
@@ -260,8 +260,8 @@ class InitializationChecker : public IRVisitor {
       }
     }
     Undo(checkpoint);
-    if (stmt->else_body_) {
-      VisitStmt(*stmt->else_body_);
+    if (stmt->HasElse()) {
+      VisitControlFlowBody(stmt->else_body_);
       // Ordered disjoint intervals allow a linear overlap walk per changed
       // range, with logarithmic entry lookup. Include partial overlaps, not
       // just identical store boundaries, and leave else-only bytes unproved.

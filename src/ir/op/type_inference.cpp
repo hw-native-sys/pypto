@@ -39,11 +39,12 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 
@@ -620,9 +621,10 @@ bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
 }
 
 ExprPtr GetFixpipeScaleOperand(const CallPtr& call) {
-  if (call && ((call->args_.size() == 4 && IsOp(call, "tile.store")) ||
+  if (call && ((call->args_.size() == 4 && (IsOp(call, "tile.store") || IsOp(call, "tile.assemble"))) ||
                (call->args_.size() == 5 && IsOp(call, "tile.extract")) ||
-               (call->args_.size() == 2 && IsOp(call, "tile.move")))) {
+               (call->args_.size() == 2 && IsOp(call, "tile.move")) ||
+               (call->args_.size() >= 4 && IsOp(call, "tile.tpush_to_aiv_direct")))) {
     const auto& operand = call->args_.back();
     if (operand && As<TileType>(operand->GetType())) return operand;
   }
@@ -638,6 +640,13 @@ ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
   if (!has_operand) return nullptr;
   const auto& operand = call->args_.back();
   return operand && As<ScalarType>(operand->GetType()) ? operand : nullptr;
+}
+
+bool HasPackedFixpipeControl(const CallPtr& call) {
+  if (GetFixpipeScaleOperand(call)) return true;
+  const auto word = GetFixpipeScalarOperand(call);
+  const auto type = word ? As<ScalarType>(word->GetType()) : nullptr;
+  return type && (type->dtype_ == DataType::INT64 || type->dtype_ == DataType::UINT64);
 }
 
 bool CubeMatWritebackUsesFixpipe(DataType accumulator, DataType target, bool has_pre_quant) {
@@ -1662,6 +1671,60 @@ namespace {
 
 using TypeVarMap = std::unordered_map<const Var*, ExprPtr>;
 
+// Return expressions start in the callee. A tensor operand (e.g. the source
+// of tensor.dim) denotes the exact actual, including when it is a nested Call.
+// Scalar shape bindings can depend on one another, but any tensor *inside* a
+// binding is already in caller scope. Visiting its type could capture a shared
+// dimension again and manufacture a fresh tensor with no defining statement.
+class CallTypeSubstitution : public IRMutator {
+ public:
+  explicit CallTypeSubstitution(const TypeVarMap& bindings, const TypeVarMap* tensor_args = nullptr)
+      : tensor_args_(tensor_args) {
+    var_remap_.insert(bindings.begin(), bindings.end());
+  }
+
+ protected:
+  ExprPtr VisitExpr_(const VarPtr& var) override {
+    if (!InCallerScope()) {
+      if (auto actual = tensor_args_->find(var.get()); actual != tensor_args_->end()) {
+        return actual->second;
+      }
+    }
+    const auto binding = var_remap_.find(var.get());
+    if (binding == var_remap_.end()) return var;
+    return ResolveVarRemapHit(var.get(), binding->second);
+  }
+  ExprPtr VisitExpr_(const IterArgPtr& var) override {
+    return VisitExpr_(std::static_pointer_cast<const Var>(var));
+  }
+
+  ExprPtr VisitExpr_(const TupleGetItemExprPtr& op) override {
+    if (InCallerScope() && AsTensorTypeLike(op->GetType())) return op;
+    return IRMutator::VisitExpr_(op);
+  }
+
+  ExprPtr VisitExpr_(const CallPtr& op) override {
+    if (InCallerScope() && AsTensorTypeLike(op->GetType())) return op;
+    auto call = As<Call>(IRMutator::VisitExpr_(op));
+    // Expression-valued kwargs are uses too, as in transform_utils::Substitute.
+    std::shared_ptr<Call> updated;
+    for (size_t i = 0; i < call->kwargs_.size(); ++i) {
+      if (auto value =
+              MapAttrExprs(call->kwargs_[i].second, [this](const ExprPtr& e) { return VisitExpr(e); })) {
+        if (!updated) updated = MutableCopy(call);
+        updated->kwargs_[i].second = std::move(*value);
+      }
+    }
+    return updated ? updated : call;
+  }
+
+ private:
+  // Proofs compare caller expressions. Only a declared return expression may
+  // replace tensor formals, until a scalar binding leads back into the caller.
+  [[nodiscard]] bool InCallerScope() const { return !tensor_args_ || !remap_resolving_.empty(); }
+  const TypeVarMap* tensor_args_;
+};
+
 struct CallTypeBindingConstraint {
   VarPtr var;
   ExprPtr existing;
@@ -1805,11 +1868,11 @@ ExprPtr SubstituteKnownCallScalars(const ExprPtr& expr, const TypeVarMap& scalar
   }
   // Unknown caller dimensions remain Scalar anchors, not new free variables
   // for the affine solver to infer from a concrete physical extent.
-  return transform_utils::Substitute(expr, constants);
+  return CallTypeSubstitution(constants).VisitExpr(expr);
 }
 
 ExprPtr ResolveCallExpr(const ExprPtr& expr, const TypeVarMap& scalar_args, const TypeVarMap& var_map) {
-  return transform_utils::Substitute(transform_utils::Substitute(expr, scalar_args), var_map);
+  return CallTypeSubstitution(var_map).VisitExpr(CallTypeSubstitution(scalar_args).VisitExpr(expr));
 }
 
 bool ReferencesCallScalar(const ExprPtr& expr, const TypeVarMap& scalar_args) {
@@ -2045,14 +2108,14 @@ void CollectCallTypeBindings(const TypePtr& pattern, const TypePtr& value, const
   }
 }
 
-TypePtr SubstituteCallReturnType(const TypePtr& type, const TypeVarMap& var_map) {
+TypePtr SubstituteCallReturnType(const TypePtr& type, CallTypeSubstitution& substitution) {
   if (!type) return type;
   if (auto tuple = As<TupleType>(type)) {
     std::vector<TypePtr> elements;
     elements.reserve(tuple->types_.size());
     bool changed = false;
     for (const auto& element : tuple->types_) {
-      auto new_element = SubstituteCallReturnType(element, var_map);
+      auto new_element = SubstituteCallReturnType(element, substitution);
       if (new_element.get() != element.get()) changed = true;
       elements.push_back(std::move(new_element));
     }
@@ -2062,7 +2125,29 @@ TypePtr SubstituteCallReturnType(const TypePtr& type, const TypeVarMap& var_map)
 
   const auto memref = GetTypeMemRef(type);
   return CloneTypeWithMemRefAndRemapExprs(
-      type, memref, [&var_map](const ExprPtr& expr) { return transform_utils::Substitute(expr, var_map); });
+      type, memref, [&substitution](const ExprPtr& expr) { return substitution.VisitExpr(expr); });
+}
+
+std::vector<TypePtr> InstantiateCallReturnTypes(const std::vector<VarPtr>& callee_params,
+                                                const std::vector<ExprPtr>& args,
+                                                const std::vector<TypePtr>& return_types,
+                                                const TypeVarMap& shape_bindings) {
+  if (return_types.empty()) return return_types;
+  // Even a call with identical physical shapes must bind tensor.dim's operand.
+  TypeVarMap tensor_args;
+  for (size_t i = 0; i < callee_params.size(); ++i) {
+    if (callee_params[i] && args[i] && AsTensorTypeLike(callee_params[i]->GetType())) {
+      tensor_args.emplace(callee_params[i].get(), args[i]);
+    }
+  }
+  if (shape_bindings.empty() && tensor_args.empty()) return return_types;
+  CallTypeSubstitution substitution(shape_bindings, &tensor_args);
+  std::vector<TypePtr> result;
+  result.reserve(return_types.size());
+  for (const auto& rt : return_types) {
+    result.push_back(SubstituteCallReturnType(rt, substitution));
+  }
+  return result;
 }
 
 void CollectCallTypeBindings(const std::vector<VarPtr>& callee_params, const std::vector<ExprPtr>& args,
@@ -2376,7 +2461,7 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
   if (return_types.empty() && !validate_inline_tiles) return return_types;
   const auto scalar_views = CollectScalarTileViewExprs(callee_params, args, scalar_args);
   if (is_inline) RefineScalarTileViewBindings(scalar_views, scalar_args, var_map, constraints);
-  if (var_map.empty()) return return_types;
+  if (var_map.empty()) return InstantiateCallReturnTypes(callee_params, args, return_types, var_map);
 
   var_collectors::VarDefUseCollector strict_vars;
   if (is_inline) {
@@ -2432,8 +2517,9 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
     if (validate_inline_tiles && !relevant_vars.count(constraint.var.get())) continue;
     if (is_inline && constraint.tile_physical && !strict_vars.var_uses.count(constraint.var.get())) continue;
     if (structural_equal(constraint.existing, constraint.candidate)) continue;
-    auto existing = transform_utils::Substitute(constraint.existing, var_map);
-    auto candidate = transform_utils::Substitute(constraint.candidate, var_map);
+    CallTypeSubstitution substitution(var_map);
+    auto existing = substitution.VisitExpr(constraint.existing);
+    auto candidate = substitution.VisitExpr(constraint.candidate);
     if (structural_equal(existing, candidate)) continue;
     CHECK_SPAN(ProveValidExtentEqual(existing, candidate) == ProofResult::kTrue, constraint.existing->span_)
         << "Dynamic type variable '" << constraint.var->name_hint_ << "' has conflicting bindings "
@@ -2465,12 +2551,7 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
     }
   }
 
-  std::vector<TypePtr> result;
-  result.reserve(return_types.size());
-  for (const auto& rt : return_types) {
-    result.push_back(SubstituteCallReturnType(rt, var_map));
-  }
-  return result;
+  return InstantiateCallReturnTypes(callee_params, args, return_types, var_map);
 }
 
 // Public shapes count byte carriers. MX arithmetic and scales count values;

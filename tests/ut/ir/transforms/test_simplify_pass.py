@@ -39,7 +39,7 @@ def _swap_if_branches(program: ir.Program) -> ir.Program:
 
     class SwapBranches(ir.IRMutator):
         def visit_if_stmt(self, op: ir.IfStmt) -> ir.Stmt:
-            assert op.else_body is not None
+            assert op.has_else()
             return ir.IfStmt(op.condition, op.else_body, op.then_body, op.return_vars, op.span)
 
     return SwapBranches().visit_program(program)
@@ -382,6 +382,8 @@ _PY_OPS = {
 
 def _remake_for(loop, loop_var=None, body=None):
     """Rebuild `loop` with a different loop variable and/or body (hand-built IR)."""
+    if isinstance(body, ir.Stmt):
+        body = loop.body.with_stmts([body])
     return ir.ForStmt(
         loop_var if loop_var is not None else loop.loop_var, loop.start, loop.stop, loop.step,
         list(loop.iter_args), body if body is not None else loop.body, list(loop.return_vars),
@@ -424,9 +426,7 @@ def _single_loop():
     assert isinstance(func_body, ir.SeqStmts)
     loop = func_body.stmts[0]
     assert isinstance(loop, ir.ForStmt)
-    call_stmt = loop.body
-    if isinstance(call_stmt, ir.SeqStmts):
-        call_stmt = call_stmt.stmts[0]
+    call_stmt = loop.body.stmts[0]
     assert isinstance(call_stmt, ir.AssignStmt)
     return _SingleLoop, loop, call_stmt
 
@@ -596,7 +596,7 @@ class TestProvableComparisonFold:
         cond = ir.Eq(i32, ir.ConstInt(-2147483647, DataType.INDEX, sp), DataType.BOOL, sp)
         rebuilt = ir.ForStmt(
             i32, ir.ConstInt(2147483648, DataType.INDEX, sp), ir.ConstInt(2147483650, DataType.INDEX, sp),
-            loop.step, [], _with_init_cond(call_stmt, cond), [], sp, loop.kind,
+            loop.step, [], ir.ControlFlowBody([_with_init_cond(call_stmt, cond)], [], sp), [], sp, loop.kind,
         )  # fmt: skip
         _assert_simplified(_with_body(program, rebuilt), ssa=False, roundtrip=False)
 
@@ -648,7 +648,9 @@ class TestProvableComparisonFold:
         assert isinstance(func_body, ir.SeqStmts)
         single_trip = func_body.stmts[0]
         assert isinstance(single_trip, ir.ForStmt)
-        expected = _with_body(prepared, ir.SeqStmts([single_trip.body, *func_body.stmts[1:]], func_body.span))
+        expected = _with_body(
+            prepared, ir.SeqStmts([*single_trip.body.stmts.stmts, *func_body.stmts[1:]], func_body.span)
+        )
         _assert_simplified(Before, expected_program=expected, ssa=False)
 
     def test_if_constraint_from_a_wrapping_operand_does_not_decide(self):
@@ -756,11 +758,13 @@ class TestProvableComparisonFold:
         assert isinstance(func_body, ir.SeqStmts)
         outer = func_body.stmts[0]
         assert isinstance(outer, ir.ForStmt)
-        inner = outer.body
+        inner = outer.body.stmts[0]
         assert isinstance(inner, ir.ForStmt)
         shared = outer.loop_var
-        inner_body = ir.substitute_stmt(inner.body, [(inner.loop_var, shared)])
-        new_outer = _remake_for(outer, body=_remake_for(inner, loop_var=shared, body=inner_body))
+        inner_body = ir.deep_clone(inner.body, [(inner.loop_var, shared)])[0]
+        new_outer = _remake_for(
+            outer, body=outer.body.with_stmts([_remake_for(inner, loop_var=shared, body=inner_body)])
+        )
         program = _with_body(Before, ir.SeqStmts([new_outer, *func_body.stmts[1:]], func_body.span))
         _assert_simplified(program, ssa=False, roundtrip=False)
 
@@ -802,9 +806,7 @@ class TestProvableComparisonFold:
         # expected program drops the pre-loop statements and folds `r == 7` to `n == 7`.
         param_loop = stmts[idx]
         assert isinstance(param_loop, ir.ForStmt)
-        loop_body = param_loop.body
-        if isinstance(loop_body, ir.SeqStmts):
-            loop_body = loop_body.stmts[0]
+        loop_body = param_loop.body.stmts[0]
         assert isinstance(loop_body, ir.AssignStmt)
         assert isinstance(loop_body.value, ir.Call)
         old_cond = loop_body.value.args[3]
@@ -851,14 +853,22 @@ class TestProvableComparisonFold:
         hundred = ir.ConstInt(100, DataType.INDEX, sp)
         if binder == "if":
             cond = ir.Lt(i, ir.ConstInt(2, DataType.INDEX, sp), DataType.BOOL, sp)
-            rebind = ir.IfStmt(cond, ir.YieldStmt([hundred], sp), ir.YieldStmt([hundred], sp), [i], sp)
+            rebind = ir.IfStmt(
+                cond,
+                ir.ControlFlowBody([], [hundred], sp, sp),
+                ir.ControlFlowBody([], [hundred], sp, sp),
+                [i],
+                sp,
+            )
         elif binder == "for":
             k, x = ir.Var("k", i.type, sp), ir.IterArg("x", i.type, hundred, sp)
             zero, one, two = (ir.ConstInt(v, DataType.INDEX, sp) for v in (0, 1, 2))
-            rebind = ir.ForStmt(k, zero, two, one, [x], ir.YieldStmt([x], sp), [i], sp)
+            rebind = ir.ForStmt(k, zero, two, one, [x], ir.ControlFlowBody([], [x], sp, sp), [i], sp)
         else:
             x = ir.IterArg("x", i.type, hundred, sp)
-            rebind = ir.WhileStmt(ir.Lt(x, hundred, DataType.BOOL, sp), [x], ir.YieldStmt([x], sp), [i], sp)
+            rebind = ir.WhileStmt(
+                ir.Lt(x, hundred, DataType.BOOL, sp), [x], ir.ControlFlowBody([], [x], sp, sp), [i], sp
+            )
         cond = ir.Eq(i, hundred, DataType.BOOL, sp)
         rebuilt = _remake_for(loop, body=ir.SeqStmts([rebind, _with_init_cond(call_stmt, cond)], sp))
         _assert_simplified(_with_body(program, rebuilt), ssa=False, roundtrip=False)
@@ -1336,8 +1346,7 @@ class TestControlFlow:
         stmts = func.body.stmts
 
         for_stmt = next(s for s in stmts if isinstance(s, ir.ForStmt))
-        body = for_stmt.body
-        body_stmts = body.stmts if isinstance(body, ir.SeqStmts) else [body]
+        body_stmts = for_stmt.body.stmts.stmts
         assign = next(s for s in body_stmts if isinstance(s, ir.AssignStmt))
         assert assign.var.name_hint.startswith("acc_next")
         # RHS is the yielded `acc + 1` with `acc` substituted by its init `k`.
@@ -2027,7 +2036,7 @@ class Expected:
             loop = next(stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
             view = next(
                 stmt.var
-                for stmt in ir.flatten_to_stmts(loop.body)
+                for stmt in loop.body.stmts.stmts
                 if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "view"
             )
             view_type = view.type
@@ -2067,7 +2076,7 @@ class Expected:
         assert not carry.same_as(old_carry), "the initializer must actually rebuild the carry"
         assert isinstance(carry.initValue, ir.ConstInt) and carry.initValue.value == 0
 
-        statements = ir.flatten_to_stmts(loop.body)
+        statements = loop.body.stmts.stmts
         views = [
             stmt.var.type
             for stmt in statements
@@ -2140,14 +2149,15 @@ class Expected:
                 span,
             )
 
-        body = ir.SeqStmts(
+        body = ir.ControlFlowBody(
             [
                 ir.AssignStmt(alias, tensor, span),
                 ir.EvalStmt(write(tensor, const(0), 0), span),
                 ir.EvalStmt(write(alias, const(0), 1), span),
                 ir.AssignStmt(next_scalar, ir.Add(scalar, const(1), DataType.INDEX, span), span),
-                ir.YieldStmt(ordered(tensor, next_scalar), span),
             ],
+            ordered(tensor, next_scalar),
+            span,
             span,
         )
         arguments = [tensor, scalar] if tensor_first else [scalar, tensor]
@@ -2213,7 +2223,7 @@ class Expected:
         assert memref.slot_index_ is not None and memref.slot_index_.same_as(new_scalar)
         assert (memref is storage) != fold_initializer
 
-        statements = ir.flatten_to_stmts(loop.body)
+        statements = loop.body.stmts.stmts
         alias_assignment = next(stmt for stmt in statements if isinstance(stmt, ir.AssignStmt))
         assert alias_assignment.value.same_as(new_tensor)
         alias_type = alias_assignment.var.type
@@ -2228,9 +2238,9 @@ class Expected:
             stmt for stmt in statements if isinstance(stmt, ir.AssignStmt) and stmt is not alias_assignment
         )
         assert isinstance(update.value, ir.Add) and update.value.left.same_as(new_scalar)
-        yielded = next(stmt for stmt in statements if isinstance(stmt, ir.YieldStmt))
-        assert yielded.value[tensor_index].same_as(new_tensor)
-        assert yielded.value[scalar_index].same_as(update.var)
+        yielded = loop.body
+        assert yielded.yield_values[tensor_index].same_as(new_tensor)
+        assert yielded.yield_values[scalar_index].same_as(update.var)
         if isinstance(loop, ir.WhileStmt):
             assert isinstance(loop.condition, ir.Lt) and loop.condition.left.same_as(new_scalar)
 
@@ -2267,20 +2277,18 @@ class Expected:
         def inner_loop(program: ir.Program) -> ir.ForStmt:
             function = next(iter(program.functions.values()))
             outer = next(stmt for stmt in ir.flatten_to_stmts(function.body) if isinstance(stmt, ir.ForStmt))
-            return next(stmt for stmt in ir.flatten_to_stmts(outer.body) if isinstance(stmt, ir.ForStmt))
+            return next(stmt for stmt in outer.body.stmts.stmts if isinstance(stmt, ir.ForStmt))
 
         original_loop = inner_loop(Before)
         old_carry = original_loop.iter_args[0]
-        old_branch = next(
-            stmt for stmt in ir.flatten_to_stmts(original_loop.body) if isinstance(stmt, ir.IfStmt)
-        )
+        old_branch = next(stmt for stmt in original_loop.body.stmts.stmts if isinstance(stmt, ir.IfStmt))
         after = passes.simplify()(Before)
         loop = inner_loop(after)
         carry = loop.iter_args[0]
         assert not carry.same_as(old_carry)
         assert isinstance(carry.initValue, ir.ConstInt) and carry.initValue.value == 0
 
-        statements = ir.flatten_to_stmts(loop.body)
+        statements = loop.body.stmts.stmts
         branch = next(stmt for stmt in statements if isinstance(stmt, ir.IfStmt))
         result = branch.return_vars[0]
         assert not result.same_as(old_branch.return_vars[0]), "the phi definition must adopt its rebound type"
@@ -2289,10 +2297,10 @@ class Expected:
         memref = result_type.memref
         assert isinstance(memref.byte_offset_, ir.Mul)
         assert memref.byte_offset_.left.same_as(carry), "the phi still names the discarded carry"
-        assert branch.else_body is not None
+        assert branch.has_else()
         for body in (branch.then_body, branch.else_body):
-            yielded = next(stmt for stmt in ir.flatten_to_stmts(body) if isinstance(stmt, ir.YieldStmt))
-            yielded_type = yielded.value[0].type
+            yielded = body
+            yielded_type = yielded.yield_values[0].type
             assert isinstance(yielded_type, ir.TensorType)
             assert yielded_type.memref is memref
 
@@ -2782,7 +2790,7 @@ class TestUnreachableBranchArithmetic:
         branch = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = branch.else_body if take_then else branch.then_body
         assert dead_body is not None
-        statements = ir.flatten_to_stmts(dead_body)
+        statements = dead_body.stmts.stmts
         assignment = statements[0]
         assert isinstance(assignment, ir.AssignStmt)
         assert assignment.var is target
@@ -2798,9 +2806,8 @@ class TestUnreachableBranchArithmetic:
         assert isinstance(write, ir.EvalStmt)
         assert isinstance(write.expr, ir.Call)
         assert write.expr.args[-1] is target
-        yielded = statements[-1]
-        assert isinstance(yielded, ir.YieldStmt)
-        assert yielded.value[0] is target
+        yielded = dead_body
+        assert yielded.yield_values[0] is target
 
     @pytest.mark.parametrize("take_then", [False, True])
     @pytest.mark.parametrize("constant_alias", [False, True])
@@ -2838,10 +2845,10 @@ class TestUnreachableBranchArithmetic:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        inner = next(stmt for stmt in ir.flatten_to_stmts(dead_body) if isinstance(stmt, ir.IfStmt))
+        inner = next(stmt for stmt in dead_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
         sibling = inner.else_body
         assert sibling is not None
-        write = ir.flatten_to_stmts(sibling)[0]
+        write = sibling.stmts.stmts[0]
         assert isinstance(write, ir.EvalStmt)
         assert isinstance(write.expr, ir.Call)
         value = write.expr.args[-1]
@@ -2884,13 +2891,14 @@ class TestUnreachableBranchArithmetic:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        statements = ir.flatten_to_stmts(dead_body)
-        inner, write, yielded = statements
+        statements = dead_body.stmts.stmts
+        inner, write = statements
+        yielded = dead_body
         assert isinstance(inner, ir.IfStmt)
         assert isinstance(write, ir.EvalStmt) and isinstance(write.expr, ir.Call)
-        assert isinstance(yielded, ir.YieldStmt)
+        assert isinstance(yielded, ir.ControlFlowBody)
         assert write.expr.args[-1] is inner.return_vars[0]
-        assert yielded.value[0] is inner.return_vars[0]
+        assert yielded.yield_values[0] is inner.return_vars[0]
 
     @pytest.mark.parametrize("loop_kind", ["for", "while"])
     @pytest.mark.parametrize("take_then", [False, True])
@@ -2939,11 +2947,12 @@ class Before:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        loop, write, yielded = ir.flatten_to_stmts(dead_body)
+        loop, write = dead_body.stmts.stmts
+        yielded = dead_body
         assert isinstance(loop, (ir.ForStmt, ir.WhileStmt))
         assert isinstance(write, ir.EvalStmt) and isinstance(write.expr, ir.Call)
-        assert isinstance(yielded, ir.YieldStmt)
-        assert yielded.value[0] is loop.return_vars[0]
+        assert isinstance(yielded, ir.ControlFlowBody)
+        assert yielded.yield_values[0] is loop.return_vars[0]
         initial = loop.iter_args[0].initValue
         if constant_alias:
             assert isinstance(initial, ir.ConstInt) and initial.value == 3
@@ -2987,14 +2996,15 @@ class Before:
         assert not diagnostics, [diagnostic.message for diagnostic in diagnostics]
         func = next(iter(after.functions.values()))
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
-        assert outer.else_body is not None
-        loop, yielded = ir.flatten_to_stmts(outer.else_body)
+        assert outer.has_else()
+        (loop,) = outer.else_body.stmts.stmts
+        yielded = outer.else_body
         assert isinstance(loop, (ir.ForStmt, ir.WhileStmt))
         assert not loop.return_vars
-        assignment = ir.flatten_to_stmts(loop.body)[0]
+        assignment = loop.body.stmts.stmts[0]
         assert isinstance(assignment, ir.AssignStmt)
-        assert isinstance(yielded, ir.YieldStmt)
-        assert yielded.value[0] is assignment.var
+        assert isinstance(yielded, ir.ControlFlowBody)
+        assert yielded.yield_values[0] is assignment.var
 
     @pytest.mark.parametrize("take_then", [False, True])
     @pytest.mark.parametrize("depth", [1, 8])
@@ -3028,14 +3038,15 @@ class Before:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        nested_if, yielded = ir.flatten_to_stmts(dead_body)
+        (nested_if,) = dead_body.stmts.stmts
+        yielded = dead_body
         body = nested_if
         for _ in range(depth):
             assert isinstance(body, ir.IfStmt)
-            body = ir.flatten_to_stmts(body.then_body)[0]
+            body = body.then_body.stmts.stmts[0]
         assert isinstance(body, ir.AssignStmt)
-        assert isinstance(yielded, ir.YieldStmt) and isinstance(yielded.value[0], ir.Call)
-        assert yielded.value[0].args[0] is body.var
+        assert isinstance(yielded, ir.ControlFlowBody) and isinstance(yielded.yield_values[0], ir.Call)
+        assert yielded.yield_values[0].args[0] is body.var
         ir.assert_structural_equal(body.var.type, func.params[0].type)
 
     @pytest.mark.parametrize("take_then", [False, True])
@@ -3122,7 +3133,7 @@ class Before:
         assert dead_body is not None
         definitions = [
             stmt.var
-            for stmt in ir.flatten_to_stmts(dead_body)
+            for stmt in dead_body.stmts.stmts
             if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "alias"
         ]
         assert len(definitions) == 2
@@ -3172,9 +3183,9 @@ class Before:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        nested = ir.flatten_to_stmts(dead_body)[0]
+        nested = dead_body.stmts.stmts[0]
         assert isinstance(nested, ir.IfStmt)
-        assignment = ir.flatten_to_stmts(nested.then_body)[0]
+        assignment = nested.then_body.stmts.stmts[0]
         assert isinstance(assignment, ir.AssignStmt)
         assert assignment.var is func.params[1]
         properties = passes.IRPropertySet()
@@ -3188,11 +3199,11 @@ class Before:
         outer = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.IfStmt))
         dead_body = outer.else_body if take_then else outer.then_body
         assert dead_body is not None
-        nested = ir.flatten_to_stmts(dead_body)[0]
-        assert isinstance(nested, ir.IfStmt) and nested.else_body is not None
-        assignment = ir.flatten_to_stmts(nested.then_body)[0]
+        nested = dead_body.stmts.stmts[0]
+        assert isinstance(nested, ir.IfStmt) and nested.has_else()
+        assignment = nested.then_body.stmts.stmts[0]
         assert isinstance(assignment, ir.AssignStmt) and assignment.var is func.params[1]
-        read = ir.flatten_to_stmts(nested.else_body)[0]
+        read = nested.else_body.stmts.stmts[0]
         assert isinstance(read, ir.EvalStmt) and isinstance(read.expr, ir.Call)
         assert read.expr.args[0] is func.params[1]
 
@@ -3229,17 +3240,20 @@ class Before:
 
         func = next(iter(after.functions.values()))
         loop = next(stmt for stmt in ir.flatten_to_stmts(func.body) if isinstance(stmt, ir.ForStmt))
-        branch = next(stmt for stmt in ir.flatten_to_stmts(loop.body) if isinstance(stmt, ir.IfStmt))
+        branch = next(stmt for stmt in loop.body.stmts.stmts if isinstance(stmt, ir.IfStmt))
         dead_body = branch.else_body if take_then else branch.then_body
         assert dead_body is not None
-        statements = ir.flatten_to_stmts(dead_body)
+        statements = dead_body.stmts.stmts
         allocation = next(stmt for stmt in statements if isinstance(stmt, ir.AssignStmt))
         assert isinstance(allocation.var.type, ir.TensorType)
         assert allocation.var.type.shape[0].same_as(loop.iter_args[0])
-        yielded = next(stmt for stmt in statements if isinstance(stmt, ir.YieldStmt))
-        assert isinstance(yielded.value[0], ir.FloorDiv)
-        assert yielded.value[0].left.same_as(loop.iter_args[0])
-        assert isinstance(yielded.value[0].right, ir.ConstInt) and yielded.value[0].right.value == 0
+        yielded = dead_body
+        assert isinstance(yielded.yield_values[0], ir.FloorDiv)
+        assert yielded.yield_values[0].left.same_as(loop.iter_args[0])
+        assert (
+            isinstance(yielded.yield_values[0].right, ir.ConstInt)
+            and yielded.yield_values[0].right.value == 0
+        )
 
     @pytest.mark.parametrize("take_then", [False, True])
     def test_retained_dead_branch_propagates_retyped_aliases(self, take_then):
@@ -3324,7 +3338,7 @@ class Before:
         branch = next(stmt for stmt in ir.flatten_to_stmts(scope.body) if isinstance(stmt, ir.IfStmt))
         dead_body = branch.else_body if take_then else branch.then_body
         assert dead_body is not None
-        view = next(stmt for stmt in ir.flatten_to_stmts(dead_body) if isinstance(stmt, ir.AssignStmt))
+        view = next(stmt for stmt in dead_body.stmts.stmts if isinstance(stmt, ir.AssignStmt))
         assert len(scope.slots) == 1
         assert isinstance(scope.slots[0].size, ir.ConstInt) and scope.slots[0].size.value == 256
         for view_type in (view.var.type, view.value.type):
@@ -3806,7 +3820,7 @@ def _one_trip_nest(depth: int) -> ir.Program:
             const(1),
             const(1),
             [],
-            body,
+            ir.ControlFlowBody(body, [], span),
             [],
             span,
         )
@@ -3824,7 +3838,7 @@ def _main_body(program: ir.Program) -> ir.Stmt:
 def _count_for_stmts(stmt: ir.Stmt) -> int:
     """Number of ForStmt nodes in the ``_one_trip_nest`` shape (For / SeqStmts only)."""
     if isinstance(stmt, ir.ForStmt):
-        return 1 + _count_for_stmts(stmt.body)
+        return 1 + _count_for_stmts(stmt.body.stmts)
     if isinstance(stmt, ir.SeqStmts):
         return sum(_count_for_stmts(inner) for inner in stmt.stmts)
     return 0
@@ -4349,14 +4363,14 @@ class TestDeadIfReturnVarsDCE:
         assert len(ssa_if_stmts) == 1
         ssa_if = ssa_if_stmts[0]
         assert len(ssa_if.return_vars) == 1
-        assert ssa_if.else_body is not None
+        assert ssa_if.has_else()
 
         after = passes.simplify()(ssa_form)
         func_after = next(iter(after.functions.values()))
         if_stmts = [s for s in ir.flatten_to_stmts(func_after.body) if isinstance(s, ir.IfStmt)]
         assert len(if_stmts) == 1
         assert len(if_stmts[0].return_vars) == 0
-        assert if_stmts[0].else_body is None
+        assert not if_stmts[0].has_else()
 
     def test_drops_dead_scalar_phi_from_unused_if_else_rebind(self):
         """Issue #1603 minimal repro: a Scalar[INDEX] rebound in both arms of
@@ -4450,10 +4464,10 @@ class TestDeadIfReturnVarsDCE:
             f"got return_vars={if_stmts[0].return_vars}"
         )
         # Side-effecting tensor.write to `out` must be preserved in both arms.
-        then_stmts = ir.flatten_to_stmts(if_stmts[0].then_body)
+        then_stmts = if_stmts[0].then_body.stmts.stmts
         else_body = if_stmts[0].else_body
-        assert else_body is not None
-        else_stmts = ir.flatten_to_stmts(else_body)
+        assert if_stmts[0].has_else()
+        else_stmts = else_body.stmts.stmts
 
         def has_tensor_write(stmts):
             for s in stmts:
@@ -4696,8 +4710,8 @@ class TestDistributedWindowBufferRemap:
             for stmt in statements
         )
         branch = next(stmt for stmt in statements if isinstance(stmt, ir.IfStmt))
-        assert branch.else_body is not None
-        view = next(stmt for stmt in ir.flatten_to_stmts(branch.else_body) if isinstance(stmt, ir.AssignStmt))
+        assert branch.has_else()
+        view = next(stmt for stmt in branch.else_body.stmts.stmts if isinstance(stmt, ir.AssignStmt))
         for value in (view.var, view.value):
             assert isinstance(value.type, ir.DistributedTensorType)
             assert value.type.window_buffer is scope.slots[0]

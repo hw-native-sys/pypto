@@ -27,7 +27,6 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
-#include "pypto/ir/stmt.h"
 #include "pypto/ir/storage_size.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
@@ -488,32 +487,10 @@ bool IsTrailingMatrixAxisSwap(int64_t axis1, int64_t axis2, size_t ndim) {
 }
 
 /**
- * @brief Extract yield value types from the first YieldStmt found in a statement list.
+ * @brief Extract the types of the control-flow body’s yield operands.
  *
  * Recurses into SeqStmts and ScopeStmt to find yields in nested containers.
  */
-std::vector<TypePtr> FindYieldTypes(const std::vector<StmtPtr>& stmts) {
-  for (const auto& stmt : stmts) {
-    if (auto yield = As<YieldStmt>(stmt)) {
-      std::vector<TypePtr> types;
-      types.reserve(yield->value_.size());
-      for (const auto& val : yield->value_) {
-        types.push_back(val->GetType());
-      }
-      return types;
-    }
-    if (auto seq = As<SeqStmts>(stmt)) {
-      auto found = FindYieldTypes(seq->stmts_);
-      if (!found.empty()) return found;
-    }
-    if (auto scope = As<ScopeStmt>(stmt)) {
-      auto body_stmts = FlattenToStmts(scope->body_);
-      auto found = FindYieldTypes(body_stmts);
-      if (!found.empty()) return found;
-    }
-  }
-  return {};
-}
 
 }  // namespace rewrite_internal
 }  // namespace flatten_tile_nd_to_2d

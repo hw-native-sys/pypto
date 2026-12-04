@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -39,6 +40,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_preconditions.h"
 #include "pypto/codegen/distributed/comm_layout.h"
 #include "pypto/codegen/gm_pipe_layout.h"
@@ -63,6 +65,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -85,6 +88,7 @@ using ir::AssignStmtPtr;
 using ir::BinaryExprPtr;
 using ir::CallPtr;
 using ir::CommCtxType;
+using ir::ControlFlowBodyPtr;
 using ir::EvalStmtPtr;
 using ir::ExprPtr;
 using ir::ForStmtPtr;
@@ -98,7 +102,6 @@ using ir::TensorType;
 using ir::TileType;
 using ir::VarPtr;
 using ir::WhileStmtPtr;
-using ir::YieldStmtPtr;
 
 namespace transform_utils = ir::transform_utils;
 
@@ -142,7 +145,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
  public:
   void Check(const StmtPtr& body) {
     VisitStmt(body);
-    if (!launches_.empty()) Propagate(views_);
+    if (!launches_.empty() || !peer_writebacks_.empty()) Propagate(views_);
     for (const auto& launch : launches_) {
       for (const auto& arg : launch->args_) {
         if (!As<TileType>(arg->GetType())) continue;
@@ -152,9 +155,17 @@ class TileProvenanceChecker : public ir::IRVisitor {
                "materialize the window with tile.extract before launching";
       }
     }
-    if (!single_lane_writebacks_.empty()) Propagate(non_packed_slices_);
-    for (const auto& fixpipe_call : single_lane_writebacks_) {
+    if (!peer_writebacks_.empty()) Propagate(non_packed_slices_);
+    for (const auto& fixpipe_call : peer_writebacks_) {
       const auto mailbox = ir::AsVarLike(fixpipe_call->args_[1]);
+      const auto tile = As<TileType>(fixpipe_call->args_[1]->GetType());
+      const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+      // Row-pitch proofs below apply to ND. For other layouts a declared
+      // mailbox owns its pitch; an affine slice cannot establish an NZ panel
+      // or DN column pitch after reshape/drop_dims has erased the layout.
+      CHECK_SPAN(layout.blayout == ir::TileLayout::row_major || (mailbox && !views_.count(mailbox.get())),
+                 fixpipe_call->span_)
+          << "DN and NZ peer writes require the contiguous mailbox parent";
       CHECK_SPAN(mailbox && !non_packed_slices_.count(mailbox.get()), fixpipe_call->span_)
           << "Single-lane tpush_to_aiv requires a contiguous destination with its full physical row pitch";
     }
@@ -168,7 +179,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     const auto call = As<ir::Call>(op->value_);
     // Binding the result of a side-effecting writeback gives it UnknownType.
-    RecordSingleLaneWriteback(call);
+    RecordPeerWriteback(call);
     const auto tile_type = As<TileType>(op->var_->GetType());
     if (!tile_type) return;
     if (call) {
@@ -204,7 +215,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
     if (auto source = ir::op_predicates::GetBufferAliasSource(op->value_)) AddEdge(source, op->var_);
   }
 
-  void VisitStmt_(const EvalStmtPtr& op) override { RecordSingleLaneWriteback(As<ir::Call>(op->expr_)); }
+  void VisitStmt_(const EvalStmtPtr& op) override { RecordPeerWriteback(As<ir::Call>(op->expr_)); }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     yield_targets_.push_back(op->return_vars_);
@@ -215,12 +226,14 @@ class TileProvenanceChecker : public ir::IRVisitor {
   void VisitStmt_(const ForStmtPtr& op) override { VisitLoop(op); }
   void VisitStmt_(const WhileStmtPtr& op) override { VisitLoop(op); }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
     if (yield_targets_.empty()) return;
     const auto& targets = yield_targets_.back();
-    INTERNAL_CHECK_SPAN(op->value_.size() == targets.size(), op->span_)
+    INTERNAL_CHECK_SPAN(op->yield_values_.size() == targets.size(), op->yield_span_)
         << "Internal error: Tile provenance yield arity mismatch";
-    for (size_t i = 0; i < targets.size(); ++i) AddEdge(op->value_[i], targets[i]);
+    for (size_t i = 0; i < targets.size(); ++i) AddEdge(op->yield_values_[i], targets[i]);
   }
 
   void VisitStmt_(const ir::SimtLaunchStmtPtr& op) override {
@@ -231,9 +244,9 @@ class TileProvenanceChecker : public ir::IRVisitor {
   }
 
  private:
-  void RecordSingleLaneWriteback(const CallPtr& call) {
-    if (call && ir::IsOp(call, "tile.tpush_to_aiv_direct") && call->GetKwarg<int>("split", 0) == 0) {
-      single_lane_writebacks_.push_back(call);
+  void RecordPeerWriteback(const CallPtr& call) {
+    if (call && ir::IsOp(call, "tile.tpush_to_aiv_direct")) {
+      peer_writebacks_.push_back(call);
     }
   }
 
@@ -271,7 +284,7 @@ class TileProvenanceChecker : public ir::IRVisitor {
   std::set<const ir::Var*> non_packed_slices_;
   std::vector<std::vector<VarPtr>> yield_targets_;
   std::vector<ir::SimtLaunchStmtPtr> launches_;
-  std::vector<CallPtr> single_lane_writebacks_;
+  std::vector<CallPtr> peer_writebacks_;
 };
 
 // Implemented by the generated kernel wrapper rather than by PTO MLIR. Keep
@@ -1239,14 +1252,14 @@ void PTOCodegen::PrepareGMSlotBufferLayout(const ProgramPtr& program) {
         }
       }
       if (auto for_stmt = As<ir::ForStmt>(stmt)) {
-        scan_stmts(FlattenBody(for_stmt->body_));
+        scan_stmts(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = As<ir::IfStmt>(stmt)) {
-        scan_stmts(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) {
-          scan_stmts(FlattenBody(if_stmt->else_body_.value()));
+        scan_stmts(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) {
+          scan_stmts(if_stmt->else_body_->stmts_->stmts_);
         }
       } else if (auto while_stmt = As<ir::WhileStmt>(stmt)) {
-        scan_stmts(FlattenBody(while_stmt->body_));
+        scan_stmts(while_stmt->body_->stmts_->stmts_);
       }
     }
   };
@@ -1432,26 +1445,23 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         // Preserve an unknown incoming edge rather than silently ignoring it.
         incoming_values[target.get()].push_back(ir::AsVarLike(value));
       }
-      void RecordYields(const std::vector<ir::VarPtr>& targets, const ir::StmtPtr& body) {
-        auto yield = ir::transform_utils::GetLastYieldStmt(body);
-        if (!yield) return;
-        for (size_t i = 0; i < std::min(targets.size(), yield->value_.size()); ++i) {
-          RecordIncoming(targets[i], yield->value_[i]);
+      void RecordYields(const std::vector<ir::VarPtr>& targets, const ir::ControlFlowBodyPtr& body) {
+        for (size_t i = 0; i < targets.size(); ++i) {
+          RecordIncoming(targets[i], body->yield_values_[i]);
         }
       }
       void RecordLoopSources(const std::vector<ir::IterArgPtr>& args, const std::vector<ir::VarPtr>& returns,
-                             const ir::StmtPtr& body) {
-        auto yield = ir::transform_utils::GetLastYieldStmt(body);
+                             const ir::ControlFlowBodyPtr& body) {
         for (size_t i = 0; i < args.size(); ++i) {
           RecordIncoming(args[i], args[i]->initValue_);
-          if (yield && i < yield->value_.size()) RecordIncoming(args[i], yield->value_[i]);
+          RecordIncoming(args[i], body->yield_values_[i]);
           if (i < returns.size()) RecordIncoming(returns[i], args[i]);
         }
       }
       void VisitStmt_(const ir::IfStmtPtr& stmt) override {
         ir::IRVisitor::VisitStmt_(stmt);
         RecordYields(stmt->return_vars_, stmt->then_body_);
-        if (stmt->else_body_) RecordYields(stmt->return_vars_, *stmt->else_body_);
+        RecordYields(stmt->return_vars_, stmt->else_body_);
         for (const auto& var : stmt->return_vars_) definitions[var.get()] = next_definition++;
       }
       void VisitStmt_(const ir::ForStmtPtr& stmt) override {
@@ -2034,6 +2044,9 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     VisitStmt(func->body_);
   }
 
+  ValidateFixpipeMoveShapes();
+  ValidateFixpipeInsertShapes();
+
   // A later textual update may execute before an insertion on a loop backedge.
   // Conservatively require every update to a consumed descriptor to be aligned;
   // an aligned write in another branch must not erase an unsafe possibility.
@@ -2043,8 +2056,17 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
            "source handle (including aliases) to be a compile-time multiple of 16";
   }
 
-  CHECK_SPAN(fs_.vf_received_tiles.empty() || !fs_.has_explicit_pipe_flags, func->span_)
-      << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
+  if (!fs_.vf_received_tiles.empty()) {
+    CHECK_SPAN(!fs_.has_explicit_pipe_flags, func->span_)
+        << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
+    // EVENT insertion still orders the GM store before TFREE in a caller with manual tokens.
+    // The Buffer-ID allocator skips that caller, leaving the FIFO credit unprotected.
+    CHECK_SPAN(!fs_.has_manual_buffer_tokens ||
+                   !func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false),
+               func->span_)
+        << "VF C2V capture with manual buffer tokens requires ptoas_buffer_id_sync=False "
+           "on both peers so PTOAS can order the FIFO release";
+  }
   std::string body_content = stream_.str();
 
   // Render the prologue before flushing constants so constants unique to a
@@ -2761,6 +2783,10 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   RegisterTileBufType(tile_buf, fields.type_str, tile_type);
   RegisterMutableTileName(tile_buf);
+  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc) {
+    // A loop-local alloc_tile initializes the descriptor on every iteration.
+    RecordTileShapeDefinition(tile_buf, ir::GetValidShape(tile_type));
+  }
 }
 
 // ========================================================================
@@ -3006,9 +3032,77 @@ void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, con
   fs_.nz_insert_sources.emplace(ssa_name, span);
 }
 
-void PTOCodegen::RecordTileValidColumnUpdate(const std::string& ssa_name, const ir::ExprPtr& valid_cols) {
-  const auto cols = As<ir::ConstInt>(valid_cols);
-  if (!cols || cols->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
+void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
+  fs_.scaled_insert_shapes.push_back({ssa_name, std::move(requirement), fs_.shape_position});
+}
+
+void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
+                                            const ir::ExprPtr& cols) {
+  const auto width = As<ir::ConstInt>(cols);
+  if (!width || width->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
+  RecordTileShapeDefinition(ssa_name, {rows, cols});
+}
+
+void PTOCodegen::RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape) {
+  fs_.shape_nodes.push_back({descriptor, std::move(shape), {fs_.shape_position}});
+  fs_.shape_position = fs_.shape_nodes.size() - 1;
+}
+
+void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span) {
+  fs_.scaled_move_shapes.push_back(
+      {GetExprAsCode(acc), ir::GetValidShape(As<ir::TileType>(acc->GetType())), span, fs_.shape_position});
+}
+
+std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::string& descriptor,
+                                                                size_t position) const {
+  std::vector<size_t> definitions;
+  std::vector<size_t> pending{position};
+  std::unordered_set<size_t> visited;
+  while (!pending.empty()) {
+    const size_t current = pending.back();
+    pending.pop_back();
+    if (!visited.insert(current).second) continue;
+    const auto& node = fs_.shape_nodes[current];
+    if (node.descriptor == descriptor) {
+      // This definition supersedes earlier writes to the same descriptor on this path.
+      definitions.push_back(current);
+    } else {
+      pending.insert(pending.end(), node.predecessors.begin(), node.predecessors.end());
+    }
+  }
+  return definitions;
+}
+
+void PTOCodegen::ValidateFixpipeMoveShapes() const {
+  for (const auto& move : fs_.scaled_move_shapes) {
+    for (const size_t pos : GetReachingTileShapeDefinitions(move.descriptor, move.position)) {
+      CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, move.expected),
+                 move.span)
+          << "FIXPIPE writeback requires the live Acc valid shape to match the source handle; "
+             "pass the handle returned by tile.set_validshape";
+    }
+  }
+}
+
+void PTOCodegen::ValidateFixpipeInsertShapes() const {
+  for (const auto& insert : fs_.scaled_insert_shapes) {
+    const auto& req = insert.requirement;
+    for (const size_t pos : GetReachingTileShapeDefinitions(insert.descriptor, insert.position)) {
+      const auto& shape = fs_.shape_nodes[pos].shape;
+      INTERNAL_CHECK_SPAN(shape.size() == 2, req.span) << "Internal error: expected rank-2 Acc shape";
+      const auto width = As<ir::ConstInt>(shape[1]);
+      CHECK_SPAN(width && width->value_ % req.column_block == 0, req.span)
+          << "tile.assemble: NZ insertion requires the live Acc valid columns to be a compile-time multiple "
+             "of "
+          << req.column_block;
+      CHECK_SPAN(ir::AreExprsEqual(shape[0], req.physical_rows), req.span)
+          << "tile.assemble with pre_quant requires the live shape to preserve the physical Acc rows";
+      CHECK_SPAN(width->value_ <= req.verified_width, req.span)
+          << "tile.assemble with pre_quant requires the live Acc width to fit the verified insertion window";
+      CHECK_SPAN(!req.requires_full_width || width->value_ == req.verified_width, req.span)
+          << "tile.assemble with pre_quant requires a full-width Acc when the Mat target is not reused";
+    }
+  }
 }
 
 void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
@@ -3300,7 +3394,29 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
-  ir::IRVisitor::VisitStmt(stmt);
+  if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
+    const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
+    const size_t entry = fs_.shape_position;
+    const size_t header = fs_.shape_nodes.size();
+    const size_t first_move = fs_.scaled_move_shapes.size();
+    const size_t first_insert = fs_.scaled_insert_shapes.size();
+    fs_.shape_nodes.push_back({{}, {}, {entry}});
+    fs_.shape_position = header;
+    ir::IRVisitor::VisitStmt(stmt);
+    if (trip_count == 0) {
+      fs_.shape_position = entry;
+      while (fs_.scaled_move_shapes.size() > first_move) fs_.scaled_move_shapes.pop_back();
+      while (fs_.scaled_insert_shapes.size() > first_insert) fs_.scaled_insert_shapes.pop_back();
+    } else {
+      if ((!trip_count || *trip_count > 1) && fs_.shape_position != header) {
+        fs_.shape_nodes[header].predecessors.push_back(fs_.shape_position);
+      }
+      // A dynamic loop can exit without executing the body.
+      if (!trip_count) fs_.shape_position = header;
+    }
+  } else {
+    ir::IRVisitor::VisitStmt(stmt);
+  }
   if (region_boundary) fs_.slot_index_ssa.clear();
 }
 
@@ -3733,22 +3849,9 @@ std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
 }
 
 std::string PTOCodegen::GetTypeString(const DataType& dtype) const {
-  const auto* handler = GetBackendHandler();
-  INTERNAL_CHECK(handler) << "PTOCodegen requires a backend handler";
-  if (!handler->SupportsIncoreDataType(dtype)) {
-    const std::string arch = handler->GetPtoTargetArch();
-    const char* dtype_kind = (dtype.GetBit() == 4) ? "The 4-bit dtype " : "The dtype ";
-    if (arch == "a2a3" && (dtype.GetBit() == 4 || dtype.IsPackedFp4())) {
-      CHECK(false) << dtype_kind << dtype.ToString()
-                   << " is not supported for end-to-end in-core codegen on backend 'a2a3'. "
-                      "A2/A3 exposes only an isolated FP16<->INT4 conversion, while direct packed "
-                      "4-bit load/store and carrier ABI are unavailable";
-    }
-    CHECK(false) << dtype_kind << dtype.ToString()
-                 << " is not supported for end-to-end in-core codegen on backend '" << arch
-                 << "'. A5 supports packed FP4E2M1X2 and FP4E1M2X2; "
-                    "INT4 / UINT4 / HF4 are rejected (see docs/en/dev/fp4.md)";
-  }
+  const auto support = backend::CheckAscendIncoreDataTypeSupport(
+      backend_->RequireExtension<backend::AscendTargetSpec>(), dtype);
+  CHECK(support.status == backend::OpSupportStatus::Supported) << support.reason;
   return DataTypeToMLIR(dtype);
 }
 
@@ -4087,26 +4190,26 @@ std::string PTOCodegen::GetCurrentResultTileBufTypeStringFromTileType() const {
   return "";
 }
 
-std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOperands() {
+std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOperands(
+    bool include_full_extent) {
   if (!fs_.current_result_tile_type) {
     return {"", ""};
   }
 
   const auto& tile_view = fs_.current_result_tile_type->tile_view_;
-  if (!tile_view) {
+  if (!tile_view && !include_full_extent) {
     return {"", ""};
   }
 
-  const auto& valid_shape = tile_view->valid_shape;
   ExprPtr valid_row_expr;
   ExprPtr valid_col_expr;
   bool has_dynamic_valid_shape = false;
-  if (valid_shape.size() >= 1 && valid_shape[0]) {
-    valid_row_expr = valid_shape[0];
+  if (tile_view && !tile_view->valid_shape.empty() && tile_view->valid_shape[0]) {
+    valid_row_expr = tile_view->valid_shape[0];
     has_dynamic_valid_shape = !As<ir::ConstInt>(valid_row_expr);
   }
-  if (valid_shape.size() >= 2 && valid_shape[1]) {
-    valid_col_expr = valid_shape[1];
+  if (tile_view && tile_view->valid_shape.size() >= 2 && tile_view->valid_shape[1]) {
+    valid_col_expr = tile_view->valid_shape[1];
     has_dynamic_valid_shape = has_dynamic_valid_shape || !As<ir::ConstInt>(valid_col_expr);
   }
   bool valid_shape_matches_shape = !valid_row_expr && !valid_col_expr;
@@ -4124,7 +4227,7 @@ std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOp
     valid_shape_matches_shape =
         IsSameDimExpr(valid_row_expr, shape_row_expr) && IsSameDimExpr(valid_col_expr, shape_col_expr);
   }
-  if (!has_dynamic_valid_shape && valid_shape_matches_shape) {
+  if (!include_full_extent && !has_dynamic_valid_shape && valid_shape_matches_shape) {
     return {"", ""};
   }
 

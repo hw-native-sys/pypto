@@ -780,7 +780,7 @@ adapter 取得 `AsyncCtx`、注册 counter `CompletionToken`，并 flush 注册�
 
 ## 共享 codegen 基础设施
 
-底层 RMA 与同步算子经由 `src/backend/common/pto_ops_distributed.cpp` 和
+底层 RMA 与同步算子经由 `src/backend/ascend/pto_ops_distributed.cpp` 和
 `src/codegen/pto/pto_codegen.cpp` 中的 PTO codegen 辅助函数下降。共享的可复用部件
 —— 使每个算子的下降都不携带专门的 peer 算术 —— 如下：
 

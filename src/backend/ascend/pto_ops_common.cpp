@@ -21,27 +21,27 @@
  * function.
  */
 
-#include "pypto/backend/common/pto_ops_common.h"
-
 #include <string>
 #include <unordered_set>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
 
-void RegisterPTOOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+void RegisterPTOOps(Backend& backend, AscendPtoTarget target,
+                    const std::unordered_set<std::string>& exclude_ops) {
   // Elementwise first to preserve the historical kSimpleOps-first registration
   // order. No op name is registered by more than one category, so the relative
   // order across categories is otherwise immaterial.
-  RegisterElementwiseOps(backend, exclude_ops);
-  RegisterMemoryOps(backend, exclude_ops);
-  RegisterDataMoveOps(backend, exclude_ops);
-  RegisterCrossCoreOps(backend, exclude_ops);
-  RegisterDistributedOps(backend, exclude_ops);
-  RegisterPrefetchOps(backend, exclude_ops);
+  RegisterElementwiseOps(backend, target, exclude_ops);
+  RegisterMemoryOps(backend, target, exclude_ops);
+  RegisterDataMoveOps(backend, target, exclude_ops);
+  RegisterCrossCoreOps(backend, target, exclude_ops);
+  RegisterDistributedOps(backend, target, exclude_ops);
+  RegisterPrefetchOps(backend, target, exclude_ops);
 }
 
 }  // namespace backend

@@ -735,7 +735,7 @@ class ASTParser:
 
                 # Emit yield statement
                 yield_span = self.span_tracker.get_span(stmt.value)
-                self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                self.builder.set_yield(yield_exprs, yield_span)
                 self.control.track_yield_var(var_name, yield_exprs)
 
                 # Don't register in scope yet - will be done when if statement completes
@@ -943,12 +943,16 @@ class ASTParser:
                 # Annotation specifies tensor view (stride/layout); preserve it
                 override_type = resolved
             elif type(resolved) is ir.TensorType and type(value_expr.type) is ir.TensorType:
-                # Restore declarative shapes only when direct tensor.dim
-                # temporaries prove them identical to the inferred shape.
-                # Other annotations must not override computed extents.
-                expander = ShapeDimAliasExpander(self.function.shape_dim_aliases)
+                # Inlining and flattening can leave the dimension read in the
+                # annotation and its temporary or signature symbol on the RHS.
+                expander = ShapeDimAliasExpander(
+                    self.function.shape_dim_aliases,
+                    self.function.param_dim_symbols
+                    if ir.is_orchestration_like(self.function.func_type)
+                    else None,
+                )
                 if all(
-                    ir.structural_equal(ann_dim, expander.visit_expr(inf_dim))
+                    ir.structural_equal(expander.visit_expr(ann_dim), expander.visit_expr(inf_dim))
                     for ann_dim, inf_dim in zip(resolved.shape, value_expr.type.shape)
                 ):
                     override_type = ir.TensorType(
@@ -1298,7 +1302,7 @@ class ASTParser:
 
                         # Emit yield statement
                         yield_span = self.span_tracker.get_span(stmt.value)
-                        self.builder.emit(ir.YieldStmt(yield_exprs, yield_span))
+                        self.builder.set_yield(yield_exprs, yield_span)
                         self.control.track_yield_var(var_name, yield_exprs)
 
                         # Don't register in scope yet - will be done when loop/if completes
@@ -1732,7 +1736,7 @@ class ASTParser:
             self.scopes.handle_set_cache_policy(stmt)
             return
 
-        # Special case: bare pl.yield_() emits a YieldStmt via parse_yield_call.
+        # Special case: bare pl.yield_() sets body yield values via parse_yield_call.
         # Do not create an additional EvalStmt for the returned expression.
         if (
             isinstance(stmt.value, ast.Call)

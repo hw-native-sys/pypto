@@ -56,11 +56,11 @@ def _user_calls(program: ir.Program, name: str) -> list[ir.Call | ir.Submit]:
         elif isinstance(stmt, ir.RuntimeScopeStmt):
             collect_stmt(stmt.body)
         elif isinstance(stmt, ir.IfStmt):
-            collect_stmt(stmt.then_body)
-            if stmt.else_body is not None:
-                collect_stmt(stmt.else_body)
+            collect_stmt(stmt.then_body.stmts)
+            if stmt.has_else():
+                collect_stmt(stmt.else_body.stmts)
         elif isinstance(stmt, ir.ForStmt | ir.WhileStmt):
-            collect_stmt(stmt.body)
+            collect_stmt(stmt.body.stmts)
 
     for func in program.functions.values():
         collect_stmt(func.body)

@@ -154,7 +154,6 @@ class StatementCommentPrepender : public IRMutator {
   }
   COPY_COMMENTED_STMT(AssignStmt)
   COPY_COMMENTED_STMT(IfStmt)
-  COPY_COMMENTED_STMT(YieldStmt)
   COPY_COMMENTED_STMT(ReturnStmt)
   COPY_COMMENTED_STMT(ForStmt)
   COPY_COMMENTED_STMT(WhileStmt)
@@ -354,12 +353,12 @@ void AssertNoSplitReshapeSurvives(const std::vector<StmtPtr>& stmts, const std::
             << "' — boundary folding failed to recognise it.";
       }
       if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-        walk(FlattenBody(for_stmt->body_));
+        walk(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-        walk(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) walk(FlattenBody(if_stmt->else_body_.value()));
+        walk(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) walk(if_stmt->else_body_->stmts_->stmts_);
       } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-        walk(FlattenBody(while_stmt->body_));
+        walk(while_stmt->body_->stmts_->stmts_);
       }
     }
   };
@@ -423,14 +422,14 @@ TpopDefs CollectTpopDefs(const std::vector<StmtPtr>& stmts) {
         }
       }
       if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-        walk(FlattenBody(for_stmt->body_));
+        walk(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-        walk(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) {
-          walk(FlattenBody(if_stmt->else_body_.value()));
+        walk(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) {
+          walk(if_stmt->else_body_->stmts_->stmts_);
         }
       } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-        walk(FlattenBody(while_stmt->body_));
+        walk(while_stmt->body_->stmts_->stmts_);
       }
     }
   };
@@ -505,18 +504,18 @@ CoreAffinity AnalyzeStmtAffinity(const StmtPtr& stmt, std::unordered_map<const S
       }
     }
   } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-    result = AnalyzeStmtsAffinity(FlattenBody(for_stmt->body_), stmt_map, var_affinity, tpop_defs, placement,
-                                  simt_gm_aliases);
+    result = AnalyzeStmtsAffinity(for_stmt->body_->stmts_->stmts_, stmt_map, var_affinity, tpop_defs,
+                                  placement, simt_gm_aliases);
   } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    result = AnalyzeStmtsAffinity(FlattenBody(if_stmt->then_body_), stmt_map, var_affinity, tpop_defs,
+    result = AnalyzeStmtsAffinity(if_stmt->then_body_->stmts_->stmts_, stmt_map, var_affinity, tpop_defs,
                                   placement, simt_gm_aliases);
     const auto& else_body = if_stmt->else_body_;
-    if (else_body.has_value()) {
-      result = CombineAffinity(result, AnalyzeStmtsAffinity(FlattenBody(*else_body), stmt_map, var_affinity,
+    if (!else_body->IsEmpty()) {
+      result = CombineAffinity(result, AnalyzeStmtsAffinity(else_body->stmts_->stmts_, stmt_map, var_affinity,
                                                             tpop_defs, placement, simt_gm_aliases));
     }
   } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-    result = AnalyzeStmtsAffinity(FlattenBody(while_stmt->body_), stmt_map, var_affinity, tpop_defs,
+    result = AnalyzeStmtsAffinity(while_stmt->body_->stmts_->stmts_, stmt_map, var_affinity, tpop_defs,
                                   placement, simt_gm_aliases);
   } else if (auto reg = As<RegScopeStmt>(stmt)) {
     // A register boundary is indivisible and always belongs to AIV. Treating
@@ -581,15 +580,15 @@ void CollectCVBoundaryMoves(const std::vector<StmtPtr>& stmts,
 
     // Recurse into compound statements
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectCVBoundaryMoves(FlattenBody(for_stmt->body_), boundary_moves, tpop_defs);
+      CollectCVBoundaryMoves(for_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectCVBoundaryMoves(FlattenBody(if_stmt->then_body_), boundary_moves, tpop_defs);
+      CollectCVBoundaryMoves(if_stmt->then_body_->stmts_->stmts_, boundary_moves, tpop_defs);
       const auto& else_body = if_stmt->else_body_;
-      if (else_body.has_value()) {
-        CollectCVBoundaryMoves(FlattenBody(*else_body), boundary_moves, tpop_defs);
+      if (!else_body->IsEmpty()) {
+        CollectCVBoundaryMoves(else_body->stmts_->stmts_, boundary_moves, tpop_defs);
       }
     } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectCVBoundaryMoves(FlattenBody(while_stmt->body_), boundary_moves, tpop_defs);
+      CollectCVBoundaryMoves(while_stmt->body_->stmts_->stmts_, boundary_moves, tpop_defs);
     }
   }
 }
@@ -726,17 +725,17 @@ void CheckOpDrivenBoundaryOperands(const std::vector<StmtPtr>& stmts,
     }
 
     if (auto for_stmt = As<ForStmt>(stmt)) {
-      CheckOpDrivenBoundaryOperands(FlattenBody(for_stmt->body_), boundary_moves, var_affinity, def_map,
+      CheckOpDrivenBoundaryOperands(for_stmt->body_->stmts_->stmts_, boundary_moves, var_affinity, def_map,
                                     placement);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
-      CheckOpDrivenBoundaryOperands(FlattenBody(if_stmt->then_body_), boundary_moves, var_affinity, def_map,
-                                    placement);
-      if (if_stmt->else_body_.has_value()) {
-        CheckOpDrivenBoundaryOperands(FlattenBody(*if_stmt->else_body_), boundary_moves, var_affinity,
+      CheckOpDrivenBoundaryOperands(if_stmt->then_body_->stmts_->stmts_, boundary_moves, var_affinity,
+                                    def_map, placement);
+      if (if_stmt->HasElse()) {
+        CheckOpDrivenBoundaryOperands(if_stmt->else_body_->stmts_->stmts_, boundary_moves, var_affinity,
                                       def_map, placement);
       }
     } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      CheckOpDrivenBoundaryOperands(FlattenBody(while_stmt->body_), boundary_moves, var_affinity, def_map,
+      CheckOpDrivenBoundaryOperands(while_stmt->body_->stmts_->stmts_, boundary_moves, var_affinity, def_map,
                                     placement);
     } else if (auto seq = As<SeqStmts>(stmt)) {
       CheckOpDrivenBoundaryOperands(seq->stmts_, boundary_moves, var_affinity, def_map, placement);
@@ -1503,9 +1502,9 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
       if (AsTensorTypeLike(var->GetType())) uses_of_origins.insert(root(var));
     }
   };
-  auto yielded_var = [](const YieldStmtPtr& yield, size_t index) -> VarPtr {
-    if (!yield || index >= yield->value_.size()) return nullptr;
-    return AsVarLike(yield->value_[index]);
+  auto yielded_var = [](const ControlFlowBodyPtr& yield, size_t index) -> VarPtr {
+    if (!yield || index >= yield->yield_values_.size()) return nullptr;
+    return AsVarLike(yield->yield_values_[index]);
   };
   auto join_tensor_paths = [&](const VarPtr& result, const VarPtr& lhs, const VarPtr& rhs,
                                const Var* loop_carry) {
@@ -1541,7 +1540,7 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
     }
   };
   auto exit_carries = [&](const auto& loop) {
-    const auto yield = transform_utils::GetLastYieldStmt(loop->body_);
+    const auto yield = loop->body_;
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       const auto init = AsVarLike(loop->iter_args_[i]->initValue_);
       // Zero iterations return the initializer; otherwise the loop returns its yield.
@@ -1611,18 +1610,17 @@ std::vector<StmtPtr> PromoteDirectC2VData(const std::vector<StmtPtr>& stmts,
         // Carrying a tensor escapes this static phase. Still track stable
         // origins so a post-loop load cannot evade the escape diagnostic.
         enter_carries(loop);
-        collect(FlattenBody(loop->body_), false);
+        collect(loop->body_->stmts_->stmts_, false);
         exit_carries(loop);
       } else if (auto loop = As<WhileStmt>(stmt)) {
         enter_carries(loop);
-        collect(FlattenBody(loop->body_), false);
+        collect(loop->body_->stmts_->stmts_, false);
         exit_carries(loop);
       } else if (auto branch = As<IfStmt>(stmt)) {
-        collect(FlattenBody(branch->then_body_), false);
-        if (branch->else_body_) collect(FlattenBody(*branch->else_body_), false);
-        const auto then_yield = transform_utils::GetLastYieldStmt(branch->then_body_);
-        const auto else_yield =
-            branch->else_body_ ? transform_utils::GetLastYieldStmt(*branch->else_body_) : nullptr;
+        collect(branch->then_body_->stmts_->stmts_, false);
+        if (branch->HasElse()) collect(branch->else_body_->stmts_->stmts_, false);
+        const auto then_yield = branch->then_body_;
+        const auto else_yield = branch->else_body_;
         for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
           join_tensor_paths(branch->return_vars_[i], yielded_var(then_yield, i), yielded_var(else_yield, i),
                             nullptr);
@@ -1933,12 +1931,12 @@ void CollectGmCrossLaneSyncs(const std::vector<StmtPtr>& stmts,
         }
       }
       if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-        build_origins(FlattenBody(for_stmt->body_));
+        build_origins(for_stmt->body_->stmts_->stmts_);
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-        build_origins(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) build_origins(FlattenBody(*if_stmt->else_body_));
+        build_origins(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) build_origins(if_stmt->else_body_->stmts_->stmts_);
       } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-        build_origins(FlattenBody(while_stmt->body_));
+        build_origins(while_stmt->body_->stmts_->stmts_);
       }
     }
   };
@@ -1987,20 +1985,20 @@ void CollectGmCrossLaneSyncs(const std::vector<StmtPtr>& stmts,
       if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
         int child = next_body_id++;
         body_info[child] = {stmt.get(), body_id};
-        collect(FlattenBody(for_stmt->body_), child);
+        collect(for_stmt->body_->stmts_->stmts_, child);
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
         int then_id = next_body_id++;
         body_info[then_id] = {stmt.get(), body_id};
-        collect(FlattenBody(if_stmt->then_body_), then_id);
-        if (if_stmt->else_body_.has_value()) {
+        collect(if_stmt->then_body_->stmts_->stmts_, then_id);
+        if (if_stmt->HasElse()) {
           int else_id = next_body_id++;
           body_info[else_id] = {stmt.get(), body_id};
-          collect(FlattenBody(*if_stmt->else_body_), else_id);
+          collect(if_stmt->else_body_->stmts_->stmts_, else_id);
         }
       } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
         int child = next_body_id++;
         body_info[child] = {stmt.get(), body_id};
-        collect(FlattenBody(while_stmt->body_), child);
+        collect(while_stmt->body_->stmts_->stmts_, child);
       }
     }
   };
@@ -2362,31 +2360,31 @@ std::vector<StmtPtr> BuildCoreBody(CoreSide side, const std::vector<StmtPtr>& st
     } else if (affinity == CoreAffinity::MIXED) {
       // Recurse into compound statements, building pruned copies
       if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-        auto new_body = BuildCoreBody(side, FlattenBody(for_stmt->body_), stmt_map, boundary_moves,
+        auto new_body = BuildCoreBody(side, for_stmt->body_->stmts_->stmts_, stmt_map, boundary_moves,
                                       tpop_var_remap, superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
         auto new_for = MutableCopy(for_stmt);
-        new_for->body_ = MakeBody(new_body, for_stmt->span_);
+        new_for->body_ = for_stmt->body_->WithStmts(std::move(new_body));
         result.push_back(new_for);
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-        auto new_then = BuildCoreBody(side, FlattenBody(if_stmt->then_body_), stmt_map, boundary_moves,
+        auto new_then = BuildCoreBody(side, if_stmt->then_body_->stmts_->stmts_, stmt_map, boundary_moves,
                                       tpop_var_remap, superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
-        std::optional<StmtPtr> new_else;
+        auto new_else = if_stmt->else_body_;
         const auto& else_body = if_stmt->else_body_;
-        if (else_body.has_value()) {
+        if (!else_body->IsEmpty()) {
           auto new_else_stmts =
-              BuildCoreBody(side, FlattenBody(*else_body), stmt_map, boundary_moves, tpop_var_remap,
+              BuildCoreBody(side, else_body->stmts_->stmts_, stmt_map, boundary_moves, tpop_var_remap,
                             superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
-          new_else = MakeBody(new_else_stmts, if_stmt->span_);
+          new_else = if_stmt->else_body_->WithStmts(std::move(new_else_stmts));
         }
         auto new_if = MutableCopy(if_stmt);
-        new_if->then_body_ = MakeBody(new_then, if_stmt->span_);
+        new_if->then_body_ = if_stmt->then_body_->WithStmts(std::move(new_then));
         new_if->else_body_ = new_else;
         result.push_back(new_if);
       } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-        auto new_body = BuildCoreBody(side, FlattenBody(while_stmt->body_), stmt_map, boundary_moves,
+        auto new_body = BuildCoreBody(side, while_stmt->body_->stmts_->stmts_, stmt_map, boundary_moves,
                                       tpop_var_remap, superseded_tpop_vars, gm_sync_pushes, gm_sync_pops);
         auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = MakeBody(new_body, while_stmt->span_);
+        new_while->body_ = while_stmt->body_->WithStmts(std::move(new_body));
         result.push_back(new_while);
       } else {
         result.push_back(stmt);  // Unknown compound, include as-is
@@ -2451,16 +2449,16 @@ std::unordered_map<const Var*, const Var*> BuildGmOriginMap(
     }
   };
 
-  // Origin of the positional yield value `i` at the trailing YieldStmt of
+  // Origin of the positional yield value `i` in the yield operands of
   // `body` (the loop-exit / branch value producer). Returns nullptr when `body`
   // has no positional yield `i` or the yielded value is not an origin-known
   // Var — leaving the consumer unmapped (conservative). Shared by For/While
   // (loop return_var) and If (phi return_var): a return var IS the yielded
   // value, so its origin must follow the yield, not the iter_arg's init.
-  auto yield_origin = [&](const StmtPtr& body, size_t i) -> const Var* {
-    YieldStmtPtr y = transform_utils::GetLastYieldStmt(body);
-    if (!y || i >= y->value_.size()) return nullptr;
-    auto v = std::dynamic_pointer_cast<const Var>(y->value_[i]);
+  auto yield_origin = [&](const ControlFlowBodyPtr& body, size_t i) -> const Var* {
+    const auto& y = body;
+    if (!y || i >= y->yield_values_.size()) return nullptr;
+    auto v = std::dynamic_pointer_cast<const Var>(y->yield_values_[i]);
     if (!v) return nullptr;
     auto it = origin_map.find(v.get());
     return (it != origin_map.end()) ? it->second : nullptr;
@@ -2494,7 +2492,7 @@ std::unordered_map<const Var*, const Var*> BuildGmOriginMap(
         for (const auto& ia : for_stmt->iter_args_) {
           propagate_from_expr(ia.get(), ia->initValue_);
         }
-        walk_origins(FlattenBody(for_stmt->body_));
+        walk_origins(for_stmt->body_->stmts_->stmts_);
         for (size_t i = 0; i < for_stmt->return_vars_.size(); ++i) {
           if (const Var* o = yield_origin(for_stmt->body_, i)) {
             origin_map[for_stmt->return_vars_[i].get()] = o;
@@ -2504,7 +2502,7 @@ std::unordered_map<const Var*, const Var*> BuildGmOriginMap(
         for (const auto& ia : while_stmt->iter_args_) {
           propagate_from_expr(ia.get(), ia->initValue_);
         }
-        walk_origins(FlattenBody(while_stmt->body_));
+        walk_origins(while_stmt->body_->stmts_->stmts_);
         for (size_t i = 0; i < while_stmt->return_vars_.size(); ++i) {
           if (const Var* o = yield_origin(while_stmt->body_, i)) {
             origin_map[while_stmt->return_vars_[i].get()] = o;
@@ -2513,17 +2511,16 @@ std::unordered_map<const Var*, const Var*> BuildGmOriginMap(
       } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
         // Recurse FIRST so inner phi / loop / assign origins (incl. phi-of-phi)
         // are resolved before this IfStmt's trailing yields are read.
-        walk_origins(FlattenBody(if_stmt->then_body_));
-        if (if_stmt->else_body_.has_value()) {
-          walk_origins(FlattenBody(if_stmt->else_body_.value()));
+        walk_origins(if_stmt->then_body_->stmts_->stmts_);
+        if (if_stmt->HasElse()) {
+          walk_origins(if_stmt->else_body_->stmts_->stmts_);
         }
         // Phi return_vars inherit the origin both branches' positional yields
         // agree on; disagreement / unknown origin / missing else leaves it
         // unmapped (conservative).
         for (size_t i = 0; i < if_stmt->return_vars_.size(); ++i) {
           const Var* then_origin = yield_origin(if_stmt->then_body_, i);
-          const Var* else_origin =
-              if_stmt->else_body_.has_value() ? yield_origin(if_stmt->else_body_.value(), i) : nullptr;
+          const Var* else_origin = if_stmt->HasElse() ? yield_origin(if_stmt->else_body_, i) : nullptr;
           if (then_origin != nullptr && then_origin == else_origin) {
             origin_map[if_stmt->return_vars_[i].get()] = then_origin;
           }
@@ -2602,8 +2599,11 @@ class ParameterTypeRemapper : public IRMutator {
 
 // Validate the complete body before partitioning: a SHARED loop/branch can be
 // copied as a whole, so checking only leaf statements while splitting misses
-// nested unpinned events. This fixed traversal remains linear in the body size.
-class NamedEventPlacementValidator : public IRVisitor {
+// nested unpinned events and tokens. This fixed traversal remains linear in the body size.
+class SyncPlacementValidator : public IRVisitor {
+ public:
+  explicit SyncPlacementValidator(const AivPlacement& placement) : placement_(placement) {}
+
  protected:
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block")) {
@@ -2611,8 +2611,16 @@ class NamedEventPlacementValidator : public IRVisitor {
           << call->op_->name_ << " in a mixed kernel requires core_type=KernelType.AIC or "
           << "KernelType.AIV; an unpinned named event cannot be duplicated";
     }
+    if (core_affinity::IsBufferToken(call)) {
+      CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
+          << call->op_->name_ << " on PIPE_MTE2 in a mixed kernel requires a single owning core. "
+          << "Use an explicitly typed AIC or AIV function, or place the AIV token inside pl.split_aiv.";
+    }
     IRVisitor::VisitExpr_(call);
   }
+
+ private:
+  const AivPlacement& placement_;
 };
 
 class OutlinedPipeBufferRewriter : public IRMutator {
@@ -2680,7 +2688,7 @@ struct ExpandedKernel {
 
 ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, const AivPlacement& placement,
                                    bool had_regions, const ProgramPtr& program) {
-  NamedEventPlacementValidator().VisitStmt(func->body_);
+  SyncPlacementValidator(placement).VisitStmt(func->body_);
   // Custom pipelines may call this pass without LowerAutoVectorSplit. Do not
   // let retired mixed AUTO metadata reach the standalone AIV/AIC halving path.
   const auto split_mode = func->GetSplitMode();

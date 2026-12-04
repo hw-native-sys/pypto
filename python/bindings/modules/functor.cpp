@@ -139,7 +139,9 @@ struct PyIRVisitor : IRVisitor {
   VISITOR_STMT_TRAMPOLINE(SplitAivScopeStmt, visit_split_aiv_scope_stmt)
   VISITOR_STMT_TRAMPOLINE(RuntimeScopeStmt, visit_runtime_scope_stmt)
   VISITOR_STMT_TRAMPOLINE(SeqStmts, visit_seq_stmts)
-  VISITOR_STMT_TRAMPOLINE(YieldStmt, visit_yield_stmt)
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    NB_OVERRIDE_NAME("visit_control_flow_body", VisitControlFlowBody, op);
+  }
   VISITOR_STMT_TRAMPOLINE(ReturnStmt, visit_return_stmt)
   VISITOR_STMT_TRAMPOLINE(EvalStmt, visit_eval_stmt)
   VISITOR_STMT_TRAMPOLINE(SimtLaunchStmt, visit_simt_launch_stmt)
@@ -240,7 +242,9 @@ struct PyIRMutator : IRMutator {
   MUTATOR_STMT_TRAMPOLINE(SplitAivScopeStmt, visit_split_aiv_scope_stmt)
   MUTATOR_STMT_TRAMPOLINE(RuntimeScopeStmt, visit_runtime_scope_stmt)
   MUTATOR_STMT_TRAMPOLINE(SeqStmts, visit_seq_stmts)
-  MUTATOR_STMT_TRAMPOLINE(YieldStmt, visit_yield_stmt)
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    NB_OVERRIDE_NAME("visit_control_flow_body", VisitControlFlowBody, op);
+  }
   MUTATOR_STMT_TRAMPOLINE(ReturnStmt, visit_return_stmt)
   MUTATOR_STMT_TRAMPOLINE(EvalStmt, visit_eval_stmt)
   MUTATOR_STMT_TRAMPOLINE(SimtLaunchStmt, visit_simt_launch_stmt)
@@ -375,7 +379,12 @@ void BindFunctor(nb::module_& m) {
   BIND_VISITOR(visitor_cls, SplitAivScopeStmt, visit_split_aiv_scope_stmt);
   BIND_VISITOR(visitor_cls, RuntimeScopeStmt, visit_runtime_scope_stmt);
   BIND_VISITOR(visitor_cls, SeqStmts, visit_seq_stmts);
-  BIND_VISITOR(visitor_cls, YieldStmt, visit_yield_stmt);
+  visitor_cls.def(
+      "visit_control_flow_body",
+      [](IRVisitor& self, const ControlFlowBodyPtr& body) {
+        return self.IRVisitor::VisitControlFlowBody(body);
+      },
+      nb::arg("body"), "Visit the statements and yielded expressions of a branch or loop");
   BIND_VISITOR(visitor_cls, ReturnStmt, visit_return_stmt);
   BIND_VISITOR(visitor_cls, EvalStmt, visit_eval_stmt);
   BIND_VISITOR(visitor_cls, SimtLaunchStmt, visit_simt_launch_stmt);
@@ -477,7 +486,12 @@ void BindFunctor(nb::module_& m) {
   BIND_MUTATOR(mutator_cls, SplitAivScopeStmt, visit_split_aiv_scope_stmt);
   BIND_MUTATOR(mutator_cls, RuntimeScopeStmt, visit_runtime_scope_stmt);
   BIND_MUTATOR(mutator_cls, SeqStmts, visit_seq_stmts);
-  BIND_MUTATOR(mutator_cls, YieldStmt, visit_yield_stmt);
+  mutator_cls.def(
+      "visit_control_flow_body",
+      [](IRMutator& self, const ControlFlowBodyPtr& body) {
+        return self.IRMutator::VisitControlFlowBody(body);
+      },
+      nb::arg("body"), "Visit the statements and yielded expressions of a branch or loop");
   BIND_MUTATOR(mutator_cls, ReturnStmt, visit_return_stmt);
   BIND_MUTATOR(mutator_cls, EvalStmt, visit_eval_stmt);
   BIND_MUTATOR(mutator_cls, SimtLaunchStmt, visit_simt_launch_stmt);

@@ -61,10 +61,10 @@ class TestInsertMxScaleAddr:
 
             def visit_if_stmt(self, op):
                 events.append(("then",))
-                self.visit_stmt(op.then_body)
-                if op.else_body is not None:
+                self.visit_control_flow_body(op.then_body)
+                if op.has_else():
                     events.append(("else",))
-                    self.visit_stmt(op.else_body)
+                    self.visit_control_flow_body(op.else_body)
 
         _Collect().visit_program(program)
         return events
@@ -450,7 +450,9 @@ class TestInsertMxScaleAddr:
         # Bare then-body (no enclosing SeqStmts) — the shape NormalizeStmtStructure
         # produces when an if branch contains only one statement. No return_vars:
         # returning `c` from outside the if would be illegal SSA.
-        if_stmt = ir.IfStmt(cond, bare_assign, None, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody([bare_assign], [], span), ir.ControlFlowBody(span), [], span
+        )
         func = ir.Function(
             "kernel",
             [lhs, lhs_scale, rhs, rhs_scale, flag],

@@ -238,7 +238,7 @@ class _Branches:
     def __init__(self, program):
         regions = list(statements(program))
         self.branches = [region for region in regions if isinstance(region, ir.IfStmt)]
-        self.yields = [region for region in regions if isinstance(region, ir.YieldStmt)]
+        self.yields = [body for branch in self.branches for body in (branch.then_body, branch.else_body)]
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -252,13 +252,13 @@ def test_branch_storage_becomes_explicit_writes_and_only_scalars_are_yielded(pla
     for branch in regions.branches:
         assert all(isinstance(value.type, ir.ScalarType) for value in branch.return_vars)
     for statement in regions.yields:
-        assert all(isinstance(value.type, ir.ScalarType) for value in statement.value)
+        assert all(isinstance(value.type, ir.ScalarType) for value in statement.yield_values)
     if program is MixedBranch:
         assert len(regions.branches[0].return_vars) == 2
         assert len(regions.yields) == 2
         for statement, expected in zip(regions.yields, [(16, 0), (0, 32)], strict=True):
             actual = []
-            for value in statement.value:
+            for value in statement.yield_values:
                 assert isinstance(value, ir.ConstInt)
                 actual.append(value.value)
             assert tuple(actual) == expected
@@ -329,8 +329,8 @@ def test_distributed_branch_results_fail_at_lowering_boundary(planner, same_alia
     result = ir.Var("result", dtype, span)
     branch = ir.IfStmt(
         flag,
-        ir.YieldStmt([a], span),
-        ir.YieldStmt([a if same_alias else b], span),
+        ir.ControlFlowBody([], [a], span, span),
+        ir.ControlFlowBody([], [a if same_alias else b], span, span),
         [result],
         span,
     )
@@ -429,10 +429,9 @@ def test_loops_remove_storage_carries_and_compile_scalar_results(tmp_path, plann
     for loop in loops:
         assert len(loop.iter_args) == len(loop.return_vars) == (0 if kind == "nested" else 2)
         assert all(isinstance(argument.type, ir.ScalarType) for argument in loop.iter_args)
-        tail = loop.body.stmts[-1] if isinstance(loop.body, ir.SeqStmts) else loop.body
-        assert isinstance(tail, ir.YieldStmt)
-        assert len(tail.value) == len(loop.iter_args)
-        assert all(isinstance(value.type, ir.ScalarType) for value in tail.value)
+        tail = loop.body
+        assert len(tail.yield_values) == len(loop.iter_args)
+        assert all(isinstance(value.type, ir.ScalarType) for value in tail.yield_values)
     assert ir.serialize(program) == original
     restored = ir.deserialize(ir.serialize(result))
     ir.assert_structural_equal(restored, result, enable_auto_mapping=True)
@@ -494,7 +493,7 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     flag = ir.Var("flag", ir.ScalarType(pl.BOOL), span)
     carried = ir.IterArg("carried", dtype, a, span)
     result = ir.Var("result", dtype, span)
-    body = ir.YieldStmt([carried if same_alias else b], span)
+    body = ir.ControlFlowBody([], [carried if same_alias else b], span, span)
     if kind == "while":
         loop = ir.WhileStmt(flag, [carried], body, [result], span)
     else:

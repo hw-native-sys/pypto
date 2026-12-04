@@ -164,7 +164,7 @@ class AlignLoopCarriesToInitMutator : public IRMutator {
       loop->condition_ = VisitExpr(op->condition_);
       changed |= loop->condition_ != op->condition_;
     }
-    auto new_body = VisitStmt(op->body_);
+    auto new_body = VisitControlFlowBody(op->body_);
 
     // iter_arg references are confined to the loop body; drop them so a sibling
     // loop cannot pick up a stale remap.  return_var remaps must persist for
@@ -285,8 +285,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     if (!loop || loop->iter_args_.empty()) return result;
     if (canonical_branch_storage_) return FixupCanonicalLoop(loop);
 
-    auto yield_stmt = FindYieldStmt(loop->body_);
-    if (!yield_stmt) return result;
+    const auto& body = loop->body_;
 
     // Check each (iter_arg, yield_value) pair for MemRef mismatch.
     // Use initValue's MemRef as the target because codegen maps iter_arg to initValue's buffer,
@@ -298,11 +297,11 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     RejectOverlappingCarryBuffers(loop, carry_index);
 
     std::vector<CarryCopy> copies;
-    for (size_t i = 0; i < yield_stmt->value_.size() && i < loop->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < body->yield_values_.size() && i < loop->iter_args_.size(); ++i) {
       // AsVarLike, not As<Var>: a nested loop both yields and seeds carries with
       // the enclosing loop's IterArg, whose own ObjectKind As<Var> does not match.
       // Skipping those left the nested carry with no writeback at all.
-      auto yield_var = AsVarLike(yield_stmt->value_[i]);
+      auto yield_var = AsVarLike(body->yield_values_[i]);
       if (!yield_var) continue;
 
       // Yielding this position's own iter_arg leaves the carry untouched, so
@@ -350,18 +349,18 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // Even without tile.move insertion, iter_arg and return_var may have stale MemRefs
       // (MemoryReuse updates initValue/yield but not iter_arg/return_var types).
       // Ensure all 4 loop-carry variables share the same MemRef (= initValue's).
-      return PatchIterArgsAndReturnVars(loop, yield_stmt);
+      return PatchIterArgsAndReturnVars(loop);
     }
 
     std::vector<StmtPtr> moves;
     const auto order = OrderCarryCopies(&copies, carry_index, &moves);
-    auto new_body = InsertYieldCopies(loop->body_, yield_stmt, copies, order, std::move(moves));
+    auto new_body = InsertYieldCopies(loop->body_, copies, order, std::move(moves));
 
     // Patch the carry bindings after inserting the copies.
     auto updated = MutableCopy(loop);
     updated->body_ = new_body;
 
-    return PatchIterArgsAndReturnVars(LoopPtr(updated), FindYieldStmt(new_body));
+    return PatchIterArgsAndReturnVars(LoopPtr(updated));
   }
 
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
@@ -376,16 +375,15 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       const auto& plan = *selections_;
       auto selected = MutableCopy(if_stmt);
       selected->then_body_ = RewriteSelectionYield(if_stmt->then_body_, op->return_vars_, plan);
-      if (if_stmt->else_body_) {
-        selected->else_body_ = RewriteSelectionYield(*if_stmt->else_body_, op->return_vars_, plan);
+      if (if_stmt->HasElse()) {
+        selected->else_body_ = RewriteSelectionYield(if_stmt->else_body_, op->return_vars_, plan);
       }
       return FinishSelection(op->return_vars_, selected, plan);
     }
     if (canonical_branch_storage_) return FixupCanonicalIf(if_stmt);
 
-    // Find yield statements in each branch
-    auto then_yield = FindYieldStmt(if_stmt->then_body_);
-    auto else_yield = if_stmt->else_body_.has_value() ? FindYieldStmt(if_stmt->else_body_.value()) : nullptr;
+    auto then_yield = if_stmt->then_body_;
+    auto else_yield = if_stmt->else_body_;
     if (!then_yield && !else_yield) return result;
 
     // For each return_var position, check if the two branches yield tiles
@@ -404,10 +402,12 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // the arm would silently skip its reconciling move while the phi's
       // return_var is still patched onto the sibling arm's buffer -- leaving the
       // phi buffer unwritten on that path and feeding garbage into the carry.
-      VarPtr then_var =
-          (then_yield && i < then_yield->value_.size()) ? BranchValue(then_yield->value_[i]) : nullptr;
-      VarPtr else_var =
-          (else_yield && i < else_yield->value_.size()) ? BranchValue(else_yield->value_[i]) : nullptr;
+      VarPtr then_var = (then_yield && i < then_yield->yield_values_.size())
+                            ? BranchValue(then_yield->yield_values_[i])
+                            : nullptr;
+      VarPtr else_var = (else_yield && i < else_yield->yield_values_.size())
+                            ? BranchValue(else_yield->yield_values_[i])
+                            : nullptr;
 
       auto then_tile = then_var ? GetTileTypeWithMemRef(then_var->GetType()) : nullptr;
       auto else_tile = else_var ? GetTileTypeWithMemRef(else_var->GetType()) : nullptr;
@@ -501,8 +501,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         const auto view = branch_views_.find(copy.source.get());
         const auto cover = view == branch_views_.end() ? copy.source : view->second.cover;
         for (size_t other : overlaps[copy.index]) {
-          const auto sibling = BranchValue(else_yield->value_.at(other));
-          const auto source = GetTypeMemRef(else_yield->value_[other]->GetType());
+          const auto sibling = BranchValue(else_yield->yield_values_.at(other));
+          const auto source = GetTypeMemRef(else_yield->yield_values_[other]->GetType());
           const bool same_windows = source && SamePhysicalWindow(*source, copy.src_memref) &&
                                     SamePhysicalWindow(targets[other], copy.dst_memref);
           const bool common_root =
@@ -518,9 +518,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
           // Shifted slices returned by a nested join may have no common descriptor
           // to replay. Keep both copies if their physical byte mappings agree.
           CHECK_SPAN(same_windows || can_rebuild || aligned ||
-                         (other < then_yield->value_.size() &&
-                          CopiesAgreeOnOverlap(copy.source, copy.moved_var, else_yield->value_[other],
-                                               then_yield->value_[other])),
+                         (other < then_yield->yield_values_.size() &&
+                          CopiesAgreeOnOverlap(copy.source, copy.moved_var, else_yield->yield_values_[other],
+                                               then_yield->yield_values_[other])),
                      if_stmt->span_)
               << "Branch results '" << new_return_vars[copy.index]->name_hint_ << "' and '"
               << new_return_vars[other]->name_hint_ << "' require overlapping destination slots";
@@ -548,8 +548,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
                         else_copies.end());
       std::vector<StmtPtr> moves;
       const auto order = OrderBranchCopies(&else_copies, targets_index, &moves);
-      new_else_body =
-          InsertYieldCopies(*new_else_body, else_yield, else_copies, order, std::move(moves), transfers);
+      new_else_body = InsertYieldCopies(new_else_body, else_copies, order, std::move(moves), transfers);
     }
 
     auto new_if = MutableCopy(if_stmt);
@@ -583,20 +582,19 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return std::make_shared<AssignStmt>(variable, create, original->span_);
   }
 
-  StmtPtr RewriteSelectionYield(const StmtPtr& body, const std::vector<VarPtr>& results,
-                                const StorageSelectionPlan& plan) {
-    return transform_utils::RewriteLastYieldStmt(body, [&](const YieldStmtPtr& yield) -> StmtPtr {
-      auto values = yield->value_;
-      bool changed = false;
-      for (size_t i = 0; i < values.size() && i < results.size(); ++i) {
-        if (!plan.tiles.count(results[i].get())) continue;
-        const auto source = AsVarLike(values[i]);
-        INTERNAL_CHECK_SPAN(source, yield->span_) << "Storage selection must yield a storage variable";
-        values[i] = plan.indices.at(source.get());
-        changed = true;
-      }
-      return changed ? std::make_shared<YieldStmt>(values, yield->span_) : yield;
-    });
+  ControlFlowBodyPtr RewriteSelectionYield(const ControlFlowBodyPtr& yield,
+                                           const std::vector<VarPtr>& results,
+                                           const StorageSelectionPlan& plan) {
+    auto values = yield->yield_values_;
+    bool changed = false;
+    for (size_t i = 0; i < values.size() && i < results.size(); ++i) {
+      if (!plan.tiles.count(results[i].get())) continue;
+      const auto source = AsVarLike(values[i]);
+      INTERNAL_CHECK_SPAN(source, yield->span_) << "Storage selection must yield a storage variable";
+      values[i] = plan.indices.at(source.get());
+      changed = true;
+    }
+    return changed ? yield->WithYieldValues(std::move(values)) : yield;
   }
 
   StmtPtr FinishSelection(const std::vector<VarPtr>& original, const std::shared_ptr<IfStmt>& rewritten,
@@ -697,15 +695,15 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   // Express each yielded view in terms of an available result. When the
   // original parent stays in the arm, a fully valid sibling slice at the
   // same origin can supply the smaller descriptor instead.
-  std::vector<ViewRecipe> YieldedViewRecipes(const YieldStmtPtr& yield) const {
+  std::vector<ViewRecipe> YieldedViewRecipes(const ControlFlowBodyPtr& yield) const {
     std::set<VarPtr> yielded;
-    for (const auto& expr : yield->value_) yielded.insert(BranchValue(expr));
+    for (const auto& expr : yield->yield_values_) yielded.insert(BranchValue(expr));
     using Origin = std::pair<VarPtr, uint64_t>;
     std::map<Origin, VarPtr> covers;
-    std::vector<ViewRecipe> recipes(yield->value_.size());
+    std::vector<ViewRecipe> recipes(yield->yield_values_.size());
     std::vector<std::pair<size_t, Origin>> siblings;
     for (size_t i = 0; i < recipes.size(); ++i) {
-      const auto var = BranchValue(yield->value_[i]);
+      const auto var = BranchValue(yield->yield_values_[i]);
       const auto view = branch_views_.find(var.get());
       if (view == branch_views_.end()) continue;
       const auto& call = view->second.call;
@@ -727,7 +725,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     }
     for (const auto& [i, origin] : siblings) {
       const auto cover = covers.find(origin);
-      const auto var = BranchValue(yield->value_[i]);
+      const auto var = BranchValue(yield->yield_values_[i]);
       if (cover != covers.end() && cover->second != var) {
         recipes[i] = {SliceFromCoveringSibling(cover->second, var), MakeZeroByteOffset()};
       }
@@ -738,14 +736,15 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   // A nested if can return both a tile and a view of that tile. Keep a recipe
   // for the joined view only when both paths apply the same descriptor operation
   // to the corresponding joined parent. An outer transfer can then replay it.
-  void RecordJoinedViews(const YieldStmtPtr& left, const YieldStmtPtr& right,
+  void RecordJoinedViews(const ControlFlowBodyPtr& left, const ControlFlowBodyPtr& right,
                          const std::vector<VarPtr>& results) {
     if (results.size() < 2 || branch_views_.empty()) return;
     using Sources = std::pair<VarPtr, VarPtr>;
     std::map<Sources, size_t> positions;
-    const size_t count = std::min({left->value_.size(), right->value_.size(), results.size()});
+    const size_t count = std::min({left->yield_values_.size(), right->yield_values_.size(), results.size()});
     for (size_t i = 0; i < count; ++i) {
-      positions.emplace(Sources{BranchValue(left->value_[i]), BranchValue(right->value_[i])}, i);
+      positions.emplace(Sources{BranchValue(left->yield_values_[i]), BranchValue(right->yield_values_[i])},
+                        i);
     }
 
     const auto left_views = YieldedViewRecipes(left);
@@ -873,7 +872,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   StmtPtr FixupCanonicalIf(const IfStmtPtr& branch) {
     auto then_body = FixupCanonicalBoundary(branch->then_body_, branch->return_vars_, branch->span_);
     auto else_body = branch->else_body_;
-    if (else_body) else_body = FixupCanonicalBoundary(*else_body, branch->return_vars_, branch->span_);
+    if (else_body) else_body = FixupCanonicalBoundary(else_body, branch->return_vars_, branch->span_);
     if (then_body == branch->then_body_ && else_body == branch->else_body_) return branch;
     auto result = MutableCopy(branch);
     result->then_body_ = std::move(then_body);
@@ -896,7 +895,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       // an unsupported copy solely to reconcile its dead source storage.
       auto result = MutableCopy(loop);
       std::vector<ExprPtr> values(loop->iter_args_.begin(), loop->iter_args_.end());
-      result->body_ = std::make_shared<YieldStmt>(std::move(values), loop->span_);
+      result->body_ = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{}, std::move(values),
+                                                        loop->span_, loop->body_->yield_span_);
       return result;
     }
     std::vector<VarPtr> targets(loop->iter_args_.begin(), loop->iter_args_.end());
@@ -907,9 +907,10 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     return result;
   }
 
-  StmtPtr FixupCanonicalBoundary(const StmtPtr& body, const std::vector<VarPtr>& targets, const Span& span) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
-    std::vector<ExprPtr> values = yield ? yield->value_ : std::vector<ExprPtr>{};
+  ControlFlowBodyPtr FixupCanonicalBoundary(const ControlFlowBodyPtr& body,
+                                            const std::vector<VarPtr>& targets, const Span& span) {
+    const auto& yield = body;
+    std::vector<ExprPtr> values = yield ? yield->yield_values_ : std::vector<ExprPtr>{};
     std::vector<MemRefPtr> destinations(targets.size());
     std::vector<CarryCopy> copies;
     for (size_t i = 0; i < targets.size(); ++i) {
@@ -951,9 +952,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       moves.push_back(copy.move_stmt);
       values[copy.index] = copy.moved_var;
     }
-    auto new_yield = MutableCopy(yield);
-    new_yield->value_ = std::move(values);
-    return InsertMovesAndReplaceYield(body, new_yield, moves);
+    auto updated = yield->WithYieldValues(std::move(values));
+    return transform_utils::AppendInTrailingScope(updated, moves);
   }
 
   /// One reconciling copy for one loop carry: `dst_memref <- source`.
@@ -1242,14 +1242,13 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     }
   }
 
-  StmtPtr InsertYieldCopies(const StmtPtr& body, const YieldStmtPtr& yield,
-                            const std::vector<CarryCopy>& copies, const std::vector<size_t>& order,
-                            std::vector<StmtPtr> moves,
-                            const std::map<size_t, BranchTransfer>& transfers = {}) {
-    auto new_yield = MutableCopy(yield);
+  ControlFlowBodyPtr InsertYieldCopies(const ControlFlowBodyPtr& body, const std::vector<CarryCopy>& copies,
+                                       const std::vector<size_t>& order, std::vector<StmtPtr> moves,
+                                       const std::map<size_t, BranchTransfer>& transfers = {}) {
+    auto values = body->yield_values_;
     for (size_t idx : order) {
       const auto& copy = copies[idx];
-      new_yield->value_[copy.index] = copy.moved_var;
+      values[copy.index] = copy.moved_var;
       moves.push_back(copy.move_stmt);
     }
     for (const auto& copy : copies) {
@@ -1257,11 +1256,11 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       if (it == transfers.end()) continue;
       std::map<const Var*, VarPtr> rebuilt{{it->second.source.get(), copy.moved_var}};
       for (size_t position : it->second.positions) {
-        new_yield->value_[position] = RebuildBranchView(BranchValue(yield->value_[position]),
-                                                        it->second.sibling_slices, &rebuilt, &moves);
+        values[position] = RebuildBranchView(BranchValue(body->yield_values_[position]),
+                                             it->second.sibling_slices, &rebuilt, &moves);
       }
     }
-    return InsertMovesAndReplaceYield(body, new_yield, moves);
+    return transform_utils::AppendInTrailingScope(body->WithYieldValues(std::move(values)), moves);
   }
 
   /// The byte range each carry owns, indexed by iter_arg position (null when the
@@ -1581,7 +1580,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   // Patch iter_args and return_vars to share initValue's MemRef.
   // Returns the original ForStmt if no patching is needed.
   template <typename LoopPtr>
-  StmtPtr PatchIterArgsAndReturnVars(const LoopPtr& loop, const YieldStmtPtr& yield_stmt) {
+  StmtPtr PatchIterArgsAndReturnVars(const LoopPtr& loop) {
+    const auto& body = loop->body_;
     bool changed = false;
     std::vector<IterArgPtr> new_iter_args = loop->iter_args_;
     std::vector<VarPtr> new_return_vars = loop->return_vars_;
@@ -1615,8 +1615,8 @@ class YieldFixupMutator : public StorageBoundaryMutator {
       }
 
       // Patch return_var to share yield value's MemRef (which should == initValue's after fixup)
-      if (i >= new_return_vars.size() || !yield_stmt || i >= yield_stmt->value_.size()) continue;
-      auto yield_var = AsVarLike(yield_stmt->value_[i]);
+      if (i >= new_return_vars.size()) continue;
+      auto yield_var = AsVarLike(body->yield_values_[i]);
       if (!yield_var) continue;
       auto yield_tile = GetTileTypeWithMemRef(yield_var->GetType());
       if (!yield_tile) continue;
@@ -1640,7 +1640,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
     auto updated = MutableCopy(loop);
     if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) updated->condition_ = VisitExpr(loop->condition_);
-    auto patched_body = VisitStmt(loop->body_);
+    auto patched_body = VisitControlFlowBody(loop->body_);
 
     for (const auto& old_iter_arg : loop->iter_args_) {
       var_remap_.erase(old_iter_arg.get());
@@ -1650,36 +1650,6 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     updated->body_ = patched_body;
     updated->return_vars_ = std::move(new_return_vars);
     return updated;
-  }
-
-  // Follow the same trailing path as GetLastYieldStmt. Keep transfers inside
-  // transparent scopes and leave yields of nested control-flow regions alone.
-  static StmtPtr InsertMovesAndReplaceYield(const StmtPtr& body, const YieldStmtPtr& new_yield,
-                                            const std::vector<StmtPtr>& move_stmts) {
-    if (As<YieldStmt>(body)) {
-      // Body is just a yield — wrap moves + yield in SeqStmts
-      std::vector<StmtPtr> stmts;
-      stmts.insert(stmts.end(), move_stmts.begin(), move_stmts.end());
-      stmts.push_back(new_yield);
-      return SeqStmts::Flatten(std::move(stmts), body->span_);
-    }
-    if (auto seq = As<SeqStmts>(body)) {
-      if (seq->stmts_.empty()) return body;
-      std::vector<StmtPtr> new_children = seq->stmts_;
-      new_children.back() = InsertMovesAndReplaceYield(new_children.back(), new_yield, move_stmts);
-      return SeqStmts::Flatten(std::move(new_children), body->span_);
-    }
-    if (auto scope = As<SplitAivScopeStmt>(body)) {
-      auto result = MutableCopy(scope);
-      result->body_ = InsertMovesAndReplaceYield(scope->body_, new_yield, move_stmts);
-      return result;
-    }
-    if (auto scope = As<RuntimeScopeStmt>(body)) {
-      auto result = MutableCopy(scope);
-      result->body_ = InsertMovesAndReplaceYield(scope->body_, new_yield, move_stmts);
-      return result;
-    }
-    return body;
   }
 };
 
@@ -1694,18 +1664,18 @@ bool IsUnusedAllocStmt(const StmtPtr& stmt, const std::set<const Var*>& used_bas
   return used_bases.find(assign->var_.get()) == used_bases.end();
 }
 
-/// Strip the transient ``pipeline_membership`` attr from every Call once
-/// MemoryReuse has consumed it (in AnalyzeAllocationLifetimes). The attr exists only to
-/// carry pipeline-stage identity from LowerPipelineLoops to here; leaving it on
-/// the IR would ride downstream into later passes and codegen. Stripping at the
-/// end of MemoryReuse keeps the post-reuse IR clean.
+/// Strip transient pipeline membership and diagnostic origins once MemoryReuse
+/// has consumed them. Neither affects downstream passes or codegen; the origin
+/// also appears on software-pipeline calls that carry no membership.
 class StripPipelineMembershipMutator : public IRMutator {
  public:
   ExprPtr VisitExpr_(const CallPtr& op) override {
     auto visited = IRMutator::VisitExpr_(op);
     auto call = As<Call>(visited);
-    if (!call || !call->HasAttr(kPipelineMembershipAttr)) return visited;
-    auto new_attrs = StripAttr(call->attrs_, kPipelineMembershipAttr);
+    if (!call || (!call->HasAttr(kPipelineMembershipAttr) && !call->HasAttr(kPipelineOriginsAttr))) {
+      return visited;
+    }
+    auto new_attrs = StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr);
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
                                   call->GetType(), call->span_);
   }

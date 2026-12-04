@@ -63,7 +63,7 @@ class P:
         "posthoist": "",
         "local_tensor": "pl.tensor.dim(local, 0)",
         "num_tokens": "runtime",
-        "device_data": "pl.cast(pl.tensor.read(data, [0]), pl.INDEX)",
+        "device_data": "read_width",
         "external_tensor": "pl.tensor.dim(external, 0)",
         "foreign_at_site": "pl.tensor.dim(external, 0)",
         "mixed": "pl.tensor.dim(profile, 0)",
@@ -74,7 +74,13 @@ class P:
         "guarded_reshape": "pl.tensor.dim(profile, 0)",
     }[case]
     prelude = (
-        "        local = pl.create_tensor([runtime, 16], dtype=pl.FP32)\n" if case == "local_tensor" else ""
+        "        local = pl.create_tensor([runtime, 16], dtype=pl.FP32)\n"
+        if case == "local_tensor"
+        else (
+            "        read_width = pl.cast(pl.tensor.read(data, [0]), pl.INDEX)\n"
+            if case == "device_data"
+            else ""
+        )
     )
     profile_arg = "local" if case == "local_tensor" else "profile"
     invocation = f"self.layer(out, {profile_arg}, data" + (f", {argument})" if not implicit else ")")
@@ -148,7 +154,9 @@ def test_metadata_topology_pass_and_independent_verifier(case):
             # host topology reads are keyed through GraphConfig.
             backend.reset_for_testing()
             backend.set_backend_type(backend.BackendType.Ascend950)
-            lowered = passes.derive_call_directions()(legalized)
+            lowered = passes.derive_call_directions()(
+                passes.normalize_return_order()(passes.flatten_call_expr()(legalized))
+            )
             lowered = passes.materialize_runtime_scopes()(lowered)
             lowered = passes.classify_iter_arg_carry()(lowered)
             main = lowered.get_function("main")
@@ -168,15 +176,70 @@ def test_metadata_topology_pass_and_independent_verifier(case):
         "no_caller",
         "mixed",
         "loop_index",
-        "overflow",
     ],
 )
-def test_nonclosed_topology_pass_and_independent_verifier_reject(case):
+def test_boundary_scalar_topology_if_is_accepted_and_keyed_in_graph_config(case):
+    """Caller-supplied boundary scalars safely key GraphConfig for topology branches."""
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         normalized = _lower(_program(case))
-        # Verify the untrusted current IR directly, without running legalization.
-        assert any("conditional" in d.message or "limit" in d.message for d in _diagnostics(normalized))
-        with pytest.raises(ValueError, match="conditional|limit"):
+        legalized = passes.legalize_graph_boundary()(normalized)
+        # These boundary scalars already key the existing topology. Legalization
+        # should preserve the branches and all caller argument wiring.
+        ir.assert_structural_equal(legalized, normalized)
+        assert _diagnostics(legalized) == []
+        if case != "no_caller":
+            backend.reset_for_testing()
+            backend.set_backend_type(backend.BackendType.Ascend950)
+            lowered = passes.derive_call_directions()(
+                passes.normalize_return_order()(passes.flatten_call_expr()(legalized))
+            )
+            lowered = passes.materialize_runtime_scopes()(lowered)
+            lowered = passes.classify_iter_arg_carry()(lowered)
+            main = lowered.get_function("main")
+            assert main is not None
+            cpp = codegen.generate_orchestration(lowered, main).code
+            assert "from_u64<int64_t>(_pypto_graph_config.scalar_0)" in cpp
+
+
+def test_in_graph_device_data_topology_if_and_overflow_are_rejected():
+    """In-graph tensor.read conditions cannot key GraphConfig and remain rejected."""
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        overflow_prog = _lower(_program("overflow"))
+        assert any("limit" in d.message for d in _diagnostics(overflow_prog))
+        with pytest.raises(ValueError, match="limit"):
+            passes.legalize_graph_boundary()(overflow_prog)
+
+        @pl.program
+        class InGraphRead:
+            @pl.function(type=pl.FunctionType.AIV)
+            def touch(self, out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+                t: pl.Tile[[16, 16], pl.FP32] = pl.load(out, [0, 0], [16, 16])
+                return pl.store(t, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Graph)
+            def layer(
+                self,
+                out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+                data: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                if pl.cast(pl.tensor.read(data, [0]), pl.INDEX) > 8:
+                    self.touch(out)
+                else:
+                    self.touch(out)
+                return out
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+                data: pl.Tensor[[1], pl.INT32],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                self.layer(out, data)
+                return out
+
+        normalized = _lower(InGraphRead)
+        assert any("conditional" in d.message for d in _diagnostics(normalized))
+        with pytest.raises(ValueError, match="conditional"):
             passes.legalize_graph_boundary()(normalized)
 
 
@@ -218,7 +281,17 @@ def test_shape_annotation_cannot_launder_a_scalar_or_shadow_into_metadata(shadow
         [(out, public_ir.ParamDirection.InOut), profile, width],
         [out_type],
         public_ir.SeqStmts(
-            [public_ir.IfStmt(condition, task(), task(), [], s), public_ir.ReturnStmt([out], s)], s
+            [
+                public_ir.IfStmt(
+                    condition,
+                    public_ir.ControlFlowBody([task()], [], s),
+                    public_ir.ControlFlowBody([task()], [], s),
+                    [],
+                    s,
+                ),
+                public_ir.ReturnStmt([out], s),
+            ],
+            s,
         ),
         s,
         public_ir.FunctionType.Graph,
@@ -246,9 +319,11 @@ def test_shape_annotation_cannot_launder_a_scalar_or_shadow_into_metadata(shadow
     )
     program = public_ir.Program([child, graph, caller], "shadowed_shape_symbol", s)
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        assert any("conditional" in d.message for d in _diagnostics(program))
-        with pytest.raises(ValueError, match="conditional"):
-            passes.legalize_graph_boundary()(program)
+        # `width` is a boundary scalar parameter of `layer`, so GraphConfig keys the branch
+        # on the actual scalar value regardless of caller-side shape symbol shadowing.
+        legalized = passes.legalize_graph_boundary()(program)
+        ir.assert_structural_equal(legalized, program)
+        assert _diagnostics(legalized) == []
 
 
 def test_explicit_dim_call_and_posthoist_scalar_are_independently_reproved():
@@ -292,7 +367,13 @@ def test_explicit_dim_call_and_posthoist_scalar_are_independently_reproved():
         public_ir.SeqStmts(
             [
                 public_ir.AssignStmt(width, dim, s),
-                public_ir.IfStmt(condition, task("then_result"), task("else_result"), [], s),
+                public_ir.IfStmt(
+                    condition,
+                    public_ir.ControlFlowBody([task("then_result")], [], s),
+                    public_ir.ControlFlowBody([task("else_result")], [], s),
+                    [],
+                    s,
+                ),
                 public_ir.ReturnStmt([out], s),
             ],
             s,
@@ -330,7 +411,13 @@ def test_explicit_dim_call_and_posthoist_scalar_are_independently_reproved():
             [tensor],
             public_ir.SeqStmts(
                 [
-                    public_ir.IfStmt(condition, task("post_then"), task("post_else"), [], s),
+                    public_ir.IfStmt(
+                        condition,
+                        public_ir.ControlFlowBody([task("post_then")], [], s),
+                        public_ir.ControlFlowBody([task("post_else")], [], s),
+                        [],
+                        s,
+                    ),
                     public_ir.ReturnStmt([out], s),
                 ],
                 s,

@@ -105,7 +105,7 @@ class ControlFlowParser:
     def track_yield_var(self, var_name: str, yield_exprs: list[ir.Expr]) -> None:
         """Track a yielded variable name and infer its type.
 
-        Called after emitting a YieldStmt to record the variable name
+        Called after setting the body yield values to record the variable name
         for if/for/while output registration and capture the yield
         expression type for unannotated yield inference.
 
@@ -140,9 +140,9 @@ class ControlFlowParser:
                 )
             yield_exprs.append(expr)
 
-        # Emit yield statement
+        # Record the enclosing body's result operands.
         span = self.services.span_tracker.get_span(value)
-        self.services.builder.emit(ir.YieldStmt(yield_exprs, span))
+        self.services.builder.set_yield(yield_exprs, span)
 
         # Track yielded variable names and types for if/for statement processing
         for i, elt in enumerate(target.elts):
@@ -232,6 +232,16 @@ class ControlFlowParser:
                 )
             iter_arg_var = loop.iter_arg(iter_arg_node.id, init_values[i])
             self.services.scope_manager.define_var(iter_arg_node.id, iter_arg_var, allow_redef=True)
+
+    def set_implicit_loop_yield(self, loop: Any, targets: ast.Tuple, span: ir.Span) -> None:
+        values: list[ir.Expr] = []
+        for target in targets.elts:
+            assert isinstance(target, ast.Name)
+            value = self.services.scope_manager.lookup_var(target.id)
+            assert isinstance(value, ir.Expr)
+            values.append(value)
+            loop.return_var(f"{target.id}_out")
+        self.services.builder.set_yield(values, span)
 
     def parse_for_loop(self, stmt: ast.For) -> None:  # noqa: PLR0912
         """Parse for loop with pl.range(), pl.parallel(), pl.unroll(), or pl.while_().
@@ -414,9 +424,7 @@ class ControlFlowParser:
                 else:
                     assert iter_args_node is not None
                     assert isinstance(iter_args_node, ast.Tuple)
-                    for iter_arg_node in iter_args_node.elts:
-                        assert isinstance(iter_arg_node, ast.Name)
-                        loop.return_var(f"{iter_arg_node.id}_out")
+                    self.set_implicit_loop_yield(loop, iter_args_node, span)
 
             should_leak = is_simple_for and not loop_output_vars
             self.services.scope_manager.exit_scope(leak_vars=should_leak)
@@ -794,9 +802,7 @@ class ControlFlowParser:
                     annotation = annotations.get(var_name)
                     loop.return_var(var_name, self.resolve_yield_var_type(annotation) if annotation else None)
             else:
-                for iter_arg_node in iter_args_node.elts:
-                    assert isinstance(iter_arg_node, ast.Name)
-                    loop.return_var(f"{iter_arg_node.id}_out")
+                self.set_implicit_loop_yield(loop, iter_args_node, span)
 
             # Enforce Bool-typed condition after iter_args and return_vars are both
             # set up, so that the while_loop context manager's __exit__ validation
@@ -994,7 +1000,7 @@ class ControlFlowParser:
         """Parse pl.yield_() call.
 
         Args:
-            call: Call to pl.yield_() or pl.yield_()
+            call: Call to pl.yield_() or pl._dump.yield_()
 
         Returns:
             IR expression (first yielded value for single yield)
@@ -1006,8 +1012,8 @@ class ControlFlowParser:
             expr = self.callbacks.expression(arg)
             yield_exprs.append(expr)
 
-        # Emit yield statement
-        self.services.builder.emit(ir.YieldStmt(yield_exprs, span))
+        # Record the enclosing body's result operands.
+        self.services.builder.set_yield(yield_exprs, span)
 
         # Return first expression as the "value" of the yield, so an
         # assignment-form yield like `var = pl.yield_(expr)` binds `var` to

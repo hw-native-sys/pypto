@@ -1882,13 +1882,8 @@ def test_accumulator_with_tile_create_classifies_as_pure_aic():
 def test_tpop_yielded_as_branch_result_frees_before_yield_on_a2a3():
     """Regression for issue #1413.
 
-    When a cross-core tile's last use is the ``YieldStmt`` that carries it out
-    of an ``if`` branch, ExpandMixedKernel's tpop/tfree finalizer must emit the
-    ``tfree_to_aic`` *before* the yield. A ``YieldStmt`` is the mandatory
-    terminator of a control-flow body with return values, so appending the
-    tfree after it produced a malformed branch (``tpop; yield; tfree``) that
-    later crashed Simplify's ``StripTrailingYield`` with
-    "control-flow body tail must be YieldStmt when return_vars is non-empty".
+    A cross-core tile carried out of a branch stays live through its last
+    statement. The finalizer can append its tfree and preserve the yield.
 
     Both branches of the ``if`` do cube work whose Vec-moved result is the
     branch's carried value. The received data must be copied to independent
@@ -1933,27 +1928,20 @@ def test_tpop_yielded_as_branch_result_frees_before_yield_on_a2a3():
 
     for label, branch in (("then", if_stmt.then_body), ("else", if_stmt.else_body)):
         assert branch is not None, f"{label} branch must exist"
-        stmts = ir.flatten_to_stmts(branch)
-        # The branch carries a result, so it must still end with the YieldStmt.
-        assert isinstance(stmts[-1], ir.YieldStmt), (
-            f"{label} branch must end with YieldStmt, got {type(stmts[-1]).__name__} "
-            f"(tfree appended after the yield => malformed body)"
-        )
-        # The popped tile is freed immediately *before* that yield.
-        assert _op_name(stmts[-2]) == "system.tfree_to_aic", (
-            f"{label} branch must emit tfree_to_aic right before the yield, got {_op_name(stmts[-2])!r}"
-        )
+        stmts = branch.stmts.stmts
+        assert len(branch.yield_values) == len(if_stmt.return_vars) > 0
+        assert _op_name(stmts[-1]) == "system.tfree_to_aic", label
         # Sanity: the branch opens with the matching tpop.
         assert _op_name(stmts[0]) == "tile.tpop_from_aic", (
             f"{label} branch should open with tile.tpop_from_aic, got {_op_name(stmts[0])!r}"
         )
-        assert _op_name(stmts[-3]) == "tile.move", f"{label} branch must copy before releasing the slot"
+        assert _op_name(stmts[-2]) == "tile.move", f"{label} branch must copy before releasing the slot"
         received = stmts[0]
         assert isinstance(received, ir.AssignStmt)
-        copy = stmts[-3]
+        copy = stmts[-2]
         assert isinstance(copy, ir.AssignStmt) and isinstance(copy.value, ir.Call)
         assert copy.value.args[0].same_as(received.var)
-        assert stmts[-1].value[0].same_as(copy.var)
+        assert branch.yield_values[0].same_as(copy.var)
 
 
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
@@ -2085,7 +2073,7 @@ def test_gm_sync_hoisted_before_consumer_loop_on_a2a3():
     assert any(_op_name(s) == "system.tfree_to_aic" for s in before_loop), (
         "fence tfree_to_aic must be hoisted before the consumer loop"
     )
-    loop_body = ir.flatten_to_stmts(for_stmt.body)
+    loop_body = for_stmt.body.stmts.stmts
     assert not any(_op_name(s) == "tile.tpop_from_aic" for s in loop_body), (
         "no per-iteration tpop: N tpops for a single tpush would deadlock"
     )
@@ -2146,7 +2134,7 @@ def test_two_gm_syncs_hoisted_to_same_loop_on_a2a3():
     before_loop = aiv_top[:for_idx]
     n_pop = sum(_op_name(s) == "tile.tpop_from_aic" for s in before_loop)
     assert n_pop == 2, f"both fences must be hoisted before the loop, got {n_pop}"
-    loop_body = ir.flatten_to_stmts(for_stmt.body)
+    loop_body = for_stmt.body.stmts.stmts
     assert not any(_op_name(s) == "tile.tpop_from_aic" for s in loop_body), (
         "fences must not be emitted per iteration"
     )
@@ -2804,7 +2792,7 @@ def _first_carry_loop(stmt: ir.Stmt) -> ir.ForStmt:
         if isinstance(inner, ir.ForStmt):
             if inner.iter_args:
                 return inner
-            return _first_carry_loop(inner.body)
+            return _first_carry_loop(inner.body.stmts)
     raise AssertionError("no loop with iter_args found")
 
 
@@ -2821,10 +2809,9 @@ def _assert_fifo_rotation_intact(after: ir.Program) -> None:
     assert len(loop.iter_args) == 3, (
         f"expected the 3 authored carries to survive, got {[a.name_hint for a in loop.iter_args]}"
     )
-    tail = ir.flatten_to_stmts(loop.body)[-1]
-    assert isinstance(tail, ir.YieldStmt), f"loop body must end with YieldStmt, got {type(tail).__name__}"
-    assert len(tail.value) == 3, f"expected 3 yielded values, got {len(tail.value)}"
-    rotated = tail.value[1]
+    tail = loop.body
+    assert len(tail.yield_values) == 3, f"expected 3 yielded values, got {len(tail.yield_values)}"
+    rotated = tail.yield_values[1]
     assert isinstance(rotated, ir.Var), f"slot 1 must yield the slot-2 carry, got {type(rotated).__name__}"
     assert rotated.unique_id == loop.iter_args[2].unique_id, (
         f"slot 1 must yield carry '{loop.iter_args[2].name_hint}' (the FIFO rotation), "
@@ -2949,10 +2936,9 @@ def test_nested_yield_of_an_enclosing_scope_value_is_not_rewritten():
 
     aiv = next(f for f in After.functions.values() if f.func_type == ir.FunctionType.AIV)
     loop = _first_carry_loop(aiv.body)
-    tail = ir.flatten_to_stmts(loop.body)[-1]
-    assert isinstance(tail, ir.YieldStmt), f"loop body must end with YieldStmt, got {type(tail).__name__}"
-    assert len(tail.value) == 1, f"expected 1 yielded value, got {len(tail.value)}"
-    yielded = tail.value[0]
+    tail = loop.body
+    assert len(tail.yield_values) == 1, f"expected 1 yielded value, got {len(tail.yield_values)}"
+    yielded = tail.yield_values[0]
     assert isinstance(yielded, ir.Var), f"expected a Var operand, got {type(yielded).__name__}"
     carry_ids = {a.unique_id for a in loop.iter_args}
     assert yielded.unique_id not in carry_ids, (
@@ -3076,10 +3062,9 @@ def test_nested_yield_of_a_function_parameter_is_not_rewritten():
 
     aiv = next(f for f in After.functions.values() if f.func_type == ir.FunctionType.AIV)
     loop = _first_carry_loop(aiv.body)
-    tail = ir.flatten_to_stmts(loop.body)[-1]
-    assert isinstance(tail, ir.YieldStmt), f"loop body must end with YieldStmt, got {type(tail).__name__}"
-    assert len(tail.value) == 1, f"expected 1 yielded value, got {len(tail.value)}"
-    yielded = tail.value[0]
+    tail = loop.body
+    assert len(tail.yield_values) == 1, f"expected 1 yielded value, got {len(tail.yield_values)}"
+    yielded = tail.yield_values[0]
     assert isinstance(yielded, ir.Var), f"expected a Var operand, got {type(yielded).__name__}"
     carry_ids = {c.unique_id for c in loop.iter_args}
     assert yielded.unique_id not in carry_ids, (
@@ -3131,11 +3116,10 @@ def test_nested_yield_of_a_cross_core_result_is_not_rewritten():
 
     aiv = next(f for f in After.functions.values() if f.func_type == ir.FunctionType.AIV)
     loop = _first_carry_loop(aiv.body)
-    body_stmts = ir.flatten_to_stmts(loop.body)
-    tail = body_stmts[-1]
-    assert isinstance(tail, ir.YieldStmt), f"loop body must end with YieldStmt, got {type(tail).__name__}"
-    assert len(tail.value) == 1, f"expected 1 yielded value, got {len(tail.value)}"
-    yielded = tail.value[0]
+    body_stmts = loop.body.stmts.stmts
+    tail = loop.body
+    assert len(tail.yield_values) == 1, f"expected 1 yielded value, got {len(tail.yield_values)}"
+    yielded = tail.yield_values[0]
     assert isinstance(yielded, ir.Var), f"expected a Var operand, got {type(yielded).__name__}"
     carry_ids = {c.unique_id for c in loop.iter_args}
     assert yielded.unique_id not in carry_ids, (
@@ -3204,10 +3188,10 @@ def test_branch_loop_initializer_keeps_enclosing_producer(use_while):
     seed = next(s for s in stmts if _op_name(s) == ir.get_op("tile.create").name)
     assert isinstance(seed, ir.AssignStmt)
     branch = next(s for s in stmts if isinstance(s, ir.IfStmt))
-    assert branch.else_body is not None
-    loop = next(s for s in ir.flatten_to_stmts(branch.else_body) if isinstance(s, (ir.ForStmt, ir.WhileStmt)))
+    assert branch.has_else()
+    loop = next(s for s in branch.else_body.stmts.stmts if isinstance(s, (ir.ForStmt, ir.WhileStmt)))
     assert loop.iter_args[0].initValue.same_as(seed.var)
-    assert all(not isinstance(s, ir.AssignStmt) for s in ir.flatten_to_stmts(branch.else_body))
+    assert all(not isinstance(s, ir.AssignStmt) for s in branch.else_body.stmts.stmts)
 
 
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])

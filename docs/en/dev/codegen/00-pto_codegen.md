@@ -50,12 +50,21 @@ Codegen must be a **strict 1-to-1 translation** from IR to generated code. Each 
 
 ### Synchronization selection
 
-An outlined mixed A5 kernel can set `ptoas_buffer_id_sync=True` in both
-`aic_initialize_pipe` and `aiv_initialize_pipe`. The setting applies to the
-entire mixed module and selects PTOAS's `--enable-bufid_sync` flag. The emitted
-PTO records the selection for artifact rebuilds. Setting
-`ptoas_plan_memory=True` on both initializers also delegates that module's
-on-chip memory planning to PTOAS at `--pto-level=level2`.
+An outlined mixed A5 kernel uses event synchronization by default. Set
+`ptoas_buffer_id_sync=True` in both `aic_initialize_pipe` and
+`aiv_initialize_pipe` to select automatic Buffer-ID synchronization. The
+emitted PTO records the selection for artifact rebuilds. Set
+`ptoas_plan_memory=True` on both initializers to delegate on-chip memory
+planning to PTOAS at `--pto-level=level2`.
+
+Under Buffer-ID synchronization, a function with an explicit `get_buf` or
+`rls_buf` owns its IDs and must supply all necessary handoffs. A group in
+which every kernel owns its IDs runs without automatic insertion. When a
+sibling needs automatic Buffer-ID insertion, PTOAS must skip the functions
+with manual tokens. PTOAS 0.79 skips a function containing a static token,
+but can insert static ID 0 inside a pair of dynamic manual tokens. PyPTO
+diagnoses that combination on an affected backend. A runtime ID of 0 would
+otherwise acquire the same token twice. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
 
 ### Generation Order
 
@@ -261,6 +270,7 @@ print(pto_code)
 | `tile.assemble(target, source, [row, col])` | (optional) `pto.tmov target -> dst`, then `pto.tinsert` for supported ND Vec copies / A5 BF16 NZ Vec-to-Mat inserts / FIXPIPE writebacks; otherwise `pto.subview` + `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col], st_phase=...)` | A5 direct split-M FIXPIPE: `pto.tinsert`, or `pto.tmov` with `stPhase=final` for a complete final writeback |
 | `tile.tpush_to_aiv(acc, split=0, dst=bf16_dst, aiv_subblockid=lane)` | A5 direct FP32 Acc → BF16 Vec `pto.tmov` with `single_mode_vec0` or `single_mode_vec1` |
+| `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | Single-lane A5 FIXPIPE uses `pto.tmov` for the whole mailbox, `pto.textract` for `src_offset`, and `pto.tinsert` for a destination window. |
 | `tile.mark_remote_written(tile)` | No instruction; records peer-initialized UB for register analysis |
 | `tile.set_validshape(tile, vr, vc)` | `pto.set_validshape`; a view operand is rejected (see below) |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
@@ -340,12 +350,16 @@ both pinned with their provenance at the emission sites. See
 `codegen::EncodeFixpipePreQuant` for the register layout, `99-verifier.md` for
 the per-backend dtype tables.
 
-PTOAS 0.65 resolves the scaled `pto.tinsert` overload ambiguity tracked by
-[PTOAS#1570](https://github.com/hw-native-sys/PTOAS/issues/1570) by emitting a
-`uint64_t` scale and `uint16_t` row/column operands. Both A2/A3 and A5 therefore
-allow the validated `INT32 Acc → FP16 Mat` (`DEQF16`) form. Other scaled
-Acc-to-Mat dtype pairs remain rejected by `FixpipeEpilogueValid`; the wider
-per-backend tables continue to govern Acc-to-GM stores independently.
+For scalar-scaled `tile.assemble`, the `pto.tinsert` instruction drains Acc to Mat.
+Ascend910 accepts FP32 → INT8 and INT32 → INT8/UINT8/FP16. Ascend950 also
+accepts FP32 → UINT8/FP16/BF16/HF8/FP8E4M3FN and INT32 → BF16. The scale
+uses the same packed register word as `tile.store`. An FP32 scalar operand supplies a runtime multiplier. An INT64 or UINT64 scalar supplies the packed word verbatim, including bit 46 for signed-byte output. Row and column offsets
+locate the converted window in a noncompact 512-byte NZ Mat tile. Use fully valid Acc rows and
+align both the valid width and the column offset to 32 destination bytes. For scalar and per-column scales,
+updates to the Acc descriptor through any alias must preserve the physical rows, the column alignment, and the
+verified insertion window. A full-tile overwrite into a separate Mat allocation must keep the full width.
+The A5 device applies FP32 → HF8 and FP32 → FP8E4M3FN scales. The pinned
+CPU simulator omits these two FIXPIPE conversions and returns an unscaled value.
 
 **`tile.set_validshape` lowering.** PyPTO restricts user-facing validity mutation to supported mutable handles. Arbitrary slice/reshape views remain rejected, including runtime-valid slices; view identity is tracked independently of the rendered dimensions. Use `valid_shape=` on a slice or narrow its source first. Compiler-created dynamic descriptors can be initialized separately. Non-FP4 statically empty slices bind an address-only, full-window subview and initialize a dynamic reshape with the actual empty extent; this avoids static zero masks without allocating or copying payload data. Packed FP4 uses initialized addressed descriptors under the [FP4 slice restrictions](../fp4.md).
 

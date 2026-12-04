@@ -288,19 +288,20 @@ def _tensor_loop_program(
     loop: ir.Stmt
     if loop_kind == "for":
         index = ir.Var("index", ir.ScalarType(DataType.INDEX), span)
-        body = ir.SeqStmts([ir.AssignStmt(written, store, span), ir.YieldStmt([written], span)], span)
+        body = ir.ControlFlowBody([ir.AssignStmt(written, store, span)], [written], span, span)
         loop = ir.ForStmt(index, zero, stop, one, [carried], body, [returned], span)
     else:
         assert loop_kind in {"while", "false_while"}
         counter = ir.IterArg("counter", ir.ScalarType(DataType.INDEX), zero, span)
         advanced = ir.Var("advanced", counter.type, span)
         counter_result = ir.Var("counter_result", counter.type, span)
-        body = ir.SeqStmts(
+        body = ir.ControlFlowBody(
             [
                 ir.AssignStmt(written, store, span),
                 ir.AssignStmt(advanced, ir.Add(counter, one, DataType.INDEX, span), span),
-                ir.YieldStmt([written, advanced], span),
             ],
+            [written, advanced],
+            span,
             span,
         )
         loop = ir.WhileStmt(

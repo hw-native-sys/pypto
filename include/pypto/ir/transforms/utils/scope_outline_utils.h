@@ -201,6 +201,7 @@ class ScopeOutliner : public IRMutator {
    * For each target scope, collects variables referenced in all subsequent statements
    * plus any variables required by a parent scope (propagated via required_outputs_).
    */
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override;
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override;
 
   /// Direct-child scopes use the enclosing node's required_outputs_; other
@@ -281,7 +282,8 @@ class ScopeOutliner : public IRMutator {
 
   /// Visit @p body with a fresh control-flow frame open, collecting into @p renames
   /// every store target the body renamed.
-  StmtPtr VisitControlFlowBody(const StmtPtr& body, std::vector<BodyStoreRename>* renames);
+  ControlFlowBodyPtr VisitBranchWithRenames(const ControlFlowBodyPtr& body,
+                                            std::vector<BodyStoreRename>* renames);
 
   /// One fresh ``IterArg`` per rename, seeded with that rename's entry value.
   [[nodiscard]] std::vector<IterArgPtr> MakeCarryIterArgs(const std::vector<BodyStoreRename>& renames,
@@ -292,14 +294,15 @@ class ScopeOutliner : public IRMutator {
                                                         const Span& span);
 
   /// Rebind @p body onto @p carry_iter_args and append each rename's last value
-  /// to its trailing yield (adding one when the loop carried nothing before).
+  /// to the loop body's yield operands.
   ///
   /// The seed is defined *outside* the loop, so every reference to it inside the
   /// body means "this buffer" — which is exactly what the carry now names.
   /// @p total_carries is the expected post-append yield arity, checked here.
-  [[nodiscard]] StmtPtr BuildCarriedLoopBody(const StmtPtr& body, const std::vector<BodyStoreRename>& renames,
-                                             const std::vector<IterArgPtr>& carry_iter_args,
-                                             size_t total_carries, const Span& span) const;
+  [[nodiscard]] ControlFlowBodyPtr BuildCarriedLoopBody(const ControlFlowBodyPtr& body,
+                                                        const std::vector<BodyStoreRename>& renames,
+                                                        const std::vector<IterArgPtr>& carry_iter_args,
+                                                        size_t total_carries, const Span& span) const;
 
   /// Record @p fresh as the current value of store target @p original, keeping
   /// ``renamed_by_value_`` in step. Every write to ``store_target_renames_``

@@ -175,8 +175,7 @@ def scan_dynamic_dims(func: Any, param_names: list[str]) -> set[tuple[str, int]]
     return {(p, i) for p, dims in dyn_map.items() for i in dims}
 
 
-@functools.lru_cache(maxsize=512)
-def body_local_names(func: Any) -> set[str]:
+def body_local_names(func: Any) -> frozenset[str]:
     """Names a body binds locally: its parameters and every assignment target.
 
     A local shadows a same-named module or closure binding, so anything that
@@ -184,14 +183,19 @@ def body_local_names(func: Any) -> set[str]:
     rule through ``BodyTransformer._used_names``; keeping one definition here
     is what stops a folded value and the emitted source from disagreeing.
     """
-    definition = get_func_def(func)
+    return _definition_local_names(get_func_def(func))
+
+
+@functools.lru_cache(maxsize=512)
+def _definition_local_names(definition: ast.FunctionDef) -> frozenset[str]:
+    """Cache local names for the same read-only definition as other AST analyses."""
     local_names = {arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)}
     local_names.update(
         node.id
         for node in ast.walk(definition)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     )
-    return local_names
+    return frozenset(local_names)
 
 
 def constant_dependency_names(func: Any) -> tuple[str, ...]:
@@ -201,8 +205,13 @@ def constant_dependency_names(func: Any) -> tuple[str, ...]:
     names resolve in the defining namespace independently of body locals.
     Decorators and defaults are already evaluated when the function is defined.
     """
-    definition = get_func_def(func)
-    local_names = body_local_names(func)
+    return _constant_names_in_definition(get_func_def(func))
+
+
+@functools.lru_cache(maxsize=512)
+def _constant_names_in_definition(definition: ast.FunctionDef) -> tuple[str, ...]:
+    """Cache source-only names while callers resolve their current values per request."""
+    local_names = _definition_local_names(definition)
     names = {
         node.id
         for statement in definition.body

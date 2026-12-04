@@ -206,7 +206,7 @@ class ReturnVarEscapeIndex : public IRVisitor {
     VisitExpr(op->step_);
     for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
     EnterScope();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     LeaveScope();
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
   }
@@ -219,11 +219,11 @@ class ReturnVarEscapeIndex : public IRVisitor {
     // Treating a kept branch as restoring is conservative -- it materializes
     // where substitution would also have worked.
     EnterScope();
-    VisitStmt(op->then_body_);
+    VisitControlFlowBody(op->then_body_);
     LeaveScope();
-    if (op->else_body_.has_value()) {
+    if (op->HasElse()) {
       EnterScope();
-      VisitStmt(*op->else_body_);
+      VisitControlFlowBody(op->else_body_);
       LeaveScope();
     }
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
@@ -235,7 +235,7 @@ class ReturnVarEscapeIndex : public IRVisitor {
     VisitExpr(op->condition_);
     for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
     EnterScope();
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     LeaveScope();
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
   }
@@ -280,49 +280,12 @@ class ReturnVarEscapeIndex : public IRVisitor {
   size_t tick_ = 0;
 };
 
-/// Strip the trailing YieldStmt from @p body and return both the stripped
-/// body and the yielded values that the caller should bind into its
-/// var_remap_ as `return_vars[i] → yielded_values[i]`. Used by control-flow
-/// folds (Fold A for IfStmt, Fold B for ForStmt) that lift a kept branch /
-/// unrolled body into the parent scope.
-///
-/// Substituting return_vars via var_remap_ (rather than emitting a literal
-/// `AssignStmt(return_var, yielded)`) avoids creating alias assignments that
-/// the orchestration codegen's role-aware name disambiguation cannot lower
-/// cleanly — e.g. `out__rv_v2 = out__co_l0_rv_v3` printing as
-/// `auto out = out;` because both vars share the role-derived base name
-/// `out`. The substituted form lets subsequent SimplifyMutator visits
-/// (including the function's ReturnStmt) read the yielded value directly.
-///
-/// Follows the shared trailing-yield spine, preserving runtime/split wrappers.
-///
-/// Pre: @p body is a well-formed control-flow body with `return_vars`
-/// non-empty — its (possibly nested) tail is a YieldStmt with
-/// `value_.size() == return_vars.size()`.
-struct StrippedYield {
-  StmtPtr body;                         ///< @p body with the trailing YieldStmt removed.
-  std::vector<ExprPtr> yielded_values;  ///< Values from the removed YieldStmt, one per return_var.
-};
-
-StrippedYield StripTrailingYield(const StmtPtr& body, size_t return_var_count) {
-  auto yield_stmt = transform_utils::GetLastYieldStmt(body);
-  INTERNAL_CHECK_SPAN(yield_stmt, body->span_)
-      << "Internal error: control-flow body tail must be YieldStmt when "
-         "return_vars is non-empty";
-  INTERNAL_CHECK_SPAN(yield_stmt->value_.size() == return_var_count, yield_stmt->span_)
-      << "Internal error: yielded value count " << yield_stmt->value_.size()
-      << " does not match return_vars count " << return_var_count;
-  auto stripped = transform_utils::RewriteLastYieldStmt(body, [](const YieldStmtPtr&) { return nullptr; });
-  return {std::move(stripped), yield_stmt->value_};
-}
-
 /// Folding substitutes yielded expressions at their users. Calls must instead
 /// remain at their evaluation site (including inside a MANUAL scope), so retain
 /// the control flow until FlattenCallExpr has materialized their results.
-bool HasEffectfulYield(const StmtPtr& body) {
-  auto yield = body ? transform_utils::GetLastYieldStmt(body) : nullptr;
-  return yield &&
-         std::any_of(yield->value_.begin(), yield->value_.end(), transform_utils::ExprContainsCallLike);
+bool HasEffectfulYield(const ControlFlowBodyPtr& body) {
+  return std::any_of(body->yield_values_.begin(), body->yield_values_.end(),
+                     transform_utils::ExprContainsCallLike);
 }
 
 /// Rebind storage expressions without folding values or revisiting a mapped
@@ -414,7 +377,7 @@ class UnreachableBodyRemapper : public IRMutator {
     auto condition = VisitExpr(op->condition_);
     auto then_body = VisitScopedBody(op->then_body_);
     auto else_body = op->else_body_;
-    if (else_body) else_body = VisitScopedBody(*else_body);
+    else_body = VisitScopedBody(else_body);
     auto return_vars = RewriteDefinitions(op->return_vars_);
     if (condition == op->condition_ && then_body == op->then_body_ && else_body == op->else_body_ &&
         return_vars == op->return_vars_) {
@@ -436,7 +399,7 @@ class UnreachableBodyRemapper : public IRMutator {
     auto loop_var = RewriteDefinition(op->loop_var_);
     auto iter_args = RewriteDefinitions(op->iter_args_);
     auto body_mark = definition_log_.size();
-    auto body = VisitStmt(op->body_);
+    auto body = VisitControlFlowBody(op->body_);
     LeaveLoopScope(mark, body_mark, op->return_vars_.empty());
     auto return_vars = RewriteDefinitions(op->return_vars_);
     if (start == op->start_ && stop == op->stop_ && step == op->step_ && loop_var == op->loop_var_ &&
@@ -459,7 +422,7 @@ class UnreachableBodyRemapper : public IRMutator {
     auto iter_args = RewriteDefinitions(op->iter_args_);
     auto condition = VisitExpr(op->condition_);
     auto body_mark = definition_log_.size();
-    auto body = VisitStmt(op->body_);
+    auto body = VisitControlFlowBody(op->body_);
     LeaveLoopScope(mark, body_mark, op->return_vars_.empty());
     auto return_vars = RewriteDefinitions(op->return_vars_);
     if (iter_args == op->iter_args_ && condition == op->condition_ && body == op->body_ &&
@@ -529,9 +492,9 @@ class UnreachableBodyRemapper : public IRMutator {
     }
   }
 
-  StmtPtr VisitScopedBody(const StmtPtr& body) {
+  ControlFlowBodyPtr VisitScopedBody(const ControlFlowBodyPtr& body) {
     auto mark = definition_log_.size();
-    auto result = VisitStmt(body);
+    auto result = VisitControlFlowBody(body);
     RestoreDefinitions(mark);
     return result;
   }
@@ -825,8 +788,8 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
         // Exactly one iteration: substitute loop_var → start and each
         // iter_arg → its init value via DeepClone (matches the substitution
         // pattern used by LoopUnrollMutator in unroll_loops_pass.cpp), then
-        // re-visit so further folds happen, then rewrite the trailing
-        // YieldStmt into AssignStmts on the return_vars.
+        // re-visit so further folds happen, then rewrite the yield values into AssignStmts on the
+        // return_vars.
         //
         // DeepClone is used (rather than a local var_remap_ override + analyzer
         // Bind) so the substitution penetrates Var references buried inside
@@ -881,10 +844,10 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
         // (e.g. `0 + 64 → 64`) fold in this same Simplify run. The depth guard
         // is what keeps the clone above off the quadratic path — see
         // kMaxNestedSingleTripFolds.
-        StmtPtr unrolled_body;
+        ControlFlowBodyPtr unrolled_body;
         {
           FoldBDepthGuard fold_guard(fold_b_depth_);
-          unrolled_body = VisitStmt(cloned.cloned_body);
+          unrolled_body = VisitControlFlowBody(cloned.cloned_body);
         }
         for (const auto* var : cloned_multi_assigned) multi_assigned_.erase(var);
         for (const auto* var : cloned_redefined) redefined_.erase(var);
@@ -1039,25 +1002,25 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
 
     // Enter constraint scope for then branch (condition is known true).
     // Defer the unreachable body until we know whether the IfStmt survives.
-    StmtPtr new_then = op->then_body_;
+    auto new_then = op->then_body_;
     if (!always_false) {
       // A second structurally equal call is a new evaluation, not a fact
       // established by the earlier condition. Do not propagate such predicates.
       auto ctx = analyzer_->GetConstraintContext(
           has_calls ? std::make_shared<ConstBool>(true, new_condition->span_) : new_condition);
-      new_then = VisitStmt(op->then_body_);
+      new_then = VisitControlFlowBody(op->then_body_);
     }
     auto then_remap = std::move(var_remap_);
     var_remap_ = baseline_remap;
     UnbindScalarsSince(scalar_mark);
 
     // Enter constraint scope for else branch (condition is known false → Not(condition)).
-    std::optional<StmtPtr> new_else = op->else_body_;
-    if (!always_true && op->else_body_.has_value()) {
+    auto new_else = op->else_body_;
+    if (!always_true && op->HasElse()) {
       auto ctx =
           analyzer_->GetConstraintContext(has_calls ? std::make_shared<ConstBool>(true, new_condition->span_)
                                                     : MakeNot(new_condition, new_condition->span_));
-      new_else = VisitStmt(*op->else_body_);
+      new_else = VisitControlFlowBody(op->else_body_);
     }
     auto else_remap = std::move(var_remap_);
     var_remap_ = baseline_remap;
@@ -1067,17 +1030,17 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     // True  → keep then_body_; drop else.
     // False → keep else_body_ if present, else replace with empty body
     //         (which is only valid when return_vars_ is empty per IR contract).
-    // LiftBodyToReturnVars strips the kept branch's trailing YieldStmt and
+    // LiftBodyToReturnVars lifts the kept branch statements and
     // remaps or materializes its return_vars so later uses remain well-defined.
-    const auto selected_body = always_true ? new_then : new_else.value_or(nullptr);
+    const auto selected_body = always_true ? new_then : new_else;
     if ((!constants_only_ || fold_constant_control_flow_) && (always_true || always_false) &&
         !HasEffectfulYield(selected_body)) {
-      StmtPtr kept;
+      ControlFlowBodyPtr kept;
       if (always_true) {
         kept = new_then;
         var_remap_ = std::move(then_remap);  // adopt kept branch's remaps
-      } else if (new_else.has_value()) {
-        kept = *new_else;
+      } else if (op->HasElse()) {
+        kept = new_else;
         var_remap_ = std::move(else_remap);
       } else {
         INTERNAL_CHECK_SPAN(op->return_vars_.empty(), op->span_)
@@ -1090,12 +1053,12 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     // Constants-only mode or an effectful yield can retain a proven IfStmt.
     // Its dead body must still refer to the enclosing rebuilt binders, including types,
     // but must not run through the analyzer or fold invalid arithmetic.
-    if (always_false || (always_true && new_else.has_value())) {
+    if (always_false || (always_true && op->HasElse())) {
       UnreachableBodyRemapper remapper(baseline_remap, multi_assigned_);
       if (always_false) {
-        new_then = remapper.VisitStmt(op->then_body_);
+        new_then = remapper.VisitControlFlowBody(op->then_body_);
       } else {
-        new_else = remapper.VisitStmt(*op->else_body_);
+        new_else = remapper.VisitControlFlowBody(op->else_body_);
       }
     }
 
@@ -1121,9 +1084,8 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
         &return_vars_changed);
 
     bool changed = (new_condition.get() != op->condition_.get()) ||
-                   (new_then.get() != op->then_body_.get()) ||
-                   (new_else.has_value() != op->else_body_.has_value()) ||
-                   (new_else.has_value() && new_else->get() != op->else_body_->get()) || return_vars_changed;
+                   (new_then.get() != op->then_body_.get()) || new_else != op->else_body_ ||
+                   return_vars_changed;
     if (!changed) return op;
     auto result = MutableCopy(op);
     result->condition_ = new_condition;
@@ -1190,19 +1152,12 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     return result;
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    std::vector<ExprPtr> new_values;
-    bool changed = false;
-    new_values.reserve(op->value_.size());
-    for (const auto& val : op->value_) {
-      auto new_val = SimplifyExpr(val);
-      new_values.push_back(new_val);
-      if (new_val.get() != val.get()) changed = true;
-    }
-    if (!changed) return op;
-    auto result = MutableCopy(op);
-    result->value_ = std::move(new_values);
-    return result;
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
+    auto values = body->yield_values_;
+    for (auto& value : values) value = SimplifyExpr(value);
+    if (stmts == body->stmts_ && values == body->yield_values_) return body;
+    return std::make_shared<ControlFlowBody>(stmts, std::move(values), body->span_, body->yield_span_);
   }
 
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
@@ -1490,6 +1445,13 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
   /// or to code after the region (pre-SSA soundness). Used for loop / while /
   /// spmd bodies; IfStmt branches manage the mark manually because both
   /// branches share one mark and interleave var_remap_ snapshots.
+  ControlFlowBodyPtr VisitScopedBody(const ControlFlowBodyPtr& body) {
+    auto scalar_mark = scalar_binding_log_.size();
+    auto result = VisitControlFlowBody(body);
+    UnbindScalarsSince(scalar_mark);
+    return result;
+  }
+
   StmtPtr VisitScopedBody(const StmtPtr& body) {
     auto scalar_mark = scalar_binding_log_.size();
     auto new_body = VisitStmt(body);
@@ -1604,7 +1566,7 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
 
   /// Lift @p kept_body into the parent scope when a control-flow fold has
   /// chosen it as the surviving branch, @p folded being the statement being
-  /// collapsed. Strips the trailing YieldStmt and records
+  /// collapsed. Records
   /// `return_vars[i] → yielded_value[i]` in `var_remap_` so any downstream
   /// uses (subsequent siblings, ReturnStmt) read the yielded value directly.
   /// Shared by Fold A (IfStmt) and the one-trip case of Fold B (ForStmt).
@@ -1622,14 +1584,13 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
   /// may name Vars local to the body, so it cannot be hoisted past the loop.
   /// ReturnVarEscapeIndex proves no return var escapes in SSA form, so this
   /// only fires for callers running Simplify on pre-SSA IR.
-  StmtPtr LiftBodyToReturnVars(const StmtPtr& kept_body, const std::vector<VarPtr>& return_vars,
+  StmtPtr LiftBodyToReturnVars(const ControlFlowBodyPtr& kept_body, const std::vector<VarPtr>& return_vars,
                                const Stmt* folded) {
-    if (return_vars.empty()) return kept_body;
-    auto stripped = StripTrailingYield(kept_body, return_vars.size());
+    if (return_vars.empty()) return loop_repair::MakeBody(kept_body->stmts_->stmts_, kept_body->span_);
 
     std::vector<StmtPtr> materialized;
     for (size_t i = 0; i < return_vars.size(); ++i) {
-      const auto& value = stripped.yielded_values[i];
+      const auto& value = kept_body->yield_values_[i];
       if (escapes_->Escapes(folded, return_vars[i].get())) {
         auto rv = AdoptValueType(return_vars[i], value->GetType(), value, MaybeRebuildVar(return_vars[i]));
         materialized.push_back(std::make_shared<AssignStmt>(rv, value, value->span_));
@@ -1639,10 +1600,9 @@ class SimplifyMutator : public arith::IRMutatorWithAnalyzer {
     }
 
     if (materialized.empty()) {
-      return stripped.body ? stripped.body : loop_repair::MakeBody({}, kept_body->span_);
+      return loop_repair::MakeBody(kept_body->stmts_->stmts_, kept_body->span_);
     }
-    std::vector<StmtPtr> out;
-    if (stripped.body) out = transform_utils::FlattenToStmts(stripped.body);
+    auto out = kept_body->stmts_->stmts_;
     out.insert(out.end(), materialized.begin(), materialized.end());
     return loop_repair::MakeBody(out, kept_body->span_);
   }

@@ -21,7 +21,7 @@ from pypto.pypto_core import DataType
         ("frontend_tuple", True),
         ("bare_alias", True),
         ("negative_axis", True),
-        ("partial_fixed_axis", False),
+        ("partial_fixed_axis", True),
         ("runtime_axis_extent", False),
         ("forged_tuple", False),
         ("dynamic_axis", False),
@@ -132,7 +132,9 @@ def test_local_loop_allocation_axes_can_be_frozen(case, accepted):
     # Actual40 shape: fresh allocation inside the layer loop, so Step C cannot
     # hoist it into a boundary tensor and accidentally bypass the new proof.
     i = ir.Var("layer", index, s)
-    loop = ir.ForStmt(i, ci(0), ci(4), ci(1), [], ir.SeqStmts(stmts[:-1], s), [], s)
+    loop = ir.ForStmt(
+        i, ci(0), ci(4), ci(1), [], ir.ControlFlowBody(ir.SeqStmts(stmts[:-1], s), [], s), [], s
+    )
     graph = ir.Function(
         "graph", params, [out_type], ir.SeqStmts([loop, stmts[-1]], s), s, ir.FunctionType.Graph
     )

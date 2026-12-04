@@ -134,10 +134,12 @@ std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const
  * @param handler Backend whose table is consulted
  * @param src_dtype Accumulator element type
  * @param dest Which writeback is being described
+ * @param packed_control Whether the operand supplies a packed hardware control word
  * @return Slash-separated dtype names, or "none" when the source reaches nothing
  */
 std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest);
+                                           backend::BackendHandler::FixpipeDest dest,
+                                           bool packed_control = false);
 
 /**
  * @brief Factory for the Acc compact-mode property verifier

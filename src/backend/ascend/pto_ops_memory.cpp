@@ -25,8 +25,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -47,7 +49,7 @@
 #include "pypto/ir/transforms/utils/vec_nz_store.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -87,10 +89,10 @@ static std::string MakeStoreFPCodegenPTO(const std::string& pto_op_name, const C
 
 // Select native PTO enum spellings from the semantic frontend policy after
 // choosing the target. PTOAS owns encodings, target/path checks and ISA emission.
-static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, codegen::PTOCodegen& codegen, bool store) {
+static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, AscendPtoTarget pto_target, bool store) {
   const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
   if (policy == ir::CachePolicy::kDefault) return std::nullopt;
-  if (codegen.GetBackendHandler()->GetPtoTargetArch() != "a5") {
+  if (pto_target != AscendPtoTarget::kA5) {
     CHECK_SPAN(!store && policy == ir::CachePolicy::kBypass, op->span_)
         << (store ? "store" : "load") << " cache policy " << ir::CachePolicyToString(policy)
         << " is only supported on A5; A2/A3 supports load DEFAULT/BYPASS and store DEFAULT";
@@ -155,7 +157,8 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
 }
 
 // tile.load: emit pto.subview + pto.tload
-static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                          codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   auto tensor = AsVarLike(op->args_[0]);
   INTERNAL_CHECK_SPAN(tensor, op->span_) << "tile.load first argument must be a Var or IterArg";
@@ -194,7 +197,7 @@ static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBas
   // attribute alone declares the policy but moves no address. Both are attached
   // below, alongside the MX layout attribute when it applies.
   const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  const auto l2_hint = GetPtoL2Hint(op, codegen, false);
+  const auto l2_hint = GetPtoL2Hint(op, pto_target, false);
 
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
@@ -309,8 +312,24 @@ static std::string MakeTileLoadCodegenPTO(const CallPtr& op, codegen::CodegenBas
   return "";
 }
 
+static OpSupportResult CheckAccNzStore(const AscendL0Spec& l0, const ir::TileType& src,
+                                       const ir::TensorType& dst) {
+  if (src.GetMemorySpace() != ir::MemorySpace::Acc || src.dtype_ != DataType::FP32 ||
+      dst.dtype_ != DataType::FP32) {
+    return {OpSupportStatus::Unsupported,
+            "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
+            "Use an FP32 matmul accumulator, or store to pl.ND."};
+  }
+  if (l0.acc_to_nz_gm_store_max_cols == 0) {
+    return {OpSupportStatus::Unsupported,
+            "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend."};
+  }
+  return {OpSupportStatus::Supported, ""};
+}
+
 // tile.store: emit pto.partition_view + pto.tstore
-static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                           codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 3 || op->args_.size() == 4, op->span_)
       << "tile.store expects a tile, offsets, destination and optional partition shape or FIXPIPE scale tile";
@@ -345,7 +364,7 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const bool nz_destination =
       tensor_type->tensor_view_.has_value() && tensor_type->tensor_view_->layout == ir::TensorLayout::NZ;
   if (nz_destination && tile_type->GetMemorySpace() == ir::MemorySpace::Vec) {
-    ir::ValidateVecFp8NzStore(op, tile_type, tensor_type, codegen.GetBackendHandler());
+    ir::ValidateVecFp8NzStore(op, tile_type, tensor_type, codegen.GetBackend());
     // BlockNzTensorViews already expressed complete boxes in canonical GM
     // coordinates. Retain its rank-five partition and the typed NZ source;
     // neither an ND materialization nor an Acc/FIXPIPE conversion is involved.
@@ -359,15 +378,11 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
   } else if (nz_destination) {
     // Validate the concrete write after tiling, using the same source and
     // destination descriptors that the ordinary rank-N emitter uses below.
-    CHECK_SPAN(tile_type->dtype_ == DataType::FP32 && tensor_type->dtype_ == DataType::FP32 &&
-                   tile_type->GetMemorySpace() == ir::MemorySpace::Acc,
-               op->span_)
-        << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
-        << "Use an FP32 matmul accumulator, or store to pl.ND.";
-    const auto* handler = codegen.GetBackendHandler();
-    const auto max_columns = handler ? handler->GetAccToNzGmStoreMaxCols() : 0;
-    CHECK_SPAN(handler && max_columns > 0, op->span_)
-        << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
+    const auto& backend = codegen.GetBackend();
+    const auto& l0 = backend.RequireExtension<AscendL0Spec>();
+    const auto support = CheckAccNzStore(l0, *tile_type, *tensor_type);
+    CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
+    const int max_columns = l0.acc_to_nz_gm_store_max_cols;
     CHECK_SPAN(tile_type->shape_.size() == 2, op->span_)
         << "NZ tile.store requires a two-dimensional Acc tile.";
     CHECK_SPAN(tile_view.blayout == ir::TileLayout::col_major &&
@@ -401,10 +416,10 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
         << "NZ tile.store requires each emitted Acc tile to have columns <= " << max_columns << ". "
         << "Use a matmul with a single direct store for automatic N tiling, tile the output columns "
         << "explicitly, or store to pl.ND.";
-    const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile_type, ir::MemorySpace::Acc, handler);
+    const auto bytes = ir::utils::StaticPhysicalAllocationBytes(tile_type, ir::MemorySpace::Acc, backend);
     INTERNAL_CHECK_SPAN(bytes.has_value(), op->span_)
         << "Internal error: the physical footprint of a validated static NZ store source must be known";
-    const uint64_t capacity = handler->GetCapacityBytes(ir::MemorySpace::Acc);
+    const uint64_t capacity = backend.GetMemSize(ir::MemorySpace::Acc);
     CHECK_SPAN(*bytes <= capacity, op->span_)
         << "NZ tile.store requires one Acc tile to fit L0C: the source needs " << *bytes
         << " bytes, but this backend's L0C capacity is " << capacity
@@ -561,7 +576,7 @@ static std::string MakeTileStoreCodegenPTO(const CallPtr& op, codegen::CodegenBa
     attrs.emplace_back("atomicType = #pto<atomic_type atomic_add>");
   }
 
-  const auto l2_hint = GetPtoL2Hint(op, codegen, true);
+  const auto l2_hint = GetPtoL2Hint(op, pto_target, true);
   if (l2_hint) {
     attrs.emplace_back("l2_hint = #pto.store_l2_hint<" + *l2_hint + ">");
   }
@@ -664,7 +679,8 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
 }
 
 // tile.mgather(mem, idx[, scratch]) -> pto.mgather (fresh Vec or Mat tile).
-static std::string MakeTileMgatherCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeTileMgatherCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
+                                             codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK(op->args_.size() >= 2 && op->args_.size() <= 4)
       << "tile.mgather requires 2 to 4 arguments, got " << op->args_.size();
@@ -687,9 +703,7 @@ static std::string MakeTileMgatherCodegenPTO(const CallPtr& op, codegen::Codegen
       << "tile.mgather gather_oob must be in [0, 3], got " << gather_oob;
   static constexpr const char* kGatherOobNames[] = {"undefined", "clamp", "wrap", "zero"};
   const ir::MemorySpace target_memory = op->GetKwarg<ir::MemorySpace>("target_memory", ir::MemorySpace::Vec);
-  const auto* handler = codegen.GetBackendHandler();
-  INTERNAL_CHECK(handler) << "tile.mgather requires a backend handler";
-  const bool is_a2a3 = handler->GetPtoTargetArch() == "a2a3";
+  const bool is_a2a3 = pto_target == AscendPtoTarget::kA2A3;
 
   if (is_a2a3 && (tensor_type->dtype_ == DataType::FP8E4M3FN || tensor_type->dtype_ == DataType::FP8E5M2 ||
                   tensor_type->dtype_ == DataType::HF8)) {
@@ -1082,7 +1096,111 @@ static std::string EmitLocalArrayValue(codegen::PTOCodegen& codegen, const ir::E
   return out;
 }
 
-void RegisterMemoryOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+bool SupportsAscendBf16AtomicAdd(AscendPtoTarget target) { return target == AscendPtoTarget::kA2A3; }
+
+bool SupportsAscendVecFp8NzStore(AscendPtoTarget target) { return target == AscendPtoTarget::kA5; }
+
+// Non-quantizing TSTORE uses the same four destination types on both targets
+// (A2/A3 CheckAcc2gm and A5 CheckStaticAcc).
+bool SupportsAscendAccToGmDtype(const DataType& dtype) {
+  return dtype == DataType::INT32 || dtype == DataType::FP32 || dtype == DataType::FP16 ||
+         dtype == DataType::BF16;
+}
+
+bool SupportsAscendGmPreQuant(AscendPtoTarget target, const DataType& src, const DataType& dst) {
+  // PTO-ISA GetScalarPreQuantMode silently drops unsupported scales on A5.
+  // INT16 takes a shift count rather than a scale on A2/A3.
+  const bool byte = dst == DataType::INT8 || dst == DataType::UINT8;
+  const bool a5 = target == AscendPtoTarget::kA5;
+  if (src == DataType::INT32) return byte || dst == DataType::FP16 || (a5 && dst == DataType::BF16);
+  return src == DataType::FP32 && (byte || (a5 && (dst == DataType::HF8 || dst == DataType::FP16 ||
+                                                   dst == DataType::BF16 || dst == DataType::FP8E4M3FN)));
+}
+
+static OpSupportResult CheckAccWriteback(AscendPtoTarget target, const DataType& src, const DataType& dst,
+                                         bool scaled) {
+  if (scaled) {
+    if (SupportsAscendGmPreQuant(target, src, dst)) return {OpSupportStatus::Supported, ""};
+    std::string listed;
+    for (DataType candidate : {DataType::INT8, DataType::UINT8, DataType::FP16, DataType::BF16,
+                               DataType::FP32, DataType::HF8, DataType::FP8E4M3FN}) {
+      if (!SupportsAscendGmPreQuant(target, src, candidate)) continue;
+      if (!listed.empty()) listed += "/";
+      listed += candidate.ToString();
+    }
+    return {
+        OpSupportStatus::Unsupported,
+        "the fix-pipe has no scale-bearing " + src.ToString() + " -> " + dst.ToString() +
+            " mode. Supported destinations from a '" + src.ToString() + "' accumulator here are " +
+            (listed.empty() ? "none" : listed) +
+            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and store that."};
+  }
+  if (!SupportsAscendAccToGmDtype(dst)) {
+    return {OpSupportStatus::Unsupported,
+            "The fix-pipe narrows an Acc tile only into INT32/FP32/FP16/BF16. Narrow through the vector unit "
+            "first -- "
+            "cast the matmul result to '" +
+                dst.ToString() +
+                "' (e.g. pl.cast(result, ...)) and store that -- or accumulate "
+                "into an INT32/FP32 tensor and convert afterwards."};
+  }
+  if (ir::CubeWritebackSupportsDataType(src, dst)) return {OpSupportStatus::Supported, ""};
+  return {OpSupportStatus::Unsupported,
+          "the fix-pipe writeback converts only FP32 -> FP16/BF16, so reaching '" + dst.ToString() +
+              "' from '" + src.ToString() + "' is " + ir::DescribeCubeWritebackScaledConversion(src, dst) +
+              " and needs a scale this store cannot carry. Convert in the vector unit instead -- "
+              "pl.cast(result, " +
+              dst.ToString() + ") and store that -- or store into a '" + src.ToString() +
+              "' tensor (for a matmul, that is out_dtype=" + src.ToString() + ")."};
+}
+
+static OpSupportResult CheckStoreSupport(const Backend& backend, AscendPtoTarget target,
+                                         const CallPtr& call) {
+  if (call->args_.size() < 3 || !call->args_[0] || !call->args_[2]) {
+    return {OpSupportStatus::Unknown, "tile.store requires source and destination operands"};
+  }
+  const auto src = As<ir::TileType>(call->args_[0]->GetType());
+  const auto dst = AsTensorTypeLike(call->args_[2]->GetType());
+  if (!dst) return {OpSupportStatus::Unknown, "tile.store requires a destination tensor"};
+  if (call->GetKwarg<int>("atomic", 0) == static_cast<int>(ir::AtomicType::kAdd) &&
+      dst->dtype_ == DataType::BF16 && !SupportsAscendBf16AtomicAdd(target)) {
+    return {OpSupportStatus::Unsupported,
+            "bf16 atomic-add requires the Ascend910 (A2/A3) profile, whose store pipe honours "
+            "set_atomic_bf16. Accumulate into an fp32 tensor and cast to bf16 after the reduction instead."};
+  }
+  if (!src || !src->GetMemorySpace()) {
+    return {OpSupportStatus::Unknown, "tile.store requires a resolved source tile"};
+  }
+  const bool nz = dst->tensor_view_ && dst->tensor_view_->layout == ir::TensorLayout::NZ;
+  if (src->GetMemorySpace() == ir::MemorySpace::Vec && nz) {
+    if (!SupportsAscendVecFp8NzStore(target)) {
+      return {OpSupportStatus::Unsupported, "Vec NZ tile.store requires the A5 FP8 NZ store capability"};
+    }
+    if (src->dtype_ != DataType::FP8E4M3FN || dst->dtype_ != DataType::FP8E4M3FN) {
+      return {OpSupportStatus::Unsupported,
+              "Vec NZ tile.store supports only FP8E4M3FN Vec tiles into matching NZ tensors"};
+    }
+  }
+  if (src->GetMemorySpace() == ir::MemorySpace::Acc) {
+    if (ir::GetFixpipeScaleOperand(call)) {
+      if (backend.GetMemSize(ir::MemorySpace::Scaling) == 0) {
+        return {OpSupportStatus::Unsupported,
+                "tile.store with a FIXPIPE scale tile requires A5 Scaling memory"};
+      }
+    } else {
+      auto writeback = CheckAccWriteback(target, src->dtype_, dst->dtype_,
+                                         ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value());
+      if (writeback.status != OpSupportStatus::Supported) return writeback;
+    }
+  }
+  if (nz && src->GetMemorySpace() != ir::MemorySpace::Vec) {
+    return CheckAccNzStore(backend.RequireExtension<AscendL0Spec>(), *src, *dst);
+  }
+  return {OpSupportStatus::Supported, ""};
+}
+
+void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
+                       const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;
@@ -1298,12 +1416,18 @@ void RegisterMemoryOps(Backend& backend, const std::unordered_set<std::string>& 
     return oss.str();
   });
 
-  reg("tile.load", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileLoadCodegenPTO(op, codegen);
+  reg("tile.load", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    return MakeTileLoadCodegenPTO(pto_target, op, codegen);
   });
-  reg("tile.store", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileStoreCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.store")) {
+    backend.RegisterOp("tile.store")
+        .f_check_support([&backend, pto_target](const CallPtr& call) {
+          return CheckStoreSupport(backend, pto_target, call);
+        })
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTileStoreCodegenPTO(pto_target, op, codegen);
+        });
+  }
 
   // tile.mscatter: src and idx must be row_major (MTE3 DMA reads UB linearly)
   if (ShouldRegister(exclude_ops, "tile.mscatter")) {
@@ -1316,9 +1440,10 @@ void RegisterMemoryOps(Backend& backend, const std::unordered_set<std::string>& 
   }
 
   if (ShouldRegister(exclude_ops, "tile.mgather")) {
-    backend.RegisterOp("tile.mgather").f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-      return MakeTileMgatherCodegenPTO(op, codegen);
-    });
+    backend.RegisterOp("tile.mgather")
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTileMgatherCodegenPTO(pto_target, op, codegen);
+        });
   }
 
   reg("tile.alloc", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {

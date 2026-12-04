@@ -35,7 +35,7 @@ bool IsMxScaleGather(const CallPtr& call) {
 }
 
 bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3) {
-  if (!IsOp(call, "tile.cast") || call->args_.empty()) return false;
+  if (!IsOp(call, "tile.cast") || call->args_.empty() || !call->args_[0]) return false;
   const auto source = As<TileType>(call->args_[0]->GetType());
   const auto result = As<TileType>(call->GetType());
   if (!source || !result) return false;

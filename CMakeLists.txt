@@ -118,6 +118,7 @@ set(PYPTO_SOURCES
     src/ir/op_registry.cpp
     src/ir/program.cpp
     src/ir/simt_analysis.cpp
+    src/ir/control_flow_body.cpp
     src/ir/stmt.cpp
     src/ir/type.cpp
 
@@ -447,6 +448,8 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_buffer_ir_spec.cpp
     src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
+    src/backend/ascend/ascend_cast_spec.cpp
+    src/backend/ascend/ascend_flat_gather_spec.cpp
     src/backend/ascend/ascend_l0_spec.cpp
     src/backend/ascend/ascend_local_software_pipeline_spec.cpp
     src/backend/ascend/ascend_mx_spec.cpp
@@ -470,16 +473,16 @@ set(PYPTO_SOURCES
     src/backend/common/buffer_axis_recipes.cpp
     src/backend/common/buffer_transpose_recipe.cpp
     src/backend/common/buffer_view_semantics.cpp
-    src/backend/common/pto_ops_common.cpp
-    src/backend/common/pto_ops_shared.cpp
-    src/backend/common/pto_ops_cast.cpp
-    src/backend/common/pto_ops_select.cpp
-    src/backend/common/pto_ops_elementwise.cpp
-    src/backend/common/pto_ops_datamove.cpp
-    src/backend/common/pto_ops_memory.cpp
-    src/backend/common/pto_ops_crosscore.cpp
-    src/backend/common/pto_ops_distributed.cpp
-    src/backend/common/pto_ops_prefetch.cpp
+    src/backend/ascend/pto_ops_common.cpp
+    src/backend/ascend/pto_ops_shared.cpp
+    src/backend/ascend/pto_ops_cast.cpp
+    src/backend/ascend/pto_ops_select.cpp
+    src/backend/ascend/pto_ops_elementwise.cpp
+    src/backend/ascend/pto_ops_datamove.cpp
+    src/backend/ascend/pto_ops_memory.cpp
+    src/backend/ascend/pto_ops_crosscore.cpp
+    src/backend/ascend/pto_ops_distributed.cpp
+    src/backend/ascend/pto_ops_prefetch.cpp
     src/backend/common/soc.cpp
     src/backend/common/sync_resources.cpp
     src/sync/resource_catalog.cpp

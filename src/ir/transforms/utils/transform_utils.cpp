@@ -31,6 +31,27 @@ namespace pypto::ir::transform_utils {
 
 namespace {
 
+StmtPtr AppendInScope(const StmtPtr& body, const std::vector<StmtPtr>& stmts) {
+  auto children = FlattenToStmts(body);
+  if (!children.empty()) {
+    auto& last = children.back();
+    if (auto scope = As<RuntimeScopeStmt>(last)) {
+      auto copy = MutableCopy(scope);
+      copy->body_ = AppendInScope(scope->body_, stmts);
+      last = copy;
+      return SeqStmts::Flatten(children, body->span_);
+    }
+    if (auto scope = As<SplitAivScopeStmt>(last)) {
+      auto copy = MutableCopy(scope);
+      copy->body_ = AppendInScope(scope->body_, stmts);
+      last = copy;
+      return SeqStmts::Flatten(children, body->span_);
+    }
+  }
+  children.insert(children.end(), stmts.begin(), stmts.end());
+  return SeqStmts::Flatten(children, body->span_);
+}
+
 /// Seeds IRMutator::var_remap_ from the user-supplied substitution map; the
 /// base mutator's type-aware visitors do the rest.
 template <typename ValueT>
@@ -73,46 +94,16 @@ class CallLikeFinder : public IRVisitor {
 
 }  // namespace
 
+ControlFlowBodyPtr AppendInTrailingScope(const ControlFlowBodyPtr& body, const std::vector<StmtPtr>& stmts) {
+  if (stmts.empty()) return body;
+  return body->WithStmts(EnsureFlatSeqStmts(AppendInScope(body->stmts_, stmts)));
+}
+
 bool ExprContainsCallLike(const ExprPtr& expr) {
   if (!expr) return false;
   CallLikeFinder finder;
   finder.VisitExpr(expr);
   return finder.found;
-}
-
-StmtPtr RewriteLastYieldStmt(const StmtPtr& body,
-                             const std::function<StmtPtr(const YieldStmtPtr&)>& rewrite) {
-  if (auto yield = As<YieldStmt>(body)) return rewrite(yield);
-  if (auto seq = As<SeqStmts>(body)) {
-    if (seq->stmts_.empty()) return body;
-    auto tail = RewriteLastYieldStmt(seq->stmts_.back(), rewrite);
-    if (tail == seq->stmts_.back()) return body;
-    auto stmts = seq->stmts_;
-    if (tail) {
-      stmts.back() = std::move(tail);
-    } else {
-      stmts.pop_back();
-    }
-    if (stmts.empty()) return nullptr;
-    if (stmts.size() == 1) return stmts.front();
-    // Keep nested sequences nested: flattening the growing suffix at every
-    // ancestor would make a trailing sequence chain quadratic. Normalized
-    // input stays normalized; the dedicated normalization pass handles other IR.
-    auto result = MutableCopy(seq);
-    result->stmts_ = std::move(stmts);
-    return result;
-  }
-  auto rewrite_scope = [&](const auto& scope) -> StmtPtr {
-    auto inner = RewriteLastYieldStmt(scope->body_, rewrite);
-    if (inner == scope->body_) return scope;
-    auto result = MutableCopy(scope);
-    // A scope has scheduling semantics even when its only yield disappears.
-    result->body_ = inner ? inner : std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, scope->body_->span_);
-    return result;
-  };
-  if (auto scope = As<RuntimeScopeStmt>(body)) return rewrite_scope(scope);
-  if (auto scope = As<SplitAivScopeStmt>(body)) return rewrite_scope(scope);
-  return body;
 }
 
 // Var* → VarPtr
@@ -124,6 +115,11 @@ StmtPtr Substitute(const StmtPtr& body, const std::unordered_map<const Var*, Var
   SubstituteMutator<VarPtr> mutator(var_map);
   return mutator.VisitStmt(body);
 }
+ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, VarPtr>& var_map) {
+  SubstituteMutator<VarPtr> mutator(var_map);
+  return mutator.VisitControlFlowBody(body);
+}
 
 // Var* → ExprPtr
 ExprPtr Substitute(const ExprPtr& expr, const std::unordered_map<const Var*, ExprPtr>& var_map) {
@@ -133,6 +129,11 @@ ExprPtr Substitute(const ExprPtr& expr, const std::unordered_map<const Var*, Exp
 StmtPtr Substitute(const StmtPtr& body, const std::unordered_map<const Var*, ExprPtr>& var_map) {
   SubstituteMutator<ExprPtr> mutator(var_map);
   return mutator.VisitStmt(body);
+}
+ControlFlowBodyPtr Substitute(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, ExprPtr>& var_map) {
+  SubstituteMutator<ExprPtr> mutator(var_map);
+  return mutator.VisitControlFlowBody(body);
 }
 
 CallPtr RebuildRegisteredCall(const CallPtr& original, const std::vector<ExprPtr>& rewritten_args,
@@ -180,19 +181,19 @@ void CollectDefVars(const StmtPtr& stmt, std::vector<VarPtr>& result) {
     }
     case ObjectKind::ForStmt: {
       auto for_stmt = std::static_pointer_cast<const ForStmt>(stmt);
-      CollectDefVars(for_stmt->body_, result);
+      CollectDefVars(for_stmt->body_->stmts_, result);
       break;
     }
     case ObjectKind::WhileStmt: {
       auto while_stmt = std::static_pointer_cast<const WhileStmt>(stmt);
-      CollectDefVars(while_stmt->body_, result);
+      CollectDefVars(while_stmt->body_->stmts_, result);
       break;
     }
     case ObjectKind::IfStmt: {
       auto if_stmt = std::static_pointer_cast<const IfStmt>(stmt);
-      CollectDefVars(if_stmt->then_body_, result);
-      if (if_stmt->else_body_.has_value()) {
-        CollectDefVars(*if_stmt->else_body_, result);
+      CollectDefVars(if_stmt->then_body_->stmts_, result);
+      if (if_stmt->HasElse()) {
+        CollectDefVars(if_stmt->else_body_->stmts_, result);
       }
       break;
     }
@@ -208,7 +209,7 @@ void CollectDefVars(const StmtPtr& stmt, std::vector<VarPtr>& result) {
       break;
     }
     default:
-      // YieldStmt, ReturnStmt, EvalStmt, BreakStmt, ContinueStmt — no DEFs
+      // ReturnStmt, EvalStmt, BreakStmt, ContinueStmt — no DEFs
       break;
   }
 }

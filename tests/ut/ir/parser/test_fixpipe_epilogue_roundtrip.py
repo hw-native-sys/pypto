@@ -59,6 +59,47 @@ def _reparse(prog):
     return reparsed
 
 
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.INT64, pl.UINT64])
+def test_runtime_scaled_move_roundtrip(dtype):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, x: pl.Tensor[[32, 32], pl.INT8], scale: pl.Scalar[dtype]):
+            mat = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(mat, pl.Mem.Right))
+            pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)
+
+    assert "pre_quant=scale" in ir.python_print(_reparse(Prog))
+
+
+@pytest.mark.parametrize("dtype", [pl.INT64, pl.UINT64])
+def test_packed_constant_move_roundtrip(dtype):
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, x: pl.Tensor[[32, 32], pl.INT8]):
+            mat = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(pl.tile.move(mat, pl.Mem.Left), pl.tile.move(mat, pl.Mem.Right))
+            pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=pl.const(0x3E800000, dtype))
+
+    _reparse(Prog)
+
+
+def test_folded_fp32_move_operand_preserves_call_structure():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(self, acc: pl.Tile[[32, 32], pl.INT32, pl.Mem.Acc]):
+            pl._dump.call(
+                "tile.move",
+                [acc, pl.const(0.5, pl.FP32)],
+                pl.Tile[[32, 32], pl.FP16, pl.Mem.Mat],
+                kwargs={"target_memory": pl.Mem.Mat, "dtype": pl.FP16},
+            )
+
+    ir.assert_structural_equal(Prog, _reparse(Prog))
+
+
 def _assemble_program(scale, relu):
     @pl.program
     class Prog:
@@ -195,10 +236,12 @@ def test_channel_scale_roundtrip_as_keyword_operand():
         ):
             local = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)
             out = pl.tile.store(acc, [0, 0], out, pre_quant=scale, pre_relu=True)
-            return out, local
+            panel = pl.tile.create([64, 64], pl.FP16, target_memory=pl.Mem.Mat)
+            panel = pl.tile.assemble(panel, acc, [32, 0], pre_quant=scale)
+            return out, local, panel
 
     text = ir.python_print(Prog, format=False)
-    assert text.count("pre_quant=scale") == 2
+    assert text.count("pre_quant=scale") == 3
     ir.assert_structural_equal(Prog, _reparse(Prog))
 
 

@@ -1081,6 +1081,35 @@ class P:
     _assert_orchestration_compiles(main_cpp, arch=platform)
 
 
+def _pipe_metadata_launch_width(width_kind):
+    if width_kind == "metadata-symbol":
+        return "", "profile_rows"
+    if width_kind == "metadata-alias":
+        return "        width = pl.tensor.dim(profile, 0)\n        alias = width\n", "alias"
+    return "", "pl.tensor.dim(profile, 0)"
+
+
+def _plug_pipe_launch_count(expression, width_kind, core_num, runtime_query, body):
+    if width_kind == "literal":
+        return expression
+    if width_kind.startswith("metadata"):
+        # Evaluate the caller expression with this group's representative extent.
+        extent = r"(?:\(int64_t\))?(?:orch_args\.tensor\(0\)\.ref\(\)|(?:ext_)?profile)\.shapes\[0\]"
+        result, count = re.subn(extent, str(core_num), expression)
+        assert count == 1, expression
+        return result
+    # Hoisting emits a query, and the C++ integration check catches local names.
+    assert runtime_query in expression, expression
+    if width_kind == "aiv-capped-alias":
+        query = re.escape(runtime_query)
+        value = rf"(?:static_cast<\w+>\({query}\)|{query})"
+        bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
+        assert re.search(bounded, expression), expression
+        assert "std::min<" in body and "20" in body, body
+        return re.sub(bounded, str(core_num), expression)
+    return expression.replace(runtime_query, str(core_num))
+
+
 @pytest.mark.parametrize(
     ("record_graph", "width_kind"),
     [
@@ -1094,6 +1123,9 @@ class P:
                 "aiv",
                 "aiv-alias",
                 "aiv-capped-alias",
+                "metadata",
+                "metadata-alias",
+                "metadata-symbol",
                 "guarded-divisor",
             )
         ],
@@ -1142,7 +1174,20 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
                 _updated = self.large_group(first_out)
 """
         )
-    elif width_kind != "literal":
+    metadata_width = width_kind.startswith("metadata")
+    profile_param = ""
+    profile_arg = ""
+    profile_symbol = ""
+    if metadata_width:
+        profile_param = "profile: pl.Tensor[[profile_rows, 1], pl.FP32], "
+        profile_arg = "profile, "
+        profile_symbol = 'profile_rows = pl.dynamic("profile_rows")\n'
+        resource, width = _pipe_metadata_launch_width(width_kind)
+        launches = launches.replace("core_num=8", f"core_num={width}")
+        launches = launches.replace("core_num=2", f"core_num={width}")
+        launches = launches.replace("pl.spmd(8)", f"pl.spmd({width})")
+        launches = launches.replace("pl.spmd(2)", f"pl.spmd({width})")
+    elif width_kind not in ("literal", "guarded-divisor"):
         query = "available_cluster_count" if width_kind.startswith("cluster") else "available_aiv_count"
         width = f"pl.system.{query}()"
         runtime_query = f"rt_{query}()"
@@ -1156,7 +1201,7 @@ def test_gm_pipe_capacity_follows_each_launch_through_graph_boundary(
         launches = launches.replace("core_num=2", f"core_num={width}")
         launches = launches.replace("pl.spmd(8)", f"pl.spmd({width})")
         launches = launches.replace("pl.spmd(2)", f"pl.spmd({width})")
-    program = pl.parse_program(f"""@pl.program
+    program = pl.parse_program(f"""{profile_symbol}@pl.program
 class PipeCapacities:
     @pl.function(type=pl.FunctionType.AIC)
     def small_cube(self):
@@ -1201,12 +1246,14 @@ class PipeCapacities:
         return out
 
     @pl.function(type=pl.FunctionType.{scope_type})
-    def layer(self, out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
+    def layer(self, {profile_param}out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
 {resource}{launches}
         return out
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]) -> pl.Tensor[[64, 64], pl.FP32]:
-        out = self.layer(out)
+    def main(self, {profile_param}out: pl.InOut[pl.Tensor[[64, 64], pl.FP32]]
+    ) -> pl.Tensor[[64, 64], pl.FP32]:
+        out = self.layer({profile_arg}out)
         return out
 """)
     expected = (
@@ -1246,6 +1293,8 @@ class PipeCapacities:
         params = launch.group(2)
         if width_kind == "literal":
             assert f"{params}.launch_spec.set_block_num({core_num});" in launch.group(1), body
+        elif metadata_width:
+            assert "shapes[0]" in body, body
         else:
             assert runtime_query in body, body
         pipe = re.search(rf"{params}\.add_output\((gm_pipe_buffer_\w+)\);", launch.group(1))
@@ -1259,21 +1308,7 @@ class PipeCapacities:
         shape = re.search(rf"{caller_pipe}_ci_shapes\[1\]\s*=\s*\{{([^}}]+)\}};", entry)
         assert shape is not None, entry
         expression = re.sub(r"\s+", "", shape.group(1)).replace("static_cast<uint32_t>", "")
-        if width_kind != "literal":
-            # Hoisting must emit a query, never the Graph-local alias. The C++
-            # integration check below independently catches leaked identifiers.
-            assert runtime_query in expression, expression
-            if width_kind == "aiv-capped-alias":
-                # Flattening can bind the cohort in the Graph body. At the outer
-                # allocation the entire capped expression must be self-contained.
-                query = re.escape(runtime_query)
-                value = rf"(?:static_cast<\w+>\({query}\)|{query})"
-                bounded = rf"std::min<\w+>\((?:20,{value}|{value},20)\)"
-                assert re.search(bounded, expression), expression
-                assert "std::min<" in body and "20" in body, body
-                expression = re.sub(bounded, str(core_num), expression)
-            else:
-                expression = expression.replace(runtime_query, str(core_num))
+        expression = _plug_pipe_launch_count(expression, width_kind, core_num, runtime_query, body)
         factors = expression.replace("(", "").replace(")", "").split("*")
         assert all(factor.isdigit() for factor in factors), expression
         capacity = 1
@@ -1790,8 +1825,37 @@ def test_graph_calendar_hash_inline_helper(tmp_path, monkeypatch):
         entry,
     )
     assert [name for name, _ in dispatches] == ["outer", "conditional", "layer", "layer"], entry
-    bucket_vars = set(re.findall(r"int64_t (\w+) = \(n / 128\);", entry))
+    bucket_vars = set(re.findall(r"int64_t (\w+) = [^\n]*\}\(n, 128\)[^\n]*;", entry))
     assert all(value in bucket_vars for _, value in dispatches), entry
+
+
+@pytest.mark.parametrize("operator", ["//", "%"], ids=["floor-div", "floor-mod"])
+def test_nested_signed_floor_expressions_keep_generated_cpp_bounded(tmp_path, operator):
+    divisors = [f"divisor_{index}" for index in range(7)]
+    parameters = ", ".join(f"{name}: pl.Scalar[pl.INT64]" for name in divisors)
+    expression = f" {operator} ".join(["n", *divisors])
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def inc(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        tile = pl.load(c, [0, 0], [128, 128])
+        return pl.store(pl.add(tile, 1.0), [0, 0], c)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+             n: pl.Scalar[pl.INT64], {parameters}) -> pl.Tensor[[128, 128], pl.FP32]:
+        count = {expression}
+        with pl.graph("bucket", calendar_hash=count):
+            c = self.inc(c)
+        return c
+""")
+    source = _compile_orch(program)
+    # Each additional operation contributes a constant amount of emitted C++.
+    assert len(source) < 10_000, len(source)
+    cpp = tmp_path / "main.cpp"
+    cpp.write_text(source)
+    _assert_orchestration_compiles(cpp)
 
 
 def test_graph_calendar_hash_jit_surfaces_compile(tmp_path, monkeypatch):
@@ -1912,6 +1976,85 @@ def test_calendar_hash_rejected_on_non_graph_calls():
                 with pl.manual_scope():
                     c, _tid = pl.spmd_submit(self.layer, c, core_num=2, calendar_hash=0)
                 return c
+
+
+def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_path):
+    """Runtime create_tensor hoists to caller; IfStmt and core_num auto-key GraphConfig.
+
+    A pure kernel-forwarded scalar (`num_tokens`) must stay out of GraphConfig while
+    structural scalars (`balanced`, `workers`) populate `Config::scalar_*` and the
+    hoisted workspace tensor's runtime extent (`slots`) is keyed via `Config::boundary`.
+    """
+
+    @pl.program
+    class AutoConfigGraph:
+        @pl.function(type=pl.FunctionType.AIV)
+        def work(
+            self,
+            ws: pl.InOut[pl.Tensor[[pl.dynamic("SLOTS"), 16], pl.FP32]],
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+        ) -> tuple[pl.Tensor[[pl.dynamic("SLOTS"), 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
+            t: pl.Tile[[16, 16], pl.FP32] = pl.load(out, [0, 0], [16, 16])
+            t = pl.add(t, pl.cast(num_tokens, pl.FP32))
+            out = pl.store(t, [0, 0], out)
+            return ws, out
+
+        @pl.function(type=pl.FunctionType.Graph)
+        def layer(
+            self,
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+            balanced: pl.Scalar[pl.BOOL],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            slots = pl.max(pl.cast(num_tokens, pl.INDEX), 1) * 2
+            ws = pl.create_tensor([slots, 16], pl.FP32)
+            workers = pl.max(
+                pl.min(pl.cast(num_tokens, pl.INDEX), pl.cast(pl.system.available_cluster_count(), pl.INDEX)),
+                1,
+            )
+            if balanced:
+                with pl.manual_scope():
+                    (ws, out), _t0 = pl.spmd_submit(self.work, ws, out, num_tokens, core_num=workers)
+            else:
+                with pl.manual_scope():
+                    (ws, out), _t1 = pl.spmd_submit(self.work, ws, out, num_tokens, core_num=1)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            out: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
+            num_tokens: pl.Scalar[pl.INT32],
+            balanced: pl.Scalar[pl.BOOL],
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            self.layer(out, num_tokens, balanced)
+            return out
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ir_compile(
+            AutoConfigGraph,
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            output_dir=str(tmp_path),
+            dump_passes=False,
+        )
+    source = next(tmp_path.rglob("orchestration/*.cpp"))
+    orch = source.read_text()
+    # Hoisted workspace creation runs in the caller (`main`), not inside the Graph body.
+    graph_def_pos = orch.index("static void pypto_graph_layer(")
+    main_def_pos = orch.index("aicpu_orchestration_entry(")
+    graph_body = orch[graph_def_pos:main_def_pos]
+    main_body = orch[main_def_pos:]
+    assert "alloc_tensors(" not in graph_body, graph_body
+    assert "alloc_tensors(" in main_body, main_body
+    assert "pypto_graph_boundary_layout(" in main_body, main_body
+    # Structural scalars (`balanced` and hoisted `workers`) are keyed in Config.
+    assert "struct pypto_graph_layerConfig : simpler::hbg::ConfigBase" in orch, orch
+    assert "_pypto_graph_config.scalar_" in graph_body, graph_body
+    # Pure kernel-forwarded `num_tokens` (scalar slot 0) must stay out of Config.
+    assert "scalar_0" not in orch, orch
+    _assert_orchestration_compiles(source, runtime_name="host_build_graph")
 
 
 if __name__ == "__main__":

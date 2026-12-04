@@ -112,70 +112,78 @@ jobs:
             fail_open 'pinned comparison did not return a file list'
           fi
 
-          # Compare returns files only on page one, capped at 300 even when the
-          # commits are paginated. At the cap we cannot prove completeness, so
-          # enable all checks rather than trusting a possibly truncated list.
-          if [ "$expected" -eq 0 ] || [ "$expected" -ge 300 ]; then
-            fail_open 'pinned comparison file list is empty or potentially truncated'
+          if [ "$expected" -eq 0 ]; then
+            fail_open 'pinned comparison file list is empty'
           fi
 
-          # Keep BOTH names: renaming src/foo.cpp to docs/foo.md still removes
-          # a build-relevant path. TSV escaping keeps unusual filenames on one
-          # row without interpreting repository-controlled text as shell code.
-          if ! files="$(jq -er '.files[] | [.filename, (.previous_filename // "")] | @tsv' \
-                            <<< "$comparison")"; then
-            fail_open 'pinned comparison files could not be decoded'
-          fi
-
-          # Allowlist. Every entry must be incapable of affecting a build or a
-          # test result:
-          #   docs/**    the documentation tree, including docs/requirements.txt
-          #              (only the docs.yml toolchain reads it)
-          #   **/*.md    prose anywhere -- README, .claude/ rules, docs pages.
-          #
-          # `docs_only` means "no build, no device tests". It does NOT mean the
-          # change is inert: the user manual carries runnable code blocks that
-          # `tests/docs/run_doc_examples.py` extracts and executes, so a doc edit
-          # can break a real check. `docs_changed` below gates the `docs-examples`
-          # job, which runs those blocks on the paths this fast path skips.
-          # The markdown lint scripts (check_docs_nav / check_docs_en_zh_parity)
-          # run in `pre-commit`, which stays ungated.
-          #   mkdocs.yml site config, consumed only by docs.yml
-          # `case` globs are not path-aware, so `*.md` matches at any depth.
-          # One full pass, no early exit: `docs_only` and `docs_changed` are
-          # independent questions, and short-circuiting on the first
-          # non-documentation path would answer the second by file order alone.
-          # `ptoas_version_changed` is a third, independent question: did this
-          # PR change the pinned PTOAS_VERSION value? The version-file path is
-          # only a cheap first filter: below, the assignment is compared at the
-          # PR base and head so comments and wheel-sha updates do not consume
-          # cards for the serving guards.
-          docs_only=true
-          docs_changed=false
           ptoas_version_changed=false
-          versions_env_changed=false
-          while IFS="$(printf '\t')" read -r new_path old_path; do
-            for f in "$new_path" "$old_path"; do
-              [ -n "$f" ] || continue
-              case "$f" in
-                docs/*) docs_changed=true ;;
-              esac
-              case "$f" in
-                toolchain/versions.env)
-                  versions_env_changed=true
-                  ;;
-              esac
-              case "$f" in
-                docs/*|*.md|mkdocs.yml) ;;
-                *)
-                  if [ "$docs_only" = 'true' ]; then
-                    echo "non-documentation change: $f -> full pipeline"
-                  fi
-                  docs_only=false
-                  ;;
-              esac
-            done
-          done <<< "$files"
+          # Compare returns files only on page one, capped at 300 even when the
+          # commits are paginated. An incomplete list cannot determine which
+          # build or docs checks to skip, so keep both enabled and compare the
+          # PTOAS pin directly at the two revisions.
+          if [ "$expected" -ge 300 ]; then
+            echo "compare file list is capped at 300, skipping path allowlist and checking toolchain/versions.env directly"
+            docs_only=false
+            docs_changed=true
+            versions_env_changed=true
+          else
+            # Keep BOTH names: renaming src/foo.cpp to docs/foo.md still removes
+            # a build-relevant path. TSV escaping keeps unusual filenames on one
+            # row without interpreting repository-controlled text as shell code.
+            if ! files="$(jq -er '.files[] | [.filename, (.previous_filename // "")] | @tsv' \
+                              <<< "$comparison")"; then
+              fail_open 'pinned comparison files could not be decoded'
+            fi
+
+            # Allowlist. Every entry must be incapable of affecting a build or a
+            # test result:
+            #   docs/**    the documentation tree, including docs/requirements.txt
+            #              (only the docs.yml toolchain reads it)
+            #   **/*.md    prose anywhere -- README, .claude/ rules, docs pages.
+            #
+            # `docs_only` means "no build, no device tests". It does NOT mean the
+            # change is inert: the user manual carries runnable code blocks that
+            # `tests/docs/run_doc_examples.py` extracts and executes, so a doc edit
+            # can break a real check. `docs_changed` below gates the `docs-examples`
+            # job, which runs those blocks on the paths this fast path skips.
+            # The markdown lint scripts (check_docs_nav / check_docs_en_zh_parity)
+            # run in `pre-commit`, which stays ungated.
+            #   mkdocs.yml site config, consumed only by docs.yml
+            # `case` globs are not path-aware, so `*.md` matches at any depth.
+            # One full pass, no early exit: `docs_only` and `docs_changed` are
+            # independent questions, and short-circuiting on the first
+            # non-documentation path would answer the second by file order alone.
+            # `ptoas_version_changed` is a third, independent question: did this
+            # PR change the pinned PTOAS_VERSION value? The version-file path is
+            # only a cheap first filter: below, the assignment is compared at the
+            # PR base and head so comments and wheel-sha updates do not consume
+            # cards for the serving guards.
+            docs_only=true
+            docs_changed=false
+            versions_env_changed=false
+            while IFS="$(printf '\t')" read -r new_path old_path; do
+              for f in "$new_path" "$old_path"; do
+                [ -n "$f" ] || continue
+                case "$f" in
+                  docs/*) docs_changed=true ;;
+                esac
+                case "$f" in
+                  toolchain/versions.env)
+                    versions_env_changed=true
+                    ;;
+                esac
+                case "$f" in
+                  docs/*|*.md|mkdocs.yml) ;;
+                  *)
+                    if [ "$docs_only" = 'true' ]; then
+                      echo "non-documentation change: $f -> full pipeline"
+                    fi
+                    docs_only=false
+                    ;;
+                esac
+              done
+            done <<< "$files"
+          fi
 
           if [ "$versions_env_changed" = 'true' ]; then
             read_ptoas_version() {

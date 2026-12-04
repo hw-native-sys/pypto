@@ -172,13 +172,13 @@ class BodyIndexCollector : public IRVisitor {
 
  private:
   void RecordCarries(const std::vector<IterArgPtr>& iter_args, const std::vector<VarPtr>& return_vars,
-                     const StmtPtr& body) {
-    auto yield = transform_utils::GetLastYieldStmt(body);
+                     const ControlFlowBodyPtr& body) {
+    const auto& yield = body;
     for (size_t i = 0; i < iter_args.size(); ++i) {
-      if (!yield || i >= yield->value_.size()) continue;
+      if (!yield || i >= yield->yield_values_.size()) continue;
       const auto& carry = iter_args[i];
       if (As<TupleType>(carry->GetType())) {
-        tuple_carries.emplace(carry.get(), std::make_pair(carry->initValue_, yield->value_[i]));
+        tuple_carries.emplace(carry.get(), std::make_pair(carry->initValue_, yield->yield_values_[i]));
         if (i < return_vars.size() && As<TupleType>(return_vars[i]->GetType())) {
           tuple_carry_results.emplace(return_vars[i].get(), carry);
         }
@@ -187,7 +187,7 @@ class BodyIndexCollector : public IRVisitor {
       auto init_var = AsVarLike(carry->initValue_);
       if (!init_var) continue;
       carry_src[iter_args[i].get()] = init_var.get();
-      carry_yields[iter_args[i].get()] = yield->value_[i];
+      carry_yields[iter_args[i].get()] = yield->yield_values_[i];
       // A loop result must pass the carry's identity proof, not bypass it by
       // pointing straight at the initializer. Scalar carries remain value-typed.
       if (i < return_vars.size() && AsTensorTypeLike(return_vars[i]->GetType())) {
@@ -197,24 +197,24 @@ class BodyIndexCollector : public IRVisitor {
   }
 
   void RecordMergeSources(const IfStmtPtr& if_stmt) {
-    if (!if_stmt->else_body_.has_value()) return;
-    auto then_yield = transform_utils::GetLastYieldStmt(if_stmt->then_body_);
-    auto else_yield = transform_utils::GetLastYieldStmt(*if_stmt->else_body_);
+    if (!if_stmt->HasElse()) return;
+    auto then_yield = if_stmt->then_body_;
+    auto else_yield = if_stmt->else_body_;
     if (!then_yield || !else_yield) return;
 
-    size_t count =
-        std::min({if_stmt->return_vars_.size(), then_yield->value_.size(), else_yield->value_.size()});
+    size_t count = std::min(
+        {if_stmt->return_vars_.size(), then_yield->yield_values_.size(), else_yield->yield_values_.size()});
     for (size_t i = 0; i < count; ++i) {
       const auto& return_var = if_stmt->return_vars_[i];
       if (!return_var) continue;
       if (As<TupleType>(return_var->GetType())) {
-        tuple_merge_srcs.emplace(return_var.get(),
-                                 std::vector<ExprPtr>{then_yield->value_[i], else_yield->value_[i]});
+        tuple_merge_srcs.emplace(return_var.get(), std::vector<ExprPtr>{then_yield->yield_values_[i],
+                                                                        else_yield->yield_values_[i]});
         continue;
       }
       if (!AsTensorTypeLike(return_var->GetType())) continue;
-      auto then_var = AsVarLike(then_yield->value_[i]);
-      auto else_var = AsVarLike(else_yield->value_[i]);
+      auto then_var = AsVarLike(then_yield->yield_values_[i]);
+      auto else_var = AsVarLike(else_yield->yield_values_[i]);
       if (!then_var || !else_var) continue;
       merge_srcs.emplace(return_var.get(), std::vector<const Var*>{then_var.get(), else_var.get()});
     }
@@ -979,8 +979,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     return record(ExternalReturnedParamIndices(func));
   }
 
-  // Graph boundary analyses do not propagate tensor roots through If merges yet.
-  BodyIndexCollector index(/*collect_if_merges=*/func->func_type_ != FunctionType::Graph);
+  BodyIndexCollector index(/*collect_if_merges=*/true);
   index.VisitStmt(func->body_);
   if (index.returns.size() != 0) {
     auto tail = func->body_;

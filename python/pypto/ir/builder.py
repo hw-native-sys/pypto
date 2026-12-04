@@ -591,14 +591,20 @@ class IRBuilder:
 
         self.begin_if(condition, begin_span)
         builder_obj = IfStmtBuilder(self)
+        body_ok = False
         try:
             yield builder_obj
+            body_ok = True
         finally:
             end_span = self._capture_call_span() if span is None else span
             combined_span = self._combine_spans(self._begin_spans[ctx_id], end_span)
-            result = self.end_if(combined_span)
-            builder_obj._result = result
-            del self._begin_spans[ctx_id]
+            try:
+                builder_obj._result = self.end_if(combined_span)
+            except Exception:
+                if body_ok:
+                    raise
+            finally:
+                del self._begin_spans[ctx_id]
 
     @contextmanager
     def scope(
@@ -902,6 +908,10 @@ class IRBuilder:
         """
         actual_span = span if span is not None else self._capture_call_span()
         return ir.MakeTuple(list(elements), actual_span)
+
+    def set_yield(self, values: list[ir.Expr], span: ir.Span) -> None:
+        """Set the current control-flow body results."""
+        self._builder.set_yield(values, span)
 
     def emit(self, stmt: ir.Stmt) -> None:
         """Add a statement to the current context.
@@ -1709,9 +1719,8 @@ class IfStmtBuilder(_ReturnVarsAccessor[ir.IfStmt]):
     def return_var(self, name: str, type: ir.Type, span: ir.Span | None = None) -> None:
         """Add return variable for SSA phi node.
 
-        Note: Type must be provided explicitly. Type inference is not supported for
-        if statement return_vars because they are declared before yield statements
-        are executed. Type inference could be implemented in C++ EndIf logic.
+        Note: Provide the type explicitly. The builder declares if statement
+        return variables before it finalizes the branch ControlFlowBody yield operands.
 
         Args:
             name: Return variable name

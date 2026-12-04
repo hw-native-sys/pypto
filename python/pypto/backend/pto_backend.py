@@ -54,6 +54,7 @@ from pypto._function_attrs import (
 )
 from pypto._target import runtime_implementation_name
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
 from pypto.backend._ptoas_config import get_ptoas_timeout as _get_ptoas_timeout
@@ -244,10 +245,9 @@ def _run_ptoas(
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
-    if ptoas_flags:
-        cmd.extend(ptoas_flags)
-
     try:
+        if ptoas_flags:
+            cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags))
         result = subprocess.run(
             cmd,
             capture_output=True,

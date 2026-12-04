@@ -15,12 +15,11 @@ self-contained programs, so the default strict-identity mode (with DefField
 auto-mapping at def sites) is sufficient.
 """
 
-import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir, passes
-from pypto.language.parser.diagnostics import SSAViolationError
+from pypto.language.parser.diagnostics import ParserSyntaxError, SSAViolationError
 
 # =============================================================================
 # Category 1: Straight-line Code with Structural Equality
@@ -1441,7 +1440,7 @@ class TestEscapingVariables:
         body = ir.AssignStmt(out, add_call, span)
 
         # ForStmt with NO iter_args/return_vars (pre-SSA form)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], body, [], span)
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([body], [], span), [], span)
 
         # return out — references variable defined inside loop
         ret = ir.ReturnStmt([out], span)
@@ -1633,8 +1632,10 @@ class TestEscapingVariables:
         # then branch: pass (empty — from continue lowering)
         then_body = ir.SeqStmts([], span)
 
-        if_stmt = ir.IfStmt(cond, then_body, else_body, [], span)
-        for_stmt = ir.ForStmt(i, start, stop, step, [], if_stmt, [], span)
+        if_stmt = ir.IfStmt(
+            cond, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody([else_body], [], span), [], span
+        )
+        for_stmt = ir.ForStmt(i, start, stop, step, [], ir.ControlFlowBody([if_stmt], [], span), [], span)
         ret = ir.ReturnStmt([out], span)
         func_body = ir.SeqStmts([for_stmt, ret], span)
 
@@ -1841,75 +1842,22 @@ class TestSubmitSSA:
 
 
 class TestMidBodyYieldGuard:
-    """ConvertToSSA rejects a body whose SeqStmts contains a YieldStmt before
-    the trailing position via INTERNAL_CHECK in ExtractYield/ReplaceOrAppendYield.
-
-    Structural pre-verification (NoRedundantBlocks) normally intercepts this
-    shape before ConvertToSSA runs, so the test wraps the call in a
-    VerificationLevel.NONE PassContext to exercise the in-pass assertion.
-    """
-
     def test_for_body_with_mid_body_yield_rejected(self):
-        """ForStmt body shaped as [YieldStmt, AssignStmt] trips
-        AssertNoMidBodyYield. Constructed directly because the DSL parser
-        cannot produce this shape; iter_args ensure the loop-handler path
-        that calls the helpers is exercised.
-        """
-        span = ir.Span.unknown()
+        with pytest.raises(ParserSyntaxError, match="statements after pl.yield_"):
 
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), span)
-        iter_arg = ir.IterArg("acc", ir.ScalarType(DataType.INT64), a, span)
-
-        mid_yield = ir.YieldStmt([iter_arg], span)
-        trailing_assign = ir.AssignStmt(ir.Var("dummy", ir.ScalarType(DataType.INT64), span), loop_var, span)
-        body = ir.SeqStmts([mid_yield, trailing_assign], span)
-
-        rv = ir.Var("result", ir.ScalarType(DataType.INT64), span)
-        for_stmt = ir.ForStmt(
-            loop_var,
-            ir.ConstInt(0, DataType.INDEX, span),
-            ir.ConstInt(10, DataType.INDEX, span),
-            ir.ConstInt(1, DataType.INDEX, span),
-            [iter_arg],
-            body,
-            [rv],
-            span,
-        )
-
-        func_body = ir.SeqStmts([for_stmt, ir.ReturnStmt([rv], span)], span)
-        func = ir.Function("main", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        ctx = passes.PassContext([], passes.VerificationLevel.NONE)
-        with ctx, pytest.raises(pypto.InternalError, match="YieldStmt at position"):
-            passes.convert_to_ssa()(program)
+            @pl.function
+            def invalid(n: pl.Scalar[pl.INDEX]):
+                for i in pl.range(n):
+                    pl.yield_()
+                    tmp = n + i  # noqa: F841
 
     def test_function_body_with_mid_body_yield_rejected(self):
-        """Function-body SeqStmts with a mid-body YieldStmt trips
-        AssertNoMidBodyYield via ConvertSeq — the path that bypasses the
-        loop/if scope handlers.
-        """
-        span = ir.Span.unknown()
+        with pytest.raises(ParserSyntaxError, match="enclosing if, for or while"):
 
-        a = ir.Var("a", ir.ScalarType(DataType.INT64), span)
-        params: list[ir.Var] = [a]
-        return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
-
-        dummy_var = ir.Var("dummy", ir.ScalarType(DataType.INT64), span)
-        assign = ir.AssignStmt(dummy_var, a, span)
-        mid_yield = ir.YieldStmt([a], span)
-        ret = ir.ReturnStmt([a], span)
-        func_body = ir.SeqStmts([assign, mid_yield, ret], span)
-        func = ir.Function("main", params, return_types, func_body, span)
-        program = ir.Program([func], "test_program", span)
-
-        ctx = passes.PassContext([], passes.VerificationLevel.NONE)
-        with ctx, pytest.raises(pypto.InternalError, match="YieldStmt at position"):
-            passes.convert_to_ssa()(program)
+            @pl.function
+            def invalid(n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                pl.yield_()
+                return n
 
 
 class TestCallAttrSubstitution:
@@ -1940,7 +1888,7 @@ class TestCallAttrSubstitution:
             nonlocal for_stmt, call
             if isinstance(stmt, ir.ForStmt):
                 for_stmt = stmt
-                walk_stmt(stmt.body)
+                walk_stmt(stmt.body.stmts)
                 return
             if isinstance(stmt, ir.SeqStmts):
                 for s in stmt.stmts:
@@ -2100,13 +2048,13 @@ class TestSpmdCoreNumSubstitution:
             for s in stmt.stmts:
                 out.extend(TestSpmdCoreNumSubstitution._walk(s))
         elif isinstance(stmt, ir.ForStmt):
-            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body))
+            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body.stmts))
         elif isinstance(stmt, ir.ScopeStmt):
             out.extend(TestSpmdCoreNumSubstitution._walk(stmt.body))
         elif isinstance(stmt, ir.IfStmt):
-            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.then_body))
-            if stmt.else_body is not None:
-                out.extend(TestSpmdCoreNumSubstitution._walk(stmt.else_body))
+            out.extend(TestSpmdCoreNumSubstitution._walk(stmt.then_body.stmts))
+            if stmt.has_else():
+                out.extend(TestSpmdCoreNumSubstitution._walk(stmt.else_body.stmts))
         return out
 
     @staticmethod
@@ -2185,15 +2133,82 @@ class TestSpmdCoreNumSubstitution:
 
 
 class TestScopeTransparentToSSA:
-    """RuntimeScopeStmt is transparent to SSA: a for/if body wrapped in a
-    ``with pl.scope()`` keeps its carry-yield *inside* the scope, and
-    ConvertToSSA / SSAVerify must look through the scope to associate it."""
+    """SSA conversion and verification look through runtime scopes in control-flow bodies."""
 
     @staticmethod
     def _verify_ssa(program):
         ps = passes.IRPropertySet()
         ps.insert(passes.IRProperty.SSAForm)
         passes.run_verifier(ps)(program)  # raises on violation
+
+    def test_branch_yield_keeps_loop_result_live_through_runtime_scope(self):
+        """A yield on the branch body keeps the trailing scope's inner loop result live."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    with pl.scope():
+                        prefix = n + 1
+                        for j in pl.range(n):
+                            last = prefix + j
+                        result = pl.yield_(last)
+                else:
+                    result = pl.yield_(n)
+                return result
+
+        after = passes.convert_to_ssa()(Before)
+        function = after.get_function("main")
+        assert function is not None and isinstance(function.body, ir.SeqStmts)
+        branch, _ = function.body.stmts
+        assert isinstance(branch, ir.IfStmt)
+        (scope,) = branch.then_body.stmts.stmts
+        assert isinstance(scope, ir.RuntimeScopeStmt)
+        assert isinstance(scope.body, ir.SeqStmts)
+        prefix, loop = scope.body.stmts
+        assert isinstance(prefix, ir.AssignStmt)
+        assert isinstance(loop, ir.ForStmt)
+        assert len(loop.iter_args) == 1
+        (loop_result,) = loop.return_vars
+        (branch_value,) = branch.then_body.yield_values
+        assert branch_value.same_as(loop_result)
+        self._verify_ssa(after)
+
+    def test_use_after_if_keeps_arm_loop_results_live_for_phi(self):
+        """Both arms must produce loop results when a later use needs an implicit phi."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    for j in pl.range(n):
+                        last = n + j
+                else:
+                    for k in pl.range(1):
+                        last = n - k
+                return last
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                if n > 0:
+                    for j, (incoming,) in pl.range(n, init_values=(n,)):
+                        updated = n + j
+                        then_result = pl.yield_(updated)
+                    result = pl.yield_(then_result)
+                else:
+                    for k, (incoming,) in pl.range(1, init_values=(n,)):
+                        updated = n - k
+                        else_result = pl.yield_(updated)
+                    result = pl.yield_(else_result)
+                return result
+
+        after = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(after, Expected)
+        self._verify_ssa(after)
 
     def test_loop_carried_yield_inside_scope_converts_and_verifies(self):
         from pypto import backend  # noqa: PLC0415
@@ -2287,15 +2302,15 @@ class Program:
     assert main is not None and isinstance(main.body, ir.SeqStmts)
     seed, loop, consumer = main.body.stmts[-3:]
     assert isinstance(seed, ir.SpmdScopeStmt) and isinstance(consumer, ir.SpmdScopeStmt)
-    assert isinstance(loop, ir.ForStmt) and isinstance(loop.body, ir.SeqStmts)
+    assert isinstance(loop, ir.ForStmt) and isinstance(loop.body, ir.ControlFlowBody)
     (incoming,) = loop.iter_args
     assert incoming.initValue.same_as(seed.attrs["task_id_var"])
-    _, producer, writeback, backedge = loop.body.stmts
+    _, producer, writeback = loop.body.stmts.stmts
     assert isinstance(producer, ir.SpmdScopeStmt) and isinstance(writeback, ir.AssignStmt)
-    assert isinstance(backedge, ir.YieldStmt)
+    (backedge,) = loop.body.yield_values
     assert producer.attrs["manual_dep_edges"][0].same_as(incoming)
     assert writeback.value.same_as(producer.attrs["task_id_var"])
-    assert backedge.value[0].same_as(writeback.var)
+    assert backedge.same_as(writeback.var)
     assert consumer.attrs["manual_dep_edges"][0].same_as(loop.return_vars[0])
 
 
@@ -2314,6 +2329,8 @@ class TestScopeOutlineBoundary:
         def walk(s):
             if s is None:
                 return
+            if isinstance(s, ir.ControlFlowBody):
+                walk(s.stmts)
             if isinstance(s, ir.ForStmt):
                 out.append(s)
             for attr in ("body", "then_body", "else_body"):
@@ -2724,7 +2741,7 @@ class TestRegisterScopes:
                 ir.ConstInt(loop_stop, DataType.INDEX, span),
                 ir.ConstInt(1, DataType.INDEX, span),
                 [],
-                store,
+                ir.ControlFlowBody([store], [], span),
                 [],
                 span,
             )

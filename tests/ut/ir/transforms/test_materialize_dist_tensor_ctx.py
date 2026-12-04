@@ -39,7 +39,7 @@ def _collect_assign_stmts(stmt: ir.Stmt) -> list[ir.AssignStmt]:
             for child in s.stmts:
                 walk(child)
         if isinstance(s, ir.ForStmt):
-            walk(s.body)
+            walk(s.body.stmts)
         if isinstance(s, ir.ScopeStmt):
             walk(s.body)
 
@@ -67,7 +67,7 @@ def _collect_calls(stmt: ir.Stmt, op_name: str) -> list[ir.Call]:
             for child in s.stmts:
                 walk_eval(child)
         if isinstance(s, ir.ForStmt):
-            walk_eval(s.body)
+            walk_eval(s.body.stmts)
         if isinstance(s, ir.ScopeStmt):
             walk_eval(s.body)
 

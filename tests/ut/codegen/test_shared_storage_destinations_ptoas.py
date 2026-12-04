@@ -445,20 +445,25 @@ def test_tile_write_result_keeps_the_actual_input_binding(dynamic_valid):
     stored = ir.Var("stored", output.type, span)
     offsets = ir.MakeTuple([zero, zero], span)
 
-    def branch(name: str) -> ir.SeqStmts:
+    def branch(name: str) -> ir.ControlFlowBody:
         tile = ir.Var(name, column_type, span)
-        return ir.SeqStmts(
-            [
-                ir.AssignStmt(tile, ir.Call(ir.Op("tile.create"), [], column_type, span), span),
-                ir.YieldStmt([tile], span),
-            ],
+        return ir.ControlFlowBody(
+            [ir.AssignStmt(tile, ir.Call(ir.Op("tile.create"), [], column_type, span), span)],
+            [tile],
+            span,
             span,
         )
 
     body = ir.SeqStmts(
         [
             ir.AssignStmt(root, ir.Call(ir.Op("tile.create"), [], root_type, span), span),
-            ir.IfStmt(flag, branch("left"), branch("right"), [merged], span),
+            ir.IfStmt(
+                flag,
+                branch("left"),
+                branch("right"),
+                [merged],
+                span,
+            ),
             ir.AssignStmt(
                 updated,
                 ir.Call(
@@ -508,16 +513,13 @@ def test_branch_move_copies_to_the_actual_phi_even_when_ir_storage_matches():
     output = ir.Var("output", ir.TensorType((32, 1), pl.FP32), span)
     stored = ir.Var("stored", output.type, span)
 
-    def branch(name: str, line: int) -> ir.SeqStmts:
+    def branch(name: str, line: int) -> ir.ControlFlowBody:
         move_span = ir.Span("shared_storage_branch.py", line, 1, line, 20)
         moved = ir.Var(name, column_type, move_span)
-        return ir.SeqStmts(
-            [
-                ir.AssignStmt(
-                    moved, ir.Call(ir.Op("tile.move"), [source], column_type, move_span), move_span
-                ),
-                ir.YieldStmt([moved], span),
-            ],
+        return ir.ControlFlowBody(
+            [ir.AssignStmt(moved, ir.Call(ir.Op("tile.move"), [source], column_type, move_span), move_span)],
+            [moved],
+            span,
             span,
         )
 
@@ -525,7 +527,13 @@ def test_branch_move_copies_to_the_actual_phi_even_when_ir_storage_matches():
         [
             ir.AssignStmt(root, ir.Call(ir.Op("tile.create"), [], root_type, span), span),
             ir.AssignStmt(source, ir.Call(ir.Op("tile.create"), [], column_type, span), span),
-            ir.IfStmt(flag, branch("left", 10), branch("right", 20), [merged], span),
+            ir.IfStmt(
+                flag,
+                branch("left", 10),
+                branch("right", 20),
+                [merged],
+                span,
+            ),
             ir.AssignStmt(
                 stored,
                 ir.Call(

@@ -326,10 +326,10 @@ def test_review_branch_accepts_equivalent_external_tile_alias(tmp_path):
             with ib.if_stmt(condition, SPAN) as branch:
                 branch.return_var("out", src_type, SPAN)
                 then_out = ib.emit_reg_store("then_out", src, value, span=SPAN)
-                ib.emit(ir.YieldStmt([then_out], SPAN))
+                ib.set_yield([then_out], SPAN)
                 branch.else_(SPAN)
                 else_out = ib.emit_reg_store("else_out", alias, value, span=SPAN)
-                ib.emit(ir.YieldStmt([else_out], SPAN))
+                ib.set_yield([else_out], SPAN)
             out = branch.output(0)
             ib.emit_reg("loaded", "reg.load", [out, integer(0)], {"lanes": 64}, SPAN)
     with passes.PassContext([]):
@@ -915,9 +915,9 @@ def test_review_register_control_flow_ssa(kind, mask_carry, tmp_path):
                     value = ib.emit_reg(
                         "next", op, [initial] if mask_carry else [initial, initial], span=SPAN
                     )
-                    ib.emit(ir.YieldStmt([value], SPAN))
+                    ib.set_yield([value], SPAN)
                     branch.else_(SPAN)
-                    ib.emit(ir.YieldStmt([initial], SPAN))
+                    ib.set_yield([initial], SPAN)
                 result = branch.output(0)
             else:
                 with ib.for_loop(
@@ -926,7 +926,7 @@ def test_review_register_control_flow_ssa(kind, mask_carry, tmp_path):
                     carry = loop.iter_arg("carry", initial, span=SPAN)
                     result = loop.return_var("result", span=SPAN)
                     value = ib.emit_reg("next", op, [carry] if mask_carry else [carry, carry], span=SPAN)
-                    ib.emit(ir.YieldStmt([value], SPAN))
+                    ib.set_yield([value], SPAN)
             # Consume the carried mask through select: arbitrary-mask stores
             # additionally require PTOAS to prove the UB pointer's alignment.
             if mask_carry:
@@ -1027,7 +1027,7 @@ def test_review_loop_returned_view_address(tmp_path):
                 carry = loop.iter_arg("carry", view, span=SPAN)
                 result = loop.return_var("result", span=SPAN)
                 updated = ib.emit_reg_store("updated", carry, x, span=SPAN)
-                ib.emit(ir.YieldStmt([updated], SPAN))
+                ib.set_yield([updated], SPAN)
             # The loop result has the slice type, while root fallback has [2,128].
             y = ib.emit_reg("y", "reg.load", [result, integer(0)], {"lanes": 64}, SPAN)
             ib.emit_reg_store("out", view, y, span=SPAN)
@@ -1067,11 +1067,11 @@ def test_review_branch_returned_view_address(tmp_path, addressed, nested_loop):
                         carry = loop.iter_arg("carry", updated, span=SPAN)
                         updated = loop.return_var("loop_result", span=SPAN)
                         stored = ib.emit_reg_store("loop_updated", carry, x, span=SPAN)
-                        ib.emit(ir.YieldStmt([stored], SPAN))
-                ib.emit(ir.YieldStmt([updated], SPAN))
+                        ib.set_yield([stored], SPAN)
+                ib.set_yield([updated], SPAN)
                 branch.else_(SPAN)
                 updated = ib.emit_reg_store("else_updated", view, x, span=SPAN)
-                ib.emit(ir.YieldStmt([updated], SPAN))
+                ib.set_yield([updated], SPAN)
             # Hoisting precedes if-result binding. Resolve the shared external
             # slice, not its differently shaped [2,128] allocation fallback.
             y = ib.emit_reg("y", "reg.load", [branch.output(0), integer(0)], {"lanes": 64}, SPAN)

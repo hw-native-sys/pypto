@@ -82,6 +82,78 @@ def test_compile_receipts_gate_success(library, tmp_path, body, passed, count):
     assert len(result["compilations"]) == count
 
 
+def test_compile_entry_keeps_editable_finder_for_real_library_consumer(tmp_path):
+    """A real library consumer must still import PyPTO from an editable install.
+
+    The fixture-shadowing workaround is only valid when the library itself has
+    a ``pypto`` package. A normal pypto-lib checkout has only ``golden`` and
+    model code, so removing its editable finder would make the compile audit
+    fail before it can produce a receipt.
+    """
+    library = tmp_path / "library"
+    (library / "golden").mkdir(parents=True)
+    (library / "models").mkdir()
+    (library / "golden/__init__.py").write_text("from .runner import run\n")
+    (library / "golden/runner.py").write_text(
+        "from types import SimpleNamespace\n"
+        "def run(fn, specs, compile_only=False, runtime_dir=None):\n"
+        "    assert compile_only and runtime_dir is None\n"
+        "    return SimpleNamespace(passed=True, error=None)\n"
+    )
+    (library / "models/case.py").write_text("from golden import run\nrun('ok', [])\n")
+
+    editable_root = tmp_path / "editable"
+    (editable_root / "pypto/ir").mkdir(parents=True)
+    (editable_root / "pypto/__init__.py").write_text("")
+    (editable_root / "pypto/ir/__init__.py").write_text("from .compile import compile\n")
+    (editable_root / "pypto/ir/compile.py").write_text(
+        "def compile(fn, *, skip_ptoas=True):\n    assert not skip_ptoas\n    return object()\n"
+    )
+
+    receipt = tmp_path / "receipt.json"
+    # compile_entry owns an isolated interpreter: it patches imports, compile
+    # functions and argv for the entry. Run the probe there too, so conftest's
+    # cached PyPTO cannot bypass the finder or retain a patched compile function.
+    probe = """
+import importlib.abc
+import importlib.util
+import runpy
+import sys
+from pathlib import Path
+
+runner, library, editable_root, receipt = map(Path, sys.argv[1:])
+assert 'pypto' not in sys.modules
+
+class EditableFinder(importlib.abc.MetaPathFinder):
+    loaded = False
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'pypto':
+            self.loaded = True
+            return importlib.util.spec_from_file_location(
+                'pypto', editable_root / 'pypto/__init__.py',
+                submodule_search_locations=[str(editable_root / 'pypto')],
+            )
+        return None
+
+EditableFinder.__module__ = '_editable_skbc_test'
+finder = EditableFinder()
+sys.meta_path.insert(0, finder)
+audit = runpy.run_path(str(runner))
+audit['compile_entry'](library, 'models/case.py', 'a2a3', receipt)
+assert finder in sys.meta_path
+assert finder.loaded, 'the audit bypassed the editable finder'
+"""
+    result = audit.subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(_RUNNER), str(library), str(editable_root), str(receipt)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(receipt.read_text()) == [{"passed": True, "error": ""}]
+
+
 @pytest.mark.parametrize(
     ("cases", "passed", "count"),
     [

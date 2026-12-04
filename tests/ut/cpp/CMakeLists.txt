@@ -38,6 +38,7 @@ add_executable(pypto_vf_ir_contract_test
     ${CMAKE_SOURCE_DIR}/src/core/error.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/core.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/expr.cpp
+    ${CMAKE_SOURCE_DIR}/src/ir/control_flow_body.cpp
     ${CMAKE_SOURCE_DIR}/src/ir/type.cpp
 )
 target_include_directories(pypto_vf_ir_contract_test PRIVATE ${CMAKE_SOURCE_DIR}/include)

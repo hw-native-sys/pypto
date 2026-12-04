@@ -116,7 +116,6 @@ class IRPythonPrinter : public IRVisitor {
   // Statement visitors
   void VisitStmt_(const AssignStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
-  void VisitStmt_(const YieldStmtPtr& op) override;
   void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitStmt_(const ForStmtPtr& op) override;
   void VisitStmt_(const WhileStmtPtr& op) override;
@@ -231,7 +230,8 @@ class IRPythonPrinter : public IRVisitor {
   // Assigns unique suffixed names (e.g., "i", "i_1") when two distinct Vars share a name.
   // Called from VisitFunction (with params) and from Print() for bare Stmt roots
   // (no params) so that standalone stmt.as_python() also gets disambiguation.
-  void BuildVarRenameMap(const std::vector<VarPtr>& params, const StmtPtr& body, bool is_function = false);
+  void BuildVarRenameMap(const std::vector<VarPtr>& params, const StmtPtr& body, bool is_function = false,
+                         const std::vector<ExprPtr>& yield_values = {});
   void BuildVarRenameMap(const FunctionPtr& func) {
     BuildVarRenameMap(func->params_, func->body_, /*is_function=*/true);
   }
@@ -367,10 +367,10 @@ class IRPythonPrinter : public IRVisitor {
   void PrintLeadingComments(const StmtPtr& stmt);
 
   // Statement body visitor with SSA-style handling
-  void VisitStmtBody(const StmtPtr& body, const std::vector<VarPtr>& return_vars = {});
-  void PrintSplitAivScope(const SplitAivScopeStmtPtr& op, const std::vector<VarPtr>& return_vars = {});
+  void VisitStmtBody(const StmtPtr& body);
+  void PrintSplitAivScope(const SplitAivScopeStmtPtr& op);
   void PrintYieldAssignmentVars(const std::vector<VarPtr>& return_vars);
-  void PrintYieldWithResults(const YieldStmtPtr& yield, const std::vector<VarPtr>& return_vars);
+  void PrintControlFlowBody(const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars);
 
   // Binary/unary operator helpers (reuse precedence logic)
   void PrintBinaryOp(const BinaryExprPtr& op, const char* op_symbol);

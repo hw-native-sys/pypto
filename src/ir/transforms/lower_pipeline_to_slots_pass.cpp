@@ -116,15 +116,17 @@ class DisqualifyingUseCollector : public IRVisitor {
   std::set<const Var*> phi_carried;
   std::set<const Var*> inherit_consumed;
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    for (const auto& value : op->value_) {
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    for (const auto& value : op->yield_values_) {
       RecordPhiCarry(value);
     }
-    IRVisitor::VisitStmt_(op);
+    for (const auto& value : op->yield_values_) VisitExpr(value);
   }
 
   /// A nested loop's `init_values` reach the phi through `IterArg::initValue_`
-  /// rather than through a `YieldStmt`, but bind the same way: the IterArg is a
+  /// rather than through a yield operand, but bind the same way: the IterArg is a
   /// phi that shares its initializer's MemRef. Without this, a slotted tile used
   /// as an inner loop's init survives into the phi and codegen rejects the region.
   void VisitExpr_(const IterArgPtr& op) override {
@@ -444,11 +446,11 @@ class SlotBindingMutator : public IRMutator {
   /// the replication path keeps that fallback intact for every load in the body.
   std::optional<std::vector<Candidate>> CollectCandidates(const ForStmtPtr& op, int64_t factor) {
     std::vector<Candidate> candidates;
-    auto seq = As<SeqStmts>(op->body_);
+    auto seq = op->body_->stmts_;
     if (!seq) return candidates;
 
     DisqualifyingUseCollector uses;
-    uses.VisitStmt(op->body_);
+    uses.VisitControlFlowBody(op->body_);
 
     for (const auto& stmt : seq->stmts_) {
       auto assign = As<AssignStmt>(stmt);

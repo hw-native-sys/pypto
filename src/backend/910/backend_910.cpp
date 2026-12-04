@@ -15,6 +15,7 @@
 
 #include "pypto/backend/910/backend_910_handler.h"
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
@@ -32,6 +33,10 @@ namespace backend {
 
 Backend910::Backend910() : Backend(Create910SoC()) {
   RegisterExtension(&GetAscend910TargetSpec());
+  RegisterExtension(&GetAscend910CastSpec());
+  static const MatWritebackSupport mat_writeback{/*unboxed_layout=*/false, /*plain_tmov_cast=*/false,
+                                                 /*same_dtype_relu=*/false};
+  RegisterExtension(&mat_writeback);
   RegisterExtension(&GetAscend910L0Spec());
   RegisterExtension(&GetAscend910CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend910SyncResourceCatalog());

@@ -123,24 +123,24 @@ def wait_flag(
 
 
 def get_buf(buf_id: IntLike, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Acquire an A5 hardware buffer token on PIPE_M or PIPE_FIX (mode 0).
+    """Acquire an A5 same-core hardware buffer token in blocking mode 0.
 
-    Pair with :func:`rls_buf` using the same pipe and token. Static IDs are
-    0--31; a dynamic ID must be an INDEX scalar in that range. The author owns
-    the token lifetime and must avoid collision with automatic synchronization.
+    AIC supports M, FIX, MTE1 and MTE2. AIV supports V, MTE2 and MTE3.
+    Pair with :func:`rls_buf` on the same pipe and ID. A static ID or dynamic
+    INDEX must be in [0, 31]. The author owns the token lifetime.
     """
     operand = buf_id.unwrap() if isinstance(buf_id, Scalar) else buf_id
     return _ir_ops.get_buf(operand, pipe=pipe, span=span)
 
 
 def rls_buf(buf_id: IntLike, *, pipe: PipeType, span: Span | None = None) -> Call:
-    """Release a matrix/FIX token after the preceding work on that pipe."""
+    """Release a mode-0 token after the preceding work on its acquiring pipe."""
     operand = buf_id.unwrap() if isinstance(buf_id, Scalar) else buf_id
     return _ir_ops.rls_buf(operand, pipe=pipe, span=span)
 
 
 def set_quant_scalar(scale: Scalar | Expr | float, *, id: int = 0, span: Span | None = None) -> Call:
-    """Set the pipe's FP32 quant scale in the same block before TPUSH."""
+    """Set the FP32 multiplier for a scalar FIXPIPE epilogue in the same block before TPUSH."""
     if isinstance(scale, float):
         scale = ConstFloat(scale, DataType.FP32, _get_span_or_capture(span, frame_offset=1))
     elif isinstance(scale, int):
@@ -149,7 +149,7 @@ def set_quant_scalar(scale: Scalar | Expr | float, *, id: int = 0, span: Span | 
 
 
 def set_quant_vector(controls: Tile | Expr, *, id: int = 0, span: Span | None = None) -> Call:
-    """Set packed INT64/UINT64 Scaling controls for a ``deqf16_vec`` pipe before TPUSH."""
+    """Set packed INT64/UINT64 Scaling controls for a per-column FIXPIPE epilogue before TPUSH."""
     return _ir_ops.set_quant_vector(
         controls.unwrap() if isinstance(controls, Tile) else controls, id=id, span=span
     )
@@ -417,7 +417,7 @@ def cacheinvalid(
     return _ir_ops.cacheinvalid(tensor.unwrap(), shp, off, span=span)
 
 
-def tpush_to_aiv(
+def tpush_to_aiv(  # noqa: PLR0913
     tile: Tile,
     *,
     split: int,
@@ -426,13 +426,19 @@ def tpush_to_aiv(
     dst: Tile | None = None,
     offset: Sequence[IntLike] | None = None,
     aiv_subblockid: int | None = None,
+    src_offset: Sequence[IntLike] | None = None,
+    pre_quant: float | Scalar | Tile | None = None,
+    pre_relu: bool = False,
     st_phase: STPhase = STPhase.Unspecified,
     span: Span | None = None,
 ) -> Call:
     """Push tile data from AIC to AIV.
 
-    Without ``dst``, the existing cross-core FIFO mode is unchanged: the
-    Vector side receives it with [`tpop_from_aic`][pypto.language.system.tpop_from_aic]
+    Without ``dst``, this pushes a FIFO slot. For A5 FIXPIPE conversion, set
+    matching ``acc_push_epilogue`` dictionaries on the AIC and AIV pipe
+    initializers. Supply scalar or per-column controls on the producer with
+    ``pl.set_quant_scalar`` or ``pl.set_quant_vector`` before this push.
+    The Vector side receives the payload with [`tpop_from_aic`][pypto.language.system.tpop_from_aic]
     and releases the slot with [`tfree_to_aic`][pypto.language.system.tfree_to_aic].
     ``split`` and ``id`` must match across all three.
 
@@ -440,31 +446,47 @@ def tpush_to_aiv(
     a compact FP32 Acc row tail with full columns at half its positive even
     valid row count. Each AIV reads half the rows from its physical half-slot.
 
-    With ``dst``, A5 writes directly to a caller-addressed ND Vec mailbox in
-    peer UB. ``split=1`` sends half the FP32 Acc rows to each AIV in FP32.
-    ``offset`` addresses the local destination and preserves the mailbox row
-    pitch. For ``split=0``, FixPipe converts the entire FP32 Acc to a same-shaped
-    BF16 mailbox on the AIV selected by ``aiv_subblockid``. This mode requires
-    a zero offset and a 32-byte-aligned destination row pitch. For a mailbox
-    slice, its base address must also be provably 32-byte aligned.
+    With ``dst``, A5 writes to a caller-addressed peer Vec mailbox. Declare the
+    same shape, dtype, physical layout and UB address on the AIC and AIV.
+    A whole-tile TMOV accepts ND, DN and NZ. A destination-window TINSERT
+    accepts ND or NZ; a source-window TEXTRACT requires ND. A5 converts FP32
+    to FP32, FP16 or BF16 without a scale, and supports INT32 to INT32 on TMOV
+    and TINSERT. Split 1 or 2 partitions equal unconverted rows or columns
+    across both peers in ND or 1024-byte NZ with ReLU disabled. Split 0 selects one lane for conversion
+    and optional scaling. NZ transfers use all physical Acc rows and complete
+    column blocks; INT32 NZ requires 1024-byte panels. ND and DN accept static
+    valid source rectangles.
 
     Direct mode uses caller-managed peer addresses and synchronization. After
     waiting for the write, the consumer calls ``tile.mark_remote_written`` on
-    the received view before register reads. Offsets must be in bounds at runtime.
+    the received view before register reads. Offsets must be in bounds at runtime
+    and fit in uint16. For a dynamic offset, the tile geometry or expression must
+    establish an upper bound of 65,535.
 
     Args:
         tile: Tile to send. In FIFO mode its Cube-side buffer stays live
             until the consumer frees the slot.
         split: pto-isa split code (0=none, 1/2=up-down/left-right, 3/4=the same
-            axes over an odd extent). Direct mode supports 1 for FP32 and
-            0 for single-lane BF16.
+            axes over an odd extent). Direct writeback supports 0, 1 and 2.
         lane_stride: FIFO partition stride for a ragged boundary or existing box partition.
         id: Optional frontend FIFO pipe id. Omit to use PTOAS default id 0.
         dst: Explicit direct peer Vec mailbox; incompatible with id/lane_stride.
         offset: Local destination [row, col] in direct mode, default [0, 0].
+            A single-lane destination window must start on a 32-byte boundary.
         aiv_subblockid: Compile-time Python integer (0 or 1) selecting the
-            destination AIV for a direct BF16 write with split=0.
-        st_phase: Direct FIXPIPE writeback phase. With ``STPhase.Final``, the exact
+            destination AIV for a direct write with split=0.
+        src_offset: Source [row, col] of a single-lane FIXPIPE extraction.
+            The entire mailbox is filled. The column must be a multiple of 16,
+            including for a runtime origin.
+        pre_quant: A Python or FP32 scalar coefficient, a packed INT64/UINT64
+            scalar control word, or a packed [1, N] INT64/UINT64 tile in
+            Mem.Scaling (one word per source column). The mailbox selects
+            the output dtype. INT32 and FP32 support INT8, UINT8, FP16 and BF16.
+            FP32 also supports FP8E4M3FN and, for whole or destination-window
+            transfers, HF8.
+        pre_relu: Apply ReLU before the optional scale and dtype conversion.
+        st_phase: On whole-tile TMOV, ``STPhase.Partial`` checks the same live
+            Final accumulator before its final write. With ``STPhase.Final``, the exact
             Final accumulator is drained to a complete destination at offset
             [0, 0], checking and clearing its hardware unit flag.
         span: Optional source span.
@@ -477,6 +499,11 @@ def tpush_to_aiv(
         dst=dst.unwrap() if dst is not None else None,
         offset=None if offset is None else [x.unwrap() if isinstance(x, Scalar) else x for x in offset],
         aiv_subblockid=aiv_subblockid,
+        src_offset=None
+        if src_offset is None
+        else [x.unwrap() if isinstance(x, Scalar) else x for x in src_offset],
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
+        pre_relu=pre_relu,
         st_phase=st_phase,
         span=span,
     )

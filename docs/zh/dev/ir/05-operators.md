@@ -226,7 +226,7 @@ Acc 箱——于是该规则用 lhs 的 1 行去比 dst 的 16 行，在任何 d
 `pto.tgemv*`。A2/A3 不会走到这条规则：`verifyGemvTileOperandsA2A3` 使用
 `verifyGemvValidShapes`，只比较 *valid* 行。
 
-因此 `EmitStaticValidGemvAccView`（`src/backend/common/pto_ops_elementwise.cpp`）
+因此 `EmitStaticValidGemvAccView`（`src/backend/ascend/pto_ops_elementwise.cpp`）
 仅在 a5 上发出一个零拷贝的 `pto.treshape`，其*结果类型*携带累加器的静态 valid 尺寸——
 与 `pto.tquant.mx` 所用的桥接相同——并让 GEMV 的 `outs()`（以及 `.acc` 的 `ins()`
 累加器）指向该视图。累加器自身的分配与下游的 `pto.tstore` 保持不变，A2/A3 发出的指令
@@ -247,7 +247,7 @@ pto-isa `npu/a5/TExtractCommon.hpp`）要求 `Cols % (512 / sizeof(dtype)) == 0`
 （`ValidateMatmulOperandDataTypes`，`src/ir/op/type_inference.cpp`）接受表中的配对
 **或**两边 dtype 相同的配对——后者保留历史上“lhs 与 rhs 相同”的契约，使那些
 PTOAS 本来就会拒绝的类型仍像以前一样下达到后端；随后矩阵乘代码生成
-（`CheckMatmulOperandArch`，`src/backend/common/pto_ops_elementwise.cpp`）在 PTOAS
+（`CheckMatmulOperandArch`，`src/backend/ascend/pto_ops_elementwise.cpp`）在 PTOAS
 之前拒绝当前目标不具备的表内配对（`a2a3` 上的 FP8 或 HF8 操作数），表外配对保持原样
 交给 PTOAS。
 
@@ -503,18 +503,17 @@ store 会检查未更新分块，而 MAD 并未设置这些分块的 unit flag�
 在使用 unit flag 的路径上，最后一个累加生产者必须与
 `pl.store(..., st_phase=pl.STPhase.Final)`（A5 还支持 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`）配对。final 生产者负责置位，final
 store 负责检查并清位；普通 store 则有意保留默认的
-`pl.STPhase.Unspecified` 行为。PTO-ISA 的 check-only store phase 需要有序的
-多消费者生命周期，因此 PyPTO 不对外提供该阶段。编译器会双向校验所支持的
-final 配对：应绑定 final 生产者的结果，并在同一个直线控制流区域内存储这个
+`pl.STPhase.Unspecified` 行为。可在最终写回之前用对端 TMOV 只检查 flag。
+编译时验证生产与消费两端的配对：绑定 final 生产者的结果，并在同一个直线控制流区域内存储这个
 精确值。缺失或错配的配对会在代码生成前被拒绝，因为它原本会导致设备静默挂死。
-在配对 store 清除 flag 之前，只允许普通 SSA 别名转发 final 结果，其他操作
-均不得消费它。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
+在配对 store 清除 flag 之前，final 结果可经普通 SSA 别名转发，也可被只检查 flag 的对端写回读取。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
 完整配对是受支持的；尚未排空的 final 结果跨分支、循环或 scope 边界则会被拒绝。
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) 保留该契约：中间 K 分块
 使用 `Partial`，只有最后一个分块使用 `Final`。显式阶段不会删除其他自动插入的同步。
 
-A5 上，`pl.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col])` 将完整 FP32 Acc 直接写入手工指定地址的 ND UB，各 AIV 接收一半行。`TINSERT` 保留目标行跨度，由调用者保证本地行列偏移有效。
-Final 生产者要求 `st_phase=pl.STPhase.Final`、完整 [M/2, N] 目标和零偏移；`TMOV` 执行 unit flag 检查与清位。不引入 TPipe 槽位或额外同步。
+A5 的 `pl.tpush_to_aiv(acc, split=..., dst=mailbox)` 直写对端 Vec UB。收发两端声明相同的物理布局、类型、地址和尺寸。整块 TMOV 支持 ND、DN、NZ；用 `offset` 写目标子窗的 TINSERT 支持 ND、NZ；用 `src_offset` 读取源子窗的 TEXTRACT 写入 ND 信箱。split=0 指定单个 AIV，无缩放时 FP32 可写 FP32、FP16、BF16；TMOV 和 TINSERT 也可将 INT32 原样写回，其 NZ 信箱要求 1024 字节分块。标量或逐列控制字选择受支持的 FIXPIPE 转换。split=1 或 2 将原类型源沿行或列平分给两个 ND 或 1024 字节分块的 NZ 信箱，须关闭 ReLU。双 lane 的 TEXTRACT 传输整个源有效区，源起点必须为零。
+
+零目标偏移的整块传输可用 `st_phase=pl.STPhase.Partial` 检查 Final 生产者并保留 unit flag。随后对同一 SSA 值执行 `st_phase=pl.STPhase.Final`，检查并清除 flag。
 AIV 等待对端后，在寄存器作用域读取连续接收视图之前调用 `pl.tile.mark_remote_written(view)`；仅将该视图的有效区间标记为已初始化，不标记整个底层分配，也不生成指令。由作者负责地址一致性与事件握手。
 
 存储检查遵循注册的原地操作与视图关系，包括 Final 更新之前创建的别名，以及
@@ -659,7 +658,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.sync_src` | 设置同步标志 | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.sync_dst` | 等待同步标志 | `set_pipe`, `wait_pipe`, `event_id` |
 | `system.set_flag` / `system.wait_flag` | 显式核内流水线事件 | `src_pipe`、`dst_pipe`、静态 `event_id` 或一个动态 INDEX 操作数；可选 `core_type` |
-| `system.get_buf` / `system.rls_buf` | A5 AIC 硬件 buffer token（mode 0） | 一个 INDEX 操作数，常量或运行时值均在 [0, 31]；`pipe` 为 M 或 FIX |
+| `system.get_buf` / `system.rls_buf` | A5 核内硬件缓冲区令牌（mode 0） | 一个值在 [0, 31] 内的静态或动态 INDEX 操作数。AIC 支持 M、FIX、MTE1、MTE2，AIV 支持 V、MTE2、MTE3。 |
 | `system.task_invalid` | `TaskId::invalid()` 哨兵——TaskId carry 的 "暂无 producer" 种子 | 无 |
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
@@ -675,7 +674,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 `PipelineLoopValid` 验证器会在流水线调度前拒绝 `ForKind::Pipeline` 循环中的
 任一操作。即使关闭可选 IR 验证，调度 pass 也会拒绝这种放置方式；普通循环可以使用显式 flag。
 
-A5 buffer token 操作返回 `UnknownType`，固定在 CUBE lane。EmitC 将 M 映射到 `TMATMUL`、FIX 映射到 `TSTORE_ACC`，这是 PTOAS 0.78 的 `get_buf` / `rls_buf`（含 `_dyn` 形式）唯一支持的原生 operation kind。与显式 flag 同理，buffer token 不能出现在 `pl.pipeline` 中。
+A5 缓冲区令牌操作返回 `UnknownType`。代码生成根据流水选择 PTOAS 端点。M、FIX、MTE1、MTE2、V、MTE3 依次对应 `TMATMUL`、`TSTORE_ACC`、`TMOV_M2L`、`TLOAD`、`TVEC`、`TSTORE_VEC`。常量生成 `pto.get_buf` / `pto.rls_buf`，其余 INDEX 操作数生成 `_dyn` 形式。[手动缓冲区令牌](../../api/system.md#a5-manual-buffer-tokens)
 
 `system.syncall` 有两种 mode，由其 `mode` **IR 属性**选择；Python 接口则用 `pl.SyncAllMode` 成员表达（见下文）。**hard** 形态（属性 `"hard"`，默认）下沉为 FFTS 屏障，等待所选 `core_type` 的**全部**物理核到达；kernel 必须以满占用方式启动（每个物理核一个 block）**且带 `sync_start=True`**（使所有 block 同时驻留——非 sync_start 启动可能分波次派发 block 而使屏障死锁），否则屏障死锁（AICore 错误 507018）。**soft** 形态（属性 `"soft"`）轮询一段共享 GM workspace，因此可在**部分**占用下工作。`gm_workspace` 是共享、清零的 GM `INT32` tensor，至少包含 16 个元素（64 字节）。请将它作为 kernel 参数传入，使所有 block 共享同一缓冲；该缓冲必须独占一条 cache line，并在首次使用前清零。
 
@@ -711,7 +710,7 @@ A5 buffer token 操作返回 `UnknownType`，固定在 CUBE lane。EmitC 将 M �
 | 操作 | 参数 | 描述 | Kwargs |
 | ---- | ---- | ---- | ------ |
 | `tile.tpush_to_aiv` | 1 (tile) | 从 Cube 推送 tile 到 Vector | `split`，可选 `id` |
-| `tile.tpush_to_aiv_direct`（内部） | 3 (Acc, dst, offset) | 直接写入对端 UB。Split 1 向两个 AIV 各发送一半 FP32 行，支持分片偏移。Split 0 见[显式 AIV lane](../../api/system.md#显式-aiv-lane)。 | `split`，`st_phase`，可选 `aiv_subblockid` |
+| `tile.tpush_to_aiv_direct`（内部） | 3–5（Acc、dst、offset，可选 src_offset / scale） | 直接写入对端 UB。Split 1 向两个 AIV 各发送一半 FP32 行，支持分片偏移。Split 0 见[显式 AIV lane](../../api/system.md#显式-aiv-lane)。 | `split`，`st_phase`，可选 `aiv_subblockid`，FIXPIPE `pre_quant`、`pre_relu` |
 | `tile.tpush_to_aic` | 1 (tile) | 从 Vector 推送 tile 到 Cube | `split`，可选 `id` |
 | `tile.tpop_from_aic` | 0 | 从 Cube 管道弹出 tile（→ TileType） | `split`，可选 `id` |
 | `tile.tpop_from_aiv` | 0 | 从 Vector 管道弹出 tile（→ TileType） | `split`，可选 `id` |

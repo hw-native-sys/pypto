@@ -95,7 +95,6 @@ class SimtChecker : public IRVisitor {
         case ObjectKind::IfStmt:
         case ObjectKind::ForStmt:
         case ObjectKind::WhileStmt:
-        case ObjectKind::YieldStmt:
         case ObjectKind::ReturnStmt:
         case ObjectKind::BreakStmt:
         case ObjectKind::ContinueStmt:

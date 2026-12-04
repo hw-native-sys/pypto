@@ -106,7 +106,7 @@ def test_rule_b_checks_nested_common_files_and_exact_factory_exceptions(syntheti
 def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root):
     _write(
         synthetic_root,
-        "src/ir/transforms/memory_reuse/storage.cpp",
+        "src/backend/common/backend.cpp",
         '// case BackendType::Ascend910:\nconst auto* example = R"(handler->GetPtoTargetArch() == "a5")";\n',
     )
     _write(
@@ -120,6 +120,7 @@ def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root)
     source = 'if ("a2a3" == ctx->GetBackendHandler()->GetPtoTargetArch()) use(BackendType :: Ascend910B);\n'
     _write(synthetic_root, "include/pypto/wrapper.hpp", source)
     _write(synthetic_root, "include/pypto/backend/ascend/detail.hpp", source)
+    _write(synthetic_root, "src/backend/ascend/pto_ops_sample.cpp", source)
     _write(synthetic_root, "src/backend/910/target.cpp", source)
     _write(synthetic_root, "src/backend/950/target.cpp", source)
     _write(synthetic_root, "python/bindings/modules/backend.cpp", source)
@@ -127,7 +128,7 @@ def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root)
     stderr = result.stderr
     assert result.returncode == 1
     assert (
-        "storage.cpp: Rule C: expected 1 target comparisons and 0 BackendType references, found 0 and 0"
+        "backend.cpp: Rule C: expected 0 target comparisons and 4 BackendType references, found 0 and 0"
         in stderr
     )
     assert (
@@ -137,6 +138,10 @@ def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root)
     assert (
         "wrapper.hpp: Rule C: expected 0 target comparisons and 0 BackendType references, found 1 and 1"
         in stderr
+    )
+    assert (
+        "pto_ops_sample.cpp: Rule C: expected 0 target comparisons and 0 BackendType "
+        "references, found 1 and 1" in stderr
     )
     assert "detail.hpp" not in stderr
     assert "target.cpp" not in stderr

@@ -49,12 +49,18 @@ ISA 将 INT32 中间结果保存在 scratch 中，不会写回输入。
 
 ### 同步模式选择
 
-自动提取的 A5 混合内核可以在 `aic_initialize_pipe` 和
-`aiv_initialize_pipe` 中同时设置 `ptoas_buffer_id_sync=True`，让整个混合模块
-通过 PTOAS 的 `--enable-bufid_sync` 使用 buffer ID 同步。生成的 PTO 会记录这一
-选择，重编产物时使用相同模式。两个初始化器同时设置
-`ptoas_plan_memory=True` 时，由 PTOAS 通过 `--pto-level=level2` 负责该模块的
-片上内存规划。
+自动提取的 A5 混合内核默认使用事件同步。在 `aic_initialize_pipe` 和
+`aiv_initialize_pipe` 中同时设置 `ptoas_buffer_id_sync=True` 可选择自动
+Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若两个初始化器还同时
+设置 `ptoas_plan_memory=True`，则由 PTOAS 通过 `--pto-level=level2`
+负责片上内存规划。
+
+在 Buffer-ID 同步模式下，只要函数内出现显式 `get_buf` 或 `rls_buf`，该函数
+就对自己的 ID 负责，作者需补全所有必要的流水交接。如果组内所有内核都使用手动
+令牌，则编译时关闭自动同步插入。同组还有内核需要自动分配 ID 时，PTOAS 必须跳过
+手动管理 ID 的函数。PTOAS 0.79 能跳过含静态令牌的函数，却可能在一对动态令牌
+之间插入静态 ID 0；若动态 ID 取 0 就会重复获取同一令牌。PyPTO 在受影响的后端上
+会报告该组合。[手动令牌约定](../../api/system.md#a5-manual-buffer-tokens)
 
 ### 生成顺序
 
@@ -238,6 +244,7 @@ print(pto_code)
 | `tile.assemble(target, source, [row, col])` | （可选）`pto.tmov target -> dst`；支持的 ND Vec 复制 / A5 BF16 NZ Vec-to-Mat 插入 / FIXPIPE 写回使用 `pto.tinsert`，其他情况使用 `pto.subview` + `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col], st_phase=...)` | A5 split-M FIXPIPE 直接写回：`pto.tinsert`，或整窗 final 写回使用带 `stPhase=final` 的 `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=0, dst=bf16_dst, aiv_subblockid=lane)` | A5 FP32 Acc → BF16 Vec 直写：使用 `single_mode_vec0` 或 `single_mode_vec1` 的 `pto.tmov` |
+| `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | A5 单 lane FIXPIPE 将整块写回转换为 `pto.tmov`，将 `src_offset` 源窗口转换为 `pto.textract`，将目标窗口转换为 `pto.tinsert`。 |
 | `tile.mark_remote_written(tile)` | 不产生指令；为寄存器分析标记对端已初始化的 UB 区间 |
 | `tile.set_validshape(tile, vr, vc)` | 发 `pto.set_validshape`；操作数是视图时报错（见下） |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
@@ -309,12 +316,15 @@ scale 还**决定**走哪条下沉路径，而不只是搭个便车——`INT32`
 对方推出——二者连同其出处都逐字钉在各自的发射点上。寄存器编码见
 `codegen::EncodeFixpipePreQuant`，各后端的 dtype 表见 `99-verifier.md`。
 
-PTOAS 0.65 通过为 scale 发出 `uint64_t`、为行列索引发出 `uint16_t`，解决了
-[PTOAS#1570](https://github.com/hw-native-sys/PTOAS/issues/1570) 跟踪的 scaled
-`pto.tinsert` 重载歧义。因此 A2/A3 与 A5 均开放已验证的
-`INT32 Acc → FP16 Mat`（`DEQF16`）形式。其他带 scale 的 Acc-to-Mat dtype 组合
-仍由 `FixpipeEpilogueValid` 拒绝；范围更广的各后端能力表继续独立管辖 Acc-to-GM
-store。
+`tile.assemble` 使用标量缩放系数时，`pto.tinsert` 指令将 Acc 写入 Mat。
+Ascend910 支持 FP32 → INT8 和 INT32 → INT8/UINT8/FP16。Ascend950 还支持
+FP32 → UINT8/FP16/BF16/HF8/FP8E4M3FN 和 INT32 → BF16。缩放系数的寄存器编码与
+`tile.store` 相同。运行时 FP32 标量提供乘数，INT64 或 UINT64 标量直接提供完整控制字，有符号字节输出需设置第 46 位。
+行列偏移指定转换结果在非紧凑、分形大小为 512 字节的 NZ Mat tile 中的写入位置。Acc tile 的行必须全部有效，
+有效宽度和目标列偏移均须按目标类型的 32 字节对齐。对标量和按列 scale，
+通过任一别名更新 Acc 描述符时，都需保持物理行完整、列对齐，并限制在已校验的写入窗口内。
+覆盖单独分配的整块 Mat 时，Acc 必须保持完整宽度。A5 真机支持 FP32 → HF8 和
+FP32 → FP8E4M3FN 的缩放，当前固定版本的 CPU 模拟器缺少这两种 FIXPIPE 模式，返回未缩放的值。
 
 **`tile.set_validshape` 下沉。** PyPTO 将用户侧有效尺寸修改限制在受支持的可变 handle 上。
 任意 slice/reshape 视图仍会被拒绝，包括动态有效尺寸切片；视图身份独立于渲染出的维度进行跟踪。

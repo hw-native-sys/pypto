@@ -588,7 +588,7 @@ def test_while_nested_region_lowered_and_erased():
     out_0 = ir.Var("out_0", _tensor([128, 128]), span)
     cond = ir.ConstInt(0, DataType.BOOL, span)
     region, out_store = _vec_load_region(span, ir.SplitMode.UP_DOWN, data, out_0)
-    while_stmt = ir.WhileStmt(cond, [], ir.SeqStmts([region], span), [], span)
+    while_stmt = ir.WhileStmt(cond, [], ir.ControlFlowBody(ir.SeqStmts([region], span), [], span), [], span)
     program = _explicit_region_program(
         [while_stmt, ir.ReturnStmt([out_store], span)],
         [(data, _IN), (out_0, _OUT)],
@@ -599,7 +599,7 @@ def test_while_nested_region_lowered_and_erased():
     e_out = ir.Var("out_0", _tensor([128, 128]), span)
     e_cond = ir.ConstInt(0, DataType.BOOL, span)
     stmts, e_out_store = _lowered_vec_load_region(span, ir.SplitMode.UP_DOWN, e_data, e_out)
-    e_while = ir.WhileStmt(e_cond, [], ir.SeqStmts(stmts, span), [], span)
+    e_while = ir.WhileStmt(e_cond, [], ir.ControlFlowBody(ir.SeqStmts(stmts, span), [], span), [], span)
     expected = _expected_region_program(
         [e_while, ir.ReturnStmt([e_out_store], span)],
         [(e_data, _IN), (e_out, _OUT)],
@@ -816,7 +816,9 @@ def test_while_inside_region_preserves_vector_op():
     b_while = ir.WhileStmt(
         cond,
         [],
-        ir.SeqStmts([ir.AssignStmt(t, load, span), ir.AssignStmt(out_store, store, span)], span),
+        ir.ControlFlowBody(
+            ir.SeqStmts([ir.AssignStmt(t, load, span), ir.AssignStmt(out_store, store, span)], span), [], span
+        ),
         [],
         span,
     )
@@ -841,7 +843,11 @@ def test_while_inside_region_preserves_vector_op():
     e_while = ir.WhileStmt(
         e_cond,
         [],
-        ir.SeqStmts([ir.AssignStmt(e_t, e_load, span), ir.AssignStmt(e_out_store, e_store, span)], span),
+        ir.ControlFlowBody(
+            ir.SeqStmts([ir.AssignStmt(e_t, e_load, span), ir.AssignStmt(e_out_store, e_store, span)], span),
+            [],
+            span,
+        ),
         [],
         span,
     )
@@ -878,7 +884,13 @@ def test_mixed_explicit_implicit_region_in_while_splices_through():
     inner_while = ir.WhileStmt(
         cond,
         [],
-        ir.SeqStmts([ir.AssignStmt(full_t, full_load, span), ir.AssignStmt(out_store, store, span)], span),
+        ir.ControlFlowBody(
+            ir.SeqStmts(
+                [ir.AssignStmt(full_t, full_load, span), ir.AssignStmt(out_store, store, span)], span
+            ),
+            [],
+            span,
+        ),
         [],
         span,
     )
@@ -960,7 +972,7 @@ def _admission_program(span, body_fn, *, wrap, nest_in_loop=False, mode=ir.Split
                 ir.ConstInt(2, DataType.INDEX, span),
                 ir.ConstInt(1, DataType.INDEX, span),
                 [],
-                ir.SeqStmts(inner, span),
+                ir.ControlFlowBody(ir.SeqStmts(inner, span), [], span),
                 [],
                 span,
             )
@@ -1533,7 +1545,7 @@ def _notify_region_program(span, mode, *, in_region, nest_in_loop=False):
             ir.ConstInt(2, DataType.INDEX, span),
             ir.ConstInt(1, DataType.INDEX, span),
             [],
-            ir.SeqStmts([notify_stmt], span),
+            ir.ControlFlowBody(ir.SeqStmts([notify_stmt], span), [], span),
             [],
             span,
         )
@@ -1877,8 +1889,8 @@ def _tuple_merge_body(span, stmts, aiv_id, qk_h, data, *, element=0):
     stmts.append(
         ir.IfStmt(
             ir.ConstInt(1, DataType.BOOL, span),
-            ir.YieldStmt([pair], span),
-            ir.YieldStmt([other], span),
+            ir.ControlFlowBody([], [pair], span, span),
+            ir.ControlFlowBody([], [other], span, span),
             [merged],
             span,
         )
@@ -1935,8 +1947,7 @@ def test_manual_loop_carry_shapes_splice_through(loop_kind, initial_half, consum
         # A neutral initial value is not used in the body; the unsafe admission
         # occurs at the exit when zero iterations return that initial value.
         body_stmts: list[ir.Stmt] = [ir.AssignStmt(used, add, span)] if initial_half else []
-        body_stmts.append(ir.YieldStmt([backedge], span))
-        loop_body = ir.SeqStmts(body_stmts, span) if initial_half else body_stmts[0]
+        loop_body = ir.ControlFlowBody(body_stmts, [backedge], span)
         if loop_kind == "for":
             loop = ir.ForStmt(
                 ir.Var("i", _IDX, span),
@@ -2246,7 +2257,7 @@ def test_explicit_region_guards_an_unassigned_store_of_an_empty_lane():
         unguarded = 0
 
         def visit_if_stmt(self, op):
-            then_body = op.then_body
+            then_body = op.then_body.stmts.stmts[0] if len(op.then_body.stmts.stmts) == 1 else None
             if isinstance(then_body, ir.EvalStmt) and isinstance(then_body.expr, ir.Call):
                 if then_body.expr.op.name == ir.get_op("tile.store").name:
                     self.guarded += 1

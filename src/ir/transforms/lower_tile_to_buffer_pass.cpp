@@ -647,18 +647,18 @@ class LocalAccumulatorIndex : public IRVisitor {
 
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
   void VisitStmt_(const ForStmtPtr& loop) override {
-    regions_.insert(loop->body_.get());
+    regions_.insert(loop->body_->stmts_.get());
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
     IRVisitor::VisitStmt_(loop);
   }
   void VisitStmt_(const WhileStmtPtr& loop) override {
-    regions_.insert(loop->body_.get());
+    regions_.insert(loop->body_->stmts_.get());
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
     IRVisitor::VisitStmt_(loop);
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
-    regions_.insert(branch->then_body_.get());
-    if (branch->else_body_) regions_.insert(branch->else_body_->get());
+    regions_.insert(branch->then_body_->stmts_.get());
+    if (branch->HasElse()) regions_.insert(branch->else_body_->stmts_.get());
     IRVisitor::VisitStmt_(branch);
   }
 
@@ -786,8 +786,8 @@ class TileToBufferMutator : public IRMutator {
     YieldContext then_context(branch->return_vars_);
     auto then_body = LowerRegion(branch->then_body_, then_context);
     YieldContext else_context(branch->return_vars_);
-    std::optional<StmtPtr> else_body;
-    if (branch->else_body_) else_body = LowerRegion(*branch->else_body_, else_context);
+    auto else_body = branch->else_body_;
+    if (branch->HasElse()) else_body = LowerRegion(branch->else_body_, else_context);
     std::vector<VarPtr> results;
     for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
       const auto& result = branch->return_vars_[i];
@@ -806,14 +806,15 @@ class TileToBufferMutator : public IRMutator {
                                     branch->leading_comments_);
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& yield) override {
-    if (!yield_context_) return IRMutator::VisitStmt_(yield);
-    INTERNAL_CHECK_SPAN(yield->value_.size() == yield_context_->results.size(), yield->span_)
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& yield) override {
+    if (!yield_context_) return IRMutator::VisitControlFlowBody(yield);
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(yield->stmts_), yield->stmts_);
+    INTERNAL_CHECK_SPAN(yield->yield_values_.size() == yield_context_->results.size(), yield->span_)
         << "Internal error: device region yield/result arity mismatch";
     std::vector<ExprPtr> values;
-    for (size_t i = 0; i < yield->value_.size(); ++i) {
+    for (size_t i = 0; i < yield->yield_values_.size(); ++i) {
       const auto& result = yield_context_->results[i];
-      const auto& value = yield->value_[i];
+      const auto& value = yield->yield_values_[i];
       if (As<TileType>(result->GetType())) {
         INTERNAL_CHECK_SPAN(Handle(value) == Handle(result), yield->span_)
             << "Internal error: Tile storage legalization left an implicit region transfer";
@@ -823,7 +824,7 @@ class TileToBufferMutator : public IRMutator {
         values.push_back(VisitExpr(value));
       }
     }
-    return std::make_shared<YieldStmt>(values, yield->span_, yield->leading_comments_);
+    return std::make_shared<ControlFlowBody>(stmts, std::move(values), yield->span_, yield->yield_span_);
   }
 
   StmtPtr VisitStmt_(const ForStmtPtr& loop) override { return LowerLoop(loop); }
@@ -837,10 +838,10 @@ class TileToBufferMutator : public IRMutator {
     std::vector<ExprPtr> tensor_values;
   };
 
-  StmtPtr LowerRegion(const StmtPtr& body, YieldContext& context) {
+  ControlFlowBodyPtr LowerRegion(const ControlFlowBodyPtr& body, YieldContext& context) {
     auto* outer = yield_context_;
     yield_context_ = &context;
-    auto lowered = VisitStmt(body);
+    auto lowered = VisitControlFlowBody(body);
     yield_context_ = outer;
     return lowered;
   }
@@ -1012,7 +1013,11 @@ class TileToBufferMutator : public IRMutator {
         body = std::make_shared<SeqStmts>(use_definitions_, call->span_);
       }
       if (condition) {
-        body = std::make_shared<IfStmt>(condition, body, std::nullopt, std::vector<VarPtr>{}, call->span_);
+        body = std::make_shared<IfStmt>(condition,
+                                        std::make_shared<ControlFlowBody>(
+                                            std::vector<StmtPtr>{body}, std::vector<ExprPtr>{}, call->span_),
+                                        std::make_shared<ControlFlowBody>(call->span_), std::vector<VarPtr>{},
+                                        call->span_);
       }
     }
     // Matching-valid elementwise recipes permit in-place input/output handles.
@@ -1090,8 +1095,10 @@ class TileToBufferMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(call->op_, call->span_) << "Internal error: device call has no operator";
     // Pipeline membership only constrains storage planning, whose result is
     // already fixed in the MemRefs (AllocateMemoryAddr strips it; PTOAS keeps
-    // it). Every other attribute still needs an explicit conversion contract.
-    CHECK_SPAN(StripAttr(call->attrs_, kPipelineMembershipAttr).empty(), call->span_)
+    // it). Pipeline origins only support diagnostics. Every other attribute
+    // still needs an explicit conversion contract.
+    CHECK_SPAN(StripAttr(StripAttr(call->attrs_, kPipelineMembershipAttr), kPipelineOriginsAttr).empty(),
+               call->span_)
         << "LowerTileToBuffer: device-call attributes require an explicit conversion contract";
     if (const auto* indexed = backend::FindLogicalBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(result && backend::SupportsLogicalBufferIndexed(*indexed, call), call->span_)
@@ -1266,9 +1273,10 @@ class TileToBufferMutator : public IRMutator {
                        call->span_);
     }
     if (IsOp(call, "tile.assemble")) {
-      INTERNAL_CHECK_SPAN(result && call->args_.size() == 3, call->span_)
+      INTERNAL_CHECK_SPAN(result && (call->args_.size() == 3 || call->args_.size() == 4), call->span_)
           << "Internal error: tile.assemble requires a target, a source, offsets and a result";
-      CHECK_SPAN(!GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
+      CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call) &&
+                     !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
                      !GetKwargOr<bool>(call->kwargs_, "pre_relu", false),
                  call->span_)
           << "LowerTileToBuffer: fix-pipe pre_quant/pre_relu assembles require a Buffer transfer recipe";
@@ -1497,12 +1505,17 @@ class TileToBufferMutator : public IRMutator {
         return Operation(*literal ? "buffer.matmul" : "buffer.matmul_acc", operands, call->span_,
                          matrix_kwargs);
       }
-      return std::make_shared<IfStmt>(
-          VisitExpr(init), Operation("buffer.matmul", operands, call->span_, matrix_kwargs),
-          std::optional<StmtPtr>(Operation("buffer.matmul_acc", operands, call->span_, matrix_kwargs)),
-          std::vector<VarPtr>{}, call->span_);
+      auto branch = [&](const std::string& op_name) {
+        return std::make_shared<ControlFlowBody>(
+            std::vector<StmtPtr>{Operation(op_name, operands, call->span_, matrix_kwargs)},
+            std::vector<ExprPtr>{}, call->span_);
+      };
+      return std::make_shared<IfStmt>(VisitExpr(init), branch("buffer.matmul"), branch("buffer.matmul_acc"),
+                                      std::vector<VarPtr>{}, call->span_);
     }
     if (IsOp(call, "tile.move")) {
+      CHECK_SPAN(!call->HasKwarg("pre_quant") && !GetFixpipeScalarOperand(call), call->span_)
+          << "LowerTileToBuffer: scalar FIXPIPE moves require a Buffer transfer recipe";
       INTERNAL_CHECK_SPAN(result && !call->args_.empty(), call->span_)
           << "Internal error: tile.move requires a source and a result";
       auto source = Handle(call->args_[0]);

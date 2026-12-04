@@ -38,7 +38,7 @@ def _iter_stmts(stmt: ir.Stmt):
         for s in stmt.stmts:
             yield from _iter_stmts(s)
     elif isinstance(stmt, ir.ForStmt):
-        yield from _iter_stmts(stmt.body)
+        yield from _iter_stmts(stmt.body.stmts)
 
 
 def _find_async_call(program: ir.Program, op_name: str) -> ir.Call:

@@ -346,14 +346,14 @@ std::vector<VarPtr> RepairReturnVars(const std::vector<VarPtr>& return_vars,
 /// Substitute already swaps in its halved replacement, and when it is not there
 /// is no halved version to substitute, so a diagnostic naming the carry is the
 /// only correct answer.
-void ValidateCarryBackedge(const StmtPtr& new_body, const std::vector<IterArgPtr>& new_iter_args,
+void ValidateCarryBackedge(const ControlFlowBodyPtr& new_body, const std::vector<IterArgPtr>& new_iter_args,
                            const std::unordered_map<const Var*, TileInfo>& tile_vars,
                            const std::unordered_map<const Var*, VarPtr>& var_replacements, const Span& span,
                            const ExprPtr& lane_stride = nullptr,
                            const std::vector<IterArgPtr>& lane_args = {});
 
-std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars, StmtPtr& new_then_body,
-                                       std::optional<StmtPtr>& new_else_body,
+std::vector<VarPtr> RepairIfReturnVars(const std::vector<VarPtr>& return_vars,
+                                       ControlFlowBodyPtr& new_then_body, ControlFlowBodyPtr& new_else_body,
                                        std::unordered_map<const Var*, TileInfo>& tile_vars,
                                        std::unordered_map<const Var*, VarPtr>& var_replacements,
                                        const ExprPtr& lane_stride, const ExprPtr& subblock_idx,

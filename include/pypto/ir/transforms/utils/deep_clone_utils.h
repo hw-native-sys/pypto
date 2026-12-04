@@ -30,6 +30,13 @@ struct DeepCloneResult {
   std::unordered_map<const Var*, VarPtr> var_map;
 };
 
+struct DeepCloneBodyResult {
+  ControlFlowBodyPtr cloned_body;
+  /// Mapping from original Var pointers to their fresh definition-site clones.
+  /// Does not include pre-seeded substitutions that map to non-Var expressions (e.g. ConstInt).
+  std::unordered_map<const Var*, VarPtr> var_map;
+};
+
 /// Deep-clone a statement subtree, creating fresh Var/IterArg/MemRef objects
 /// at every definition site (DefField). All references to those variables within
 /// the subtree are consistently remapped to the fresh copies. External captures
@@ -51,6 +58,11 @@ struct DeepCloneResult {
 DeepCloneResult DeepClone(const StmtPtr& body, const std::unordered_map<const Var*, ExprPtr>& var_map = {},
                           bool clone_def_vars = true,
                           const std::function<std::string(const std::string&)>& fresh_name = {});
+
+DeepCloneBodyResult DeepClone(const ControlFlowBodyPtr& body,
+                              const std::unordered_map<const Var*, ExprPtr>& var_map = {},
+                              bool clone_def_vars = true,
+                              const std::function<std::string(const std::string&)>& fresh_name = {});
 
 }  // namespace ir
 }  // namespace pypto

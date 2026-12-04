@@ -847,7 +847,7 @@ def _count_op_calls(stmt, op_name: str) -> int:
             visit_stmt(s.body)
         elif isinstance(s, ir.IfStmt):
             visit_stmt(s.then_body)
-            if s.else_body is not None:
+            if s.has_else():
                 visit_stmt(s.else_body)
 
     visit_stmt(stmt)
@@ -878,7 +878,7 @@ def _find_assign_tile_shape(stmt, var_name_prefix: str) -> list[int] | None:
             visit_stmt(s.body)
         elif isinstance(s, ir.IfStmt):
             visit_stmt(s.then_body)
-            if s.else_body is not None:
+            if s.has_else():
                 visit_stmt(s.else_body)
 
     visit_stmt(stmt)
@@ -1140,8 +1140,8 @@ class Program:
     assert function is not None
     assert isinstance(function.body, ir.SeqStmts)
     branch = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.IfStmt))
-    assert isinstance(branch.else_body, ir.SeqStmts)
-    replay = branch.else_body
+    assert branch.has_else()
+    replay = branch.else_body.stmts
     calls = [
         stmt.value
         for stmt in replay.stmts
@@ -1387,9 +1387,10 @@ class Before:
             loops.append(op)
             super().visit_for_stmt(op)
 
-        def visit_yield_stmt(self, op):
-            yields.append(op)
-            super().visit_yield_stmt(op)
+        def visit_control_flow_body(self, body: ir.ControlFlowBody):
+            super().visit_control_flow_body(body)
+            if body.yield_values:
+                yields.append(body.yield_values)
 
         def visit_if_stmt(self, op):
             branches.append(op)
@@ -1409,12 +1410,12 @@ class Before:
     lane = loops[0].iter_args[-1]
     exit_lane = loops[0].return_vars[-1]
     assert isinstance(lane.type, ir.ScalarType) and lane.type.dtype == pl.INDEX
-    backedge_lane = yields[-1].value[-1]
+    backedge_lane = yields[-1][-1]
     if pop_site == "conditional_backedge":
         assert len(branches) == 1 and len(yields) == 3
         ir.assert_structural_equal(lane.initValue, physical[0])
-        ir.assert_structural_equal(yields[0].value[-1], lane)
-        _assert_extent_after_substitution(yields[1].value[-1], {}, 0)
+        ir.assert_structural_equal(yields[0][-1], lane)
+        _assert_extent_after_substitution(yields[1][-1], {}, 0)
         ir.assert_structural_equal(backedge_lane, branches[0].return_vars[-1])
     elif pop_site == "backedge":
         assert len(yields) == 1

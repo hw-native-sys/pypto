@@ -195,8 +195,8 @@ class IterArgReuseOptimizer {
     }
 
    private:
-    void AnalyzeLoop(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body) {
-      auto loop_body_stmts = FlattenToStmts(body);
+    void AnalyzeLoop(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body) {
+      const auto& loop_body_stmts = body->stmts_->stmts_;
 
       // Collect tensor.create vars and InCore call assignments
       std::unordered_set<const Var*> tensor_create_vars;
@@ -217,10 +217,6 @@ class IterArgReuseOptimizer {
           }
         }
       }
-
-      // Find yield statement
-      auto yield = transform_utils::FindYieldStmt(body);
-      if (!yield) return;
 
       // Build tuple extract map: call_result_var -> {tuple_index -> dest_var}
       std::unordered_map<const Var*, std::unordered_map<size_t, const Var*>> tuple_extracts;
@@ -257,8 +253,8 @@ class IterArgReuseOptimizer {
           size_t yield_index = SIZE_MAX;
 
           if (out_param_mappings.size() == 1 && incore_func->return_types_.size() == 1) {
-            for (size_t yi = 0; yi < yield->value_.size(); ++yi) {
-              auto yv = As<Var>(yield->value_[yi]);
+            for (size_t yi = 0; yi < body->yield_values_.size(); ++yi) {
+              auto yv = As<Var>(body->yield_values_[yi]);
               if (yv && yv.get() == call_assign->var_.get()) {
                 yield_index = yi;
                 break;
@@ -269,8 +265,8 @@ class IterArgReuseOptimizer {
             if (extract_it != tuple_extracts.end()) {
               auto ret_it = extract_it->second.find(opm.return_index);
               if (ret_it != extract_it->second.end()) {
-                for (size_t yi = 0; yi < yield->value_.size(); ++yi) {
-                  auto yv = As<Var>(yield->value_[yi]);
+                for (size_t yi = 0; yi < body->yield_values_.size(); ++yi) {
+                  auto yv = As<Var>(body->yield_values_[yi]);
                   if (yv && yv.get() == ret_it->second) {
                     yield_index = yi;
                     break;
@@ -497,7 +493,7 @@ class IterArgReuseOptimizer {
       for (const auto& ia : op->iter_args_) {
         if (ia->initValue_) VisitExpr(ia->initValue_);
       }
-      VisitStmt(op->body_);
+      VisitControlFlowBody(op->body_);
     }
 
     void VisitStmt_(const WhileStmtPtr& op) override {
@@ -505,7 +501,7 @@ class IterArgReuseOptimizer {
       for (const auto& ia : op->iter_args_) {
         if (ia->initValue_) VisitExpr(ia->initValue_);
       }
-      VisitStmt(op->body_);
+      VisitControlFlowBody(op->body_);
     }
   };
 
@@ -1076,7 +1072,8 @@ class AssembleParentStridesOptimizer {
 /// then there is no epilogue left to reject.
 [[nodiscard]] inline bool HasFixpipeEpilogue(const CallPtr& call) {
   if (!call) return false;
-  return GetFixpipeScaleOperand(call) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
+  return GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+         GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
          call->GetKwarg<bool>("pre_relu", false);
 }
 
@@ -1172,9 +1169,9 @@ class AssembleLoopRewriter {
       }
       const auto& store_info = *fret_it->second;
 
-      auto loop_body_stmts = FlattenToStmts(op->body_);
-      auto yield = transform_utils::FindYieldStmt(op->body_);
-      if (!yield || yield->value_.size() != 1) {
+      auto loop_body_stmts = op->body_->stmts_->stmts_;
+      auto yield = op->body_;
+      if (!yield || yield->yield_values_.size() != 1) {
         return IRMutator::VisitStmt_(op);
       }
 
@@ -1225,16 +1222,13 @@ class AssembleLoopRewriter {
           store_assign->var_ = store_result_var;
           store_assign->value_ = store_call;
           new_loop_stmts.push_back(std::move(store_assign));
-        } else if (auto y = As<YieldStmt>(body_stmt)) {
-          auto new_yield = MutableCopy(y);
-          new_yield->value_ = std::vector<ExprPtr>{store_result_var};
-          new_loop_stmts.push_back(std::move(new_yield));
         } else {
           new_loop_stmts.push_back(body_stmt);
         }
       }
 
-      auto new_loop_body = SeqStmts::Flatten(std::move(new_loop_stmts), op->body_->span_);
+      auto new_loop_body =
+          op->body_->WithStmts(std::move(new_loop_stmts))->WithYieldValues({store_result_var});
       auto new_return_var = return_var_remap_.at(store_info.store_var);
 
       auto result = MutableCopy(op);
@@ -1380,9 +1374,9 @@ class AssembleLoopRewriter {
         if (fret_it == for_return_to_store_.end()) return;
         const auto& store_info = *fret_it->second;
 
-        auto loop_body_stmts = FlattenToStmts(op->body_);
-        auto yield = transform_utils::FindYieldStmt(op->body_);
-        if (!yield || yield->value_.size() != 1) return;
+        auto loop_body_stmts = op->body_->stmts_->stmts_;
+        auto yield = op->body_;
+        if (!yield || yield->yield_values_.size() != 1) return;
 
         const IterArg* iter_arg = op->iter_args_[0].get();
 
@@ -1405,13 +1399,13 @@ class AssembleLoopRewriter {
         }
         if (!assemble_assign) return;
 
-        auto yield_var = As<Var>(yield->value_[0]);
+        auto yield_var = As<Var>(yield->yield_values_[0]);
         if (!yield_var || yield_var.get() != assemble_assign->var_.get()) return;
 
         bool iter_arg_used_elsewhere = false;
         for (const auto& body_stmt : loop_body_stmts) {
           if (body_stmt.get() == assemble_assign.get()) continue;
-          if (As<YieldStmt>(body_stmt)) continue;
+
           if (StmtUsesVar(body_stmt, iter_arg)) {
             iter_arg_used_elsewhere = true;
             break;
@@ -1583,7 +1577,16 @@ class SliceInputStridesOptimizer {
       // Seed them so non-SSA parameter writes remain visible at branch joins.
       for (const auto& param : func->params_) BindStorage(param.get(), TypeStorage(param->GetType()));
       if (auto bindings = caller_bindings_.find(func->name_); bindings != caller_bindings_.end()) {
-        for (const auto& [index, value] : bindings->second) BindStorage(func->params_[index].get(), value);
+        for (const auto& [index, value] : bindings->second) {
+          const auto& param = func->params_[index];
+          auto local = value;
+          if (func->func_type_ == FunctionType::Graph && local.packed_nd) {
+            // Keep the constraint on the actual pitches, but spell a packed
+            // parameter's strides in the scope where its views are inferred.
+            local.strides = TypeStorage(param->GetType()).strides;
+          }
+          BindStorage(param.get(), std::move(local));
+        }
       }
       auto previous = current_function_;
       current_function_ = func->name_;
@@ -1610,7 +1613,10 @@ class SliceInputStridesOptimizer {
         for (const auto dependent : dependents[index]) {
           auto& child = constraints_[dependent];
           const bool sliced = child.sliced || constraints_[index].sliced;
-          const bool conflict = pitch_conflict[dependent] || pitch_conflict[index];
+          // A reshape computes new strides from its result shape. Only
+          // packedness and slice provenance cross its input edge.
+          const bool conflict =
+              pitch_conflict[dependent] || (!child.requires_packed_nd && pitch_conflict[index]);
           const bool packed_nd = child.packed_nd && constraints_[index].packed_nd &&
                                  !(child.uses_inherited_pitch && pitch_conflict[index]);
           if (sliced == child.sliced && packed_nd == child.packed_nd &&
@@ -1636,7 +1642,7 @@ class SliceInputStridesOptimizer {
       // inside the loop. Indexed edges permit cycles without a fixed-point walk.
       // Extern operands can keep different pitches after a join, but a
       // zero-copy reshape still needs packed input on every incoming path.
-      ValidateConstraints(descriptor_roots_, false);
+      ValidateConstraints(std::move(descriptor_roots_), false);
       ValidateConstraints(std::move(constraint_roots_), true);
 
       for (const auto& [name, params] : aiv_bindings_) {
@@ -1766,7 +1772,7 @@ class SliceInputStridesOptimizer {
     void VisitStmt_(const IfStmtPtr& op) override {
       VisitExpr(op->condition_);
       auto then_result = AnalyzeBranch(op->then_body_);
-      auto else_result = op->else_body_ ? AnalyzeBranch(*op->else_body_) : BranchResult{};
+      auto else_result = AnalyzeBranch(op->else_body_);
       // Both arms start from the incoming bindings. Join only written keys;
       // unrelated storage entries are neither copied nor scanned.
       for (const auto& [key, value] : then_result.bindings) {
@@ -1881,14 +1887,16 @@ class SliceInputStridesOptimizer {
         if (visited[index]) continue;
         visited[index] = true;
         const auto& constraint = constraints_[index];
-        if (!require_consensus && constraint.requires_packed_nd) {
-          constraint_roots_.push_back(index);
+        if (constraint.requires_packed_nd) {
+          CHECK_SPAN(constraint.packed_nd, *constraint.span)
+              << "tensor.reshape requires packed ND storage on every reaching path, as does shaped ND "
+                 "tensor.view";
           continue;
         }
         if (require_consensus) {
           CHECK_SPAN(constraint.consistent, *constraint.span)
               << "AIV tensor argument requires consistent physical strides across loop carries and branches, "
-                 "and graph calls; tensor.reshape requires packed ND storage, as does shaped ND tensor.view; "
+                 "and graph calls; "
                  "pass the full parent tensor and use parent-relative indices instead";
         }
         pending.insert(pending.end(), constraint.parents.begin(), constraint.parents.end());
@@ -1911,9 +1919,9 @@ class SliceInputStridesOptimizer {
       storage_[expr] = std::move(value);
     }
 
-    BranchResult AnalyzeBranch(const StmtPtr& body) {
+    BranchResult AnalyzeBranch(const ControlFlowBodyPtr& body) {
       branch_undo_.emplace_back();
-      VisitStmt(body);
+      VisitControlFlowBody(body);
       BranchResult result{YieldValues(body), {}};
       auto undo = std::move(branch_undo_.back());
       branch_undo_.pop_back();
@@ -2024,11 +2032,9 @@ class SliceInputStridesOptimizer {
       return value;
     }
 
-    ValueGroups YieldValues(const StmtPtr& body) {
+    ValueGroups YieldValues(const ControlFlowBodyPtr& body) {
       ValueGroups values;
-      if (auto yield = transform_utils::GetLastYieldStmt(body)) {
-        for (const auto& value : yield->value_) values.push_back(ResolveStorage(value));
-      }
+      for (const auto& value : body->yield_values_) values.push_back(ResolveStorage(value));
       return values;
     }
 
@@ -2042,7 +2048,8 @@ class SliceInputStridesOptimizer {
       return initial;
     }
 
-    void FinishLoop(ValueGroups& initial, const StmtPtr& body, const std::vector<VarPtr>& return_vars) {
+    void FinishLoop(ValueGroups& initial, const ControlFlowBodyPtr& body,
+                    const std::vector<VarPtr>& return_vars) {
       auto yielded = YieldValues(body);
       for (size_t i = 0; i < initial.size(); ++i) {
         const auto other = i < yielded.size() ? yielded[i] : Storage{};
@@ -2208,15 +2215,18 @@ class SliceInputStridesOptimizer {
                   IsOp(call, "tensor.reshape") ||
                   (IsOp(call, "tensor.view") && call->args_.size() >= 2 && info.layout == TensorLayout::ND &&
                    (!tensor->tensor_view_ || tensor->tensor_view_->layout == TensorLayout::ND));
-              if (requires_packed_nd &&
-                  (source.layout != TensorLayout::ND ||
-                   !AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                            tensor->shape_, TensorLayout::ND)))) {
+              if (requires_packed_nd) {
+                // The original result type already describes the new shape.
+                // Its AIV consumers depend on contiguity of the source on
+                // every path, even if those paths have different row pitches.
+                source.packed_nd &=
+                    source.layout == TensorLayout::ND &&
+                    AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                            tensor->shape_, TensorLayout::ND));
                 info.sliced = source.sliced;
-                info.consistent = false;
-                info.packed_nd = false;
-                info.constraint = source.constraint;
-                constraints_[AddConstraint(info, call->span_)].requires_packed_nd = true;
+                info.packed_nd &= source.packed_nd;
+                info.constraint = AddConstraint(source, call->span_);
+                constraints_[*info.constraint].requires_packed_nd = true;
                 return info;
               }
               auto args = call->args_;
@@ -2229,13 +2239,7 @@ class SliceInputStridesOptimizer {
               info.packed_nd &= source.packed_nd;
               info.consistent = source.consistent;
               info.constraint = source.constraint;
-              if (requires_packed_nd && info.constraint) {
-                auto& constraint = constraints_[AddConstraint(info, call->span_)];
-                constraint.requires_packed_nd = true;
-                constraint.uses_inherited_pitch = info.packed_nd;
-              } else {
-                RecordInheritedPitch(info, call->span_);
-              }
+              RecordInheritedPitch(info, call->span_);
               return info;
             }
           }
@@ -2276,6 +2280,36 @@ class SliceInputStridesOptimizer {
         for (size_t i = 0; i < params.size() - ctx; ++i) {
           auto value = ArgumentStorage(callee, args, supplied, i, submit);
           if (!value) continue;
+          if (callee->func_type_ == FunctionType::Graph && value->packed_nd) {
+            const auto formal = AsTensorTypeLike(params[i]->GetType());
+            const auto actual = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
+            const auto declared = TypeStorage(params[i]->GetType());
+            auto shapes_compatible = [&]() {
+              if (!formal || !actual || formal->shape_.size() != actual->shape_.size()) return false;
+              std::unordered_map<const Var*, ExprPtr> bindings;
+              for (size_t d = 0; d < formal->shape_.size(); ++d) {
+                const auto& fdim = formal->shape_[d];
+                const auto& adim = actual->shape_[d];
+                if (auto fvar = AsVarLike(fdim)) {
+                  auto [it, inserted] = bindings.emplace(fvar.get(), adim);
+                  if (!inserted && !AreExprsEqual(it->second, adim)) return false;
+                } else if (!AreExprsEqual(fdim, adim)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            // Only rebind a pitch for matching shapes (including binding a
+            // symbolic formal dim to a concrete or caller-local actual dim).
+            // A packed allocation of a mismatched static width cannot
+            // establish the formal's pitch, including at a later call site.
+            value->packed_nd =
+                formal && actual && declared.packed_nd &&
+                (AreExprVectorsEqual(value->strides, declared.strides) ||
+                 (AreExprVectorsEqual(value->strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                          actual->shape_, TensorLayout::ND)) &&
+                  shapes_compatible()));
+          }
           auto [binding, inserted] = bindings.emplace(i, *value);
           if (inserted) {
             binding->second = SeedStorage(*value, span);
@@ -2376,25 +2410,20 @@ class SliceInputStridesOptimizer {
 
     StmtPtr VisitStmt_(const IfStmtPtr& op) override {
       auto rewritten = As<IfStmt>(IRMutator::VisitStmt_(op));
-      if (!op->else_body_ || !rewritten->else_body_ || op->return_vars_.empty()) return rewritten;
-      auto old_then = transform_utils::GetLastYieldStmt(op->then_body_);
-      auto old_else = transform_utils::GetLastYieldStmt(*op->else_body_);
-      auto new_then = transform_utils::GetLastYieldStmt(rewritten->then_body_);
-      auto new_else = transform_utils::GetLastYieldStmt(*rewritten->else_body_);
-      if (!old_then || !old_else || !new_then || !new_else) return rewritten;
+      if (op->return_vars_.empty()) return rewritten;
+      auto old_then = op->then_body_;
+      auto old_else = op->else_body_;
+      auto new_then = rewritten->then_body_;
+      auto new_else = rewritten->else_body_;
       auto result = MutableCopy(rewritten);
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-        if (i >= old_then->value_.size() || i >= old_else->value_.size() || i >= new_then->value_.size() ||
-            i >= new_else->value_.size()) {
-          break;
-        }
         const auto& old_type = op->return_vars_[i]->GetType();
-        if (!structural_equal(old_type, old_then->value_[i]->GetType()) ||
-            !structural_equal(old_type, old_else->value_[i]->GetType())) {
+        if (!structural_equal(old_type, old_then->yield_values_[i]->GetType()) ||
+            !structural_equal(old_type, old_else->yield_values_[i]->GetType())) {
           continue;
         }
-        const auto& new_type = new_then->value_[i]->GetType();
-        CHECK_SPAN(StorageTypesMatch(new_type, new_else->value_[i]->GetType()), op->span_)
+        const auto& new_type = new_then->yield_values_[i]->GetType();
+        CHECK_SPAN(StorageTypesMatch(new_type, new_else->yield_values_[i]->GetType()), op->span_)
             << "AIV branch yields disagree after physical stride refinement";
         result->return_vars_[i] = RefineResult(op->return_vars_[i], result->return_vars_[i], new_type);
       }
@@ -2477,17 +2506,15 @@ class SliceInputStridesOptimizer {
     StmtPtr RefineLoopResults(const std::shared_ptr<const Loop>& original,
                               const std::shared_ptr<const Loop>& rewritten) {
       // The base visitor rewrites the body once using the refined IterArgs.
-      // Only inspect its trailing yield; never rewalk a nested loop body.
-      auto yield = transform_utils::GetLastYieldStmt(rewritten->body_);
+      // Inspect the rewritten backedge without revisiting nested loops.
+      const auto& body = rewritten->body_;
       auto result = MutableCopy(rewritten);
       for (size_t i = 0; i < original->iter_args_.size(); ++i) {
         const auto& old_type = original->iter_args_[i]->GetType();
         const auto& new_type = rewritten->iter_args_[i]->GetType();
         if (structural_equal(old_type, new_type)) continue;
-        if (yield && i < yield->value_.size()) {
-          CHECK_SPAN(StorageTypesMatch(new_type, yield->value_[i]->GetType()), yield->span_)
-              << "AIV loop yield disagrees with its initializer after physical stride refinement";
-        }
+        CHECK_SPAN(StorageTypesMatch(new_type, body->yield_values_[i]->GetType()), body->yield_span_)
+            << "AIV loop yield disagrees with its initializer after physical stride refinement";
         if (i < original->return_vars_.size() &&
             structural_equal(original->return_vars_[i]->GetType(), old_type)) {
           result->return_vars_[i] =

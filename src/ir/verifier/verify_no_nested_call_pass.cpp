@@ -252,7 +252,7 @@ void NoNestedCallVerifier::VisitStmt_(const WhileStmtPtr& op) {
     // evaluation in scf.while's before region. Only that expression is exempt:
     // loop bodies (including nested loops) retain the three-address contract.
     for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
-    VisitStmt(op->body_);
+    VisitControlFlowBody(op->body_);
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
     return;
   }

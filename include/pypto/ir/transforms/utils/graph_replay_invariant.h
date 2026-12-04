@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +58,17 @@ struct WidthRange {
 /// Verify that a closed width can be evaluated outside any Graph branch and
 /// yields a positive block count for all supported run-local resource counts.
 [[nodiscard]] bool IsSafePositiveLaunchWidth(const ExprPtr& width);
+
+/// Return every boundary scalar parameter of @p graph_func whose host value is
+/// automatically hashed and compared in `<GraphName>Config` whenever host code
+/// inside the Graph body reads it (bool, integer, INDEX, and FP32).
+[[nodiscard]] std::unordered_set<const Var*> CollectConfigKeyableScalarParams(const FunctionPtr& graph_func);
+
+/// True when @p expr is an integer/INDEX scalar expression that orchestration
+/// codegen's `RenderLaunchCoreNum` can emit directly as a launch block count.
+/// The optional proof can establish positive divisors through local SSA bindings.
+[[nodiscard]] bool IsRenderableGraphCoreNum(
+    const ExprPtr& expr, const std::function<bool(const ExprPtr&)>& is_positive_divisor = {});
 
 /// The values inside one Graph function that are the same on every replay.
 ///
@@ -115,7 +127,8 @@ class ReplayInvariantSet {
   /// One forward walk. The body is SSA in definition order, so a name is always
   /// classified before anything that reads it — the same property Step A's own
   /// collector relies on.
-  void Collect(const StmtPtr& body, bool include_constant_trip_indices = true);
+  void Collect(const StmtPtr& body, bool include_constant_trip_indices = true,
+               const ProgramPtr& program = nullptr);
 
   /// True when @p expr evaluates to the same value on every replay.
   [[nodiscard]] bool IsInvariant(const ExprPtr& expr) const;
@@ -139,7 +152,9 @@ class ReplayInvariantSet {
  private:
   /// Record a bare alias or a metadata-only view with a proven invariant
   /// source, complete operand list and result shape.
-  void TrackTensorAlias(const AssignStmtPtr& op);
+  using ReturnMaps = std::unordered_map<const Function*, std::vector<std::optional<size_t>>>;
+  void TrackTensorAlias(const AssignStmtPtr& op, const ProgramPtr& program,
+                        std::unordered_map<const Var*, CallPtr>& tuple_results, ReturnMaps& return_maps);
 
   // The empty set is a locally proven invariant. Nonempty sets record the
   // exact tensor arguments a caller must forward in a Graph's layout key.
@@ -164,6 +179,10 @@ class ResourceCountResolver {
   [[nodiscard]] ExprPtr Resolve(const ExprPtr& expr, const FunctionPtr& caller, const FunctionPtr& callee,
                                 bool* too_large = nullptr) const;
 
+  /// Expand a Graph launch width to keyable scalar inputs, boundary tensor metadata,
+  /// literals, and run-local resource queries. The caller must bind the resulting inputs.
+  [[nodiscard]] ExprPtr ResolveGraphWidth(const ExprPtr& expr, const FunctionPtr& graph) const;
+
  private:
   struct WidthBinding {
     ExprPtr expr;
@@ -172,12 +191,25 @@ class ResourceCountResolver {
   using WidthBindings = std::unordered_map<const Var*, WidthBinding>;
 
   [[nodiscard]] static bool CollectWidthOperands(const ExprPtr& expr, const WidthBindings& bindings,
-                                                 std::unordered_map<const Var*, ExprPtr>& used,
-                                                 size_t& nodes);
-  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings);
-  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func) const;
+                                                 std::unordered_map<const Var*, ExprPtr>& used, size_t& nodes,
+                                                 bool allow_boundary_inputs);
+  [[nodiscard]] static WidthBinding ExpandWidth(const ExprPtr& expr, const WidthBindings& bindings,
+                                                bool allow_boundary_inputs);
+  [[nodiscard]] WidthBinding ResolveIn(const ExprPtr& expr, const FunctionPtr& func,
+                                       bool allow_boundary_inputs = false) const;
   mutable std::unordered_map<const Function*, WidthBindings> widths_;
+  mutable std::unordered_map<const Function*, WidthBindings> graph_widths_;
 };
+
+struct BoundaryDimensionBinding {
+  VarPtr tensor;
+  VarPtr symbol;
+  size_t axis;
+};
+
+/// Collects each boundary tensor dimension symbol bound by @p func's signature
+/// in the exact order `GenerateDynamicDimDefs` defines them.
+[[nodiscard]] std::vector<BoundaryDimensionBinding> CollectBoundaryDimensionBindings(const FunctionPtr& func);
 
 }  // namespace graph_replay
 }  // namespace ir

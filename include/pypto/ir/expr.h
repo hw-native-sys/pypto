@@ -278,7 +278,7 @@ using VarPtr = std::shared_ptr<const Var>;
  *
  * Represents an iteration argument (loop-carried value) in for loops.
  * IterArgs implement SSA-style loop-carried dependencies where values are
- * carried from one iteration to the next via yield statements.
+ * carried from one iteration to the next via the loop body's yield values.
  *
  * **Scoping Rules:**
  * - IterArg variables are scoped to the loop body only
@@ -288,7 +288,7 @@ using VarPtr = std::shared_ptr<const Var>;
  * **Usage Pattern:**
  * 1. Create IterArg with initial value
  * 2. Use in ForStmt's iter_args list
- * 3. Update via YieldStmt in loop body
+ * 3. Update via the loop body’s yield values
  * 4. Capture final value in ForStmt's return_vars
  *
  * @example

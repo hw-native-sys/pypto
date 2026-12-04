@@ -15,8 +15,9 @@
  *
  * On A2/A3 and A5, ``acc_phase=pl.AccPhase.Final`` lowers to a producer-side
  * check-and-set. The matching ``st_phase=pl.STPhase.Final`` store performs the
- * consumer-side check-and-clear (also through direct split-M Vec writeback on
- * A5). Omitting either side is not a benign metadata
+ * consumer-side check-and-clear. Intermediate STPhase.Partial stores check the same flag
+ * and leave it set. The final check-and-clear also works through direct split-M Vec writeback on
+ * A5. Omitting either side is not a benign metadata
  * mismatch: the device can wait forever on an unset flag, or leave a set flag
  * behind and stall a later accumulator producer.
  *
@@ -156,8 +157,8 @@ class AccStorePhaseVisitor : public IRVisitor {
     ScanExpr(op->condition_);
     BreakRegion("before entering an if statement");
     AnalyzeIsolatedRegion(op->then_body_, "before leaving an if branch");
-    if (op->else_body_.has_value()) {
-      AnalyzeIsolatedRegion(*op->else_body_, "before leaving an else branch");
+    if (op->HasElse()) {
+      AnalyzeIsolatedRegion(op->else_body_, "before leaving an else branch");
     }
     for (const auto& var : op->return_vars_) {
       if (var) var_tokens_.erase(var.get());
@@ -209,10 +210,12 @@ class AccStorePhaseVisitor : public IRVisitor {
   void VisitStmt_(const RuntimeScopeStmtPtr& op) override { AnalyzeScope(op); }
   void VisitStmt_(const CommDomainScopeStmtPtr& op) override { AnalyzeScope(op); }
 
-  void VisitStmt_(const YieldStmtPtr& op) override {
-    if (op) {
-      for (const auto& value : op->value_) ScanExpr(value);
-    }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
+    if (!op) return;
+    VisitStmt(op->stmts_);
+    if (op->yield_values_.empty()) return;
+    // Yield operands execute in the current region and may consume its final producer.
+    for (const auto& value : op->yield_values_) ScanExpr(value);
     FlushPending("before yielding from a control-flow region");
   }
 
@@ -245,7 +248,11 @@ class AccStorePhaseVisitor : public IRVisitor {
   std::optional<TokenId> ProcessCall(const CallPtr& call, MemRefPtr destination = nullptr) {
     if (!call) return std::nullopt;
 
-    if (IsOp(call, "tile.store") || IsOp(call, "tile.tpush_to_aiv_direct")) {
+    if (IsOp(call, "tile.store") || IsOp(call, "tile.tpush_to_aiv_direct") ||
+        (IsOp(call, "tile.move") &&
+         call->GetKwarg<MemorySpace>("target_memory", MemorySpace::Vec) == MemorySpace::Mat &&
+         !call->args_.empty() && As<TileType>(call->args_[0]->GetType()) &&
+         As<TileType>(call->args_[0]->GetType())->memory_space_ == MemorySpace::Acc)) {
       std::optional<TokenId> source_token;
       if (!call->args_.empty()) source_token = ProcessValue(call->args_[0]);
       for (size_t i = 1; i < call->args_.size(); ++i) ScanExpr(call->args_[i]);
@@ -366,41 +373,44 @@ class AccStorePhaseVisitor : public IRVisitor {
     const std::string store_name =
         IsOp(store, "tile.tpush_to_aiv_direct") ? "tile.tpush_to_aiv" : store->op_->name_;
     const int st_phase = store->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified));
-    if (!IsValidSTPhase(st_phase)) {
+    const bool check_only = st_phase == static_cast<int>(STPhase::kPartial);
+    const bool supports_partial = IsOp(store, "tile.move") || IsOp(store, "tile.tpush_to_aiv_direct");
+    if (!IsValidSTPhase(st_phase) || (check_only && !supports_partial)) {
       if (source_token.has_value() && ConsumePending(*source_token)) {
         reported_.insert(*source_token);
       }
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "AccStorePhaseValid", /*error_code=*/5,
           store_name + " st_phase in function '" + func_name_ +
-              "' must encode pl.STPhase.Unspecified (0) or pl.STPhase.Final (3), but got " +
-              std::to_string(st_phase) +
+              "' must encode a valid unit-flag consumer phase, but got " + std::to_string(st_phase) +
               ". A final accumulator producer must be consumed with pl.STPhase.Final so its unit flag is "
               "cleared.",
           store->span_);
       return;
     }
-    if (st_phase == static_cast<int>(STPhase::kFinal)) {
+    if (st_phase != static_cast<int>(STPhase::kUnspecified)) {
+      const std::string phase = STPhaseToString(static_cast<STPhase>(st_phase));
       if (!source_token.has_value()) {
         diagnostics_.emplace_back(
             DiagnosticSeverity::Error, "AccStorePhaseValid", /*error_code=*/1,
-            store_name + "(..., st_phase=pl.STPhase.Final) in function '" + func_name_ +
+            store_name + "(..., st_phase=pl.STPhase." + phase + ") in function '" + func_name_ +
                 "' must consume the exact SSA value produced by a tile matmul or gemv operation with "
                 "acc_phase=pl.AccPhase.Final in the "
-                "same straight-line region. A final "
-                "store "
-                "without a matching producer waits on a unit flag that was never set and can stall device "
+                "same straight-line region. A phased store without a matching producer waits on a unit flag "
+                "that was never set and can stall device "
                 "execution.",
             store->span_);
         return;
       }
-      if (!ConsumePending(*source_token)) {
+      // Partial checks the same producer but leaves its SSA and storage obligations live.
+      const bool live = check_only ? pending_.count(*source_token) != 0 : ConsumePending(*source_token);
+      if (!live) {
         diagnostics_.emplace_back(
             DiagnosticSeverity::Error, "AccStorePhaseValid", /*error_code=*/2,
-            store_name + "(..., st_phase=pl.STPhase.Final) in function '" + func_name_ +
+            store_name + "(..., st_phase=pl.STPhase." + phase + ") in function '" + func_name_ +
                 "' does not have a live matching final accumulator producer in this straight-line region. "
                 "The producer may already have been consumed, or the value crossed a control-flow boundary; "
-                "either case makes the unit-flag clear ambiguous and can stall device execution.",
+                "a phased store cannot wait on that unit flag.",
             store->span_);
       }
       return;
@@ -428,11 +438,24 @@ class AccStorePhaseVisitor : public IRVisitor {
   }
 
   void AnalyzeIsolatedRegion(const StmtPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitStmt(body);
+    });
+  }
+
+  void AnalyzeIsolatedRegion(const ControlFlowBodyPtr& body, const std::string& exit_description) {
+    WithIsolatedPending(exit_description, [&] {
+      if (body) VisitControlFlowBody(body);
+    });
+  }
+
+  template <typename VisitBody>
+  void WithIsolatedPending(const std::string& exit_description, const VisitBody& visit_body) {
     auto outer_pending = std::move(pending_);
     auto outer_storage = std::move(pending_storage_);
     pending_.clear();
     pending_storage_.clear();
-    if (body) VisitStmt(body);
+    visit_body();
     FlushPending(exit_description);
     pending_ = std::move(outer_pending);
     pending_storage_ = std::move(outer_storage);
@@ -447,7 +470,8 @@ class AccStorePhaseVisitor : public IRVisitor {
       diagnostics_.emplace_back(
           DiagnosticSeverity::Error, "AccStorePhaseValid", /*error_code=*/4,
           "final accumulator producer '" + producer.op_name + "' in function '" + func_name_ +
-              "' must be consumed exactly once by tile.store(..., st_phase=pl.STPhase.Final) or "
+              "' must be consumed exactly once by tile.store(..., st_phase=pl.STPhase.Final), tile.move(..., "
+              "st_phase=pl.STPhase.Final), or "
               "tile.tpush_to_aiv(..., dst=..., st_phase=pl.STPhase.Final) using that SSA "
               "value " +
               description +

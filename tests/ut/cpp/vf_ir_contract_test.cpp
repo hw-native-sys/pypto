@@ -70,8 +70,8 @@ void CheckRegisterContracts(uint8_t invalid_kind, uint8_t invalid_wide_kind) {
 
 void CheckStatementContracts(uint8_t invalid_policy) {
   auto span = Span::unknown();
-  auto body = std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span);
-  RegScopeStmtPtr scope = std::make_shared<RegScopeStmt>("vf", body, span);
+  auto body = std::make_shared<ControlFlowBody>(span);
+  RegScopeStmtPtr scope = std::make_shared<RegScopeStmt>("vf", body->stmts_, span);
   StmtPtr stmt = scope;
   assert(IsA<ScopeStmt>(stmt) && IsA<Stmt>(stmt));
   assert(scope->GetScopeKind() == ScopeKind::Reg);

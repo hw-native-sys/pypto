@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,10 +18,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
-#include "pypto/backend/common/pto_ops_common.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -38,7 +39,7 @@
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto::backend {
 namespace {
@@ -54,7 +55,6 @@ using pto_ops_detail::RequireStaticValidShapeForPtoas;
 using pto_ops_detail::round_modes;
 
 // Target differences belong to this operator and are captured at registration.
-enum class CastTarget { A2A3, A5 };
 
 std::string EnsurePackedFp4DnStaticView(const ir::ExprPtr& expr, codegen::PTOCodegen& codegen,
                                         const std::string& name_hint) {
@@ -154,12 +154,12 @@ constexpr int64_t kTcvtScratchAlignBytes = 32;
 
 int64_t CeilDivI64(int64_t num, int64_t den) { return (num + den - 1) / den; }
 
-OpScratchPlan PlanCastScratch(CastTarget target, const OpScratchRequest& request) {
+OpScratchPlan PlanCastScratch(AscendPtoTarget target, const OpScratchRequest& request) {
   const auto& src_tile = request.source_tile;
   if (src_tile && request.source_dtype && src_tile->dtype_ != *request.source_dtype) {
     return {OpScratchStatus::Unsupported, std::nullopt, "TCVT source dtype disagrees with source tile"};
   }
-  if (target == CastTarget::A5 || request.saturating.value_or(false)) {
+  if (target == AscendPtoTarget::kA5 || request.saturating.value_or(false)) {
     return {OpScratchStatus::NotRequired, std::nullopt, ""};
   }
   const auto source_dtype = src_tile ? std::optional<DataType>(src_tile->dtype_) : request.source_dtype;
@@ -234,14 +234,14 @@ OpScratchPlan PlanCastScratch(CastTarget target, const OpScratchRequest& request
 // target does" case a float destination leaves open. Omitting the attribute
 // instead would hand the decision to the assembler, whose own default for an
 // omitted `satmode` flipped OFF -> ON in PTOAS v0.63.
-std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const CallPtr& op,
+std::string MakeTcvtCodegenPTO(const Backend& backend, AscendPtoTarget target, const CallPtr& op,
                                codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 1 || op->args_.size() == 2, op->span_)
       << "tile.cast requires 1 or 2 arguments (src[, tmp]), but got " << op->args_.size();
 
-  if (codegen.EmitTileAddr() && ir::op_predicates::CastRequiresDisjointSource(
-                                    op, codegen.GetBackendHandler()->GetPtoTargetArch() == "a2a3")) {
+  if (codegen.EmitTileAddr() &&
+      ir::op_predicates::CastRequiresDisjointSource(op, target == AscendPtoTarget::kA2A3)) {
     const auto source_type = As<ir::TileType>(op->args_[0]->GetType());
     const auto result = codegen.GetCurrentResultVar();
     const auto result_type = result ? As<ir::TileType>(result->GetType()) : nullptr;
@@ -269,7 +269,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const 
       CHECK_SPAN(!overlaps, op->span_)
           << "tile.cast from " << source_type->dtype_.ToString() << " to " << result_type->dtype_.ToString()
           << " requires non-overlapping source and destination memory on "
-          << codegen.GetBackendHandler()->GetPtoTargetArch();
+          << backend.RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
     }
   }
 
@@ -288,7 +288,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const 
   const bool dense_fp4_dn = ir::IsDensePackedFp4DnCast(op);
   const auto src_view = ir::tile_view_semantics::GetEffectiveTileView(*src_type);
   if (ir::IsDirectFp4E2M1ToFp8Cast(op)) {
-    CHECK_SPAN(target == CastTarget::A5, op->span_)
+    CHECK_SPAN(target == AscendPtoTarget::kA5, op->span_)
         << "Direct FP4E2M1X2 to FP8E4M3FN conversion requires the A5 target";
     const auto result = codegen.GetCurrentResultVar();
     const auto dst_type = result ? As<ir::TileType>(result->GetType()) : nullptr;
@@ -339,7 +339,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const 
       << "Packed FP4 DN casts require full static dense tiles with zero start_offset; "
          "use ND storage for partial or padded views";
   if (dense_fp4_dn) {
-    CHECK_SPAN(target == CastTarget::A5, op->span_) << "Packed FP4 DN casts require the A5 target";
+    CHECK_SPAN(target == AscendPtoTarget::kA5, op->span_) << "Packed FP4 DN casts require the A5 target";
     const auto dst_var = codegen.GetCurrentResultVar();
     const auto dst_type = dst_var ? As<ir::TileType>(dst_var->GetType()) : nullptr;
     INTERNAL_CHECK_SPAN(dst_type, op->span_) << "Internal error: dense DN cast requires a result TileType";
@@ -373,7 +373,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const 
   // Unknown is never a no-scratch verdict. The static-view checks below retain
   // source-located diagnostics for runtime validity; explicit tmp remains caller-owned.
   const bool needs_static_views =
-      explicit_tmp ? target == CastTarget::A2A3 : plan->status != OpScratchStatus::NotRequired;
+      explicit_tmp ? target == AscendPtoTarget::kA2A3 : plan->status != OpScratchStatus::NotRequired;
   if (needs_static_views) {
     auto dst_var = codegen.GetCurrentResultVar();
     auto dst_type = dst_var ? ir::As<ir::TileType>(dst_var->GetType()) : nullptr;
@@ -404,22 +404,16 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, CastTarget target, const 
 
 }  // namespace
 
-void RegisterCastOps(Backend& backend, BackendType backend_type) {
-  CastTarget target;
-  switch (backend_type) {
-    case BackendType::Ascend910:
-      target = CastTarget::A2A3;
-      break;
-    case BackendType::Ascend950:
-      target = CastTarget::A5;
-      break;
-    default:
-      INTERNAL_CHECK(false) << "Internal error: no cast rules for backend";
-      return;
-  }
+void RegisterCastOps(Backend& backend, AscendPtoTarget target) {
   // Ordinary TCVT needs ND. Layout resolution preserves dense packed FP4 DN
   // casts and the A5 register decoder's direct E2M1-to-E4M3 NZ output.
   backend.RegisterOp("tile.cast")
+      .f_alias_rule([target](const ir::CallPtr& call) {
+        return OpAliasRule{
+            ir::op_predicates::CastRequiresDisjointSource(call, target == AscendPtoTarget::kA2A3)
+                ? std::vector<size_t>{0}
+                : std::vector<size_t>{}};
+      })
       .f_plan_scratch([target](const OpScratchRequest& request) { return PlanCastScratch(target, request); })
       .f_codegen([&backend, target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
         return MakeTcvtCodegenPTO(backend, target, op, codegen);

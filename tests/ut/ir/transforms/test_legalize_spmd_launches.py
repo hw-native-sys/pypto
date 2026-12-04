@@ -80,10 +80,10 @@ def _nodes(program, kind):
                 found.append(op)
             super().visit_return_stmt(op)
 
-        def visit_yield_stmt(self, op):
-            if isinstance(op, kind):
-                found.append(op)
-            super().visit_yield_stmt(op)
+        def visit_control_flow_body(self, body):
+            if isinstance(body, kind):
+                found.append(body)
+            super().visit_control_flow_body(body)
 
         def visit_call(self, op):
             if isinstance(op, kind):
@@ -147,10 +147,10 @@ def test_multi_output_no_input_preserves_mapping_and_task_id():
     after = passes.legalize_spmd_launches()(before)
     _verify(after)
     guard = _nodes(after, ir.IfStmt)[0]
-    yields = _nodes(after, ir.YieldStmt)
+    yields = _nodes(after, ir.ControlFlowBody)
     assert len(guard.return_vars) == 3
     empty = yields[-1]
-    assert all(actual.same_as(wanted) for actual, wanted in zip(empty.value[:2], expected))
+    assert all(actual.same_as(wanted) for actual, wanted in zip(empty.yield_values[:2], expected))
     assert guard.return_vars[-1].type.dtype == DataType.TASK_ID
     launch = next(s for s in _nodes(after, ir.Submit) if s.core_num is not None)
     assert launch.sync_start and launch.allow_early_resolve
@@ -459,7 +459,7 @@ def test_unused_nested_launch_results_do_not_require_empty_path_values(count):
     assert len(guards) == (1 if count is None else 0)
     if guards:
         assert not guards[0].return_vars
-        assert all(not stmt.value for stmt in _nodes(main_program, ir.YieldStmt))
+        assert all(not stmt.yield_values for stmt in _nodes(main_program, ir.ControlFlowBody))
     launches = [op for op in _nodes(main_program, ir.Call) if op.op.name == "nested_kernel"]
     assert len(launches) == (0 if count == 0 else 1)
     remaining = ir.python_print(main_program)

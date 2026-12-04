@@ -1341,5 +1341,296 @@ def test_direct_tpush_to_aiv(case_run):
     case_run.assert_passed()
 
 
+@pl.jit.incore(level=pl.Level.AIC)
+def _write_quantized_peer_mailboxes(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+):
+    mailbox: pl.Tile[[32, 64], pl.FP16, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+        [32, 64], pl.FP16, target_memory=pl.Mem.Vec
+    )
+    left = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+    right = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+    whole = pl.tile.matmul(left, right)
+    scale = pl.tensor.read(coefficient, [0])
+    pl.tpush_to_aiv(whole, split=0, dst=mailbox, aiv_subblockid=0, pre_quant=scale, pre_relu=True)
+
+    # Two controls write the right-hand rectangles of lane 0 independently.
+    patch_left = pl.tile.load(a, [48, 0], [16, 64], target_memory=pl.Mem.Mat)
+    patch_right = pl.tile.load(b, [0, 64], [64, 32], target_memory=pl.Mem.Mat)
+    patch = pl.tile.matmul(patch_left, patch_right)
+    pl.tpush_to_aiv(
+        patch,
+        split=0,
+        dst=mailbox,
+        aiv_subblockid=0,
+        offset=[0, 32],
+        pre_quant=pl.const(0x3E000000, pl.UINT64),  # Binary32 encoding of 0.125
+    )
+    scalar_word = pl.tensor.read(words, [0, 0])
+    pl.tpush_to_aiv(
+        patch, split=0, dst=mailbox, aiv_subblockid=0, offset=[16, 32], pre_quant=scalar_word, pre_relu=True
+    )
+
+    # Lane 1 receives a source window whose first scale is word 32.
+    full_left = pl.tile.load(a, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+    full_right = pl.tile.load(b, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+    full = pl.tile.matmul(full_left, full_right)
+    factors = pl.tile.move(pl.tile.load(words, [0, 0], [1, 128], target_memory=pl.Mem.Mat), pl.Mem.Scaling)
+    pl.tpush_to_aiv(full, split=0, dst=mailbox, aiv_subblockid=1, src_offset=[16, 32], pre_quant=factors)
+    pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+    pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _read_quantized_peer_mailbox(out: pl.Out[pl.Tensor[[64, 64], pl.FP16]]):
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+    mailbox: pl.Tile[[32, 64], pl.FP16, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+        [32, 64], pl.FP16, target_memory=pl.Mem.Vec
+    )
+    pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
+    pl.tile.mark_remote_written(mailbox)
+    return pl.tile.store(mailbox, [pl.tile.get_subblock_idx() * 32, 0], out)
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _quantized_peer_group(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
+):
+    _write_quantized_peer_mailboxes(a, b, coefficient, words)
+    return _read_quantized_peer_mailbox(out)
+
+
+@pl.jit(auto_scope=False)
+def _quantized_peer_windows(
+    a: pl.Tensor[[64, 64], pl.INT8],
+    b: pl.Tensor[[64, 128], pl.INT8],
+    coefficient: pl.Tensor[[1], pl.FP32],
+    words: pl.Tensor[[1, 128], pl.INT64],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP16]],
+):
+    with pl.spmd(1):
+        out = _quantized_peer_group(a, b, coefficient, words, out)
+    return out
+
+
+def _quantized_peer_case():
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
+    b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
+    factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
+    coefficient = torch.tensor([0.5], dtype=torch.float32)
+    factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
+    words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+
+    # pytest-forked collects every case in the parent. Compute the reference matmul in the case worker.
+    def golden(tensors):
+        product = (tensors["a"].int() @ tensors["b"].int()).float()
+        lane0 = product[:32, :64].relu() * 0.5
+        lane0[:16, 32:] = product[48:, 64:96] * 0.125
+        lane0[16:, 32:] = product[48:, 64:96].relu() * -0.25
+        lane1 = product[16:48, 32:96] * factors[:, 32:96]
+        return torch.cat([lane0, lane1]).half()
+
+    return st.case(
+        _quantized_peer_windows,
+        a,
+        b,
+        coefficient,
+        words,
+        torch.zeros(64, 64, dtype=torch.float16),
+        golden=golden,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5", reason="Selected-lane FIXPIPE writes target A5 peer UB")
+@st.cases(_quantized_peer_case())
+def test_quantized_direct_tpush_windows(case_run):
+    case_run.assert_passed()
+
+
+def _layout_writeback(
+    layout: str,
+    split: int = 0,
+    fractal: int = 512,
+    partial_source: bool = False,
+    transfer: str = "whole",
+    integer: bool = False,
+):
+    rows = 16 if split == 1 or partial_source else 32
+    cols = 32 if split == 2 or partial_source else 64
+    dtype = pl.INT32 if integer else (pl.FP32 if split else pl.FP16)
+    source_dtype = pl.INT8 if integer else pl.FP16
+    patch_nz = layout == "nz"
+    read_window = transfer == "source"
+    write_window = transfer == "destination"
+    blayout = pl.TileLayout.row_major if layout == "nd" else pl.TileLayout.col_major
+    slayout = pl.TileLayout.row_major if layout == "nz" else pl.TileLayout.none_box
+
+    @pl.jit.incore(level=pl.Level.AIC)
+    def produce(a: pl.Tensor[[32, 32], source_dtype], b: pl.Tensor[[32, 64], source_dtype]):
+        mailbox: pl.Tile[
+            [rows, cols],
+            dtype,
+            pl.MemRef("ub"),
+            pl.Mem.Vec,
+            pl.TileView(blayout=blayout, slayout=slayout, fractal=fractal),
+        ] = pl.tile.create([rows, cols], dtype, target_memory=pl.Mem.Vec)
+        left = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        right = pl.tile.load(b, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        if partial_source:
+            full = pl.tile.matmul(left, right)
+            rectangle = pl.tile.set_validshape(full, 16, 32)
+            pl.tpush_to_aiv(rectangle, split=0, dst=mailbox, aiv_subblockid=0)
+            pl.tpush_to_aiv(rectangle, split=0, dst=mailbox, aiv_subblockid=1, pre_quant=0.5)
+        elif split:
+            product = pl.tile.matmul(left, right)
+            if read_window:
+                pl.tpush_to_aiv(product, split=split, dst=mailbox, src_offset=[0, 0])
+            else:
+                pl.tpush_to_aiv(product, split=split, dst=mailbox)
+            if write_window:
+                lhs = pl.tile.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                patch = pl.tile.matmul(lhs, rhs)
+                pl.tpush_to_aiv(patch, split=split, dst=mailbox, offset=[rows // 2, cols // 2])
+        elif integer:
+            product = pl.tile.matmul(left, right)
+            pl.tpush_to_aiv(product, split=0, dst=mailbox, aiv_subblockid=0)
+            pl.tpush_to_aiv(product, split=0, dst=mailbox, aiv_subblockid=1)
+        else:
+            acc = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Partial)
+            acc = pl.tile.matmul_acc(acc, left, right, acc_phase=pl.AccPhase.Final)
+            pl.tpush_to_aiv(acc, split=0, dst=mailbox, aiv_subblockid=0, st_phase=pl.STPhase.Partial)
+            pl.tpush_to_aiv(
+                acc,
+                split=0,
+                dst=mailbox,
+                aiv_subblockid=1,
+                pre_quant=pl.const(0x3F000000, pl.UINT64),
+                st_phase=pl.STPhase.Final,
+            )
+            if patch_nz:
+                lhs = pl.tile.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                patch = pl.tile.matmul(lhs, rhs)
+                pl.tpush_to_aiv(patch, split=0, dst=mailbox, aiv_subblockid=0, offset=[16, 32])
+        pl.system.set_intra_block(4, pipe=pl.PipeType.FIX)
+        pl.system.set_intra_block(20, pipe=pl.PipeType.FIX)
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def consume(out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]]):
+        pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+        mailbox: pl.Tile[
+            [rows, cols],
+            dtype,
+            pl.MemRef("ub"),
+            pl.Mem.Vec,
+            pl.TileView(blayout=blayout, slayout=slayout, fractal=fractal),
+        ] = pl.tile.create([rows, cols], dtype, target_memory=pl.Mem.Vec)
+        pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
+        pl.tile.mark_remote_written(mailbox)
+        # Read the exact bytes at the named mailbox. A logical layout
+        # conversion here would mask a producer using the wrong physical pitch.
+        raw: pl.Tile[[rows, cols], dtype, pl.MemRef("ub"), pl.Mem.Vec] = pl.tile.create(
+            [rows, cols], dtype, target_memory=pl.Mem.Vec
+        )
+        return pl.tile.store(raw, [pl.tile.get_subblock_idx() * rows, 0], out)
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def group(
+        a: pl.Tensor[[32, 32], source_dtype],
+        b: pl.Tensor[[32, 64], source_dtype],
+        out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]],
+    ):
+        produce(a, b)
+        return consume(out)
+
+    @pl.jit(auto_scope=False)
+    def main(
+        a: pl.Tensor[[32, 32], source_dtype],
+        b: pl.Tensor[[32, 64], source_dtype],
+        out: pl.Out[pl.Tensor[[2 * rows, cols], dtype]],
+    ):
+        with pl.spmd(1):
+            out = group(a, b, out)
+        return out
+
+    generator = torch.Generator().manual_seed(369)
+    a = torch.randint(-4, 5, (32, 32), generator=generator).half()
+    b = torch.randint(-4, 5, (32, 64), generator=generator).half()
+    if integer:
+        a, b = a.to(torch.int8), b.to(torch.int8)
+
+    def packed(values):
+        if layout == "dn":
+            return values.T.contiguous().reshape(rows, cols)
+        if layout == "nz":
+            c0 = fractal // (16 * values.element_size())
+            return values.reshape(rows, cols // c0, c0).permute(1, 0, 2).contiguous().reshape(rows, cols)
+        return values
+
+    def golden(tensors):
+        lhs, rhs = tensors["a"], tensors["b"]
+        product = (lhs.int() @ rhs.int()) if integer else (lhs.float() @ rhs.float())
+        if partial_source:
+            lane0, lane1 = product[:16, :32].half(), (product[:16, :32] * 0.5).half()
+        elif split:
+            lane0, lane1 = (value.clone() for value in product.chunk(2, dim=split - 1))
+            if write_window:
+                patch0, patch1 = product[:16, :32].chunk(2, dim=split - 1)
+                lane0[rows // 2 :, cols // 2 :] = patch0
+                lane1[rows // 2 :, cols // 2 :] = patch1
+        elif integer:
+            lane0 = lane1 = product
+        else:
+            lane0, lane1 = (2 * product).half(), product.half()
+            if layout == "nz":
+                lane0[16:, 32:] = product[:16, :32]
+
+        return torch.cat((packed(lane0), packed(lane1)))
+
+    return st.case(
+        main,
+        a,
+        b,
+        torch.zeros(
+            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
+        ),
+        name=f"direct_{layout}_split{split}_f{fractal}_partial{int(partial_source)}_{transfer}_i{int(integer)}",
+        golden=golden,
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a5", reason="Reads the physical UB of each A5 AIV after a peer FIXPIPE write")
+@st.cases(
+    *[_layout_writeback(layout) for layout in ("nd", "dn", "nz")],
+    *[_layout_writeback(layout, partial_source=True) for layout in ("nd", "dn")],
+    *[
+        _layout_writeback("nd", split, transfer=op)
+        for split in (1, 2)
+        for op in ("whole", "source", "destination")
+    ],
+    *[
+        _layout_writeback("nz", split, fractal=1024, transfer="destination", integer=integer)
+        for split in (1, 2)
+        for integer in (False, True)
+    ],
+    _layout_writeback("nz", fractal=1024, integer=True),
+)
+def test_direct_writeback_layout(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))

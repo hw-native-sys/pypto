@@ -125,12 +125,12 @@ def _walk(stmt):
         return
     if isinstance(stmt, ir.ForStmt):
         yield stmt
-        yield from _walk(stmt.body)
+        yield from _walk(stmt.body.stmts)
         return
     yield stmt
     if isinstance(stmt, ir.IfStmt):
-        yield from _walk(stmt.then_body)
-        yield from _walk(stmt.else_body)
+        yield from _walk(stmt.then_body.stmts)
+        yield from _walk(stmt.else_body.stmts)
 
 
 def _nz_slices(program: ir.Program) -> list[ir.Call]:
@@ -1104,7 +1104,13 @@ def test_nz_rejects_offset_rebound_as_if_return_var():
     aligned = ir.ConstInt(64, DataType.INT32, span)
     unaligned = ir.ConstInt(1, DataType.INT32, span)
     # Reuse the same pre-SSA Var for the assignment, the branch result and the load.
-    branch = ir.IfStmt(cond, ir.YieldStmt([aligned], span), ir.YieldStmt([unaligned], span), [col], span)
+    branch = ir.IfStmt(
+        cond,
+        ir.ControlFlowBody([], [aligned], span, span),
+        ir.ControlFlowBody([], [unaligned], span, span),
+        [col],
+        span,
+    )
     body = ir.SeqStmts([ir.AssignStmt(col, aligned, span), branch, kernel.body], span)
     function = ir.Function(kernel.name, [weight, cond], [], body, span, kernel.func_type)
     with passes.PassContext([]), pytest.raises(ValueError, match="multiple of"):
@@ -1792,7 +1798,7 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
         elif isinstance(op, ir.ForStmt):
             for index in range(value(op.start), value(op.stop), value(op.step)):
                 bindings[op.loop_var] = index
-                execute(op.body)
+                execute(op.body.stmts)
             bindings.pop(op.loop_var, None)
         elif isinstance(op, (ir.AssignStmt, ir.EvalStmt)):
             expression = op.value if isinstance(op, ir.AssignStmt) else op.expr
@@ -1805,7 +1811,7 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
             if isinstance(expression, ir.Call) and expression.op.name == store_name:
                 check_store(expression)
         else:
-            assert isinstance(op, (ir.YieldStmt, ir.ReturnStmt)), type(op).__name__
+            assert isinstance(op, ir.ReturnStmt), type(op).__name__
 
     for function in program.functions.values():
         execute(function.body)

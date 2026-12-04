@@ -16,6 +16,9 @@
 #include <string>
 #include <vector>
 
+#include "pypto/backend/common/op_rules.h"
+#include "pypto/core/dtype.h"
+
 namespace pypto::backend {
 
 struct AscendToolchainSpec {
@@ -31,6 +34,7 @@ struct AscendToolchainSpec {
   bool requires_level3_tmp_scratch = false;
   /// PTO-ISA selects the requested algorithm using the precisionType attribute.
   bool honors_high_precision_algorithm = false;
+  bool supports_packed_fp4_incore = false;
 };
 
 struct AscendKernelAbiSpec {
@@ -65,6 +69,9 @@ struct AscendTargetSpec {
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;
 };
+
+[[nodiscard]] OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec,
+                                                               const DataType& dtype);
 
 const AscendTargetSpec& GetAscend910TargetSpec();
 const AscendTargetSpec& GetAscend950TargetSpec();

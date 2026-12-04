@@ -39,11 +39,11 @@ program_ssa = ssa_pass(program)
 ## Algorithm
 
 1. **Variable Renaming**: Rename variables with SSA suffixes (x → x__ssa_v0, x__ssa_v1, x__ssa_v2) for each assignment
-2. **Phi Nodes for If**: Add phi nodes (return_vars + YieldStmt) for variables modified in if branches, including variables defined independently in both branches
-3. **Iter_args for Loops**: Convert loop-modified variables to iter_args + return_vars pattern with YieldStmt
-4. **Escaping Variable Promotion**: Variables first defined inside a loop body but used after the loop are promoted to iter_args + return_vars via forward-use analysis
+2. **Phi Nodes for If**: Add phi nodes (return_vars + ControlFlowBody::yield_values_) for variables modified in if branches, including variables defined independently in both branches
+3. **Iter_args for Loops**: Convert loop-modified variables to iter_args + return_vars pattern with ControlFlowBody::yield_values_
+4. **Escaping Variable Promotion**: Forward-use analysis promotes variables first defined inside a loop and used after it to iter_args + return_vars. Explicit yield operands count as uses at the end of a body, and uses after an if also flow into each arm to support implicit phis.
 5. **Scope Tracking**: Track variable definitions across nested scopes
-6. **Scope-Boundary Escaping Guard**: For all `ScopeStmt` subclasses *except* `RuntimeScopeStmt` (i.e. `HierarchyScopeStmt` / `InCoreScopeStmt` / `ClusterScopeStmt` / `SpmdScopeStmt`), `ConvertScope` trims the `future_needs_` set to variables already defined before the scope. This prevents nested loops inside the scope body from promoting *scope-local* variables to bogus `init_values=(foo__FREE_VAR,)` based on a downstream use that lives outside the scope. Variables first-defined inside the scope body still substitute normally outside it (later passes such as `OutlineIncoreScopes` rely on this). `RuntimeScopeStmt` (`pl.scope()`) is a thin codegen wrapper and stays fully transparent.
+6. **Scope-Boundary Escaping Guard**: `RuntimeScopeStmt`, `SplitAivScopeStmt`, and `RegScopeStmt` pass live-out requirements through to their bodies. At outline boundaries such as `InCoreScopeStmt`, `ConvertScope` limits `future_needs_` to variables already visible at scope entry. This prevents a downstream use from promoting a scope-local loop variable with an undefined seed. Variables first defined inside the scope can still substitute outside it for later passes such as `OutlineIncoreScopes`.
 7. **Preservation**: Keep existing SSA constructs unchanged
 
 For fresh 2D tensor accumulators, matmul yields can carry a narrower valid region than
@@ -60,8 +60,8 @@ reconciles the resulting Acc layout and compact mode.
 **Key transformations**:
 
 - `x = 1; x = 2` → `x__ssa_v0 = 1; x__ssa_v1 = 2`
-- If with divergent assignments → add return_vars and YieldStmt in both branches
-- For loops with loop-carried dependencies → add iter_args/return_vars/YieldStmt
+- If with divergent assignments → add return_vars and ControlFlowBody::yield_values_ in both branches
+- For loops with loop-carried dependencies → add iter_args/return_vars/ControlFlowBody::yield_values_
 - Loop-escaping variables → promoted to iter_args with matching Out parameter as initial value
 
 ## Example
@@ -169,7 +169,7 @@ Pass ConvertToSSA();
 
 - Uses manual statement dispatch with explicit scope management
 - Maintains version maps for variable renaming
-- Inserts YieldStmt and manages return_vars/iter_args
+- Inserts ControlFlowBody::yield_values_ and manages return_vars/iter_args
 
 **Python binding**: `python/bindings/modules/passes.cpp`
 

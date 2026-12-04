@@ -42,8 +42,8 @@ def _typecheck_diagnostics(stmt: ir.Stmt, *, params: list[ir.Var] | None = None)
 
 def _if_with_types(then_type: ir.Type, else_type: ir.Type, return_type: ir.Type) -> ir.IfStmt:
     condition = ir.ConstInt(1, DataType.BOOL, _SPAN)
-    then_body = ir.YieldStmt([ir.Var("then_value", then_type, _SPAN)], _SPAN)
-    else_body = ir.YieldStmt([ir.Var("else_value", else_type, _SPAN)], _SPAN)
+    then_body = ir.ControlFlowBody([], [ir.Var("then_value", then_type, _SPAN)], _SPAN, _SPAN)
+    else_body = ir.ControlFlowBody([], [ir.Var("else_value", else_type, _SPAN)], _SPAN, _SPAN)
     return_var = ir.Var("result", return_type, _SPAN)
     return ir.IfStmt(condition, then_body, else_body, [return_var], _SPAN)
 
@@ -59,7 +59,7 @@ def test_type_check_for_type_mismatch():
     loop_var = ir.Var("i", ir.ScalarType(DataType.INT64), span)
     iter_arg = ir.IterArg("sum", ir.ScalarType(DataType.INT64), a, span)  # INT64
     yield_value = ir.ConstFloat(1.0, DataType.FP32, span)  # FP32 - mismatch!
-    body = ir.YieldStmt([yield_value], span)
+    body = ir.ControlFlowBody([], [yield_value], span, span)
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
     for_stmt = ir.ForStmt(
@@ -92,8 +92,10 @@ def test_type_check_if_type_mismatch():
     return_types: list[ir.Type] = [ir.ScalarType(DataType.INT64)]
 
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
-    then_body = ir.YieldStmt([ir.ConstInt(1, DataType.INT64, span)], span)  # INT64
-    else_body = ir.YieldStmt([ir.ConstFloat(2.0, DataType.FP32, span)], span)  # FP32 - mismatch!
+    then_body = ir.ControlFlowBody([], [ir.ConstInt(1, DataType.INT64, span)], span, span)  # INT64
+    else_body = ir.ControlFlowBody(
+        [], [ir.ConstFloat(2.0, DataType.FP32, span)], span, span
+    )  # FP32 - mismatch!
     result_var = ir.Var("result", ir.ScalarType(DataType.INT64), span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -126,7 +128,7 @@ def test_type_check_tensor_shape_mismatch():
     iter_arg = ir.IterArg("tensor", tensor_type1, a, span)
     temp = ir.Var("temp", tensor_type2, span)
     assign_temp = ir.AssignStmt(temp, iter_arg, span)  # defined from iter_arg (type mismatch intended)
-    body = ir.SeqStmts([assign_temp, ir.YieldStmt([temp], span)], span)
+    body = ir.ControlFlowBody([assign_temp], [temp], span, span)
     result_var = ir.Var("result", tensor_type1, span)
 
     for_stmt = ir.ForStmt(
@@ -167,8 +169,10 @@ def test_type_check_dimension_count_mismatch():
     condition = ir.Gt(
         ir.ConstInt(1, DataType.INT64, span), ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span
     )
-    then_body = ir.YieldStmt([ir.Var("t1", tensor_type1, span)], span)
-    else_body = ir.YieldStmt([ir.Var("t2", tensor_type2, span)], span)  # Different dimensions!
+    then_body = ir.ControlFlowBody([], [ir.Var("t1", tensor_type1, span)], span, span)
+    else_body = ir.ControlFlowBody(
+        [], [ir.Var("t2", tensor_type2, span)], span, span
+    )  # Different dimensions!
     result_var = ir.Var("result", tensor_type1, span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -200,8 +204,8 @@ def test_type_check_tile_shape_mismatch():
     condition = ir.Gt(
         ir.ConstInt(1, DataType.INT64, span), ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span
     )
-    then_body = ir.YieldStmt([ir.Var("tile1", tile_type1, span)], span)
-    else_body = ir.YieldStmt([ir.Var("tile2", tile_type2, span)], span)  # Different shape!
+    then_body = ir.ControlFlowBody([], [ir.Var("tile1", tile_type1, span)], span, span)
+    else_body = ir.ControlFlowBody([], [ir.Var("tile2", tile_type2, span)], span, span)  # Different shape!
     result_var = ir.Var("result", tile_type1, span)
 
     if_stmt = ir.IfStmt(condition, then_body, else_body, [result_var], span)
@@ -231,7 +235,7 @@ def test_type_check_valid_types():
 
     loop_var = ir.Var("i", ir.ScalarType(DataType.INT64), span)
     iter_arg = ir.IterArg("tensor", tensor_type, a, span)
-    body = ir.YieldStmt([iter_arg], span)
+    body = ir.ControlFlowBody([], [iter_arg], span, span)
     result_var = ir.Var("result", tensor_type, span)
 
     for_stmt = ir.ForStmt(
@@ -266,7 +270,9 @@ def test_type_check_if_condition_must_be_bool():
     # Condition is INT64 ConstInt — must fail BOOL check
     condition = ir.ConstInt(1, DataType.INT64, span)
     then_body = ir.SeqStmts([], span)
-    if_stmt = ir.IfStmt(condition, then_body, None, [], span)
+    if_stmt = ir.IfStmt(
+        condition, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody(span), [], span
+    )
 
     func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_if_non_bool", params, return_types, func_body, span)
@@ -287,7 +293,7 @@ def test_type_check_while_condition_must_be_bool():
 
     condition = ir.ConstInt(1, DataType.INDEX, span)
     body = ir.SeqStmts([], span)
-    while_stmt = ir.WhileStmt(condition, [], body, [], span)
+    while_stmt = ir.WhileStmt(condition, [], ir.ControlFlowBody(body, [], span), [], span)
 
     func_body = ir.SeqStmts([while_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_while_non_bool", params, return_types, func_body, span)
@@ -309,7 +315,9 @@ def test_type_check_bool_condition_passes():
     # BOOL-typed comparison condition
     condition = ir.Gt(a, ir.ConstInt(0, DataType.INT64, span), DataType.BOOL, span)
     then_body = ir.SeqStmts([], span)
-    if_stmt = ir.IfStmt(condition, then_body, None, [], span)
+    if_stmt = ir.IfStmt(
+        condition, ir.ControlFlowBody(then_body, [], span), ir.ControlFlowBody(span), [], span
+    )
 
     func_body = ir.SeqStmts([if_stmt, ir.ReturnStmt([], span)], span)
     func = ir.Function("test_bool_cond", params, return_types, func_body, span)
@@ -416,7 +424,7 @@ def test_type_check_rejects_loop_carrier_metadata_disagreement(
     init_value = ir.Var("init", _tensor_type(_idx(init_valid)), _SPAN)
     iter_arg = ir.IterArg("carry", _tensor_type(_idx(declared_valid)), init_value, _SPAN)
     yield_value = ir.Var("yield_value", _tensor_type(_idx(yield_valid)), _SPAN)
-    body = ir.YieldStmt([yield_value], _SPAN)
+    body = ir.ControlFlowBody([], [yield_value], _SPAN, _SPAN)
     return_var = ir.Var("result", _tensor_type(_idx(return_valid)), _SPAN)
     if loop_kind == "for":
         loop_var = ir.Var("i", ir.ScalarType(DataType.INDEX), _SPAN)
@@ -458,7 +466,7 @@ def _buffer_boundary(kind: str, types: list[ir.Type]) -> ir.Stmt:
         return _if_with_types(*types)
     initial = ir.Var("initial", types[0], _SPAN)
     carry = ir.IterArg("carry", types[1], initial, _SPAN)
-    body = ir.YieldStmt([ir.Var("yielded", types[2], _SPAN)], _SPAN)
+    body = ir.ControlFlowBody([], [ir.Var("yielded", types[2], _SPAN)], _SPAN, _SPAN)
     result = ir.Var("result", types[3], _SPAN)
     if kind == "while":
         return ir.WhileStmt(ir.ConstBool(True, _SPAN), [carry], body, [result], _SPAN)

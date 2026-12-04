@@ -58,7 +58,9 @@ def _walk_assigns(stmt: ir.Stmt) -> list:
         stmt.stmts
         if isinstance(stmt, ir.SeqStmts)
         else [stmt.body]
-        if isinstance(stmt, (ir.ScopeStmt, ir.ForStmt, ir.WhileStmt))
+        if isinstance(stmt, ir.ScopeStmt)
+        else stmt.body.stmts.stmts
+        if isinstance(stmt, (ir.ForStmt, ir.WhileStmt))
         else []
     ):
         found.extend(_walk_assigns(child))
