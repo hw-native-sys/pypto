@@ -1574,10 +1574,73 @@ class Expected:
                     c = self.layer(w, c, i)
                 return c
 
-        dead_after = _legalize_outlined(DeadParent)
-        dead_layer = _graph_func(dead_after, "layer")
-        assert _tensor_param_names(dead_layer) == ["c", "wl"], _tensor_param_names(dead_layer)
-        assert "w" not in _tensor_param_names(dead_layer)
+        expected_dead = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, wl: pl.Tensor[[128, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        t = pl.tile.load(wl, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer_incore_0(wl, c)
+        return c
+
+    @pl.function
+    def main(self, w: pl.Tensor[[512, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        for i, (c_iter,) in pl.range(4, init_values=(c,)):
+            wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
+            updated = self.layer(c_iter, i, wl)
+            c_out = pl.yield_(updated)
+        return c_out
+""")
+        ir.assert_structural_equal(_legalize_outlined(DeadParent), expected_dead)
+
+        # Also verify call-site `arg_directions` drops the pruned parent slot and
+        # appends the hoisted slice's direction in sync with the rewritten args.
+        with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+            directed = passes.legalize_graph_boundary()(
+                passes.derive_call_directions()(
+                    passes.convert_to_ssa()(passes.outline_incore_scopes()(DeadParent))
+                )
+            )
+        expected_directed = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, wl: pl.Tensor[[128, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        t = pl.tile.load(wl, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer_incore_0(
+            wl, c, attrs={"arg_directions": [pl.adir.input, pl.adir.inout]}
+        )
+        return updated
+
+    @pl.function
+    def main(self, w: pl.Tensor[[512, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        for i, (c_iter,) in pl.range(4, init_values=(c,)):
+            wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
+            updated = self.layer(
+                c_iter, i, wl, attrs={"arg_directions": [pl.adir.inout, pl.adir.scalar, pl.adir.input]}
+            )
+            c_out = pl.yield_(updated)
+        return c_out
+""")
+        ir.assert_structural_equal(directed, expected_directed)
 
         @pl.program
         class LiveParent:
@@ -1605,9 +1668,36 @@ class Expected:
                     c = self.layer(w, c, i)
                 return c
 
-        live_after = _legalize_outlined(LiveParent)
-        live_layer = _graph_func(live_after, "layer")
-        assert _tensor_param_names(live_layer) == ["w", "c", "wl"], _tensor_param_names(live_layer)
+        expected_live = pl.parse_program("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, w: pl.Tensor[[512, 128], pl.FP32],
+                       wl: pl.Tensor[[128, 128], pl.FP32],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        t0 = pl.tile.load(w, [0, 0], [128, 128], [128, 128])
+        t1 = pl.tile.load(wl, [0, 0], [128, 128], [128, 128])
+        updated = pl.tile.store(pl.tile.add(t0, t1), [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, w: pl.Tensor[[512, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer_incore_0(w, wl, c)
+        return c
+
+    @pl.function
+    def main(self, w: pl.Tensor[[512, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        for i, (c_iter,) in pl.range(4, init_values=(c,)):
+            wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
+            updated = self.layer(w, c_iter, i, wl)
+            c_out = pl.yield_(updated)
+        return c_out
+""")
+        ir.assert_structural_equal(_legalize_outlined(LiveParent), expected_live)
 
     def test_hoisted_slice_preserves_parent_when_sole_provider_of_live_dynamic_dim(self):
         """Keep a pruned parent tensor if it is the sole provider of a live dynamic dim symbol."""
@@ -1639,9 +1729,37 @@ class Expected:
                     c = self.layer(w, c, i)
                 return c
 
-        after = _legalize_outlined(Before)
-        layer = _graph_func(after, "layer")
-        assert _tensor_param_names(layer) == ["w", "c", "wl"], _tensor_param_names(layer)
+        expected = pl.parse_program("""
+dyn_rows = pl.dynamic("dyn_rows")
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
+    def layer_incore_0(self, wl: pl.Tensor[[128, 128], pl.FP32],
+                       dyn_rows: pl.Scalar[pl.INDEX],
+                       c: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        t = pl.tile.load(wl, [0, 0], [128, 128], [128, 128])
+        if dyn_rows > 0:
+            updated = pl.tile.store(t, [0, 0], c)
+        return c
+
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(self, w: pl.Tensor[[dyn_rows, 128], pl.FP32],
+              c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+              layer_idx: pl.Scalar[pl.INDEX],
+              wl: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+        updated = self.layer_incore_0(wl, dyn_rows, c)
+        return c
+
+    @pl.function
+    def main(self, w: pl.Tensor[[dyn_rows, 128], pl.FP32],
+             c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:
+        for i, (c_iter,) in pl.range(2, init_values=(c,)):
+            wl = pl.tensor.slice(w, [128, 128], [i * 128, 0])
+            updated = self.layer(w, c_iter, i, wl)
+            c_out = pl.yield_(updated)
+        return c_out
+""")
+        ir.assert_structural_equal(_legalize_outlined(Before), expected)
 
 
 class TestRegionAllocationHoisting:
