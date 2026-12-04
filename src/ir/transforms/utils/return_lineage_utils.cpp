@@ -844,6 +844,41 @@ std::vector<std::optional<size_t>> TraceIndexedExprsToParamIndices(
   return result;
 }
 
+// Gather every return site's positions before tracing, so flat returns and
+// strict tuple-element queries share one body index and expression-root memo.
+// Consensus is per position: an unknown or conflicting element cannot erase
+// another element's independently proven parameter identity.
+std::vector<std::optional<size_t>> TraceReturnSiteParamIndices(const BodyIndexCollector& index,
+                                                               const ParamIndexMap& param_indices,
+                                                               const ProgramPtr& program, size_t arity,
+                                                               bool project_tuple) {
+  std::vector<ExprPtr> values;
+  values.reserve(index.returns.size() * arity);
+  for (const auto& ret : index.returns) {
+    if (project_tuple) {
+      const auto tuple_type = ret->value_.size() == 1 ? As<TupleType>(ret->value_[0]->GetType()) : nullptr;
+      if (!tuple_type || tuple_type->types_.size() != arity) {
+        return std::vector<std::optional<size_t>>(arity);
+      }
+      for (size_t i = 0; i < arity; ++i) {
+        values.push_back(std::make_shared<TupleGetItemExpr>(ret->value_[0], static_cast<int>(i), ret->span_));
+      }
+    } else {
+      if (ret->value_.size() != arity) return std::vector<std::optional<size_t>>(arity);
+      values.insert(values.end(), ret->value_.begin(), ret->value_.end());
+    }
+  }
+  const auto maps = TraceIndexedExprsToParamIndices(values, index, param_indices, program);
+  std::vector<std::optional<size_t>> result(arity);
+  std::copy_n(maps.begin(), arity, result.begin());
+  for (size_t offset = arity; offset < maps.size(); offset += arity) {
+    for (size_t pos = 0; pos < arity; ++pos) {
+      if (result[pos] != maps[offset + pos]) result[pos] = std::nullopt;
+    }
+  }
+  return result;
+}
+
 // Expand a return that forwards a multi-result call's *whole tuple*:
 //
 //     result = self.inner(...)   # TupleType, N results
@@ -1037,38 +1072,16 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
   const bool strict_flat_tuple = ctx.require_terminal_returns && declared_arity > 1 && tuple_type &&
                                  tuple_type->types_.size() == declared_arity;
   if (project_tuple || strict_flat_tuple) {
-    if (index.returns.size() != 1 || !tuple_type) return record({});
-    std::vector<ExprPtr> projections;
-    projections.reserve(tuple_type->types_.size());
-    for (size_t i = 0; i < tuple_type->types_.size(); ++i) {
-      projections.push_back(
-          std::make_shared<TupleGetItemExpr>(rets[0], static_cast<int>(i), index.first_return->span_));
-    }
-    return record(TraceIndexedExprsToParamIndices(projections, index, param_indices, program));
+    if (!tuple_type) return record({});
+    return record(TraceReturnSiteParamIndices(index, param_indices, program, tuple_type->types_.size(),
+                                              /*project_tuple=*/true));
   }
   if (index.returns.size() > 1) {
-    // Trace all branch returns in one batch, sharing the indexed body and
-    // variable memo. Only unanimous per-position storage identities may be
-    // canonicalized; taking the first core branch would silently guess.
     const size_t arity = rets.size();
     if (declared_arity != 0 && arity != declared_arity) {
       return record(std::vector<std::optional<size_t>>(declared_arity));
     }
-    std::vector<ExprPtr> values;
-    values.reserve(index.returns.size() * arity);
-    for (const auto& ret : index.returns) {
-      if (ret->value_.size() != arity) return record(std::vector<std::optional<size_t>>(arity));
-      values.insert(values.end(), ret->value_.begin(), ret->value_.end());
-    }
-    const auto maps = TraceIndexedExprsToParamIndices(values, index, param_indices, program);
-    std::vector<std::optional<size_t>> result(arity);
-    std::copy_n(maps.begin(), arity, result.begin());
-    for (size_t offset = arity; offset < maps.size(); offset += arity) {
-      for (size_t pos = 0; pos < arity; ++pos) {
-        if (result[pos] != maps[offset + pos]) result[pos] = std::nullopt;
-      }
-    }
-    return record(result);
+    return record(TraceReturnSiteParamIndices(index, param_indices, program, arity, /*project_tuple=*/false));
   }
   if (rets.size() == 1 && declared_arity > 1) {
     if (auto tuple_var = AsVarLike(rets[0])) {
