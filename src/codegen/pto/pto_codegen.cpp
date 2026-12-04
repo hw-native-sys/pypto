@@ -1671,7 +1671,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
               // PTOAS offsets are relative to the planner's allocation identity.
               if ((emit_tile_addr_ && a_off && b_off) || a_ref->base_ == b_ref->base_) {
                 bool ranges_overlap = true;
-                if (a_off && b_off && a_ref->slot_count_ == 1 && b_ref->slot_count_ == 1) {
+                // Fixed slot selections already include the slot displacement in byte_offset_.
+                if (a_off && b_off) {
                   ranges_overlap = a_off->value_ <= b_off->value_
                                        ? static_cast<uint64_t>(b_off->value_ - a_off->value_) < a_ref->size_
                                        : static_cast<uint64_t>(a_off->value_ - b_off->value_) < b_ref->size_;
