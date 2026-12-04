@@ -40,6 +40,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
@@ -362,15 +363,26 @@ ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const Exp
   if (!CollectWidthOperands(expr, bindings, used, nodes, allow_boundary_inputs)) return {};
   if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
   if (used.empty()) return {expr, nodes};
-  // Boundary tensor parameters are terminal leaves of width expansion: seeding
-  // their identity entries prevents `Substitute` from walking back into a
-  // tensor's own shape when a dynamic extent expands to `tensor.dim(tensor, i)`.
-  for (const auto& [var, binding] : bindings) {
-    if (var != nullptr && binding.expr.get() == var && AsTensorTypeLike(var->GetType())) {
-      used.try_emplace(var, binding.expr);
+  // Each entry in `used` is already expanded in terms of terminal leaves
+  // (literals, resource queries, boundary params, or `tensor.dim(tensor, axis)`).
+  // Substitute in one non-recursive pass over `expr` without walking into
+  // tensor shape types: this stays O(|expr|) (never scanning `bindings`) and
+  // avoids recursing back into a boundary tensor's own dynamic-extent symbol.
+  class WidthSubstituter : public IRMutator {
+   public:
+    explicit WidthSubstituter(const std::unordered_map<const Var*, ExprPtr>& used) : used_(used) {}
+
+   protected:
+    ExprPtr VisitExpr_(const VarPtr& op) override {
+      auto it = used_.find(op.get());
+      return it == used_.end() ? op : it->second;
     }
-  }
-  return {transform_utils::Substitute(expr, used), nodes};
+
+   private:
+    const std::unordered_map<const Var*, ExprPtr>& used_;
+  };
+  WidthSubstituter substituter(used);
+  return {substituter.VisitExpr(expr), nodes};
 }
 
 ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,
