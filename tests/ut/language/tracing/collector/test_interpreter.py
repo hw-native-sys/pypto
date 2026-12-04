@@ -75,7 +75,8 @@ def test_branch_local_chain_walk():
     rt = make_interpreter()
     rt.enter_frame()
     rt.vars.x = "frame"
-    rt._branch_locals.append({"x": "then"})
+    rt._branch_locals.append({})
+    rt.vars.x = "then"
     assert rt.vars.x == "then"
     rt._branch_locals.pop()
     assert rt.vars.x == "frame"
@@ -92,11 +93,11 @@ def test_return_records_single_tuple_none():
     rt = make_interpreter()
     rt.enter_frame()
     rt.return_(7)
-    assert rt._frames[-1].ns["__return__"] == 7
+    assert rt.current_binding("__return__") == (False, 7)
     rt.return_(1, 2)
-    assert rt._frames[-1].ns["__return__"] == (1, 2)
+    assert rt.current_binding("__return__") == (False, (1, 2))
     rt.return_()
-    assert rt._frames[-1].ns["__return__"] is None
+    assert rt.current_binding("__return__") == (False, None)
 
 
 def test_bind_returns_value_and_routes():
@@ -1041,7 +1042,7 @@ def test_partial_then_final_result_binds():
     stored = rt._route_bind("out", done)
     assert rt._construct_stack == []
     assert rt.pending_result() is None
-    assert rt._frames[-1].ns["out"] is stored
+    assert rt.current_binding("out") == (False, stored)
 
 
 def test_close_rejects_unfinished_pending_result():
@@ -1507,6 +1508,125 @@ def test_broad_suppression_cannot_finalize_abandoned_staging():
 
     with pytest.raises(InterpreterError, match="exception abandoned a staged"):
         instrument(kernel, _StagedSema())(_Marker())
+
+
+@pytest.mark.parametrize("left,right", [(True, 1), (1, 1.0), (0.0, -0.0)])
+def test_staged_host_join_preserves_literal_type_and_representation(left, right):
+    def kernel(p, a, b):
+        if p:
+            x = a
+        else:
+            x = b
+        return type(x).__name__, repr(x)
+
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), left, right)
+
+
+def test_host_join_does_not_invoke_opaque_equality():
+    class Opaque:
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            pytest.fail("host join must not execute user equality")
+
+    def kernel(p, a, b):
+        if p:
+            x = a
+        else:
+            x = b
+        return x
+
+    value = Opaque()
+    assert instrument(kernel, _StagedSema())(_Marker(), value, value) is value
+    with pytest.raises(TypeError, match="host value"):
+        instrument(kernel, _StagedSema())(_Marker(), Opaque(), Opaque())
+    # Immutable literal tuples remain valid without delegating equality to
+    # their elements' arbitrary protocols.
+    assert instrument(kernel, _StagedSema())(_Marker(), (2, "x"), tuple([2, "x"])) == (2, "x")
+
+
+def test_binding_classification_follows_branch_owner():
+    observed = []
+
+    class DiscardIf(_StagedIf):
+        def close(self):
+            return Closed(BranchDisposition.DISCARD)
+
+    class Frame(_StagedFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+        def create_if_construct(self, interpreter, predicate, span=None):
+            return DiscardIf(self) if isinstance(predicate, _Marker) else None
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def observe():
+        observed.append((frame.interpreter.current_binding("x"), frame.interpreter.host_bound_names()))
+
+    def kernel(p, staged):
+        x = 1
+        if p:
+            x = staged
+            assert x is staged
+        else:
+            observe()
+        observe()
+        return 0
+
+    assert instrument(kernel, Sema())(_Marker(), _Marker()) == 0
+    assert [binding for binding, _ in observed] == [(True, 1), (True, 1)]
+    assert all("x" in names for _, names in observed)
+
+
+@pytest.mark.parametrize("staged_result", [False, True])
+def test_committed_binding_retains_its_value_classification(staged_result):
+    observed = []
+
+    class Frame(_StagedFrame):
+        def note_interpreter(self, interpreter):
+            self.interpreter = interpreter
+
+    frame = Frame()
+
+    class Sema(NullSema):
+        def begin_frame(self):
+            return frame
+
+    def observe():
+        observed.append(frame.interpreter.current_binding("x"))
+
+    def kernel(p, value):
+        if p:
+            x = value
+        else:
+            x = value
+        observe()
+        return x
+
+    value = _Marker() if staged_result else 2
+    result = instrument(kernel, Sema())(_Marker(), value)
+    assert result is value
+    assert observed == [(not staged_result, value)]
+
+
+def test_host_fact_snapshot_restore_does_not_reclassify_shadowed_binding():
+    # The compatibility API updates the currently visible owner only; discarding
+    # that branch must reveal the original fact alongside the original value.
+    rt, _ = _staged_interpreter()
+    rt.vars.x = 1
+    before = rt.host_bound_names()
+    rt.eval_if(_Marker())
+    rt.vars.x = _Marker()
+    rt.restore_host_bound(before)
+    assert rt.current_binding("x")[0]
+    rt.eval_else()
+    assert rt.current_binding("x") == (True, 1)
 
 
 if __name__ == "__main__":

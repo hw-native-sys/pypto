@@ -1962,5 +1962,23 @@ def test_class_defaults_and_bodies_use_distinct_lexical_environments():
     assert collector.instrument(kernel)(7) == kernel(7) == (8, (99, 8), 8)
 
 
+def test_prepared_body_cache_preserves_source_identity(tmp_path):
+    source = "def kernel(a):\n    return a + 1\n"
+    first_path = tmp_path / "first"
+    second_path = tmp_path / "second"
+    first_path.mkdir()
+    second_path.mkdir()
+    first = _source_kernel(first_path, source)
+    second = _source_kernel(second_path, source)
+    # CPython compares these code objects equal despite distinct filenames.
+    assert first.__code__ == second.__code__
+    first_trace = collector.instrument(first)
+    second_trace = collector.instrument(second)
+    assert first_trace(5) == second_trace(5) == 6
+    assert second_trace.fn.__code__.co_filename == second.__code__.co_filename
+    # Repeated preparation of the same code object still reuses the result.
+    assert collector.instrument(second).fn.__code__ is second_trace.fn.__code__
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

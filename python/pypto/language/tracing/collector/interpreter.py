@@ -85,18 +85,38 @@ class _JoinPoisonedHost:
 
 
 def _host_literals_agree(a: object, b: object) -> bool:
-    """Whether two host values are provably the same literal.
+    """Prove agreement without executing user equality or coercion hooks.
 
-    The join check only needs "same on every path"; an equality that cannot
-    be decided (an object whose ``==`` raises or returns a non-bool, e.g. a
-    numpy array) counts as disagreement — the name is then rejected loudly
-    at its first post-join read instead of silently committing one branch's
-    value.
+    Exact built-in literal types retain both their type and representation
+    (including signed zero). Immutable tuples recurse over the same vocabulary.
+    Other host objects agree only by identity, not by an overloaded comparison
+    that might hide observable state or mutate the trace during a join.
     """
-    try:
-        return bool(a == b)
-    except Exception:  # noqa: BLE001 - undecided equality is disagreement
-        return False
+    pending = [(a, b)]
+    seen: set[tuple[int, int]] = set()
+    literal_types = (type(None), bool, int, float, complex, str, bytes)
+    while pending:
+        left, right = pending.pop()
+        if left is right:
+            continue
+        key = (id(left), id(right))
+        if key in seen:
+            continue
+        seen.add(key)
+        if type(left) is not type(right):
+            return False
+        if type(left) in literal_types:
+            if left != right or repr(left) != repr(right):
+                return False
+        elif type(left) is tuple:
+            lhs = cast(tuple[object, ...], left)
+            rhs = cast(tuple[object, ...], right)
+            if len(lhs) != len(rhs):
+                return False
+            pending.extend(zip(lhs, rhs))
+        else:
+            return False
+    return True
 
 
 @runtime_checkable
@@ -417,18 +437,29 @@ class _WithAdapter(Generic[V]):
         return self._construct.exit_result
 
 
+@dataclass(frozen=True)
+class _LocalBinding:
+    """A value and its bind-result classification owned by one namespace.
+
+    Branch commit/discard moves both together; there is no invocation-global
+    classification set that could disagree with the currently visible value.
+    """
+
+    value: object
+    is_host: bool
+
+
 class _InvocationFrame(Generic[V]):
     """One function invocation: the host locals, the Frame, and the
     interpreter's host-binding facts for it."""
 
-    __slots__ = ("ns", "sema_frame", "host_bound")
+    __slots__ = ("ns", "sema_frame")
 
     def __init__(self, ns: dict[str, object], sema_frame: Frame[V]):
-        self.ns = ns
+        # Parameters have not passed through Frame.bind yet, matching the
+        # existing "was_host_bind" contract of current_binding.
+        self.ns = {name: _LocalBinding(value, False) for name, value in ns.items()}
         self.sema_frame = sema_frame
-        # Names whose most recent instrumented bind stored a host value. The
-        # Frame reads this fact (typed staged initialization) but never mutates it.
-        self.host_bound: set[str] = set()
 
 
 class _Locals(Generic[V]):
@@ -535,9 +566,11 @@ class Interpreter(Generic[V]):
         self._source_file = source_file
         self._frames: list[_InvocationFrame[V]] = []
         self._construct_stack: list[Construct[V]] = []
-        self._branch_locals: list[dict[str, object]] = []
+        self._branch_locals: list[dict[str, _LocalBinding]] = []
         # Each staged if owns its per-branch mapping pair.
-        self._if_branch_locals: dict[IfConstruct[V], tuple[dict[str, object], dict[str, object] | None]] = {}
+        self._if_branch_locals: dict[
+            IfConstruct[V], tuple[dict[str, _LocalBinding], dict[str, _LocalBinding] | None]
+        ] = {}
         # While sites keyed by the hoisted predicate thunk's identity (the
         # source rewriter hoists one stable thunk per source loop).
         self._while_sites: dict[object, WhileConstruct[V]] = {}
@@ -734,11 +767,9 @@ class Interpreter(Generic[V]):
             case HostBinding():
                 self._reject_pending_result("bind")
                 stored = value
-                frame.host_bound.add(name)
             case StagedBinding():
                 self._reject_pending_result("bind")
                 stored = result.value
-                frame.host_bound.discard(name)
             case PartialResultBinding() | FinalResultBinding():
                 if self._pending_result is None:
                     raise InterpreterError(
@@ -748,25 +779,24 @@ class Interpreter(Generic[V]):
                 if result.construct is not self._pending_result:
                     raise InterpreterError("the result binding did not address the exact top Construct")
                 stored = result.value
-                frame.host_bound.discard(name)
                 if isinstance(result, FinalResultBinding):
                     self._finish_pending_result(result.construct)
             case _:  # pragma: no cover - the protocol is closed
                 raise InterpreterError(f"unknown bind result {result!r}")
-        self._write(name, stored)
+        self._write(name, _LocalBinding(stored, isinstance(result, HostBinding)))
         return stored
 
-    def _write(self, name: str, value: object) -> None:
+    def _write(self, name: str, value: _LocalBinding) -> None:
         target = self._branch_locals[-1] if self._branch_locals else self._current_frame().ns
         target[name] = value
 
     def _route_read(self, name: str) -> object:
         for mapping in reversed(self._branch_locals):
             if name in mapping:
-                return self._join_visible(name, mapping[name])
+                return self._join_visible(name, mapping[name].value)
         frame = self._current_frame()
         if name in frame.ns:
-            return self._join_visible(name, frame.ns[name])
+            return self._join_visible(name, frame.ns[name].value)
         raise UnboundLocalError(f"local variable '{name}' referenced before assignment")
 
     @staticmethod
@@ -835,11 +865,11 @@ class Interpreter(Generic[V]):
         self._note_statement()
         frame = self._current_frame()
         if len(values) == 0:
-            frame.ns["__return__"] = None
+            frame.ns["__return__"] = _LocalBinding(None, False)
         elif len(values) == 1:
-            frame.ns["__return__"] = values[0]
+            frame.ns["__return__"] = _LocalBinding(values[0], False)
         else:
-            frame.ns["__return__"] = values
+            frame.ns["__return__"] = _LocalBinding(values, False)
         self._frame().return_(self, list(values) if values else None)
 
     def _check_return_lifetime(self, values: tuple[object, ...]) -> None:
@@ -952,7 +982,7 @@ class Interpreter(Generic[V]):
             construct = IfConstruct[V](bool(pred))
         self._construct_stack.append(construct)
         if construct.is_staged():
-            then: dict[str, object] = {}
+            then: dict[str, _LocalBinding] = {}
             self._branch_locals.append(then)
             self._if_branch_locals[construct] = (then, None)
 
@@ -983,7 +1013,7 @@ class Interpreter(Generic[V]):
             if pair is None or pair[0] is not stashed:
                 raise InterpreterError("the staged if's then mapping must be the top of the mapping chain")
             self._branch_locals.pop()
-            else_mapping: dict[str, object] = {}
+            else_mapping: dict[str, _LocalBinding] = {}
             self._branch_locals.append(else_mapping)
             self._if_branch_locals[top] = (pair[0], else_mapping)
 
@@ -1003,7 +1033,9 @@ class Interpreter(Generic[V]):
             raise InterpreterError(f"expected an open if construct, found {top.kind}")
         return top
 
-    def _merge_branch_locals(self, then: dict[str, object], else_: dict[str, object] | None) -> None:
+    def _merge_branch_locals(
+        self, then: dict[str, _LocalBinding], else_: dict[str, _LocalBinding] | None
+    ) -> None:
         """Commit per-branch locals into the enclosing locals mapping.
 
         A nested staged if closes while an enclosing staged branch is still
@@ -1039,9 +1071,11 @@ class Interpreter(Generic[V]):
         """
         if else_ is not None:
             staged_query = self._frame().is_staged
-            for name, else_value in else_.items():
-                then_value = then.get(name, _UNBOUND)
-                if then_value is not _UNBOUND and staged_query(then_value) != staged_query(else_value):
+            for name, else_binding in else_.items():
+                then_binding = then.get(name)
+                if then_binding is not None and staged_query(then_binding.value) != staged_query(
+                    else_binding.value
+                ):
                     raise TypeError(
                         f"typed staged initialization: {name!r} is staged on one "
                         f"branch of this if and a host value on the other — a "
@@ -1049,7 +1083,7 @@ class Interpreter(Generic[V]):
                         f"Bind a typed constant instead: {name} = pl.const(..., dtype)"
                     )
         branch_locals = [then] if else_ is None else [then, else_]
-        union: dict[str, object] = {}
+        union: dict[str, _LocalBinding] = {}
         for mapping in branch_locals:
             union.update(mapping)
         if not union:
@@ -1059,7 +1093,10 @@ class Interpreter(Generic[V]):
         target.update(union)
 
     def _poison_control_dependent_host_literals(
-        self, union: dict[str, object], then: dict[str, object], else_: dict[str, object] | None
+        self,
+        union: dict[str, _LocalBinding],
+        then: dict[str, _LocalBinding],
+        else_: dict[str, _LocalBinding] | None,
     ) -> None:
         """Replace control-dependent host literals in ``union`` with join poison.
 
@@ -1076,16 +1113,17 @@ class Interpreter(Generic[V]):
         remains control-dependent until an unconditional rebind replaces it.
         """
         staged_query = self._frame().is_staged
-        for name, bound in union.items():
+        for name, binding in union.items():
+            bound = binding.value
             if isinstance(bound, _JoinPoisonedHost) or staged_query(bound):
                 continue  # already poisoned by a nested join, or staged (P2 convergence)
-            then_value = then.get(name, _UNBOUND)
-            else_value = else_.get(name, _UNBOUND) if else_ is not None else _UNBOUND
+            then_value = then[name].value if name in then else _UNBOUND
+            else_value = else_[name].value if else_ is not None and name in else_ else _UNBOUND
             incoming_poison = next(
                 (value for value in (then_value, else_value) if isinstance(value, _JoinPoisonedHost)), None
             )
             if incoming_poison is not None:
-                union[name] = incoming_poison
+                union[name] = _LocalBinding(incoming_poison, binding.is_host)
                 continue
             if then_value is not _UNBOUND and else_value is not _UNBOUND:
                 if (
@@ -1093,10 +1131,13 @@ class Interpreter(Generic[V]):
                     and not staged_query(else_value)
                     and not _host_literals_agree(then_value, else_value)
                 ):
-                    union[name] = _JoinPoisonedHost(
-                        bound,
-                        "is a host value that differs between this if's branches "
-                        f"(then {then_value!r}, else {else_value!r})",
+                    union[name] = _LocalBinding(
+                        _JoinPoisonedHost(
+                            bound,
+                            "is a host value that differs between this if's branches "
+                            f"(then {then_value!r}, else {else_value!r})",
+                        ),
+                        binding.is_host,
                     )
                 continue
             # One branch binds: a rebind of the pre-if value is equally
@@ -1105,18 +1146,24 @@ class Interpreter(Generic[V]):
             # host ``None`` included — presence is explicit here).
             prior = self._visible_binding(name)
             if isinstance(prior, _JoinPoisonedHost):
-                union[name] = prior
+                union[name] = _LocalBinding(prior, binding.is_host)
                 continue
             if prior is _UNBOUND:
-                union[name] = _JoinPoisonedHost(bound, "is a host value not bound on every staged branch")
+                union[name] = _LocalBinding(
+                    _JoinPoisonedHost(bound, "is a host value not bound on every staged branch"),
+                    binding.is_host,
+                )
                 continue
             if staged_query(prior):
                 continue  # the bind-time guards own staged/host flips
             if not _host_literals_agree(bound, prior):
-                union[name] = _JoinPoisonedHost(
-                    bound,
-                    f"is a host value rebound on only one branch of this if "
-                    f"({bound!r} there, {prior!r} before the if)",
+                union[name] = _LocalBinding(
+                    _JoinPoisonedHost(
+                        bound,
+                        f"is a host value rebound on only one branch of this if "
+                        f"({bound!r} there, {prior!r} before the if)",
+                    ),
+                    binding.is_host,
                 )
 
     def eval_and(self, a: object, thunk: Callable[[], object]) -> object:
@@ -1539,10 +1586,10 @@ class Interpreter(Generic[V]):
         """
         for mapping in reversed(self._branch_locals):
             if name in mapping:
-                return mapping[name]
+                return mapping[name].value
         frame = self._current_frame()
         if name in frame.ns:
-            return frame.ns[name]
+            return frame.ns[name].value
         return _UNBOUND
 
     def current_binding(self, name: str) -> tuple[bool, object | None]:
@@ -1556,19 +1603,29 @@ class Interpreter(Generic[V]):
         frame = self._current_frame()
         for mapping in reversed(self._branch_locals):
             if name in mapping:
-                return (name in frame.host_bound, mapping[name])
+                return (mapping[name].is_host, mapping[name].value)
         if name in frame.ns:
-            return (name in frame.host_bound, frame.ns[name])
+            return (frame.ns[name].is_host, frame.ns[name].value)
         return (False, None)
 
     def host_bound_names(self) -> frozenset[str]:
         """A snapshot of the current frame's host-bound names."""
-        return frozenset(self._current_frame().host_bound)
+        visible = dict(self._current_frame().ns)
+        for mapping in self._branch_locals:
+            visible.update(mapping)
+        return frozenset(name for name, binding in visible.items() if binding.is_host)
 
     def restore_host_bound(self, names: Iterable[str]) -> None:
         """Restore a host-binding snapshot (explicit-if branch reset)."""
-        frame = self._current_frame()
-        frame.host_bound = set(names)
+        # Compatibility for explicit-region adapters: restore facts on each
+        # visible binding's owning namespace, never on a separate global set.
+        host_names = frozenset(names)
+        seen: set[str] = set()
+        for mapping in [*reversed(self._branch_locals), self._current_frame().ns]:
+            for name, binding in mapping.items():
+                if name not in seen:
+                    mapping[name] = _LocalBinding(binding.value, name in host_names)
+                    seen.add(name)
 
 
 __all__ = [

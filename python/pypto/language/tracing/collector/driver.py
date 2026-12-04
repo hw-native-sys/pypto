@@ -166,7 +166,7 @@ _INSTRUMENT_CACHE: dict[tuple[str, str, str, int, tuple[str, ...], bool], tuple[
 
 
 @functools.lru_cache(maxsize=1024)
-def _prepared_body(code: types.CodeType, name: str) -> tuple[types.CodeType, str]:
+def _prepared_body(_code_identity: int, code: types.CodeType, name: str) -> tuple[types.CodeType, str]:
     """The rewritten code and event prefix for one kernel body, memoized.
 
     Everything here is a pure function of the kernel's source: the line
@@ -177,9 +177,10 @@ def _prepared_body(code: types.CodeType, name: str) -> tuple[types.CodeType, str
     snapshot, the closure alignment, and the ``FunctionType`` build — stay
     out so each re-trace observes the module state at its own call time.
 
-    Keyed by the code object: a module re-exec mints fresh code objects,
-    so entries never cross an exec boundary, and the cache holds no
-    reference to the kernel, its globals, or its module.
+    The identity component matters: distinct code objects can compare equal
+    even when compiled from different files. Retaining the code object in this
+    bounded cache prevents identity reuse while its entry exists. Entries never
+    cross an exec boundary or retain the kernel, its globals, or its module.
     """
     source_lines, source_start = inspect.getsourcelines(code)
     source = textwrap.dedent("".join(source_lines))
@@ -250,7 +251,7 @@ def instrument(
     Sema per invocation; the default ``NullSema`` provides host
     execution.
     """
-    fn_code, prefix = _prepared_body(kernel.__code__, kernel.__name__)
+    fn_code, prefix = _prepared_body(id(kernel.__code__), kernel.__code__, kernel.__name__)
 
     # The rewritten body can drop annotation-only free variables. Align the
     # remaining closure cells by name rather than tuple position, and reject
