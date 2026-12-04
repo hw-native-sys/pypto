@@ -852,7 +852,11 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
         return ast.NamedExpr(target=e.target, value=_route_expr(ctx, e.value))
     # Input: ``lambda x: x + a``; output: ``lambda x: x + rt.vars.a``.
     if isinstance(e, ast.Lambda):
-        shadow = frozenset(_param_names(e.args))
+        # Walrus binders belong to this lambda, just like its parameters.
+        # Defaults still execute in the enclosing scope.
+        locals_ = set(_param_names(e.args))
+        _collect_expr(e.body, locals_)
+        shadow = frozenset(locals_)
         return ast.Lambda(
             args=_rewrite_params(ctx, e.args), body=_route_expr(ctx.with_shadow(shadow), e.body)
         )
@@ -898,15 +902,15 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
             body=_route_expr(ctx, e.body), test=_route_expr(ctx, e.test), orelse=_route_expr(ctx, e.orelse)
         )
     # Input: ``a and b`` or ``a or b``; output: a lazy trace-interpreter resolver call.
-    # The stdlib tree flattens boolean chains (``a and b and c``); fold from
-    # the left so each value's thunk wraps the accumulated left side.
+    # Build the lazy suffix from the right. A left fold would truth-test a
+    # short-circuited operand again at each enclosing resolver call.
     if isinstance(e, ast.BoolOp):
         op = "eval_and" if isinstance(e.op, ast.And) else "eval_or"
-        acc = _route_expr(ctx, e.values[0])
-        for value in e.values[1:]:
-            # Keep the RHS lazy so host short-circuit evaluation is preserved.
-            thunk = ast.Lambda(args=_empty_args(), body=_route_expr(ctx, value))
-            acc = _call(_rt_attr(ctx, op), [acc, thunk])
+        values = [_route_expr(ctx, value) for value in e.values]
+        acc = values[-1]
+        for value in reversed(values[:-1]):
+            thunk = ast.Lambda(args=_empty_args(), body=acc)
+            acc = _call(_rt_attr(ctx, op), [value, thunk])
         return acc
     # Input: ``a + b``; output: ``rt.vars.a + rt.vars.b``.
     if isinstance(e, ast.BinOp):
@@ -1652,17 +1656,23 @@ def _match_row(ctx: _Ctx, stmt: ast.Match) -> list[_AnyStmt]:
 
     The subject is evaluated once. Pattern values and guards route outer
     reads, while binders remain native until synchronized into ``rt.vars``.
-    Guards run before that synchronization because host matching binds names
-    before evaluating a guard. A guarded-away or never-executed binder is
-    synchronized defensively so an unread local remains unbound.
+    Successful captures synchronize before evaluating the guard, so a false
+    guard still publishes its bindings. Unmatched captures remain unbound.
     """
-    all_binders: set[str] = set()
     cases: list[ast.match_case] = []
     for case in stmt.cases:
-        binders_list = _pattern_binders(case.pattern)
-        binders = frozenset(binders_list)
-        all_binders |= binders
-        body: list[_AnyStmt] = [_assign(_route_target(ctx, _n_store(n)), _n(n)) for n in binders_list]
+        binders_list = list(dict.fromkeys(_pattern_binders(case.pattern)))
+        # A successful pattern binds before its guard, even when that guard is
+        # false. Publish captures exactly once here; post-match sync would
+        # overwrite assignments made by the selected case body.
+        sync = [_call(_rt_attr(ctx, "bind"), [ast.Constant(value=name), _n(name)]) for name in binders_list]
+        guard = _route_expr(ctx, case.guard) if case.guard is not None else ast.Constant(value=True)
+        if sync:
+            guard = ast.Subscript(
+                value=ast.Tuple(elts=[*sync, guard], ctx=ast.Load()),
+                slice=ast.Constant(value=-1),
+                ctx=ast.Load(),
+            )
         body_first = case.body[0].lineno if case.body else None
         case_colon = (
             ctx.comments.last_colon_in(getattr(case, "lineno", stmt.lineno), body_first)
@@ -1672,26 +1682,14 @@ def _match_row(ctx: _Ctx, stmt: ast.Match) -> list[_AnyStmt]:
         case_lo = (
             case_colon if case_colon is not None else (body_first - 1 if body_first else stmt.lineno - 1)
         )
-        body.extend(_rewrite_body(ctx, case.body, case_lo))
         cases.append(
             ast.match_case(
                 pattern=_route_pattern(ctx, case.pattern),
-                guard=_route_expr(ctx.with_shadow(binders), case.guard) if case.guard is not None else None,
-                body=body,
+                guard=guard if sync or case.guard is not None else None,
+                body=_rewrite_body(ctx, case.body, case_lo),
             )
         )
-    rows: list[_AnyStmt] = [ast.Match(subject=_route_expr(ctx, stmt.subject), cases=cases)]
-    for n in sorted(all_binders):
-        sync = _assign(_route_target(ctx, _n_store(n)), _n(n))
-        rows.append(
-            ast.Try(
-                body=[sync],
-                handlers=[ast.ExceptHandler(type=_n("UnboundLocalError"), name=None, body=[ast.Pass()])],
-                orelse=[],
-                finalbody=[],
-            )
-        )
-    return rows
+    return [ast.Match(subject=_route_expr(ctx, stmt.subject), cases=cases)]
 
 
 def _policy_error(ctx: _Ctx, node: ast.AST, what: str) -> RewriteError:

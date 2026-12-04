@@ -1663,5 +1663,72 @@ def test_transfer_in_inner_loop_else_binds_to_outer():
             assert events == native_events, (kind, keyword)
 
 
+def test_lambda_assignment_expression_keeps_its_local_scope():
+    def kernel(a):
+        local_values = list(map(lambda _: ((a := 2), a)[1], [None]))
+        return a, local_values[0]
+
+    assert collector.instrument(kernel)(7) == kernel(7) == (7, 2)
+
+
+def test_boolean_chain_checks_each_operand_once():
+    class Once:
+        def __init__(self):
+            self.calls = 0
+
+        def __bool__(self):
+            self.calls += 1
+            return self.calls > 1
+
+    def kernel(value):
+        return value and 2 and 3
+
+    native, traced = Once(), Once()
+    assert kernel(native) is native
+    assert collector.instrument(kernel)(traced) is traced
+    assert native.calls == traced.calls == 1
+
+
+def test_match_body_rebinding_is_not_overwritten_by_capture():
+    def kernel():
+        match [1]:
+            case [x]:
+                x = 2
+        return x
+
+    assert collector.instrument(kernel)() == kernel() == 2
+
+
+def test_match_false_guard_preserves_captures_for_next_case():
+    def kernel():
+        x = 0
+        match [1]:
+            case [x] if False:
+                pass
+            case _ if x:
+                return 7
+        return 0
+
+    assert collector.instrument(kernel)() == kernel() == 7
+
+
+def test_unmatched_capture_does_not_resolve_shadowed_exception_name():
+    def kernel(UnboundLocalError):
+        match []:
+            case [x]:
+                return x
+        return UnboundLocalError
+
+    assert collector.instrument(kernel)(3) == kernel(3) == 3
+
+
+def test_async_source_prepares_as_synchronous_collector_body():
+    # The collector deliberately de-asyncs the kernel; no await is introduced.
+    async def kernel(a):
+        return a + 1
+
+    assert collector.instrument(kernel)(7) == 8
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

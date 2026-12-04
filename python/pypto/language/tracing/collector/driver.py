@@ -217,7 +217,9 @@ def _compile_instrumented(
     emitted_tree = ast.parse(emitted)
     original_tree = ast.parse(source)
     original_fn = next(
-        node for node in ast.walk(original_tree) if isinstance(node, ast.FunctionDef) and node.name == name
+        node
+        for node in ast.walk(original_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
     )
     emitted_fn = next(
         node for node in ast.walk(emitted_tree) if isinstance(node, ast.FunctionDef) and node.name == name

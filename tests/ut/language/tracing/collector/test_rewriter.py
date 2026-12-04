@@ -327,7 +327,7 @@ def test_chained_and_or():
     # chained ``a and b and c`` is left-nested in the tree — the
     # recursion preserves short-circuit either way.
     out = emit("def k(a, b, c):\n    return a and b and c\n")
-    assert "rt.eval_and(rt.eval_and(rt.vars.a, lambda: rt.vars.b), lambda: rt.vars.c)" in out
+    assert "rt.eval_and(rt.vars.a, lambda: rt.eval_and(rt.vars.b, lambda: rt.vars.c))" in out
     out = emit("def k(a, b, c):\n    return a or (b and not c)\n")
     assert "rt.eval_or(rt.vars.a, lambda: rt.eval_and(rt.vars.b, lambda: rt.eval_not(rt.vars.c)))" in out
 
@@ -494,7 +494,7 @@ def test_class_decorator_and_base_route_kernel_locals():
 def test_match_row():
     """``match`` row: the subject, pattern
     value-expressions and guards read-redirect; case bodies get the full
-    statement rows prefixed by the native→instrumented binder sync."""
+    statement rows after the native→instrumented binder sync in the guard."""
     out = emit(
         "def k(tag, base):\n"
         "    match tag:\n"
@@ -514,19 +514,18 @@ def test_match_row():
     )
     assert "match rt.vars.tag:" in out
     assert "rt.vars.r = rt.vars.base" in out
-    assert "rt.vars.a = a" in out
-    assert "rt.vars.rest = rest" in out
-    assert "if rt.vars.base > 0" in out
+    assert "rt.bind('a', a)" in out
+    assert "rt.bind('rest', rest)" in out
+    assert "rt.vars.base > 0" in out
     assert "rt.vars.r = rt.vars.a + len(rt.vars.rest)" in out
-    assert "case Point(px, py):" in out  # a global — stays native
+    assert "case Point(px, py) if" in out  # a global — stays native
     assert "case colors.RED:" in out  # a global — stays native
     assert "rt.vars.r = rt.vars.px + rt.vars.py" in out
-    assert "rt.vars.val = val" in out
+    assert "rt.bind('val', val)" in out
 
 
-def test_match_guard_reads_binder_natively():
-    """the guard evaluates *before* the binder sync (host ``match`` binds
-    first) — binder reads stay native, other instrumented reads redirect."""
+def test_match_guard_reads_synchronized_binder():
+    """Successful captures are visible to routed reads before guard evaluation."""
     out = emit(
         "def k(tag, base):\n"
         "    match tag:\n"
@@ -536,7 +535,7 @@ def test_match_guard_reads_binder_natively():
         "            r = -1\n"
         "    return r\n"
     )
-    assert "case [a] if a > 0:" in out  # `a` is a real local at guard time
+    assert "case [a] if (rt.bind('a', a), rt.vars.a > 0)[-1]:" in out
     assert "rt.vars.r = rt.vars.a + rt.vars.base" in out
 
 
