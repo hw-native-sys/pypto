@@ -21,7 +21,7 @@ from pypto.pypto_core import DataType
         ("frontend_tuple", True),
         ("bare_alias", True),
         ("negative_axis", True),
-        ("partial_fixed_axis", False),
+        ("partial_fixed_axis", True),
         ("runtime_axis_extent", False),
         ("forged_tuple", False),
         ("dynamic_axis", False),

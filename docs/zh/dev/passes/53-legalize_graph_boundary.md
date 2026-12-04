@@ -169,10 +169,7 @@ provenance 与 codegen 不会对「这个结果指向哪块 buffer」产生分�
 都静默丢掉 provenance。落在 runtime 分配区间的形参则正确地取不到实参：那块 buffer 由
 runtime 创建，没有可继承的调用方 root。
 
-**被外提的 view 形状必须是编译期常量。** 回放直接从录制模板里抄 view 的 `shapes` 和
-`strides`，只 patch `buffer_addr` 和 `start_offset`，所以从边界标量读出来的 extent 会把
-第一次调用的形状套到后续调用的 buffer 上。回放不变的 extent 会被接受，理由和别处一样：
-它不可能变化，冻结它什么也改变不了。
+**调用方必须能推导外提 view 的形状。** 调用方先重建 view 再提交，Graph key 包含该边界 view 的形状和步长。留在 Graph 内的 view 仍要求 extent 和偏移在同一份录制中保持不变，因为回放会直接使用录制值。
 
 **view 有三种结局，而不是两种。** 回放把 `BOUNDARY_VIEW` 还原为
 `boundary.start_offset + packed_offset`，其中 `packed_offset` 是**第一次**调用时录下的
@@ -246,10 +243,7 @@ verifier 都拒绝的 IR。
 | `tensor.full` | orchestration codegen 在调用点同样没有它的降级路径，外提只是把失败挪个地方。Step D 直接拒绝它 |
 | 循环内的 create | 它是**每次迭代一份**的新 buffer。把 N 份塌缩成一个形参会让各迭代互相别名，而本该重新串行化它们的跨任务依赖边，是更早的 [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md) 推导出来的 |
 
-无论外提与否，录制都无法复现从边界标量读出来的 **shape**：extent 会被抄进节点、缓冲
-区地址由它推出，而回放不会重新执行函数体，所以后续调用即使 extent 更大，拿到的仍是
-第一次调用的 buffer —— 这是错误的地址布局，不是 fallback。Step D 在 Step C 之前就拒
-绝这种写法，因此 Step C 外提的每个分配的 shape 都是编译期常量。
+在循环和条件分支外，Step C 可以外提形状能由调用方从边界输入推导的分配。条件分支内的字面量形状也可以外提。运行时形状的分配保留在原分支下，其 extent 必须在每份录制中保持不变，或者由 Graph key 中的输入推导。每份匹配的录制都保留自己的形状和布局。
 
 ### 前置条件：Graph 的返回值必须直接指名形参
 
@@ -296,13 +290,13 @@ runtime 中都能直接按类型解码数值。
 | 至多 64 个标量形参 | `GRAPH_MAX_SCALAR_ARGS`。在 Step A 之后检查：Step A 会**新增**标量形参，所以上提前放得下的签名，上提后可能放不下 |
 | 不允许 runtime 分配边界输出 | `Out` 描述只写访问，调用方提供存储时合法。调用方向（call-site direction）支持 `OutputExisting` 和 `InOut`；拒绝请求新分配的 `ArgDirection::Output` |
 | 标量形参必须是 `In` | 边界标量按值传入、由调用点回放 |
-| 启动宽度可由整数常量和本轮资源数计算 | Graph 内的 `system.available_cluster_count()`、`system.available_aiv_count()` 读取本轮编排固定的资源数。整数表达式（如 `min(20, available_cluster_count())`）及其局部别名在各次回放中给出相同的启动宽度。外提的 GM pipe 分配会在调用方重建表达式，不会引用 Graph 局部别名。边界标量决定的宽度仍被拒绝，因为录制的启动参数不会在各次调用间更新。宽度必须能在所有支持的资源数下安全求值并保持为正，且不能依赖 Graph 的分支条件。整除与取模要求被除数非负且除数为正。资源宽度表达式在展开局部绑定后最多包含 4096 个节点。 |
+| 启动宽度必须能从录制时的输入计算 | 可使用正整数字面量、安全的本轮资源表达式，或对参与 GraphConfig key 的输入使用受支持的整数运算。每个 key 保留自己的启动宽度。封闭资源表达式对所有支持的资源数都必须安全且结果为正。整除与取模要求能证明被除数非负且除数为正。展开后的资源表达式最多包含 4096 个节点。外提的 GM pipe 分配会在调用方重建受支持的宽度表达式，包括读取边界张量的维度。 |
 | 只能返回自己的形参 | 缓存调用跳过录制函数体，计算返回值因而不可用；`return c`（`c` 为 `InOut` 形参）是合法的别名。外层 Graph 完成号是独立的 Submit 结果，首次和缓存调用均有效 |
-| 每条路径录制的节点数在 1..1024 之间 | `graph_execution_storage_layout` 既拒绝 0 个节点，也拒绝超过 `GRAPH_MAX_NODES` 的。对允许的条件分支，较小的分支给出下界，较大的分支给出上界。循环内的 launch 按迭代次数计入而非按词法调用点计 1；`system.task_dummy` 也计入——它 lower 成 `rt_submit_dummy_task`，且 `ExpandManualPhaseFence` 会自动插入。分配同样会记节点。codegen 会收集一个语句列表里所有符合条件的 create（中间夹着 launch 不会打断批次），再按每次 `alloc_tensors` 最多 `kAllocTensorsArgs`（16）个打包。它的三条不合格规则里有两条在这里不可能触发（shape 读局部变量已被按非常量拒绝；SSA 下不可能出现已声明的 var），这些 create 是**精确**计数的。第三条可能触发——被注入的 GM pipe buffer 在其 `core_num` 读到 body-local 时会离开共享批次，而这只有 emitter 的 use-resolution 才知道——所以这类按最坏情况各计 1 个节点。批量大小和 GM-pipe 判定与 emitter 共用 `utils/alloc_batching.h`，而非各自重述。与本表其他检查不同，这一项在外提步骤**之后**才计数：Step C 会*移除*分配节点，按外提前的函数体计会拒掉本来放得下的 Graph，也会与 verifier 不一致——后者是从改写后的 IR 重新推导同一个计数的 |
-| 运行时循环 / 分支内不得有分配 | 每次分配都记一个节点，所以数量随调用变化就是拓扑随调用变化 |
-| 分配的 shape 必须是编译期常量 | 录制会把 shape 抄进节点并据此推出缓冲区地址；读取边界标量的 shape 会被冻结在首次调用的值上 |
+| 每条路径录制的节点数在 1..1024 之间 | 对允许的条件分支，较小和较大的分支分别决定上下界。循环按迭代计数，dummy task 和 Graph 内分配也计入。符合条件的分配批量提交，每批最多 `kAllocTensorsArgs`（16 个）。Pass 和 verifier 在外提后共用 `utils/alloc_batching.h` 中的计数逻辑。 |
+| 录制循环的迭代次数必须是常量 | 运行时变化的循环会改变录制的 launch 或分配数量。可参与 key 的 `if` 可以在不同录制中选择不同分支。 |
+| 分配形状在单次录制中必须不变 | 形状可以从边界元数据或参与 key 的标量派生。张量数据和任务输出无法决定录制的分配形状。 |
 | 区域内不得有 `tensor.full` | orchestration codegen 没有它的 lowering，会按 misplaced tensor op 拒绝 |
-| 运行时循环 / `while` / `if` 内不得有 launch | 录制在首次调用时定死拓扑并原样回放，因此随调用变化的 launch 次数或分支会静默重放第一次的形状 |
+| launch 所在分支在同一份录制中必须固定 | 条件可读取参与 key 的标量或边界元数据。每条分支都必须符合录制节点数限制。 |
 | 任务实参里不得内联计算**逐次变化**的标量 | Step A 只上提**具名**的派生值；写在调用处的内联表达式没有名字可提、也没有边界 slot，会被冻结在首次调用的值上。回放不变的表达式会被接受 —— 冻结它是无害的 |
 | Graph 不能调用 Graph | runtime 无法在正在录制的 graph 内部再录一个 graph |
 | 调用点必须传满全部形参 | `Submit` 通常允许只传前缀、由 runtime 分配尾部 `Out` 形参；Graph 没有这种尾部 |
@@ -335,9 +329,7 @@ verifier 拒绝本 pass 刚刚产出的 IR。
 
 ## 尚未处理
 
-外提**循环内**的分配 —— 它是每次迭代一份的新 buffer，调用点得分配一组而不是一个
-（见 Step C）。外提 shape 读自边界标量的分配 —— Step D 直接拒绝，而不是在调用点重
-建它。以及把超过 128 个张量的边界自动打包进 scratch arena。
+循环内的分配每次迭代都使用新的 buffer，因此留在循环内。条件分支内的运行时形状分配也留在原分支。超过 128 个张量的边界目前无法自动打包进 scratch arena。
 
 也没有任何东西会把调用点的分配提出调用方自己的循环：create 落在 launch 的紧前面，
 所以每次调用仍然拿到自己的 buffer。收益在于这块 buffer 现在来自普通的可回收堆而不

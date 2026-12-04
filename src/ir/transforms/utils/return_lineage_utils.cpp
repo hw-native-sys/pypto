@@ -979,8 +979,7 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
     return record(ExternalReturnedParamIndices(func));
   }
 
-  // Graph boundary analyses do not propagate tensor roots through If merges yet.
-  BodyIndexCollector index(/*collect_if_merges=*/func->func_type_ != FunctionType::Graph);
+  BodyIndexCollector index(/*collect_if_merges=*/true);
   index.VisitStmt(func->body_);
   if (index.returns.size() != 0) {
     auto tail = func->body_;

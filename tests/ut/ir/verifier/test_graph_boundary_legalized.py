@@ -193,9 +193,9 @@ def test_tensor_full_in_the_region_is_reported():
     assert any("tensor.full" in m for m in messages), messages
 
 
-def test_runtime_shaped_allocation_is_reported():
-    """A frozen shape is a wrong address layout, so the property must catch it."""
-    src = (
+def test_boundary_scalar_shaped_allocation_is_accepted_and_data_dependent_is_reported():
+    """Boundary-scalar shapes key GraphConfig; in-graph tensor.read shapes are reported."""
+    ok_src = (
         "@pl.program\n"
         "class P:\n"
         "    @pl.function(type=pl.FunctionType.Graph)\n"
@@ -211,8 +211,27 @@ def test_runtime_shaped_allocation_is_reported():
         "        self.layer(a, c, n)\n"
         "        return c\n"
     )
-    messages = [d.message for d in _graph_diags(pl.parse_program(src))]
-    assert any("not a compile-time constant" in m for m in messages), messages
+    assert _graph_diags(pl.parse_program(ok_src)) == []
+
+    bad_src = (
+        "@pl.program\n"
+        "class P:\n"
+        "    @pl.function(type=pl.FunctionType.Graph)\n"
+        "    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], "
+        "c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], meta: pl.Tensor[[1], pl.INT32]) "
+        "-> pl.Tensor[[128, 128], pl.FP32]:\n"
+        "        dyn = pl.cast(pl.tensor.read(meta, [0]), pl.INDEX)\n"
+        "        _s: pl.Tensor[[dyn], pl.FP32] = pl.create_tensor([dyn], pl.FP32)\n"
+        f"{GRAPH_BODY}"
+        "    @pl.function\n"
+        "    def main(self, a: pl.Tensor[[128, 128], pl.FP32], "
+        "c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], meta: pl.Tensor[[1], pl.INT32]) "
+        "-> pl.Tensor[[128, 128], pl.FP32]:\n"
+        "        self.layer(a, c, meta)\n"
+        "        return c\n"
+    )
+    messages = [d.message for d in _graph_diags(pl.parse_program(bad_src))]
+    assert any("GraphConfig" in m for m in messages), messages
 
 
 # ---------------------------------------------------------------------------

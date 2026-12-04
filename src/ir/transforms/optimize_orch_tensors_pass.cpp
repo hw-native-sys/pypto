@@ -1577,7 +1577,16 @@ class SliceInputStridesOptimizer {
       // Seed them so non-SSA parameter writes remain visible at branch joins.
       for (const auto& param : func->params_) BindStorage(param.get(), TypeStorage(param->GetType()));
       if (auto bindings = caller_bindings_.find(func->name_); bindings != caller_bindings_.end()) {
-        for (const auto& [index, value] : bindings->second) BindStorage(func->params_[index].get(), value);
+        for (const auto& [index, value] : bindings->second) {
+          const auto& param = func->params_[index];
+          auto local = value;
+          if (func->func_type_ == FunctionType::Graph && local.packed_nd) {
+            // Keep the constraint on the actual pitches, but spell a packed
+            // parameter's strides in the scope where its views are inferred.
+            local.strides = TypeStorage(param->GetType()).strides;
+          }
+          BindStorage(param.get(), std::move(local));
+        }
       }
       auto previous = current_function_;
       current_function_ = func->name_;
@@ -1604,7 +1613,10 @@ class SliceInputStridesOptimizer {
         for (const auto dependent : dependents[index]) {
           auto& child = constraints_[dependent];
           const bool sliced = child.sliced || constraints_[index].sliced;
-          const bool conflict = pitch_conflict[dependent] || pitch_conflict[index];
+          // A reshape computes new strides from its result shape. Only
+          // packedness and slice provenance cross its input edge.
+          const bool conflict =
+              pitch_conflict[dependent] || (!child.requires_packed_nd && pitch_conflict[index]);
           const bool packed_nd = child.packed_nd && constraints_[index].packed_nd &&
                                  !(child.uses_inherited_pitch && pitch_conflict[index]);
           if (sliced == child.sliced && packed_nd == child.packed_nd &&
@@ -1630,7 +1642,7 @@ class SliceInputStridesOptimizer {
       // inside the loop. Indexed edges permit cycles without a fixed-point walk.
       // Extern operands can keep different pitches after a join, but a
       // zero-copy reshape still needs packed input on every incoming path.
-      ValidateConstraints(descriptor_roots_, false);
+      ValidateConstraints(std::move(descriptor_roots_), false);
       ValidateConstraints(std::move(constraint_roots_), true);
 
       for (const auto& [name, params] : aiv_bindings_) {
@@ -1875,14 +1887,16 @@ class SliceInputStridesOptimizer {
         if (visited[index]) continue;
         visited[index] = true;
         const auto& constraint = constraints_[index];
-        if (!require_consensus && constraint.requires_packed_nd) {
-          constraint_roots_.push_back(index);
+        if (constraint.requires_packed_nd) {
+          CHECK_SPAN(constraint.packed_nd, *constraint.span)
+              << "tensor.reshape requires packed ND storage on every reaching path, as does shaped ND "
+                 "tensor.view";
           continue;
         }
         if (require_consensus) {
           CHECK_SPAN(constraint.consistent, *constraint.span)
               << "AIV tensor argument requires consistent physical strides across loop carries and branches, "
-                 "and graph calls; tensor.reshape requires packed ND storage, as does shaped ND tensor.view; "
+                 "and graph calls; "
                  "pass the full parent tensor and use parent-relative indices instead";
         }
         pending.insert(pending.end(), constraint.parents.begin(), constraint.parents.end());
@@ -2201,15 +2215,18 @@ class SliceInputStridesOptimizer {
                   IsOp(call, "tensor.reshape") ||
                   (IsOp(call, "tensor.view") && call->args_.size() >= 2 && info.layout == TensorLayout::ND &&
                    (!tensor->tensor_view_ || tensor->tensor_view_->layout == TensorLayout::ND));
-              if (requires_packed_nd &&
-                  (source.layout != TensorLayout::ND ||
-                   !AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                            tensor->shape_, TensorLayout::ND)))) {
+              if (requires_packed_nd) {
+                // The original result type already describes the new shape.
+                // Its AIV consumers depend on contiguity of the source on
+                // every path, even if those paths have different row pitches.
+                source.packed_nd &=
+                    source.layout == TensorLayout::ND &&
+                    AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                            tensor->shape_, TensorLayout::ND));
                 info.sliced = source.sliced;
-                info.consistent = false;
-                info.packed_nd = false;
-                info.constraint = source.constraint;
-                constraints_[AddConstraint(info, call->span_)].requires_packed_nd = true;
+                info.packed_nd &= source.packed_nd;
+                info.constraint = AddConstraint(source, call->span_);
+                constraints_[*info.constraint].requires_packed_nd = true;
                 return info;
               }
               auto args = call->args_;
@@ -2222,13 +2239,7 @@ class SliceInputStridesOptimizer {
               info.packed_nd &= source.packed_nd;
               info.consistent = source.consistent;
               info.constraint = source.constraint;
-              if (requires_packed_nd && info.constraint) {
-                auto& constraint = constraints_[AddConstraint(info, call->span_)];
-                constraint.requires_packed_nd = true;
-                constraint.uses_inherited_pitch = info.packed_nd;
-              } else {
-                RecordInheritedPitch(info, call->span_);
-              }
+              RecordInheritedPitch(info, call->span_);
               return info;
             }
           }
@@ -2269,6 +2280,36 @@ class SliceInputStridesOptimizer {
         for (size_t i = 0; i < params.size() - ctx; ++i) {
           auto value = ArgumentStorage(callee, args, supplied, i, submit);
           if (!value) continue;
+          if (callee->func_type_ == FunctionType::Graph && value->packed_nd) {
+            const auto formal = AsTensorTypeLike(params[i]->GetType());
+            const auto actual = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
+            const auto declared = TypeStorage(params[i]->GetType());
+            auto shapes_compatible = [&]() {
+              if (!formal || !actual || formal->shape_.size() != actual->shape_.size()) return false;
+              std::unordered_map<const Var*, ExprPtr> bindings;
+              for (size_t d = 0; d < formal->shape_.size(); ++d) {
+                const auto& fdim = formal->shape_[d];
+                const auto& adim = actual->shape_[d];
+                if (auto fvar = AsVarLike(fdim)) {
+                  auto [it, inserted] = bindings.emplace(fvar.get(), adim);
+                  if (!inserted && !AreExprsEqual(it->second, adim)) return false;
+                } else if (!AreExprsEqual(fdim, adim)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            // Only rebind a pitch for matching shapes (including binding a
+            // symbolic formal dim to a concrete or caller-local actual dim).
+            // A packed allocation of a mismatched static width cannot
+            // establish the formal's pitch, including at a later call site.
+            value->packed_nd =
+                formal && actual && declared.packed_nd &&
+                (AreExprVectorsEqual(value->strides, declared.strides) ||
+                 (AreExprVectorsEqual(value->strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                          actual->shape_, TensorLayout::ND)) &&
+                  shapes_compatible()));
+          }
           auto [binding, inserted] = bindings.emplace(i, *value);
           if (inserted) {
             binding->second = SeedStorage(*value, span);
