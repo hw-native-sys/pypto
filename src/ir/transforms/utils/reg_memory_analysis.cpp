@@ -97,8 +97,18 @@ class RegisterRoots : public IRVisitor {
   // A dynamic write makes the allocation user-managed. Excluding the
   // whole alias group avoids rejecting a static read after a dynamic write.
   std::set<const Var*> dynamic_roots;
+  std::map<const Var*, const Var*> plain_aliases;
 
  protected:
+  void VisitStmt_(const AssignStmtPtr& stmt) override {
+    if (auto source = AsVarLike(stmt->value_)) {
+      auto binding = plain_aliases.find(source.get());
+      plain_aliases.emplace(stmt->var_.get(),
+                            binding == plain_aliases.end() ? source.get() : binding->second);
+    }
+    IRVisitor::VisitStmt_(stmt);
+  }
+
   void VisitStmt_(const IfStmtPtr& stmt) override {
     if (!stmt->return_vars_.empty()) {
       RecordYields(stmt->then_body_);
@@ -288,7 +298,9 @@ class InitializationChecker : public IRVisitor {
       int64_t begin = *effect.begin * bytes, end = *effect.end * bytes;
       auto root = Root(effect.target);
       if (effect.access == ArgEffect::Read) {
-        CHECK_SPAN(!roots_.roots.count(effect.root.get()) || Contains(root, begin, end), call->span_)
+        CHECK_SPAN(!roots_.roots.count(effect.root.get()) || caller_managed_.count(root) ||
+                       Contains(root, begin, end),
+                   call->span_)
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
@@ -414,6 +426,7 @@ class InitializationChecker : public IRVisitor {
   // A selection between distinct allocations has its own analysis key.
   // Its MemRef is provisional and cannot prove writes to either source.
   std::map<const Var*, const Var*> selection_roots_;
+  std::set<const Var*> caller_managed_;
   // Tuple copies share the per-field lookup table.
   std::map<const Var*, std::shared_ptr<const std::vector<const Var*>>> tuple_selection_roots_;
 
@@ -425,6 +438,7 @@ class InitializationChecker : public IRVisitor {
     const Var* root = nullptr;
     std::optional<int64_t> origin;
     int64_t prefix = 0;
+    bool caller_managed = false;
   };
 
   [[nodiscard]] const Var* SelectionRoot(const ExprPtr& expr) const {
@@ -469,13 +483,18 @@ class InitializationChecker : public IRVisitor {
     std::vector<bool> changed(stmt->return_vars_.size());
     for (size_t i = 0; i < changed.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
-      if (!SelectionRoot(carry->initValue_)) continue;
       const auto& backedge = stmt->body_->yield_values_[i];
-      if (trips == 0 || backedge.get() == carry.get() || backedge == carry->initValue_) {
+      auto backedge_var = AsVarLike(backedge);
+      const auto alias = roots_.plain_aliases.find(backedge_var.get());
+      const auto* source = alias == roots_.plain_aliases.end() ? backedge_var.get() : alias->second;
+      if (trips == 0 || source == carry.get() || backedge == carry->initValue_) {
         BindSelectionAlias(carry, carry->initValue_);
         BindSelectionAlias(stmt->return_vars_[i], carry);
         continue;
       }
+      if (!As<TileType>(carry->GetType())) continue;
+      // A plain Tile with the same address can still be a conditional result.
+      // Only a proven identity backedge can reuse the initializer's facts.
       changed[i] = true;
       // A rebinding loop can enter later iterations with a different Tile.
       // Start those carries without a prefix proof unless entry is single-trip.
@@ -489,23 +508,24 @@ class InitializationChecker : public IRVisitor {
   }
 
   template <typename LoopPtr>
-  [[nodiscard]] std::vector<std::optional<int64_t>> ReadLoopExits(const LoopPtr& stmt,
-                                                                  const std::vector<bool>& changed) const {
-    std::vector<std::optional<int64_t>> exits(changed.size());
+  [[nodiscard]] std::vector<std::optional<YieldRegion>> ReadLoopExits(
+      const LoopPtr& stmt, const std::vector<bool>& changed) const {
+    std::vector<std::optional<YieldRegion>> exits(changed.size());
     for (size_t i = 0; i < changed.size(); ++i) {
-      if (changed[i]) exits[i] = ReadRegion(stmt->body_->yield_values_[i]).prefix;
+      if (changed[i]) exits[i] = ReadRegion(stmt->body_->yield_values_[i]);
     }
     return exits;
   }
 
   void PublishLoopExits(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
-                        const std::vector<std::optional<int64_t>>& exits, bool nonempty) {
+                        const std::vector<std::optional<YieldRegion>>& exits, bool nonempty) {
     for (size_t i = 0; i < results.size(); ++i) {
       const auto exit = exits[i];
       if (!exit.has_value()) continue;
       // After rollback, the seed represents the zero-trip path.
-      auto prefix = nonempty ? *exit : std::min(*exit, ReadRegion(carries[i]->initValue_).prefix);
-      RecordSelection(results[i], prefix);
+      auto seed = nonempty ? *exit : ReadRegion(carries[i]->initValue_);
+      RecordSelection(results[i], std::min(exit->prefix, seed.prefix),
+                      exit->caller_managed || seed.caller_managed);
     }
   }
 
@@ -547,7 +567,9 @@ class InitializationChecker : public IRVisitor {
 
   [[nodiscard]] YieldRegion ReadRegion(const ExprPtr& value) const {
     auto tile = As<TileType>(value->GetType());
-    YieldRegion region{Root(value), TileByteOrigin(tile), 0};
+    auto root = Root(value);
+    YieldRegion region{root, TileByteOrigin(tile), 0,
+                       caller_managed_.count(root) != 0 || roots_.dynamic_roots.count(root) != 0};
     if (!region.root || !region.origin) return region;
     auto state = initialized_.find(region.root);
     if (state == initialized_.end()) return region;
@@ -560,8 +582,9 @@ class InitializationChecker : public IRVisitor {
     return region;
   }
 
-  void RecordSelection(const VarPtr& result, int64_t prefix) {
+  void RecordSelection(const VarPtr& result, int64_t prefix, bool caller_managed) {
     selection_roots_[result.get()] = result.get();
+    if (caller_managed) caller_managed_.insert(result.get());
     auto tile = As<TileType>(result->GetType());
     auto begin = TileByteOrigin(tile);
     if (!begin) return;
@@ -587,7 +610,8 @@ class InitializationChecker : public IRVisitor {
         }
         continue;
       }
-      RecordSelection(result, std::min(then_exit.prefix, else_exit.prefix));
+      RecordSelection(result, std::min(then_exit.prefix, else_exit.prefix),
+                      then_exit.caller_managed || else_exit.caller_managed);
     }
   }
 
