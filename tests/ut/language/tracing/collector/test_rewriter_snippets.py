@@ -307,8 +307,6 @@ ERROR_SNIPPETS = [
     ("getattr_nonliteral", "def k(a):\n    return getattr(a, a)\n"),
     ("getattr_starred", "def k(a, b):\n    return getattr(a, *b)\n"),
     ("returned_genexp", "def k(values, a):\n    return (v + a for v in values)\n"),
-    ("returned_genexp_alias", "def k(values, a):\n    g = (v + a for v in values)\n    return g\n"),
-    ("returned_genexp_in_container", "def k(values, a):\n    g = (v + a for v in values)\n    return (g,)\n"),
     ("await", "async def k(a):\n    return await a\n"),
 ]
 

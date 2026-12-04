@@ -177,21 +177,6 @@ def test_nested_global_to_module_name_passes_through():
     assert "global g" in out
 
 
-def test_returned_generator_alias_is_rejected():
-    """A generator bound to a local and then returned escapes the instrumented
-    frame exactly like a directly returned one — its lazy parts read the
-    interpreter after the driver closed it."""
-    err = _errors("def k(values, a):\n    g = (v + a for v in values)\n    return g\n")
-    assert "returned generator escapes" in str(err)
-
-
-def test_returned_generator_in_container_is_rejected():
-    """A container returned with a leaked generator inside escapes the same
-    way (``return (g,)``)."""
-    err = _errors("def k(values, a):\n    g = (v + a for v in values)\n    return (g,)\n")
-    assert "returned generator escapes" in str(err)
-
-
 def test_await_in_kernel_body_is_rejected():
     """The kernel clone is de-asynced (rebuilt as a plain ``def``), so a
     surviving ``await`` would fail at Python compile time with a foreign
@@ -221,13 +206,6 @@ def test_policy_error_carries_line_offset():
     with pytest.raises(RewriteError) as excinfo:
         emit_kernel("def k(a):\n    x = a\n    del x\n", "k", line_offset=10)
     assert excinfo.value.lineno == 13  # del on dedented line 3, offset 10
-
-
-def test_returned_generator_through_subscript_is_rejected():
-    """Indexing a container that holds the generator picks it back out
-    (``return [g][0]``) — the same escape as returning the container itself."""
-    err = _errors("def k(values, a):\n    g = (v + a for v in values)\n    return [g][0]\n")
-    assert "returned generator escapes" in str(err)
 
 
 def test_eagerly_indexed_comprehension_still_passes():

@@ -31,7 +31,7 @@ address it. The interpreter removes it when a binding reports
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
-from types import TracebackType
+from types import FrameType, GeneratorType, TracebackType
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from .interface import (
@@ -831,6 +831,7 @@ class Interpreter(Generic[V]):
         """
         self._reject_finalized("return")
         self._reject_pending_result("return")
+        self._check_return_lifetime(values)
         self._note_statement()
         frame = self._current_frame()
         if len(values) == 0:
@@ -840,6 +841,43 @@ class Interpreter(Generic[V]):
         else:
             frame.ns["__return__"] = values
         self._frame().return_(self, list(values) if values else None)
+
+    def _check_return_lifetime(self, values: tuple[object, ...]) -> None:
+        """Reject an actual returned generator retaining this invocation.
+
+        Lexical rewrite checks cannot know what a loop carried or a Boolean
+        expression selected. This return boundary sees those values before the
+        frame closes. Visit only exact built-in containers and native generators;
+        do not call user attributes or iterate arbitrary objects/generators.
+        Identity memoization bounds work to the reachable built-in value graph.
+        External calls and opaque objects retain the existing trust boundary.
+        """
+        pending: list[object] = list(values)
+        seen: set[int] = set()
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if type(value) is GeneratorType:
+                # Some stubs omit None, but CPython clears gi_frame on close.
+                frame = cast(FrameType | None, value.gi_frame)
+                if frame is None:
+                    continue  # exhausted/closed generators retain no live frame
+                # The globals mapping also contains an injected interpreter for
+                # safe generators. Only names the lazy code actually references
+                # constitute a dependency; closure cells live in f_locals.
+                if any(frame.f_globals.get(name) is self for name in value.gi_code.co_names) or any(
+                    captured is self for captured in frame.f_locals.values()
+                ):
+                    raise InterpreterError("a returned generator escapes the instrumented frame")
+                pending.extend(frame.f_locals.values())
+            elif type(value) in (tuple, list, set, frozenset):
+                pending.extend(cast(Iterable[object], value))
+            elif type(value) is dict:
+                mapping = cast(dict[object, object], value)
+                pending.extend(mapping.keys())
+                pending.extend(mapping.values())
 
     def begin_for(self, iterable: object) -> Iterable[object]:
         """Prepare a ``for`` iterable and install its Construct.

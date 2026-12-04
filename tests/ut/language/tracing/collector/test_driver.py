@@ -11,6 +11,7 @@
 instrumented kernel returns the same value and the same side effects as
 native execution."""
 
+import importlib.util
 import inspect
 import sys
 from collections.abc import Callable
@@ -1694,6 +1695,8 @@ def test_match_body_rebinding_is_not_overwritten_by_capture():
         match [1]:
             case [x]:
                 x = 2
+            case _:
+                raise AssertionError("unexpected subject")
         return x
 
     assert collector.instrument(kernel)() == kernel() == 2
@@ -1707,6 +1710,8 @@ def test_match_false_guard_preserves_captures_for_next_case():
                 pass
             case _ if x:
                 return 7
+            case _:
+                pass
         return 0
 
     assert collector.instrument(kernel)() == kernel() == 7
@@ -1717,6 +1722,8 @@ def test_unmatched_capture_does_not_resolve_shadowed_exception_name():
         match []:
             case [x]:
                 return x
+            case _:
+                pass
         return UnboundLocalError
 
     assert collector.instrument(kernel)(3) == kernel(3) == 3
@@ -1728,6 +1735,231 @@ def test_async_source_prepares_as_synchronous_collector_body():
         return a + 1
 
     assert collector.instrument(kernel)(7) == 8
+
+
+def test_class_method_reads_enclosing_function_not_class_attribute():
+    def kernel(x):
+        x = x + 1
+
+        class C:
+            x = 99
+
+            def read(self):
+                return x
+
+        return C().read()
+
+    assert collector.instrument(kernel)(7) == kernel(7) == 8
+
+
+def test_class_comprehension_uses_class_only_for_first_iterable():
+    def kernel(x):
+        x = x + 1
+
+        class C:
+            x = [1, 2]
+            values = [x for _ in x]
+
+        return C.values
+
+    assert collector.instrument(kernel)(7) == kernel(7) == [8, 8]
+
+
+def _source_kernel(tmp_path, source):
+    # Source-backed cases exercise intentionally unbound locals or version-gated
+    # syntax without asking the test module's type checker to accept them.
+    path = tmp_path / "source_kernel.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location("source_kernel", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.kernel
+
+
+def test_comprehension_filters_see_all_lexical_targets(tmp_path):
+    kernel = _source_kernel(
+        tmp_path, "def kernel(y):\n    return [y for x in [0, 1] if x == 0 or y for y in [0]]\n"
+    )
+    assert collector.instrument(kernel)(1) == kernel(1) == [0]
+
+
+def test_comprehension_later_iterable_reads_its_unbound_local(tmp_path):
+    kernel = _source_kernel(tmp_path, "def kernel(xs, y):\n    return [x for x in xs for y in y]\n")
+    with pytest.raises(UnboundLocalError):
+        kernel([1], [2])
+    with pytest.raises(UnboundLocalError):
+        collector.instrument(kernel)([1], [2])
+
+
+@pytest.mark.parametrize("kind", ["nested", "boolean", "loop"])
+def test_generator_cannot_escape_via_lazy_value_paths(kind):
+    def nested(a, values):
+        return (v for v in (x + a for x in values))
+
+    def boolean(a, values):
+        return False or (x + a for x in values)
+
+    def loop(a, values):
+        g = None
+        for done in (False, True):
+            if done:
+                return g
+            g = (x + a for x in values)
+
+    kernel = {"nested": nested, "boolean": boolean, "loop": loop}[kind]
+    native = kernel(3, [1, 2])
+    assert native is not None
+    assert list(native) == [4, 5]
+    # Reject at trace return, before a caller can iterate a dead interpreter.
+    with pytest.raises(collector.InterpreterError, match="generator.*instrumented frame"):
+        collector.instrument(kernel)(3, [1, 2])
+
+
+def test_read_free_returned_generator_and_consumed_replacement_are_valid():
+    def kernel(values):
+        return (v for v in values)
+
+    assert list(collector.instrument(kernel)([1, 2])) == [1, 2]
+
+
+def test_reflection_on_routed_kernel_locals_is_rejected():
+    from pypto.language.tracing.collector.rewriter import RewriteError  # noqa: PLC0415
+
+    def read_locals():
+        x = 1
+        return locals()["x"]
+
+    def read_vars():
+        _x = 1
+        return vars()["_x"]
+
+    assert read_locals() == read_vars() == 1
+    for kernel in (read_locals, read_vars):
+        with pytest.raises(RewriteError, match="locals|vars"):
+            collector.instrument(kernel)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12")
+def test_type_parameter_does_not_capture_interpreter_prefix(tmp_path):
+    kernel = _source_kernel(tmp_path, "def kernel[rt](x):\n    return x\n")
+    assert collector.instrument(kernel)(7) == 7
+
+
+@pytest.mark.parametrize("kind", ["alias", "container", "chain", "subscript", "cycle"])
+def test_generator_return_lifetime_follows_actual_aliases(kind):
+    def kernel(a, values, spelling):
+        g = (v + a for v in values)
+        if spelling == "alias":
+            return g
+        if spelling == "container":
+            return (g,)
+        if spelling == "chain":
+            first = {"generator": g}
+            second = [first]
+            return second
+        if spelling == "cycle":
+            container: list[object] = [g]
+            container.append(container)
+            return container
+        return [g][0]
+
+    with pytest.raises(collector.InterpreterError, match="generator.*instrumented frame"):
+        collector.instrument(kernel)(3, [1], kind)
+
+
+@pytest.mark.parametrize("replacement", ["list", "literal", "closed", "safe_generator"])
+def test_safe_generator_replacement_is_not_lexically_tainted(replacement):
+    def kernel(a, values, mode):
+        g = (v + a for v in values)
+        if mode == "list":
+            g = list(g)
+        elif mode == "literal":
+            g = 4
+        elif mode == "closed":
+            g.close()
+        else:
+            g = (v for v in values)
+        return g
+
+    result = collector.instrument(kernel)(3, [1, 2], replacement)
+    if replacement == "list":
+        assert result == [4, 5]
+    elif replacement == "literal":
+        assert result == 4
+    elif replacement == "closed":
+        assert list(result) == []
+    else:
+        assert list(result) == [1, 2]
+
+
+def test_return_lifetime_handles_cycles_without_touching_opaque_objects():
+    class Opaque:
+        def __getattr__(self, name):
+            pytest.fail("lifetime check called a user attribute")
+
+        def __iter__(self):
+            pytest.fail("lifetime check called a user iterator")
+
+    class OpaqueList(list):
+        def __iter__(self):
+            raise AssertionError("lifetime check iterated a list subclass")
+
+    def kernel(value, sequence):
+        first = [value, sequence]
+        second = {"back": first}
+        first.append(second)
+        return first
+
+    value, sequence = Opaque(), OpaqueList()
+    result = collector.instrument(kernel)(value, sequence)
+    assert result[0] is value and result[1] is sequence
+    assert result[2]["back"] is result
+
+
+def test_vars_with_explicit_object_remains_supported():
+    class Box:
+        number = 0
+
+    def kernel(value):
+        return vars(value)
+
+    box = Box()
+    box.number = 8
+    assert collector.instrument(kernel)(box) == kernel(box) == {"number": 8}
+
+
+@pytest.mark.parametrize("choice", ["boolean", "conditional", "subscript", "empty_comprehension"])
+def test_unselected_generator_does_not_escape(choice):
+    def kernel(a, values, spelling):
+        if spelling == "boolean":
+            return True or (v + a for v in values)
+        if spelling == "conditional":
+            return 4 if True else (v + a for v in values)
+        if spelling == "subscript":
+            return [4, (v + a for v in values)][0]
+        return [(v + a for v in values) for _ in []]
+
+    assert collector.instrument(kernel)(3, [1], choice) == kernel(3, [1], choice)
+
+
+def test_class_defaults_and_bodies_use_distinct_lexical_environments():
+    def kernel(x):
+        x = x + 1
+
+        class C:
+            x = 99
+            read = lambda self: x  # noqa: E731 - lambda inside a class is the test case
+
+            def method(self, default=x):
+                return default, x
+
+            class Inner:
+                value = x
+
+        return C().read(), C().method(), C.Inner.value
+
+    assert collector.instrument(kernel)(7) == kernel(7) == (8, (99, 8), 8)
 
 
 if __name__ == "__main__":

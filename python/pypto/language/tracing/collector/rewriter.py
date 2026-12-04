@@ -222,17 +222,16 @@ class _Ctx:
     ``policy`` enables rewrite-subset checks in the kernel body and disables
     them inside nested helper definitions, which execute as host plumbing.
     ``comments`` carries the source's line-indexed comments for statement
-    attachment. ``gen_leaks`` holds the kernel-scope names currently bound
-    to a generator whose lazy parts reference the interpreter handle — a
-    value the kernel must not let escape through a return (see
-    ``_leaks_generators``); it is shared by reference with shadow children
-    so a comprehension-context walrus marks the kernel-scope name.
+    attachment. Return-lifetime safety belongs to the interpreter, which sees
+    the actual values after control flow and rebinding; this pass only rejects
+    syntactically direct generator escapes.
     """
 
     __slots__ = (
         "prefix",
         "instrumented",
         "shadow",
+        "enclosing_function_shadow",
         "names",
         "_temp",
         "policy",
@@ -240,7 +239,6 @@ class _Ctx:
         "future_annotations",
         "line_offset",
         "_escapes_memo",
-        "gen_leaks",
     )
 
     def __init__(
@@ -252,11 +250,13 @@ class _Ctx:
         comments: _Comments | None = None,
         future_annotations: bool = False,
         line_offset: int = 0,
-        gen_leaks: set[str] | None = None,
     ):
         self.prefix = prefix
         self.instrumented = instrumented
         self.shadow: frozenset[str] = frozenset()
+        # A class namespace resolves its own body but is not a closure scope
+        # for methods, lambdas, nested classes, or comprehension bodies.
+        self.enclosing_function_shadow: frozenset[str] | None = None
         self.names = names  # every name in the kernel (temp/prefix avoidance)
         self._temp = 0
         self.policy = policy
@@ -269,7 +269,6 @@ class _Ctx:
         # the rewrite consults the same subtrees many times, so each
         # (node, kinds, depth) answer is computed once.
         self._escapes_memo: dict[tuple[int, int, int], bool] = {}
-        self.gen_leaks: set[str] = set() if gen_leaks is None else gen_leaks
 
     def with_shadow(self, extra: frozenset[str]) -> "_Ctx":
         child = _Ctx(
@@ -280,9 +279,17 @@ class _Ctx:
             self.comments,
             self.future_annotations,
             self.line_offset,
-            self.gen_leaks,
         )
         child.shadow = self.shadow | extra
+        child.enclosing_function_shadow = self.enclosing_function_shadow
+        return child
+
+    def nested_scope(self, extra: frozenset[str]) -> "_Ctx":
+        """Enter a lexical function scope, skipping any enclosing class locals."""
+        child = self.with_shadow(extra)
+        if self.enclosing_function_shadow is not None:
+            child.shadow = self.enclosing_function_shadow | extra
+        child.enclosing_function_shadow = None
         return child
 
     def span(self, node: ast.AST) -> tuple[int, int] | None:
@@ -621,6 +628,12 @@ def _all_names(  # noqa: PLR0912 - one branch per named-identifier site
             names.add(node.id)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
+            # PEP 695 binders are strings on type-parameter nodes, so they do
+            # not appear as ast.Name reads when otherwise unused.
+            for tp in getattr(node, "type_params", None) or ():
+                tp_name = getattr(tp, "name", None)
+                if isinstance(tp_name, str):
+                    names.add(tp_name)
         elif isinstance(node, ast.Attribute):
             names.add(node.attr)
         elif isinstance(node, ast.arg):
@@ -649,13 +662,6 @@ def _all_names(  # noqa: PLR0912 - one branch per named-identifier site
                 names.add(node.rest)
         elif isinstance(node, ast.MatchClass):
             names.update(node.kwd_attrs)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            # PEP 695 type parameters carry names the stdlib stubs do not
-            # expose; collect them through the generic attribute.
-            for tp in getattr(node, "type_params", None) or ():
-                tp_name = getattr(tp, "name", None)
-                if isinstance(tp_name, str):
-                    names.add(tp_name)
     return frozenset(names)
 
 
@@ -751,17 +757,15 @@ def _route_target(ctx: _Ctx, target: ast.expr) -> ast.expr:
 
 
 def _rewrite_comp_generators(ctx: _Ctx, generators: Sequence[ast.comprehension]) -> list[ast.comprehension]:
-    """Rewrite a comprehension's generators under Python's incremental
-    scoping: generator i's iterable resolves BEFORE its own target binds
-    (it sees the targets of generators 0..i-1 plus the enclosing scope —
-    ``for y in y`` reads the ENCLOSING ``y``), its conditions see its own
-    target too, and the element (routed separately) sees every target."""
+    """Only the leftmost iterable evaluates in the enclosing scope.
+
+    All targets are lexical locals throughout the comprehension body, including
+    filters and later iterables that execute before one target's first binding.
+    """
     out: list[ast.comprehension] = []
-    bound: frozenset[str] = frozenset()
-    for gen in generators:
-        iter_ctx = ctx.with_shadow(bound)
-        bound = bound | _names_in_target(gen.target)
-        body_ctx = ctx.with_shadow(bound)
+    body_ctx = ctx.nested_scope(_comp_shadow(generators))
+    for index, gen in enumerate(generators):
+        iter_ctx = ctx if index == 0 else body_ctx
         out.append(
             ast.comprehension(
                 target=gen.target,
@@ -841,8 +845,6 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
         name = e.target.id
         if name in ctx.instrumented and name not in ctx.shadow:
             routed = _route_expr(ctx, e.value)
-            if _leaks_generators(ctx, routed):
-                ctx.gen_leaks.add(name)
             return _call(
                 _rt_attr(ctx, "bind"),
                 [ast.Constant(value=name), routed],
@@ -858,15 +860,14 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
         _collect_expr(e.body, locals_)
         shadow = frozenset(locals_)
         return ast.Lambda(
-            args=_rewrite_params(ctx, e.args), body=_route_expr(ctx.with_shadow(shadow), e.body)
+            args=_rewrite_params(ctx, e.args), body=_route_expr(ctx.nested_scope(shadow), e.body)
         )
     # Comprehensions: ``[x + a for x in values if p]`` — each generator's
-    # iterable resolves in the scope of the earlier generators; targets,
-    # conditions, and the element see the comprehension's own binders as
-    # native (incrementally, per _rewrite_comp_generators).
+    # first iterable resolves in the enclosing scope; every other expression
+    # sees all comprehension targets as lexical locals.
     if isinstance(e, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
         generators = _rewrite_comp_generators(ctx, e.generators)
-        child = ctx.with_shadow(_comp_shadow(e.generators))
+        child = ctx.nested_scope(_comp_shadow(e.generators))
         elt = _route_expr(child, e.elt)
         if isinstance(e, ast.ListComp):
             return ast.ListComp(elt=elt, generators=generators)
@@ -876,7 +877,7 @@ def _route_expr(ctx: _Ctx, e: ast.expr) -> ast.expr:  # noqa: PLR0912 - one bran
     # Input: ``{x: a for x in values}``; route keys, values, and generators.
     if isinstance(e, ast.DictComp):
         generators = _rewrite_comp_generators(ctx, e.generators)
-        child = ctx.with_shadow(_comp_shadow(e.generators))
+        child = ctx.nested_scope(_comp_shadow(e.generators))
         return ast.DictComp(
             key=_route_expr(child, e.key), value=_route_expr(child, e.value), generators=generators
         )
@@ -1167,7 +1168,6 @@ def _rewrite_row(ctx: _Ctx, stmt: _AnyStmt) -> list[_AnyStmt]:  # noqa: PLR0912 
             if isinstance(t, ast.Name) and t.id == "__class__":
                 raise _policy_error(ctx, t, "__class__ reassignment")
         value = _route_expr(ctx, stmt.value)
-        _mark_generator_targets(ctx, stmt.targets, value)
         targets = [_route_target(ctx, t) for t in stmt.targets]
         return [_assign_multi(targets, value)]
     # Input: ``x += a``; output: ``rt.vars.x += rt.vars.a``.
@@ -1187,7 +1187,6 @@ def _rewrite_row(ctx: _Ctx, stmt: _AnyStmt) -> list[_AnyStmt]:  # noqa: PLR0912 
         if stmt.value is None:
             return []  # bare annotation: name is local-but-unbound; reads error host-faithfully
         value = _route_expr(ctx, stmt.value)
-        _mark_generator_targets(ctx, [stmt.target], value)
         return [_assign(_route_target(ctx, stmt.target), value)]
     # Input: ``return a``; output: a temp, ``rt.return_``, and a host guard.
     if isinstance(stmt, ast.Return):
@@ -1702,6 +1701,12 @@ def _check_forbidden_call(ctx: _Ctx, call: ast.Call) -> None:
     func = call.func
     if isinstance(func, ast.Name) and func.id in ("eval", "exec", "compile", "__import__"):
         raise _policy_error(ctx, func, f"{func.id}()")
+    # Kernel bindings live in the interpreter, not Python's native locals.
+    # vars(obj) remains valid: it inspects an explicit object's namespace.
+    if isinstance(func, ast.Name) and (
+        func.id == "locals" or (func.id == "vars" and not call.args and not call.keywords)
+    ):
+        raise _policy_error(ctx, func, f"{func.id}() on instrumented locals")
     if isinstance(func, ast.Name) and func.id in ("getattr", "setattr", "hasattr", "delattr"):
         if len(call.args) < 2 or not (
             isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str)
@@ -1727,88 +1732,33 @@ def _genexp_lazy_parts_reference_rt(ctx: _Ctx, routed: ast.GeneratorExp) -> bool
     )
 
 
-def _reads_leaked_name(ctx: _Ctx, routed: ast.expr) -> bool:
-    """Is ``routed`` a read of a kernel local currently holding a leaked
-    generator — the exact ``rt.vars.<name>`` shape the router emits?"""
-    return (
-        isinstance(routed, ast.Attribute)
-        and routed.attr in ctx.gen_leaks
-        and isinstance(routed.value, ast.Attribute)
-        and routed.value.attr == "vars"
-        and isinstance(routed.value.value, ast.Name)
-        and routed.value.value.id == ctx.prefix
-    )
+def _leaks_generators(ctx: _Ctx, routed: ast.expr) -> bool:
+    """Early diagnosis only where returned syntax certainly carries a generator.
 
-
-def _leaks_generators(ctx: _Ctx, routed: ast.expr) -> bool:  # noqa: PLR0911 - one branch per shape
-    """Does a routed expression's value carry a generator that outlives the
-    invocation?
-
-    The wave-1 refusal checked only a directly returned generator expression;
-    an alias (``g = (v + a for v in values); return g``) or a container
-    (``return (g,)``) escaped it and failed at the caller's iteration with the
-    misleading "nested function escaped" error. The value taint flows through
-    container literals and their indexing, plain aliasing assignments
-    (tracked in ``ctx.gen_leaks``), eagerly evaluated comprehensions,
-    ``rt.bind`` (a
-    kernel-scope walrus), and ``rt.eval_and``/``rt.eval_or`` — each may carry
-    the generator itself. Calls are the trust boundary: an eagerly consuming
-    call (``list(g)``, ``sum(g)``) is a legal, working shape, and a starred
-    element unpacks (iterates) its operand eagerly, so neither is tainted.
+    Selection (Boolean expressions, conditionals, subscripts, comprehensions)
+    and executable dataflow belong to Interpreter.return_: inspecting all possible
+    values here would incorrectly reject unselected generators or safe overwrites.
+    Literal containers and a walrus preserve their values without selection.
     """
     if isinstance(routed, ast.GeneratorExp):
         return _genexp_lazy_parts_reference_rt(ctx, routed)
-    if _reads_leaked_name(ctx, routed):
-        return True
-    # Input: ``(rt.vars.g, 1)``; the literal carries the generator out.
     if isinstance(routed, (ast.Tuple, ast.List, ast.Set)):
-        return any(_leaks_generators(ctx, el) for el in routed.elts)
-    # Input: ``[rt.vars.g][0]``; indexing a container picks the carried
-    # generator out (the index itself evaluates eagerly and never carries).
-    if isinstance(routed, ast.Subscript):
-        return _leaks_generators(ctx, routed.value)
+        return any(_leaks_generators(ctx, element) for element in routed.elts)
     if isinstance(routed, ast.Dict):
         return any(
             _leaks_generators(ctx, part)
-            for part in [*(k for k in routed.keys if k is not None), *routed.values]
+            for part in [*(key for key in routed.keys if key is not None), *routed.values]
         )
-    # Input: ``[rt.vars.g for i in data]``; the comprehension evaluates
-    # eagerly inside the invocation — only a generator it carries leaks.
-    if isinstance(routed, (ast.ListComp, ast.SetComp)):
-        return _leaks_generators(ctx, routed.elt)
-    if isinstance(routed, ast.DictComp):
-        return _leaks_generators(ctx, routed.key) or _leaks_generators(ctx, routed.value)
-    # Input: ``rt.vars.g if c else 0``; the selected branch may be the value.
-    if isinstance(routed, ast.IfExp):
-        return _leaks_generators(ctx, routed.body) or _leaks_generators(ctx, routed.orelse)
-    # Input: ``rt.bind("g", rt.vars.values)`` / ``rt.eval_or(rt.vars.g, ...)``;
-    # the interpreter call returns (or selects) the carried value.
     if isinstance(routed, ast.Call):
         func = routed.func
         if (
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
             and func.value.id == ctx.prefix
-            and func.attr in ("bind", "eval_and", "eval_or")
+            and func.attr == "bind"
         ):
-            return any(_leaks_generators(ctx, a) for a in routed.args)
-        return False
+            return _leaks_generators(ctx, routed.args[-1])
     return False
-
-
-def _mark_generator_targets(ctx: _Ctx, targets: Sequence[ast.expr], value: ast.expr) -> None:
-    """Record kernel-scope names that receive a leaked generator.
-
-    Only a plain-name target stores the value object itself; tuple/list
-    targets unpack (iterate) it, so their bound items are not the generator.
-    The rewrite walks statements in lexical order, and a return reading the
-    name always follows its binding in executable code, so the mark lands
-    before any return consults it.
-    """
-    if _leaks_generators(ctx, value):
-        for t in targets:
-            if isinstance(t, ast.Name):
-                ctx.gen_leaks.add(t.id)
 
 
 def _return_row(ctx: _Ctx, stmt: ast.Return) -> list[_AnyStmt]:
@@ -2053,9 +2003,15 @@ def _nested_def_row(ctx: _Ctx, stmt: ast.FunctionDef | ast.AsyncFunctionDef) -> 
     """Preserve a nested function while redirecting outer reads and its binding."""
     locals_ = frozenset(_param_names(stmt.args))
     inner = _Ctx(
-        ctx.prefix, ctx.instrumented, ctx.names, policy=False, future_annotations=ctx.future_annotations
+        ctx.prefix,
+        ctx.instrumented,
+        ctx.names,
+        policy=False,
+        future_annotations=ctx.future_annotations,
+        line_offset=ctx.line_offset,
     )
-    inner.shadow = ctx.shadow | locals_
+    inherited = ctx.enclosing_function_shadow
+    inner.shadow = (ctx.shadow if inherited is None else inherited) | locals_
     collected: set[str] = set()
     for s in stmt.body:
         _collect_stmt(s, collected, ctx.line_offset)
@@ -2086,9 +2042,16 @@ def _classdef_row(ctx: _Ctx, stmt: ast.ClassDef) -> list[_AnyStmt]:
     for s in stmt.body:
         _collect_stmt(s, collected, ctx.line_offset)
     inner = _Ctx(
-        ctx.prefix, ctx.instrumented, ctx.names, policy=False, future_annotations=ctx.future_annotations
+        ctx.prefix,
+        ctx.instrumented,
+        ctx.names,
+        policy=False,
+        future_annotations=ctx.future_annotations,
+        line_offset=ctx.line_offset,
     )
-    inner.shadow = ctx.shadow | frozenset(collected)
+    inherited = ctx.enclosing_function_shadow
+    inner.enclosing_function_shadow = ctx.shadow if inherited is None else inherited
+    inner.shadow = inner.enclosing_function_shadow | frozenset(collected)
     new_cls = ast.ClassDef(
         name=stmt.name,
         bases=[_route_expr(ctx, b) for b in stmt.bases],
