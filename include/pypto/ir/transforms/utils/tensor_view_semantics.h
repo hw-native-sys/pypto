@@ -305,6 +305,20 @@ constexpr int kNzDivideStepBudget = scalar_offset_facts::kScalarOffsetProofStepB
 using scalar_offset_facts::IsProvableMultipleOf;
 using scalar_offset_facts::IsProvableNonNegative;
 
+// TSTORE's GM descriptor counts whole boxes, while the tile's valid shape
+// counts elements. Keep the same division and batch geometry at both stages.
+inline std::vector<ExprPtr> NzStorePartitionShape(const std::vector<ExprPtr>& valid, DataType dtype,
+                                                  const Span& span) {
+  const auto index = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
+  const auto groups = [&](const ExprPtr& extent, int64_t divisor) -> ExprPtr {
+    if (const auto fixed = As<ConstInt>(extent)) return index(fixed->value_ / divisor);
+    return MakeFloorDiv(extent, index(divisor), span);
+  };
+  const int64_t c0 = NzC0Elems(dtype);
+  constexpr int64_t rows = kNzFractalRow;
+  return {index(1), groups(valid[1], c0), groups(valid[0], rows), index(rows), index(c0)};
+}
+
 /// Block a ``tile.load``'s ``valid_shape`` into NZ coordinates.
 ///
 /// Unlike ``BlockNzShape`` the row extent may be dynamic: a ragged last tile

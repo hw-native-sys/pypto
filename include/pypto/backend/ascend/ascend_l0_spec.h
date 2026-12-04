@@ -103,6 +103,8 @@ struct AscendL0Spec {
   int acc_to_nz_gm_store_max_cols = 0;
   bool supports_bf16_mat_to_bias = false;
   AscendL0CostModel cost_model{};
+  /// Local TSTORE can atomically add into a BF16 destination.
+  bool supports_bf16_tstore_atomic = false;
 
   [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype, const DataType& bias_dtype) const;
   [[nodiscard]] int GetL0cMAlignment(const DataType& accumulator_dtype) const;

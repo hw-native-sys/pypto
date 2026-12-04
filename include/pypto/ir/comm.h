@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 
 namespace pypto {
@@ -63,6 +64,11 @@ enum class AtomicType : int {
   kNone = 0,
   kAdd = 1,
 };
+
+inline bool IsAtomicAddDtype(DataType dtype) {
+  return dtype == DataType::FP32 || dtype == DataType::BF16 || dtype == DataType::FP16 ||
+         dtype == DataType::INT32 || dtype == DataType::INT16 || dtype == DataType::INT8;
+}
 
 // Shared PyPTO IR tags. Each operation validates its supported engines.
 enum class CommEngine : int {

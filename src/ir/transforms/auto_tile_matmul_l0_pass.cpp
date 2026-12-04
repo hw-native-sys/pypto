@@ -198,6 +198,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/auto_tile_matmul_l0/internal.h"
 
 namespace pypto {
@@ -783,14 +784,18 @@ struct DirectGmStoreInfo {
   CallPtr call;
   bool blocked_nz = false;
   int64_t full_m = 0;
+  int64_t c0 = 0;
 
   [[nodiscard]] bool is_nz() const { return full_m != 0; }
 };
 
-std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
-  if (!IsOp(call, "tile.store") || (call->args_.size() != 3 && call->args_.size() != 4)) {
-    return std::nullopt;
-  }
+std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call, bool allow_valid_window = true) {
+  // Per-channel words are relative to the original Acc column. Reusing their
+  // base on each N subtile would apply the first set of columns repeatedly.
+  if (!IsOp(call, "tile.store") || GetFixpipeScaleOperand(call)) return std::nullopt;
+  const auto scalar = GetFixpipeScalarOperand(call);
+  const size_t data_args = call->args_.size() - static_cast<size_t>(scalar != nullptr);
+  if (data_args != 3 && data_args != 4) return std::nullopt;
   auto offsets = As<MakeTuple>(call->args_[1]);
   auto output = AsVarLike(call->args_[2]);
   auto tensor = output ? AsTensorTypeLike(output->GetType()) : nullptr;
@@ -799,7 +804,7 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
   if (!is_nz) {
     const size_t rank = offsets->elements_.size();
     if (rank < 2 || tensor->shape_.size() != rank) return std::nullopt;
-    if (call->args_.size() == 4) {
+    if (data_args == 4) {
       auto source = As<TileType>(call->args_[0]->GetType());
       auto shape = As<MakeTuple>(call->args_[3]);
       if (!source || source->shape_.size() != 2 || !shape || shape->elements_.size() != rank) {
@@ -822,19 +827,24 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
   }
 
   auto source = As<TileType>(call->args_[0]->GetType());
-  if (!source || source->shape_.size() != 2 || source->dtype_ != DataType::FP32 ||
-      source->GetMemorySpace() != MemorySpace::Acc || tensor->dtype_ != DataType::FP32) {
+  if (!source || source->shape_.size() != 2 || source->GetMemorySpace() != MemorySpace::Acc) {
     return std::nullopt;
   }
+  const auto c0 = tensor_view_semantics::NzC0Elems(tensor->dtype_);
   const auto view = tile_view_semantics::GetEffectiveTileView(*source);
   if (view.valid_shape.size() != 2) return std::nullopt;
-  auto rows = As<ConstInt>(source->shape_[0]);
-  auto cols = As<ConstInt>(source->shape_[1]);
-  auto valid_rows = As<ConstInt>(view.valid_shape[0]);
-  auto valid_cols = As<ConstInt>(view.valid_shape[1]);
-  if (!rows || !cols || !valid_rows || !valid_cols || rows->value_ <= 0 || cols->value_ <= 0 ||
-      rows->value_ % 16 != 0 || cols->value_ % 16 != 0 || rows->value_ != valid_rows->value_ ||
-      cols->value_ != valid_cols->value_) {
+  auto rows = As<ConstInt>(view.valid_shape[0]);
+  auto cols = As<ConstInt>(view.valid_shape[1]);
+  auto physical_rows = As<ConstInt>(source->shape_[0]);
+  auto physical_cols = As<ConstInt>(source->shape_[1]);
+  if (!rows || !cols || !physical_rows || !physical_cols || rows->value_ <= 0 || cols->value_ <= 0 ||
+      rows->value_ % 16 != 0 || cols->value_ % 16 != 0 || rows->value_ > physical_rows->value_ ||
+      cols->value_ > physical_cols->value_) {
+    return std::nullopt;
+  }
+  // A canonical split-K rewrite reconstructs the original full-grid carry.
+  if (!allow_valid_window &&
+      (rows->value_ != physical_rows->value_ || cols->value_ != physical_cols->value_)) {
     return std::nullopt;
   }
 
@@ -852,13 +862,13 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
   // Blocked NZ always carries its physical partition explicitly. Supporting
   // the logical spelling too lets isolated-pass callers keep their natural
   // 2-D coordinates; the production pipeline reaches the blocked arm.
-  if (blocked && call->args_.size() != 4) return std::nullopt;
-  if (call->args_.size() == 4) {
+  if (blocked && data_args != 4) return std::nullopt;
+  if (data_args == 4) {
     auto sizes = As<MakeTuple>(call->args_[3]);
     if (!sizes || sizes->elements_.size() != rank) return std::nullopt;
     std::vector<int64_t> expected(rank, 1);
     if (blocked) {
-      expected = {1, cols->value_ / 8, rows->value_ / 16, 16, 8};
+      expected = {1, cols->value_ / c0, rows->value_ / 16, 16, c0};
     } else {
       expected[rank - 2] = rows->value_;
       expected[rank - 1] = cols->value_;
@@ -868,7 +878,7 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
       if (!size || size->value_ != expected[axis]) return std::nullopt;
     }
   }
-  return DirectGmStoreInfo{call, blocked, rows->value_};
+  return DirectGmStoreInfo{call, blocked, rows->value_, c0};
 }
 
 /// Direct-consumer index over one SeqStmts' children. Read counts reference
@@ -997,7 +1007,7 @@ class DirectGmPlacer : public SubtilePlacer {
       const size_t rank = offsets.size();
       offsets[rank - 2] = AddOffset(offsets[rank - 2], row_off, sp_);
       offsets[rank - 1] = AddOffset(offsets[rank - 1], col_off, sp_);
-      if (store_.call->args_.size() == 4) {
+      if (store_.call->args_.size() > 3 && As<MakeTuple>(store_.call->args_[3])) {
         auto tile = As<TileType>(sub->GetType());
         INTERNAL_CHECK_SPAN(tile, sp_) << "Internal error: direct-store subtile lost its TileType";
         const auto valid = tile_view_semantics::GetEffectiveTileView(*tile).valid_shape;
@@ -1023,19 +1033,19 @@ class DirectGmPlacer : public SubtilePlacer {
         // offset remains in its already-proven blocked coordinates, so its
         // arithmetic is never reassociated or changed in width.
         if (auto constant = As<ConstInt>(col_off)) {
-          INTERNAL_CHECK_SPAN(constant->value_ % 8 == 0, sp_)
+          INTERNAL_CHECK_SPAN(constant->value_ % store_.c0 == 0, sp_)
               << "Internal error: NZ output column offset must be C0-aligned";
-          column_delta = MakeIndex(constant->value_ / 8, sp_);
+          column_delta = MakeIndex(constant->value_ / store_.c0, sp_);
         } else {
-          column_delta = MakeFloorDiv(col_off, MakeIndex(8, sp_), sp_);
+          column_delta = MakeFloorDiv(col_off, MakeIndex(store_.c0, sp_), sp_);
         }
         offsets[1] = AddOffset(offsets[1], column_delta, sp_);
       } else {
         offsets.back() = AddOffset(offsets.back(), column_delta, sp_);
       }
       if (store_.blocked_nz) {
-        partition = MakeIndexTuple({1, cols->value_ / 8, rows->value_ / 16, 16, 8}, sp_);
-      } else if (store_.call->args_.size() == 4) {
+        partition = MakeIndexTuple({1, cols->value_ / store_.c0, rows->value_ / 16, 16, store_.c0}, sp_);
+      } else if (store_.call->args_.size() > 3 && As<MakeTuple>(store_.call->args_[3])) {
         std::vector<int64_t> window(base_offsets->elements_.size(), 1);
         window[window.size() - 2] = rows->value_;
         window.back() = cols->value_;
@@ -1044,6 +1054,7 @@ class DirectGmPlacer : public SubtilePlacer {
     }
     std::vector<ExprPtr> args{sub, std::make_shared<MakeTuple>(std::move(offsets), sp_), chain_in};
     if (partition) args.push_back(partition);
+    if (const auto scalar = GetFixpipeScalarOperand(store_.call)) args.push_back(scalar);
     const auto original_source = AsVarLike(store_.call->args_[0]);
     INTERNAL_CHECK_SPAN(original_source, sp_) << "Internal error: direct-store source must be a variable";
     // These generated values already have their final types and definitions.
@@ -1273,7 +1284,8 @@ std::optional<CanonicalSplitKAccMatch> MatchCanonicalSplitKAcc(const AssignStmtP
 
   auto init_call = As<Call>(init->value_);
   auto store_call = As<Call>(store->value_);
-  if (!init_call || !IsOp(init_call, "tile.create") || !AnalyzeDirectGmStore(store_call) ||
+  if (!init_call || !IsOp(init_call, "tile.create") ||
+      !AnalyzeDirectGmStore(store_call, /*allow_valid_window=*/false) ||
       loop->iter_args_[0]->initValue_.get() != init->var_.get() ||
       store_call->args_[0].get() != loop->return_vars_[0].get()) {
     return std::nullopt;
@@ -1649,7 +1661,7 @@ std::optional<CanonicalSplitKFold> TryFoldCanonicalSplitKAcc(const CanonicalSpli
   auto tiling =
       AnalyzeMatmul(match.shape_source(), hints, /*force_output_stationary=*/true, output_box_alignment,
                     /*direct_defs=*/nullptr, /*restrict_output_grid=*/false, /*keep_output_shape=*/false,
-                    preserve_selected_k ? match.loop : nullptr, store_info->full_m);
+                    preserve_selected_k ? match.loop : nullptr, store_info->full_m, nullptr, store_info->c0);
   if (!tiling || (!preserve_selected_k && !tiling->needs_mn_tiling())) return std::nullopt;
   if (preserve_selected_k) {
     INTERNAL_CHECK_SPAN(
@@ -2081,7 +2093,7 @@ std::optional<MNFold> TryFoldMNTiling(const MatmulTiling& t, int result_uses, co
           "tile.store does not have supported direct-store geometry — M/N fold not applicable; "
           "left untouched");
     }
-    INTERNAL_CHECK_SPAN(!store_info->is_nz() || (t.m == t.M && t.grid_m == t.M), sp)
+    INTERNAL_CHECK_SPAN(!store_info->is_nz() || t.m == t.grid_m, sp)
         << "Internal error: NZ direct-store fold requires an N/K-only tiling plan";
     DirectGmPlacer placer(*store_info, sp);
     auto [stmts, last_out] = full_k ? BuildFullKPipelined(t, placer) : BuildSplitKGrid(t, placer);
@@ -2138,7 +2150,8 @@ struct MatmulOutputConsumer {
   const Var* extra_remap = nullptr;
   const AssignStmt* store_stmt = nullptr;
   bool supports_output_grid = false;
-  int64_t fixed_output_m = 0;  ///< NZ placement keeps all parent rows in every output tile.
+  int64_t fixed_output_m = 0;   ///< NZ placement keeps all parent rows in every output tile.
+  int64_t fixed_output_c0 = 0;  ///< Each emitted column partition must contain full GM C0 blocks.
 };
 
 std::optional<MatmulOutputConsumer> AnalyzeMatmulOutputConsumer(const AssignStmtPtr& assign,
@@ -2198,6 +2211,7 @@ std::optional<MatmulOutputConsumer> AnalyzeMatmulOutputConsumer(const AssignStmt
     if (store_info) {
       plan.supports_output_grid = bias_snapshot_safe;
       plan.fixed_output_m = store_info->full_m;
+      plan.fixed_output_c0 = store_info->c0;
     }
   }
   if (plan.result_uses >= 1 && plan.operand_uses == plan.result_uses &&
@@ -2559,7 +2573,8 @@ class AutoTileMutator : public IRMutator {
                               /*output_box_alignment=*/std::nullopt, &direct_defs,
                               consumer && consumer->supports_output_grid, /*keep_output_shape=*/false,
                               /*source_reduction=*/nullptr, consumer ? consumer->fixed_output_m : 0,
-                              full_output_reason.empty() ? nullptr : full_output_reason.c_str())) {
+                              full_output_reason.empty() ? nullptr : full_output_reason.c_str(),
+                              consumer ? consumer->fixed_output_c0 : 0)) {
           auto emit_k_only = [&](const MatmulTiling& plan) {
             // AnalyzeMatmul skips a full M/N/K fit, so a shape-preserving plan
             // reaching this emitter must split K. Preserve the original result
@@ -2689,7 +2704,8 @@ class AutoTileMutator : public IRMutator {
             if (auto k_only = AnalyzeMatmul(assign, fallback_hints, /*force_output_stationary=*/true,
                                             /*output_box_alignment=*/std::nullopt, &direct_defs,
                                             /*restrict_output_grid=*/false, /*keep_output_shape=*/true,
-                                            /*source_reduction=*/nullptr, consumer->fixed_output_m)) {
+                                            /*source_reduction=*/nullptr, consumer->fixed_output_m, nullptr,
+                                            consumer->fixed_output_c0)) {
               // The rejected grid's deferral no longer applies. Diagnostic spans
               // are immutable, so remove by destruction and append by construction.
               while (hints.size() > mn_hint_start) hints.pop_back();

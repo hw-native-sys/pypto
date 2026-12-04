@@ -448,21 +448,14 @@ def test_unscaled_mat_move_reference_preserves_relu_and_cast():
     assert "torch.relu(acc).to(torch.float16)" in torch_codegen(func)
 
 
-@pytest.mark.parametrize("op", ["tile.move", "tile.store"])
-def test_vector_fixpipe_rejected_by_torch_codegen(op):
+def test_vector_fixpipe_move_rejected_by_torch_codegen():
     acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
     scale = ir.Var(
         "scale", ir.TileType([1, 32], DataType.UINT64, memory_space=ir.MemorySpace.Scaling), _span()
     )
-    params = [acc, scale]
-    if op == "tile.move":
-        call = ir.op.tile.move(acc, ir.MemorySpace.Mat, pre_quant=scale, dtype=DataType.FP16)
-    else:
-        out = _tensor_var("out", [16, 32], DataType.FP16)
-        params.append(out)
-        call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
-    func = _simple_function("per_channel", params, ir.EvalStmt(call, _span()))
-    with pytest.raises(ValueError, match=f"does not implement per-channel FIXPIPE conversion for {op}"):
+    call = ir.op.tile.move(acc, ir.MemorySpace.Mat, pre_quant=scale, dtype=DataType.FP16)
+    func = _simple_function("per_channel", [acc, scale], ir.EvalStmt(call, _span()))
+    with pytest.raises(ValueError, match="does not implement per-channel FIXPIPE conversion for tile.move"):
         torch_codegen(func)
 
 
@@ -489,6 +482,133 @@ def test_assemble_fixpipe_epilogues_are_rejected_by_torch_codegen(control):
     func = _simple_function("scaled_insert", params, ir.EvalStmt(call, _span()))
     with pytest.raises(ValueError, match="does not implement FIXPIPE epilogues for tile.assemble"):
         torch_codegen(func)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_runtime_scalar_store_reference(packed):
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = _scalar("scale", DataType.INT64 if packed else DataType.FP32)
+    out = _tensor_var("out", [16, 32], DataType.FP16)
+    call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
+    func = _simple_function("f", [acc, scale, out], ir.EvalStmt(call, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+    source = torch.arange(-256, 256, dtype=torch.int32).reshape(16, 32)
+    target = torch.zeros_like(source, dtype=torch.float16)
+    namespace["f"](source, 0xBF400000 if packed else -0.75, target)
+    torch.testing.assert_close(target, (source.float() * -0.75).half())
+    if packed:
+        with pytest.raises(ValueError, match="packed FIXPIPE mode bits"):
+            namespace["f"](source, 0xDEADBEEFBF400000, target)
+
+
+def test_per_column_store_reference_uses_source_columns_inside_nd_window():
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = ir.Var(
+        "scale", ir.TileType([1, 48], DataType.INT64, memory_space=ir.MemorySpace.Scaling), _span()
+    )
+    out = _tensor_var("out", [2, 32, 64], DataType.INT8)
+    call = ir.op.tile.store(acc, [1, 8, 16], out, shapes=[1, 16, 32], pre_quant=scale, pre_relu=True)
+    func = _simple_function("f", [acc, scale, out], ir.EvalStmt(call, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+    source = torch.arange(-256, 256, dtype=torch.int32).reshape(16, 32)
+    factors = ((torch.arange(48) % 7).float() - 3) / 8
+    words = ((factors.view(torch.int32).long() & 0xFFFFFFFF) | (1 << 46))[None, :]
+    target = torch.full((2, 32, 64), 29, dtype=torch.int8)
+    expected = target.clone()
+    expected[1, 8:24, 16:48] = (source.relu() * factors[:32]).round().clamp(-128, 127).to(torch.int8)
+    namespace["f"](source, words, target)
+    torch.testing.assert_close(target, expected)
+
+
+@pytest.mark.parametrize(
+    "dst_dtype,torch_dtype", [(pl.FP32, torch.float32), (pl.BF16, torch.bfloat16), (pl.FP16, torch.float16)]
+)
+def test_a5_fixpipe_reference_matches_hardware_scale_and_float_overflow(dst_dtype, torch_dtype):
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = _scalar("scale", DataType.FP32)
+    out = _tensor_var("out", [16, 32], dst_dtype)
+    call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
+    func = _simple_function("f", [acc, scale, out], ir.EvalStmt(call, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func, backend_type=backend.BackendType.Ascend950), namespace)  # noqa: S102
+    source = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0, 1.3203125, 2.0784912109375, 0.0]).repeat(16, 4)
+    for control, effective in [(0x3F80FDFD, 0x3F80E000), (0x7F7FFFFF, 0x7F7FE000)]:
+        output = torch.empty_like(source, dtype=torch_dtype)
+        coefficient, expected = torch.tensor([control, effective], dtype=torch.int32).view(torch.float32)
+        namespace["f"](source, coefficient.item(), output)
+        torch.testing.assert_close(output, (source * expected).to(torch_dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("arch", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+def test_fixpipe_reference_limits_a5_scale_precision_to_the_selected_target(arch):
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = _scalar("scale", DataType.FP32)
+    out = _tensor_var("out", [16, 32], DataType.FP16)
+    call = ir.op.tile.store(acc, [0, 0], out, pre_quant=scale)
+    func = _simple_function("f", [acc, scale, out], ir.EvalStmt(call, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func, backend_type=arch), namespace)  # noqa: S102
+    source = torch.ones(16, 32, dtype=torch.int32)
+    output = torch.empty_like(source, dtype=torch.float16)
+    scale_bits = torch.tensor(0x3F80FDFD, dtype=torch.int32)
+    namespace["f"](source, scale_bits.view(torch.float32).item(), output)
+    expected = 1.0068359375 if arch == backend.BackendType.Ascend950 else 1.0078125
+    torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["nd", "nz", "blocked_nz"])
+def test_runtime_scalar_store_reference_writes_only_selected_panel(layout):
+    source = torch.arange(-256, 256, dtype=torch.int32).reshape(16, 32)
+    expected = torch.full((3, 16, 64), 11, dtype=torch.float16)
+    expected[1, :, 16:48] = source.float() * -0.75
+    shape, offsets, window = [3, 16, 64], [1, 0, 16], [1, 16, 32]
+    view = None
+    if layout != "nd":
+        view = ir.TensorView(layout=ir.TensorLayout.NZ)
+        expected = expected.reshape(3, 1, 16, 4, 16).permute(0, 3, 1, 2, 4).contiguous()
+        if layout == "blocked_nz":
+            shape, offsets, window = [3, 4, 1, 16, 16], [1, 1, 0, 0, 0], [1, 2, 1, 16, 16]
+    acc = ir.Var("acc", ir.TileType([16, 32], DataType.INT32, memory_space=ir.MemorySpace.Acc), _span())
+    scale = _scalar("scale", DataType.FP32)
+    out = ir.Var("out", ir.TensorType(shape, DataType.FP16, tensor_view=view), _span())
+    call = ir.op.tile.store(acc, offsets, out, shapes=window, pre_quant=scale)
+    func = _simple_function("f", [acc, scale, out], ir.EvalStmt(call, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+    target = torch.full(shape, 11, dtype=torch.float16)
+    namespace["f"](source, -0.75, target)
+    torch.testing.assert_close(target, expected.reshape(shape))
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_reference_nz_dma_reinterprets_equal_width_values_with_nonzero_offsets(blocked):
+    span = _span()
+    layout = ir.TensorView(layout=ir.TensorLayout.NZ)
+    src_shape = [1, 4, 4, 16, 16] if blocked else [64, 64]
+    dst_shape = [1, 6, 4, 16, 16] if blocked else [64, 96]
+    src = ir.Var("src", ir.TensorType(src_shape, pl.INT16, tensor_view=layout), span)
+    dst = ir.Var("dst", ir.TensorType(dst_shape, pl.BF16, tensor_view=layout), span)
+    offsets = [0, 1, 1, 0, 0] if blocked else [16, 16]
+    sizes = [1, 2, 2, 16, 16] if blocked else [32, 32]
+    read = ir.op.tile.load(src, offsets, sizes, target_memory=ir.MemorySpace.Vec)
+    local = ir.Var("local", ir.TileType([32, 32], pl.INT16, memory_space=ir.MemorySpace.Vec), span)
+    to = [0, 2, 1, 0, 0] if blocked else [16, 32]
+    write = ir.op.tile.store(local, to, dst, shapes=sizes, atomic=1)
+    body = ir.SeqStmts([ir.AssignStmt(local, read, span), ir.EvalStmt(write, span)], span)
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(_simple_function("copy", [src, dst], body)), namespace)  # noqa: S102
+
+    def pack(x, shape):
+        return x.reshape(4, 16, -1, 16).permute(2, 0, 1, 3).contiguous().reshape(shape)
+
+    values = (torch.arange(4096).reshape(64, 64) % 33 - 16).bfloat16()
+    expected = torch.full((64, 96), 23, dtype=torch.bfloat16)
+    actual = pack(expected, dst_shape).clone()
+    expected[16:48, 32:64] += values[16:48, 16:48]
+    namespace["copy"](pack(values.view(torch.int16), src_shape), actual)
+    torch.testing.assert_close(actual, pack(expected, dst_shape), rtol=0, atol=0)
 
 
 def test_tile_transpose_view():

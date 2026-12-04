@@ -129,7 +129,7 @@ re-export them through the existing public modules.
 | -------- | ---------- | ----------- |
 | **Memory** | `tile.get_block_idx` | Get hardware block index (→ ScalarType(DataType::UINT64)) |
 | - | `tile.load` | TensorType → TileType (DDR to unified buffer) |
-| - | `tile.store` | TileType → TensorType (unified buffer to DDR) |
+| - | `tile.store` | TileType → TensorType (Vec/Acc to DDR, also Mat to DDR on Ascend 910). Mat DMA copies equal-width elements through matching ND/DN or NZ layouts; flat transfers use complete 32-byte blocks. |
 | - | `tile.move` | Move a tile between memory spaces (`target_memory`) — see [Result view of tile.move](#result-view-of-tilemove) |
 | **Element-wise** | `tile.add/sub/mul/div` | Tile-Tile operations |
 | - | `tile.adds/subs/muls/divs` | Tile-Scalar operations. A **constant** scalar operand adopts the tile's element dtype (a bare int literal is otherwise parsed as `index`, which no `pto.t*s` op accepts) — except a float literal on an integer tile, which keeps FP32 so promotion is preserved. An explicit `pl.const(v, dtype)` is a deliberate annotation and is left as-is, as is any non-constant expression; a non-constant `index` scalar (loop var, `pl.dim`) is rejected — convert it with `pl.cast`. Same rule for `tensor.*s`. |
@@ -161,15 +161,44 @@ rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
-### Per-column FIXPIPE writeback {#per-column-fixpipe-writeback}
+### Accumulator and DMA writeback {#per-column-fixpipe-writeback}
 
-`pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
-store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
+`pl.store(tile, offsets, out, ...)` and `pl.tile.store(tile, offsets, out, ...)` both emit
+`pto.tstore` and return `out`. The source memory and the destination dtype select the transfer.
+
+| Source and control | Ascend 910 (A2/A3) | Ascend 950 (A5) |
+| ------------------ | ------------------ | --------------- |
+| Vec DMA | Equal-width transfers, including whole NZ boxes | Also supports native 8-bit floating-point types in NZ |
+| Mat DMA | ND, DN and NZ. Flat DMA uses whole 32-byte blocks and a unit-stride inner axis | PTOAS accepts Vec and Acc sources |
+| Acc, unscaled | FP32 → FP32, FP16 or BF16. INT32 → INT32 | Same |
+| Acc, scalar or per-column scale | FP32 → INT8 or UINT8. INT32 → INT8, UINT8 or FP16 | FP32 → INT8, UINT8, FP16, BF16, FP32, FP8E4M3FN or HF8. INT32 → INT8, UINT8, FP16 or BF16 |
+| Packed per-column controls in `Mem.Scaling` | 2 KiB (256 words) | 4 KiB (512 words) |
+| Store cache hints | Default | `NORMAL_FIRST_VICTIM`, `NORMAL_LAST_VICTIM`, `NORMAL_PERSISTENT`, `NOT_ALLOC_CLEAN` |
+
+Use a Python number or an FP32 scalar for a common multiplier, or a typed INT64/UINT64 scalar
+for a packed hardware word. For independent columns, load one packed INT64/UINT64 row into
+Mat and move it to `pl.Mem.Scaling`. Pad the physical width to a multiple of 16 and supply
+at least one valid word per valid Acc column. Use the PYPTO or DSA_RP planner for FBUF allocation.
+
+For an ND matrix in a higher-rank output, pass the partition shape with one element on each
+leading axis, for example `[1, rows, cols]` at `[batch, row, col]`. An Acc-to-NZ write starts on a destination C0 boundary. One C0 block can update an
+in-bounds row window. A write spanning multiple C0 blocks covers all rows of one panel. Use `pre_relu=True`
+for ReLU before scaling. With a scalar control or no scale, `st_phase=pl.STPhase.Partial` checks
+a final producer's unit flag and `pl.STPhase.Final` clears it. The per-column operand requires
+the default phase. Atomic addition uses the converted GM dtype. Its supported destinations are
+FP32, FP16, BF16, INT32, INT16 and INT8, subject to the transfer's own dtype rules.
+
+A5 uses the sign, exponent and upper ten fraction bits of the FP32 coefficient for conversion
+to FP16, BF16, INT8, UINT8 or FP32. FP32 accumulator values can overflow a floating-point
+destination to infinity. INT32 accumulator values saturate to the finite FP16 or BF16 range.
+Integer destinations round to nearest even and saturate before an optional atomic addition.
+
+`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
 writes a converted NZ Mat tile for reuse by Cube. Use
 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)` to insert the converted
 window in an existing noncompact NZ Mat tile. Use fully valid Acc rows. The valid width and column offset must both
 be aligned to 32 destination bytes, including a runtime column offset. The first scale
-word applies to the first source column. All three operations accept
+word applies to the first source column. Both Mat operations accept
 `pre_relu=True` to apply ReLU to the accumulator before conversion.
 
 On Ascend910, packed INT32-to-INT16 writeback uses bits 35:32 of each INT64/UINT64 control word.
@@ -183,16 +212,6 @@ On Ascend910 and Ascend950, pass a scalar such as `pre_quant=0.25` to apply the 
 Ascend910 supports INT32 to FP16, INT8 or UINT8, and FP32 to INT8. Ascend950 supports INT32 or FP32 to FP16, BF16, INT8 or UINT8, and FP32 to HF8 or FP8E4M3FN.
 Pass an FP32 scalar to set the scale at runtime, or an INT64/UINT64 scalar to supply its packed FIXPIPE control word.
 After changing the Acc valid shape with `pl.tile.set_validshape`, pass the returned handle to the scaled move. The Mat result inherits that valid region.
-
-Load a row of packed INT64 or UINT64 channel parameter words into Mat and move
-it to `pl.Mem.Scaling` to obtain `scale`. The packed tile width must be a multiple
-of 16 with at least one valid word per valid Acc column. The FIXPIPE buffer (2 KiB on Ascend910 and 4 KiB on Ascend950)
-is separate from the MX scale buffers and uses the PyPTO memory planner.
-
-A numeric `pre_quant` on `tile.store` or `tile.assemble` selects one scale for all columns.
-The per-column store uses an ordinary overwrite with default store phase and cache policy.
-INT32 Acc converts to FP16, BF16, INT8 or UINT8. FP32 Acc additionally supports
-FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
 ### Row-wise integer dequantization (Ascend910 and Ascend950)
 

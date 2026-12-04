@@ -519,7 +519,8 @@ bind the final producer's result and store that exact value in the same
 straight-line control-flow region. A missing or mismatched pair is rejected
 before code generation because it can otherwise stall device execution.
 Before its matching store clears the flag, a final result may be
-forwarded through a plain SSA alias or read by a check-only peer writeback. This
+forwarded through a plain SSA alias or read by a check-only peer writeback or a Partial GM store.
+Each Partial store may write another output region and leaves the flag set. This
 also prevents a view or copy from hiding an unsafe accumulator reuse. A complete pair inside a branch or loop body is supported; carrying a
 pending final result across a branch, loop, or scope boundary is rejected.
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) preserves this contract:

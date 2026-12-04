@@ -304,6 +304,11 @@ class OffsetProof {
     }
   }
 
+  bool AtMost(const ExprPtr& expr, int64_t limit) {
+    const auto upper = TryUpperBound(expr);
+    return upper && *upper <= limit;
+  }
+
  private:
   // The caller has already established that both operands are non-negative.
   std::optional<int64_t> ArithmeticUpperBound(const BinaryExprPtr& bin) {
@@ -410,6 +415,11 @@ bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffs
   INTERNAL_CHECK(IsPowerOfTwo(divisor))
       << "Internal error: offset alignment requires a power-of-two divisor, got " << divisor;
   return OffsetProof(facts, budget).MultipleOf(expr, divisor);
+}
+
+bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget) {
+  INTERNAL_CHECK(budget != nullptr) << "Internal error: offset upper bound proof requires a step budget";
+  return OffsetProof(facts, budget).AtMost(expr, limit);
 }
 
 bool IsProvableNonNegative(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget) {
