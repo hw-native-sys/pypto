@@ -19,8 +19,10 @@
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
@@ -58,7 +60,8 @@ class Ascend950Handler : public BackendHandler {
   }
   // A5 supports both packed FP4 formats; INT4/UINT4/HF4 stay rejected.
   [[nodiscard]] bool SupportsIncoreDataType(const DataType& dtype) const override {
-    return dtype.GetBit() != 4;
+    return CheckAscendIncoreDataTypeSupport(GetAscend950TargetSpec(), dtype).status ==
+           OpSupportStatus::Supported;
   }
   [[nodiscard]] bool HonorsHighPrecisionAlgorithm() const override {
     return GetAscend950TargetSpec().toolchain.honors_high_precision_algorithm;
@@ -83,8 +86,8 @@ class Ascend950Handler : public BackendHandler {
   }
 
   // A5 dispatches all six compare modes generically over the element type.
-  [[nodiscard]] bool SupportsOrderingCompareDataType(const DataType& /*src_dtype*/) const override {
-    return true;
+  [[nodiscard]] bool SupportsOrderingCompareDataType(const DataType& src_dtype) const override {
+    return SupportsAscendOrderingCompare(AscendPtoTarget::kA5, src_dtype);
   }
   [[nodiscard]] bool RequiresLevel3TmpScratch() const override {
     return GetAscend950TargetSpec().toolchain.requires_level3_tmp_scratch;
@@ -113,47 +116,28 @@ class Ascend950Handler : public BackendHandler {
   // What settles it is the pinned ST suite: a2a3 covers atomic-add into a bf16
   // destination (tstore_acc2gm case 60, `<1, float, bfloat16_t, bfloat16_t>`)
   // while the a5 port of that same case runs it with atomicType `<0, ...>`.
-  [[nodiscard]] bool SupportsBf16AtomicAdd() const override { return false; }
-  [[nodiscard]] bool SupportsVecFp8NzGmStore() const override { return true; }
-
-  // A5 fix-pipe Acc->GM destination whitelist, non-quant branch: same set as
-  // a2a3. ptoas rejects anything else at `pto.tstore` ("expects A5 acc tstore
-  // dst element type to be i32/f32/f16/bf16") and pto-isa's a5 CheckStaticAcc
-  // static_asserts the identical four.
-  [[nodiscard]] bool SupportsAccToGmDtype(const DataType& dtype) const override {
-    return dtype == DataType::INT32 || dtype == DataType::FP32 || dtype == DataType::FP16 ||
-           dtype == DataType::BF16;
+  [[nodiscard]] bool SupportsBf16AtomicAdd() const override {
+    return SupportsAscendBf16AtomicAdd(AscendPtoTarget::kA5);
+  }
+  [[nodiscard]] bool SupportsVecFp8NzGmStore() const override {
+    return SupportsAscendVecFp8NzStore(AscendPtoTarget::kA5);
   }
 
-  // A5 scale-bearing fix-pipe writeback, transcribed from pto-isa
-  // `include/pto/npu/a5/common.hpp` `GetScalarPreQuantMode`:
-  //   f32 -> i8/u8 (QF322B8_PRE), hf8 (QF322HIF8_PRE), f16 (QF322F16_PRE),
-  //          bf16 (QF322BF16_PRE), fp8e4m3 (QF322FP8_PRE)
-  //   i32 -> i8/u8 (REQ8), f16 (DEQF16), bf16 (QS322BF16_PRE)
-  // The assembler is NOT the authority here: ptoas v0.61 verifies no dtype pair
-  // for an a5 quantized tinsert (a measured `f32 -> f32` assembles cleanly) and
-  // its tstore message even lists f32, yet pto-isa's table has no `f32 -> f32`
-  // entry and returns `QuantMode_t::NoQuant` for it -- silently dropping the
-  // scale on device. Keep this in step with pto-isa, not with ptoas.
-  //
-  // PTOAS 0.65 also emits the typed scaled `TINSERT` call on A5, fixing the
-  // arch-independent overload ambiguity tracked by PTOAS#1570. Enable only the
-  // INT32 -> FP16 Mat path validated for this feature; the wider A5 table below
-  // remains available to Acc->GM without claiming untested Mat combinations.
+  [[nodiscard]] int GetAccToNzGmStoreMaxCols() const override {
+    return GetAscend950L0Spec().acc_to_nz_gm_store_max_cols;
+  }
+
+  [[nodiscard]] bool SupportsAccToGmDtype(const DataType& dtype) const override {
+    return SupportsAscendAccToGmDtype(dtype);
+  }
+
   [[nodiscard]] bool SupportsFixpipePreQuant(const DataType& src, const DataType& dst,
                                              FixpipeDest dest) const override {
-    if (dest == FixpipeDest::kMat) return src == DataType::INT32 && dst == DataType::FP16;
-    // PTOAS 0.79 TEXTRACT accepts builtin FP8 formats but rejects !pto.hif8.
-    if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
-    const bool dst_is_byte = dst == DataType::INT8 || dst == DataType::UINT8;
-    if (src == DataType::FP32) {
-      return dst_is_byte || dst == DataType::HF8 || dst == DataType::FP16 || dst == DataType::BF16 ||
-             dst == DataType::FP8E4M3FN;
+    if (dest == FixpipeDest::kMat) return SupportsAscendMatPreQuant(src, dst);
+    if (dest == FixpipeDest::kExtractMat) {
+      return SupportsAscendExtractPreQuant(AscendPtoTarget::kA5, src, dst);
     }
-    if (src == DataType::INT32) {
-      return dst_is_byte || dst == DataType::FP16 || dst == DataType::BF16;
-    }
-    return false;
+    return SupportsAscendGmPreQuant(AscendPtoTarget::kA5, src, dst);
   }
 
   [[nodiscard]] ir::TileView BuildCrossCoreTransferView(ir::MemorySpace dest_ms,
@@ -175,10 +159,7 @@ class Ascend950Handler : public BackendHandler {
 
   [[nodiscard]] bool SupportsMatToBiasMove(const DataType& source_dtype,
                                            const DataType& bias_dtype) const override {
-    return (source_dtype == DataType::INT32 && bias_dtype == DataType::INT32) ||
-           (bias_dtype == DataType::FP32 &&
-            (source_dtype == DataType::FP32 || source_dtype == DataType::FP16 ||
-             source_dtype == DataType::BF16));
+    return GetAscend950L0Spec().SupportsMatToBiasMove(source_dtype, bias_dtype);
   }
 
   [[nodiscard]] int GetL0FractalAlignment() const override { return GetAscend950L0Spec().fractal_alignment; }

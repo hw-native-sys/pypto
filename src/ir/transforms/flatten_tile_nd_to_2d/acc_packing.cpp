@@ -914,7 +914,7 @@ ChainVerdict JudgeChain(ChainCollector& graph, const std::vector<const Var*>& me
         // page keeps L0C's col_major/1024 block layout, while the row-packed
         // destination is row_major, and tile.assemble rejects the mismatch
         // ("blayout mismatch between source and result; pto.subview requires
-        // identical block layout", src/backend/common/pto_ops_shared.cpp).
+        // identical block layout", src/backend/ascend/pto_ops_shared.cpp).
         //
         // This limit is NOT specific to accumulators: a plain batch>1
         // tile.batch_matmul followed by any vector op fails in exactly the same

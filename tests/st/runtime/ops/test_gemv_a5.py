@@ -12,7 +12,7 @@
 This is the **first** device coverage of `tile.gemv` / `_acc` / `_bias` on A5,
 for every dtype and not only the FP8 pairs this change adds. Until the
 static-valid accumulator bridge (`EmitStaticValidGemvAccView`,
-src/backend/common/pto_ops_elementwise.cpp) landed, PTOAS v0.72 rejected every
+src/backend/ascend/pto_ops_elementwise.cpp) landed, PTOAS v0.72 rejected every
 ordinary `pto.tgemv*` for a5 at every dtype: `verifyGemvTileOperandsA5` chains
 into the matmul operand verifier, whose "static matmul tile shapes lhs[M,K],
 rhs[K,N], and dst[M,N]" rule reads the *physical* extent when the type's valid

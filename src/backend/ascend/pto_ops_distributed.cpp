@@ -24,8 +24,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/distributed/comm_layout.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -38,7 +41,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -466,14 +469,8 @@ static std::string MakeRemoteStoreCodegenPTO(const CallPtr& op, codegen::Codegen
     // honoured on the A2/A3 store path (pto-isa set_atomic_bf16). The hardware
     // atomic dispatch keys on the GM *destination* dtype, which here is the
     // peer window's dtype.
-    if (binding.type->dtype_ == DataType::BF16) {
-      const auto* handler = codegen.GetBackendHandler();
-      CHECK_SPAN(handler->SupportsBf16AtomicAdd(), op->span_)
-          << "pld.tile.remote_store with atomic=AtomicType.Add into a bf16 window is not supported on the '"
-          << handler->GetPtoTargetArch()
-          << "' backend; bf16 atomic-add requires the Ascend910 (A2/A3) profile. Accumulate into an fp32 "
-             "window and cast to bf16 after the reduction instead.";
-    }
+    const auto support = codegen.GetBackend().CheckOpSupport(op);
+    CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
     tstore_line << " {atomicType = #pto<atomic_type atomic_add>}";
   }
   codegen.Emit(tstore_line.str());
@@ -1105,9 +1102,9 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   // The generated helper includes the A5 URMA runtime headers, but the common
   // distributed registrations are installed on every backend. Reject a
   // non-A5 target here instead of emitting device C++ that cannot compile.
-  CHECK_SPAN(codegen.GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
+  CHECK_SPAN(codegen.GetBackend().GetExtension<AscendUrmaSpec>() != nullptr, op->span_)
       << op_name << " requires the A5 backend; URMA async transfers are not available on the "
-      << codegen.GetBackendHandler()->GetPtoTargetArch() << " target";
+      << codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch << " target";
   const size_t n = op->args_.size();
   INTERNAL_CHECK_SPAN(n == 3 || n == 6, op->span_)
       << op_name << " requires 3 (full slice) or 6 (subregion) arguments "
@@ -1441,7 +1438,8 @@ static std::string EmitLoadRankPair(codegen::PTOCodegen& cg, const std::string& 
   return rk_pair;
 }
 
-void RegisterDistributedOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
+                            const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;
@@ -1460,9 +1458,30 @@ void RegisterDistributedOps(Backend& backend, const std::unordered_set<std::stri
   reg("pld.tile.remote_load", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeRemoteLoadCodegenPTO(op, codegen);
   });
-  reg("pld.tile.remote_store", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeRemoteStoreCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
+    backend.RegisterOp("pld.tile.remote_store")
+        .f_check_support([target](const CallPtr& call) -> OpSupportResult {
+          if (call->GetKwarg<int>("atomic", 0) != static_cast<int>(ir::AtomicType::kAdd)) {
+            return {OpSupportStatus::Supported, ""};
+          }
+          if (call->args_.size() <= 1 || !call->args_[1]) {
+            return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
+          }
+          const auto dst = ir::AsTensorTypeLike(call->args_[1]->GetType());
+          if (!dst) return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
+          if (dst->dtype_ == DataType::BF16 && !SupportsAscendBf16AtomicAdd(target)) {
+            return {OpSupportStatus::Unsupported,
+                    "pld.tile.remote_store with atomic=AtomicType.Add into a bf16 window is not supported on "
+                    "the 'a5' backend; "
+                    "bf16 atomic-add requires the Ascend910 (A2/A3) profile. Accumulate into an fp32 "
+                    "window and cast to bf16 after the reduction instead."};
+          }
+          return {OpSupportStatus::Supported, ""};
+        })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeRemoteStoreCodegenPTO(op, codegen);
+        });
+  }
   reg("pld.system.notify",
       [](const ir::CallPtr& op, codegen::CodegenBase& codegen) { return MakeNotifyCodegenPTO(op, codegen); });
   reg("pld.system.wait",

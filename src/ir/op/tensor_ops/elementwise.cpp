@@ -347,7 +347,7 @@ TypePtr DeduceTensorOpBitwiseBinaryType(const std::vector<ExprPtr>& args,
 // the shift ops on purpose: a negative *mask* is meaningful (``x & -1`` sets all bits),
 // whereas a negative shift distance has no defined result at any layer. Nothing
 // downstream catches it — PTO codegen maps tile.shls/shrs straight onto
-// pto.tshls/tshrs (src/backend/common/pto_ops_elementwise.cpp) with no range guard — so
+// pto.tshls/tshrs (src/backend/ascend/pto_ops_elementwise.cpp) with no range guard — so
 // a constant caught here would otherwise reach the hardware as garbage.
 TypePtr DeduceTensorOpBitwiseScalarType(const std::vector<ExprPtr>& args,
                                         const std::vector<std::pair<std::string, std::any>>& kwargs,

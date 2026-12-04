@@ -51,12 +51,13 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
-#include "src/backend/common/pto_ops_internal.h"
+#include "src/backend/ascend/pto_ops_internal.h"
 
 namespace pypto {
 namespace backend {
@@ -131,7 +132,8 @@ std::pair<std::string, std::string> EmitWholeTensorPartitionView(const ir::CallP
 
 }  // namespace
 
-void RegisterPrefetchOps(Backend& backend, const std::unordered_set<std::string>& exclude_ops) {
+void RegisterPrefetchOps(Backend& backend, AscendPtoTarget /*target*/,
+                         const std::unordered_set<std::string>& exclude_ops) {
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
     if (!ShouldRegister(exclude_ops, op_name)) return;
     backend.RegisterOp(op_name).f_codegen(std::move(fn));

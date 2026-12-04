@@ -129,6 +129,9 @@ class BackendOpRegistryEntry {
   /// Register final target validation; omitted callbacks retain legacy checks.
   BackendOpRegistryEntry& f_validate(BackendOpValidateFunc func);
 
+  BackendOpRegistryEntry& f_check_support(BackendOpSupportFunc func);
+  BackendOpRegistryEntry& f_alias_rule(BackendOpAliasRuleFunc func);
+
   /// Register a pure query for compiler-created scratch, independent of codegen.
   BackendOpRegistryEntry& f_plan_scratch(BackendScratchPlanFunc func);
 
@@ -171,6 +174,8 @@ class BackendOpRegistryEntry {
   std::optional<BackendTileLayoutSpec> tile_layout_spec_;
   std::optional<BackendOpValidateFunc> validate_func_;
   std::optional<BackendScratchPlanFunc> scratch_plan_func_;
+  std::optional<BackendOpSupportFunc> check_support_func_;
+  std::optional<BackendOpAliasRuleFunc> alias_rule_func_;
 };
 
 // Macro for registering backend operators with fluent interface
@@ -199,6 +204,8 @@ class Backend {
     std::optional<BackendTileLayoutSpec> tile_layout_spec;
     std::optional<BackendOpValidateFunc> validate_func;
     std::optional<BackendScratchPlanFunc> scratch_plan_func;
+    std::optional<BackendOpSupportFunc> check_support_func;
+    std::optional<BackendOpAliasRuleFunc> alias_rule_func;
   };
 
   virtual ~Backend() = default;
@@ -230,12 +237,16 @@ class Backend {
    * @param tile_layout_spec Optional input/output layout constraints
    * @param validate_func Optional final target validator
    * @param scratch_plan_func Optional compiler scratch synthesis query
+   * @param check_support_func Optional call-specific support query
+   * @param alias_rule_func Optional call-specific output alias constraints
    */
   void FinalizeOpRegistration(const std::string& op_name, BackendCodegenFunc func,
                               std::optional<BackendPipeInferFunc> infer_pipe_func = std::nullopt,
                               std::optional<BackendTileLayoutSpec> tile_layout_spec = std::nullopt,
                               std::optional<BackendOpValidateFunc> validate_func = std::nullopt,
-                              std::optional<BackendScratchPlanFunc> scratch_plan_func = std::nullopt);
+                              std::optional<BackendScratchPlanFunc> scratch_plan_func = std::nullopt,
+                              std::optional<BackendOpSupportFunc> check_support_func = std::nullopt,
+                              std::optional<BackendOpAliasRuleFunc> alias_rule_func = std::nullopt);
 
   /**
    * @brief Infer pipeline type for a specific call
@@ -264,6 +275,11 @@ class Backend {
    * @return Pointer to operator info, or nullptr if not registered
    */
   [[nodiscard]] const BackendOpInfo* GetOpInfo(const std::string& op_name) const;
+
+  /// A name queries registration. A call additionally checks the registered operand rule.
+  [[nodiscard]] OpSupportResult CheckOpSupport(const std::string& op_name) const;
+  [[nodiscard]] OpSupportResult CheckOpSupport(const ir::CallPtr& call) const;
+  [[nodiscard]] std::optional<OpAliasRule> GetOpAliasRule(const ir::CallPtr& call) const;
 
   /// Query this backend's registered scratch rule without reading global target
   /// state. An unregistered op is an error; nullopt means a registered op has

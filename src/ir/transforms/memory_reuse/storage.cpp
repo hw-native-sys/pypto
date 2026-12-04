@@ -12,6 +12,7 @@
 #include "src/ir/transforms/memory_reuse/storage.h"
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,7 +23,7 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -36,6 +37,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -122,13 +124,18 @@ std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefP
   return {moved_var, move_stmt};
 }
 
-bool IsA5Target() {
-  if (!backend::BackendConfig::IsConfigured()) return false;
+std::optional<backend::OpAliasRule> GetOutputAliasRule(const CallPtr& call) {
   const auto* ctx = PassContext::Current();
-  return ctx != nullptr && ctx->GetBackendHandler()->GetPtoTargetArch() == "a5";
+  const auto* backend =
+      ctx ? ctx->TryGetBackend()
+          : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
+  if (backend) return backend->GetOpAliasRule(call);
+  // Isolated passes historically use A2/A3 TCVT alias constraints before target selection.
+  if (op_predicates::CastRequiresDisjointSource(call, /*is_a2a3=*/true)) {
+    return backend::OpAliasRule{std::vector<size_t>{0}};
+  }
+  return std::nullopt;
 }
-
-bool IsA5Prelu(const CallPtr& call) { return IsOp(call, "tile.prelu") && IsA5Target(); }
 
 // Resolve a tile Var to its MemRef base pointer (nullptr if it is not a tile or
 // has no MemRef yet).  View ops share their source's base, so a view and its

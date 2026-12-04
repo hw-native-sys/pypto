@@ -9,17 +9,25 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <any>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
+#include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pypto/backend/910/backend_910.h"
 #include "pypto/backend/950/backend_950.h"
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_local_software_pipeline_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
@@ -30,9 +38,15 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/comm.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
 #include "pypto/sync/resource_catalog.h"
@@ -255,6 +269,162 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   assert(!reg->SupportsRegType(i64) && !handler.SupportsRegType(i64));
 }
 
+using pypto::DataType;
+namespace ir = pypto::ir;
+namespace b = pypto::backend;
+using Kwargs = std::vector<std::pair<std::string, std::any>>;
+
+ir::VarPtr Tile(DataType dtype, ir::MemorySpace space) {
+  auto type =
+      std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, dtype, std::nullopt, std::nullopt, space);
+  return std::make_shared<ir::Var>("tile", type, ir::Span::unknown());
+}
+
+ir::CallPtr Call(const std::string& op, std::vector<ir::ExprPtr> args, Kwargs kwargs = {},
+                 ir::TypePtr result = ir::GetUnknownType()) {
+  return std::make_shared<ir::Call>(ir::OpRegistry::GetInstance().GetOp(op), std::move(args),
+                                    std::move(kwargs), std::move(result), ir::Span::unknown());
+}
+
+void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supported) {
+  const auto result = backend.CheckOpSupport(call);
+  assert(result.status == (supported ? b::OpSupportStatus::Supported : b::OpSupportStatus::Unsupported));
+  assert(result.reason.empty() == supported);
+}
+
+void TestStorageRules(const b::Backend& backend, bool is_910) {
+  using ir::MemorySpace;
+  const auto& handler = *backend.GetHandler();
+  const auto& l0 = backend.RequireExtension<b::AscendL0Spec>();
+  assert(l0.acc_to_nz_gm_store_max_cols == (is_910 ? 4095 : 0));
+  assert(handler.GetAccToNzGmStoreMaxCols() == l0.acc_to_nz_gm_store_max_cols);
+  const Kwargs atomic{{"atomic", static_cast<int>(ir::AtomicType::kAdd)}};
+  const Kwargs scaled{{"pre_quant", 0.5}};
+  const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{}, ir::Span::unknown());
+  auto store = [&](DataType src, MemorySpace space, DataType dst, const Kwargs& kwargs, bool nz = false) {
+    ir::TensorView view;
+    if (nz) view.layout = ir::TensorLayout::NZ;
+    auto type = std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 32}, dst, std::nullopt, view);
+    auto out = std::make_shared<ir::Var>("out", type, ir::Span::unknown());
+    return Call("tile.store", {Tile(src, space), offsets, out}, kwargs);
+  };
+  auto atomic_store = store(DataType::BF16, MemorySpace::Vec, DataType::BF16, atomic);
+  ExpectSupport(backend, atomic_store, is_910);
+  ExpectSupport(backend,
+                Call("pld.tile.remote_store", {atomic_store->args_[0], atomic_store->args_[2]}, atomic),
+                is_910);
+  assert(handler.SupportsBf16AtomicAdd() == is_910);
+
+  for (DataType dst : {DataType::INT8, DataType::INT32, DataType::FP32, DataType::FP16, DataType::BF16}) {
+    // Pick a reachable source to isolate the destination whitelist.
+    const bool allowed = dst != DataType::INT8;
+    const auto src = dst == DataType::INT32 ? DataType::INT32 : DataType::FP32;
+    ExpectSupport(backend, store(src, MemorySpace::Acc, dst, {}), allowed);
+    assert(handler.SupportsAccToGmDtype(dst) == allowed);
+  }
+  ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, {}), false);
+  ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, scaled), true);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
+  using Dest = b::BackendHandler::FixpipeDest;
+  assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm) == !is_910);
+  ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
+                !is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), is_910);
+  assert(handler.SupportsVecFp8NzGmStore() == !is_910);
+
+  for (DataType src : {DataType::INT32, DataType::FP32}) {
+    auto mat = Tile(DataType::FP16, MemorySpace::Mat);
+    ExpectSupport(backend, Call("tile.assemble", {mat, Tile(src, MemorySpace::Acc), offsets}, scaled),
+                  src == DataType::INT32);
+    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == (src == DataType::INT32));
+  }
+  for (DataType src : {DataType::FP16, DataType::BF16, DataType::INT32}) {
+    const bool allowed = src == DataType::FP16 || (src == DataType::BF16 && !is_910);
+    const auto bias = Tile(DataType::FP32, MemorySpace::Bias);
+    ExpectSupport(backend, Call("tile.move", {Tile(src, MemorySpace::Mat)}, {}, bias->GetType()), allowed);
+    assert(l0.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
+    assert(handler.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
+  }
+  const auto unresolved_src = std::make_shared<ir::Var>(
+      "src", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::BF16),
+      ir::Span::unknown());
+  const auto unresolved_dst = std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::FP32);
+  const auto unresolved_move =
+      backend.CheckOpSupport(Call("tile.move", {unresolved_src}, {}, unresolved_dst));
+  assert(unresolved_move.status == b::OpSupportStatus::Unknown && !unresolved_move.reason.empty());
+  const auto unresolved_src_only = backend.CheckOpSupport(
+      Call("tile.move", {unresolved_src}, {}, Tile(DataType::FP32, MemorySpace::Bias)->GetType()));
+  assert(unresolved_src_only.status == b::OpSupportStatus::Unknown && !unresolved_src_only.reason.empty());
+}
+
+void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
+  const auto& handler = *backend.GetHandler();
+  const auto supported = b::OpSupportStatus::Supported;
+  const auto unsupported = b::OpSupportStatus::Unsupported;
+  auto unknown = backend.CheckOpSupport(ir::CallPtr{});
+  assert(unknown.status == b::OpSupportStatus::Unknown && unknown.reason == "call has no operator");
+  assert(!backend.GetOpAliasRule(nullptr));
+  const auto no_op = std::make_shared<ir::Call>(nullptr, std::vector<ir::ExprPtr>{}, ir::Span::unknown());
+  assert(backend.CheckOpSupport(no_op).status == b::OpSupportStatus::Unknown);
+  assert(!backend.GetOpAliasRule(no_op));
+  const std::string missing = "unregistered.op";
+  const auto missing_call = std::make_shared<ir::Call>(std::make_shared<ir::Op>(missing),
+                                                       std::vector<ir::ExprPtr>{}, ir::Span::unknown());
+  assert(backend.CheckOpSupport(missing).reason ==
+         missing + " is not supported on backend '" + backend.GetTypeName() + "'");
+  assert(backend.CheckOpSupport(missing_call).status == unsupported);
+  assert(backend.CheckOpSupport(missing_call).reason == backend.CheckOpSupport(missing).reason);
+  assert(!backend.GetOpAliasRule(missing_call));
+  assert(backend.CheckOpSupport("tile.matmul_mx").status == (is_910 ? unsupported : supported));
+  ExpectSupport(backend, Call("tile.matmul_mx", {}), !is_910);
+  assert(backend.CheckOpSupport("tile.cmp").status == supported);
+
+  const auto src = Tile(DataType::INT32, ir::MemorySpace::Vec);
+  const auto scalar = std::make_shared<ir::ConstInt>(0, DataType::INT32, ir::Span::unknown());
+  for (int mode = 0; mode < 6; ++mode) {
+    ExpectSupport(backend, Call("tile.cmp", {src, src}, {{"cmp_type", mode}}), mode < 2 || !is_910);
+    ExpectSupport(backend, Call("tile.cmps", {src, scalar}, {{"cmp_type", mode}}), mode < 2 || !is_910);
+  }
+  const auto missing_cmp_type = backend.CheckOpSupport(Call("tile.cmp", {src, src}));
+  assert(missing_cmp_type.status == b::OpSupportStatus::Unknown && !missing_cmp_type.reason.empty());
+  const auto missing_cmps_type = backend.CheckOpSupport(Call("tile.cmps", {src, scalar}));
+  assert(missing_cmps_type.status == b::OpSupportStatus::Unknown && !missing_cmps_type.reason.empty());
+  assert(handler.SupportsOrderingCompareDataType(DataType::INT32) == !is_910);
+  auto prelu = backend.GetOpAliasRule(Call("tile.prelu", {src, src, src}));
+  if (is_910) {
+    assert(!prelu);
+  } else {
+    assert(prelu && prelu->forbidden_output_alias_args == std::vector<size_t>({0, 1}));
+  }
+  auto cast_aliases = [&](DataType from, DataType to) {
+    auto call =
+        Call("tile.cast", {Tile(from, ir::MemorySpace::Vec)}, {}, Tile(to, ir::MemorySpace::Vec)->GetType());
+    return backend.GetOpAliasRule(call).value().forbidden_output_alias_args.value();
+  };
+  assert(cast_aliases(DataType::FP32, DataType::FP16) ==
+         (is_910 ? std::vector<size_t>{0} : std::vector<size_t>{}));
+  assert(cast_aliases(DataType::FP16, DataType::FP32) == std::vector<size_t>{0});
+  assert(cast_aliases(DataType::FP32, DataType::INT32).empty());
+  const auto incomplete = backend.GetOpAliasRule(Call("tile.cast", {nullptr}));
+  assert(incomplete && incomplete->forbidden_output_alias_args &&
+         incomplete->forbidden_output_alias_args->empty());
+
+  const auto& casts = backend.RequireExtension<b::AscendCastSpec>();
+  assert(&casts == (is_910 ? &b::GetAscend910CastSpec() : &b::GetAscend950CastSpec()));
+  assert(!casts.edges.empty() && handler.GetTcvtAdjacency().edges == casts.edges);
+  assert(backend.GetExtension<b::AscendFlatGatherSpec>() ==
+         (is_910 ? nullptr : &b::GetAscend950FlatGatherSpec()));
+  const auto& spec = backend.RequireExtension<b::AscendTargetSpec>();
+  for (DataType dtype : {DataType::FP32, DataType::FP4E2M1X2, DataType::FP4E1M2X2, DataType::INT4,
+                         DataType::UINT4, DataType::HF4}) {
+    const bool allowed = dtype == DataType::FP32 || (!is_910 && dtype.IsPackedFp4());
+    const auto result = b::CheckAscendIncoreDataTypeSupport(spec, dtype);
+    assert(result.status == (allowed ? supported : unsupported));
+    assert(result.reason.empty() == allowed);
+    assert(handler.SupportsIncoreDataType(dtype) == allowed);
+  }
+}
+
 void TestBuiltInBackends() {
   namespace b = pypto::backend;
   const auto& backends = b::GetBuiltInBackends();
@@ -263,6 +433,8 @@ void TestBuiltInBackends() {
   assert(backends[1] == &b::Backend950::Instance());
   for (const auto* backend : backends) {
     const bool is_910 = backend == &b::Backend910::Instance();
+    TestSupportAndAliasRules(*backend, is_910);
+    TestStorageRules(*backend, is_910);
     TestL0Spec(*backend, is_910);
     TestCrossCore(*backend, is_910);
     TestOptionalExtensions(*backend, is_910);
@@ -276,12 +448,17 @@ void TestBuiltInBackends() {
 }  // namespace
 
 int main() {
-  TestBuiltInBackends();
-  TestExtensionRegistration();
-  using pypto::backend::Backend910;
-  using pypto::backend::Backend950;
-  using pypto::backend::GetAscend910TargetSpec;
-  using pypto::backend::GetAscend950TargetSpec;
-  TestTargetSpec(Backend910::Instance(), GetAscend910TargetSpec(), "910", "a2a3", "a3", "a2a3sim", true);
-  TestTargetSpec(Backend950::Instance(), GetAscend950TargetSpec(), "950", "a5", "a5", "a5sim", false);
+  try {
+    TestBuiltInBackends();
+    TestExtensionRegistration();
+    using pypto::backend::Backend910;
+    using pypto::backend::Backend950;
+    using pypto::backend::GetAscend910TargetSpec;
+    using pypto::backend::GetAscend950TargetSpec;
+    TestTargetSpec(Backend910::Instance(), GetAscend910TargetSpec(), "910", "a2a3", "a3", "a2a3sim", true);
+    TestTargetSpec(Backend950::Instance(), GetAscend950TargetSpec(), "950", "a5", "a5", "a5sim", false);
+  } catch (const std::exception& error) {
+    std::cerr << "Backend extension test failed: " << error.what() << '\n';
+    return 1;
+  }
 }

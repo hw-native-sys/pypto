@@ -177,6 +177,19 @@ def get_buffer_elementwise_recipe_names() -> list[str]:
     """
     ...
 
+class OpSupportStatus:
+    Supported: OpSupportStatus
+    Unsupported: OpSupportStatus
+    Unknown: OpSupportStatus
+
+class OpSupportResult:
+    @property
+    def status(self) -> OpSupportStatus: ...
+    @property
+    def reason(self) -> str: ...
+    @property
+    def supported(self) -> bool: ...
+
 class OpScratchStatus:
     """Outcome of a registered scratch query; Unknown means missing input information."""
 
@@ -220,6 +233,14 @@ class Backend:
         ...
     def get_isa_macro_names(self) -> list[str]:
         """Sorted qualified macro names with registered signal occupancy for this target."""
+        ...
+    @overload
+    def check_op_support(self, op_name: str) -> OpSupportResult:
+        """Query operator registration on this backend."""
+        ...
+    @overload
+    def check_op_support(self, call: ir.Call) -> OpSupportResult:
+        """Check operator support for these operands."""
         ...
     def plan_op_scratch(
         self,

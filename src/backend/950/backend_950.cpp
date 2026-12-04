@@ -14,7 +14,9 @@
 #include <string>
 
 #include "pypto/backend/950/backend_950_handler.h"
+#include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
@@ -34,6 +36,8 @@ namespace backend {
 
 Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950TargetSpec());
+  RegisterExtension(&GetAscend950CastSpec());
+  RegisterExtension(&GetAscend950FlatGatherSpec());
   RegisterExtension(&GetAscend950L0Spec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());

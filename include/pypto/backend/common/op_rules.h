@@ -12,11 +12,13 @@
 #ifndef PYPTO_BACKEND_COMMON_OP_RULES_H_
 #define PYPTO_BACKEND_COMMON_OP_RULES_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "pypto/core/dtype.h"
 #include "pypto/ir/type.h"
@@ -26,6 +28,22 @@ class Call;
 }
 
 namespace pypto::backend {
+
+enum class OpSupportStatus { Supported, Unsupported, Unknown };
+
+struct OpSupportResult {
+  OpSupportStatus status;
+  std::string reason;
+};
+
+using BackendOpSupportFunc = std::function<OpSupportResult(const std::shared_ptr<const ir::Call>&)>;
+
+struct OpAliasRule {
+  /// Absent indices defer to the IR operator's default inplace and argument rules.
+  std::optional<std::vector<size_t>> forbidden_output_alias_args = std::nullopt;
+};
+
+using BackendOpAliasRuleFunc = std::function<OpAliasRule(const std::shared_ptr<const ir::Call>&)>;
 
 /// Geometry of a compiler-created Vec scratch tile, in elements, not bytes.
 /// This is a synthesis recipe, not a restriction on caller-owned placeholders.

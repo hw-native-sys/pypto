@@ -211,7 +211,7 @@ SplitReshaped ReshapeSplitAxis(std::vector<ExprPtr> shape, std::vector<ExprPtr> 
 //
 // That leaves exactly one carrier for a narrowed COLUMN extent: transport the
 // full box and rebuild the logical extents afterwards with pto.treshape
-// (MakeTpopCodegenPTO in src/backend/common/pto_ops_crosscore.cpp). treshape
+// (MakeTpopCodegenPTO in src/backend/ascend/pto_ops_crosscore.cpp). treshape
 // takes no operands, so it can only restore COMPILE-TIME STATIC extents, and it
 // rebuilds BOTH axes from one target type. Hence, per axis of the popped tile:
 //

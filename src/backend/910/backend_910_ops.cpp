@@ -20,17 +20,16 @@
  */
 
 #include "pypto/backend/910/backend_910.h"
-#include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/pto_ops_common.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 
 namespace pypto {
 namespace backend {
 
 static const bool kOpsRegistered = [] {
-  RegisterSelectOps(Backend910::Instance(), BackendType::Ascend910);
-  RegisterCastOps(Backend910::Instance(), BackendType::Ascend910);
+  RegisterSelectOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
+  RegisterCastOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
   // Only the A5 backend exposes these MX operations and row-wise quantization.
-  RegisterPTOOps(Backend910::Instance(),
+  RegisterPTOOps(Backend910::Instance(), AscendPtoTarget::kA2A3,
                  {"tile.matmul_mx", "tile.matmul_mx_acc", "tile.matmul_mx_bias", "tile.gemv_mx",
                   "tile.gemv_mx_acc", "tile.gemv_mx_bias", "tile.bind_scale_addr", "tile.extract_into",
                   "tile.tget_scale_addr", "tile.tquant_mx_raw", "tile.tmov_x2zz", "tile.quant"});

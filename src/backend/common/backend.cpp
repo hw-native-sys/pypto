@@ -450,12 +450,40 @@ void Backend::FinalizeOpRegistration(const std::string& op_name, BackendCodegenF
                                      std::optional<BackendPipeInferFunc> infer_pipe_func,
                                      std::optional<BackendTileLayoutSpec> tile_layout_spec,
                                      std::optional<BackendOpValidateFunc> validate_func,
-                                     std::optional<BackendScratchPlanFunc> scratch_plan_func) {
+                                     std::optional<BackendScratchPlanFunc> scratch_plan_func,
+                                     std::optional<BackendOpSupportFunc> check_support_func,
+                                     std::optional<BackendOpAliasRuleFunc> alias_rule_func) {
   CHECK(backend_op_registry_.find(op_name) == backend_op_registry_.end())
       << "Operator '" << op_name << "' is already registered in this backend";
   backend_op_registry_[op_name] =
-      BackendOpInfo{std::move(func), std::move(infer_pipe_func), std::move(tile_layout_spec),
-                    std::move(validate_func), std::move(scratch_plan_func)};
+      BackendOpInfo{std::move(func),           std::move(infer_pipe_func),   std::move(tile_layout_spec),
+                    std::move(validate_func),  std::move(scratch_plan_func), std::move(check_support_func),
+                    std::move(alias_rule_func)};
+}
+
+OpSupportResult Backend::CheckOpSupport(const std::string& op_name) const {
+  if (!GetOpInfo(op_name)) {
+    return {OpSupportStatus::Unsupported, op_name + " is not supported on backend '" + GetTypeName() + "'"};
+  }
+  return {OpSupportStatus::Supported, ""};
+}
+
+OpSupportResult Backend::CheckOpSupport(const ir::CallPtr& call) const {
+  if (!call || !call->op_) return {OpSupportStatus::Unknown, "call has no operator"};
+  const auto* info = GetOpInfo(call->op_->name_);
+  if (!info) {
+    return {OpSupportStatus::Unsupported,
+            call->op_->name_ + " is not supported on backend '" + GetTypeName() + "'"};
+  }
+  if (info->check_support_func) return (*info->check_support_func)(call);
+  return {OpSupportStatus::Supported, ""};
+}
+
+std::optional<OpAliasRule> Backend::GetOpAliasRule(const ir::CallPtr& call) const {
+  if (!call || !call->op_) return std::nullopt;
+  const auto* info = GetOpInfo(call->op_->name_);
+  if (info && info->alias_rule_func) return (*info->alias_rule_func)(call);
+  return std::nullopt;
 }
 
 std::optional<OpScratchPlan> Backend::PlanOpScratch(const std::string& op_name,
@@ -690,6 +718,19 @@ BackendOpRegistryEntry& BackendOpRegistryEntry::f_validate(BackendOpValidateFunc
   return *this;
 }
 
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_check_support(BackendOpSupportFunc func) {
+  CHECK(!check_support_func_ && func)
+      << "Expected one nonempty check support callback for op '" << op_name_ << "'";
+  check_support_func_ = std::move(func);
+  return *this;
+}
+
+BackendOpRegistryEntry& BackendOpRegistryEntry::f_alias_rule(BackendOpAliasRuleFunc func) {
+  CHECK(!alias_rule_func_ && func) << "Expected one nonempty alias rule callback for op '" << op_name_ << "'";
+  alias_rule_func_ = std::move(func);
+  return *this;
+}
+
 BackendOpRegistryEntry& BackendOpRegistryEntry::f_plan_scratch(BackendScratchPlanFunc func) {
   CHECK(!scratch_plan_func_ && func) << "Expected one nonempty scratch planner for op '" << op_name_ << "'";
   scratch_plan_func_ = std::move(func);
@@ -719,7 +760,8 @@ BackendOpRegistryEntry::~BackendOpRegistryEntry() {
   if (backend_ && codegen_func_.has_value()) {
     backend_->FinalizeOpRegistration(op_name_, std::move(*codegen_func_), std::move(infer_pipe_func_),
                                      std::move(tile_layout_spec_), std::move(validate_func_),
-                                     std::move(scratch_plan_func_));
+                                     std::move(scratch_plan_func_), std::move(check_support_func_),
+                                     std::move(alias_rule_func_));
   }
 }
 

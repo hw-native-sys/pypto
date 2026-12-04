@@ -25,25 +25,24 @@
  *     });
  *
  * static const bool kOpsRegistered = [] {
- *   RegisterSelectOps(Backend950::Instance(), BackendType::Ascend950);
- *   RegisterCastOps(Backend950::Instance(), BackendType::Ascend950);
- *   RegisterPTOOps(Backend950::Instance(), {"tile.matmul"});
+ *   RegisterSelectOps(Backend950::Instance(), AscendPtoTarget::kA5);
+ *   RegisterCastOps(Backend950::Instance(), AscendPtoTarget::kA5);
+ *   RegisterPTOOps(Backend950::Instance(), AscendPtoTarget::kA5, {"tile.matmul"});
  *   return true;
  * }();
  * @endcode
  */
 
 #include "pypto/backend/950/backend_950.h"
-#include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/pto_ops_common.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 
 namespace pypto {
 namespace backend {
 
 static const bool kOpsRegistered = [] {
-  RegisterSelectOps(Backend950::Instance(), BackendType::Ascend950);
-  RegisterCastOps(Backend950::Instance(), BackendType::Ascend950);
-  RegisterPTOOps(Backend950::Instance());
+  RegisterSelectOps(Backend950::Instance(), AscendPtoTarget::kA5);
+  RegisterCastOps(Backend950::Instance(), AscendPtoTarget::kA5);
+  RegisterPTOOps(Backend950::Instance(), AscendPtoTarget::kA5);
   return true;
 }();
 

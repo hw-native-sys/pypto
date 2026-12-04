@@ -16,9 +16,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
@@ -86,8 +88,8 @@ namespace {
 class FixpipeEpilogueVisitor : public IRVisitor {
  public:
   FixpipeEpilogueVisitor(std::vector<Diagnostic>& diagnostics, std::string func_name,
-                         const backend::BackendHandler* handler)
-      : diagnostics_(diagnostics), func_name_(std::move(func_name)), handler_(handler) {}
+                         const backend::Backend* backend)
+      : diagnostics_(diagnostics), func_name_(std::move(func_name)), backend_(backend) {}
 
   void VisitExpr_(const CallPtr& op) override {
     CheckEpilogue(op);
@@ -110,14 +112,16 @@ class FixpipeEpilogueVisitor : public IRVisitor {
 
   void CheckEpilogue(const CallPtr& call) {
     if (IsOp(call, "tile.extract")) {
-      const auto error = GetFixpipeExtractError(*handler_, call);
-      if (!error.empty()) {
-        diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
+      if (const auto* handler = backend_->GetHandler()) {
+        const auto error = GetFixpipeExtractError(*handler, call);
+        if (!error.empty()) {
+          diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1, error, call->span_);
+        }
       }
       return;
     }
     if (IsOp(call, "tile.move") && GetFixpipeScaleOperand(call) &&
-        handler_->GetCapacityBytes(MemorySpace::Scaling) == 0) {
+        backend_->GetMemSize(MemorySpace::Scaling) == 0) {
       diagnostics_.emplace_back(DiagnosticSeverity::Error, "FixpipeEpilogueValid", 1,
                                 "tile.move with a FIXPIPE scale tile requires A5 Scaling memory",
                                 call->span_);
@@ -173,44 +177,24 @@ class FixpipeEpilogueVisitor : public IRVisitor {
 
     if (!pre_quant.has_value()) return;  // pre_relu alone rides the unscaled narrowing.
 
-    constexpr auto kMat = backend::BackendHandler::FixpipeDest::kMat;
-    if (handler_->SupportsFixpipePreQuant(src_dtype, dst_dtype, kMat)) return;
+    const auto support = backend_->CheckOpSupport(call);
+    if (support.status != backend::OpSupportStatus::Unsupported) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "FixpipeEpilogueValid", /*error_code=*/1,
         "a '" + src_dtype.ToString() + "' cube accumulator cannot be assembled into a '" +
             dst_dtype.ToString() + "' Mat tile with a pre_quant scale on the '" +
-            handler_->GetPtoTargetArch() + "' backend (function '" + func_name_ +
-            "'): the fix-pipe has no scale-bearing " + src_dtype.ToString() + " -> " + dst_dtype.ToString() +
-            " mode. Supported Mat targets from a '" + src_dtype.ToString() + "' accumulator here are " +
-            DescribeFixpipePreQuantTargets(*handler_, src_dtype, backend::BackendHandler::FixpipeDest::kMat) +
-            ". Scale in the vector unit instead -- pl.mul(pl.cast(result, ...), scale) -- and move "
-            "that to Mat.",
+            backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
+            "' backend (function '" + func_name_ + "'): " + support.reason,
         call->span_);
   }
 
   std::vector<Diagnostic>& diagnostics_;
   std::string func_name_;
-  const backend::BackendHandler* handler_;
+  const backend::Backend* backend_;
 };
 
 }  // namespace
-
-std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest) {
-  // Every destination any backend's table can name, probed rather than
-  // enumerated per backend, so a new entry in a handler reaches the diagnostic
-  // without a second edit here.
-  static const DataType kCandidates[] = {DataType::INT8, DataType::UINT8, DataType::FP16,     DataType::BF16,
-                                         DataType::FP32, DataType::HF8,   DataType::FP8E4M3FN};
-  std::string listed;
-  for (const auto& candidate : kCandidates) {
-    if (!handler.SupportsFixpipePreQuant(src_dtype, candidate, dest)) continue;
-    if (!listed.empty()) listed += "/";
-    listed += candidate.ToString();
-  }
-  return listed.empty() ? "none" : listed;
-}
 
 class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
  public:
@@ -223,13 +207,13 @@ class FixpipeEpilogueValidPropertyVerifierImpl : public PropertyVerifier {
     // and guessing a profile would reject programs the real target accepts.
     if (!backend::BackendConfig::IsConfigured()) return;
     const auto* ctx = PassContext::Current();
-    const backend::BackendHandler* handler =
-        ctx != nullptr ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-    if (handler == nullptr) return;
+    const backend::Backend* backend =
+        ctx != nullptr ? ctx->TryGetBackend() : backend::BackendConfig::GetBackend();
+    if (backend == nullptr) return;
 
     for (const auto& [global_var, func] : program->functions_) {
       if (!func) continue;
-      FixpipeEpilogueVisitor visitor(diagnostics, func->name_, handler);
+      FixpipeEpilogueVisitor visitor(diagnostics, func->name_, backend);
       visitor.VisitFunction(func);
     }
   }

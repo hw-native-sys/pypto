@@ -85,9 +85,9 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -250,7 +250,7 @@ constexpr int64_t kNzMaxGmGapBlocks = 65535;
 ///
 /// ``blocked_partition`` must be the tuple codegen turns into the
 /// ``pto.partition_view`` — ``valid_shape`` when the load carries one, else
-/// ``shapes`` (``src/backend/common/pto_ops_memory.cpp``). That view *is*
+/// ``shapes`` (``src/backend/ascend/pto_ops_memory.cpp``). That view *is*
 /// pto-isa's ``gShape``, so reading ``shapes`` unconditionally would measure a
 /// window the hardware never sees: a narrowed ``valid_shape`` loads *fewer*
 /// row fractals and therefore leaves a *larger* gap behind.
@@ -441,10 +441,9 @@ class BlockNzMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, op->span_)
         << "Internal error: tile.store expects (tile, offsets, tensor[, shapes])";
     const auto* ctx = PassContext::Current();
-    const backend::BackendHandler* handler = nullptr;
-    if (backend::BackendConfig::IsConfigured()) {
-      handler = ctx ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
-    }
+    const auto* backend =
+        ctx ? ctx->TryGetBackend()
+            : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
     auto tile = As<TileType>(op->args_[0]->GetType());
     auto tensor = AsTensorTypeLike(op->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(tile && tensor, op->span_)
@@ -453,14 +452,17 @@ class BlockNzMutator : public IRMutator {
     const auto& valid = view.valid_shape;
     const bool vector_store = tile->GetMemorySpace() == MemorySpace::Vec;
     if (vector_store) {
-      ValidateVecFp8NzStore(op, tile, tensor, handler);
+      CHECK_SPAN(backend, op->span_) << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
+      ValidateVecFp8NzStore(op, tile, tensor, *backend);
     } else {
       CHECK_SPAN(tile->dtype_ == DataType::FP32 && tensor->dtype_ == DataType::FP32 &&
                      tile->GetMemorySpace() == MemorySpace::Acc,
                  op->span_)
           << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
           << "Use an FP32 matmul accumulator, or store to pl.ND.";
-      CHECK_SPAN(handler && handler->GetAccToNzGmStoreMaxCols() > 0, op->span_)
+      CHECK_SPAN(
+          backend && backend->RequireExtension<backend::AscendL0Spec>().acc_to_nz_gm_store_max_cols > 0,
+          op->span_)
           << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
       CHECK_SPAN(tile->shape_.size() == 2 && valid.size() == 2, op->span_)
           << "NZ tile.store requires a two-dimensional Acc tile.";
@@ -723,7 +725,7 @@ class BlockNzMutator : public IRMutator {
     }
     // Codegen builds the ``pto.partition_view`` — and so pto-isa's ``gShape`` —
     // from valid_shape when the load carries one, falling back to shapes
-    // otherwise (``src/backend/common/pto_ops_memory.cpp``). Measure the same
+    // otherwise (``src/backend/ascend/pto_ops_memory.cpp``). Measure the same
     // tuple: a narrowed valid_shape loads fewer row fractals and leaves a
     // larger gap than shapes alone would suggest.
     CheckNzGmGapFitsBurstStride(tensor_type->shape_, args.size() >= 4 ? args[3] : args[2], op->span_);

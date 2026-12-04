@@ -618,7 +618,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
   // Allocate ONE [M, B*N] Acc tile and write page b straight into a column
   // window with tile.matmul_acc(window, lhs_b, rhs_b, init_cond=True) — a
   // literal predicate folds to a plain non-accumulating `pto.tmatmul` writing
-  // INTO the window (src/backend/common/pto_ops_elementwise.cpp), which is how a
+  // INTO the window (src/backend/ascend/pto_ops_elementwise.cpp), which is how a
   // matmul reaches a sub-region at all, since tile.matmul has no destination
   // operand.
   //
@@ -663,7 +663,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
       // ONE offset node, shared by the window and its writeback. Codegen elides
       // the self-copy by comparing the two subviews' EMITTED SSA names, so
       // rebuilding an equal-valued offset would emit an L0C->L0C `pto.tmov` the
-      // ISA has no instruction for (src/backend/common/pto_ops_datamove.cpp).
+      // ISA has no instruction for (src/backend/ascend/pto_ops_datamove.cpp).
       auto acc_offset = MakeShapeTupleFromInts({0, i * acc_plan->cols}, span);
       auto acc_shape = MakeShapeTupleFromInts({acc_plan->rows, acc_plan->cols}, span);
       auto acc_slice = op_registry.Create("tile.slice", {current_acc, acc_shape, acc_offset}, span);
