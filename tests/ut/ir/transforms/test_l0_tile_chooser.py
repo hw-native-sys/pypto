@@ -58,6 +58,69 @@ def _default_config(M: int, N: int, K: int) -> passes.l0_tile_chooser.L0TileConf
     return cfg
 
 
+@pytest.mark.parametrize("rows,cols", [(64, 128), (48, 128), (64, 112), (48, 112)])
+def test_exposed_direct_store_prices_each_valid_window(rows, cols):
+    cfg = _default_config(rows, cols, 16)
+    # Force 32x64 tiles. Width 48 has six FP32 fractals and pays an
+    # odd-fractal penalty that the full 64-column store does not pay.
+    cfg.min_m = 32
+    cfg.min_n = cfg.max_n = 64
+    cfg.l0c_bytes = 32 * 64 * 4
+    costs = []
+    for actual_edges in (False, True):
+        cfg.price_direct_store_edges = actual_edges
+        result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+        assert (result.m, result.n, result.k) == (32, 64, 16)
+        costs.append(result.estimated_cost_cycles)
+
+    def drain(actual_edges):
+        total = 0.0
+        for r in range(0, rows, 32):
+            for c in range(0, cols, 64):
+                height = min(rows - r, 32) if actual_edges else 32
+                width = min(cols - c, 64) if actual_edges else 64
+                total += 164 + height * (4.45 + (5.2 if width == 48 else 0.0))
+        return total
+
+    # Both grids are 2x2, hence four 32x64x16 MADs. Cube dominates L1 loads.
+    compute = 4 * (cfg.mad_head + 2 * 4)
+    assert costs == [int(compute + drain(edges) + 0.5) for edges in (False, True)]
+
+
+@pytest.mark.parametrize(("width", "max_tile"), [(32, 16), (64, 16), (96, 48)])
+def test_int8_transposed_rhs_rejects_misaligned_n_step(width, max_tile):
+    cfg = _default_config(16, width, 32)
+    cfg.bytes_a = cfg.bytes_b = 1
+    cfg.min_n = cfg.max_n = max_tile
+    cfg.allow_a_stationary = cfg.allow_b_stationary = cfg.allow_double_buffer_c = True
+    assert passes.l0_tile_chooser.choose_l0_tile(cfg).n == max_tile
+    cfg.n_origin_alignment = 32
+    with pytest.raises(ValueError, match="no legal"):
+        passes.l0_tile_chooser.choose_l0_tile(cfg)
+
+
+@pytest.mark.parametrize(("width", "step"), [(16, 16), (48, 48), (48, 32), (64, 32)])
+def test_int8_transposed_rhs_preserves_whole_and_aligned_tail_windows(width, step):
+    cfg = _default_config(16, width, 32)
+    cfg.bytes_a = cfg.bytes_b = 1
+    cfg.min_n = cfg.max_n = step
+    cfg.n_origin_alignment = 32
+    assert passes.l0_tile_chooser.choose_l0_tile(cfg).n == step
+
+
+def test_buffered_store_retains_overlap_cost_on_partial_grid():
+    cfg = _default_config(16, 272, 128)
+    cfg.allow_double_buffer_c = True
+    costs = []
+    for actual_edges in (False, True):
+        cfg.price_direct_store_edges = actual_edges
+        result = passes.l0_tile_chooser.choose_l0_tile(cfg)
+        assert result.double_buffer_c
+        assert (result.m, result.n, result.k) == (16, 128, 128)
+        costs.append(result.estimated_cost_cycles)
+    assert costs[0] == costs[1]
+
+
 def _capacities_ok(
     m: int, n: int, k: int, cfg, dba: bool = True, dbb: bool = True, dbc: bool = False
 ) -> bool:

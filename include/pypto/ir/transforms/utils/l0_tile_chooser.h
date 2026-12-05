@@ -87,6 +87,10 @@ struct L0TileConfig {
   int align_n = 16;
   int align_k = 16;
 
+  // Alignment of successive RHS extraction origins along N. A single window
+  // starts at zero and a peeled tail inherits the aligned interior step.
+  int n_origin_alignment = 1;
+
   // Physical row alignment of one L0C accumulator allocation. This is
   // deliberately separate from align_m: align_m constrains legal cube work
   // shapes, while l0c_align_m accounts for rows that occupy SRAM outside the
@@ -184,6 +188,8 @@ struct L0TileConfig {
   // legal peeled candidate; AutoTile leaves it untouched with PH-AT-007.
   // When false, enumeration admits only aligned divisors of K.
   bool allow_k_boundary = false;
+
+  bool price_direct_store_edges = false;  ///< Use valid M/N edge sizes for exposed direct GM stores.
 };
 
 /**
@@ -286,7 +292,7 @@ struct L0TileResult {
  *                 (ceil(K/k)*mad_head + cpr*ceil(m/16)*Kfrac*ceil(n/16))
  *          Kfrac = floor(K/k)*ceil(k/kt) + ceil((K - floor(K/k)*k)/kt)
  *                  (the K-peel tail is scored at its own width, not rounded to k)
- *        C_drain = ceil(M/m)*ceil(N/n) *
+ *        C_drain for uniform store windows = ceil(M/m)*ceil(N/n) *
  *                  (drain_fixed + m*(max(drain_row, bytes_c*n/BW_drain) + drain_penalty*(odd(N1)-1)))
  *                  (per output tile: m-independent fixed issue overhead + a PER-M-ROW
  *                   cost = max(floor, throughput) [floor drain_row for narrow N,
@@ -300,6 +306,8 @@ struct L0TileResult {
  *          A-stat    : ba*M*K/BW_A           + bb*K*N*ceil(M/m)/BW_B   (k==K, held-A)
  *          B-stat    : ba*M*K*ceil(N/n)/BW_A + bb*K*N/BW_B             (k==K, held-B)
  *        compute = max(C_load, C_mad)
+ *        With price_direct_store_edges, sum the same per-window cost at actual M/N extents
+ *        for a single-buffered direct store. Each partial window still issues a store.
  *        wall    = compute + C_drain                         (dbC == 1)
  *                = max(compute, C_drain)
  *                  + min(compute, C_drain)/T                 (dbC == 2)

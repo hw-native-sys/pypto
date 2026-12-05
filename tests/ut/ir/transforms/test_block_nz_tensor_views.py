@@ -1693,7 +1693,9 @@ def test_acc_nz_store_defers_capacity_until_the_physical_codegen_boundary(source
     assert "pl.ND" in message
 
 
-def _wide_acc_nz_program(rows=64, cols=2048, column_offset=0, batch=None, split_k=False, layout=pl.NZ):
+def _wide_acc_nz_program(
+    rows=64, cols=2048, column_offset=0, batch=None, split_k=False, layout=pl.NZ, dtype=pl.FP16
+):
     """A real producer lets the default pipeline legalize the oversized Acc."""
     output_cols = cols + 32 if column_offset else cols
     output_shape = [rows, output_cols] if batch is None else [3, rows, output_cols]
@@ -1707,8 +1709,8 @@ def _wide_acc_nz_program(rows=64, cols=2048, column_offset=0, batch=None, split_
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                x: pl.Tensor[[rows, reduction], pl.FP16],
-                w: pl.Tensor[[reduction, cols], pl.FP16],
+                x: pl.Tensor[[rows, reduction], dtype],
+                w: pl.Tensor[[reduction, cols], dtype],
                 out: pl.Tensor[output_shape, pl.FP32, layout],
             ):
                 # Keep only one K-panel in L1; loading all 128x2048 weights at
@@ -1728,8 +1730,8 @@ def _wide_acc_nz_program(rows=64, cols=2048, column_offset=0, batch=None, split_
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
-            x: pl.Tensor[[rows, reduction], pl.FP16],
-            w: pl.Tensor[[reduction, cols], pl.FP16],
+            x: pl.Tensor[[rows, reduction], dtype],
+            w: pl.Tensor[[reduction, cols], dtype],
             out: pl.Tensor[output_shape, pl.FP32, layout],
         ):
             lhs = pl.load(x, [0, 0], [rows, reduction], target_memory=pl.Mem.Mat)
@@ -1820,6 +1822,61 @@ def _assert_nz_column_grid(program, rows, cols, column_offset=0, batch=0):
     properties.insert(passes.IRProperty.SSAForm)
     properties.insert(passes.IRProperty.UseAfterDef)
     passes.verify_properties(properties, program, "NZ automatic column tiling")
+
+
+@pytest.mark.parametrize(("layout", "tile_n"), [(pl.ND, 128), (pl.NZ, 256)], ids=["nd", "nz"])
+@pytest.mark.usefixtures("ascend_backend")
+def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
+    # At M=96, N=672, K=16 the per-row issue floor dominates a 128-column
+    # store, whereas throughput dominates a 256-column store. The generic
+    # drain estimate picks 128; the A2/A3 direct NZ estimate picks 256.
+    program = _wide_acc_nz_program(rows=96, cols=672, layout=layout)
+    text = _emit_pto(program)
+    assert f"loc=acc, dtype=f32, rows=96, cols={tile_n}," in text
+    assert "pto.tstore" in text
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "reduction", "dtype", "tile_k"),
+    [
+        (48, 80, 96, pl.BF16, 96),
+        (48, 80, 96, pl.FP16, 96),
+        (48, 80, 96, pl.FP32, 96),
+        (64, 160, 128, pl.FP16, 64),
+    ],
+)
+def test_direct_nz_store_keeps_measured_irregular_width(rows, cols, reduction, dtype, tile_k):
+    # The general drain penalty split these windows into 64+16 or 128+32 columns.
+    @pl.program
+    class Matmul:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            a: pl.Tensor[[rows, reduction], dtype, pl.NZ],
+            b: pl.Tensor[[reduction, cols], dtype, pl.NZ],
+            c: pl.Out[pl.Tensor[[rows, cols], pl.FP32, pl.NZ]],
+        ):
+            lhs = pl.load(a, [0, 0], [rows, reduction], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [reduction, cols], target_memory=pl.Mem.Mat)
+            return pl.store(pl.matmul(lhs, rhs, out_dtype=pl.FP32), [0, 0], c)
+
+    text = _emit_pto(Matmul)
+    stores = [line for line in text.splitlines() if "pto.tstore " in line]
+    assert len(stores) == 1
+    assert f"loc=acc, dtype=f32, rows={rows}, cols={cols}," in stores[0]
+    matmul = next(line for line in text.splitlines() if "pto.tmatmul " in line)
+    assert f"rows={rows}, cols={tile_k}," in matmul
+    assert ("pto.tmatmul.acc " in text) == (tile_k < reduction)
+
+
+@pytest.mark.parametrize("layout", [pl.ND, pl.NZ], ids=["nd", "nz"])
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16, pl.FP32], ids=["bf16", "fp16", "fp32"])
+def test_direct_store_prices_the_16_column_tail(layout, dtype):
+    program = _wide_acc_nz_program(rows=96, cols=528, layout=layout, dtype=dtype)
+    text = _emit_pto(program)
+    stores = [line for line in text.splitlines() if "pto.tstore " in line]
+    assert any("loc=acc, dtype=f32, rows=96, cols=256," in line for line in stores)
+    assert any("loc=acc, dtype=f32, rows=96, cols=16," in line for line in stores)
 
 
 @pytest.mark.parametrize(
