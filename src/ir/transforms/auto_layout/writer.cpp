@@ -688,14 +688,15 @@ class LayoutAssignmentWriter : public IRMutator {
 
   struct LoopRewriteResult {
     std::vector<IterArgPtr> new_iter_args;
-    StmtPtr new_body;
+    ControlFlowBodyPtr new_body;
     std::vector<VarPtr> new_return_vars;
     ExprPtr new_condition;
     bool iter_changed = false;
     bool ret_changed = false;
   };
 
-  LoopRewriteResult RewriteLoopIterArgsAndBody(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  LoopRewriteResult RewriteLoopIterArgsAndBody(const std::vector<IterArgPtr>& iter_args,
+                                               const ControlFlowBodyPtr& body,
                                                const std::vector<VarPtr>& return_vars,
                                                const ExprPtr& condition = nullptr) {
     LoopRewriteResult res;
@@ -747,22 +748,11 @@ class LayoutAssignmentWriter : public IRMutator {
       res.new_condition = VisitExpr(condition);
     }
 
-    yield_frames_.push_back({std::move(loop_vec_lays), {}, /*is_if_branch=*/false, std::move(modeled)});
-    try {
-      res.new_body = VisitStmt(body);
-    } catch (...) {
-      yield_frames_.pop_back();
-      throw;
-    }
-    yield_frames_.pop_back();
-
+    res.new_body = RewriteLayoutBody(body, loop_vec_lays, /*is_if_branch=*/false, modeled);
     if (!ia_prologue.empty()) {
-      if (auto seq = As<SeqStmts>(res.new_body)) {
-        ia_prologue.insert(ia_prologue.end(), seq->stmts_.begin(), seq->stmts_.end());
-      } else {
-        ia_prologue.push_back(res.new_body);
-      }
-      res.new_body = std::make_shared<SeqStmts>(std::move(ia_prologue), res.new_body->span_);
+      const auto& stmts = res.new_body->stmts_->stmts_;
+      ia_prologue.insert(ia_prologue.end(), stmts.begin(), stmts.end());
+      res.new_body = res.new_body->WithStmts(std::move(ia_prologue));
     }
 
     res.new_return_vars.reserve(return_vars.size());
@@ -873,32 +863,8 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     }
 
-    yield_frames_.push_back({std::move(then_expected), {}, /*is_if_branch=*/true});
-    StmtPtr new_then;
-    try {
-      new_then = VisitStmt(op->then_body_);
-    } catch (...) {
-      yield_frames_.pop_back();
-      throw;
-    }
-    std::vector<TypePtr> then_types = std::move(yield_frames_.back().branch_yield_types);
-    yield_frames_.pop_back();
-
-    std::optional<StmtPtr> new_else = op->else_body_;
-    std::vector<TypePtr> else_types;
-    if (op->else_body_.has_value() && *op->else_body_) {
-      yield_frames_.push_back({std::move(else_expected), {}, /*is_if_branch=*/true});
-      StmtPtr visited_else;
-      try {
-        visited_else = VisitStmt(*op->else_body_);
-      } catch (...) {
-        yield_frames_.pop_back();
-        throw;
-      }
-      else_types = std::move(yield_frames_.back().branch_yield_types);
-      yield_frames_.pop_back();
-      new_else = std::move(visited_else);
-    }
+    auto new_then = RewriteLayoutBody(op->then_body_, then_expected, /*is_if_branch=*/true);
+    auto new_else = RewriteLayoutBody(op->else_body_, else_expected, /*is_if_branch=*/true);
 
     std::vector<VarPtr> new_return_vars;
     new_return_vars.reserve(op->return_vars_.size());
@@ -906,10 +872,12 @@ class LayoutAssignmentWriter : public IRMutator {
     for (size_t idx = 0; idx < op->return_vars_.size(); ++idx) {
       const VarPtr& rv = op->return_vars_[idx];
       TypePtr target_type = rv->GetType();
-      if (idx < then_types.size() && !structural_equal(then_types[idx], rv->GetType())) {
-        target_type = then_types[idx];
-      } else if (idx < else_types.size() && !structural_equal(else_types[idx], rv->GetType())) {
-        target_type = else_types[idx];
+      const auto then_type = new_then->yield_values_[idx]->GetType();
+      const auto else_type = new_else->yield_values_[idx]->GetType();
+      if (!structural_equal(then_type, target_type)) {
+        target_type = then_type;
+      } else if (!structural_equal(else_type, target_type)) {
+        target_type = else_type;
       }
       if (!structural_equal(target_type, rv->GetType())) {
         auto new_rv = std::make_shared<Var>(rv->name_hint_, std::move(target_type), rv->span_);
@@ -921,36 +889,33 @@ class LayoutAssignmentWriter : public IRMutator {
       }
     }
 
-    const bool else_changed = op->else_body_.has_value()
-                                  ? (!new_else.has_value() || new_else->get() != (*op->else_body_).get())
-                                  : new_else.has_value();
     StmtPtr main_stmt = op;
     if (ret_changed || new_cond.get() != op->condition_.get() || new_then.get() != op->then_body_.get() ||
-        else_changed) {
+        new_else != op->else_body_) {
       main_stmt = std::make_shared<IfStmt>(std::move(new_cond), std::move(new_then), std::move(new_else),
                                            new_return_vars, op->span_, op->leading_comments_);
     }
     return WrapWithReturnVarConversions(op->return_vars_, new_return_vars, std::move(main_stmt), op->span_);
   }
 
-  StmtPtr VisitStmt_(const YieldStmtPtr& op) override {
-    const std::vector<std::optional<LayoutSpec>> expected_lays =
-        yield_frames_.empty() ? std::vector<std::optional<LayoutSpec>>{} : yield_frames_.back().loop_expected;
-    const bool is_if_branch = !yield_frames_.empty() && yield_frames_.back().is_if_branch;
+  ControlFlowBodyPtr RewriteLayoutBody(const ControlFlowBodyPtr& body,
+                                       const std::vector<std::optional<LayoutSpec>>& expected_lays,
+                                       bool is_if_branch,
+                                       const std::vector<bool>& modeled_loop_carries = {}) {
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
     std::vector<ExprPtr> new_vals;
-    new_vals.reserve(op->value_.size());
+    new_vals.reserve(body->yield_values_.size());
     std::vector<StmtPtr> extra_stmts;
     bool changed = false;
-    for (size_t idx = 0; idx < op->value_.size(); ++idx) {
-      const ExprPtr& val = op->value_[idx];
+    for (size_t idx = 0; idx < body->yield_values_.size(); ++idx) {
+      const ExprPtr& val = body->yield_values_[idx];
       std::optional<LayoutSpec> target_lay = idx < expected_lays.size() ? expected_lays[idx] : std::nullopt;
       if (target_lay.has_value()) {
-        if (idx < yield_frames_.back().modeled_loop_carries.size() &&
-            yield_frames_.back().modeled_loop_carries[idx]) {
+        if (idx < modeled_loop_carries.size() && modeled_loop_carries[idx]) {
           auto var = AsVarLike(val);
           ExprPtr visited = var ? GetTileVarForLayout(var, *target_lay) : VisitExpr(val);
           auto type = As<TileType>(visited->GetType());
-          CHECK_SPAN(type && EffectiveTileLayout(type) == *target_lay, op->span_)
+          CHECK_SPAN(type && EffectiveTileLayout(type) == *target_lay, body->yield_span_)
               << "AutoLayout could not materialize the backedge of a Vec loop carry in "
               << target_lay->ShortName();
           changed |= visited.get() != val.get();
@@ -974,7 +939,7 @@ class LayoutAssignmentWriter : public IRMutator {
             auto remap_it = local_var_remap_.find(val_var.get());
             VarPtr cur_var = remap_it != local_var_remap_.end() ? remap_it->second : val_var;
             auto [conv_var, conv_stmts] = EmitVecConversion(conversion_root, cur_var, prod_it->second,
-                                                            *target_lay, shape_it->second, op->span_);
+                                                            *target_lay, shape_it->second, body->yield_span_);
             if (is_if_branch && !conv_stmts.empty()) {
               // Keep branch-local conversion Var scoped to this branch so a sibling branch cannot
               // accidentally reuse a non-dominating SSA Var from `vec_conv_vars_`.
@@ -994,23 +959,14 @@ class LayoutAssignmentWriter : public IRMutator {
       }
       new_vals.push_back(std::move(visited));
     }
-    if (!yield_frames_.empty() && (is_if_branch || yield_frames_.back().loop_expected.empty())) {
-      auto& types = yield_frames_.back().branch_yield_types;
-      types.clear();
-      types.reserve(new_vals.size());
-      for (const auto& nv : new_vals) {
-        types.push_back(nv->GetType());
-      }
-    }
-    if (!changed && extra_stmts.empty()) {
-      return op;
-    }
-    auto new_yield = std::make_shared<YieldStmt>(std::move(new_vals), op->span_);
     if (!extra_stmts.empty()) {
-      extra_stmts.push_back(std::move(new_yield));
-      return std::make_shared<SeqStmts>(std::move(extra_stmts), op->span_);
+      auto combined = stmts->stmts_;
+      combined.insert(combined.end(), extra_stmts.begin(), extra_stmts.end());
+      stmts = std::make_shared<SeqStmts>(std::move(combined), stmts->span_);
     }
-    return new_yield;
+    if (!changed && stmts == body->stmts_) return body;
+    return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(new_vals), body->span_,
+                                             body->yield_span_);
   }
 
   StmtPtr VisitStmt_(const EvalStmtPtr& op) override {
@@ -1499,7 +1455,6 @@ class LayoutAssignmentWriter : public IRMutator {
     orig_tile_shapes_.clear();
     nz_nd_needed_vars_.clear();
     nz_nd_backing_vars_.clear();
-    yield_frames_.clear();
   }
 
   std::optional<OperatorConfig> InferLoadConfig(
@@ -1974,7 +1929,6 @@ class LayoutAssignmentWriter : public IRMutator {
       RecordPrescanCallDemands(rhs, lhs_var, *cfg);
     };
 
-    std::vector<std::vector<const Var*>> yield_stacks;
     auto record_loop_binding = [&](const VarPtr& var, const OperatorConfig& cfg, const Var* source) {
       vec_prod_lay_.insert_or_assign(var.get(), cfg.output_layout);
       if (auto shape = detail::StaticShape(As<TileType>(var->GetType())->shape_)) {
@@ -1993,8 +1947,8 @@ class LayoutAssignmentWriter : public IRMutator {
       }
       return config;
     };
-    auto prescan_loop = [&](auto& self, const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
-                            const std::vector<VarPtr>& return_vars) {
+    auto prescan_loop = [&](auto& self, const std::vector<IterArgPtr>& iter_args,
+                            const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
       for (const auto& ia : iter_args) {
         auto init_v = AsVarLike(ia->initValue_);
         auto cfg = IsVecTileType(ia->GetType()) ? loop_config(kVecLoopInitOp, ia) : std::nullopt;
@@ -2005,12 +1959,9 @@ class LayoutAssignmentWriter : public IRMutator {
           AliasVarPrescanInfo(ia, init_v.get(), var_tensor_lays);
         }
       }
-      yield_stacks.emplace_back();
-      self(self, body);
-      std::vector<const Var*> yielded = std::move(yield_stacks.back());
-      yield_stacks.pop_back();
+      self(self, body->stmts_);
       for (size_t idx = 0; idx < return_vars.size(); ++idx) {
-        const Var* yielded_var = idx < yielded.size() ? yielded[idx] : nullptr;
+        const Var* yielded_var = AsVarLike(body->yield_values_[idx]).get();
         const Var* iter = idx < iter_args.size() ? iter_args[idx].get() : nullptr;
         const auto& result = return_vars[idx];
         auto cfg = IsVecTileType(result->GetType()) ? loop_config(kVecLoopYieldOp, result) : std::nullopt;
@@ -2050,22 +2001,12 @@ class LayoutAssignmentWriter : public IRMutator {
         prescan_loop(self, ws->iter_args_, ws->body_, ws->return_vars_);
         return;
       } else if (auto ifs = As<IfStmt>(stmt)) {
-        yield_stacks.emplace_back();
-        self(self, ifs->then_body_);
-        std::vector<const Var*> then_y = std::move(yield_stacks.back());
-        yield_stacks.pop_back();
-
-        std::vector<const Var*> else_y;
-        if (ifs->else_body_.has_value() && *ifs->else_body_) {
-          yield_stacks.emplace_back();
-          self(self, *ifs->else_body_);
-          else_y = std::move(yield_stacks.back());
-          yield_stacks.pop_back();
-        }
+        self(self, ifs->then_body_->stmts_);
+        if (ifs->HasElse()) self(self, ifs->else_body_->stmts_);
         for (size_t idx = 0; idx < ifs->return_vars_.size(); ++idx) {
           const VarPtr& rv = ifs->return_vars_[idx];
-          const Var* tv = idx < then_y.size() ? then_y[idx] : nullptr;
-          const Var* ev = idx < else_y.size() ? else_y[idx] : nullptr;
+          const Var* tv = AsVarLike(ifs->then_body_->yield_values_[idx]).get();
+          const Var* ev = AsVarLike(ifs->else_body_->yield_values_[idx]).get();
           if (vec_slices_.count(tv) != 0 || vec_slices_.count(ev) != 0) vec_slices_.insert(rv.get());
           const auto* join = take_op("control.if_join", rv);
           auto join_cfg = selected(join);
@@ -2132,19 +2073,9 @@ class LayoutAssignmentWriter : public IRMutator {
                 remember(join, {join->op_id, join->op_name, {layout, layout}, layout});
               }
             }
-          } else if (tv != nullptr && else_y.empty()) {
-            AliasVarPrescanInfo(rv, tv, var_tensor_lays);
           }
         }
         return;
-      } else if (auto ys = As<YieldStmt>(stmt); ys && !yield_stacks.empty()) {
-        std::vector<const Var*> vars;
-        vars.reserve(ys->value_.size());
-        for (const auto& v : ys->value_) {
-          auto vv = AsVarLike(v);
-          vars.push_back(vv ? vv.get() : nullptr);
-        }
-        yield_stacks.back() = std::move(vars);
       } else if (auto es = As<EvalStmt>(stmt)) {
         if (auto c = As<Call>(es->expr_); IsOp(c, kOpTileStore)) {
           handle_call(stmt, c, nullptr);
@@ -2962,13 +2893,6 @@ class LayoutAssignmentWriter : public IRMutator {
   std::unordered_map<const Var*, std::vector<int64_t>> orig_tile_shapes_;
   std::unordered_set<const Var*> nz_nd_needed_vars_;
   std::unordered_map<const Var*, VarPtr> nz_nd_backing_vars_;
-  struct YieldFrame {
-    std::vector<std::optional<LayoutSpec>> loop_expected;
-    std::vector<TypePtr> branch_yield_types;
-    bool is_if_branch = false;
-    std::vector<bool> modeled_loop_carries;
-  };
-  std::vector<YieldFrame> yield_frames_;
 };
 
 }  // namespace

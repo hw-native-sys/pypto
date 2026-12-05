@@ -119,17 +119,17 @@ std::vector<StmtPtr> IterChildStmts(const StmtPtr& stmt) {
     return seq->stmts_;
   }
   if (auto ifs = As<IfStmt>(stmt)) {
-    std::vector<StmtPtr> branches{ifs->then_body_};
-    if (ifs->else_body_.has_value() && *ifs->else_body_) {
-      branches.push_back(*ifs->else_body_);
+    std::vector<StmtPtr> branches{ifs->then_body_->stmts_};
+    if (ifs->HasElse()) {
+      branches.push_back(ifs->else_body_->stmts_);
     }
     return branches;
   }
   if (auto fs = As<ForStmt>(stmt)) {
-    return fs->body_ ? std::vector<StmtPtr>{fs->body_} : std::vector<StmtPtr>{};
+    return {fs->body_->stmts_};
   }
   if (auto ws = As<WhileStmt>(stmt)) {
-    return ws->body_ ? std::vector<StmtPtr>{ws->body_} : std::vector<StmtPtr>{};
+    return {ws->body_->stmts_};
   }
   if (auto scope = As<ScopeStmt>(stmt)) {
     return scope->body_ ? std::vector<StmtPtr>{scope->body_} : std::vector<StmtPtr>{};
@@ -1203,14 +1203,6 @@ class GmBindings {
 
   using Yields = std::vector<std::vector<ExprPtr>>;
 
-  Yields WalkBody(const StmtPtr& body) {
-    yield_frames_.emplace_back();
-    Walk(body);
-    auto yields = std::move(yield_frames_.back());
-    yield_frames_.pop_back();
-    return yields;
-  }
-
   // Tuple phis may contain any number of independent tensor descriptors.
   // Keep those alternatives at the declared layout when we cannot forward the
   // tuple as one value. Later projections get their own pinned identities.
@@ -1271,7 +1263,8 @@ class GmBindings {
     for (const auto& iter : loop->iter_args_) {
       if (AsTensorTypeLike(iter->GetType())) names_[iter.get()] = DefinitionName(iter.get());
     }
-    auto yields = WalkBody(loop->body_);
+    Walk(loop->body_->stmts_);
+    const Yields yields{loop->body_->yield_values_};
     for (size_t i = 0; i < loop->return_vars_.size() && i < loop->iter_args_.size(); ++i) {
       const auto& iter = loop->iter_args_[i];
       std::optional<std::string> self;
@@ -1303,15 +1296,14 @@ class GmBindings {
       WalkLoop(loop);
       return;
     } else if (auto branch = As<IfStmt>(stmt)) {
-      auto yields = WalkBody(branch->then_body_);
-      if (branch->else_body_) {
-        auto otherwise = WalkBody(*branch->else_body_);
-        yields.insert(yields.end(), otherwise.begin(), otherwise.end());
+      Walk(branch->then_body_->stmts_);
+      Yields yields{branch->then_body_->yield_values_};
+      if (branch->HasElse()) {
+        Walk(branch->else_body_->stmts_);
+        yields.push_back(branch->else_body_->yield_values_);
       }
       for (size_t i = 0; i < branch->return_vars_.size(); ++i) BindPhi(branch->return_vars_[i], yields, i);
       return;
-    } else if (auto yield = As<YieldStmt>(stmt); yield && !yield_frames_.empty()) {
-      yield_frames_.back().push_back(yield->value_);
     }
     for (const auto& child : IterChildStmts(stmt)) Walk(child);
   }
@@ -1326,7 +1318,6 @@ class GmBindings {
   std::unordered_set<std::string> pinned_;
   std::unordered_set<std::string> escaped_flatten_backings_;
   std::unordered_map<const Expr*, size_t> call_ids_;
-  std::vector<Yields> yield_frames_;
 };
 
 std::unordered_set<std::string> CollectFuncExpandsGmNames(const FunctionPtr& func, const GmNames& gm_names) {
@@ -1940,7 +1931,7 @@ class OrchAnalyzer {
           world_size_loop ? host_world_size_.value_or(1) : ForTripCount(fs, scalar_defs_);
       if (world_size_loop) world_size_indices_.insert(fs->loop_var_.get());
       mult_ = InvocationCount(prev_mult, trip_count);
-      WalkStmt(fs->body_);
+      WalkStmt(fs->body_->stmts_);
       mult_ = prev_mult;
       if (world_size_loop) world_size_indices_.erase(fs->loop_var_.get());
       return;
@@ -2823,15 +2814,21 @@ class PostInferInstanceExtractor {
             vec_non_row_expand_consumer_vars_.insert(tv.get());
           }
         }
-      } else if (auto ys = As<YieldStmt>(stmt)) {
-        for (const auto& val : ys->value_) {
-          if (auto tv = AsVarLike(val); tv && As<TileType>(tv->GetType())) {
-            mark_disqualified(tv.get());
-            vec_non_row_expand_consumer_vars_.insert(tv.get());
-          }
-        }
       } else {
+        auto mark_yields = [&](const ControlFlowBodyPtr& body) {
+          for (const auto& val : body->yield_values_) {
+            if (auto tv = AsVarLike(val); tv && As<TileType>(tv->GetType())) {
+              mark_disqualified(tv.get());
+              vec_non_row_expand_consumer_vars_.insert(tv.get());
+            }
+          }
+        };
+        if (auto branch = As<IfStmt>(stmt)) {
+          mark_yields(branch->then_body_);
+          mark_yields(branch->else_body_);
+        }
         auto mark_loop_inits = [&](const auto& loop) {
+          mark_yields(loop->body_);
           for (const auto& ia : loop->iter_args_) {
             if (auto init = AsVarLike(ia->initValue_); init && As<TileType>(ia->GetType())) {
               mark_disqualified(init.get());
@@ -3729,7 +3726,7 @@ class PostInferInstanceExtractor {
     return node;
   }
 
-  void WalkLoop(const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
+  void WalkLoop(const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& body,
                 const std::vector<VarPtr>& return_vars, int64_t trip_count, bool may_repeat) {
     const int64_t outer_mult = loop_multiplier_;
     const int64_t body_mult = InvocationCount(outer_mult, trip_count);
@@ -3739,7 +3736,7 @@ class PostInferInstanceExtractor {
     // and the zero-iteration exit. Alternate copies have distinct lifetimes
     // and activation counts on the two sides of the loop boundary.
     std::vector<const ValueNode*> vec_iterations(iter_args.size(), nullptr);
-    auto backedge = transform_utils::GetLastYieldStmt(body);
+    const auto& backedge = body->yield_values_;
     const auto parent_scope = vec_loop_scope_;
     const size_t loop_index = vec_memory_.loops.size();
     if (may_repeat) {
@@ -3751,25 +3748,25 @@ class PostInferInstanceExtractor {
       if (As<TupleType>(ia->GetType())) {
         auto& sources = vec_tuple_sources_[ia.get()];
         sources.push_back(ia->initValue_);
-        if (may_repeat && backedge && i < backedge->value_.size()) sources.push_back(backedge->value_[i]);
+        if (may_repeat && i < backedge.size()) sources.push_back(backedge[i]);
         if (i < return_vars.size()) {
           auto& exits = vec_tuple_sources_[return_vars[i].get()];
           exits.push_back(ia->initValue_);
-          if (backedge && i < backedge->value_.size()) exits.push_back(backedge->value_[i]);
+          if (i < backedge.size()) exits.push_back(backedge[i]);
         }
       }
       auto type = As<TileType>(ia->GetType());
       if (!type) continue;
       auto init = AsVarLike(ia->initValue_);
       AliasVecStorageExpression(ia, ia->initValue_);
-      if (backedge && i < backedge->value_.size()) AliasVecStorageExpression(ia, backedge->value_[i]);
+      if (i < backedge.size()) AliasVecStorageExpression(ia, backedge[i]);
       if (i < return_vars.size()) AliasVecStorage(return_vars[i], ia);
       const auto* init_node = LookupTileValue(init.get());
       const auto result_type = i < return_vars.size() ? As<TileType>(return_vars[i]->GetType()) : nullptr;
       if (type->GetMemorySpace().value_or(MemorySpace::Vec) == MemorySpace::Vec &&
           detail::StaticShape(type->shape_) && result_type &&
           result_type->GetMemorySpace().value_or(MemorySpace::Vec) == MemorySpace::Vec &&
-          detail::StaticShape(result_type->shape_) && backedge && i < backedge->value_.size()) {
+          detail::StaticShape(result_type->shape_) && i < backedge.size()) {
         vec_iterations[i] =
             AddVecLoopTransfer(ia, init_node, nullptr, kVecLoopInitOp, EffectiveTileLayout(type), entry_count,
                                body_count, /*may_execute_body=*/true);
@@ -3777,21 +3774,18 @@ class PostInferInstanceExtractor {
         var_to_name_[ia.get()] = init_node->name;
       }
     }
-    yield_stack_.emplace_back();
     loop_multiplier_ = body_mult;
-    WalkStmt(body);
+    WalkStmt(body->stmts_);
     if (may_repeat) {
       vec_memory_.loops[loop_index].end = vec_position_;
       vec_loop_scope_ = parent_scope;
     }
     loop_multiplier_ = outer_mult;
-    auto yielded_vars = std::move(yield_stack_.back());
-    yield_stack_.pop_back();
 
     for (size_t i = 0; i < return_vars.size(); ++i) {
       const auto& result = return_vars[i];
       if (!As<TileType>(result->GetType())) continue;
-      const auto* yielded = i < yielded_vars.size() ? LookupTileValue(yielded_vars[i]) : nullptr;
+      const auto* yielded = i < backedge.size() ? LookupTileValue(AsVarLike(backedge[i]).get()) : nullptr;
       const auto* iter = i < iter_args.size() ? LookupTileValue(iter_args[i].get()) : nullptr;
       if (i < vec_iterations.size() && vec_iterations[i]) {
         const auto* iteration = vec_iterations[i];
@@ -3836,51 +3830,29 @@ class PostInferInstanceExtractor {
       const bool may_execute = !condition || condition->value_;
       WalkLoop(ws->iter_args_, ws->body_, ws->return_vars_, may_execute ? 1 : 0, may_execute);
       return;
-    } else if (auto ys = As<YieldStmt>(stmt)) {
-      if (!yield_stack_.empty()) {
-        std::vector<const Var*> yvars;
-        yvars.reserve(ys->value_.size());
-        for (const auto& v : ys->value_) {
-          auto vl = AsVarLike(v);
-          yvars.push_back(vl ? vl.get() : nullptr);
-        }
-        yield_stack_.back() = std::move(yvars);
-      }
     } else if (auto es = As<EvalStmt>(stmt)) {
       WalkEffect(es->expr_);
     } else if (auto rs = As<ReturnStmt>(stmt)) {
       for (const auto& val : rs->value_) WalkEffect(val);
     } else if (auto ifs = As<IfStmt>(stmt)) {
-      yield_stack_.emplace_back();
-      WalkStmt(ifs->then_body_);
-      std::vector<const Var*> then_y = std::move(yield_stack_.back());
-      yield_stack_.pop_back();
-
-      std::vector<const Var*> else_y;
-      const bool has_else = ifs->else_body_.has_value() && *ifs->else_body_;
-      if (has_else) {
-        yield_stack_.emplace_back();
-        WalkStmt(*ifs->else_body_);
-        else_y = std::move(yield_stack_.back());
-        yield_stack_.pop_back();
-      }
+      WalkStmt(ifs->then_body_->stmts_);
+      if (ifs->HasElse()) WalkStmt(ifs->else_body_->stmts_);
       for (size_t i = 0; i < ifs->return_vars_.size(); ++i) {
         const auto& rv = ifs->return_vars_[i];
         if (AsTensorTypeLike(rv->GetType())) continue;
-        auto alias_branch = [&](const StmtPtr& branch) {
-          const auto yield = transform_utils::GetLastYieldStmt(branch);
-          if (yield && i < yield->value_.size()) {
+        auto alias_branch = [&](const ControlFlowBodyPtr& branch) {
+          if (i < branch->yield_values_.size()) {
             if (As<TupleType>(rv->GetType())) {
-              vec_tuple_sources_[rv.get()].push_back(yield->value_[i]);
+              vec_tuple_sources_[rv.get()].push_back(branch->yield_values_[i]);
             } else {
-              AliasVecStorageExpression(rv, yield->value_[i]);
+              AliasVecStorageExpression(rv, branch->yield_values_[i]);
             }
           }
         };
         alias_branch(ifs->then_body_);
-        if (has_else) alias_branch(*ifs->else_body_);
-        const Var* tv = i < then_y.size() ? then_y[i] : nullptr;
-        const Var* ev = i < else_y.size() ? else_y[i] : nullptr;
+        alias_branch(ifs->else_body_);
+        const Var* tv = AsVarLike(ifs->then_body_->yield_values_[i]).get();
+        const Var* ev = AsVarLike(ifs->else_body_->yield_values_[i]).get();
         auto it_t = (tv != nullptr) ? var_to_name_.find(tv) : var_to_name_.end();
         auto it_e = (ev != nullptr) ? var_to_name_.find(ev) : var_to_name_.end();
         const bool has_t = it_t != var_to_name_.end();
@@ -3955,8 +3927,6 @@ class PostInferInstanceExtractor {
                                      r_node.name,
                                      InvocationCount(model_.expected_uses, loop_multiplier_),
                                      std::move(join_configs)});
-        } else if (has_t && !has_else) {
-          var_to_name_[rv.get()] = it_t->second;
         } else if (has_t != has_e) {
           const std::string& tracked_name = has_t ? it_t->second : it_e->second;
           if (const ValueNode* tracked = instance_.FindValue(tracked_name)) {
@@ -4015,7 +3985,6 @@ class PostInferInstanceExtractor {
   std::vector<std::pair<size_t, int64_t>> implicit_vec_scratch_;
   size_t vec_position_ = 0;
   std::unordered_map<const Var*, ExprPtr> scalar_defs_;
-  std::vector<std::vector<const Var*>> yield_stack_;
   std::unordered_set<const Var*> vec_tmp_vars_;
   std::unordered_set<const Var*> vec_non_tmp_vars_;
   std::unordered_set<const Var*> vec_row_expand_add_vars_;
