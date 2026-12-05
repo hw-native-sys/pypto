@@ -417,13 +417,16 @@ TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
   CHECK(signal_type->dtype_ == DataType::INT32)
       << "pld.tensor.allgather signal must have INT32 element type, got dtype "
       << signal_type->dtype_.ToString();
+  // accept rank-1 [NR] or rank-2 [NR, signal_stride] with
+  // signal_stride >= 1. The lowering's validate hook enforces
+  // signal_stride >= core_num via CheckMulticoreHostCollectiveCapacity.
   CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
-      << "pld.tensor.allgather signal must be 1D [NR] or 2D [NR, 1], got " << signal_type->shape_.size()
-      << " dims";
+      << "pld.tensor.allgather signal must be 1D [NR] or 2D [NR, signal_stride], got "
+      << signal_type->shape_.size() << " dims";
   if (signal_type->shape_.size() == 2) {
     auto signal_dim1 = As<ConstInt>(signal_type->shape_[1]);
-    CHECK(signal_dim1 && signal_dim1->value_ == 1)
-        << "pld.tensor.allgather signal second dimension must be 1, got "
+    CHECK(signal_dim1 && signal_dim1->value_ >= 1)
+        << "pld.tensor.allgather signal second dimension must be a positive constant, got "
         << (signal_dim1 ? std::to_string(signal_dim1->value_) : "<dynamic>");
   }
   // The notify/wait barrier indexes `signal` per rank (0..NR-1), so its first
@@ -431,6 +434,12 @@ TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
   // separate pld.world_size() nodes, so only enforce when both are static.
   CheckDimAgreesIfStatic(signal_type->shape_[0], target_type->shape_[0], "pld.tensor.allgather", "signal",
                          "target");
+
+  // optional core_num attr (HOST builtin AIV block count).
+  // Default 1 for direct-IR callers who don't pass it (same convention as
+  // broadcast / reduce_scatter).
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
+  CHECK(core_num > 0) << "pld.tensor.allgather core_num must be positive, got " << core_num;
 
   // Return target in-place (window-as-result).
   return target_type;
@@ -446,7 +455,11 @@ REGISTER_OP("pld.tensor.allgather")
         "staging window on the HOST path); `target` is a window-bound "
         "DistributedTensor[NR, SIZE] that receives the gathered result in-place "
         "— after the barrier `target[src, :]` holds the chunk from rank `src`; "
-        "`signal` is a window-bound INT32 barrier tensor.  "
+        "`signal` is a window-bound INT32 barrier tensor.  `core_num` (int "
+        "kwarg, default 1) is the number of AIV blocks used by a HOST builtin "
+        "allgather (with per-destination-slice "
+        "partition instead of tile-range partition); InCore calls must keep "
+        "this at 1.  "
         "InCore is lowered by LowerCompositeOps into a push decomposition "
         "(pld.tile.put this rank's chunk into every peer's `target` + "
         "notify-all/wait-all); HOST is lowered by LowerHostTensorCollectives to "
@@ -459,6 +472,7 @@ REGISTER_OP("pld.tensor.allgather")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] — gathered result in-place (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
     .set_attr<int>("engine")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     // notify+wait.
     // Composite collective — the data destination is overwritten, not updated:
@@ -479,7 +493,6 @@ namespace {
 
 TypePtr DeduceTensorAllToAllType(const std::vector<ExprPtr>& args,
                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  (void)kwargs;
   CHECK(args.size() == 3)
       << "pld.tensor.all_to_all requires 3 args (input, target, signal) for InCore composite, but got "
       << args.size();
@@ -529,17 +542,24 @@ TypePtr DeduceTensorAllToAllType(const std::vector<ExprPtr>& args,
   CHECK(signal_type->dtype_ == DataType::INT32)
       << "pld.tensor.all_to_all signal must have INT32 element type, got dtype "
       << signal_type->dtype_.ToString();
+  // same signal shape contract as allgather above.
   CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
-      << "pld.tensor.all_to_all signal must be 1D [NR] or 2D [NR, 1], got " << signal_type->shape_.size()
-      << " dims";
+      << "pld.tensor.all_to_all signal must be 1D [NR] or 2D [NR, signal_stride], got "
+      << signal_type->shape_.size() << " dims";
   if (signal_type->shape_.size() == 2) {
     auto signal_dim1 = As<ConstInt>(signal_type->shape_[1]);
-    CHECK(signal_dim1 && signal_dim1->value_ == 1)
-        << "pld.tensor.all_to_all signal second dimension must be 1, got "
+    CHECK(signal_dim1 && signal_dim1->value_ >= 1)
+        << "pld.tensor.all_to_all signal second dimension must be a positive constant, got "
         << (signal_dim1 ? std::to_string(signal_dim1->value_) : "<dynamic>");
   }
   CheckDimAgreesIfStatic(signal_type->shape_[0], input_type->shape_[0], "pld.tensor.all_to_all", "signal",
                          "input");
+
+  // optional core_num attr (HOST builtin AIV block count).
+  // Default 1 for direct-IR callers who don't pass it (same convention as
+  // broadcast / reduce_scatter).
+  auto core_num = GetKwargOr<int>(kwargs, "core_num", 1);
+  CHECK(core_num > 0) << "pld.tensor.all_to_all core_num must be positive, got " << core_num;
 
   // Return target in-place (window-as-result, same idiom as reduce_scatter / broadcast).
   return target_type;
@@ -557,13 +577,17 @@ REGISTER_OP("pld.tensor.all_to_all")
         "window-bound DistributedTensor [NR, SIZE] that receives the result "
         "in-place — after the barrier ``target[src, :]`` holds the chunk "
         "received from rank ``src``.  ``signal`` is a window-bound INT32 "
-        "barrier tensor.  Lowered by LowerCompositeOps into a 2-phase push "
+        "barrier tensor.  ``core_num`` (int kwarg, default 1) is the number of "
+        "AIV blocks used by a HOST builtin all_to_all (with "
+        "per-destination-slice partition); InCore calls must keep this at 1.  "
+        "Lowered by LowerCompositeOps into a 2-phase push "
         "decomposition (push → barrier → return target).")
     .set_op_category("DistributedOp")
     .add_argument("input", "Plain Tensor [NR, SIZE] with per-destination chunks (Input)")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR, SIZE] — receives the result in-place (InOut)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     // is notify+wait.
     // Composite collective — the data destination is overwritten, not updated:
@@ -746,7 +770,7 @@ TypePtr DeduceTensorAllToAllVTypeImpl(const std::vector<ExprPtr>& args,
   }
 
   // signal: DistributedTensor INT32 [NR, S] — barrier only (S is the
-  // block-aware barrier's per-block lane count, RFC #2521 K2; any positive
+  // block-aware barrier's per-block lane count K2; any positive
   // compile-time constant is accepted, same as builtin.tensor.allreduce's own
   // already-general check). Counts never ride this signal: each rank pulls a
   // scalar word per peer from those peers' send_counts windows (see the
@@ -1194,22 +1218,12 @@ TypePtr DeduceBuiltinTensorAllGatherType(const std::vector<ExprPtr>& args,
   // input is [1, SIZE]; only the SIZE dimension (dim 1) must match target.
   CHECK(AreExprsEqual(target_type->shape_[1], input_type->shape_[1]))
       << kOpName << " input SIZE must equal target SIZE";
-  // Accept both 1D and 2D signals (matching DeduceTensorAllGatherType / all_to_all)
-  // so the builtin deducer is consistent with the user-facing op.
-  auto signal_type = As<DistributedTensorType>(args[2]->GetType());
-  CHECK(signal_type) << kOpName << " signal must be a DistributedTensor, got "
-                     << args[2]->GetType()->TypeName();
-  CHECK(signal_type->dtype_ == DataType::INT32)
-      << kOpName << " signal dtype must be INT32, got " << signal_type->dtype_.ToString();
-  CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
-      << kOpName << " signal must be rank-1 [world_size] or rank-2 [world_size, 1], got rank "
-      << signal_type->shape_.size();
-  if (signal_type->shape_.size() == 2) {
-    auto second_extent = As<ConstInt>(signal_type->shape_[1]);
-    CHECK(second_extent) << kOpName << " rank-2 signal shape[1] must be the constant 1";
-    CHECK(second_extent->value_ == 1)
-        << kOpName << " rank-2 signal shape[1] must be 1, got " << second_extent->value_;
-  }
+  // multi-core signal check mirrors broadcast / reduce_scatter.
+  // Accepts rank-1 [world_size] (core_num=1 only) or rank-2
+  // [world_size, signal_stride] with signal_stride >= core_num.
+  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
+  CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
+  CheckMulticoreCollectiveSignal(As<DistributedTensorType>(args[2]->GetType()), core_num, kOpName);
   auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
   CHECK(dtype == target_type->dtype_)
       << kOpName << " dtype kwarg (" << dtype.ToString() << ") must match target dtype ("
@@ -1229,6 +1243,7 @@ REGISTER_OP("builtin.tensor.allgather")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] result window (TPUT destination)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor signal buffer")
     .set_attr<DataType>("dtype")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     .set_internal_only(true)
     .set_template_dir(":pypto.runtime.builtins.collectives.allgather")
@@ -1285,24 +1300,12 @@ TypePtr DeduceBuiltinTensorAllToAllType(const std::vector<ExprPtr>& args,
   CHECK(target_type->dtype_ == input_type->dtype_)
       << kOpName << " target dtype " << target_type->dtype_.ToString() << " must match input dtype "
       << input_type->dtype_.ToString();
-  // Accept both 1D and 2D signals (matching DeduceTensorAllToAllType) so that
-  // the builtin deducer is consistent with the user-facing op.  The lowering
-  // pass (LowerHostTensorCollectives::CheckStaticSignalCapacity) also handles
-  // both shapes.
-  auto signal_type = As<DistributedTensorType>(args[2]->GetType());
-  CHECK(signal_type) << kOpName << " signal must be a DistributedTensor, got "
-                     << args[2]->GetType()->TypeName();
-  CHECK(signal_type->dtype_ == DataType::INT32)
-      << kOpName << " signal dtype must be INT32, got " << signal_type->dtype_.ToString();
-  CHECK(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2)
-      << kOpName << " signal must be rank-1 [world_size] or rank-2 [world_size, 1], got rank "
-      << signal_type->shape_.size();
-  if (signal_type->shape_.size() == 2) {
-    auto second_extent = As<ConstInt>(signal_type->shape_[1]);
-    CHECK(second_extent) << kOpName << " rank-2 signal shape[1] must be the constant 1";
-    CHECK(second_extent->value_ == 1)
-        << kOpName << " rank-2 signal shape[1] must be 1, got " << second_extent->value_;
-  }
+  // multi-core signal check mirrors broadcast / reduce_scatter.
+  // Accepts rank-1 [world_size] (core_num=1 only) or rank-2
+  // [world_size, signal_stride] with signal_stride >= core_num.
+  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
+  CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
+  CheckMulticoreCollectiveSignal(As<DistributedTensorType>(args[2]->GetType()), core_num, kOpName);
   auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
   CHECK(dtype == target_type->dtype_)
       << kOpName << " dtype kwarg (" << dtype.ToString() << ") must match target dtype ("
@@ -1322,6 +1325,7 @@ REGISTER_OP("builtin.tensor.all_to_all")
     .add_argument("target", "Window-bound DistributedTensor[NR, SIZE] result window (TPUT destination)")
     .add_argument("signal", "Window-bound INT32 DistributedTensor signal buffer")
     .set_attr<DataType>("dtype")
+    .set_attr<int>("core_num")
     .no_memory_spec()
     .set_internal_only(true)
     .set_template_dir(":pypto.runtime.builtins.collectives.all_to_all")

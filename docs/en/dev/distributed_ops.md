@@ -781,7 +781,8 @@ For Ascend950 CHIP BF16 code generation, `pld.CommEngine.CCU` accepts full, pack
 Calls must be straight-line, with distinct input and target in the same domain as the signal. A CHIP can use several domains across calls. The default retains the HOST/InCore implementations. See [CCU lowering and the runtime boundary](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 
 ```text
-pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default,
+                     core_num: int = 1) -> DistributedTensorType(target)
 ```
 
 Gathers one `[1, SIZE]` local chunk from every rank into the window-bound
@@ -792,8 +793,30 @@ leading extent is the rank count and its trailing extent is one chunk.
 ```text
 local_data : Tensor[[1, SIZE]]                 -- this rank's chunk
  target    : DistributedTensor[[NR, SIZE]]     -- the gathered result
- signal    : DistributedTensor[[NR, 1]] INT32
+ signal    : DistributedTensor[[NR] | [NR, signal_stride]] INT32
 ```
+
+On the HOST path, the signal may be rank-1 `[NR]` only when `core_num == 1`, or
+rank-2 `[NR, signal_stride]` with a constant `signal_stride >= core_num`. The
+InCore path requires `[NR, 1]`.
+
+For HOST calls, `core_num` selects the number of AIV blocks used by the
+allgather builtin (the HOST multi-core launch). Unlike the
+broadcast / reduce_scatter builtins — whose blocks partition the data-row
+tile range — allgather's blocks partition the **destination peer range**:
+block `b` of `active_blocks = min(block_num, signal_stride)` owns peers
+`[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes this
+rank's chunk into those peers' `target[my_rank, :]`. Slices may be of
+unequal size when `NR % active_blocks != 0`, with the "include self
+(HCCL identity)" push naturally owned by whichever slice contains
+`my_rank`. The barrier is symmetric per-block: block `b` publishes on
+every peer's lane `[r, b]` and waits on local `[peer, b]` for every
+peer; the aggregate across blocks `0..active_blocks-1` is "every rank's
+every block has completed" — tight. `core_num` must be a positive
+compile-time int no
+larger than the configured backend's AIV core count. InCore calls must
+keep `core_num == 1`; an InCore collective inside a multi-block
+`pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
 
 **Shape contract.** The deducer compares `target.shape[1]` with
 `local_data.shape[1]` structurally rather than requiring a compile-time
@@ -816,16 +839,20 @@ parameter; a type-metadata-only symbol is rejected during PTO codegen.
 what either needs: `local_data` may be a plain `Tensor` **or** a
 `DistributedTensor` (the HOST builtin stages through a `[1, SIZE]
 DistributedTensor` window, while InCore passes the plain chunk); `target` must be
-a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` may be **`[NR]` or
-`[NR, 1]`** INT32; and `local_data` and `target` must be different buffers —
-aliasing them is a cross-process data race.
+a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` must be INT32 and
+one of **`[NR]`** or **`[NR, signal_stride]`** with `signal_stride` a positive
+constant — the path-specific restrictions above still apply (HOST rank-2 needs
+`signal_stride >= core_num`, InCore requires `[NR, 1]`); and `local_data` and
+`target` must be different buffers — aliasing them is a cross-process data race.
 
 The InCore lowering is stricter than the deducer on one point: its barrier
 indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
 (`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
 while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
-`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on either
-path; give it its own window.
+`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on the
+InCore path. On the HOST path it also cannot be shared when `NR != 2`; at
+`NR = 2` that shape equals `[NR, 2]`, which HOST admits only when
+`core_num <= 2`.
 
 ### `pld.tensor.reduce_scatter`
 

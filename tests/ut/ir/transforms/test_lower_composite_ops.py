@@ -2315,6 +2315,56 @@ def test_allgather_lowering_is_idempotent():
     ir.assert_structural_equal(twice, once)
 
 
+def test_incore_allgather_rejects_local_multicore_request():
+    """The InCore composite path is single-block by construction; a user call
+    with ``core_num > 1`` must be rejected at compile time rather than silently
+    ignored (otherwise the multicore knob looks effective but has no effect)."""
+    SIZE = _ALLGATHER_SIZE
+    nr = _ALLGATHER_NRANKS
+
+    @pl.program
+    class MultiCoreAllGather:
+        @pl.function(type=pl.FunctionType.InCore)
+        def gather_step(
+            self,
+            inp: pl.Tensor[[1, SIZE], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+            result = pld.tensor.allgather(inp, data, signal, core_num=4)
+            return result
+
+    with pytest.raises(ValueError, match="supported only in a HOST orchestrator"):
+        passes.lower_composite_ops()(MultiCoreAllGather)
+
+
+def test_incore_all_to_all_rejects_local_multicore_request():
+    """Same rationale as the allgather rejection above: InCore ``all_to_all`` is
+    single-block and must reject ``core_num > 1`` at the composite lowering.
+
+    `inp` is a plain Tensor on the InCore path (not a DistributedTensor) — the
+    composite rule reads it via `AsTensorType` and rejects the DistributedTensor
+    form before reaching the `core_num` check.
+    """
+    SIZE = _ALLGATHER_SIZE
+    nr = _ALLGATHER_NRANKS
+
+    @pl.program
+    class MultiCoreAllToAll:
+        @pl.function(type=pl.FunctionType.InCore)
+        def exchange_step(
+            self,
+            inp: pl.Tensor[[nr, SIZE], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+            result = pld.tensor.all_to_all(inp, data, signal, core_num=4)
+            return result
+
+    with pytest.raises(ValueError, match="supported only in a HOST orchestrator"):
+        passes.lower_composite_ops()(MultiCoreAllToAll)
+
+
 # ============================================================================
 # pld.tensor.reduce_scatter lowering
 # ============================================================================

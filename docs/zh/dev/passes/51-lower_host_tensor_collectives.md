@@ -66,7 +66,7 @@ comm-domain scope 带有显式 device 列表，则生成 `SeqStmts`；否则生�
 
 每个生成的 builtin call 携带来源 `pld.tensor.*` 调用中 collective 特定的
 参数和 kwarg 属性。窗口绑定的 INOUT tensor 原样传递；标量 kwarg 值
-（`op`、`root`、`dtype`，以及 allreduce、broadcast、reduce_scatter 的 `core_num`）转发给 builtin。
+（`op`、`root`、`dtype`，以及 allreduce、broadcast、reduce_scatter、allgather、all_to_all 的 `core_num`）转发给 builtin。
 `all_to_all_v` 的 `MAX_RECV` 不是 lowering 时的属性：HOST 内核在入口把它推导为
 `target.shape[0] / nranks`（运行时通信域大小），因此不再需要按 `MAX_RECV`
 进行代码生成的 variant 混入，块布局也始终与实际运行的设备数一致。
@@ -131,6 +131,18 @@ block-indexed 多核 launch。它们的 `core_num` 同样被转发：rank-1 sign
 拒绝，而不是挂死。InCore 调用必须保持 `core_num == 1`；位于多 block `pl.spmd`
 launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。多核请使用
 HOST `core_num` 路径或 managed CHIP/L2 rail。
+
+`pld.tensor.allgather` 与 `pld.tensor.all_to_all`同样引入 `core_num`
+HOST builtin 开关，但**分区轴不同**。broadcast / reduce_scatter 的 block 按
+data-row 的 tile 范围分区，而 allgather / all_to_all 的 block 按**目的端 peer 范围**
+分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内
+的对端推送。当 `NR % active_blocks != 0` 时切片大小可以不等，self-push 由含有
+`my_rank` 的切片所对应的 block 处理。barrier 采用对称 per-block 拓扑：block `b`
+在每个对端的 lane `[r, b]` 发布，并在本地 `[peer, b]` 上等待；跨 blocks
+`0..active_blocks-1` 的聚合证明"每个 rank 的每个 block 均已完成"，所以每个
+对端都已收到每个 rank 的分块。signal 形状与 InCore 约束与其他多核 host
+collective 相同。
 
 Ring allreduce（`mode="ring"`）
 的 signal 为 rank-2，形状为 `[2 * (NR - 1) + 1, NR]`，其

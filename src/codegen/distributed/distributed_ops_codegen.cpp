@@ -424,10 +424,23 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_allgather, "builtin.tensor.allgather") {
   const auto dtype = op->GetAttr<DataType>("dtype");
   const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
 
+  // core_num itself is validated by LowerHostTensorCollectives
+  // (including the backend capacity bound), so codegen only forwards it —
+  // same multicore treatment as broadcast / reduce_scatter.
+  const int core_num = op->GetAttr<int>("core_num");
+  INTERNAL_CHECK_SPAN(core_num > 0, op->span_)
+      << "Internal error: builtin.tensor.allgather core_num must be positive, got " << core_num
+      << "; LowerHostTensorCollectives should have rejected it";
+
   if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
+    dist_codegen->RecordBuiltinNextLevel(
+        op, variant,
+        {{"dtype_cpp", Fp32TypeCpp(dtype)},
+         {"launch_core_count_method", pypto::backend::GetBackend()
+                                          ->RequireExtension<pypto::backend::AscendTargetSpec>()
+                                          .toolchain.launch_spec_core_count_method}});
   }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
+  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
   return "";
 }
 
@@ -440,10 +453,21 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_all_to_all, "builtin.tensor.all_to_all") 
   const auto dtype = op->GetAttr<DataType>("dtype");
   const std::string variant = op->op_->name_ + "__" + Fp32VariantSuffix(dtype);
 
+  // see builtin.tensor.allgather above for rationale.
+  const int core_num = op->GetAttr<int>("core_num");
+  INTERNAL_CHECK_SPAN(core_num > 0, op->span_)
+      << "Internal error: builtin.tensor.all_to_all core_num must be positive, got " << core_num
+      << "; LowerHostTensorCollectives should have rejected it";
+
   if (dist_codegen->MarkBuiltinEmitted(variant)) {
-    dist_codegen->RecordBuiltinNextLevel(op, variant, {{"dtype_cpp", Fp32TypeCpp(dtype)}});
+    dist_codegen->RecordBuiltinNextLevel(
+        op, variant,
+        {{"dtype_cpp", Fp32TypeCpp(dtype)},
+         {"launch_core_count_method", pypto::backend::GetBackend()
+                                          ->RequireExtension<pypto::backend::AscendTargetSpec>()
+                                          .toolchain.launch_spec_core_count_method}});
   }
-  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant);
+  EmitBuiltinWindowCollectiveDispatch(*dist_codegen, op, variant, core_num);
   return "";
 }
 

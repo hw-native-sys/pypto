@@ -234,6 +234,14 @@ class CcuLowerer : public IRMutator {
 
   ExprPtr LowerAllGather(const CallPtr& call) {
     const auto& span = call->span_;
+    // The CCU engine runs a single simpler-registered kernel per rank; there is
+    // no block_idx to partition across. Reject core_num > 1 before any further
+    // lowering, mirroring the InCore composite rules.
+    auto core_num = GetKwargOr<int>(call->kwargs_, "core_num", 1);
+    CHECK_SPAN(core_num == 1, span)
+        << "pld.tensor.allgather core_num > 1 is supported only in a HOST orchestrator; "
+           "engine=pld.CommEngine.CCU is single-block and must use core_num=1, got "
+        << core_num;
     auto input = As<DistributedTensorType>(call->args_[0]->GetType());
     auto target = As<DistributedTensorType>(call->args_[1]->GetType());
     auto signal = As<DistributedTensorType>(call->args_[2]->GetType());
