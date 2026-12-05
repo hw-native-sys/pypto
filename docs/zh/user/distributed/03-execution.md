@@ -33,7 +33,7 @@ with compiled.prepare() as rt:
 
 | 方法 | 描述 |
 | ---- | ---- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, callbacks=None, sub_worker_overrides=None, startup_timeout_s=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, static_rank_orchestration=False, window_sources=None, callbacks=None, sub_worker_overrides=None, startup_timeout_s=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
@@ -60,6 +60,9 @@ with compiled.prepare() as rt:
   window，而不是每次派发都分配/释放。与 **`reset_persistent_windows`**
   搭配使用，后者决定保留的 window 是否在两次请求之间清零（正确性与
   开销的权衡）。见 `docs/en/dev/06-persistent-l3.md`。
+- **`static_rank_orchestration=True`** 为符合条件的主程序启用描述符重放。
+  需要 `persistent=True` 且显式设置 `reset_persistent_windows=False`。
+  见[持久化 L3 指南](../../dev/06-persistent-l3.md)中的静态 rank 描述符重放。
 - **`extra_compiled`**——见下方"在同一个 worker 上运行多个程序"。
 - **`startup_timeout_s`**——可选地覆盖 Simpler 对 fork worker 层级报告
   启动就绪状态所设置的正有限秒数期限。保持为 `None` 时使用 Simpler

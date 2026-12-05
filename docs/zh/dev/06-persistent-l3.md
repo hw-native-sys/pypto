@@ -81,6 +81,35 @@ program 仍须满足原有的 platform、runtime 和 device ID 兼容性检查�
 模式与普通模式遵循相同的有界异步分发约定：PyPTO 最多发布两个 metadata frame，
 实际可重叠的 device run 数量由 backend 协商出的 depth 决定。
 
+## 静态 rank 描述符重放
+
+在编译后的 DSL 程序或加载的预编译产物上调用 `prepare()`，为主程序启用重放。
+
+```python
+with compiled.prepare(
+    persistent=True,
+    reset_persistent_windows=False,
+    static_rank_orchestration=True,
+) as rt:
+    rt(*args)
+    rt(*args)
+```
+
+此选项默认为 `False`。启用时必须设置 `persistent=True` 并显式设置
+`reset_persistent_windows=False`，否则准备阶段会抛出 `ValueError`。
+在同一运行时做对照时，只需把重放选项改为 `False`。直接使用生成的 Host 文件即可。
+
+该入口仅接受张量参数，根据稳定绑定按 rank 顺序为每个 rank 发出一个独立的本地
+chip 提交。入口可以通过 provider 请求稳定的程序自有通信域，也可以把对象放入
+本次 dispatch 的 keepalive。入口不得使用提交返回的句柄，生成的描述符不得依赖
+张量内容。
+
+首次调用按通常流程构图和提交。后续绑定相同的
+调用通过 Simpler 的常规接口重放描述符。重放将保留的通信域登记到当前 run，
+并保留当前调用配置。绑定或通信域实例变化时重新捕获。带标量输入、外部窗口、
+SUB_WORKER 回调或 DFX 的调用，以及缺少 `TaskArgs.snapshot_for_replay()` 的运行时，
+使用常规提交。
+
 ## Runtime 依赖
 
 该实现不修改 Simpler。每个请求都使用公开的 `Worker.submit()` boundary，其

@@ -3889,6 +3889,43 @@ class TestPersistentDistributedWorker:
         with pytest.raises(ValueError, match="requires persistent=True"):
             DistributedWorker(compiled, reset_persistent_windows=True)
 
+    @pytest.mark.parametrize(
+        ("persistent", "reset"),
+        [(False, None), (False, False), (False, True), (True, None), (True, True)],
+    )
+    def test_prepare_replay_requires_persistent_mode_without_reset(self, persistent, reset):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([_param("a", [4])], [])
+        with pytest.raises(ValueError, match="static_rank_orchestration=True requires persistent=True"):
+            DistributedCompiledProgram.prepare(
+                compiled,
+                persistent=persistent,
+                reset_persistent_windows=reset,
+                static_rank_orchestration=True,
+            )
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_prepare_replay_applies_only_to_the_primary_program(self, patched_setup, enabled):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        patched_setup["load_entry"].return_value = (_persistent_entry(64, []), None)
+        primary = _fake_compiled([_param("a", [4])], [])
+        extra = _fake_compiled([_param("b", [4])], [])
+        with (
+            patch("pypto.runtime.distributed_runner._load_prepared_decode") as load,
+            DistributedCompiledProgram.prepare(
+                primary,
+                extra_compiled=[extra],
+                persistent=True,
+                reset_persistent_windows=False,
+                static_rank_orchestration=enabled,
+            ) as rt,
+        ):
+            assert rt._states[primary]["prepared_decode"] is (load.return_value if enabled else None)
+            assert rt._states[extra]["prepared_decode"] is None
+            assert load.call_count == int(enabled)
+
     def test_rejects_artifact_without_domain_provider_hook(self, patched_setup):
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         with pytest.raises(ValueError, match="requires regenerated host orchestration"):
