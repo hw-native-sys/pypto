@@ -670,7 +670,6 @@ def _compile_to_files(  # noqa: PLR0913
     allow_reg_spill: bool = True,
 ) -> _CompilationResult:
     """Run shared contract analysis, passes and codegen without execution wrappers."""
-    from ._artifact_metadata import _DISTRIBUTED_META_FILENAME, _remove_meta  # noqa: PLC0415
     from ._compile_contract import (  # noqa: PLC0415
         analyze_contract,
         distributed_parameter_indices,
@@ -804,8 +803,6 @@ def _compile_to_files(  # noqa: PLR0913
         # any value of the ``BackendType`` enum is a valid PTO codegen target.
         output_path = Path(output_dir)
         invalidated_layout_entry = _invalidate_layout_entry(output_path, selected=bool(distributed_layouts))
-        if invalidated_layout_entry:
-            _remove_meta(output_path, _DISTRIBUTED_META_FILENAME)
         try:
             with _stage("codegen"):
                 files = generate(

@@ -358,9 +358,10 @@ void TestHostInputProjectionCost(bool same_rank, int64_t layers, int64_t configu
     const auto stop = std::make_shared<ir::Var>("world_size", world_size->GetType(), span);
     const auto rank = std::make_shared<ir::Var>("rank", world_size->GetType(), span);
     dispatch(rank, 0);
-    auto loop = std::make_shared<ir::ForStmt>(rank, index(0), stop, index(1), std::vector<ir::IterArgPtr>{},
-                                              std::make_shared<ir::SeqStmts>(std::move(dispatches), span),
-                                              std::vector<ir::VarPtr>{}, span);
+    auto loop = std::make_shared<ir::ForStmt>(
+        rank, index(0), stop, index(1), std::vector<ir::IterArgPtr>{},
+        std::make_shared<ir::ControlFlowBody>(std::move(dispatches), std::vector<ir::ExprPtr>{}, span),
+        std::vector<ir::VarPtr>{}, span);
     dispatches = {std::make_shared<ir::AssignStmt>(stop, world_size, span), loop};
   } else {
     for (int64_t i = 0; i < 2; ++i) dispatch(index(same_rank ? 0 : i), i);
@@ -777,9 +778,10 @@ void TestValueOnlyJoinCapacity(int64_t columns, bool matching_branches,
       std::make_shared<ir::Var>("condition", std::make_shared<ir::ScalarType>(DataType::BOOL), span);
   params.push_back(condition);
   stmts.push_back(std::make_shared<ir::IfStmt>(
-      condition, std::make_shared<ir::YieldStmt>(std::vector<ir::ExprPtr>{a}, span),
-      std::make_shared<ir::YieldStmt>(std::vector<ir::ExprPtr>{b}, span), std::vector<ir::VarPtr>{result},
-      span));
+      condition,
+      std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{a}, span),
+      std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{}, std::vector<ir::ExprPtr>{b}, span),
+      std::vector<ir::VarPtr>{result}, span));
   stmts.push_back(std::make_shared<ir::ReturnStmt>(span));
   const auto kernel = std::make_shared<ir::Function>(
       "kernel", params, std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In),
@@ -870,7 +872,7 @@ void TestVecCopyLifetime(int64_t a_columns, int64_t b_columns, bool overlap, boo
   if (!overlap) uses.push_back(load_b);
   uses.insert(uses.end(), {store_b, store_original_b});
   if (scope == VecPressureScope::ForLoop || scope == VecPressureScope::WhileLoop) {
-    auto body = std::make_shared<ir::SeqStmts>(uses, span);
+    auto body = std::make_shared<ir::ControlFlowBody>(uses, std::vector<ir::ExprPtr>{}, span);
     if (scope == VecPressureScope::ForLoop) {
       auto one = std::make_shared<ir::ConstInt>(1, DataType::INDEX, span);
       auto two = std::make_shared<ir::ConstInt>(2, DataType::INDEX, span);
@@ -1232,8 +1234,7 @@ void TestVecLoopConversions(bool column_carry, int64_t trip_count, bool while_lo
     yielded.push_back(std::make_shared<ir::ConstBool>(false, span));
     condition = trip_count == 0 ? ir::ExprPtr(start) : ir::ExprPtr(flag);
   }
-  const auto loop_body = std::make_shared<ir::SeqStmts>(
-      std::vector<ir::StmtPtr>{next, std::make_shared<ir::YieldStmt>(yielded, span)}, span);
+  const auto loop_body = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{next}, yielded, span);
   ir::StmtPtr loop;
   if (while_loop) {
     loop = std::make_shared<ir::WhileStmt>(condition, iter_args, loop_body, results, span);
@@ -1274,13 +1275,11 @@ void TestVecLoopConversions(bool column_carry, int64_t trip_count, bool while_lo
       assert(layout_of(rewritten_loop->iter_args_[0]->initValue_) == carried_layout);
       assert(layout_of(rewritten_loop->iter_args_[0]) == carried_layout);
       assert(layout_of(rewritten_loop->return_vars_[0]) == carried_layout);
-      self(self, rewritten_loop->body_, true);
+      assert(layout_of(rewritten_loop->body_->yield_values_[0]) == carried_layout);
+      self(self, rewritten_loop->body_->stmts_, true);
     };
     if (const auto fs = ir::As<ir::ForStmt>(stmt)) return check_loop(fs);
     if (const auto ws = ir::As<ir::WhileStmt>(stmt)) return check_loop(ws);
-    if (const auto ys = ir::As<ir::YieldStmt>(stmt)) {
-      assert(layout_of(ys->value_[0]) == carried_layout);
-    }
     if (const auto assign = ir::As<ir::AssignStmt>(stmt)) {
       if (ir::IsOp(ir::As<ir::Call>(assign->value_), "tile.transpose")) {
         ++(inside ? emitted_inside : emitted_outside);
@@ -1329,7 +1328,8 @@ void TestUnmodeledVecLoopConversion(bool peel_first_iteration) {
   }
   constexpr int64_t trip_count = 4;
   const auto induction = std::make_shared<ir::Var>("i", index(0)->GetType(), span);
-  const auto loop_body = std::make_shared<ir::SeqStmts>(use_mask("scaled"), span);
+  const auto loop_body =
+      std::make_shared<ir::ControlFlowBody>(use_mask("scaled"), std::vector<ir::ExprPtr>{}, span);
   stmts.push_back(std::make_shared<ir::ForStmt>(induction, index(peel_first_iteration ? 1 : 0),
                                                 index(trip_count), index(1), std::vector<ir::IterArgPtr>{},
                                                 loop_body, std::vector<ir::VarPtr>{}, span));
@@ -1412,7 +1412,8 @@ void TestDispatchCounts(int64_t repetitions, int64_t core_count, size_t calls_pe
   }
   const auto loop = std::make_shared<ir::ForStmt>(
       induction, start, ir::MakeIndexConst(repetitions), ir::MakeIndexConst(1), std::vector<ir::IterArgPtr>{},
-      std::make_shared<ir::SeqStmts>(std::move(calls), span), std::vector<ir::VarPtr>{}, span);
+      std::make_shared<ir::ControlFlowBody>(std::move(calls), std::vector<ir::ExprPtr>{}, span),
+      std::vector<ir::VarPtr>{}, span);
   const auto entry =
       std::make_shared<ir::Function>("entry", std::vector<ir::VarPtr>{}, std::vector<ir::ParamDirection>{},
                                      std::vector<ir::TypePtr>{}, loop, span, ir::FunctionType::Orchestration);

@@ -24,7 +24,7 @@ from pypto._function_attrs import AUTO_LAYOUT_HOST_INPUTS_ATTR
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import Function, ParamDirection, Program, Role, TensorType, level_to_linqu_level
 
-from ._artifact_metadata import _is_obj_list, _is_str_dict
+from ._artifact_metadata import _DISTRIBUTED_META_FILENAME, _is_obj_list, _is_str_dict, _remove_meta
 from .param_info import (
     _extract_func_param_infos,
     _is_int_list,
@@ -299,12 +299,14 @@ def _check_artifact_marker(
 def _invalidate_layout_entry(output_dir: Path, *, selected: bool) -> bool:
     """Mark a reused packing artifact unusable until codegen publishes its replacement."""
     host_path = output_dir / _HOST_PATH
-    if not host_path.is_file():
-        return selected
-    source = host_path.read_bytes()
-    if not selected and not source.startswith(_MARKER):
+    if host_path.is_file():
+        source = host_path.read_bytes()
+        if not selected and not source.startswith(_MARKER):
+            return False
+        host_path.write_bytes(_MARKER + b"incomplete compilation\n" + source)
+    elif not selected:
         return False
-    host_path.write_bytes(_MARKER + b"incomplete compilation\n" + source)
+    _remove_meta(output_dir, _DISTRIBUTED_META_FILENAME)
     return True
 
 
