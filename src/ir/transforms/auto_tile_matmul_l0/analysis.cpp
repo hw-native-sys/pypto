@@ -515,7 +515,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
         << "Internal error: NZ output tiling must preserve the complete physical M extent";
     cfg.min_m = static_cast<int>(M);
     cfg.bw_drain = cost_model.bw_drain_nz.value_or(cost_model.bw_drain);
-    // The 910B2 width calibration used full static FP32 output rectangles.
+    // For the full static FP32 rectangles covered by the 910B2 calibration, both
+    // buffering modes use the NZ width penalty. Only single-C schedules price
+    // each partial store window separately in DrainCycles.
     if (cfg.price_direct_store_edges && cost_model.drain_penalty_cycles_nz) {
       cfg.drain_penalty_cycles = *cost_model.drain_penalty_cycles_nz;
     }

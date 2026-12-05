@@ -387,10 +387,9 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) 
 // all-drains-hidden form dropped, so dbC is not over-picked on small grids and is
 // not biased toward drain-heavy tiles whose exposed tail otherwise read as free.
 // The exposed pipe is the drain when compute-bound and the compute (fill) when
-// drain-bound; min() is whichever is exposed either way. The bubble uses the
-// average tile (C_tile=compute/T, D_tile=drain/T); on a peeled-tail grid the actual
-// exposed tile is smaller, so this is a slight -- and safe (conservative) --
-// over-correction. Tail-accurate pricing is a follow-up (see docs).
+// drain-bound. The bubble uses average tile costs (C_tile=compute/T,
+// D_tile=drain/T). A narrower tail can have a higher irregular-width penalty,
+// so the uniform-window estimate can underprice or overprice a peeled tail.
 int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
   const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
                                   static_cast<double>(MadCycles(m, n, k, cfg)));
