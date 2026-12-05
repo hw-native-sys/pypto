@@ -91,3 +91,17 @@ add_executable(pypto_signature_contract_test signature_contract_test.cpp)
 target_link_libraries(pypto_signature_contract_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_signature_contract_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_signature_contract_test COMMAND pypto_signature_contract_test)
+
+# The model reads the target specification registered by the native backends.
+add_executable(pypto_auto_layout_solver_test auto_layout_solver_test.cpp)
+target_link_libraries(pypto_auto_layout_solver_test PRIVATE pypto_native)
+target_compile_options(pypto_auto_layout_solver_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_auto_layout_solver_test COMMAND pypto_auto_layout_solver_test)
+
+add_executable(pypto_auto_layout_pass_test auto_layout_pass_test.cpp)
+target_link_libraries(pypto_auto_layout_pass_test PRIVATE pypto_native)
+target_compile_options(pypto_auto_layout_pass_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_auto_layout_pass_test COMMAND pypto_auto_layout_pass_test)
+
+add_executable(auto_layout_solver EXCLUDE_FROM_ALL ../../benchmarks/auto_layout_solver.cpp)
+target_link_libraries(auto_layout_solver PRIVATE pypto_native msgpackc-cxx)
