@@ -171,23 +171,51 @@ site instead:
 wl = pl.tensor.slice(w, [128, 128], [layer_idx * 128, 0])   # inside the region
 ```
 
-Step B moves that slice out and passes the result in as an additional boundary
-tensor. Each slice site becomes its own parameter with its own fixed shape,
-which is what the runtime's `BOUNDARY_VIEW` classification requires — it matches
-on same-buffer plus offset, with the shape playing no part, so a view whose shape
-varied between calls could not be classified at all.
+Step B moves that slice out and passes each live hoisted result in as an
+additional boundary tensor with its own fixed shape, which is what the runtime's
+`BOUNDARY_VIEW` classification requires — it matches on same-buffer plus offset,
+with the shape playing no part, so a view whose shape varied between calls could
+not be classified at all.
 
 The hoisted statements are emitted **scalars first, then tensors**, because a
 slice's offset is typically a Step A scalar and the binding has to precede its
 use. The *parameter* order is the reverse — tensors before scalars — which is
 what `CoreTaskArgs` requires. A view of a region-local tensor stays put.
 
-**A view of a hoisted view is hoisted too.** Once `wl` moves out it is a boundary
-parameter, so `wr = slice(wl, ...)` is in exactly the position `wl` was. The body
-is SSA in definition order, so one forward pass reaches the whole chain — a view
-can only name a source defined before it. Leaving `wr` behind is silent:
+**A view of a hoisted view is hoisted too.** Once `wl` moves out it is a hoisted
+boundary root, so `wr = slice(wl, ...)` is in exactly the position `wl` was. The
+body is SSA in definition order, so one forward pass reaches the whole chain — a
+view can only name a source defined before it. Leaving `wr` behind is silent:
 `graph_rebind_tensor` patches the buffer address from `wl` but keeps the offset
 recorded on the first call.
+
+**Dead parents, dead aliases, and intermediate hoisted views are pruned from the
+boundary.** After rewriting the Graph body to read the hoisted values, any
+hoisted tensor with no remaining uses in the rewritten body — such as an
+intermediate view `wl` consumed solely by `wr = slice(wl, ...)` or a pure bare
+tensor alias `alias = target` — is still emitted at the call site when needed to
+compute a live downstream view, but is omitted from the Graph signature. For the
+same reason, an original boundary tensor parameter `w` consumed by hoisting that
+now has zero remaining uses in the Graph body (and is not returned) is pruned
+from both the Graph signature and every call site (rewriting both argument lists
+and `arg_directions` in sync). Keeping a dead parent alongside a per-layer slice
+would place both in the same alias partition with a call-varying relative offset
+in `pypto_graph_boundary_layout`, splitting the runtime Graph definition cache
+key across loop iterations and defeating replay. Three exceptions preserve a
+dead tensor parameter:
+
+- **Sole dynamic-dimension symbol provider:** if the parameter's tensor type
+  binds a dynamic-dimension symbol still referenced by the rewritten Graph body
+  (or by another surviving parameter's type) and no other surviving tensor
+  parameter binds that symbol, the parameter is kept so `GenerateDynamicDimDefs`
+  can still define the symbol inside the Graph.
+- **Minimum boundary tensor invariant:** pruning never drops the last tensor
+  parameter of a Graph (at least one tensor parameter is required by Step D); if
+  all tensor parameters would be removed, the first original tensor parameter is
+  retained.
+- **Original scalar parameters:** unused original scalar parameters are left on
+  the signature untouched because they do not enter `<Graph>Config` or
+  `pypto_graph_boundary_layout`.
 
 **Provenance crosses an in-place call.** `tmp = kernel(a, tmp)` rebinds the
 buffer to a fresh SSA name, and a view of *that* name is still a view of a

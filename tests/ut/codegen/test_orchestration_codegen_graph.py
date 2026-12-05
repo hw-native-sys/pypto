@@ -2057,5 +2057,53 @@ def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_
     _assert_orchestration_compiles(source, runtime_name="host_build_graph")
 
 
+def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path):
+    """A per-layer slice hoisted out of a Graph must not leave its dead parent in GraphTaskArgs.
+
+    Leaving the parent weight bank on the boundary alongside the per-layer slice
+    records a different relative alias offset per iteration in
+    `pypto_graph_boundary_layout`, splitting cache keys and overflowing
+    `GRAPH_MAX_DEFINITIONS` across layers.
+    """
+
+    @pl.program
+    class PerLayerWeightSlice:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            weights: pl.Tensor[[4, 128, 128], pl.FP32],
+            out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
+            for layer in pl.range(4):
+                with pl.graph("layer"):
+                    layer_w: pl.Tensor[[128, 128], pl.FP32] = weights[layer]
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        t: pl.Tile[[128, 128], pl.FP32] = pl.load(layer_w, [0, 0], [128, 128])
+                        pl.store(t, [0, 0], out)
+            return out
+
+    with (
+        mock.patch("pypto.backend.pto_backend._compile_pto_module", lambda *_a, **_kw: _STUB_PTOAS_OUTPUT),
+        passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+    ):
+        ir_compile(
+            PerLayerWeightSlice,
+            skip_ptoas=False,
+            backend_type=BackendType.Ascend950,
+            output_dir=str(tmp_path),
+            dump_passes=False,
+        )
+
+    orch = (tmp_path / "orchestration/main.cpp").read_text()
+    entry = _entry_body(orch)
+    body = _graph_body(orch)
+    # The parent `ext_weights` must be sliced at the call site and omitted from GraphTaskArgs.
+    assert "add_input(ext_weights)" not in entry, entry
+    tensor_params = re.findall(r"const Tensor& (\w+) = args\.tensor\(\d+\)\.ref\(\);", body)
+    assert len(tensor_params) == 2, tensor_params
+    for pname in tensor_params:
+        assert len(re.findall(rf"\b{re.escape(pname)}\b", body)) > 1, (pname, body)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
