@@ -737,7 +737,7 @@ jobs:
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
       PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
-      PTOAS_ROOT: ${{ runner.temp }}/ptoas-unit-tests
+      PTOAS_ROOT: ${{ github.workspace }}/ptoas-bin
       PTOAS_VERSION: ${{ needs.toolchain.outputs.ptoas_version }}
       PTOAS_SHA256: ${{ needs.toolchain.outputs.ptoas_sha256_x86_64 }}
     # Lint gate (see the lint-gate job) — don't spend a runner on a tree that
