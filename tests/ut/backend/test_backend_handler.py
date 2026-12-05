@@ -156,6 +156,8 @@ class TestGlobalHandlerAccessor:
         # Scale memories distinguish an unmodeled space from a modeled A5 space.
         expected_scale = 4096 if queried_backend == _backend_core.BackendType.Ascend950 else 0
         assert handler.get_capacity_bytes(_ir_core.MemorySpace.LeftScale) == expected_scale
+        expected_fbuf = 4096 if queried_backend == _backend_core.BackendType.Ascend950 else 2048
+        assert handler.get_capacity_bytes(_ir_core.MemorySpace.Scaling) == expected_fbuf
         assert handler.get_capacity_bytes(_ir_core.MemorySpace.ScalarLocal) == 0
         assert _backend_core.is_backend_configured() == (configured_backend is not None)
         if configured_backend is not None:

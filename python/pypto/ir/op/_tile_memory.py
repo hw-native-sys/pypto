@@ -330,7 +330,8 @@ def store(
             1 (``kAdd``, atomic-add into global memory). The kwarg is omitted
             entirely when 0 so non-atomic stores are unchanged.
         st_phase: Unit-flag-aware store phase. ``STPhase.Unspecified`` (default)
-            preserves ordinary stores; ``STPhase.Final`` checks and clears the
+            preserves ordinary stores. ``STPhase.Partial`` checks a final producer's
+            flag and leaves it set. ``STPhase.Final`` checks and clears the
             flag published by a final phased accumulator producer. The kwarg is
             omitted entirely for the default so existing stores remain unchanged.
         pre_quant: FIXPIPE pre-quantization scale for an ``Acc`` source. The
@@ -340,7 +341,8 @@ def store(
             emits no scale at all — distinct from ``1.0``, which still selects
             the quantizing instruction form. A packed INT64/UINT64 scale
             tile in ``MemorySpace.Scaling`` supplies per-column parameters for
-            a rank-2 ND destination.
+            a matrix window of an ND tensor or a complete NZ panel. An FP32 scalar supplies a runtime
+            multiplier, and an INT64/UINT64 scalar supplies the packed hardware word.
         pre_relu: Apply ReLU to the accumulator before quantization and clamping.
 
         cache: Optional semantic ``CachePolicy`` encoding.
@@ -351,15 +353,7 @@ def store(
     actual_span = _get_span_or_capture(span)
     offsets_tuple = _to_make_tuple(offsets, actual_span)
     args: list[Expr] = [tile, offsets_tuple, output_tensor]
-    if isinstance(pre_quant, Expr) and isinstance(pre_quant.type, _ir_core.TileType):
-        if shapes is not None:
-            raise ValueError(
-                "tile.store: per-column pre_quant requires a 2D store without ND partition shapes"
-            )
-        # The parameter tile is an SSA read. Only a scalar scale is encoded as an attribute.
-        args.append(pre_quant)
-        pre_quant = None
-    elif shapes is not None:
+    if shapes is not None:
         args.append(_to_make_tuple(shapes, actual_span))
 
     kwargs: dict[str, Any] = {"atomic": atomic} if atomic else {}
@@ -367,7 +361,7 @@ def store(
         kwargs["cache"] = cache
     if st_phase != STPhase.Unspecified:
         kwargs["st_phase"] = int(st_phase)
-    kwargs.update(_fixpipe_epilogue_kwargs("tile.store", pre_quant, pre_relu))
+    kwargs.update(_fixpipe_epilogue_kwargs("tile.store", pre_quant, pre_relu, args=args))
     return _ir_core.create_op_call("tile.store", args, kwargs, actual_span)
 
 

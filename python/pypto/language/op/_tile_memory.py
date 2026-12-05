@@ -237,14 +237,19 @@ def store(
     *,
     atomic: AtomicType = AtomicType.None_,
     st_phase: STPhase = STPhase.Unspecified,
-    pre_quant: float | Tile | None = None,
+    pre_quant: float | Scalar | Tile | None = None,
     pre_relu: bool = False,
     cache: CachePolicy | None = None,
 ) -> _TensorT:
     """Copy data from tile back to tensor.
 
     Args:
-        tile: Source tile
+        tile: Source tile. Ascend 910 also copies Mat (L1) tiles directly to GM.
+            Plain DMA preserves bits across equal-width dtypes. Flat row-major
+            and column-major tiles write ND and DN, respectively; ordinary NZ
+            tiles write complete NZ boxes. A one-row or one-column flat tile
+            can write a physically contiguous vector in either layout for
+            8/16/32-bit elements. Flat bursts must be multiples of 32 bytes.
         offsets: Offsets in each dimension. Each element must be an integer
             scalar — a float or a nested sequence is rejected.
         output_tensor: Output tensor
@@ -255,28 +260,29 @@ def store(
             into existing GM contents — used for split-K accumulation, where
             several cores accumulate partial products into one output.
 
-            NOTE: atomic-add accumulation order across cores is not fixed, so
-            floating-point results are non-deterministic. The destination must
-            be zero-initialised before the kernel runs. Supported tile dtypes:
-            fp32 / bf16 / fp16 / int32 / int16 / int8. bf16 atomic-add is
-            available on the Ascend910 (A2/A3) profile; it is not supported on
-            A5, where an fp32 accumulator + cast is required instead.
+            Floating-point reductions across cores can vary with accumulation order.
+            Initialise the destination to the desired starting value. Local stores
+            support FP32, BF16, FP16, INT32, INT16 and INT8 atomic destinations.
         st_phase: Consumer-side unit-flag phase. A producer that finishes with
             ``acc_phase=pl.AccPhase.Final`` must be consumed by a final
             store (or A5 direct ``tpush_to_aiv(..., dst=...)``) with
-            ``st_phase=pl.STPhase.Final`` so the unit flag is cleared.
+            ``st_phase=pl.STPhase.Final`` so the unit flag is cleared. Earlier stores
+            of the same accumulator may use ``STPhase.Partial`` to check the flag
+            and leave it set for the final store.
         pre_quant: Scale applied by the cube's FIXPIPE while it drains an ``Acc``
             tile to global memory — the write becomes ``out = tile * pre_quant``
-            in one instruction, with no vector work. This is what makes a
+            in one instruction. An FP32 scalar supplies a runtime multiplier.
+            An INT64/UINT64 scalar supplies a packed hardware control word. This is what makes a
             *scale-bearing* conversion reachable from a cube accumulator: an
             INT32 accumulator into an FP16 tensor (dequantization) or into an
             INT8 one (requantization), neither of which the unscaled writeback
             can do. Legal source/destination dtype pairs are backend-specific
             and rejected here rather than in the assembler. ``None`` (default)
             emits no scale; ``1.0`` is a real identity scale and still selects
-            the quantizing form. On A5, passing a contiguous ``[1, N]``
+            the quantizing form. Passing a contiguous ``[1, N]``
             INT64/UINT64 tile in ``pl.Mem.Scaling`` selects packed per-column
-            parameters for a rank-2 ND store.
+            parameters for a matrix window of an ND tensor or a complete NZ panel. The
+            parameter row holds up to 256 words on A2/A3 and 512 on A5.
         pre_relu: Apply ReLU in the same writeback. It runs on the *accumulator*,
             **before** ``pre_quant`` — pto-isa spells it ``ReluPreMode`` — with
             the destination clamp last, so the pair reproduces
@@ -313,7 +319,7 @@ def store(
         normalized_shapes,
         atomic=int(atomic),
         st_phase=st_phase,
-        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, Tile) else pre_quant,
+        pre_quant=pre_quant.unwrap() if isinstance(pre_quant, (Scalar, Tile)) else pre_quant,
         pre_relu=pre_relu,
         cache=None if cache is None else int(cache),
     )

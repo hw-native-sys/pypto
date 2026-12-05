@@ -8,14 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for the AtomicAddDtypeValid property verifier.
 
-A bf16 atomic-add into global memory lowers to pto-isa ``SetAtomicAdd<bfloat16_t>``
--> ``set_atomic_bf16``, which the A2/A3 (Ascend910) store pipe honours and the
-A5 (Ascend950) one does not. The distributed paths are the same mechanism, not
-parallel ones — pto-isa's comm ``TPut`` lands each chunk with
-``TSTORE_IMPL<..., AtomicAdd>``, and remote_store emits a ``pto.tstore``
-directly — so one predicate (``BackendHandler::SupportsBf16AtomicAdd``) governs
-every atomic site: ``tile.store``, ``tensor.assemble``, ``pld.tensor.put``,
-``pld.tile.put``, ``pld.tensor.remote_store`` and ``pld.tile.remote_store``.
+Local ``tile.store`` supports BF16 atomics on A2/A3 and A5. The other
+atomic-write sites retain their profile-specific BF16 capability.
 
 The property is in ``GetStructuralProperties()``, so ``PassPipeline`` verifies it
 at pipeline input — the error carries the user's own source span rather than a
@@ -118,9 +112,12 @@ _BUILDERS = [
 
 
 @pytest.mark.parametrize("build,atomic", _BUILDERS)
-def test_bf16_atomic_add_rejected_on_ascend950(build, atomic):
-    """A5's store pipe cannot combine bf16 — every atomic site is flagged."""
+def test_ascend950_bf16_atomic_add_is_local_to_tstore(build, atomic):
+    """A5 exposes local BF16 TSTORE independently of the other atomic writes."""
     diags = _verify(build(pl.BF16, atomic), BackendType.Ascend950)
+    if build is _store_program:
+        assert diags == []
+        return
     assert len(diags) == 1
     assert diags[0].rule_name == "AtomicAddDtypeValid"
     assert "bf16" in diags[0].message

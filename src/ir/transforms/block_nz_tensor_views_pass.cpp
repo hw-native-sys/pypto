@@ -68,15 +68,14 @@
  * the shared ``ScalarOffsetFactStore`` and ``BlockNzOffsets`` in
  * ``tensor_view_semantics.h``. Everything outside that is rejected with a
  * diagnostic naming the authoring fix — an NZ tensor must never be silently
- * mis-addressed. A2/A3 supports plain FP32 Acc -> FP32 NZ stores over complete
- * parent rows and one batch panel. A5 supports complete-box FP8 Vec NZ stores.
+ * mis-addressed. Acc -> NZ stores require complete
+ * parent rows and one batch panel. Boxed DMA sources can write whole NZ boxes.
  * See ``BlockTileStoreArgs`` for both contracts.
  */
 
 #include <any>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,13 +84,11 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -107,6 +104,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -433,15 +431,16 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
-  /// Lower a proven Acc or supported Vec -> NZ store. Reuse the existing fourth operand
+  /// Lower an Acc or boxed DMA store to NZ. Reuse the existing fourth operand
   /// for the physical partition; deriving it in the emitter from the 2-D tile
   /// would lose the NZ column-block / row-fractal axes.
   std::vector<ExprPtr> BlockTileStoreArgs(const CallPtr& op, std::vector<ExprPtr> args,
                                           const std::vector<ExprPtr>& logical_shape) {
-    INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, op->span_)
-        << "Internal error: tile.store expects (tile, offsets, tensor[, shapes])";
+    INTERNAL_CHECK_SPAN(args.size() >= 3 && args.size() <= 5, op->span_)
+        << "Internal error: tile.store expects tile, offsets, tensor, optional partition and FIXPIPE "
+           "controls";
     const auto* ctx = PassContext::Current();
-    const auto* backend =
+    const auto* target =
         ctx ? ctx->TryGetBackend()
             : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
     auto tile = As<TileType>(op->args_[0]->GetType());
@@ -450,47 +449,20 @@ class BlockNzMutator : public IRMutator {
         << "Internal error: NZ tile.store requires a tile source and tensor destination";
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
     const auto& valid = view.valid_shape;
-    const bool vector_store = tile->GetMemorySpace() == MemorySpace::Vec;
-    if (vector_store) {
-      CHECK_SPAN(backend, op->span_) << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
-      ValidateVecFp8NzStore(op, tile, tensor, *backend);
+    const bool dma_store =
+        tile->GetMemorySpace() == MemorySpace::Vec || tile->GetMemorySpace() == MemorySpace::Mat;
+    if (dma_store) {
+      ValidateDmaNzStore(op, tile, tensor, target, facts_);
     } else {
-      CHECK_SPAN(tile->dtype_ == DataType::FP32 && tensor->dtype_ == DataType::FP32 &&
-                     tile->GetMemorySpace() == MemorySpace::Acc,
-                 op->span_)
-          << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
-          << "Use an FP32 matmul accumulator, or store to pl.ND.";
-      CHECK_SPAN(
-          backend && backend->RequireExtension<backend::AscendL0Spec>().acc_to_nz_gm_store_max_cols > 0,
-          op->span_)
-          << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
-      CHECK_SPAN(tile->shape_.size() == 2 && valid.size() == 2, op->span_)
-          << "NZ tile.store requires a two-dimensional Acc tile.";
+      ValidateAccNzStoreMode(op, tile, tensor, target ? target->GetHandler() : nullptr);
+      ValidateAccNzStoreShape(*tile, view, tensor->dtype_, facts_, op);
       CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
                      view.fractal == tile_view_semantics::kAccFractal,
                  op->span_)
           << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
-      // Validate authoring semantics here, before choosing physical Acc tiles.
-      // N and L0C capacity may exceed one instruction until automatic tiling;
-      // M stays whole and must already fit TStoreAccNz2nz's 16-bit row field.
-      constexpr auto max_rows = std::numeric_limits<uint16_t>::max();
-      for (size_t axis = 0; axis < 2; ++axis) {
-        auto physical = As<ConstInt>(tile->shape_[axis]);
-        auto extent = As<ConstInt>(valid[axis]);
-        CHECK_SPAN(physical && extent && physical->value_ == extent->value_ && extent->value_ > 0 &&
-                       extent->value_ % 16 == 0 && (axis != 0 || extent->value_ <= max_rows),
-                   op->span_)
-            << "NZ tile.store requires a static, fully valid Acc tile with rows and columns divisible by 16, "
-            << "and rows <= " << max_rows << ". Partial or dynamic Acc tiles are not supported.";
-      }
-      CHECK_SPAN(op->GetKwarg<int>("atomic", 0) == static_cast<int>(AtomicType::kNone) &&
-                     !GetOptionalDoubleKwarg(op->kwargs_, "pre_quant").has_value() &&
-                     !op->GetKwarg<bool>("pre_relu", false),
-                 op->span_)
-          << "NZ tile.store does not support atomic, pre_quant, or pre_relu. Use a plain FP32 writeback.";
       CHECK_SPAN(IsValidSTPhase(op->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified))),
                  op->span_)
-          << "NZ tile.store st_phase must be STPhase.Unspecified or STPhase.Final.";
+          << "NZ tile.store st_phase must be STPhase.Unspecified, STPhase.Partial, or STPhase.Final.";
     }
     auto offsets = As<MakeTuple>(args[1]);
     INTERNAL_CHECK_SPAN(offsets, op->span_) << "Internal error: tile.store offsets must be a MakeTuple";
@@ -504,17 +476,14 @@ class BlockNzMutator : public IRMutator {
     std::vector<ExprPtr> window(rank, std::make_shared<ConstInt>(1, DataType::INDEX, op->span_));
     window[rank - 2] = valid[0];
     window[rank - 1] = valid[1];
-    if (args.size() == 4) {
-      auto explicit_window = As<MakeTuple>(args[3]);
-      INTERNAL_CHECK_SPAN(explicit_window, op->span_)
-          << "Internal error: tile.store partition sizes must be a MakeTuple";
+    const auto explicit_window = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
+    if (explicit_window) {
       CHECK_SPAN(explicit_window->elements_.size() == rank, op->span_)
           << "NZ tile.store partition sizes must have the destination tensor's logical rank.";
       for (size_t axis = 0; axis < rank; ++axis) {
-        auto given = As<ConstInt>(explicit_window->elements_[axis]);
-        auto expected = As<ConstInt>(window[axis]);
-        CHECK_SPAN(given && expected && given->value_ == expected->value_, op->span_)
-            << "NZ tile.store must transfer exactly one full Acc tile in a single batch panel.";
+        CHECK_SPAN(AreExprsEqual(explicit_window->elements_[axis], window[axis]), op->span_)
+            << "NZ tile.store must transfer exactly one full Acc tile or one valid DMA window "
+               "in a single batch panel.";
       }
     }
     // The load helper already proves the trailing alignment and sign. Leading
@@ -527,32 +496,43 @@ class BlockNzMutator : public IRMutator {
           << "NZ tile.store requires provably non-negative leading batch offsets.";
     }
     args[1] = BlockTupleArg(args[1], logical_shape, tensor->dtype_, op->span_, /*is_offsets=*/true, facts_);
+    for (size_t axis = 0; axis < 2; ++axis) {
+      if (As<ConstInt>(valid[axis])) continue;
+      const auto logical_axis = rank - 2 + axis;
+      auto parent = As<ConstInt>(logical_shape[logical_axis]);
+      auto end = MakeAdd(offsets->elements_[logical_axis], valid[axis], op->span_);
+      int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+      CHECK_SPAN(parent && scalar_offset_facts::IsProvableAtMost(end, parent->value_, facts_, &budget),
+                 op->span_)
+          << "NZ tile.store requires the dynamic window to fit the GM destination";
+    }
     auto sizes = std::make_shared<MakeTuple>(
-        tensor_view_semantics::BlockNzShape(window, tensor->dtype_, op->span_), op->span_);
-    if (args.size() == 4) {
+        tensor_view_semantics::NzStorePartitionShape(valid, tensor->dtype_, op->span_), op->span_);
+    if (explicit_window) {
       args[3] = sizes;
     } else {
-      args.push_back(sizes);
+      args.insert(args.begin() + 3, sizes);
     }
     // Check the already-proved/folded coordinates. Inspecting the authored
     // expression instead could reject an SSA offset proven to equal zero.
-    // The ISA uses the partition height as its NZ column-block pitch, so each
-    // store must keep the complete parent row extent at row origin zero.
+    // Offsets are now in units of complete NZ fractals.
     auto blocked_offsets = As<MakeTuple>(args[1]);
     INTERNAL_CHECK_SPAN(
         blocked_offsets && blocked_offsets->elements_.size() == tensor_view_semantics::kNzBlockedRank,
         op->span_)
         << "Internal error: blocked NZ store offsets must have rank 5";
-    if (!vector_store) {
+    if (!dma_store) {
       auto row_offset = As<ConstInt>(blocked_offsets->elements_[2]);
       auto parent_rows = As<ConstInt>(logical_shape[rank - 2]);
-      auto rows = As<ConstInt>(valid[0]);
-      CHECK_SPAN(
-          parent_rows && rows && parent_rows->value_ == rows->value_ && row_offset && row_offset->value_ == 0,
-          op->span_)
-          << "NZ tile.store must cover all rows of its destination at row offset 0: PTO-ISA's Acc NZ store "
-          << "uses the partition height as its column-block stride. Stack independent panels on a leading "
-          << "batch axis, or store to pl.ND.";
+      auto row_blocks = As<ConstInt>(sizes->elements_[2]);
+      auto col_blocks = As<ConstInt>(sizes->elements_[1]);
+      CHECK_SPAN(parent_rows && row_offset && row_blocks &&
+                     IsValidAccNzRowWindow(row_offset->value_, row_blocks->value_, parent_rows->value_ / 16,
+                                           col_blocks && col_blocks->value_ == 1),
+                 op->span_)
+          << "NZ tile.store requires an in-bounds row window. For multiple column blocks, the store must "
+             "cover all rows of its destination at row offset 0 because FIXPIPE uses the partition height "
+             "as its column-block stride.";
     }
     return args;
   }

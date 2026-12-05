@@ -296,7 +296,7 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   using ir::MemorySpace;
   const auto& handler = *backend.GetHandler();
   const auto& l0 = backend.RequireExtension<b::AscendL0Spec>();
-  assert(l0.acc_to_nz_gm_store_max_cols == (is_910 ? 4095 : 0));
+  assert(l0.acc_to_nz_gm_store_max_cols == 4095);
   assert(handler.GetAccToNzGmStoreMaxCols() == l0.acc_to_nz_gm_store_max_cols);
   const Kwargs atomic{{"atomic", static_cast<int>(ir::AtomicType::kAdd)}};
   const Kwargs scaled{{"pre_quant", 0.5}};
@@ -309,7 +309,7 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
     return Call("tile.store", {Tile(src, space), offsets, out}, kwargs);
   };
   auto atomic_store = store(DataType::BF16, MemorySpace::Vec, DataType::BF16, atomic);
-  ExpectSupport(backend, atomic_store, is_910);
+  ExpectSupport(backend, atomic_store, true);
   ExpectSupport(backend,
                 Call("pld.tile.remote_store", {atomic_store->args_[0], atomic_store->args_[2]}, atomic),
                 is_910);
@@ -327,16 +327,21 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
   using Dest = b::BackendHandler::FixpipeDest;
   assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm) == !is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, scaled), !is_910);
+  assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kGm) == !is_910);
+  assert(!handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kMat));
+  assert(!handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP32, Dest::kExtractMat));
   ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
                 !is_910);
-  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), is_910);
+  ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), true);
   assert(handler.SupportsVecFp8NzGmStore() == !is_910);
 
   for (DataType src : {DataType::INT32, DataType::FP32}) {
     auto mat = Tile(DataType::FP16, MemorySpace::Mat);
+    const bool supported = src == DataType::INT32 || !is_910;
     ExpectSupport(backend, Call("tile.assemble", {mat, Tile(src, MemorySpace::Acc), offsets}, scaled),
-                  src == DataType::INT32);
-    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == (src == DataType::INT32));
+                  supported);
+    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == supported);
   }
   for (DataType src : {DataType::FP16, DataType::BF16, DataType::INT32}) {
     const bool allowed = src == DataType::FP16 || (src == DataType::BF16 && !is_910);

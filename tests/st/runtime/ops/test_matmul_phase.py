@@ -238,6 +238,41 @@ def test_matmul_phase_protocol(case_run):
     case_run.assert_passed()
 
 
+@pl.jit
+def _quantized_partial_stores(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        lhs = pl.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)
+        rhs = pl.load(b, [0, 0], [K, N], target_memory=pl.Mem.Mat)
+        result = pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.Final)
+        pl.store(result, [0, 0], out, pre_quant=0.5, st_phase=pl.STPhase.Partial)
+        pl.store(result, [M, 0], out, pre_quant=0.25, st_phase=pl.STPhase.Partial)
+        pl.store(result, [2 * M, 0], out, pre_quant=1.0, st_phase=pl.STPhase.Final)
+    return out
+
+
+def _quantized_partial_stores_case():
+    a = (torch.arange(M * K).reshape(M, K) % 7 - 3).to(torch.int8)
+    b = (torch.arange(K * N).reshape(K, N) % 5 - 2).to(torch.int8)
+    product = (a.int() @ b.int()).float()
+    expected = torch.cat([product * 0.5, product * 0.25, product]).half()
+    return st.case(
+        _quantized_partial_stores,
+        a,
+        b,
+        torch.full((3 * M, N), SENTINEL, dtype=torch.float16),
+        name="quantized_partial_stores",
+        golden=lambda _: expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a5", "a2a3sim", "a5sim", reason="Scalar FIXPIPE accumulator stores")
+@st.cases(_quantized_partial_stores_case())
+def test_quantized_partial_stores(case_run):
+    case_run.assert_passed()
+
+
 def _dtype_case(dtype: torch.dtype):
     """Exercise each accumulator dtype with exactly representable products."""
     lhs = torch.arange(M * K).reshape(M, K).remainder(7) - 3

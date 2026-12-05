@@ -167,7 +167,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment = std::nullopt,
     const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
     bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr, int64_t fixed_output_m = 0,
-    const char* full_output_reason = nullptr);
+    const char* full_output_reason = nullptr, int64_t fixed_output_c0 = 0);
 
 /// Matmuls whose deferred direct-store grid would read an overwritten operand.
 /// Tracks declared slots and ordinary storage aliases before InitMemRef.

@@ -391,29 +391,11 @@ class BackendHandler {
    */
   [[nodiscard]] virtual bool RequiresLowPrecisionMatScratch() const = 0;
 
-  /**
-   * @brief Whether this backend's store pipe honours a bf16 atomic-add into GM.
-   *
-   * A bf16 atomic-add lowers to `set_atomic_bf16`, honoured on the A2/A3 store
-   * path (Ascend910) and not on the A5 one (Ascend950). Both arches'
-   * `SetAtomicAdd<T>` helpers *do* list `bfloat16_t`, so that dispatch
-   * static_assert is not the evidence; the pinned ST suite is. a2a3 covers
-   * atomic-add into a bf16 destination (`tstore_acc2gm` case 60,
-   * `<1, float, bfloat16_t, bfloat16_t, ...>`) while a5's port of that same
-   * case runs it non-atomically (`<0, ...>`), and the `set_atomic_bf16`
-   * costmodel mock exists only under `costmodel/a2a3/`.
-   *
-   * The `AtomicAddDtypeValid` property verifier gates every atomic-add site on
-   * this, so A5 users get a clean PyPTO error at pipeline input instead of a
-   * downstream C++ compile failure. The atomic dispatch keys on the GM
-   * *destination* dtype, so this also covers the cube path (fp32 Acc -> bf16 GM
-   * via fix-pipe).
-   *
-   * Ascend910: true. Ascend950: false.
-   */
+  /// BF16 atomic add into GM for tensor.assemble and distributed writes.
+  /// Local tile.store also consults its TSTORE capability.
   [[nodiscard]] virtual bool SupportsBf16AtomicAdd() const = 0;
 
-  /// Maximum logical columns in one FP32 Acc -> FP32 NZ GM store; zero means
+  /// Maximum logical columns in one Acc -> NZ GM store; zero means
   /// unsupported. Tiling and final emission must use the same instruction bound.
   /// Source dtype, layout and full-parent-row legality are checked separately.
   [[nodiscard]] virtual int GetAccToNzGmStoreMaxCols() const { return 0; }
