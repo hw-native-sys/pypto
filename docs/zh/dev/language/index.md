@@ -20,3 +20,5 @@
   VF 后端发射需要 PR3。
 
 - [内部外部 kernel 契约](07-external-kernel-contract.md)：v1 接口与 IR 语义原型。
+
+- [Collector 控制流](08-collector-control-flow.md)：谓词路由、源码完成状态和原生清理边界。

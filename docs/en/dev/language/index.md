@@ -20,3 +20,5 @@ The Python DSL as the compiler sees it.
   region ownership and Builder construction (VF backend emission requires PR3).
 
 - [Internal external-kernel contract](07-external-kernel-contract.md): v1 interfaces and IR semantic prototypes.
+
+- [Collector control flow](08-collector-control-flow.md): predicate routing, source completion, and native cleanup boundaries.
