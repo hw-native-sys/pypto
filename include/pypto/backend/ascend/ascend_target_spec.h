@@ -53,6 +53,8 @@ struct AscendKernelAbiSpec {
   /// post-processing: Ascend 950 no-split AIV kernels with explicit runtime
   /// lane parameters strip the extra PTOAS `get_subblockid() == 0` guard.
   bool strips_no_split_single_lane_prologue_guard = false;
+  /// HBG kernels own D-cache maintenance before their first cached GM access.
+  bool requires_hbg_entry_dcache_invalidation = false;
 };
 
 struct AscendMemorySpec {

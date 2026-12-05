@@ -2454,11 +2454,17 @@ def _scatter_get_program(dtype=pl.FP32):
 
 def test_urma_scatter_get_reuses_session_and_destination():
     mlir = _generate_mlir_a5(_scatter_get_program())
-    assert mlir.count("func.call @pypto_urma_make_session") == 1
+    assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
     first, second = (args.split(", ") for args in calls)
-    assert first[:-1] == second[:-1]
+    (session,) = re.findall(r"(%\w+), %\w+ = pto.comm.build_urma_session", mlir)
+    for ref in (first[2], second[2]):
+        assert (
+            f"{ref} = builtin.unrealized_conversion_cast {session} : !pto.async_session<urma> "
+            'to !emitc.opaque<"pto::comm::AsyncSession&">' in mlir
+        )
+    assert first[:2] == second[:2] and first[3:-1] == second[3:-1]
     assert first[-1] != second[-1]
     assert "scf.if" in mlir and "scf.for" in mlir
     assert f"{first[5]} = pto.addptr" in mlir
