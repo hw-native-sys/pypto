@@ -59,6 +59,23 @@ invalid/unwritable storage and read-only misses do not provide cross-process
 private-build deduplication. Compiler errors propagate and can be retried.
 Unsupported extern packaging and changing application sources stay private.
 
+### Extern kernel include directories
+
+On both onboard and simulator targets, the cache preserves the order of
+`@pl.jit.extern(include_dirs=[...])`. It copies local headers into the generated
+artifact. For directories under an identified CANN installation or the pinned
+PTO-ISA checkout, it stores the SDK name and a canonical path relative to its
+root. SDK headers stay in the installation. The cache key includes the CANN
+install version or PTO-ISA revision, so equivalent symlinks share an entry and
+a version change selects a new one.
+
+Set `ASCEND_HOME_PATH` to the CANN installation root or its architecture
+directory. Use `pypto.runtime.pto_isa_include_dir()` to select the pinned ISA
+headers. A READY lookup uses the checkout already resolved by the process.
+During promotion from GENERATED to BINARY_READY, PyPTO checks the recorded SDK
+version and verifies that each external include directory matches its declared
+reference and resolves inside the installed SDK.
+
 ## Program build ownership
 
 `pypto.runtime.kernel_compiler.KernelCompiler` owns compiler invocations,

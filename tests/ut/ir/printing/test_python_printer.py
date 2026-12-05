@@ -447,8 +447,8 @@ def test_python_print_op_with_attributes():
     assert "b" in result
 
 
-def test_python_print_yield_stmt():
-    """Test yield statement printing."""
+def test_python_print_control_flow_body():
+    """Test printing a control-flow body with a yield operand."""
     span = ir.Span.unknown()
     dtype = DataType.INT64
     x = ir.Var("x", ir.ScalarType(dtype), span)
@@ -966,12 +966,12 @@ def test_python_print_while_stmt_ssa_single_iter_arg():
     # Body: yield x + 1
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.ControlFlowBody([], [add], span, span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     # Return var
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax with pl.while_()
@@ -1004,13 +1004,13 @@ def test_python_print_while_stmt_ssa_multiple_iter_args():
     two = ir.ConstInt(2, dtype, span)
     x_add = ir.Add(x_iter, one, dtype, span)
     y_mul = ir.Mul(y_iter, two, dtype, span)
-    yield_stmt = ir.ControlFlowBody([], [x_add, y_mul], span, span)
+    body = ir.ControlFlowBody([], [x_add, y_mul], span, span)
 
     # Return vars
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
     y_final = ir.Var("y_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], yield_stmt, [x_final, y_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter, y_iter], body, [x_final, y_final], span)
     result = while_stmt.as_python()
 
     # Should use DSL syntax
@@ -1041,11 +1041,11 @@ def test_python_print_while_stmt_with_complex_condition():
     # Body
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.ControlFlowBody([], [add], span, span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
 
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
     result = while_stmt.as_python()
 
     assert "pl.while_" in result
@@ -1244,10 +1244,10 @@ def test_python_print_concise_yield_assignment():
     condition = ir.Lt(x_iter, ten, dtype, span)
     one = ir.ConstInt(1, dtype, span)
     add = ir.Add(x_iter, one, dtype, span)
-    yield_stmt = ir.ControlFlowBody([], [add], span, span)
+    body = ir.ControlFlowBody([], [add], span, span)
 
     x_final = ir.Var("x_final", ir.ScalarType(dtype), span)
-    while_stmt = ir.WhileStmt(condition, [x_iter], yield_stmt, [x_final], span)
+    while_stmt = ir.WhileStmt(condition, [x_iter], body, [x_final], span)
 
     verbose_result = while_stmt.as_python()
     concise_result = while_stmt.as_python(concise=True)

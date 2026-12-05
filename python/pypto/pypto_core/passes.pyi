@@ -977,9 +977,11 @@ def insert_comm_fence() -> Pass:
     * After each **opaque** publishing write — a ``Submit`` or a call to an
       unregistered user function (no single addressable region) — a conservative
       whole-GM ``system.cacheinvalid`` + ``system.fence``.
-    * After each **wait** — a no-arg (whole-GM) ``system.cacheinvalid``.
+    * Signal waits acquire local GM. Completed GETs share one whole-GM invalidate
+      before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
+      also acquires at entry to kernels using the scalar D-cache.
 
-    The pass carries no control-flow state and is idempotent.
+    The pass is idempotent.
 
     Runs last in the Default pipeline, after all statement-reordering passes, so the
     inserted markers stay adjacent through codegen.

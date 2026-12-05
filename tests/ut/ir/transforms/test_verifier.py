@@ -271,10 +271,8 @@ def test_verifier_for_range_scalar_type_invalid():
     assign_sum = ir.AssignStmt(sum_var, ir.ConstInt(0, DataType.INT64, ir.Span.unknown()), ir.Span.unknown())
 
     assign_new_sum = ir.AssignStmt(new_sum_var, iter_arg, ir.Span.unknown())
-    yield_stmt = ir.ControlFlowBody([], [new_sum_var], ir.Span.unknown(), ir.Span.unknown())
-    loop_body = ir.ControlFlowBody(
-        [assign_new_sum], yield_stmt.yield_values, ir.Span.unknown(), yield_stmt.yield_span
-    )
+    body = ir.ControlFlowBody([], [new_sum_var], ir.Span.unknown(), ir.Span.unknown())
+    loop_body = ir.ControlFlowBody([assign_new_sum], body.yield_values, ir.Span.unknown(), body.yield_span)
 
     # Create ForStmt with TensorType range
     for_stmt = ir.ForStmt(
@@ -282,11 +280,11 @@ def test_verifier_for_range_scalar_type_invalid():
     )
 
     return_stmt = ir.ReturnStmt([result_var], ir.Span.unknown())
-    body = ir.SeqStmts(
+    func_body = ir.SeqStmts(
         [assign_start, assign_stop, assign_step, assign_sum, for_stmt, return_stmt], ir.Span.unknown()
     )
 
-    func = ir.Function("test_for_invalid", [n_var], [scalar_type], body, ir.Span.unknown())
+    func = ir.Function("test_for_invalid", [n_var], [scalar_type], func_body, ir.Span.unknown())
     program = ir.Program([func], "test_program", ir.Span.unknown())
 
     props = passes.IRPropertySet()

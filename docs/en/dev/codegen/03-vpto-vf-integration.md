@@ -145,9 +145,13 @@ A mixed Group VF can update a Cube result directly in its AIV FIFO slot.
 The caller keeps the receive alive across outlined VF calls and downstream Tile
 consumers. Before `tfree`, a caller-local SIMD adapter marks the slot as
 `readwrite` on PIPE_V. This models returning its credit. PTOAS can then insert
-an MTE3 → V event pair when a GM store still reads that slot. Caller code
-containing explicit pipe flags cannot use this path because PTOAS may skip
-automatic synchronization. Parameter-backed Tiles, strided or dynamic FIFO
+an MTE3 → V event pair when a GM store still reads that slot. A caller with
+manual `get_buf` / `rls_buf` can borrow the slot with the default EVENT policy.
+Keep `ptoas_buffer_id_sync=False` on both peers in this case. The opt-in Buffer-ID
+allocator skips callers with manual tokens, so it cannot order the store before
+the slot is released. PyPTO also rejects explicit `set_flag` / `wait_flag` in
+this caller because PTOAS can skip automatic event insertion.
+Parameter-backed Tiles, strided or dynamic FIFO
 windows, ungrouped peers, broader Group layouts, grouped SIMT, CPU simulation
 of device objects, Bridge operations requiring additional runtime services, and
 general helper control flow remain unsupported.

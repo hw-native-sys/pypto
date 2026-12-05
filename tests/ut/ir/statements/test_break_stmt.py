@@ -78,11 +78,11 @@ def test_break_stmt_not_equal_to_other_stmt_types():
     break_stmt = ir.BreakStmt(span)
     x = ir.Var("x", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(x, ir.ConstInt(0, dtype, span), span)
-    yield_stmt = ir.ControlFlowBody([], [x], span, span)
+    body = ir.ControlFlowBody([], [x], span, span)
     return_stmt = ir.ReturnStmt([x], span)
 
     assert not ir.structural_equal(break_stmt, assign)
-    assert not ir.structural_equal(break_stmt, yield_stmt)
+    assert not ir.structural_equal(break_stmt, body)
     assert not ir.structural_equal(break_stmt, return_stmt)
 
 

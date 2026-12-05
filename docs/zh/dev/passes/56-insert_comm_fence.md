@@ -14,9 +14,22 @@
   要求显式插入一条 `pto.cmo.cacheinvalid all #pto.address_space<gm>`，使读方看到 peer
   的最新写。
 
-消费侧里 `ttest` 那一半描述的是硬件契约，而非本 pass 的行为：PyPTO 没有 `ttest` 算子，
-因此 `pld.system.wait` 是本 pass 唯一能识别的消费侧点。将来若新增 `ttest` 算子，
-`StmtEffect` 也必须把它归为 `Effect::kWait`。
+异步 GET 会覆盖本地 GM。GET 的 `wait_event` 完成后，pass 记下需要刷新本核缓存；
+首次可能通过 D-cache 读取数据、部分标量写或不透明调用之前，再插入一条
+`system.cacheinvalid()`。即使两次等待之间还有其他传输提交，
+多个已完成的 GET 也可以共用这条失效指令。PUT 写入 peer 的 GM。纯 tile DMA 和寄存器运算
+无需消费这次失效；kernel 返回前始终没有缓存消费者时可以省掉它。
+
+```text
+GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
+       → cacheinvalid all → scalar_load(b)
+```
+
+pass 在分支汇合、循环回边及退出处合并待处理状态。如果能静态确定 `for` 循环至少执行一次，
+每次迭代都访问缓存，并且循环体内没有新的 GET 等待或提前退出，就可以在循环前统一执行一次缓存失效。
+pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区重叠。
+A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
+纯 tile DMA 拷贝无需入口维护。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 
@@ -25,17 +38,15 @@
 | 区域 | `system.cacheinvalid(tensor, shapes, offsets)` | `pto.cmo.cacheinvalid … single_cache_line` |
 | 全 GM | `system.cacheinvalid()`（无参） | `pto.cmo.cacheinvalid all #pto.address_space<gm>` |
 
-生成的 wait 获取标记使用 `system.cacheinvalid(comm_acquire=True)`。Codegen 添加
-`{pto.comm_acquire}`，让 PTOAS 在证明无需维护标量 GM 缓存时省略该 CMO。
-显式缓存维护和释放标记不带此属性。
+带入口维护或 GET 等待的 kernel 在信号等待后也使用无标记的全 GM 缓存失效指令。其他信号等待使用
+`system.cacheinvalid(comm_acquire=True)`，允许 PTOAS 在不需要缓存维护时省略 CMO。
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
 
 ## 本 pass 插入什么
 
-在 ptoas 0.50 上实测，该契约可归结为**两条纯局部规则** —— *notify* 本身无需任何标记。
-一趟结构遍历（`InsertCommMarkers`），不带任何控制流状态，插入：
+发布和信号等待的结构遍历插入以下标记。
 
 - **每个本地发布写之后** —— 写入 window-bound 目标的 `tile.store` 或 `tensor.write`，
   或写入 window-bound 本地目标的 `get`：一条覆盖整张量的**区域** `system.cacheinvalid`，
@@ -43,7 +54,7 @@
 - **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
   没有单一可寻址区域）的调用：保守地插一条**全 GM** `system.cacheinvalid()` + `system.fence`；
-- **每个 wait 之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
+- **每个信号等待之后** —— 一条**全 GM** `system.cacheinvalid`（消费侧在下一次可缓存读之前
   的失效）。**会做批量合并**：连续的一段 wait，或一个**纯 wait 循环**（`for`/`while` 的循环体
   经 `if`/`seq` 嵌套后只含 wait **且至少含一条**，例如 mesh composite 的
   `for src: if src != me: wait(...)`），在 wait 之间不会有任何内存访问，因此只在循环/序列
@@ -136,9 +147,9 @@ codegen 最终降级的 IR。
 `remote_load`（结果是 tile、不写 GM），以及目标是普通 `Tensor` 而非 window-bound
 `DistributedTensor` 的 `tile.store` / `tensor.write` / `get`，**不是**发布写 —— 完全不插标记。
 
-## 算法 —— 一趟结构遍历，带消费侧批处理
+## 发布和信号等待的结构遍历
 
-本 pass 只携带一项控制流状态 —— 一个标志位：在访问**纯 wait 循环**（`for`/`while` 的 body
+信号等待的遍历只携带一项控制流状态 —— 一个标志位：在访问**纯 wait 循环**（`for`/`while` 的 body
 经 seq/if 嵌套后只含 `pld.system.wait` —— **至少一条** —— 且控制表达式不触达内存；无 wait
 的循环不算纯 wait 循环）的 body 时抑制逐 wait 的 invalidate：
 

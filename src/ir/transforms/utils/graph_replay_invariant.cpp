@@ -362,27 +362,26 @@ ResourceCountResolver::WidthBinding ResourceCountResolver::ExpandWidth(const Exp
   size_t nodes = 0;
   if (!CollectWidthOperands(expr, bindings, used, nodes, allow_boundary_inputs)) return {};
   if (nodes > kMaxExpandedWidthNodes) return {nullptr, nodes};
-  if (used.empty()) return {expr, nodes};
-  // Each entry in `used` is already expanded in terms of terminal leaves
-  // (literals, resource queries, boundary params, or `tensor.dim(tensor, axis)`).
-  // Substitute in one non-recursive pass over `expr` without walking into
-  // tensor shape types: this stays O(|expr|) (never scanning `bindings`) and
-  // avoids recursing back into a boundary tensor's own dynamic-extent symbol.
+  // Width bindings are already expanded in definition order. Substitute them
+  // as leaves: walking a tensor actual's type can re-enter its own dimension
+  // binding (rows -> tensor.dim(profile, 0), where profile has shape [rows, ...]).
   class WidthSubstituter : public IRMutator {
    public:
-    explicit WidthSubstituter(const std::unordered_map<const Var*, ExprPtr>& used) : used_(used) {}
+    explicit WidthSubstituter(const std::unordered_map<const Var*, ExprPtr>& values) : values_(values) {}
 
    protected:
-    ExprPtr VisitExpr_(const VarPtr& op) override {
-      auto it = used_.find(op.get());
-      return it == used_.end() ? op : it->second;
+    ExprPtr VisitExpr_(const VarPtr& var) override {
+      auto found = values_.find(var.get());
+      return found == values_.end() ? var : found->second;
+    }
+    ExprPtr VisitExpr_(const IterArgPtr& var) override {
+      return VisitExpr_(std::static_pointer_cast<const Var>(var));
     }
 
    private:
-    const std::unordered_map<const Var*, ExprPtr>& used_;
-  };
-  WidthSubstituter substituter(used);
-  return {substituter.VisitExpr(expr), nodes};
+    const std::unordered_map<const Var*, ExprPtr>& values_;
+  } substitute(used);
+  return {used.empty() ? expr : substitute.VisitExpr(expr), nodes};
 }
 
 ExprPtr ResourceCountResolver::Resolve(const ExprPtr& expr, const FunctionPtr& caller,

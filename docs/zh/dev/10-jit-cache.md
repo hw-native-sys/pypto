@@ -46,6 +46,19 @@ print(pypto.cache_stats())
 只读未命中不提供跨进程私有构建去重。编译错误向调用方传播，允许重试。不支持的 extern
 打包或构建期间变化的应用源码保留为私有结果。
 
+### Extern 内核的头文件搜索目录
+
+在真机和模拟器上，缓存均保留 `@pl.jit.extern(include_dirs=[...])` 的目录顺序，
+并将本地头文件复制到生成的产物中。对于已识别的 CANN 安装目录或固定版本的 PTO-ISA
+检出目录，产物记录 SDK 名称和相对于其根目录的规范路径。SDK 头文件保留在安装目录中。
+缓存键包含 CANN 安装版本或 PTO-ISA 修订号，因此指向同一目录的符号链接共用缓存条目，
+版本变化时则使用新条目。
+
+`ASCEND_HOME_PATH` 可以指向 CANN 安装根目录或其架构子目录。使用
+`pypto.runtime.pto_isa_include_dir()` 选择固定版本的 ISA 头文件。查找 READY 条目时，
+PyPTO 使用当前进程已解析的检出目录。从 GENERATED 晋升为 BINARY_READY 时，PyPTO 校验
+记录的 SDK 版本，并确认每个外部头文件目录均与声明的引用一致，且解析后位于已安装的 SDK 内。
+
 ## Program 构建职责
 
 `pypto.runtime.kernel_compiler.KernelCompiler` 负责调用编译器、链接、临时输出目录

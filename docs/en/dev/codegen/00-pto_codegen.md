@@ -50,12 +50,21 @@ Codegen must be a **strict 1-to-1 translation** from IR to generated code. Each 
 
 ### Synchronization selection
 
-An outlined mixed A5 kernel can set `ptoas_buffer_id_sync=True` in both
-`aic_initialize_pipe` and `aiv_initialize_pipe`. The setting applies to the
-entire mixed module and selects PTOAS's `--enable-bufid_sync` flag. The emitted
-PTO records the selection for artifact rebuilds. Setting
-`ptoas_plan_memory=True` on both initializers also delegates that module's
-on-chip memory planning to PTOAS at `--pto-level=level2`.
+An outlined mixed A5 kernel uses event synchronization by default. Set
+`ptoas_buffer_id_sync=True` in both `aic_initialize_pipe` and
+`aiv_initialize_pipe` to select automatic Buffer-ID synchronization. The
+emitted PTO records the selection for artifact rebuilds. Set
+`ptoas_plan_memory=True` on both initializers to delegate on-chip memory
+planning to PTOAS at `--pto-level=level2`.
+
+Under Buffer-ID synchronization, a function with an explicit `get_buf` or
+`rls_buf` owns its IDs and must supply all necessary handoffs. A group in
+which every kernel owns its IDs runs without automatic insertion. When a
+sibling needs automatic Buffer-ID insertion, PTOAS must skip the functions
+with manual tokens. PTOAS 0.79 skips a function containing a static token,
+but can insert static ID 0 inside a pair of dynamic manual tokens. PyPTO
+diagnoses that combination on an affected backend. A runtime ID of 0 would
+otherwise acquire the same token twice. [Manual token contract](../../api/system.md#a5-manual-buffer-tokens)
 
 ### Generation Order
 

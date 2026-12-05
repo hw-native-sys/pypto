@@ -294,7 +294,7 @@ class ScopeOutliner : public IRMutator {
                                                         const Span& span);
 
   /// Rebind @p body onto @p carry_iter_args and append each rename's last value
-  /// to its trailing yield (adding one when the loop carried nothing before).
+  /// to the loop body's yield operands.
   ///
   /// The seed is defined *outside* the loop, so every reference to it inside the
   /// body means "this buffer" — which is exactly what the carry now names.

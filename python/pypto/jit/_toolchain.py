@@ -25,9 +25,9 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -799,15 +799,91 @@ def _cann_install_version(cann_root: Path) -> str:
         return ""
     if len(found) != 1:
         return ""
-    fields: dict[str, str] = {}
     try:
-        for line in found.pop().read_text().splitlines():
-            key, separator, value = line.partition("=")
-            if separator:
-                fields[key.strip()] = value.strip()
-    except OSError:
+        # A same-size replacement can share a timestamp on coarse filesystems.
+        return _parse_cann_version(found.pop().read_text())
+    except (OSError, UnicodeError):
         return ""
+
+
+@lru_cache(maxsize=32)
+def _parse_cann_version(install_info: str) -> str:
+    fields: dict[str, str] = {}
+    for line in install_info.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields[key.strip()] = value.strip()
     return fields.get("innerversion") or fields.get("version") or ""
+
+
+@dataclass(frozen=True)
+class SdkRoot:
+    """Canonical SDK installation and the build or revision that identifies its headers."""
+
+    root: Path
+    version: str
+
+
+def _resolve_cann_root(candidate: Path) -> SdkRoot | None:
+    try:
+        candidate = candidate.resolve(strict=True)
+        version = _cann_install_version(candidate)
+        if not version and (candidate / _CANN_INSTALL_INFO).is_file():
+            candidate = candidate.parent
+            version = _cann_install_version(candidate)
+        return SdkRoot(candidate, version) if version else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def _cann_root_from_compiler(cxx_path: str) -> SdkRoot | None:
+    try:
+        ccec = Path(cxx_path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if tuple(p.name for p in ccec.parents[:3]) == ("bin", "bisheng_compiler", "tools"):
+        return _resolve_cann_root(ccec.parents[3])
+    return None
+
+
+def identified_sdk_roots(
+    compiler: Any = None, *, allow_resolve_pto_isa: bool = False, allow_path_lookup: bool = False
+) -> dict[str, SdkRoot]:
+    """Identify extern SDK inputs. Only explicit PTO-ISA resolution may fetch a checkout."""
+    from pypto.runtime import pto_isa  # noqa: PLC0415
+
+    roots: dict[str, SdkRoot] = {}
+    cxx = getattr(getattr(getattr(compiler, "sdk", None), "ccec", None), "cxx_path", None)
+    cann = _cann_root_from_compiler(cxx) if cxx else None
+    if cann is None:
+        if home := os.environ.get("ASCEND_HOME_PATH"):
+            cann = _resolve_cann_root(Path(home))
+        elif allow_path_lookup and (cxx := shutil.which("ccec")):
+            cann = _cann_root_from_compiler(cxx)
+    if cann:
+        roots["cann"] = cann
+
+    isa = None
+    if allow_resolve_pto_isa:
+        isa = pto_isa.ensure_pto_isa_root()
+    elif pto_isa._resolve_pinned_pto_isa_root.cache_info().currsize:
+        isa = pto_isa._resolve_pinned_pto_isa_root()
+    if isa is not None:
+        revision = importlib.import_module("simpler_setup.pto_isa").read_pto_isa_pin()
+        roots["pto_isa"] = SdkRoot(Path(isa), revision)
+    return roots
+
+
+def classify_include_dir(path: Path, sdk_roots: Mapping[str, SdkRoot]) -> tuple[str, str, str] | None:
+    """Return the SDK tag, canonical relative include directory and build identity."""
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    for tag, sdk in sdk_roots.items():
+        if resolved.is_relative_to(sdk.root) and resolved.is_dir():
+            return tag, resolved.relative_to(sdk.root).as_posix(), sdk.version
+    return None
 
 
 def _outside(paths: set[Path], install_root: Path) -> set[Path]:

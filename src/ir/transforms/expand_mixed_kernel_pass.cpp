@@ -2599,8 +2599,11 @@ class ParameterTypeRemapper : public IRMutator {
 
 // Validate the complete body before partitioning: a SHARED loop/branch can be
 // copied as a whole, so checking only leaf statements while splitting misses
-// nested unpinned events. This fixed traversal remains linear in the body size.
-class NamedEventPlacementValidator : public IRVisitor {
+// nested unpinned events and tokens. This fixed traversal remains linear in the body size.
+class SyncPlacementValidator : public IRVisitor {
+ public:
+  explicit SyncPlacementValidator(const AivPlacement& placement) : placement_(placement) {}
+
  protected:
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block")) {
@@ -2608,8 +2611,16 @@ class NamedEventPlacementValidator : public IRVisitor {
           << call->op_->name_ << " in a mixed kernel requires core_type=KernelType.AIC or "
           << "KernelType.AIV; an unpinned named event cannot be duplicated";
     }
+    if (core_affinity::IsBufferToken(call)) {
+      CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
+          << call->op_->name_ << " on PIPE_MTE2 in a mixed kernel requires a single owning core. "
+          << "Use an explicitly typed AIC or AIV function, or place the AIV token inside pl.split_aiv.";
+    }
     IRVisitor::VisitExpr_(call);
   }
+
+ private:
+  const AivPlacement& placement_;
 };
 
 class OutlinedPipeBufferRewriter : public IRMutator {
@@ -2677,7 +2688,7 @@ struct ExpandedKernel {
 
 ExpandedKernel ExpandMixedFunction(const FunctionPtr& func, bool create_group, const AivPlacement& placement,
                                    bool had_regions, const ProgramPtr& program) {
-  NamedEventPlacementValidator().VisitStmt(func->body_);
+  SyncPlacementValidator(placement).VisitStmt(func->body_);
   // Custom pipelines may call this pass without LowerAutoVectorSplit. Do not
   // let retired mixed AUTO metadata reach the standalone AIV/AIC halving path.
   const auto split_mode = func->GetSplitMode();

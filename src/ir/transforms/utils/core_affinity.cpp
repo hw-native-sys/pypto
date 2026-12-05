@@ -21,6 +21,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -67,8 +68,8 @@ CVDirection ClassifyMoveDirection(const CallPtr& call) {
   INTERNAL_CHECK_SPAN(target_memory.has_value(), call->span_)
       << "Internal error: tile.move missing target_memory kwarg";
 
-  bool src_cube = IsCubeMemorySpace(src_memory.value());
-  bool tgt_cube = IsCubeMemorySpace(target_memory.value());
+  bool src_cube = core_affinity::IsCubeMemorySpace(src_memory.value());
+  bool tgt_cube = core_affinity::IsCubeMemorySpace(target_memory.value());
   if (src_cube && !tgt_cube) return CVDirection::CUBE_TO_VECTOR;
   if (!src_cube && tgt_cube) return CVDirection::VECTOR_TO_CUBE;
   return CVDirection::NONE;
@@ -95,6 +96,10 @@ bool IsPipeBarrier(const CallPtr& call) {
          IsOp(call, "system.bar_fix") || IsOp(call, "system.bar_all");
 }
 
+bool IsBufferToken(const CallPtr& call) {
+  return IsOp(call, "system.get_buf") || IsOp(call, "system.rls_buf");
+}
+
 bool HasStatedLane(const CallPtr& call) {
   if (!call || !call->op_) return false;
   auto op = std::dynamic_pointer_cast<const Op>(call->op_);
@@ -110,6 +115,8 @@ bool HasStatedLane(const CallPtr& call) {
   // default -- reporting it as stated would exempt every existing barrier from
   // the split_aiv placement override and the AivSplitValid verifier.
   if (IsPipeBarrier(call)) return call->HasKwarg("core_type");
+  // MTE2 exists on both cores. Every other accepted token pipe names its owner.
+  if (IsBufferToken(call)) return call->GetKwarg<int>("pipe") != static_cast<int>(PipeType::MTE2);
   return IsOp(call, "system.syncall") || IsOp(call, "system.sync_set") || IsOp(call, "system.sync_wait") ||
          IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag") ||
          IsOp(call, "system.set_intra_block") || IsOp(call, "system.wait_intra_block");
@@ -130,7 +137,13 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   // 1. Explicit override — cross-core ops, SPMD shared ops, tile.create/alloc.
   if (auto fixed = entry.GetCoreAffinity()) return *fixed;
 
-  // 2. tile.move is the one dynamically-classified op: MIXED when the move
+  if (IsBufferToken(call)) {
+    const auto pipe = static_cast<PipeType>(call->GetKwarg<int>("pipe"));
+    if (pipe == PipeType::MTE2) return CoreAffinity::SHARED;
+    return (pipe == PipeType::V || pipe == PipeType::MTE3) ? CoreAffinity::VECTOR : CoreAffinity::CUBE;
+  }
+
+  // 2. tile.move is MIXED when the move
   // crosses the C/V divide (the stmt logically runs on both sides — a tpush
   // on the producer plus a tpop on the consumer), otherwise inherits from
   // the src memory. The per-stmt "is this a boundary" decision lives in
@@ -139,7 +152,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   if (IsOp(op, "tile.move")) {
     if (ClassifyMoveDirection(call) != CVDirection::NONE) return CoreAffinity::MIXED;
     auto ms = GetFirstTileArgMemory(call);
-    return (ms && IsCubeMemorySpace(*ms)) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+    return (ms && core_affinity::IsCubeMemorySpace(*ms)) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   }
 
   // 2a. system.syncall is dynamically classified by its `core_type` (for both
@@ -216,7 +229,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   if (spec && spec->deduce_output_memory) {
     auto out = spec->deduce_output_memory(call->kwargs_);
     if (out.has_value()) {
-      return IsCubeMemorySpace(*out) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+      return core_affinity::IsCubeMemorySpace(*out) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
     }
     // nullopt means "inherit from first tile input" (set_output_memory_inherit_input)
     // — fall through to the first-tile-input branch below.
@@ -227,7 +240,7 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   // (tile.store, tile.mscatter).
   auto in_ms = GetFirstTileArgMemory(call);
   if (in_ms.has_value()) {
-    return IsCubeMemorySpace(*in_ms) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
+    return core_affinity::IsCubeMemorySpace(*in_ms) ? CoreAffinity::CUBE : CoreAffinity::VECTOR;
   }
 
   return CoreAffinity::SHARED;

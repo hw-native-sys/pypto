@@ -334,14 +334,11 @@ INDEX scalar，但其实际值必须在 0 到 7 之间。一个 flag 只供一�
 显式 flag 必须放在 `pl.pipeline` 循环之外。当前流水线调度无法保持它们的源码顺序，
 因此 PyPTO 会拒绝循环中的任一 flag。需要在循环内手工同步时，请使用 `pl.range`。
 
-在 A5 上，AIC 的矩阵流水和 FIX 流水还可以用
-`pl.system.get_buf(buf_id, pipe=...)` 和
-`pl.system.rls_buf(buf_id, pipe=...)` 获取和释放显式硬件缓冲区 token。
-这两个操作下沉为 mode-0 buffer lock；`pipe` 为 `pl.PipeType.M` 或
-`pl.PipeType.FIX`，ID 为 [0, 31] 内的常量或运行时 INDEX scalar。
-例如，矩阵流水生产循环复用的 L0C 累加器、FIX 流水消费该累加器时，可以使用同一 token。
-作者负责 token 分配、获取/释放配对以及其他流水线依赖。手工同步循环请用
-`pl.range`，而非 `pl.pipeline`。
+在 A5 上，`pl.system.get_buf` 与 `pl.system.rls_buf` 能为单个 AIC 或 AIV
+核内跨流水的槽位复用建立执行顺序。例如，在 M 上写入 L0C、在 FIX 上读出该槽位时，
+可在两条流水上分别使用一对获取与释放操作，两对操作使用同一槽位 ID。
+循环中需要手动令牌时，使用 `pl.range`。支持的流水和 ID 生命周期规则见
+[手动缓冲区令牌](../../api/system.md#a5-manual-buffer-tokens)。
 
 显式指定 L1→L0 写入位置时，A5 的
 `pl.tile.extract_into(dst, src, row, col)` 将标准 TEXTRACT 直接写入现有的

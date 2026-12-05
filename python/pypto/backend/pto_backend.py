@@ -54,6 +54,7 @@ from pypto._function_attrs import (
 )
 from pypto._target import runtime_implementation_name
 from pypto.backend._host_tensor_args import host_tensor_indices as _host_tensor_indices
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_config import PTOAS_TIMEOUT_ENV as _PTOAS_TIMEOUT_ENV
 from pypto.backend._ptoas_config import get_ptoas_timeout as _get_ptoas_timeout
@@ -244,10 +245,9 @@ def _run_ptoas(
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
-    if ptoas_flags:
-        cmd.extend(ptoas_flags)
-
     try:
+        if ptoas_flags:
+            cmd.extend(resolve_buffer_id_flags(ptoas_bin, pto_path, ptoas_flags))
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -441,11 +441,16 @@ _URMA_TRANSFER_INCLUDE = """\
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 extern "C" {
-static __aicore__ void pypto_urma_make_session(
-    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, simpler::urma::UrmaSession* session) {
-  AsyncCtx async = get_async_ctx(raw_args);
+static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) {
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
-  if (!simpler::urma::build_urma_session(async, comm_workspace<CommWorkspaceKind::URMA>(*comm), *session)) {
+  auto& workspace = comm_workspace<CommWorkspaceKind::URMA>(*comm);
+  if (!simpler::urma::valid_domain_workspace(workspace)) return nullptr;
+  return reinterpret_cast<__gm__ int8_t*>(workspace.addr);
+}
+
+static __aicore__ void pypto_urma_check_status(__gm__ int64_t* raw_args, bool ok) {
+  if (!ok) {
+    AsyncCtx async = get_async_ctx(raw_args);
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(async);
   }
@@ -466,23 +471,26 @@ static_assert(sizeof(PyptoScatterDescriptors) == 64);
 
 template <typename T>
 static __aicore__ void pypto_urma_scatter_get(
-    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, simpler::urma::UrmaSession* session,
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
     __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
-  if (!session->valid) return;  // The builder already published the error.
+  if (!session.valid) return;  // The builder already published the error.
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
-  if (peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
+  const auto width = session.cfg.urma.qpCount;
+  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
+  if (width == 0 || session.qpIdxBase / width >= slots ||
+      peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(async);
     return;
   }
-  auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[async.urma_sender_id];
+  auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[session.qpIdxBase / width];
   desc.destination.addr = reinterpret_cast<__gm__ uint8_t*>(dst);
   desc.destination.length = static_cast<uint32_t>(nbytes);
-  desc.source.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session->domain_workspace, peer, offset);
+  desc.source.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
   desc.source.segCount = 1;
   desc.source.peer = static_cast<uint32_t>(peer);
 #if !defined(__CPU_SIM)
@@ -490,7 +498,7 @@ static __aicore__ void pypto_urma_scatter_get(
   dsb(DSB_DDR);
 #endif
   // Simpler publishes submission and registration failures to this task.
-  send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), *session);
+  send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), session);
 }
 #endif
 """
@@ -1048,7 +1056,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         if name == _URMA_SCATTER_OP:
             scatter_wrappers.append(
                 f'extern "C" {{ static __aicore__ void pypto_urma_scatter_get_{suffix}(\n'
-                "    __gm__ int64_t* args, __gm__ int64_t* comm, simpler::urma::UrmaSession* session,\n"
+                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
                 "  pypto_urma_scatter_get(args, comm, session, scratch, dst, src, bytes, peer);\n} }"
@@ -1075,7 +1083,9 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
     if scatter_wrappers:
-        parts.extend([_URMA_SCATTER_ADAPTER, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
+        scratch_bytes = _backend_core.get_handler().get_urma_scatter_scratch_bytes()
+        adapter = _URMA_SCATTER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", str(scratch_bytes))
+        parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
     return "\n".join(parts)
 
 

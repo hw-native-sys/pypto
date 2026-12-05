@@ -16,6 +16,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -33,13 +34,16 @@ from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompi
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit._persistent import JITArtifactStore
+from pypto.jit._toolchain import identified_sdk_roots
 from pypto.jit.artifact_cache import ArtifactStore, BuildDisposition, LookupStatus
-from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
+from pypto.runtime import ExecutionMode, RunConfig, _prebuilt, pto_isa
 from pypto.runtime._artifact_runtime import ArtifactRuntime, bind_artifact, restore_artifact
 from pypto.runtime._artifact_sources import (
     UnsupportedArtifactInput,
+    _package_external,
     package_generated_sources,
     read_kernel_config,
+    resolve_sdk_include_dir,
     validate_generated_sources,
 )
 from pypto.runtime.distributed_runner import (
@@ -93,7 +97,7 @@ def _chip(root: Path) -> None:
     )
 
 
-def _generated(root: Path, kind: BuildKind) -> None:
+def _generated(root: Path, kind: BuildKind, platform: str = "a2a3sim") -> None:
     meta: dict[str, Any] = dict(
         schema=_COMPILED_META_SCHEMA,
         supported_execution_modes=["program"],
@@ -101,7 +105,7 @@ def _generated(root: Path, kind: BuildKind) -> None:
         lowered_params=[],
         return_aliases=[],
         num_return_types=0,
-        platform="a2a3sim",
+        platform=platform,
         backend_type="Ascend910",
     )
     if kind is BuildKind.SINGLE_CHIP:
@@ -438,6 +442,352 @@ def test_extern_packaging_preserves_nested_includes_after_relocation(tmp_path, f
     assert (source.parent / "../include/local.hpp").is_file()
     assert (Path(config.KERNELS[0]["extra_include_dirs"][0]) / "other.hpp").is_file()
     _prebuilt.prepare_prebuilt(relocated, "a2a3sim", BuildKind.SINGLE_CHIP)
+
+
+@pytest.fixture
+def cann_root(tmp_path, monkeypatch):
+    root = tmp_path / "toolkits/cann-9.3.0"
+    arch = root / "aarch64-linux"
+    _write(arch / "ascend_toolkit_install.info", "innerversion=build1\n")
+    _write(arch / "asc/sdk.h", '#ifdef SOME_STUB\n#include "stub_def.h"\n#endif\n')
+    (root / "asc").symlink_to("aarch64-linux/asc")
+    (root.parent / "latest").symlink_to(root)
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(root))
+    return root
+
+
+def _configure_extern(directory, source, includes):
+    with (directory / "kernel_config.py").open("a") as stream:
+        stream.write(
+            f"\nKERNELS[0].update(external=True, source={str(source)!r}, "
+            f"extra_include_dirs={list(map(str, includes))!r})\n"
+        )
+
+
+@pytest.mark.parametrize("home", ["root", "arch", "alias"])
+def test_sdk_includes_survive_relocation_in_compiler_order(
+    tmp_path, fake_runtime, cann_root, monkeypatch, home
+):
+    homes = {"root": cann_root, "arch": cann_root / "aarch64-linux", "alias": cann_root.parent / "latest"}
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(homes[home]))
+    workspace = tmp_path / "workspace"
+    _write(workspace / "src/kernel.cpp", '#include <first.h>\n#include "sdk.h"\n#include <sdk.h>\n')
+    _write(workspace / "first/first.h", '#include "last.h"')
+    _write(workspace / "last/last.h", "// local header")
+    alias = tmp_path / "user-home"
+    alias.symlink_to(workspace)
+    root = tmp_path / "generated"
+    _chip(root)
+    includes = [alias / "first", cann_root / "asc", alias / "last"]
+    _configure_extern(root, alias / "src/kernel.cpp", includes)
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    assert {p.name for p in (root / "extern").rglob("*") if p.is_file()} == {
+        "kernel.cpp",
+        "first.h",
+        "last.h",
+    }
+    ref = {"sdk": "cann", "relpath": "aarch64-linux/asc"}
+    assert json.loads((root / "kernel_config.json").read_bytes())["kernels"][0]["extra_include_dirs"] == [
+        "extern/0/first",
+        ref,
+        "extern/0/last",
+    ]
+    relocated = root.rename(tmp_path / "relocated")
+    shutil.rmtree(workspace)
+    validate_generated_sources(relocated, BuildKind.SINGLE_CHIP)
+    roots = identified_sdk_roots()
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path / "unavailable"))
+    validate_generated_sources(relocated, BuildKind.SINGLE_CHIP, sdk_roots=roots)
+    config = read_kernel_config(relocated / "kernel_config.py", sdk_roots=roots)
+    assert config.KERNELS[0]["extra_include_dirs"] == [
+        str(relocated / "extern/0/first"),
+        str(cann_root / ref["relpath"]),
+        str(relocated / "extern/0/last"),
+    ]
+
+
+@pytest.mark.parametrize("include", ["#include <sdk.h>", '#include "sdk.h"'], ids=["angle", "quoted"])
+def test_sdk_header_shadows_later_local_header(tmp_path, cann_root, include):
+    source = tmp_path / "kernel.cpp"
+    local_shadow = tmp_path / "local_shadow"
+    artifact = tmp_path / "artifact"
+    _write(source, include)
+    # Traversing the shadowed local header would fail on its quoted include.
+    _write(local_shadow / "sdk.h", '#include "missing.h"')
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc"), str(local_shadow)]}
+
+    _package_external(artifact, kernel, 0)
+
+    assert not list(artifact.rglob("sdk.h"))
+
+
+def test_local_header_shadows_later_sdk_header(tmp_path, cann_root):
+    source = tmp_path / "kernel.cpp"
+    local_first = tmp_path / "local_first"
+    artifact = tmp_path / "artifact"
+    _write(source, "#include <sdk.h>")
+    _write(local_first / "sdk.h", "// local header")
+    kernel = {"source": str(source), "extra_include_dirs": [str(local_first), str(cann_root / "asc")]}
+
+    _package_external(artifact, kernel, 0)
+
+    assert (artifact / "extern/0/local_first/sdk.h").read_text() == "// local header"
+
+
+def test_escaping_sdk_header_prevents_local_fallback(tmp_path, cann_root):
+    source = tmp_path / "kernel.cpp"
+    local_fallback = tmp_path / "local_fallback"
+    outside_header = tmp_path / "outside.h"
+    _write(source, "#include <sdk.h>")
+    _write(local_fallback / "sdk.h", "// local header")
+    _write(outside_header, "// outside the SDK")
+    sdk_header = cann_root / "asc/sdk.h"
+    sdk_header.unlink()
+    sdk_header.symlink_to(outside_header)
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc"), str(local_fallback)]}
+
+    with pytest.raises(UnsupportedArtifactInput, match="Extern include escapes the SDK directory"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+
+
+@pytest.mark.parametrize(
+    "damage", ["outside", "missing_json", "wrong_position", "traversal", "version", "missing_sdk_versions"]
+)
+def test_sdk_validation_requires_matching_reference(tmp_path, fake_runtime, cann_root, damage):
+    root = tmp_path / "artifact"
+    _chip(root)
+    _configure_extern(root, root / "kernels/kernel.cpp", [tmp_path, cann_root / "asc"])
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    metadata = root / "kernel_config.json"
+    record = json.loads(metadata.read_bytes())
+    if damage == "missing_json":
+        metadata.unlink()
+    elif damage == "outside":
+        with (root / "kernel_config.py").open("a") as stream:
+            stream.write(f"\nKERNELS[0]['extra_include_dirs'][1] = {str(cann_root.parent)!r}\n")
+    elif damage == "wrong_position":
+        record["kernels"][0]["extra_include_dirs"].reverse()
+        metadata.write_text(json.dumps(record))
+    elif damage == "traversal":
+        record["kernels"][0]["extra_include_dirs"][1]["relpath"] = "aarch64-linux/../asc"
+        metadata.write_text(json.dumps(record))
+    elif damage == "missing_sdk_versions":
+        del record["sdk_versions"]
+        metadata.write_text(json.dumps(record))
+    else:
+        (cann_root / "aarch64-linux/ascend_toolkit_install.info").write_text("innerversion=build2\n")
+    with pytest.raises(
+        ValueError,
+        match="outside the artifact|Invalid SDK include reference|SDK version changed|sdk_versions",
+    ):
+        validate_generated_sources(root, BuildKind.SINGLE_CHIP)
+
+
+@pytest.mark.parametrize(
+    ("with_sdk_ref", "versions", "error"),
+    [
+        (True, {}, "sdk_versions.*missing.*cann"),
+        (True, {"pto_isa": "revision"}, "sdk_versions.*missing.*cann"),
+        (True, None, "sdk_versions.*strings"),
+        (True, [], "sdk_versions.*strings"),
+        (True, {"cann": 1}, "sdk_versions.*strings"),
+        (False, [], "sdk_versions.*strings"),
+    ],
+)
+def test_sdk_validation_rejects_invalid_versions(
+    tmp_path, fake_runtime, cann_root, with_sdk_ref, versions, error
+):
+    _chip(tmp_path)
+    if with_sdk_ref:
+        _configure_extern(tmp_path, tmp_path / "kernels/kernel.cpp", [cann_root / "asc"])
+    package_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+    metadata = tmp_path / "kernel_config.json"
+    record = json.loads(metadata.read_bytes())
+    record["sdk_versions"] = versions
+    metadata.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match=error):
+        validate_generated_sources(tmp_path, BuildKind.SINGLE_CHIP)
+
+
+@pytest.mark.parametrize("inside_sdk", [True, False], ids=["sibling-directory", "outside-sdk"])
+def test_sdk_header_symlink_is_bounded_by_installation_root(tmp_path, cann_root, inside_sdk):
+    include = cann_root / "asc/include/tiling/reglu"
+    include.mkdir(parents=True)
+    target = "../../adv_api/activation/reglu_tiling.h" if inside_sdk else str(tmp_path / "outside.h")
+    _write(include / target, '#include "stub_def.h"')
+    (include / "reglu_tiling.h").symlink_to(target)
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(source, '#include "reglu_tiling.h"')
+    kernel = {"source": str(source), "extra_include_dirs": [str(include)]}
+    artifact = tmp_path / "artifact"
+    if inside_sdk:
+        _package_external(artifact, kernel, 0)
+        assert [p.name for p in artifact.rglob("*") if p.is_file()] == ["kernel.cpp"]
+    else:
+        with pytest.raises(UnsupportedArtifactInput, match="escapes the SDK"):
+            _package_external(artifact, kernel, 0)
+
+
+def test_sdk_packaging_fails_closed_on_missing_or_escaping_headers(tmp_path, cann_root):
+    source = tmp_path / "workspace/src/kernel.cpp"
+    kernel = {"source": str(source), "extra_include_dirs": [str(cann_root / "asc")]}
+    _write(source, '#include "missing_local.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Unresolved local extern include"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    _write(tmp_path / "outside.h", "// outside SDK")
+    source.write_text('#include "../../../../outside.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="escapes the SDK directory"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    (source.parent / "link.h").symlink_to(tmp_path / "outside.h")
+    source.write_text('#include "link.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Symbolic links"):
+        _package_external(tmp_path / "artifact", kernel, 0)
+    source.write_text('#include "sdk.h"')
+    with pytest.raises(UnsupportedArtifactInput, match="Symbolic links"):
+        _package_external(tmp_path / "artifact", kernel, 0, sdk_roots={})
+    _package_external(tmp_path / "artifact", kernel, 0)
+    assert kernel["extra_include_dirs"] == [{"sdk": "cann", "relpath": "aarch64-linux/asc"}]
+
+
+@pytest.mark.parametrize(
+    "relpath", ["/tmp", "a/../b", "", "a//b", "a/.", "./a", "a/", "a\\b", "a\x00b", None]
+)
+def test_sdk_include_relpath_must_be_canonical(cann_root, relpath):
+    with pytest.raises(ValueError, match="Invalid SDK include reference"):
+        resolve_sdk_include_dir("cann", relpath)
+
+
+def test_sdk_directory_must_exist_inside_identified_root(cann_root):
+    (cann_root / "escape").symlink_to(cann_root.parent)
+    for name in ("escape", "missing", "aarch64-linux/asc/sdk.h"):
+        with pytest.raises(ValueError, match="SDK include directory"):
+            resolve_sdk_include_dir("cann", name)
+    with pytest.raises(ValueError, match="Invalid SDK include reference"):
+        resolve_sdk_include_dir("unknown", ".")
+    assert resolve_sdk_include_dir("cann", ".") == str(cann_root)
+
+
+def test_sdk_discovery_prefers_selected_compiler_and_bounds_path_lookup(cann_root, monkeypatch):
+    ccec = cann_root / "tools/bisheng_compiler/bin/ccec"
+    _write(ccec, "")
+    compiler = SimpleNamespace(sdk=SimpleNamespace(ccec=SimpleNamespace(cxx_path=str(ccec))))
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(cann_root / "missing"))
+    assert identified_sdk_roots(compiler)["cann"].root == cann_root
+    monkeypatch.delenv("ASCEND_HOME_PATH")
+    which = Mock(return_value=str(ccec))
+    monkeypatch.setattr(shutil, "which", which)
+    assert "cann" not in identified_sdk_roots()
+    which.assert_not_called()
+    assert resolve_sdk_include_dir("cann", ".") == str(cann_root)
+    which.assert_called_once_with("ccec")
+
+
+def test_pinned_isa_discovery_only_resolves_an_explicit_artifact_ref(tmp_path, monkeypatch, fake_runtime):
+    root = tmp_path / "isa"
+    _write(root / "include/pto.h", '#include "unavailable.h"')
+    calls = Mock(return_value=str(root))
+    cached = lru_cache(maxsize=1)(calls)
+    monkeypatch.setattr(pto_isa, "_resolve_pinned_pto_isa_root", cached)
+    ensure = Mock(side_effect=cached)
+    monkeypatch.setattr(pto_isa, "ensure_pto_isa_root", ensure)
+    module = SimpleNamespace(read_pto_isa_pin=lambda: "abcd" * 10)
+    monkeypatch.setitem(sys.modules, "simpler_setup.pto_isa", module)
+    assert "pto_isa" not in identified_sdk_roots()
+    calls.assert_not_called()
+    assert resolve_sdk_include_dir("pto_isa", "include") == str(root / "include")
+    ensure.assert_called_once_with()
+    ensure.reset_mock()
+    source = tmp_path / "src/kernel.cpp"
+    _write(source, '#include "pto.h"')
+    artifact = tmp_path / "generated"
+    _chip(artifact)
+    _configure_extern(artifact, source, [root / "include"])
+    package_generated_sources(artifact, BuildKind.SINGLE_CHIP)
+    ensure.assert_not_called()
+    record = json.loads((artifact / "kernel_config.json").read_bytes())
+    assert record["kernels"][0]["extra_include_dirs"] == [{"sdk": "pto_isa", "relpath": "include"}]
+    assert record["sdk_versions"] == {"pto_isa": "abcd" * 10}
+    validate_generated_sources(artifact, BuildKind.SINGLE_CHIP)
+    calls.assert_called_once_with()
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
+def test_sdk_aliases_share_ready_hits_and_version_changes_rebuild(
+    tmp_path, fake_runtime, cann_root, monkeypatch, platform
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setattr("pypto.jit._persistent.capture_toolchain", lambda *args: _key().environment)
+    builds = []
+    source = tmp_path / "kernel.cpp"
+    source.write_text('#include "sdk.h"\n#include <local.h>')
+    local = tmp_path / "include"
+    _write(local / "local.h", "// app header")
+    sdk_header = cann_root / "aarch64-linux/asc/sdk.h"
+    original_open = Path.open
+
+    def checked_open(path, *args, **kwargs):
+        assert path != sdk_header, "cache lookup or packaging read an SDK header"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    monkeypatch.setattr(
+        pto_isa, "ensure_pto_isa_root", Mock(side_effect=AssertionError("unexpected checkout"))
+    )
+
+    def make_entry(include):
+        @pl.jit.extern(source=source, include_dirs=[local, include])
+        def extern(): ...
+
+        @pl.jit
+        def kernel():
+            extern()
+
+        def compile_(*args, **kwargs):
+            directory = Path(kwargs["output_dir"])
+            _generated(directory, BuildKind.SINGLE_CHIP, platform)
+            builds.append(directory)
+            _configure_extern(directory, source, [local, include])
+            return CompiledProgram.from_dir(directory)
+
+        monkeypatch.setattr(kernel, "_compile", compile_)
+        return kernel
+
+    alias = make_entry(cann_root / "asc")
+    real = make_entry(sdk_header.parent)
+    initial_digest = alias._persistent_source_digest()
+    assert real._persistent_source_digest() == initial_digest
+    config = RunConfig(
+        backend_type=BackendType.Ascend910,
+        execution_mode=ExecutionMode.SIM if platform == "a2a3sim" else ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+    )
+    with passes.PassContext([]):
+        alias.warmup(config=config)
+        before = cache_stats()
+        assert real.warmup(config=config).program is None
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        assert len(builds) == 1
+        (cann_root / "aarch64-linux/ascend_toolkit_install.info").write_text("innerversion=build2\n")
+        assert real._persistent_source_digest() != initial_digest
+        real.compile(config=config)
+        assert len(builds) == 2
+        (local / "local.h").write_text("// updated app header")
+        real.compile(config=config)
+        assert len(builds) == 3
+
+
+def test_ordinary_jit_never_discovers_extern_sdks(tmp_path, automatic_jit_case, monkeypatch):
+    kernel, _ = automatic_jit_case
+    unexpected = Mock(side_effect=AssertionError("unexpected SDK discovery"))
+    monkeypatch.setattr("pypto.jit.decorator.identified_sdk_roots", unexpected)
+    monkeypatch.setattr("pypto.runtime._artifact_sources.identified_sdk_roots", unexpected)
+    config = RunConfig(cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"))
+    with passes.PassContext([]):
+        kernel.warmup(config=config)
+        kernel._artifact_objects.clear()
+        kernel.warmup(config=config)
+    unexpected.assert_not_called()
 
 
 @pytest.mark.parametrize("include", ["#include HEADER", '#include "/outside.h"', '#include "missing.h"'])

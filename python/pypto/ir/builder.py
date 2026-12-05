@@ -1719,9 +1719,8 @@ class IfStmtBuilder(_ReturnVarsAccessor[ir.IfStmt]):
     def return_var(self, name: str, type: ir.Type, span: ir.Span | None = None) -> None:
         """Add return variable for SSA phi node.
 
-        Note: Type must be provided explicitly. Type inference is not supported for
-        if statement return_vars because they are declared before yield statements
-        are executed. Type inference could be implemented in C++ EndIf logic.
+        Note: Provide the type explicitly. The builder declares if statement
+        return variables before it finalizes the branch ControlFlowBody yield operands.
 
         Args:
             name: Return variable name
