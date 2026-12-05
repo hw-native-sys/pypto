@@ -96,6 +96,8 @@ struct AscendL0CostModel {
   /// FP32 Acc -> NZ GM store throughput in L0C bytes/cycle. Targets without a
   /// route-specific estimate use bw_drain for every supported destination.
   std::optional<double> bw_drain_nz = std::nullopt;
+  /// Cycles per row per extra burst pass for a direct NZ store with known window geometry.
+  std::optional<double> drain_penalty_cycles_nz = std::nullopt;
   bool price_direct_store_edges =
       false;  ///< Use the emitted window sizes for direct FP32 accumulator stores.
 };

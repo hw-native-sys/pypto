@@ -1836,6 +1836,38 @@ def test_direct_store_uses_layout_specific_drain_bandwidth(layout, tile_n):
     assert "pto.tstore" in text
 
 
+@pytest.mark.parametrize(
+    ("rows", "cols", "reduction", "dtype", "tile_k"),
+    [
+        (48, 80, 96, pl.BF16, 96),
+        (48, 80, 96, pl.FP16, 96),
+        (48, 80, 96, pl.FP32, 96),
+        (64, 160, 128, pl.FP16, 64),
+    ],
+)
+def test_direct_nz_store_keeps_measured_irregular_width(rows, cols, reduction, dtype, tile_k):
+    # The general drain penalty split these windows into 64+16 or 128+32 columns.
+    @pl.program
+    class Matmul:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            a: pl.Tensor[[rows, reduction], dtype, pl.NZ],
+            b: pl.Tensor[[reduction, cols], dtype, pl.NZ],
+            c: pl.Out[pl.Tensor[[rows, cols], pl.FP32, pl.NZ]],
+        ):
+            lhs = pl.load(a, [0, 0], [rows, reduction], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [reduction, cols], target_memory=pl.Mem.Mat)
+            return pl.store(pl.matmul(lhs, rhs, out_dtype=pl.FP32), [0, 0], c)
+
+    text = _emit_pto(Matmul)
+    stores = [line for line in text.splitlines() if "pto.tstore " in line]
+    assert len(stores) == 1
+    assert f"loc=acc, dtype=f32, rows={rows}, cols={cols}," in stores[0]
+    matmul = next(line for line in text.splitlines() if "pto.tmatmul " in line)
+    assert f"rows={rows}, cols={tile_k}," in matmul
+    assert ("pto.tmatmul.acc " in text) == (tile_k < reduction)
+
+
 @pytest.mark.parametrize("layout", [pl.ND, pl.NZ], ids=["nd", "nz"])
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("dtype", [pl.BF16, pl.FP16, pl.FP32], ids=["bf16", "fp16", "fp32"])

@@ -95,6 +95,7 @@ const AscendL0Spec& GetAscend910L0Spec() {
           /*mad_k_fractal_bytes=*/32,
           /*mad_fp32_passes=*/2,
           /*bw_drain_nz=*/AscendL0CostModel::kInitialNzDrainBytesPerCycle,
+          /*drain_penalty_cycles_nz=*/0.65,
           /*price_direct_store_edges=*/true,
       },
   };
