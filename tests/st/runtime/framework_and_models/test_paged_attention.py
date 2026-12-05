@@ -330,8 +330,8 @@ class OnlineUpdateTestCase(PTOTestCase):
     """Unified test case for online_update kernel.
 
     is_first and is_last are typed pl.Scalar[pl.BOOL] in the InCore function
-    signature, but read from the config tensor as pl.Scalar[pl.INT64] in the
-    Orchestration function.  The kernel handles all four flag combinations:
+    signature. The Orchestration function converts the INT64 config entries
+    into BOOL values before the call.  The kernel handles all four flag combinations:
 
       - is_first=1, is_last=1: copy mij->mi, lij->li, oi_new->oi; dst=oi_new/lij
       - is_first=1, is_last=0: copy mij->mi, lij->li, oi_new->oi; dst unchanged
@@ -406,8 +406,8 @@ class OnlineUpdateTestCase(PTOTestCase):
                 pl.Tensor[[16, 128], pl.FP32],
             ]:
                 # Read is_first and is_last from config tensor
-                is_first: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
-                is_last: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
+                is_first: pl.Scalar[pl.BOOL] = pl.tensor.read(config, [0]) != 0
+                is_last: pl.Scalar[pl.BOOL] = pl.tensor.read(config, [1]) != 0
                 mi, li, oi, dst = kernel_online_update(mij, lij, oi_new, mi, li, oi, dst, is_first, is_last)
                 return mi, li, oi, dst
 

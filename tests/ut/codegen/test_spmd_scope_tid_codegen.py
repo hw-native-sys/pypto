@@ -22,6 +22,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto import backend, codegen, passes
 from pypto.backend import BackendType
+from pypto.ir import compile as compile_program
 from pypto.pypto_core import ir
 
 
@@ -732,3 +733,36 @@ class TestSpmdScopeTaskIdCodegen:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(("scope", "capture"), [("spmd", False), ("spmd", True), ("cluster_spmd", False)])
+def test_dispatch_scope_hoists_scalar_argument_conversions(tmp_path, scope, capture):
+    """A dispatch wrapper must receive scalar conversions as caller inputs."""
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910)
+    call = "out = self.kernel(src, out, count)"
+    binding = " as done" if capture else ""
+    launch = f"with pl.spmd(2){binding}:\n            " + call
+    if scope == "cluster_spmd":
+        launch = f"with pl.cluster(){binding}:\n            with pl.spmd(2):\n                " + call
+    program = pl.parse_program(f"""@pl.program
+class ScalarDispatch:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, src: pl.Tensor[[16, 128], pl.FP32],
+               out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INT32]):
+        tile = pl.load(src, [0, 0], [16, 128])
+        return pl.store(pl.add(tile, pl.cast(count, pl.FP32)), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, src: pl.Tensor[[16, 128], pl.FP32],
+             out: pl.Out[pl.Tensor[[16, 128], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+        {launch}
+        return out
+""")
+    try:
+        compile_program(program, output_dir=str(tmp_path), skip_ptoas=True)
+        cpp = next((tmp_path / "orchestration").glob("*.cpp")).read_text()
+        assert "static_cast<int32_t>(count)" in cpp
+        assert "rt_submit_aiv_task" in cpp
+    finally:
+        backend.reset_for_testing()

@@ -30,6 +30,10 @@ program_outlined = outline_pass(program)
 
 ## 算法
 
+提取作用域前，复用共享的标量外提分析，将调用方可计算的标量赋值（包括实参转换）
+移到派发作用域之前。嵌套派发作用域从内向外处理，使 Group/Spmd 包装函数通过标量
+形参接收结果，运行时可以直接转发。依赖设备执行的操作保留在原作用域内。
+
 1. **扫描 Cluster 作用域**：在 Opaque/Orchestration 函数中查找所有 `ClusterScopeStmt` 节点
 2. **提取 Cluster 作用域**：将每个 Cluster 作用域体提取为 `Function(func_type=Group)`
 3. **扫描 standalone Spmd 作用域**：在变换后的函数体中查找所有未嵌套在 Cluster 内部的 `SpmdScopeStmt` 节点

@@ -210,7 +210,7 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
         for r in pl.range(pld.world_size()):
-            spin = (pld.world_size() - 1 - r) * _SKEW_PER_CALL[0]
+            spin = pl.cast((pld.world_size() - 1 - r) * _SKEW_PER_CALL[0], pl.INT32)
             consume_orch(data, recv, spin, scratch[0, r], outputs[0, r], recv_outputs[0, r], device=r)
 
         # --- invocation 1: full MAX_RECV push ------------------------
@@ -227,7 +227,7 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
         for r in pl.range(pld.world_size()):
-            spin = (pld.world_size() - 1 - r) * _SKEW_PER_CALL[1]
+            spin = pl.cast((pld.world_size() - 1 - r) * _SKEW_PER_CALL[1], pl.INT32)
             consume_orch(data, recv, spin, scratch[1, r], outputs[1, r], recv_outputs[1, r], device=r)
 
         # --- invocation 2: mixed / over-capacity counts --------------
@@ -244,7 +244,7 @@ def _build_reuse_program(n_ranks: int, max_recv: int):
         recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
         data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
         for r in pl.range(pld.world_size()):
-            spin = (pld.world_size() - 1 - r) * _SKEW_PER_CALL[2]
+            spin = pl.cast((pld.world_size() - 1 - r) * _SKEW_PER_CALL[2], pl.INT32)
             consume_orch(data, recv, spin, scratch[2, r], outputs[2, r], recv_outputs[2, r], device=r)
 
         return outputs, recv_outputs

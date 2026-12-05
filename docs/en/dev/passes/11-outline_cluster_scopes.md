@@ -30,6 +30,12 @@ program_outlined = outline_pass(program)
 
 ## Algorithm
 
+Before outlining, caller-computable scalar assignments (including argument
+casts) move ahead of the dispatch scope using the shared scalar-hoist analysis.
+Nested dispatch scopes are processed inside-out. This leaves Group/Spmd wrappers
+with scalar parameters that the runtime can forward directly. Device-dependent
+operations stay in their original scopes.
+
 1. **Scan for Cluster Scopes**: Find all `ClusterScopeStmt` nodes in Opaque/Orchestration functions
 2. **Outline Cluster Scopes**: Extract each Cluster body into `Function(func_type=Group)`
 3. **Scan for Standalone Spmd Scopes**: On the transformed body, find `SpmdScopeStmt` nodes that are not nested inside a Cluster

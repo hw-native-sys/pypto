@@ -37,6 +37,10 @@ class InlineFunction:
     col_offset: int
     closure_vars: dict[str, Any]
 
+    def closure_for_call(self, caller_closure: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a macro's closure with caller bindings taking precedence."""
+        ...
+
 class DSLFunction(ir.Function, Generic[_R_co]):
     """Typing-only view of a decorated DSL function.
 

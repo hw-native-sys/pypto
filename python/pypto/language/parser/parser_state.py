@@ -99,6 +99,10 @@ class FunctionContext:
         # ``pl.dump_tag`` only makes sense in Orchestration functions.
         self.func_type: ir.FunctionType = ir.FunctionType.Opaque
 
+        # Return types declared on the current function. Return statements use
+        # the same scalar compatibility rule as annotated bindings and calls.
+        self.declared_return_types: list[ir.Type] = []
+
         # Dyn-dim symbols (``pl.dynamic()`` Vars) the current signature declares as a
         # bare extent of a tensor param, keyed by ``Var.unique_id`` (see
         # ``_fold_tensor_dim``). Per-function; reset in parse_function.

@@ -147,31 +147,42 @@ nbytes = 256 * pl.FP32.get_byte()          # 1024, not 256
 输入；暂不支持 E1M2 量化。Tensor `pl.matmul_mx` 支持打包的 E2M1 和 E1M2 数据。两种格式均不支持 Ascend910/A2A3 执行。
 布局、别名与内存规划器限制见 [FP4](../../dev/fp4.md)。
 
-### 标量绑定的类型注解
+### 声明的标量 dtype 会做转换
 
-标量算术会把操作数统一归一到 `pl.INDEX`，所以即使输入不是 `INDEX`，结果也是：
+带注解的标量赋值、函数实参和数值返回值使用同一套转换规则。类型相同时直接使用原值。
+一端是 `pl.INDEX`、另一端是固定宽度整数（`INT8`/`INT16`/`INT32`/`INT64`、
+`UINT8`/`UINT16`/`UINT32`/`UINT64`）时，双向都可以转换成声明类型。
+其他标量类型不匹配时，需要显式写 `pl.cast`。
 
-```python
-v = pl.cast(i, pl.INT32) + 1                        # pl.Scalar[pl.INDEX]
-```
-
-注解决定这个名字绑定时的 dtype，值会被转换过去与之匹配——赋值两侧始终一致：
-
-```python
-v: pl.Scalar[pl.INT32] = pl.cast(i, pl.INT32) + 1   # 绑定 INT32；cast 由解析器补上
-v: pl.Scalar[pl.INDEX] = pl.cast(i, pl.INT32) + 1   # 绑定 INDEX；无需转换
-```
-
-注解要写成你希望这个值被*存储*的 dtype：更窄的注解做的是转换，不是重解释。
-
-返回 INDEX 的调用也遵循相同规则，包括 `pl.tile.get_block_idx()`：
+标量整数算术产生 `INDEX` 表达式，类型注解可以把结果转换成需要的位宽。
 
 ```python
-v: pl.Scalar[pl.INT32] = pl.tile.get_block_idx()    # converts the INDEX result to INT32
+v = pl.cast(i, pl.INT32) + 1                     # pl.Scalar[pl.INDEX]
+v: pl.Scalar[pl.INT32] = pl.cast(i, pl.INT32) + 1 # inserts INDEX -> INT32
+v: pl.Scalar[pl.INDEX] = pl.const(3, pl.INT32)    # converts INT32 -> INDEX
 ```
 
-这种兼容性仅适用于整数/INDEX 类型对。对 INDEX 表达式使用 FP32 注解会被拒绝；
-浮点转换需要显式使用 `pl.cast`。
+形参声明决定函数体接收到的类型。例如，下面的辅助函数收到 `INDEX` 实参时，
+编译器会在调用前插入到 `INT32` 的转换。
+
+```python
+@pl.jit.inline
+def layer_index(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+    return value
+```
+
+标量 `Out` 实参直接写回调用方变量，因此要求实参与形参 dtype 一致。
+
+数值返回声明对返回表达式使用同一规则。例如，辅助函数声明 `-> pl.Scalar[pl.INT32]`，
+实际返回 `INDEX` 表达式时，会在返回路径上插入转换。整数窄化保留低位，
+因此把 `INDEX(256)` 转成 `UINT8` 会得到零。
+
+`@pl.program` 中函数可以按任意顺序定义。解析器先收集签名，再先解析被调用函数，
+为没有写返回注解的调用推导结果类型。递归调用的结果用作标量时，需要显式返回类型。
+
+不同固定宽度整数之间，例如 `INT32` 和 `INT64`，即使拓宽也需要显式转换。
+涉及浮点、`BOOL` 和任务句柄的类型不匹配也遵循这项要求。这些标量规则同样适用于
+元组中的标量元素。Tensor 和 Tile 的转换使用各自的显式操作。
 
 ### 容器类型
 
