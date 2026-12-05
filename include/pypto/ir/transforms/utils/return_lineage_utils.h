@@ -86,6 +86,15 @@ std::vector<std::optional<size_t>> ReturnedParamIndices(const FunctionPtr& func,
 std::vector<std::optional<size_t>> ReturnedTupleElementParamIndices(const FunctionPtr& func,
                                                                     const ProgramPtr& program);
 
+/// Read-only parameter provenance for values delivered to a caller.
+/// Expands the top-level elements of a single declared TupleType; otherwise
+/// preserves declared result positions, or the existing inferred map when no
+/// return types are declared. Unknown values retain a nullopt slot,
+/// which does not imply fresh storage. Uses strict return tracing: host helpers
+/// require normalized terminal returns; device branches require consensus.
+/// This map must not drive expression substitution, which could erase effects.
+std::vector<std::optional<size_t>> DeliveredParamIndices(const FunctionPtr& func, const ProgramPtr& program);
+
 /// One declared return position, retaining its value independently of storage lineage.
 struct ReturnedValueBinding {
   /// Callee-scoped source expression, or nullptr when its source is unknown.
