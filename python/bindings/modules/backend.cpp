@@ -27,12 +27,16 @@
 #include <vector>
 
 #include "../module.h"
-#include "pypto/backend/910/backend_910.h"
-#include "pypto/backend/950/backend_950.h"
+#include "pypto/backend/ascend/910/backend_910.h"
+#include "pypto/backend/ascend/950/backend_950.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/dtype.h"
@@ -40,8 +44,9 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/pipe.h"
+#include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/passes.h"  // IWYU pragma: keep (bound parameter type)
 #include "pypto/ir/type.h"
-#include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"  // IWYU pragma: keep (bound return type)
 
 namespace nb = nanobind;
@@ -52,7 +57,7 @@ namespace python {
 using pypto::backend::Backend;
 using pypto::backend::Backend910;
 using pypto::backend::Backend950;
-using pypto::backend::BackendHandler;
+using pypto::backend::BackendLoweringOptions;
 using pypto::backend::BackendType;
 using pypto::backend::Cluster;
 using pypto::backend::Core;
@@ -138,80 +143,6 @@ void BindBackend(nb::module_& m) {
                ", cores=" + std::to_string(soc.TotalCoreCount()) + ")";
       });
 
-  // ========== BackendHandler ==========
-  // Per-backend behaviour dispatch. Passes / codegen / Python all consume this
-  // interface rather than branching on BackendType.
-  nb::class_<BackendHandler>(backend_mod, "BackendHandler", "Per-backend behaviour dispatch interface")
-      .def("support_ccu", &BackendHandler::SupportCcu,
-           "Whether this backend supports compiler-side CCU lowering")
-      .def("get_pto_target_arch", &BackendHandler::GetPtoTargetArch,
-           "PTO MLIR target arch attribute string (e.g. 'a2a3', 'a5')")
-      .def("get_fixpipe_extract_error", &ir::GetFixpipeExtractError, nb::arg("call"),
-           "Return the target-specific FIXPIPE extract diagnostic, or an empty string")
-      .def("has_hardware_loop_evidence", &BackendHandler::HasHardwareLoopEvidence, nb::arg("qualification"),
-           nb::arg("artifact"), "Check final artifact evidence; unsupported backends always return false")
-      .def("get_hardware_loop_profile", &BackendHandler::GetHardwareLoopProfile,
-           "Versioned hardware-loop capability profile; unsupported by default")
-      .def("supports_reg_type", &BackendHandler::SupportsRegType, nb::arg("type"),
-           "Whether this target supports the logical VMI register type")
-      .def("get_launch_spec_core_count_method", &BackendHandler::GetLaunchSpecCoreCountMethod,
-           "Method name on launch_spec for setting the logical block count "
-           "('set_block_num' on both backends and runtimes)")
-      .def("get_default_sim_platform", &BackendHandler::GetDefaultSimPlatform,
-           "Default simulator platform name (e.g. 'a2a3sim', 'a5sim')")
-      .def("get_extra_ptoas_flags", &BackendHandler::GetExtraPtoasFlags,
-           "Extra flags appended to ptoas invocation for this backend")
-      .def("honors_high_precision_algorithm", &BackendHandler::HonorsHighPrecisionAlgorithm,
-           "Whether PTO-ISA selects a distinct algorithm from the precisionType attribute that "
-           "high_precision=True emits (ignored on Ascend910)")
-      .def("requires_gm_pipe_buffer", &BackendHandler::RequiresGMPipeBuffer,
-           "Whether ExpandMixedKernel must inject the GM-backed pipe slot buffer")
-      .def("get_urma_scatter_scratch_bytes", &BackendHandler::GetUrmaScatterScratchBytes,
-           "Return the per-dispatch GM scratch size in bytes for URMA Scatter descriptors")
-      .def("supports_runtime_bound_local_software_pipeline",
-           &BackendHandler::SupportsRuntimeBoundLocalSoftwarePipeline,
-           "Whether this backend enables local Vec software-pipeline lowering with runtime trip counts")
-      .def("supports_c2v_fixpipe_epilogue", &BackendHandler::SupportsC2VFixpipeEpilogue,
-           "Whether non-split C2V pipes support explicit FP32 output conversion and ReLU")
-      .def("supports_local_pipe_depth", &BackendHandler::SupportsLocalPipeDepth,
-           "Whether cross-core pipes support a local consumer depth independent of the transport ring")
-      .def("get_c2v_consumer_ring_slot_count", &BackendHandler::GetC2VConsumerRingSlotCount,
-           nb::arg("slot_num"), nb::arg("local_slot_num"),
-           "Number of slots physically reserved by the C2V consumer's local ring")
-      .def("requires_split_load_tpop_workaround", &BackendHandler::RequiresSplitLoadTpopWorkaround,
-           "Whether MemoryReuse must apply the load + tpop_from_aic in-place hazard guard")
-      .def("requires_level3_tmp_scratch", &BackendHandler::RequiresLevel3TmpScratch,
-           "Whether InitMemRef/codegen must materialize PTOAS level-3 explicit tmp scratch")
-      .def("requires_vto_c_fractal_adapt", &BackendHandler::RequiresVtoCFractalAdapt,
-           "Whether AIV-side V-to-C tpush must materialise a fractal-layout adapter move")
-      .def("requires_runtime_subblock_bridge", &BackendHandler::RequiresRuntimeSubblockBridge,
-           "Whether split AIV wrappers must source the subblock id from the runtime context")
-      .def("requires_no_split_dual_aiv_dispatch", &BackendHandler::RequiresNoSplitDualAivDispatch,
-           "Whether mixed kernels with no split mode must still be dispatched on both AIV lanes")
-      .def("splits_cube_to_vector_transport_in_hardware",
-           &BackendHandler::SplitsCubeToVectorTransportInHardware,
-           "Whether a split Cube-to-Vector push divides its transported extent between the AIV lanes itself")
-      .def("get_gm_access_granularity_bytes", &BackendHandler::GetGmAccessGranularityBytes,
-           "GM access granularity in bytes (issue #1180 perf-hint threshold input)")
-      .def("get_l2_cache_line_bytes", &BackendHandler::GetL2CacheLineBytes, "L2 cache line size in bytes")
-      .def("get_recommended_innermost_dim_bytes", &BackendHandler::GetRecommendedInnermostDimBytes,
-           "Recommended minimum innermost-dim size, in bytes, for tile ops touching GM")
-      .def("supports_vec_fp8_nz_gm_store", &BackendHandler::SupportsVecFp8NzGmStore,
-           "Whether this backend supports plain FP8E4M3FN Vec NZ stores to matching NZ GM")
-      .def("get_capacity_bytes", &BackendHandler::GetCapacityBytes, nb::arg("memory_space"),
-           "Capacity of one memory component in the owning SoC, in bytes; 0 for an unmodeled space")
-      .def("get_sync_resource_catalog", &BackendHandler::GetSyncResourceCatalog, nb::rv_policy::reference,
-           "Borrow this backend's process-lifetime synchronization resource catalog without changing "
-           "the active backend")
-      .def("supports_mat_to_bias_move", &BackendHandler::SupportsMatToBiasMove, nb::arg("source_dtype"),
-           nb::arg("bias_dtype"), "Whether the backend supports this Mat-to-Bias tile.move dtype pair")
-      .def("get_l0_fractal_alignment", &BackendHandler::GetL0FractalAlignment,
-           "Cube fractal alignment in elements for L0 tile dimensions m, n, k")
-      .def("get_l0c_m_alignment", &BackendHandler::GetL0cMAlignment, nb::arg("accumulator_dtype"),
-           "Physical M-row alignment of one L0C accumulator allocation")
-      .def("get_min_l0_tile_dim", &BackendHandler::GetMinL0TileDim,
-           "Minimum legal value for L0 tile dimensions m, n, k");
-
   nb::enum_<backend::OpSupportStatus>(backend_mod, "OpSupportStatus")
       .value("Supported", backend::OpSupportStatus::Supported)
       .value("Unsupported", backend::OpSupportStatus::Unsupported)
@@ -263,8 +194,11 @@ void BindBackend(nb::module_& m) {
           nb::kw_only(), nb::arg("target_dtype") = nb::none(), nb::arg("saturating") = nb::none(),
           nb::arg("source_tile") = nb::none(),
           "Plan compiler-created scratch using this backend's registered rule; None means no rule")
-      .def("get_handler", &Backend::GetHandler, nb::rv_policy::reference,
-           "Get the per-backend BackendHandler singleton")
+      .def("get_target_name", &Backend::GetTargetName)
+      .def("get_default_sim_platform", &Backend::GetDefaultSimPlatform)
+      .def("get_sync_resource_catalog", &Backend::GetSyncResourceCatalog, nb::rv_policy::reference)
+      .def("populate_lowering_passes", &Backend::PopulateLoweringPasses, nb::arg("pipeline"),
+           nb::arg("options"))
       .def("export_to_file", &Backend::ExportToFile, nb::arg("path"), "Export backend to msgpack file")
       .def_static(
           "import_from_file",
@@ -291,6 +225,81 @@ void BindBackend(nb::module_& m) {
   nb::class_<Backend950, Backend>(backend_mod, "Backend950", "950 PTO backend implementation")
       .def_static("instance", &Backend950::Instance, nb::rv_policy::reference,
                   "Get singleton instance of 950 backend");
+
+  nb::class_<BackendLoweringOptions>(backend_mod, "BackendLoweringOptions")
+      .def(nb::init<ir::MemoryPlanner, bool, bool>(), nb::arg("memory_planner") = ir::MemoryPlanner::PyPTO,
+           nb::arg("enable_buffer_ir") = true, nb::arg("analyze_auto_scopes_for_deps") = false)
+      .def_rw("memory_planner", &BackendLoweringOptions::memory_planner)
+      .def_rw("enable_buffer_ir", &BackendLoweringOptions::enable_buffer_ir)
+      .def_rw("analyze_auto_scopes_for_deps", &BackendLoweringOptions::analyze_auto_scopes_for_deps);
+
+  using backend::AscendTargetSpec;
+  nb::class_<AscendTargetSpec>(backend_mod, "AscendTargetSpec")
+      .def_prop_ro("pto_target_arch",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.pto_target_arch; })
+      .def_prop_ro("extra_ptoas_flags",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.extra_ptoas_flags; })
+      .def_prop_ro("default_sim_platform",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.default_sim_platform; })
+      .def_prop_ro("launch_spec_core_count_method",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.launch_spec_core_count_method; })
+      .def_prop_ro("requires_level3_tmp_scratch",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.requires_level3_tmp_scratch; })
+      .def_prop_ro(
+          "honors_high_precision_algorithm",
+          [](const AscendTargetSpec& spec) { return spec.toolchain.honors_high_precision_algorithm; })
+      .def_prop_ro("supports_packed_fp4_incore",
+                   [](const AscendTargetSpec& spec) { return spec.toolchain.supports_packed_fp4_incore; })
+      .def_prop_ro("gm_access_granularity_bytes",
+                   [](const AscendTargetSpec& spec) { return spec.memory.gm_access_granularity_bytes; })
+      .def_prop_ro("l2_cache_line_bytes",
+                   [](const AscendTargetSpec& spec) { return spec.memory.l2_cache_line_bytes; })
+      .def_prop_ro("recommended_innermost_dim_bytes",
+                   [](const AscendTargetSpec& spec) { return spec.memory.recommended_innermost_dim_bytes; });
+  backend_mod.def(
+      "get_ascend_target_spec",
+      [](const Backend* target) {
+        if (!target) target = backend::BackendConfig::GetBackend();
+        return target->GetExtension<AscendTargetSpec>();
+      },
+      nb::arg("backend").none() = nb::none(), nb::rv_policy::reference);
+
+  using backend::AscendCrossCoreSpec;
+  nb::class_<AscendCrossCoreSpec>(backend_mod, "AscendCrossCoreSpec")
+      .def_ro("requires_gm_pipe_buffer", &AscendCrossCoreSpec::requires_gm_pipe_buffer)
+      .def_ro("supports_local_pipe_depth", &AscendCrossCoreSpec::supports_local_pipe_depth)
+      .def_ro("supports_c2v_fixpipe_epilogue", &AscendCrossCoreSpec::supports_c2v_fixpipe_epilogue)
+      .def_ro("requires_split_load_tpop_workaround",
+              &AscendCrossCoreSpec::requires_split_load_tpop_workaround)
+      .def_ro("requires_vto_c_fractal_adapt", &AscendCrossCoreSpec::requires_vto_c_fractal_adapt)
+      .def_ro("splits_cube_to_vector_transport_in_hardware",
+              &AscendCrossCoreSpec::splits_cube_to_vector_transport_in_hardware)
+      .def("get_c2v_consumer_ring_slot_count", &backend::GetAscendC2VConsumerRingSlotCount,
+           nb::arg("slot_num"), nb::arg("local_slot_num"));
+  backend_mod.def(
+      "get_ascend_cross_core_spec",
+      [](const Backend* target) {
+        if (!target) target = backend::BackendConfig::GetBackend();
+        return target->GetExtension<AscendCrossCoreSpec>();
+      },
+      nb::arg("backend").none() = nb::none(), nb::rv_policy::reference);
+
+  using backend::AscendL0Spec;
+  nb::class_<AscendL0Spec>(backend_mod, "AscendL0Spec")
+      .def_ro("l0_fractal_alignment", &AscendL0Spec::fractal_alignment)
+      .def_ro("min_l0_tile_dim", &AscendL0Spec::min_l0_tile_dim)
+      .def_ro("acc_to_nz_gm_store_max_cols", &AscendL0Spec::acc_to_nz_gm_store_max_cols)
+      .def_ro("requires_low_precision_mat_scratch", &AscendL0Spec::requires_low_precision_mat_scratch)
+      .def("get_l0c_m_alignment", &AscendL0Spec::GetL0cMAlignment, nb::arg("accumulator_dtype"))
+      .def("supports_mat_to_bias_move", &AscendL0Spec::SupportsMatToBiasMove, nb::arg("source_dtype"),
+           nb::arg("output_dtype"));
+  backend_mod.def(
+      "get_ascend_l0_spec",
+      [](const Backend* target) {
+        if (!target) target = backend::BackendConfig::GetBackend();
+        return target->GetExtension<AscendL0Spec>();
+      },
+      nb::arg("backend").none() = nb::none(), nb::rv_policy::reference);
 
   nb::class_<backend::AscendKernelAbi>(backend_mod, "AscendKernelAbi",
                                        "Hidden parameters and wrapper adjustments for an Ascend kernel")
@@ -341,11 +350,8 @@ void BindBackend(nb::module_& m) {
       "Get the singleton Backend instance for a specific BackendType. "
       "Useful when the caller knows the desired backend independently of global config.");
 
-  backend_mod.def(
-      "get_handler", []() { return backend::BackendConfig::GetBackend()->GetHandler(); },
-      nb::rv_policy::reference,
-      "Get the BackendHandler for the currently configured backend. "
-      "Throws if backend type has not been configured.");
+  backend_mod.def("get_backend", &backend::BackendConfig::GetBackend, nb::rv_policy::reference,
+                  "Return the configured backend, raising ValueError if no target has been selected.");
 
   backend_mod.def(
       "get_input_tile_layout",

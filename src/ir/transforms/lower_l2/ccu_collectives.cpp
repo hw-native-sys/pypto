@@ -25,7 +25,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ccu_collective_support.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -252,8 +253,8 @@ class CcuLowerer : public IRMutator {
     CHECK_SPAN(As<ConstInt>(input->shape_[1])->value_ <= std::numeric_limits<int64_t>::max() / (2 * nranks),
                span)
         << "CCU allgather target byte size exceeds INT64_MAX";
-    const auto* handler = PassContext::CurrentBackendHandler();
-    CHECK_SPAN(handler && handler->SupportCcu(), span)
+    const auto* backend = PassContext::CurrentBackend();
+    CHECK_SPAN(backend->GetExtension<backend::CcuCollectiveSupport>() != nullptr, span)
         << "CCU allgather is unsupported by this backend; compiler lowering requires Ascend950";
     const std::string entry = "dtype_cpp=bfloat16_t,nranks_cpp=" + std::to_string(nranks);
     auto token = Order("chip", span);

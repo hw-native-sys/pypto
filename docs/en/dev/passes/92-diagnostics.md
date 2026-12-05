@@ -75,15 +75,15 @@ Performance hints are best-effort advisory diagnostics that flag patterns likely
 
 ### Per-backend thresholds
 
-`BackendHandler` exposes:
+The `memory` section of `AscendTargetSpec` supplies the thresholds below.
 
 | Method | Ascend910 | Ascend950 |
 | ------ | --------- | --------- |
-| `GetGmAccessGranularityBytes()` | 512 | 128 |
-| `GetL2CacheLineBytes()` | 512 | 512 |
-| `GetRecommendedInnermostDimBytes()` | 512 | 128 |
+| `gm_access_granularity_bytes` | 512 | 128 |
+| `l2_cache_line_bytes` | 512 | 512 |
+| `recommended_innermost_dim_bytes` | 512 | 128 |
 
-Adding a new backend implements these alongside the existing virtuals; perf-hint checks consult them via `PassContext::Current()->GetBackendHandler()`.
+Perf-hint checks read the target specification through `PassContext::CurrentBackend()`.
 
 ### First check: `TileInnermostDimGranularity` (PH001)
 
@@ -92,7 +92,7 @@ It reads physical shape, dtype, and memory space from the Buffer handle and
 transfer volume from the explicit valid-window operand. Symbolic windows omit
 the volume clause while retaining the physical-width hint.
 
-Inspects every `tile.load` and `tile.store` op. When the innermost-dimension byte size (`shape[-1] * sizeof(dtype)`) is below `GetRecommendedInnermostDimBytes()`, emits a diagnostic pointing at the source span. The check applies to **every memory space, cube-private included** (issue #2309): these Tile transfers and their Buffer equivalents are the only ops inspected, and their non-tile side is a `TensorType` — always off-chip — so both are GM↔chip transfers whose GM side crosses L2 at the innermost-dim granularity no matter which space the tile lands in. Chip-internal movement (`tile.move` / `tile.extract`, e.g. Mat→L0) is genuinely cube-private and is not inspected at all. An earlier revision skipped `Mat`/`Left`/`Right`/`Acc` tiles on L2-locality grounds; because no chip-internal transfer ever reached the check, that skip could only suppress true positives — notably the GM→Mat weight load of a `b_trans` matmul, whose loaded window is the caller's `[N, K]` slice transposed (128 B rows against a 512 B recommendation, a measured 16–25 % penalty).
+Inspects every `tile.load` and `tile.store` op. When the innermost-dimension byte size (`shape[-1] * sizeof(dtype)`) is below `recommended_innermost_dim_bytes`, emits a diagnostic pointing at the source span. The check applies to **every memory space, cube-private included** (issue #2309): these Tile transfers and their Buffer equivalents are the only ops inspected, and their non-tile side is a `TensorType` — always off-chip — so both are GM↔chip transfers whose GM side crosses L2 at the innermost-dim granularity no matter which space the tile lands in. Chip-internal movement (`tile.move` / `tile.extract`, e.g. Mat→L0) is genuinely cube-private and is not inspected at all. An earlier revision skipped `Mat`/`Left`/`Right`/`Acc` tiles on L2-locality grounds; because no chip-internal transfer ever reached the check, that skip could only suppress true positives — notably the GM→Mat weight load of a `b_trans` matmul, whose loaded window is the caller's `[N, K]` slice transposed (128 B rows against a 512 B recommendation, a measured 16–25 % penalty).
 
 Each hint also reports the **transfer volume** — `moves <total>B as <rows> x <row>B rows` — where `rows` is the number of separate short bus transactions the transfer issues. Volume is what ranks a hint against its siblings: a `[1024, 64]` weight panel and a `[16, 64]` activation panel agree on span, op, dtype, innermost size and memory space, and differ only by 64× in traffic. Three details matter:
 

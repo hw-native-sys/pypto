@@ -71,7 +71,7 @@ pipe 的 ready/free flags 从初始化到最终排空都必须与该 pipe 关联
 
 ## 后端接入边界
 
-`src/backend/common/isa_macro_resources*.cpp` 中的原生规则汇总各实现变体的占用，
+`src/backend/ascend/isa_macro_resources*.cpp` 中的原生规则汇总各实现变体的占用，
 相关 C++ 注释说明硬件适用条件和共享 helper 行为。后续后端使用方需要根据实际降低
 （lowering）结果及操作数确定适用的实现变体，再绑定其占用、参数值与所有者生命周期。
 内部/外部 session、单向/双向 pipe 等互斥变体不能同时绑定。在适用变体内部，

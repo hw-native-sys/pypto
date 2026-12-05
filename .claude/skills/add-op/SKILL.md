@@ -173,7 +173,7 @@ Register with `REGISTER_ORCHESTRATION_OP` — see [reference.md §6](reference.m
 | Anything else | `backend.RegisterOp("tile.<op>").f_codegen(...)` |
 
 Also check whether the 910 backend needs special handling in
-`src/backend/910/backend_910_ops.cpp`. Templates: [reference.md §5](reference.md).
+`src/backend/ascend/910/backend_910_ops.cpp`. Templates: [reference.md §5](reference.md).
 
 ### C3: System Tests
 

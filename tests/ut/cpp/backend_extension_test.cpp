@@ -10,6 +10,7 @@
  */
 
 #include <any>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -22,8 +23,8 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/910/backend_910.h"
-#include "pypto/backend/950/backend_950.h"
+#include "pypto/backend/ascend/910/backend_910.h"
+#include "pypto/backend/ascend/950/backend_950.h"
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
@@ -35,9 +36,12 @@
 #include "pypto/backend/ascend/ascend_simt_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
+#include "pypto/backend/ascend/ccu_collective_support.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/backend_registry.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
+#include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
@@ -47,8 +51,10 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
 
 namespace {
@@ -65,7 +71,6 @@ class TestBackend : public pypto::backend::Backend {
 
   std::string GetTypeName() const override { return "test-target"; }
   std::string GetArchFamily() const override { return "test-family"; }
-  const pypto::backend::BackendHandler* GetHandler() const override { return nullptr; }
 };
 
 template <typename Func>
@@ -86,6 +91,14 @@ void TestExtensionRegistration() {
   loop.profile.supported = true;
   loop.profile.counter_bits = 24;
   TestBackend backend;
+  pypto::ir::PassPipeline frontend_only;
+  backend.PopulateLoweringPasses(frontend_only, {});
+  assert(frontend_only.GetPassNames().empty());
+  assert(backend.GetTargetName() == backend.GetTypeName());
+  assert(backend.GetDefaultSimPlatform().empty());
+  assert(backend.GetIsaMacroNames().empty());
+  assert(!backend.FindIsaMacroResources("pto::comm::TPUT"));
+  assert(!backend.GetSyncResourceCatalog());
   backend.RegisterExtension(&loop);
   const auto* cap = backend.GetExtension<pypto::backend::HardwareLoopCapability>();
   assert(cap == &loop);
@@ -120,6 +133,8 @@ void TestTargetSpec(const pypto::backend::Backend& backend, const pypto::backend
   assert(backend.GetTypeName() == type_name);
   const auto& spec = backend.RequireExtension<AscendTargetSpec>();
   assert(&spec == &expected);
+  assert(backend.GetTargetName() == target_arch);
+  assert(backend.GetDefaultSimPlatform() == sim_platform);
   const std::vector<std::string> flags{"--pto-arch", ptoas_arch};
   assert(spec.toolchain.pto_target_arch == target_arch);
   assert(spec.toolchain.extra_ptoas_flags == flags);
@@ -130,66 +145,38 @@ void TestTargetSpec(const pypto::backend::Backend& backend, const pypto::backend
   assert(spec.kernel_abi.requires_no_split_dual_aiv_dispatch == is_910);
   assert(spec.kernel_abi.strips_no_split_single_lane_prologue_guard == !is_910);
 
-  const auto* handler = backend.GetHandler();
   assert(spec.toolchain.requires_level3_tmp_scratch == is_910);
   assert(spec.toolchain.honors_high_precision_algorithm == !is_910);
   assert(spec.memory.gm_access_granularity_bytes == (is_910 ? 512U : 128U));
   assert(spec.memory.l2_cache_line_bytes == 512U);
   assert(spec.memory.recommended_innermost_dim_bytes == (is_910 ? 512U : 128U));
-  assert(handler->RequiresLevel3TmpScratch() == spec.toolchain.requires_level3_tmp_scratch);
-  assert(handler->HonorsHighPrecisionAlgorithm() == spec.toolchain.honors_high_precision_algorithm);
-  assert(handler->GetGmAccessGranularityBytes() == spec.memory.gm_access_granularity_bytes);
-  assert(handler->GetL2CacheLineBytes() == spec.memory.l2_cache_line_bytes);
-  assert(handler->GetRecommendedInnermostDimBytes() == spec.memory.recommended_innermost_dim_bytes);
-  assert(handler->GetPtoTargetArch() == spec.toolchain.pto_target_arch);
-  assert(handler->GetExtraPtoasFlags() == spec.toolchain.extra_ptoas_flags);
-  assert(handler->GetDefaultSimPlatform() == spec.toolchain.default_sim_platform);
-  assert(handler->GetLaunchSpecCoreCountMethod() == spec.toolchain.launch_spec_core_count_method);
-  assert(handler->RequiresRuntimeSubblockBridge() == spec.kernel_abi.requires_runtime_subblock_bridge);
-  assert(handler->RequiresNoSplitDualAivDispatch() == spec.kernel_abi.requires_no_split_dual_aiv_dispatch);
 }
 
 void TestL0Spec(const pypto::backend::Backend& backend, bool is_910) {
   using pypto::DataType;
   const auto& l0 = backend.RequireExtension<pypto::backend::AscendL0Spec>();
-  const auto& handler = *backend.GetHandler();
   assert(l0.fractal_alignment == 16 && l0.min_l0_tile_dim == 16);
   assert(l0.GetL0cMAlignment(DataType::INT32) == (is_910 ? 32 : 16));
   assert(l0.GetL0cMAlignment(DataType::FP32) == 16);
   assert(l0.requires_low_precision_mat_scratch == is_910);
-  assert(handler.GetL0FractalAlignment() == l0.fractal_alignment);
-  assert(handler.GetMinL0TileDim() == l0.min_l0_tile_dim);
-  assert(handler.GetL0cMAlignment(DataType::INT32) == l0.GetL0cMAlignment(DataType::INT32));
-  assert(handler.RequiresLowPrecisionMatScratch() == l0.requires_low_precision_mat_scratch);
   const auto tile = std::make_shared<pypto::ir::TileType>(std::vector<int64_t>{16, 16}, DataType::INT32);
   using pypto::ir::MemorySpace;
   using pypto::ir::utils::StaticPhysicalAllocationBytes;
   assert(StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, backend) == (is_910 ? 2048U : 1024U));
-  assert(StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, &handler) ==
+  assert(StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, &backend) ==
          StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, backend));
   assert(StaticPhysicalAllocationBytes(tile, MemorySpace::Acc, nullptr) == 2048U);
   const auto& model = l0.cost_model;
-  const auto legacy = handler.GetL0CostModel();
   assert(model.bw_l0a == (is_910 ? 129.7 : 206.3));
-  assert(legacy.bw_l0a == model.bw_l0a);
   assert(model.bw_l0b == (is_910 ? 85.4 : 223.8));
-  assert(legacy.bw_l0b == model.bw_l0b);
   assert(model.bw_drain == (is_910 ? 118.0 : 30.0));
-  assert(legacy.bw_drain == model.bw_drain);
   assert(model.drain_fixed_cycles == (is_910 ? 164.0 : 343.4));
-  assert(legacy.drain_fixed_cycles == model.drain_fixed_cycles);
   assert(model.drain_row_cycles == (is_910 ? 4.45 : 4.59));
-  assert(legacy.drain_row_cycles == model.drain_row_cycles);
   assert(model.drain_penalty_cycles == (is_910 ? 2.6 : 0.26));
-  assert(legacy.drain_penalty_cycles == model.drain_penalty_cycles);
   assert(model.drain_c0_bytes == 32);
-  assert(legacy.drain_c0_bytes == model.drain_c0_bytes);
   assert(model.mad_head_cycles == (is_910 ? 21 : 25));
-  assert(legacy.mad_head_cycles == model.mad_head_cycles);
   assert(model.mad_k_fractal_bytes == 32);
-  assert(legacy.mad_k_fractal_bytes == model.mad_k_fractal_bytes);
   assert(model.mad_fp32_passes == (is_910 ? 2 : 8));
-  assert(legacy.mad_fp32_passes == model.mad_fp32_passes);
 }
 
 void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
@@ -197,25 +184,17 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
   using pypto::ir::TileLayout;
   using pypto::ir::TileView;
   const auto& cc = backend.RequireExtension<pypto::backend::AscendCrossCoreSpec>();
-  const auto& handler = *backend.GetHandler();
   assert(cc.requires_gm_pipe_buffer == is_910);
-  assert(handler.RequiresGMPipeBuffer() == cc.requires_gm_pipe_buffer);
   assert(cc.requires_vto_c_fractal_adapt == !is_910);
-  assert(handler.RequiresVtoCFractalAdapt() == cc.requires_vto_c_fractal_adapt);
   assert(cc.splits_cube_to_vector_transport_in_hardware == !is_910);
-  assert(handler.SplitsCubeToVectorTransportInHardware() == cc.splits_cube_to_vector_transport_in_hardware);
   assert(cc.supports_c2v_fixpipe_epilogue == !is_910);
-  assert(handler.SupportsC2VFixpipeEpilogue() == cc.supports_c2v_fixpipe_epilogue);
   assert(cc.supports_local_pipe_depth == is_910);
-  assert(handler.SupportsLocalPipeDepth() == cc.supports_local_pipe_depth);
   assert(cc.requires_split_load_tpop_workaround == is_910);
-  assert(handler.RequiresSplitLoadTpopWorkaround() == cc.requires_split_load_tpop_workaround);
   assert(cc.rejects_mixed_bf16_nz_vec_to_mat_assemble == !is_910);
   assert(cc.c2v_consumer_ring_uses_transport_slots == !is_910);
 
   const int slots = pypto::backend::GetAscendC2VConsumerRingSlotCount(cc, 7, 3);
   assert(slots == (is_910 ? 3 : 7));
-  assert(handler.GetC2VConsumerRingSlotCount(7, 3) == slots);
   TileView original;
   original.fractal = 1024;
   for (const auto space : {MemorySpace::Vec, MemorySpace::Mat, MemorySpace::Left, MemorySpace::Right}) {
@@ -223,8 +202,6 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
     assert(view.blayout == (space == MemorySpace::Vec ? original.blayout : TileLayout::col_major));
     assert(view.slayout == (space == MemorySpace::Vec ? original.slayout : TileLayout::row_major));
     assert(view.fractal == original.fractal);
-    const auto legacy = handler.BuildCrossCoreTransferView(space, original);
-    assert(legacy.blayout == view.blayout && legacy.slayout == view.slayout);
   }
 }
 
@@ -236,23 +213,18 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   const auto* reg = backend.GetExtension<b::AscendRegSpec>();
   const auto* urma = backend.GetExtension<b::AscendUrmaSpec>();
   const auto* mx = backend.GetExtension<b::AscendMxSpec>();
-  const auto& handler = *backend.GetHandler();
   assert((buffer != nullptr) == is_910);
   assert((pipeline != nullptr) == is_910);
   assert((simt != nullptr) == !is_910);
   assert((reg != nullptr) == !is_910);
   assert((urma != nullptr) == !is_910);
   assert((mx != nullptr) == !is_910);
-  const auto limits = handler.GetSimtLimits();
-  assert(limits.has_value() == !is_910);
-  assert(handler.SupportsRuntimeBoundLocalSoftwarePipeline() ==
-         (pipeline && pipeline->supports_runtime_bound));
-  assert(handler.GetUrmaScatterScratchBytes() == (urma ? urma->scatter_scratch_bytes : 0));
+
+  assert((backend.GetExtension<b::CcuCollectiveSupport>() != nullptr) == !is_910);
   using pypto::DataType;
   using pypto::ir::RegKind;
   using pypto::ir::RegType;
   const RegType fp32(64, DataType::FP32, RegKind::VecReg);
-  assert(handler.SupportsRegType(fp32) == !is_910);
   if (is_910) {
     assert(buffer->supports_selection && buffer->supports_conversion_and_indexed_ops);
     assert(pipeline->supports_runtime_bound);
@@ -260,13 +232,14 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
   }
   assert(mx->scale_addr_ratio == 16);
   assert(urma->scatter_scratch_bytes == 4608);
-  assert(simt->max_threads == 2048 && simt->max_block_dims == limits->max_block_dims);
-  assert(simt->max_threads == limits->max_threads && simt->register_tiers == limits->register_tiers);
+  assert(simt->max_threads == 2048 && (simt->max_block_dims == std::array<int, 3>{2048, 2048, 2048}));
+  assert((simt->register_tiers ==
+          std::vector<std::pair<int, int>>{{256, 128}, {512, 64}, {1024, 32}, {2048, 16}}));
   assert(reg->SupportsRegType(fp32));
   assert(reg->SupportsRegType(RegType(64, DataType::BOOL, RegKind::MaskReg)));
   assert(reg->SupportsRegType(*RegType::GetUReg()));
   const RegType i64(32, DataType::INT64, RegKind::VecReg);
-  assert(!reg->SupportsRegType(i64) && !handler.SupportsRegType(i64));
+  assert(!reg->SupportsRegType(i64));
 }
 
 using pypto::DataType;
@@ -294,10 +267,8 @@ void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supp
 
 void TestStorageRules(const b::Backend& backend, bool is_910) {
   using ir::MemorySpace;
-  const auto& handler = *backend.GetHandler();
   const auto& l0 = backend.RequireExtension<b::AscendL0Spec>();
   assert(l0.acc_to_nz_gm_store_max_cols == (is_910 ? 4095 : 0));
-  assert(handler.GetAccToNzGmStoreMaxCols() == l0.acc_to_nz_gm_store_max_cols);
   const Kwargs atomic{{"atomic", static_cast<int>(ir::AtomicType::kAdd)}};
   const Kwargs scaled{{"pre_quant", 0.5}};
   const auto offsets = std::make_shared<ir::MakeTuple>(std::vector<ir::ExprPtr>{}, ir::Span::unknown());
@@ -313,37 +284,31 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
   ExpectSupport(backend,
                 Call("pld.tile.remote_store", {atomic_store->args_[0], atomic_store->args_[2]}, atomic),
                 is_910);
-  assert(handler.SupportsBf16AtomicAdd() == is_910);
 
   for (DataType dst : {DataType::INT8, DataType::INT32, DataType::FP32, DataType::FP16, DataType::BF16}) {
     // Pick a reachable source to isolate the destination whitelist.
     const bool allowed = dst != DataType::INT8;
     const auto src = dst == DataType::INT32 ? DataType::INT32 : DataType::FP32;
     ExpectSupport(backend, store(src, MemorySpace::Acc, dst, {}), allowed);
-    assert(handler.SupportsAccToGmDtype(dst) == allowed);
   }
   ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, {}), false);
   ExpectSupport(backend, store(DataType::INT32, MemorySpace::Acc, DataType::FP16, scaled), true);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP16, scaled), !is_910);
-  using Dest = b::BackendHandler::FixpipeDest;
-  assert(handler.SupportsFixpipePreQuant(DataType::FP32, DataType::FP16, Dest::kGm) == !is_910);
   ExpectSupport(backend, store(DataType::FP8E4M3FN, MemorySpace::Vec, DataType::FP8E4M3FN, {}, true),
                 !is_910);
   ExpectSupport(backend, store(DataType::FP32, MemorySpace::Acc, DataType::FP32, {}, true), is_910);
-  assert(handler.SupportsVecFp8NzGmStore() == !is_910);
 
   for (DataType src : {DataType::INT32, DataType::FP32}) {
     auto mat = Tile(DataType::FP16, MemorySpace::Mat);
+    // Both targets dequantize INT32 to FP16, and A5 also scales FP32 to FP16.
     ExpectSupport(backend, Call("tile.assemble", {mat, Tile(src, MemorySpace::Acc), offsets}, scaled),
-                  src == DataType::INT32);
-    assert(handler.SupportsFixpipePreQuant(src, DataType::FP16, Dest::kMat) == (src == DataType::INT32));
+                  src == DataType::INT32 || !is_910);
   }
   for (DataType src : {DataType::FP16, DataType::BF16, DataType::INT32}) {
     const bool allowed = src == DataType::FP16 || (src == DataType::BF16 && !is_910);
     const auto bias = Tile(DataType::FP32, MemorySpace::Bias);
     ExpectSupport(backend, Call("tile.move", {Tile(src, MemorySpace::Mat)}, {}, bias->GetType()), allowed);
     assert(l0.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
-    assert(handler.SupportsMatToBiasMove(src, DataType::FP32) == allowed);
   }
   const auto unresolved_src = std::make_shared<ir::Var>(
       "src", std::make_shared<ir::TileType>(std::vector<int64_t>{16, 32}, DataType::BF16),
@@ -358,7 +323,6 @@ void TestStorageRules(const b::Backend& backend, bool is_910) {
 }
 
 void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
-  const auto& handler = *backend.GetHandler();
   const auto supported = b::OpSupportStatus::Supported;
   const auto unsupported = b::OpSupportStatus::Unsupported;
   auto unknown = backend.CheckOpSupport(ir::CallPtr{});
@@ -389,7 +353,6 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   assert(missing_cmp_type.status == b::OpSupportStatus::Unknown && !missing_cmp_type.reason.empty());
   const auto missing_cmps_type = backend.CheckOpSupport(Call("tile.cmps", {src, scalar}));
   assert(missing_cmps_type.status == b::OpSupportStatus::Unknown && !missing_cmps_type.reason.empty());
-  assert(handler.SupportsOrderingCompareDataType(DataType::INT32) == !is_910);
   auto prelu = backend.GetOpAliasRule(Call("tile.prelu", {src, src, src}));
   if (is_910) {
     assert(!prelu);
@@ -411,7 +374,7 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
 
   const auto& casts = backend.RequireExtension<b::AscendCastSpec>();
   assert(&casts == (is_910 ? &b::GetAscend910CastSpec() : &b::GetAscend950CastSpec()));
-  assert(!casts.edges.empty() && handler.GetTcvtAdjacency().edges == casts.edges);
+  assert(!casts.edges.empty());
   assert(backend.GetExtension<b::AscendFlatGatherSpec>() ==
          (is_910 ? nullptr : &b::GetAscend950FlatGatherSpec()));
   const auto& spec = backend.RequireExtension<b::AscendTargetSpec>();
@@ -421,7 +384,6 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
     const auto result = b::CheckAscendIncoreDataTypeSupport(spec, dtype);
     assert(result.status == (allowed ? supported : unsupported));
     assert(result.reason.empty() == allowed);
-    assert(handler.SupportsIncoreDataType(dtype) == allowed);
   }
 }
 
@@ -429,17 +391,39 @@ void TestBuiltInBackends() {
   namespace b = pypto::backend;
   const auto& backends = b::GetBuiltInBackends();
   assert(backends.size() == 2);
+  // This negative test needs an unregistered value of the scoped enum's underlying int type.
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+  constexpr b::BackendType unknown{-1};
+  assert(b::BackendTypeToString(unknown) == "Unknown");
+  assert(ExpectValueError([] { (void)b::GetBackendInstance(unknown); }).find("unexpected BackendType") !=
+         std::string::npos);
   assert(backends[0] == &b::Backend910::Instance());
   assert(backends[1] == &b::Backend950::Instance());
   for (const auto* backend : backends) {
     const bool is_910 = backend == &b::Backend910::Instance();
+    const auto type = is_910 ? b::BackendType::Ascend910 : b::BackendType::Ascend950;
+    assert(b::BackendRegistry::Instance().IsRegistered(backend->GetTypeName()));
+    assert(b::GetBackendInstance(type) == backend);
+    assert(b::BackendTypeToString(type) == (is_910 ? "Ascend910" : "Ascend950"));
+    ir::PassPipeline pipeline;
+    backend->PopulateLoweringPasses(pipeline, b::BackendLoweringOptions{});
+    const auto names = pipeline.GetPassNames();
+    assert(!names.empty() && names.front() == "LowerCompositeOps" && names.back() == "LowerTileToBuffer");
+    assert(!backend->GetIsaMacroNames().empty());
+    assert(backend->FindIsaMacroResources("pto::comm::TPUT"));
+    const auto source = Tile(DataType::FP32, ir::MemorySpace::Vec);
+    auto extract = Call("tile.extract", {source}, {}, source->GetType());
+    assert(ir::GetFixpipeExtractError(*backend, extract).empty());
+    extract = Call("tile.extract", {source}, {{"pre_relu", true}}, source->GetType());
+    assert(ir::GetFixpipeExtractError(*backend, extract) ==
+           "tile.extract FIXPIPE requires an Acc source and Mat destination");
     TestSupportAndAliasRules(*backend, is_910);
     TestStorageRules(*backend, is_910);
     TestL0Spec(*backend, is_910);
     TestCrossCore(*backend, is_910);
     TestOptionalExtensions(*backend, is_910);
     const auto* catalog = backend->GetExtension<pypto::sync::ResourceCatalog>();
-    assert(catalog && catalog == &backend->GetHandler()->GetSyncResourceCatalog());
+    assert(catalog && catalog == backend->GetSyncResourceCatalog());
     assert(catalog == pypto::sync::FindResourceCatalog(is_910 ? "a2a3" : "a5"));
   }
   assert(pypto::sync::FindResourceCatalog("unknown") == nullptr);

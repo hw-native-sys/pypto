@@ -1030,7 +1030,7 @@ class TestOptionObjects:
         with pytest.raises(ValueError, match=r"Invalid platform 'bogus'"):
             RunConfig(platform="bogus")
 
-    def test_the_arch_name_comes_from_the_backend_handler(self):
+    def test_the_arch_name_comes_from_the_backend(self):
         """The wire arch string has one owner: the C++ handler that stamps it.
 
         ``pto.target_arch`` in the emitted ``.pto`` is the same string, so a
@@ -1039,8 +1039,8 @@ class TestOptionObjects:
         from pypto.pypto_core import backend as backend_core  # noqa: PLC0415
 
         for arch in (BackendType.Ascend910, BackendType.Ascend950):
-            handler_name = backend_core.get_backend_instance(arch).get_handler().get_pto_target_arch()
-            assert RunConfig(arch=arch, execution_mode=ExecutionMode.ONBOARD).platform == handler_name
+            target_name = backend_core.get_backend_instance(arch).get_target_name()
+            assert RunConfig(arch=arch, execution_mode=ExecutionMode.ONBOARD).platform == target_name
 
     def test_only_the_option_types_something_accepts_are_exported(self):
         """An exported option type must be one a caller can actually hand somewhere.

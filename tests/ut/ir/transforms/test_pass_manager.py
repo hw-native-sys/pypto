@@ -10,9 +10,11 @@
 """Unit tests for PassManager and Pass classes."""
 
 import os
+from typing import cast
 
 import pytest
 from pypto import DataType, ir, passes
+from pypto.pypto_core.backend import Backend
 
 TENSOR_ONLY_PASSES = [
     "OutlineHierarchyScopes",
@@ -114,24 +116,18 @@ class TestPassManagerBasics:
             # rules out, so exercising it requires stepping outside the annotation.
             ir.PassManager.get_strategy("NotAStrategy")  # type: ignore[arg-type]
 
-    def test_auto_scope_deps_switch_forwarded_to_pass_factory(self, monkeypatch):
-        """PassManager forwards the high-level AUTO-scope deps switch."""
-        import pypto.ir.pass_manager as pass_manager_mod  # noqa: PLC0415
+    def test_explicit_backend_owns_lowering_and_receives_options(self):
+        captured = []
 
-        captured: list[bool] = []
+        class CustomBackend:
+            def populate_lowering_passes(self, pipeline, options):
+                captured.append(options.analyze_auto_scopes_for_deps)
+                pipeline.add_pass(passes.simplify())
 
-        def fake_auto_deps(*, analyze_auto_scopes=False):
-            captured.append(analyze_auto_scopes)
-            return passes.simplify()
-
-        monkeypatch.setattr(pass_manager_mod.passes, "auto_derive_task_dependencies", fake_auto_deps)
-
-        ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
-        ir.PassManager.get_strategy(
-            ir.OptimizationStrategy.Default,
-            analyze_auto_scopes_for_deps=True,
-        )
-
+        custom = cast(Backend, CustomBackend())
+        for analyze in (False, True):
+            pm = ir.PassManager.get_strategy(backend=custom, analyze_auto_scopes_for_deps=analyze)
+            assert pm.pass_names == [*TENSOR_OPTIMIZATION_PASSES[:17], "Simplify"]
         assert captured == [False, True]
 
     def test_pipeline_is_single_source_of_passes_and_names(self):

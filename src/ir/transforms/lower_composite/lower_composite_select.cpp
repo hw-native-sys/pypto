@@ -17,7 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -133,7 +132,7 @@ ExprPtr LowerTileSelectRule(const CallPtr& call, const std::vector<ExprPtr>& arg
   // ---- TSELS where it applies, TSEL otherwise ------------------------------
   auto true_tile = As<TileType>(args[1]->GetType());
   auto false_tile = As<TileType>(args[2]->GetType());
-  const auto* handler = tile_conversion_utils::ActiveBackendHandler();
+  const auto* backend = tile_conversion_utils::ActiveBackend();
 
   if (true_tile && !false_tile) {
     // dst = mask ? src : scalar is exactly TSELS -- if the operands are rank 2,
@@ -166,7 +165,7 @@ ExprPtr LowerTileSelectRule(const CallPtr& call, const std::vector<ExprPtr>& arg
   const auto scratch = tile_conversion_utils::PlanSelectScratch("tile.sel", {shaped->dtype_, std::nullopt});
   CHECK_SPAN(scratch.status == backend::OpScratchStatus::Required, span)
       << "tile.select cannot select " << shaped->dtype_.ToString() << " values on backend '"
-      << (handler != nullptr ? handler->GetPtoTargetArch() : "unknown")
+      << (backend != nullptr ? backend->GetTargetName() : "unknown")
       << "': neither pto.tsel nor pto.tsels has a form for that element type there. Cast the operands "
          "to a wider type before selecting";
   ExprPtr on_true = true_tile ? args[1] : MaterializeSelectScalar(args[1], shaped, "sel_true", b, span);

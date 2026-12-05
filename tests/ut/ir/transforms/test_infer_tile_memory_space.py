@@ -2543,7 +2543,7 @@ class TestInferTileMemorySpaceUnreachableDemand:
     """A demand for a space with no inbound edge in the move graph.
 
     `Acc` is the only such space today: nothing writes L0C except the MAD unit,
-    so `BackendHandler::CanMoveTile` reports no move into it from anywhere. A
+    so `Backend::FindMemPath` reports no move into it from anywhere. A
     tile that must be an accumulator therefore has to be *created* in `Acc` --
     Phase 2 cannot repair the mismatch with a `tile.move` the way it does for a
     Left/Right operand reached from Mat.

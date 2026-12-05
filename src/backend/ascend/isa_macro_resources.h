@@ -13,11 +13,12 @@
  * @file isa_macro_resources.h
  * @brief Private builders for the backend's ISA signal-resource declarations.
  */
-#ifndef SRC_BACKEND_COMMON_ISA_MACRO_RESOURCES_H_
-#define SRC_BACKEND_COMMON_ISA_MACRO_RESOURCES_H_
+#ifndef SRC_BACKEND_ASCEND_ISA_MACRO_RESOURCES_H_
+#define SRC_BACKEND_ASCEND_ISA_MACRO_RESOURCES_H_
 
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,10 @@
 #include "pypto/sync/resource_catalog.h"
 
 namespace pypto::backend {
+
+std::optional<sync::IsaMacroResources> FindAscendIsaMacroResources(const std::string& target,
+                                                                   const std::string& name);
+std::vector<std::string> GetAscendIsaMacroNames(const std::string& target);
 
 /// Append variant rule sets, not resolved calls; duplicate qualified names are rejected at assembly.
 void AppendNpuIsaMacroResources(const std::string& target, std::vector<sync::IsaMacroResources>& entries);
@@ -51,4 +56,4 @@ void AddIsaHelperEvent(sync::IsaMacroResources& entry, ir::PipeType src, ir::Pip
                        sync::CoreScope core = sync::CoreScope::AIV);
 
 }  // namespace pypto::backend
-#endif  // SRC_BACKEND_COMMON_ISA_MACRO_RESOURCES_H_
+#endif  // SRC_BACKEND_ASCEND_ISA_MACRO_RESOURCES_H_

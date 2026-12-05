@@ -1124,13 +1124,9 @@ class TestStandaloneCcuLowering:
     @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
     def test_uses_configured_backend(self, ascend_backend):
         assert passes.PassContext.current() is None
-        handler = passes.PassContext.current_backend_handler()
         backend = passes.PassContext.current_backend()
-        assert backend.get_handler() is handler
         with passes.PassContext([]) as ctx:
             assert passes.PassContext.current_backend() is ctx.get_backend() is backend
-            assert passes.PassContext.current_backend_handler() is ctx.get_backend().get_handler()
-            assert passes.PassContext.current_backend_handler() is handler
 
         assert passes.PassContext.current() is None
         program = _ccu_allgather_program()

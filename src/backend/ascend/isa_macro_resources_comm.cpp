@@ -24,7 +24,7 @@
 
 #include "pypto/ir/pipe.h"
 #include "pypto/sync/isa_macro_resources.h"
-#include "src/backend/common/isa_macro_resources.h"
+#include "src/backend/ascend/isa_macro_resources.h"
 
 namespace pypto::backend {
 namespace {

@@ -308,8 +308,7 @@ def test_older_version_still_leaves_the_generated_pto(tmp_path, monkeypatch):
     root = tmp_path / "ptoas-bin"
     ptoas = _make_versioned_ptoas(root / "bin" / "ptoas", f"ptoas {_OLDER}")
     monkeypatch.setenv("PTOAS_ROOT", str(root))
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: [])
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: [])
     out = tmp_path / "out"
 
     with pytest.raises(RuntimeError, match=rf"requires PTOAS >= {PTOAS_MIN_VERSION}"):

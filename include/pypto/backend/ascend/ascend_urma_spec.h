@@ -16,6 +16,8 @@
 
 namespace pypto::backend {
 
+inline constexpr char kUrmaScatterScratchParam[] = "__urma_scatter_scratch";
+
 struct AscendUrmaSpec {
   /// One private descriptor cache line per physical AIV.
   int64_t scatter_scratch_bytes = 0;

@@ -397,13 +397,8 @@ def _invoke_compiled(
 
 
 def _default_platform(backend_type: BackendType) -> str:
-    """Return the default simulator platform for a backend type.
-
-    The mapping from backend to platform name lives on the per-backend
-    BackendHandler so adding a new backend only requires implementing the
-    handler.
-    """
-    return _backend_core.get_backend_instance(backend_type).get_handler().get_default_sim_platform()
+    """Return the simulator platform provided by the selected backend."""
+    return _backend_core.get_backend_instance(backend_type).get_default_sim_platform()
 
 
 def _reload_platform(
@@ -704,7 +699,7 @@ class CompiledProgram(_RuntimeFacade):
 
         *sub_chip_names* is the layout the caller's codegen just emitted --
         ``ir.compile`` passes
-        :func:`~pypto.backend.pto_backend.multi_chip_orch_names` of the program it
+        the compile driver’s ``multi_chip_orch_names`` of the program it
         compiled, and :meth:`from_dir` passes ``[]`` because a top-level
         ``compiled_meta.json`` is only ever written for a single-orch build. It is
         authoritative *including when empty*: an empty list states "this build's one

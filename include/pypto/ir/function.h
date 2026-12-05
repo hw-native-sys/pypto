@@ -463,7 +463,7 @@ inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
  * Value type: ``bool``. Written by ``LowerAutoVectorSplit`` (pass 23) and
  * ``SplitVectorKernel`` (pass 26) onto the AIV lane, and by
  * ``ExpandMixedKernel`` (pass 24) for the backend-inferred no-split case
- * (``BackendHandler::RequiresNoSplitDualAivDispatch``). Read by PTO codegen
+ * (``AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch``). Read by PTO codegen
  * (``PTOCodegen::IsDualAivDispatchFunction`` — subblock-aware emission),
  * orchestration codegen (both-lanes MixedKernel dispatch) and
  * ``VerifyHardSyncallOccupancy`` (a dual-dispatched AIV kernel is a mixed-kernel

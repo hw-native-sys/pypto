@@ -12,7 +12,7 @@
 /// AutoTileMatmulL0
 /// ----------------
 /// For each ``tile.matmul``, ``tile.matmul_acc``, or ``tile.matmul_bias`` with
-/// static 2D operands, picks an L0 tile shape ``(m, n, k)`` from the active ``BackendHandler``'s
+/// static 2D operands, picks an L0 tile shape ``(m, n, k)`` from the active ``Backend``'s
 /// L0 capacities (via ``utils::ChooseL0Tile``) and rewrites the call into a
 /// K-loop.  The right (B) operand must be ``Mat``-resident; the left (A)
 /// operand may be ``Mat`` (the QK pattern) or ``Vec`` (the fused-attention
@@ -168,7 +168,6 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -2251,7 +2250,6 @@ std::optional<std::pair<std::vector<StmtPtr>, VarPtr>> TryFoldMatScratch(const M
   const auto* ctx = PassContext::Current();
   const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
   const auto* l0 = backend->GetExtension<backend::AscendL0Spec>();
-  const auto* handler = backend->GetHandler();
   const bool requires_low_precision = l0 && l0->requires_low_precision_mat_scratch;
   if (requires_low_precision && scratch_dtype != DataType::BF16 && scratch_dtype != DataType::FP16) {
     hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-009",
@@ -2267,7 +2265,7 @@ std::optional<std::pair<std::vector<StmtPtr>, VarPtr>> TryFoldMatScratch(const M
   INTERNAL_CHECK_SPAN(result_ty, sp) << "Internal error: matmul result is not a TileType";
   // Necessary capacity gate: the Mat scratch alone must fit. The allocator still
   // performs the full live-range/packing check later.
-  const uint64_t mat_capacity = handler ? handler->GetCapacityBytes(MemorySpace::Mat) : 0;
+  const uint64_t mat_capacity = backend->GetMemSize(MemorySpace::Mat);
   const uint64_t scratch_bytes =
       static_cast<uint64_t>(t.M) * static_cast<uint64_t>(t.N) * DTypeBytes(scratch_dtype);
   if (mat_capacity > 0 && scratch_bytes > mat_capacity) {
@@ -2483,11 +2481,10 @@ class AutoTileMutator : public IRMutator {
           // assembles (and drops it), or defers it when the scratch exceeds Mat
           // capacity — in which case the cast must stay (we must not collapse an
           // oversized [M, N] into one impossible full-window assemble here).
-          const auto* bh_ctx = PassContext::Current();
-          const auto* bh = bh_ctx ? bh_ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
-          const uint64_t l0c_bytes = bh ? bh->GetCapacityBytes(MemorySpace::Acc) : 0;
+          const auto* backend = PassContext::CurrentBackend();
+          const uint64_t l0c_bytes = backend->GetMemSize(MemorySpace::Acc);
           const auto acc_bytes = src_acc && m_ci && n_ci
-                                     ? utils::StaticPhysicalAllocationBytes(src_ty, MemorySpace::Acc, bh)
+                                     ? utils::StaticPhysicalAllocationBytes(src_ty, MemorySpace::Acc, backend)
                                      : std::optional<uint64_t>{};
           if (src_acc && m_ci && n_ci && l0c_bytes && acc_bytes && *acc_bytes <= l0c_bytes) {
             const Var* cb = cast_as->var_.get();

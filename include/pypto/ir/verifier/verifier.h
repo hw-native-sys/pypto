@@ -16,13 +16,14 @@
 #include <string>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
-#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/program.h"
 
 namespace pypto {
+namespace backend {
+class Backend;
+}
 namespace ir {
 
 /**
@@ -111,35 +112,16 @@ PropertyVerifierPtr CreateAccToGmStoreValidPropertyVerifier();
 /**
  * @brief Factory for the Acc->Mat FIXPIPE-epilogue property verifier
  *
- * Checks that scaled or activated extracts and assembles use an Acc-to-Mat
+ * Checks that FIXPIPE moves, extracts and assembles use an Acc-to-Mat
  * writeback supported by the target. Per-column moves and extracts require
- * Scaling memory on the target. The Acc->GM
- * half of the same contract is ``AccToGmStoreValid``.
+ * Scaling memory on the target. The Acc->GM half of the same contract is ``AccToGmStoreValid``.
  *
  * @return Shared pointer to FixpipeEpilogueValid PropertyVerifier
  */
 PropertyVerifierPtr CreateFixpipeEpilogueValidPropertyVerifier();
 
 /// Return an error for a resolved FIXPIPE extract unsupported on this target, or an empty string.
-std::string GetFixpipeExtractError(const backend::BackendHandler& handler, const CallPtr& call);
-
-/**
- * @brief List the fix-pipe pre-quant destinations reachable from @p src_dtype
- *
- * Both halves of the epilogue contract reject a dtype pair, and a diagnostic
- * that only refuses leaves the author guessing which dtype would work. Shared
- * so the Acc->Mat and Acc->GM messages cannot drift apart while describing the
- * same backend table.
- *
- * @param handler Backend whose table is consulted
- * @param src_dtype Accumulator element type
- * @param dest Which writeback is being described
- * @param packed_control Whether the operand supplies a packed hardware control word
- * @return Slash-separated dtype names, or "none" when the source reaches nothing
- */
-std::string DescribeFixpipePreQuantTargets(const backend::BackendHandler& handler, DataType src_dtype,
-                                           backend::BackendHandler::FixpipeDest dest,
-                                           bool packed_control = false);
+std::string GetFixpipeExtractError(const backend::Backend& backend, const CallPtr& call);
 
 /**
  * @brief Factory for the Acc compact-mode property verifier
@@ -159,7 +141,7 @@ PropertyVerifierPtr CreateAccCompactValidPropertyVerifier();
  * Checks every atomic-add write into GM (``tile.store`` / ``tensor.assemble`` /
  * ``pld.tensor.put`` / ``pld.tile.put`` / ``pld.tensor.remote_store`` /
  * ``pld.tile.remote_store``) against
- * ``BackendHandler::SupportsBf16AtomicAdd``. Listed in
+ * ``Backend::CheckOpSupport``. Listed in
  * ``GetStructuralProperties()``, so it is verified at pipeline input on the
  * user's own IR.
  * @return Shared pointer to AtomicAddDtypeValid PropertyVerifier

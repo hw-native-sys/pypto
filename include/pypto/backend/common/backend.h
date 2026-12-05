@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/common.h"
@@ -40,7 +41,12 @@ namespace codegen {
 class CodegenBase;
 }  // namespace codegen
 
+namespace sync {
+class ResourceCatalog;
+}
+
 namespace ir {
+class PassPipeline;
 class Call;
 using CallPtr = std::shared_ptr<const Call>;
 }  // namespace ir
@@ -49,15 +55,7 @@ namespace backend {
 
 // Forward declarations
 class Backend;
-class BackendHandler;
-
-/**
- * @brief Backend type identifier for selecting backend instance
- */
-enum class BackendType {
-  Ascend910,  ///< 910 backend (A2/A3 PTO assembly codegen)
-  Ascend950,  ///< 950 PTO backend
-};
+struct BackendLoweringOptions;
 
 /**
  * @brief Get the singleton backend instance for the given type
@@ -67,17 +65,16 @@ enum class BackendType {
  */
 const Backend* GetBackendInstance(BackendType type);
 
-/// Built-in targets in stable registration order.
+/// Built-in targets in ascending backend type order.
 [[nodiscard]] const std::vector<const Backend*>& GetBuiltInBackends();
 
 /**
  * @brief Convert BackendType enum to a human-readable string.
  *
- * Used in error messages and logging. Adding a new BackendType requires
- * updating this function so diagnostics stay readable.
+ * Uses the display name registered with the singleton.
  *
  * @param type Backend type
- * @return Display name (e.g. "Ascend910", "Ascend950")
+ * @return Display name
  */
 std::string BackendTypeToString(BackendType type);
 
@@ -290,10 +287,11 @@ class Backend {
   /// Look up a qualified ISA macro's signal occupancy independently of PyPTO lowering coverage.
   /// The symbolic claims still require invocation binding. Missing names return nullopt, which does
   /// not certify unknown external implementations as signal-free.
-  [[nodiscard]] std::optional<sync::IsaMacroResources> FindIsaMacroResources(const std::string& name) const;
+  [[nodiscard]] virtual std::optional<sync::IsaMacroResources> FindIsaMacroResources(
+      const std::string& name) const;
 
   /// Sorted snapshot of registered ISA macros with nonempty signal claims for this target.
-  [[nodiscard]] std::vector<std::string> GetIsaMacroNames() const;
+  [[nodiscard]] virtual std::vector<std::string> GetIsaMacroNames() const;
 
   /**
    * @brief List the operators actually registered for this backend, sorted by name.
@@ -354,7 +352,7 @@ class Backend {
    * @brief Total physical core count of a given core type across the whole SoC.
    *
    * Sums the per-cluster core counts of the requested type, weighted by cluster
-   * and die multiplicities (e.g. Ascend910: 48 VECTOR / 24 CUBE cores).
+   * and die multiplicities.
    *
    * @param core_type Core type to count (VECTOR / CUBE)
    * @return Number of physical cores of that type (0 if none)
@@ -388,7 +386,7 @@ class Backend {
   /**
    * @brief Get backend type name for serialization
    *
-   * @return Backend type name (e.g., "910", "950")
+   * @return Backend type name
    */
   [[nodiscard]] virtual std::string GetTypeName() const = 0;
 
@@ -407,18 +405,11 @@ class Backend {
     return *static_cast<const ExtT*>(RequireExtensionRaw(std::type_index(typeid(ExtT)), typeid(ExtT).name()));
   }
 
-  /**
-   * @brief Get the per-backend behaviour dispatch handler.
-   *
-   * Returns the backend-owned BackendHandler singleton for legacy dispatch.
-   *
-   * Passes should prefer the convenience accessor
-   * `ir::PassContext::CurrentBackendHandler()`.
-   * Codegen objects that already hold a Backend* may call this directly.
-   *
-   * @return Pointer to the handler singleton (never null).
-   */
-  [[nodiscard]] virtual const BackendHandler* GetHandler() const = 0;
+  [[nodiscard]] virtual std::string GetTargetName() const { return GetTypeName(); }
+  [[nodiscard]] virtual std::string GetDefaultSimPlatform() const { return ""; }
+  [[nodiscard]] const sync::ResourceCatalog* GetSyncResourceCatalog() const;
+  virtual void PopulateLoweringPasses(ir::PassPipeline& pipeline,
+                                      const BackendLoweringOptions& options) const;
 
   /**
    * @brief Get the SoC structure

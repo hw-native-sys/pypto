@@ -13,7 +13,7 @@ A bf16 atomic-add into global memory lowers to pto-isa ``SetAtomicAdd<bfloat16_t
 A5 (Ascend950) one does not. The distributed paths are the same mechanism, not
 parallel ones — pto-isa's comm ``TPut`` lands each chunk with
 ``TSTORE_IMPL<..., AtomicAdd>``, and remote_store emits a ``pto.tstore``
-directly — so one predicate (``BackendHandler::SupportsBf16AtomicAdd``) governs
+directly — so one predicate (``Backend::CheckOpSupport``) governs
 every atomic site: ``tile.store``, ``tensor.assemble``, ``pld.tensor.put``,
 ``pld.tile.put``, ``pld.tensor.remote_store`` and ``pld.tile.remote_store``.
 

@@ -9,7 +9,6 @@
 
 import re
 from pathlib import Path
-from types import SimpleNamespace
 
 import pypto.language as pl
 import pytest
@@ -96,8 +95,7 @@ def test_mixed_group_keeps_ptoas_options_when_rebuilding(tmp_path, monkeypatch):
         Path(output_path).write_text("generated cpp")
 
     monkeypatch.setattr(pto_backend, "_run_ptoas", fake_run_ptoas)
-    handler = SimpleNamespace(get_extra_ptoas_flags=lambda: [])
-    monkeypatch.setattr(pto_backend._backend_core, "get_handler", lambda: handler)
+    monkeypatch.setattr(pto_backend, "_get_extra_ptoas_flags", lambda: [])
     planner = pto_backend._group_memory_planner(members, passes.MemoryPlanner.PYPTO)
     assert pto_backend._compile_pto_module(emitted, "mixed", str(tmp_path), planner) == "generated cpp"
 
