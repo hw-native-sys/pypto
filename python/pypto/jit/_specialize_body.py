@@ -964,9 +964,10 @@ class BodyTransformer(ast.NodeTransformer):
         # Reverse map: generated alias → original user variable name.
         # Used to rewrite error messages so users see their original names.
         self._alias_to_original: dict[str, str] = {}
-        # Tracks the scope depth at which each variable was first assigned.
-        # Rebindings at a deeper scope (e.g. inside a for/with) are loop-carried
-        # updates and must NOT be renamed.
+        # Tracks each binding's owning depth: its first store, or the enclosing
+        # scope publishing a branch result or loop carry. Nested stores update
+        # that binding; stores at or outside its depth start a new lifetime.
+        # Alias allocation remains monotonic across these lifetime changes.
         self._assign_depth: dict[str, int] = {}
         self._scope_depth: int = 0
         self._loop_scope_depth: int = 0
@@ -1164,9 +1165,14 @@ class BodyTransformer(ast.NodeTransformer):
         )
 
     def _needs_alpha_rename(self, name: str) -> bool:
+        # Only writes nested within an owning scope can update its binding.
+        # A store after leaving a branch starts a new lifetime as well.
+        # Recorded Graph stores retain the identity written by device bodies;
+        # the capture machinery restores that tensor beneath local TaskIds.
         # A folded name has no IR binding for the Graph body to assign to.
         return (
             self._scope_depth == self._assign_depth[name]
+            or (self._scope_depth < self._assign_depth[name] and self._graph_captures is None)
             or (name in self._branch_merges and self._assign_depth[name] >= self._loop_scope_depth)
             or (
                 self._graph_captures is not None
@@ -2339,19 +2345,19 @@ class BodyTransformer(ast.NodeTransformer):
 
     def _loop_candidate_assignments(
         self, statements: list[ast.stmt], conditions: Mapping[int, bool | None]
-    ) -> Iterator[tuple[ast.Assign | ast.AnnAssign, int, frozenset[str], bool]]:
+    ) -> Iterator[tuple[ast.Assign | ast.AnnAssign, frozenset[str], bool]]:
         """Visit live stores through transparent regions without capturing loop targets."""
-        pending: list[tuple[Iterator[ast.stmt], int, frozenset[str], bool]] = []
+        pending: list[tuple[Iterator[ast.stmt], frozenset[str], bool]] = []
 
-        def enqueue(body: list[ast.stmt], depth: int, shadowed: frozenset[str], nested_loop: bool) -> None:
+        def enqueue(body: list[ast.stmt], shadowed: frozenset[str], nested_loop: bool) -> None:
             if self._falls_through(body, self._scalar_names, self._scalar_types) or self._has_control_exit(
                 body, include_returns=False
             ):
-                pending.append((iter(body), depth, shadowed, nested_loop))
+                pending.append((iter(body), shadowed, nested_loop))
 
-        enqueue(statements, self._scope_depth, frozenset(), False)
+        enqueue(statements, frozenset(), False)
         while pending:
-            block, depth, shadowed, nested_loop = pending[-1]
+            block, shadowed, nested_loop = pending[-1]
             stmt = next(block, None)
             if stmt is None:
                 pending.pop()
@@ -2359,7 +2365,7 @@ class BodyTransformer(ast.NodeTransformer):
             if not self._falls_through([stmt], self._scalar_names, self._scalar_types):
                 pending.pop()
             if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                yield stmt, depth, shadowed, nested_loop
+                yield stmt, shadowed, nested_loop
             elif isinstance(stmt, ast.With) and not (_with_scope_names(stmt) & {"simt_scope", "graph"}):
                 # Device and runtime scopes export body bindings. Dispatch
                 # captures are owned by the scope header, not its body stores.
@@ -2369,7 +2375,7 @@ class BodyTransformer(ast.NodeTransformer):
                     if item.optional_vars is not None
                     for name in self._names_by_ctx(item.optional_vars, ast.Store)
                 )
-                enqueue(stmt.body, depth + 1, shadowed | captures, nested_loop)
+                enqueue(stmt.body, shadowed | captures, nested_loop)
             elif isinstance(stmt, ast.If):
                 condition = self._scan_condition(stmt.test, self._used_names, {}, {})
                 condition = conditions.get(id(stmt), condition)
@@ -2378,57 +2384,53 @@ class BodyTransformer(ast.NodeTransformer):
                     if condition is None
                     else [stmt.body if condition else stmt.orelse]
                 )
-                child_depth = depth + int(condition is None or self._if_has_capture(stmt))
                 for body in reversed(bodies):
-                    enqueue(body, child_depth, shadowed, nested_loop)
+                    enqueue(body, shadowed, nested_loop)
             elif isinstance(stmt, (ast.For, ast.While)):
                 if _statically_empty_loop(stmt):
-                    enqueue(stmt.orelse, depth, shadowed, nested_loop)
-                    enqueue(self._empty_loop_assignments(stmt), depth, shadowed, nested_loop)
+                    enqueue(stmt.orelse, shadowed, nested_loop)
+                    enqueue(self._empty_loop_assignments(stmt), shadowed, nested_loop)
                     continue
                 nested_shadowed = (
                     shadowed | self._names_by_ctx(stmt.target, ast.Store)
                     if isinstance(stmt, ast.For)
                     else shadowed
                 )
-                enqueue(stmt.body, depth + 1, nested_shadowed, True)
+                enqueue(stmt.body, nested_shadowed, True)
 
     def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str], list[str]]:
         """Classify loop-body name collisions into ``(carried, fresh, deferred)``.
 
         A name is considered only if it (1) is already in ``_assign_count`` and
-        (2) had its first assignment at the candidate store's scope depth,
-        including nested conditionals, loops, and transparent scope wrappers.
-        A pending join at an enclosing depth is also considered when the body
-        definitely overwrites it before any read. Such a name is:
+        (2) belongs to a previous loop body or one of its nested scopes.
+        Sibling locals need not have matching conditional or wrapper depths.
+        A pending join at an enclosing depth is also considered when every body
+        read follows a write. Unobserved skipped paths stay deferred. Such a name is:
 
         - *carried* — a genuine loop-carried rebind — when it is upward-exposed
-          (read before written), or a skipped write would lose its incoming
-          alias or folded value.
+          (read before written).
           It needs a bridge assignment
           (``x_v1 = x``) so the carried value threads across the loop boundary.
         - *fresh* — a new body-local that merely reuses a sibling scope's name
-          and is definitely written before any read. It needs no entry bridge;
-          a deferred exit join preserves the predecessor only if a later read
-          can observe the zero-trip path.
+          and is written before any body read. It needs no entry bridge;
+          deferred joins preserve the predecessor only if a later read can
+          observe a skipped store or the zero-trip path.
         - *deferred* — a pure store belonging to a nested loop. Its own loop
           classifies the binding; this loop retains only the zero-trip exit.
 
         Depth alone cannot tell these apart — two sibling loop bodies share a
-        depth.  ``visit_For`` drops *fresh* names from the rename bookkeeping so
-        the body re-declares them cleanly, exactly how the ``@pl.program``
-        parser scopes sibling loop bodies.
+        depth. Fresh locals receive distinct aliases without a bridge reading
+        the sibling's value. Their first store establishes the new lifetime.
         """
         carried: list[str] = []
         fresh: list[str] = []
         deferred: list[str] = []
         seen: set[str] = set()
-        # A read before a definite write, or a skipped write, needs a predecessor.
+        # Only a read before a definite write requires an incoming body value.
         exposed: set[str] = set()
-        written: set[str] = set()
         conditions = self._loop_condition_values(statements)
-        self._collect_upward_exposed(statements, written, exposed, may_skip_loops=True, conditions=conditions)
-        for stmt, depth, shadowed, nested_loop in self._loop_candidate_assignments(statements, conditions):
+        self._collect_upward_exposed(statements, set(), exposed, may_skip_loops=True, conditions=conditions)
+        for stmt, shadowed, nested_loop in self._loop_candidate_assignments(statements, conditions):
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             # Collect every stored name — covers plain, tuple-unpacking
             # (``x, y = ...``) and chained (``a = b = ...``) targets.
@@ -2439,27 +2441,18 @@ class BodyTransformer(ast.NodeTransformer):
                     if name in seen or name in shadowed:
                         continue
                     if name in self._branch_merges and name not in exposed:
-                        if nested_loop:
-                            seen.add(name)
-                            deferred.append(name)
-                            continue
-                        if name in written:
-                            # A definite overwrite needs no incoming join,
-                            # including one owned by an enclosing scope.
-                            seen.add(name)
-                            fresh.append(name)
-                            continue
-                    if name in self._assign_count and depth == self._assign_depth.get(name, -1):
+                        # A pure store needs no incoming join, even under a
+                        # guard. Deferred joins still preserve skipped writes
+                        # for a later read outside this body.
+                        seen.add(name)
+                        (deferred if nested_loop else fresh).append(name)
+                        continue
+                    if name in self._assign_count and self._scope_depth <= self._assign_depth.get(name, -1):
                         seen.add(name)
                         if nested_loop and name not in exposed:
                             deferred.append(name)
                             continue
-                        skipped_alias = name not in written and (
-                            self._var_renames.get(name, name) != name
-                            or name in self._branch_merges
-                            or self._active_shape_fold(name) is not None
-                        )
-                        (carried if name in exposed or skipped_alias else fresh).append(name)
+                        (carried if name in exposed else fresh).append(name)
         return carried, fresh, deferred
 
     def _forget_rename_bookkeeping(self, name: str) -> None:
@@ -2467,8 +2460,7 @@ class BodyTransformer(ast.NodeTransformer):
 
         After this call ``name`` is unknown to the renamer, so the next
         assignment to it is treated as a first binding (no rename, no bridge).
-        Used to discard sibling-scope locals — fresh loop-body locals and
-        then-branch locals — that must not leak into a sibling scope.
+        Used for loop-header names that shadow the enclosing binding.
         """
         self._assign_count.pop(name, None)
         self._assign_depth.pop(name, None)
@@ -2516,14 +2508,30 @@ class BodyTransformer(ast.NodeTransformer):
                     )
         return self._bindings()
 
-    def _reset_fresh_loop_bindings(self, names: list[str]) -> None:
+    def _prepare_fresh_loop_bindings(self, node: ast.For | ast.While, names: list[str]) -> None:
         for name in names:
-            if name in self._branch_merges:
-                # The first store discards the join and allocates a new name,
-                # avoiding a type-changing redefinition of an enclosing local.
-                self._assign_depth[name] = self._scope_depth + 1
-            else:
-                self._forget_rename_bookkeeping(name)
+            if name not in self._branch_merges:
+                # Keep the predecessor lazy: a guarded store may be skipped,
+                # but an independent local must not read a sibling's value.
+                # Reuse the declared alias if this predecessor is observed so
+                # skipped stores see the current loop value on later iterations.
+                alias = self._var_renames.get(name, name)
+                folded = self._active_shape_fold(name)
+                value = (
+                    ast.Constant(value=folded) if folded is not None else ast.Name(id=alias, ctx=ast.Load())
+                )
+                meta = self._meta.get(alias) if self._var_renames.get(name) != name else None
+                self._branch_merges[name] = _BindingMerge(
+                    [(self._binding_prefixes.setdefault(id(node), []), value)],
+                    meta,
+                    target_alias=alias,
+                    entry_alias=alias,
+                    static_shape=_static_tensor_shape(meta) if meta is not None else None,
+                    dtype=meta.dtype if meta is not None else None,
+                )
+            # The first store discards the pending predecessor and allocates a
+            # distinct identity at its actual depth, including nested guards.
+            self._assign_depth[name] = self._scope_depth + 1
             self._shape_inlined.pop(name, None)
 
     def _make_bridge_assignments(self, rebind_vars: list[str]) -> list[ast.stmt]:
@@ -2854,13 +2862,12 @@ class BodyTransformer(ast.NodeTransformer):
     def visit_For(self, node: ast.For) -> ast.stmt | list[ast.stmt]:
         """Visit For loop, incrementing scope depth for its body.
 
-        Before entering the body, classify same-depth name collisions
+        Before entering the body, classify name collisions with sibling locals
         (:meth:`_classify_loop_locals`).  A *carried* name gets a bridge
         assignment (``x_v1 = x``) before the loop plus a rename inside it,
         preserving loop-carried semantics across two sibling loops.  A *fresh*
-        name — a new body-local that merely reuses a sibling loop's name — is
-        dropped from the rename bookkeeping so the body re-declares it cleanly:
-        neither bridged nor renamed.
+        name — a new body-local that merely reuses a sibling loop's name —
+        starts a separate lifetime with a fresh alias and no incoming bridge.
 
         Pure stores owned by a nested loop keep their bookkeeping until that
         loop classifies them. Deferred exit joins cover skipped outer loops.
@@ -2912,9 +2919,9 @@ class BodyTransformer(ast.NodeTransformer):
                 nonempty=_literal_loop_has_iterations(node) is True,
                 overwritten=self._first_iteration_overwrites(node) if zero_trip_names else set(),
             )
-            # Fresh names: forget the same-depth sibling binding so the body's
-            # assignment is treated as a first binding (no rename, no bridge).
-            self._reset_fresh_loop_bindings(fresh)
+            # Fresh locals get separate identities without reading the sibling
+            # binding. Their first stores establish the new assignment depths.
+            self._prepare_fresh_loop_bindings(node, fresh)
             self._scope_depth += 1
             self._loop_scope_depth = self._scope_depth
             with (
@@ -2979,7 +2986,7 @@ class BodyTransformer(ast.NodeTransformer):
             bridges = self._make_bridge_assignments(list(dict.fromkeys([*carried, *folded])))
             self._while_runtime_names = outer_runtime_names | runtime_names
             loop_entry = self._loop_entry_bindings(zero_trip_names)
-            self._reset_fresh_loop_bindings(fresh)
+            self._prepare_fresh_loop_bindings(node, fresh)
         self._scope_depth += 1
         outer_loop_depth = self._loop_scope_depth
         self._loop_scope_depth = self._scope_depth
@@ -3175,11 +3182,12 @@ class BodyTransformer(ast.NodeTransformer):
         self._var_renames = entry.renames.copy()
         self._branch_merges = entry.merges.copy()
 
-        # A name published by this If is an enclosing binding, not a fresh
-        # sibling-loop local. This also makes a later pure store replace an
-        # unread join without first materializing its dead inputs.
-        for name in self._assign_count.keys() - entry.counts.keys():
-            self._assign_depth[name] = self._loop_carried_depths.get(name, self._scope_depth)
+        # A one-arm local keeps its defining depth unless a later iteration
+        # can read it before a definite write. Actual joins and explicit yields
+        # publish their own results below; merely appearing in a branch does
+        # not make a local an enclosing binding.
+        for name in (self._assign_count.keys() - entry.counts.keys()) & self._loop_carried_depths.keys():
+            self._assign_depth[name] = self._loop_carried_depths[name]
 
         # A name defined on just one path has no competing value on the other.
         # Keep the defining path's latest alias (or pending nested join), as

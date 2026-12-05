@@ -46,7 +46,7 @@ from pypto.jit.specializer import (
 )
 from pypto.language.diagnostics import ParserTypeError
 from pypto.language.parser.diagnostics import ParserSyntaxError, UndefinedVariableError
-from pypto.pypto_core import DataType, Error, ir, passes
+from pypto.pypto_core import DataType, ir, passes
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
 # ---------------------------------------------------------------------------
@@ -2516,13 +2516,13 @@ class TestVariableRebinding:
 
     def test_parallel_for_simple_rebind(self):
         """Two sibling for loops, each a *fresh* (non-loop-carried) local of the
-        same name, are left untouched.
+        same name, receive separate identities without an incoming bridge.
 
         ``x`` is written before it is read in each loop body, so it is a fresh
         per-loop local — not a carried value.  The renamer must NOT bridge it:
         a bridge ``x_v1 = x`` would read loop ``i``'s local outside loop ``i``.
-        Both loops keep ``x`` and ``y`` reads it directly; the parser scopes
-        the sibling bodies, exactly as for a hand-written ``@pl.program``.
+        A later read still observes the first loop's value if the second loop
+        executes zero times, so the exit publishes the latest value as ``x``.
         """
         src = """
             def f():
@@ -2533,8 +2533,9 @@ class TestVariableRebinding:
                 y = x
         """
         out = self._transform(src)
-        assert "x_v1" not in out  # fresh local — neither bridged nor renamed
-        assert "y = x" in out  # reads the leaked `x` directly, no bridge
+        assert "x_v1 = b" in out
+        assert "x_v1 = x" not in out  # no read of the sibling's local on entry
+        assert "y = x" in out  # deferred exit preserves the zero-trip path
 
     def test_parallel_for_carried_rebind(self):
         """A genuine carry across sibling loops still gets a bridge.
@@ -2580,7 +2581,9 @@ class TestVariableRebinding:
                 return out
         """
         out = self._transform(src)
-        assert "row_v1" not in out  # fresh inner local — no bridge, no rename
+        assert "row_v1 = sb * 8 + 16" in out
+        assert "row_v1 = row" not in out  # no read outside the defining loop
+        assert "pl.assemble(out, a, [row_v1, 0])" in out
 
     def test_if_else_branch_rebind(self):
         """The same name assigned in both branches of an if/else is left alone.
@@ -5541,6 +5544,105 @@ def test_jit_pure_overwrite_does_not_publish_dead_tensor_join():
     assert entry.compile(config=RunConfig(backend_type=BackendType.Ascend910)).program is not None
 
 
+@pytest.mark.parametrize("nested_first,nested_second", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_jit_sibling_guarded_scalar_locals_have_distinct_bindings(nested_first, nested_second, repeat):
+    """An INDEX temporary and an INT32 temporary belong to separate kernels.
+
+    Each read follows its own guarded definition. Neither local needs an
+    incoming value or a shared type, even when the guards have different depths.
+    """
+
+    @pl.jit
+    def entry(a: pl.Tensor[[16], pl.INT32], out: pl.InOut[pl.Tensor[[16], pl.INT32]]):
+        with pl.spmd(1):
+            block = pl.tile.get_block_idx()
+            for row in pl.range(16):
+                if row < 8:
+                    if nested_first:
+                        if row < 4:
+                            relative = row + block
+                            if repeat:
+                                relative = relative + 1
+                            out = pl.write(out, [row], pl.cast(relative, pl.INT32))
+                    else:
+                        relative = row + block
+                        if repeat:
+                            relative = relative + 1
+                        out = pl.write(out, [row], pl.cast(relative, pl.INT32))
+        with pl.spmd(1):
+            block = pl.tile.get_block_idx()
+            for row in pl.range(16):
+                if row < 8:
+                    if nested_second:
+                        if row < 4:
+                            relative = pl.read(a, [row + block])
+                            out = pl.write(out, [row], relative)
+                    else:
+                        relative = pl.read(a, [row + block])
+                        out = pl.write(out, [row], relative)
+        return out
+
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
+def test_jit_overwrite_after_guard_starts_enclosing_binding():
+    """Leaving a branch does not turn its local into a mutable outer slot."""
+
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16], pl.INT32],
+        out: pl.InOut[pl.Tensor[[16], pl.INT32]],
+        flag: pl.Scalar[pl.BOOL],
+    ):
+        with pl.spmd(1):
+            block = pl.tile.get_block_idx()
+            if flag:
+                value = block
+                out = pl.write(out, [0], pl.cast(value, pl.INT32))
+            value = pl.read(a, [0])
+            out = pl.write(out, [1], value)
+        return out
+
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
+def test_jit_guarded_sibling_store_does_not_publish_unused_predecessors():
+    """An enclosing guard must not force dead results from earlier kernels."""
+
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[16], pl.INT32],
+        out: pl.InOut[pl.Tensor[[16], pl.INT32]],
+        flag: pl.Scalar[pl.BOOL],
+    ):
+        with pl.spmd(1):
+            block = pl.tile.get_block_idx()
+            for row in pl.range(16):
+                if row < 8:
+                    value = row + block
+                    out = pl.write(out, [row], pl.cast(value, pl.INT32))
+        if flag:
+            with pl.spmd(1):
+                second_block = pl.tile.get_block_idx()
+                for second_row in pl.range(16):
+                    if second_row < 8:
+                        value = pl.read(a, [second_row + second_block])
+                        out = pl.write(out, [second_row], value)
+        with pl.spmd(1):
+            third_block = pl.tile.get_block_idx()
+            for third_row in pl.range(16):
+                if third_row < 8:
+                    value = pl.cast(pl.read(a, [third_row + third_block]), pl.FP32)
+                    out = pl.write(out, [third_row], pl.cast(value, pl.INT32))
+        return out
+
+    compiled = entry.compile(config=RunConfig(backend_type=BackendType.Ascend910))
+    assert compiled.program is not None
+
+
 @pytest.mark.parametrize("dead_tensor_write, loop_guard", [(False, False), (True, False), (False, True)])
 def test_jit_live_shape_scan_keeps_unroll_constant(dead_tensor_write, loop_guard):
     @pl.jit
@@ -5605,6 +5707,27 @@ def _run_branch_source(source: str, *args: Any, tensor_meta: dict[str, TensorMet
     }
     exec(_transform_branch_source(source, tensor_meta), namespace)
     return namespace["f"](*args)
+
+
+@pytest.mark.parametrize("trips", [0, 1, 3])
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("loop", ["for j in pl.range(trips):", "while i < trips:"])
+def test_sibling_guarded_overwrite_preserves_skipped_values(loop, trips, repeat):
+    source = f"""
+        def f(trips, repeat):
+            for first in pl.range(1):
+                x, y = 1, 2
+                if repeat:
+                    x, y = 2, 1
+            i = 0
+            {loop}
+                if i == 0:
+                    x, y = 3, 4
+                i = i + 1
+            return x, y
+    """
+    expected = (3, 4) if trips else (2, 1) if repeat else (1, 2)
+    assert _run_branch_source(source, trips, repeat) == expected
 
 
 @pytest.mark.parametrize("trips", [0, 1, 2])
@@ -5788,20 +5911,7 @@ def test_shape_write_without_if_keeps_zero_trip_predecessor(trips):
     assert _run_branch_source(source, None, trips) == (64 if trips else 0)
 
 
-@pytest.mark.parametrize(
-    "shape_write",
-    [
-        pytest.param(
-            False,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=Error,
-                reason="Existing ConvertToSSA failure for branch yields in an implicit loop (4cfbeb15)",
-            ),
-        ),
-        True,
-    ],
-)
+@pytest.mark.parametrize("shape_write", [False, True])
 def test_jit_branch_updates_keep_outer_loop_carry(shape_write):
     @pl.jit
     def entry(
