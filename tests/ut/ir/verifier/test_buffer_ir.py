@@ -77,6 +77,35 @@ def test_explicit_allocation_defines_a_buffer():
     assert _verify(_program(ir.AssignStmt(destination, allocation, SPAN))) == []
 
 
+@pytest.mark.parametrize(
+    "selector, destination_address, overlaps",
+    [(0, 128, False), (1, 128, True), (None, 256, True), (None, 384, False)],
+)
+def test_slot_windows_cover_every_possible_placed_address(selector, destination_address, overlaps):
+    element = ir.BufferType([1, 32], DataType.FP32, ir.MemorySpace.Vec)
+    group = _var("group", ir.MultiBufferType(element, 3))
+    source = _var("source", element)
+    destination = _var("destination", element)
+    index = _var("index", ir.ScalarType(DataType.INDEX)) if selector is None else _int(selector)
+    valid = ir.MakeTuple([], SPAN)
+    body = ir.SeqStmts(
+        [
+            ir.AssignStmt(group, _call("buffer.alloc_multi", [valid, _int(0)], group.type), SPAN),
+            ir.AssignStmt(source, _call("buffer.slot", [group, index], element), SPAN),
+            ir.AssignStmt(
+                destination, _call("buffer.alloc", [valid, _int(destination_address)], element), SPAN
+            ),
+            ir.EvalStmt(_call("buffer.recip", [source, destination]), SPAN),
+        ],
+        SPAN,
+    )
+    program = _program(body, [index] if selector is None else [])
+    if overlaps:
+        _assert_error(program, "requires disjoint")
+    else:
+        assert _verify(program) == []
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_incoming_buffer_parameter_cannot_be_redefined(nested):
     incoming = _var("incoming", ir.TupleType([_buffer_type()]) if nested else _buffer_type())

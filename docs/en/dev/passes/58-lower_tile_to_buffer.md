@@ -168,14 +168,25 @@ operands accumulate in FP32; INT8 operands accumulate in INT32. Literal and
 runtime `init_cond` select initializing or accumulating writes. Wider Acc valid
 regions use a product-shaped descriptor over the same storage. Matrix region
 carries must preserve one storage alias; arbitrary matrix carry copies, MX,
-FIFO, slots, scaled/quantized writeback and other workspace operations remain excluded.
+FIFO, scaled/quantized writeback and other workspace operations remain excluded.
 Torch debugging models fractal layouts and shared addressed matrix storage,
 including transpose relabels and product views. Only complete untouched Acc
 boxes have defined preservation outside a partially valid product.
 
+A uniform `pl.MemRef(slots=N)` can lower to one `buffer.alloc_multi`. Each use selects
+a whole slot with `buffer.slot(group, index)`; an index such as `i % 3` remains inside
+its loop. The region retains its placed base under PYPTO and DSA_RP. PTOAS receives
+an addressless region. All slots must share their descriptor and static valid extents,
+and each physical slot must satisfy the target alignment. The selector keeps kernels
+with distinct co-live loop slots, partial slot views or loop-carried handles on Tile.
+For addressed rings, allocation sizes in the same memory space must preserve the
+native base alignment under any placement order. A dynamically slotted source or
+result of `tile.gather_compare` also stays on Tile with addressed planners because
+the storage verifier needs concrete bounds for its simultaneous operands.
+
 A5 retains Tile IR until its default rollout has clean runtime acceptance.
 Other reductions, runtime-offset relabels, window region carries, strided relabels,
-assemble with incompatible pitches or window targets, slots, helper ABIs and
+assemble with incompatible pitches or window targets, helper ABIs and
 cross-core resources remain Tile in the normal pipeline. A symbolic allocation
 requiring several differently shaped or typed window parents also remains Tile,
 as does slicing a relabelled window. Existing production
@@ -571,7 +582,7 @@ FP16/FP32/INT32; BF16 transfer support does not imply arithmetic support.
 Scalar recipe inputs are converted explicitly to the destination dtype before
 Buffer calls are constructed; fill shape/dtype select the destination descriptor.
 
-Helper calls, alternate layouts, slots, and
+Helper calls, alternate layouts, and
 other operation recipes are added in subsequent migration slices. Explicit
 low-level conversion diagnoses unsupported forms. The normal pipeline applies the narrower whole-kernel selection described above.
 

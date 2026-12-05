@@ -96,6 +96,13 @@ one multi-buffer allocation; its slot count must be positive. Control-flow
 type checking compares the complete descriptors, including slot counts and
 nested tuple elements, across branch results and loop-carried values.
 
+A uniform `pl.MemRef(slots=N)` can lower to one `buffer.alloc_multi`
+when all slots share a descriptor with static valid extents and each slot
+meets the target alignment. Each `buffer.slot(group, index)` selects a whole
+slot. The default selector keeps a kernel on Tile IR if it uses partial slot
+views, carries slot handles across loop iterations, or needs distinct loop
+slots to be live at the same time.
+
 `VoidType` means a known absence of an SSA result, distinct from `UnknownType`.
 Void calls belong in `EvalStmt`; they cannot be bound to variables, passed as
 operands, packed into tuples, yielded, or returned as values. Allocation-size
@@ -116,7 +123,7 @@ parameters support dense ND rank-2 FP16/BF16/FP32/INT32 tensors with static
 physical shapes and more than one column. Arithmetic recipes impose their own
 narrower dtype contracts. Normalized Tensor returns alias those parameters;
 the native kernel still returns void. Buffer parameter ABI, native function
-results, boxed subviews, mutable view metadata at allocation, slots, helpers, and other physical layouts are not yet supported
+results, boxed subviews, mutable view metadata at allocation, helpers, and other physical layouts are not yet supported
 and produce explicit errors. Buffer type dumps use native
 `pypto.ir.BufferType(...)` constructors; binary serialization preserves their
 complete descriptors. Reparsing complete buffer-program dumps through the
