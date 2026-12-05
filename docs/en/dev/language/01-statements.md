@@ -30,6 +30,11 @@ Assignments to outer variables inside loops retain their incoming values when
 the loop executes zero times and carry updates between iterations. These
 bindings also pass through device scopes such as `pl.at`;
 SIMT-private stores and recorded Graph bodies keep their separate ownership.
+Locals defined under a conditional are not automatically promoted to enclosing
+bindings. Independent sibling-loop locals receive distinct names without reading
+the previous region's value, even when their guards have different nesting depths.
+Actual branch results, explicit yields, and reads of prior iterations still retain
+their merges and carried bindings.
 Static shape dimensions remain compile-time constants while their bindings are invariant;
 changing another dimension does not by itself invalidate an unroll bound.
 Copying the same static dimension through tuple or list targets inside a loop
