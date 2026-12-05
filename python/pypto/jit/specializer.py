@@ -2592,6 +2592,7 @@ class Specializer:
             constexpr_values=ctx.constexpr_values,
             dep_names=dep_names,
             param_names=all_param_names,
+            scalar_params=ctx.scalar_dtypes,
             initial_used_names=all_defined,
             py_globals=ctx.py_globals,
             callee_contexts=self._callee_contexts,
@@ -2602,7 +2603,7 @@ class Specializer:
                 else {}
             ),
         )
-        new_body = [transformer.visit(stmt) for stmt in func_def.body]
+        flat_body = transformer.transform_body(func_def.body)
         self._graph_rebinds[ctx.func_name] = (
             transformer.graph_rebinds if transformer.graph_rebinds or transformer.has_scope_capture else None
         )
@@ -2613,19 +2614,6 @@ class Specializer:
         # accurate than a global override.
         for alias, original in transformer.rename_map.items():
             self._rename_map.setdefault(alias, original)
-        # Filter out None (deleted statements) and flatten lists
-        flat_body: list[ast.stmt] = []
-        for item in new_body:
-            if item is None:
-                continue
-            if isinstance(item, list):
-                flat_body.extend(cast("list[ast.stmt]", item))
-            else:
-                flat_body.append(item)
-
-        if not flat_body:
-            flat_body = [ast.Pass()]
-
         # Infer the signature from the same branch-specialized body that will
         # be emitted.  The original AST remains reserved for dependency
         # discovery and call-site binding above.

@@ -6564,7 +6564,6 @@ class TestRuntimeSizedLocalExtents:
             "transitive_shape_alias",
             "annotated_shape_alias",
             "rebound_shape_alias",
-            "rebound_source_shape_alias",
         ],
     )
     def test_descriptor_reshape_local_integer_unary_plus_stays_unknown(self, source):
@@ -6587,12 +6586,6 @@ class TestRuntimeSizedLocalExtents:
             flat = pl.reshape(src, [+width])
             return flat
 
-        def rebound_source_shape_alias(src, other):
-            src = other
-            width = src.shape[1]
-            flat = pl.reshape(src, [+width])
-            return flat
-
         seed = {
             "src": TensorMeta(shape=(1, 128), dtype=DataType.INT8),
             "other": TensorMeta(shape=(1, 64), dtype=DataType.INT8),
@@ -6601,12 +6594,35 @@ class TestRuntimeSizedLocalExtents:
             "transitive_shape_alias": transitive_shape_alias,
             "annotated_shape_alias": annotated_shape_alias,
             "rebound_shape_alias": rebound_shape_alias,
-            "rebound_source_shape_alias": rebound_source_shape_alias,
         }
         metas = extract_local_tensor_metas(
             bodies[source], seed_meta=seed, discover_deps=_discover_dep_bindings
         )
         assert "flat" not in metas
+
+    def test_descriptor_reshape_rebound_source_shape_alias_folds(self, monkeypatch):
+        def body(src: pl.Tensor[[1, 128], pl.INT8], other: pl.Tensor[[1, 64], pl.INT8]):
+            src = other
+            width = 64
+            flat = pl.reshape(src, [+width])
+            return flat
+
+        get_lines = inspect.getsourcelines
+        lines, line = get_lines(body)
+        source = "".join(lines).replace("width = 64", "width = src.shape[1]")
+        monkeypatch.setattr(
+            inspect,
+            "getsourcelines",
+            lambda func: (source.splitlines(keepends=True), line) if func is body else get_lines(func),
+        )
+        entry = jit(body)
+        seed = {
+            "src": TensorMeta(shape=(1, 128), dtype=DataType.INT8),
+            "other": TensorMeta(shape=(1, 64), dtype=DataType.INT8),
+        }
+        metas = extract_local_tensor_metas(entry._func, seed_meta=seed, discover_deps=_discover_dep_bindings)
+        assert metas["flat"].shape == (64,)
+        assert isinstance(entry.lower(), ir.Program)
 
     @pytest.mark.parametrize(
         "rows_expr,total_expr,error",
