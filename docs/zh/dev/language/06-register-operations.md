@@ -119,13 +119,17 @@ API 表未列出的 dtype 均不代表已支持。
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `load(tile, offset=0, *, lanes)` | `tile`：Vec UB 内存中的源 Tile。`offset`：起始元素索引，支持 INDEX Scalar 或整数字面量。读取连续 `lanes` 个元素。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T` + FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | 从 Vec UB Tile 读取 `lanes` 个连续元素或按 32 字节整块跨步读取。`offset` 为起始元素索引，支持 INDEX Scalar 或整数字面量。 | 与 Tile 同 dtype、包含 `lanes` 个元素的 VecReg | `T`。连续读还支持 FP4E2M1X2、FP4E1M2X2、FP8E4M3FN、FP8E5M2。 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`：目标 Vec Tile。`offset`：起始元素索引。`value`：必需的 VecReg，虽然 Python 默认值为 None。`mask`：可选写掩码；仅写入激活 lane，保留目标其他元素。 | `tile` 的 Tile 别名 | `T`；value 与 Tile dtype 必须一致 |
 
 `block_stride` 是可选的静态正整数，范围为 `[1, 32767]`，单位为 **32 字节块**；
-`offset` 的单位仍是元素。省略时保留连续写入行为。令元素字节数为 `E`、
-块宽为 `B = 32 / E`，活动 lane `i` 写入元素
+`offset` 的单位为元素。省略 stride 时连续访存。令元素字节数为 `E`、
+块宽为 `B = 32 / E`，lane `i` 访问元素
 `offset + (i // B) * block_stride * B + i % B`。
+跨步 load 要求 `lanes` 为 `B` 的倍数，且实际读取的每个块均已初始化。
+PTOAS 将其降为 `vsldb`。
+单次访存的稀疏初始化证明最多检查 256 个块或已初始化区间。
+如果整个包围区间已初始化，也能证明读取安全。
 非活动 lane 和块间空隙保留原值。静态边界检查包含最后一个跨步块，初始化检查
 仅认可实际写入的活动块。动态 offset 的运行时安全由调用者保证。内存效果查询返回
 包含空隙的保守包围区间，用于依赖和生命周期分析。
@@ -323,8 +327,8 @@ with pl.reg_scope():
 
 ## Dtype 转换
 
-`convert(value, *, dtype, rounding=None, saturate=None)` 返回与输入同 lane、
-具有目标 `dtype` 的 VecReg；packed FP4 解码后的 lane 数翻倍。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
+`convert(value, *, dtype, mask=None, rounding=None, saturate=None)` 返回具有目标 `dtype` 的 VecReg。
+普通转换保持 lane 数，packed FP4 解码使 lane 数翻倍，编码使 lane 数减半。`value` 为源 VecReg。`rounding` 指定受支持收窄转换
 的舍入策略，`saturate` 显式指定是否饱和。它们不是通用开关，仅下表中的转换对可接受。
 
 | 源类型 | 目标类型 | `rounding` | `saturate` |
@@ -358,18 +362,32 @@ with pl.reg_scope():
 | FP32 | FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z（DSL 默认 R） | 必需（True 或 False） |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | 必须省略 | 必须省略 |
+| HF8 | FP32 / FP16 / BF16 | 必须省略 | 必须省略 |
+| FP32 / FP16 | HF8 | 必须省略 | 必需（True 或 False） |
+| BF16 | FP4E2M1X2 / FP4E1M2X2 | R/A/F/Z/C（DSL 默认 R） | 必须省略 |
+| INT32 | UINT16 / UINT8 | 必须省略 | 必需（True 或 False） |
+| INT16 | UINT8 | 必须省略 | 必需（True 或 False） |
+| UINT32 | INT16 | 必须省略 | 必需（True 或 False） |
+| UINT32 / UINT16 | INT8 | 必须省略 | 必需：False |
 
 R 为最近偶数舍入；A 为远离零舍入；F 为向负无穷舍入；C 为向正无穷舍入；
 Z 为向零舍入。H 在表中列出时表示 half-up 舍入。
 `saturate=True` 表示饱和转换，限制到目标类型范围；`saturate=False` 表示非饱和转换。
-同 dtype 的 DSL 转换在两个可选属性均省略时返回原寄存器。
-其余 dtype 转换对均拒绝。原始 IR/Builder 调用必须在要求舍入属性
+所有受支持的转换均可传入 `mask`，每个源 lane 对应一个谓词，未激活的源 lane 产生零。
+packed FP4 解码时，同一个源谓词控制该字节产生的两个 BF16 lane。
+BF16 编码为 packed FP4 时，掩码在打包前分别控制每个 BF16 lane。
+普通跨 dtype 转换将源掩码直接传给 `pto.vmi.vcvt`。
+PTOAS v0.79 对整数拓宽和非饱和整数收窄使用没有谓词操作数的指令。
+PyPTO 在转换前使用带谓词的位运算清零未激活的源 lane。
+Packed FP4 编码也在配对前清零未激活的 BF16 lane。
+省略 `mask` 时转换所有逻辑 lane。`convert` 要求源和目标 dtype 不同。
+原始 IR/Builder 调用必须在要求舍入属性
 的转换中显式传入归一化后的 rounding；上表默认值由 DSL 封装提供。
 
-FP8 转换保留逻辑 lane 数并产生紧凑的 FP8 值。使用
+FP8 和 HF8 转换保留逻辑 lane 数并产生紧凑的字节值。使用
 `interpret_cast(result, dtype=pl.UINT8)` 可通过整数 Tile 写出原始字节。
-FP8 算术和直接寄存器存储仍不支持。packed FP4 到 BF16 先将每个载体转换到
-原生 VMI `bf16x2`，再重解释为连续的两个 BF16 lane，无需查表。
+FP8 和 HF8 算术及直接寄存器存储仍不支持。packed FP4 转换使用原生 VMI `bf16x2`
+表示相邻的两个 BF16 lane。使用 `interpret_cast(result, dtype=pl.UINT8)` 写出 packed FP4 字节。
 
 ## 扩展 VMI 操作
 
@@ -481,7 +499,7 @@ mask，但不据此认定整个缓冲区已初始化或访问区间互不重叠�
 
 | API | PTOAS 算子 | 契约 |
 | --- | ---------- | ---- |
-| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | 保留所有位，不做数值转换。源和目标均支持 `T`；结果 lane 数为 `input_lanes * input_bits / output_bits`，必须整除。 |
+| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | 保留所有位。目标支持 `T`，源支持 `T`、FP8E4M3FN、FP8E5M2 和 HF8。Packed FP4（FP4E2M1X2 或 FP4E1M2X2）仅可重解释为 UINT8。结果 lane 数为 `input_lanes * input_bits / output_bits`，必须整除。 |
 | `chist(acc, source, mask)` | `vchist` | `result[b] = acc[b] + count(active source <= b)`，按 65536 取模。 |
 | `dhist(acc, source, mask)` | `vdhist` | `result[b] = acc[b] + count(active source == b)`，按 65536 取模。 |
 | `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | `create_group_mask` | 返回 `num_groups * group_size` lane 的 BOOL MaskReg；当 `i % group_size < active_elems_per_group` 时，第 `i` lane 有效。 |
@@ -608,7 +626,7 @@ squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze �
 和 [squeeze-store 的 AR 语义](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html)。
 
 squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
-使用物理寄存器 codegen。当前支持完整 256 字节 load/store、
+使用物理寄存器 codegen。当前支持连续的完整 256 字节 load/store、
 标量广播、索引生成、位重解释、比较、选择、mask 生成与逻辑运算及 squeeze；
 其他操作和非完整寄存器形状会明确报错。验证器会拒绝含流的 scope 内的 `reg.add`。
 不含流的 scope 继续使用 VMI lowering，

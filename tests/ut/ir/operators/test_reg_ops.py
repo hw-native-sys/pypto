@@ -100,6 +100,15 @@ def test_load_rejects_removed_dist():
         call("load", [src, integer(0)], lanes=64, dist="UNPK4_B8")
 
 
+@pytest.mark.parametrize("shape", [[64], [1, 64]])
+def test_hf8_conversion_does_not_enable_hf8_load(shape):
+    source = ir.Var("src", ir.TileType(shape, DataType.HF8, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="Unsupported load/store dtype"):
+        call("load", [source, integer(0)], lanes=64)
+    converted = call("convert", [vec(dtype=DataType.HF8), mask()], dtype=DataType.FP32)
+    assert reg_type(converted).dtype == DataType.FP32
+
+
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
 def test_row_plus_one_store_physical_bounds(rows, cols):
     view = ir.TileView(
@@ -404,6 +413,30 @@ def test_convert_whitelist(src, dst, attrs):
 
 
 @pytest.mark.parametrize(
+    "dst,rounding",
+    [(DataType.FP16, "R"), (DataType.BF16, "R"), (DataType.INT16, "Z"), (DataType.INT32, "Z")],
+)
+def test_convert_with_source_mask(dst, rounding):
+    result = call("convert", [vec(128), mask(128)], dtype=dst, rounding=rounding, saturate=True)
+    assert reg_type(result).dtype == dst
+    assert reg_type(result).lanes == 128
+
+
+@pytest.mark.parametrize(
+    "source,predicate,dst,diagnostic",
+    [
+        (vec(), vec(), DataType.INT32, "Expected MaskReg"),
+        (vec(), mask(32), DataType.INT32, "Mask lane mismatch"),
+        (vec(), mask(), DataType.UINT32, "Unsupported convert dtype pair"),
+        (vec(dtype=DataType.FP4E2M1X2), mask(32), DataType.BF16, "Mask lane mismatch"),
+    ],
+)
+def test_convert_rejects_invalid_masks(source, predicate, dst, diagnostic):
+    with pytest.raises(ValueError, match=diagnostic):
+        call("convert", [source, predicate], dtype=dst)
+
+
+@pytest.mark.parametrize(
     "src,dst,attrs",
     [
         (DataType.BF16, DataType.FP32, {"rounding": "R"}),
@@ -483,6 +516,23 @@ def test_effect_snapshot_view_root_mask_and_unknown_interval():
     effect = ir.get_reg_memory_effect(call("load", [target, dynamic], lanes=64))
     assert effect["access"] == ir.ArgEffect.Read
     assert effect["begin"] is None and effect["end"] is None
+
+
+@pytest.mark.parametrize("capacity,lanes", [(119, 64), (128, 63)])
+def test_block_strided_load_requires_capacity_for_whole_blocks(capacity, lanes):
+    src = ir.Var("src", ir.TileType([capacity], DataType.FP32, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="capacity bounds|whole 32-byte blocks"):
+        call("load", [src, integer(0)], lanes=lanes, block_stride=2)
+
+
+def test_block_strided_load_checks_only_accessed_valid_shape():
+    view = ir.TileView([8, 8], [16, 1], integer(0))
+    src = ir.Var(
+        "src", ir.TileType([8, 16], DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    assert reg_type(call("load", [src, integer(0)], lanes=64, block_stride=2)).lanes == 64
+    with pytest.raises(ValueError, match="valid_shape"):
+        call("load", [src, integer(1)], lanes=64, block_stride=2)
 
 
 def test_schema_fixture_declares_scope_and_future_emitter():

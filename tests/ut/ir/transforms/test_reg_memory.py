@@ -11,6 +11,7 @@
 
 import pytest
 from pypto import DataType, backend, ir, passes
+from pypto import language as pl
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 
@@ -36,6 +37,7 @@ def memory_program(
     branch_writes=None,
     dynamic_mask=False,
     block_stride=None,
+    load_block_stride=None,
 ):
     ib = IRBuilder()
     with ib.function("memory", span=SPAN, type=ir.FunctionType.AIV) as f:
@@ -89,7 +91,10 @@ def memory_program(
                 "read",
                 "reg.load",
                 [storage, ir.ConstInt(read_offset, DataType.INDEX, SPAN)],
-                {"lanes": read_lanes},
+                {
+                    "lanes": read_lanes,
+                    **({} if load_block_stride is None else {"block_stride": load_block_stride}),
+                },
                 SPAN,
             )
     return ir.Program([f.get_result()], "RegisterMemory", SPAN)
@@ -271,6 +276,55 @@ def test_strided_store_initializes_blocks_without_gaps(write_offset, read_offset
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+def test_strided_load_accepts_uninitialized_gaps():
+    initialize(memory_program(writes=(0,), block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2))
+
+
+@pytest.mark.parametrize("rows, first_row, lanes", [(8, 0, 64), (512, 300, 16)])
+def test_strided_load_accepts_all_valid_rows_of_partially_loaded_tile(rows, first_row, lanes):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[rows, 16], pl.FP32]):
+        loaded = pl.tile.load(source, [0, 0], [rows, 16], valid_shape=[rows, 8], target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            _value = pl.reg.load(loaded, offset=first_row * 16, lanes=lanes, block_stride=2)
+
+    initialize(ir.Program([kernel], "PartialRows", SPAN))
+
+
+def test_strided_load_preserves_later_row_proofs_through_slice():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[512, 16], pl.FP32]):
+        loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
+        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        with pl.reg_scope():
+            _value = pl.reg.load(view, lanes=16, block_stride=2)
+
+    initialize(ir.Program([kernel], "SlicedPartialRows", SPAN))
+
+
+def test_strided_load_preserves_later_row_proofs_through_if_result():
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(source: pl.Tensor[[512, 16], pl.FP32], condition: pl.Scalar[pl.BOOL]):
+        loaded = pl.tile.load(source, [0, 0], [512, 16], valid_shape=[512, 8], target_memory=pl.Mem.Vec)
+        view = pl.tile.slice(loaded, [2, 16], [300, 0])
+        if condition:
+            selected = view
+        else:
+            selected = view
+        with pl.reg_scope():
+            _value = pl.reg.load(selected, lanes=16, block_stride=2)
+
+    initialize(ir.Program([kernel], "ConditionalPartialRows", SPAN))
+
+
+def test_strided_load_rejects_an_uninitialized_last_block():
+    program = memory_program(
+        writes=(0,), active=56, block_stride=2, read_offset=0, read_lanes=64, load_block_stride=2
+    )
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
 
 
 @pytest.mark.parametrize("initialized", [False, True])

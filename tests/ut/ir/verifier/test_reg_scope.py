@@ -48,6 +48,30 @@ def verify(body, func_type=ir.FunctionType.InCore, final=False, params=()):
     return passes.PropertyVerifierRegistry.verify(properties, program)
 
 
+@pytest.mark.parametrize("masked", [False, True])
+def test_reg_scope_rejects_same_dtype_convert_in_raw_call(masked):
+    vector_type = ir.RegType(64, DataType.FP32, ir.RegKind.VecReg)
+    value = ir.Var("value", vector_type, SPAN)
+    broadcast = ir.create_op_call(
+        "reg.broadcast",
+        [ir.ConstFloat(1.0, DataType.FP32, SPAN)],
+        {"lanes": 64, "dtype": DataType.FP32},
+        SPAN,
+    )
+    statements = [ir.AssignStmt(value, broadcast, SPAN)]
+    args = [value]
+    if masked:
+        mask = register("keep")
+        statements.append(definition(mask))
+        args.append(mask)
+    raw = ir.Call(ir.get_op("reg.convert"), args, {"dtype": DataType.FP32}, vector_type, SPAN)
+    statements.append(ir.AssignStmt(ir.Var("result", vector_type, SPAN), raw, SPAN))
+    assert any(
+        "requires different source and destination dtypes" in d.message
+        for d in verify(region(sequence(*statements)))
+    )
+
+
 def test_terminal_incore_mask_is_local():
     mask = register("mask")
     scope = ir.InCoreScopeStmt(body=region(definition(mask)), span=SPAN, name_hint="kernel")

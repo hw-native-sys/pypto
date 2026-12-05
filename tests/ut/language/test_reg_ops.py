@@ -19,7 +19,10 @@ from pypto.language.parser import ParserError
 
 
 def test_load_signature():
-    assert list(inspect.signature(pl.reg.load).parameters) == ["tile", "offset", "lanes"]
+    params = inspect.signature(pl.reg.load).parameters
+    assert list(params) == ["tile", "offset", "lanes", "block_stride"]
+    assert params["block_stride"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["block_stride"].default is None
 
 
 def test_dynamic_active_mask_roundtrip():
@@ -227,20 +230,31 @@ def test_extended_conversions_roundtrip():
     ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 
-def test_raw_same_dtype_convert_roundtrip():
-    """A no-op raw conversion matches the DSL's operand-preserving behavior."""
+@pytest.mark.parametrize("masked", [False, True])
+def test_dsl_rejects_same_dtype_convert(masked):
     span = ir.Span.unknown()
-    builder = ir.IRBuilder()
-    with builder.function("kernel", type=ir.FunctionType.InCore) as function:
-        with builder.reg_scope():
-            scalar = ir.ConstFloat(1.0, pl.FP32, span)
-            value = builder.emit_reg(
-                "value", "reg.broadcast", [scalar], {"lanes": 64, "dtype": pl.FP32}, span
-            )
-            builder.emit_reg("result", "reg.convert", [value], {"dtype": pl.FP32}, span)
-    original = function.get_result()
-    restored = pl.parse(python_print(original, format=False))
-    ir.assert_structural_equal(original, restored, enable_auto_mapping=True)
+    value = ir.Var("value", ir.RegType(64, pl.FP32, ir.RegKind.VecReg), span)
+    keep = ir.Var("keep", ir.RegType(64, pl.BOOL, ir.RegKind.MaskReg), span) if masked else None
+    with pytest.raises(ValueError, match="requires different source and destination dtypes"):
+        pl.reg.convert(value, dtype=pl.FP32, mask=keep)
+
+
+def test_masked_convert_roundtrip():
+    params = inspect.signature(pl.reg.convert).parameters
+    assert list(params) == ["value", "dtype", "mask", "rounding", "saturate"]
+    assert params["mask"].kind == inspect.Parameter.KEYWORD_ONLY
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(src: pl.Tile[[128], pl.FP32, pl.MemorySpace.Vec]):
+        with pl.reg_scope():
+            value = pl.reg.load(src, lanes=128)
+            keep = pl.reg.active_mask(65, lanes=128)
+            _result = pl.reg.convert(value, dtype=pl.INT32, mask=keep, saturate=True)
+
+    printed = python_print(kernel, format=False)
+    assert "mask=keep" in printed
+    assert "rounding='Z'" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
 
 
 @pytest.mark.parametrize(
@@ -270,13 +284,20 @@ def test_raw_create_op_defaults_roundtrip(op_name, kwargs):
     ir.assert_structural_equal(function, restored, enable_auto_mapping=True)
 
 
-def test_raw_create_op_rejects_same_dtype_convert():
-    """Public raw construction rejects the DSL's operand-preserving no-op form."""
+@pytest.mark.parametrize("masked", [False, True])
+def test_raw_create_op_rejects_same_dtype_convert(masked):
     span = ir.Span.unknown()
     scalar = ir.ConstFloat(1.0, pl.FP32, span)
     value = ir.create_op_call("reg.broadcast", [scalar], {"lanes": 64, "dtype": pl.FP32}, span)
-    with pytest.raises(ValueError, match="same-dtype|no-op|canonical"):
-        ir.create_op_call("reg.convert", [value], {"dtype": pl.FP32}, span)
+    args = [value]
+    if masked:
+        args.append(ir.create_op_call("reg.full_mask", [], {"lanes": 64}, span))
+    with pytest.raises(ValueError, match="requires different source and destination dtypes"):
+        ir.create_op_call("reg.convert", args, {"dtype": pl.FP32}, span)
+    builder = ir.IRBuilder()
+    with builder.function("kernel", type=ir.FunctionType.InCore), builder.reg_scope():
+        with pytest.raises(ValueError, match="requires different source and destination dtypes"):
+            builder.emit_reg("result", "reg.convert", args, {"dtype": pl.FP32}, span)
 
 
 def test_extended_vf_frontend_roundtrip():

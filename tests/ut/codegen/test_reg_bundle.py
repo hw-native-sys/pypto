@@ -26,7 +26,7 @@ from pypto.ir.op import tile
 from pypto.language.parser import parse_program
 from pypto.runtime import ExecutionMode
 from pypto.runtime._vpto import ptoas_flags_for_source
-from test_reg_codegen import SPAN, build_kernel
+from test_reg_codegen import SPAN, build_kernel, compile_review_pto
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +64,58 @@ def compile_vf_bundle(bundle, tmp_path):
         )
         assert result.returncode == 0, f"{path}\n{source}\n{result.stderr}"
         assert output.is_file() and output.stat().st_size > 0
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,lanes", [(DataType.FP32, 128), (DataType.BF16, 256)])
+def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel():
+        src = pl.tile.full([lanes * 2], dtype=dtype, value=1.0)
+        dst = pl.tile.create([lanes], dtype=dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.load(src, lanes=lanes, block_stride=2)
+            _out = pl.reg.store(dst, value=value)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "BlockStridedLoad", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert "arith.constant 2 : i16" in helper.source
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert vpto.count("pto.vsldb ") == 2
+    # The second physical load advances by stride * lanes per register.
+    assert f"arith.constant {lanes} : index" in vpto
+    compile_vf_bundle(bundle, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype", [DataType.FP16, DataType.BF16, DataType.INT16, DataType.INT32])
+@pytest.mark.parametrize("saturate", [True, False])
+def test_bundle_masked_register_conversion(dtype, saturate, tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(scalar: pl.Scalar[pl.FP32], count: pl.Scalar[pl.INDEX]):
+        dst = pl.tile.create([128], dtype=dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(scalar, dtype=pl.FP32, lanes=128)
+            keep = pl.reg.active_mask(count, lanes=128)
+            result = pl.reg.convert(value, dtype=dtype, saturate=saturate, mask=keep)
+            _out = pl.reg.store(dst, value=result)
+
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([kernel], "MaskedConvert", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    convert = next(line for line in helper.source.splitlines() if "pto.vmi.vcvt" in line)
+    assert "pto.vmi.vcvt %value, %keep" in convert
+    assert "!pto.vmi.vreg<128xf32>, !pto.vmi.mask<128xpred>" in convert
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    # 128 FP32 lanes occupy two physical registers, each with a source predicate.
+    predicates = re.findall(r"(%[^ ,]+), %[^ ]+ = pto\.plt_b32 ", vpto)
+    conversion_masks = re.findall(r"pto\.vcvt %[^ ,]+, (%[^ ,]+) .*? !pto\.mask<b32>", vpto)
+    assert len(predicates) == 2
+    assert sorted(conversion_masks) == sorted(predicates)
+    compile_vf_bundle(bundle, tmp_path)
 
 
 @pytest.mark.ptoas_compile

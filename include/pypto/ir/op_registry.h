@@ -403,6 +403,9 @@ struct RegMemoryEffect {
 /// Validate a Reg load/store/gather/scatter and describe its memory effect.
 RegMemoryEffect GetRegMemoryEffect(const CallPtr& call);
 
+// Keep sparse initialization proofs bounded when a stride covers many blocks.
+inline constexpr int64_t kMaxTrackedRegStrideBlocks = 256;
+
 /**
  * @brief Type-erased operator registration entry
  *
