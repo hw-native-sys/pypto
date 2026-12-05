@@ -63,11 +63,11 @@ def _build_self_notify_credit_reset_program():
         @pl.function(type=pl.FunctionType.InCore)
         def credit_and_reset(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1], pl.INT32]:
+        ):
             # Phase 1: notify the peer REPS times — one AtomicAdd(+1) per
             # notify, mirroring one barrier's worth of credit per iteration.
             for _ in pl.unroll(_REPS):
@@ -109,17 +109,16 @@ def _build_self_notify_credit_reset_program():
             # this ST exists to rule out), this reads REPS instead of 0.
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
-            return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1], pl.INT32]:
-            return self.credit_and_reset(out, signal, peer, my_rank)
+        ):
+            self.credit_and_reset(signal, out, peer, my_rank)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -130,7 +129,7 @@ def _build_self_notify_credit_reset_program():
 
             for r in pl.range(pld.world_size()):
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-                self.chip_orch(outputs[r], signal, (r + 1) % pld.world_size(), r, device=r)
+                self.chip_orch(signal, outputs[r], (r + 1) % pld.world_size(), r, device=r)
             return outputs
 
     return SelfNotifyCreditReset

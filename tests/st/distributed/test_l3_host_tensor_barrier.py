@@ -49,8 +49,8 @@ def publish_step(
 @pl.jit
 def publish_orch(
     inp: pl.Tensor[[1, SIZE], pl.FP32],
-    data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
     sig: pld.DistributedTensor[[NR], pl.INT32],
+    data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
 ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
     return publish_step(inp, data)
 
@@ -85,7 +85,7 @@ def host_orch(
 
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-        publish_orch(inputs[r], data, signal, device=r)
+        publish_orch(inputs[r], signal, data, device=r)
 
     signal = pld.tensor.barrier(signal)
 
@@ -117,8 +117,8 @@ def _build_host_barrier_signal_reuse_program():
     @pl.jit
     def publish_orch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         sig: pld.DistributedTensor[[NR], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
         return publish_step(inp, data)
 
@@ -154,7 +154,7 @@ def _build_host_barrier_signal_reuse_program():
         # barrier-result var, which MaterializeCommDomainScopes rejects.
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[0, r], data, signal, device=r)
+            publish_orch(inputs[0, r], signal, data, device=r)
         pld.tensor.barrier(signal)
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
@@ -168,7 +168,7 @@ def _build_host_barrier_signal_reuse_program():
         next_data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(next_data_buf, [1, SIZE], dtype=pl.FP32)
-            publish_orch(inputs[1, r], data, signal, device=r)
+            publish_orch(inputs[1, r], signal, data, device=r)
         pld.tensor.barrier(signal)
         for r in pl.range(pld.world_size()):
             data = pld.window(next_data_buf, [1, SIZE], dtype=pl.FP32)

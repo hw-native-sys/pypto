@@ -2156,7 +2156,7 @@ def test_unsplittable_int8_transpose_raises_actionable_error():
             q: pl.Tensor[[16, 32], pl.INT8],
             out_0: pl.Out[pl.Tensor[[16, 8], pl.FP32]],
             out_1: pl.Out[pl.Tensor[[32, 16], pl.INT8]],
-        ) -> pl.Tensor[[16, 8], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 8], pl.FP32], pl.Tensor[[32, 16], pl.INT8]]:
             x_mat = pl.load(x, [0, 0], [16, 128], target_memory=pl.MemorySpace.Mat)
             x_left = pl.move(x_mat, target_memory=pl.MemorySpace.Left)
             y_mat = pl.load(y, [0, 0], [128, 8], target_memory=pl.MemorySpace.Mat)
@@ -2167,7 +2167,7 @@ def test_unsplittable_int8_transpose_raises_actionable_error():
             q_vec = pl.load(q, [0, 0], [16, 32], target_memory=pl.MemorySpace.Vec)
             qt = pl.transpose(q_vec, axis1=0, axis2=1)  # int8 source dim0=16 non-singleton -> error
             out_1 = pl.store(qt, [0, 0], out_1)
-            return out_0
+            return out_0, out_1
 
     with pytest.raises(ValueError) as excinfo:
         _run_to_lower_split_with_flatten(Before)

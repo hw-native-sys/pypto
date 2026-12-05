@@ -45,19 +45,18 @@ class TestManualScopeCodegen:
         @pl.program
         class DumpPerSubmitProgram:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch_per_submit(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def orch_per_submit(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x, dumps=[x])  # dump x on task 0 only
-                    b, _ = pl.submit(self.k2, x, deps=[a_tid])  # task 1 dumps nothing
-                return b
+                    (), a_tid = pl.submit(self.k1, x, dumps=[x])  # dump x on task 0 only
+                    _ = pl.submit(self.k2, x, deps=[a_tid])  # task 1 dumps nothing
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(DumpPerSubmitProgram)
@@ -89,19 +88,18 @@ class TestManualScopeCodegen:
                 return pl.store(tile, [0], out)
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return y
+            def consumer(self, y: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 signal: pld.DistributedTensor[[1], pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     y, _tid = pl.submit(self.producer, x, signal)
-                z = self.consumer(y)
-                return z
+                self.consumer(y)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(SubmitRuntimeOutWithCtxProgram)
@@ -119,19 +117,18 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, a, deps=[a_tid])
-                return b
+                    (), a_tid = pl.submit(self.k1, x)
+                    _ = pl.submit(self.k2, x, deps=[a_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -156,25 +153,24 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k3(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
-                    b, b_tid = pl.submit(self.k2, x)
+                    (), a_tid = pl.submit(self.k1, x)
+                    (), b_tid = pl.submit(self.k2, x)
                     # Explicit deps even though `c` doesn't consume `a`/`b` data.
-                    c, _ = pl.submit(self.k3, x, deps=[a_tid, b_tid])
-                return c
+                    _ = pl.submit(self.k3, x, deps=[a_tid, b_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -202,23 +198,22 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(N_BRANCHES, pl.TASK_ID)
                     for j in pl.parallel(N_BRANCHES):
-                        _branch_out, tid = pl.submit(self.k1, x)
+                        (), tid = pl.submit(self.k1, x)
                         tids[j] = tid
                     barrier = pl.system.task_dummy(deps=[tids])
-                    b, _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
-                return b
+                    (), _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -239,20 +234,19 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
+                    (), tid = pl.submit(self.k1, x)
                     barrier = pl.system.task_dummy(deps=[tid])
-                    b, _consumer_tid = pl.submit(self.k2, a, deps=[barrier])
-                return b
+                    (), _consumer_tid = pl.submit(self.k2, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -281,15 +275,14 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     barrier = pl.system.task_dummy(deps=[])
-                    y, _tid = pl.submit(self.k1, x, deps=[barrier])
-                return y
+                    (), _tid = pl.submit(self.k1, x, deps=[barrier])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -326,24 +319,23 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def unrelated(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def unrelated(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 other: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    _unused, user_tid = pl.submit(self.unrelated, other)
-                    out, _ = pl.submit(self.consume, produced, deps=[user_tid])
-                return out
+                    (), user_tid = pl.submit(self.unrelated, other)
+                    _ = pl.submit(self.consume, produced, deps=[user_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -362,13 +354,12 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                a = self.k1(x)
-                return a
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                self.k1(x)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -400,7 +391,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[64], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 # Two back-to-back pl.at blocks writing *disjoint* output
                 # tensors (scratch / out) so the test pins the deps wiring
                 # without tripping the pre-existing SSA rename limitation
@@ -413,7 +404,7 @@ class TestManualScopeCodegen:
                     t2t: pl.Tile[[64], pl.FP32] = pl.load(x, [0], [64])
                     r2: pl.Tile[[64], pl.FP32] = pl.add(t2t, t2t)
                     out = pl.store(r2, [0], out)
-                return out
+                return scratch, out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -496,18 +487,17 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                a, a_tid = pl.submit(self.k1, x)
-                b, _ = pl.submit(self.k2, x, deps=[a_tid])
-                return b
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                (), a_tid = pl.submit(self.k1, x)
+                _ = pl.submit(self.k2, x, deps=[a_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -549,15 +539,14 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced = self.fill(scratch)
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -591,14 +580,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -624,14 +612,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -665,14 +652,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -697,14 +683,13 @@ class TestManualScopeCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         transformed = _run_default_pipeline_with_auto_scope_deps(Prog)
         code = _generate_orch_code(transformed)
@@ -731,27 +716,26 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k3(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 tids = pl.array.create(1, pl.TASK_ID)
-                a, first_tid = pl.submit(self.k1, x)
+                (), first_tid = pl.submit(self.k1, x)
                 tids[0] = first_tid
                 prev = tids[0]
-                b, second_tid = pl.submit(self.k2, x)
+                (), second_tid = pl.submit(self.k2, x)
                 tids[0] = second_tid
-                c, _ = pl.submit(self.k3, x, deps=[prev])
-                return c
+                _ = pl.submit(self.k3, x, deps=[prev])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -826,7 +810,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.range(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -834,7 +818,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, stage1_tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[stage1_tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         # Property-only verification: the explicit Submit dep covers the
@@ -918,7 +901,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.parallel(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -926,7 +909,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, stage1_tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[stage1_tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         # Property-only verification: the explicit Submit dep covers the
@@ -1184,19 +1166,18 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, a, deps=[tid])
-                return b
+                    (), tid = pl.submit(self.k1, x)
+                    _ = pl.submit(self.k2, x, deps=[tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -1364,7 +1345,7 @@ class TestManualScopeCodegen:
                 x: pl.Tensor[[ROWS, COLS], pl.FP32],
                 scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
                 out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-            ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     for i in pl.range(M):
                         row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -1372,7 +1353,6 @@ class TestManualScopeCodegen:
                             col: pl.Scalar[pl.INDEX] = j * TILE_C
                             scratch, tid = pl.submit(self.stage1, x, scratch, row, col)
                             out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[tid])
-                return out
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
@@ -1474,25 +1454,24 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k_outer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k_outer(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k_inner(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k_inner(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # Outer producer in auto scope — captures TaskId for the
                 # cross-scope fence. ``outer_a`` is bound but unused; the
                 # only edge from outer to inner is the explicit TaskId dep.
-                outer_a, outer_tid = pl.submit(self.k_outer, x)
+                (), outer_tid = pl.submit(self.k_outer, x)
                 with pl.manual_scope():
                     # Inner consumer in manual scope. The two kernels share
                     # no data input (both read ``x``), so the ``deps=`` edge
                     # is the *only* thing fencing inner behind outer.
-                    inner_b, _ = pl.submit(self.k_inner, x, deps=[outer_tid])
-                return inner_b
+                    _ = pl.submit(self.k_inner, x, deps=[outer_tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)
@@ -1531,14 +1510,13 @@ class TestManualScopeCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    out, _ = pl.submit(self.k, x, dumps=[x])
-                return out
+                    _ = pl.submit(self.k, x, dumps=[x])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(Prog)

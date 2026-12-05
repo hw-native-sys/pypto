@@ -443,20 +443,26 @@ def test_default_pipeline_reuses_kernel_but_keeps_both_output_allocations():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
-        def first(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        def first(
+            self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
             y = pl.add(x, x)
-            return y
+            return pl.assemble(out, y, [0])
 
         @pl.function(type=pl.FunctionType.InCore)
-        def second(self, z: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        def second(
+            self, z: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
             result = pl.add(z, z)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
-            y = self.first(x)
-            z = self.second(y)
-            return z
+        def main(
+            self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            tmp = pl.create_tensor([16], dtype=pl.FP32)
+            tmp = self.first(x, tmp)
+            return self.second(tmp, out)
 
     result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
     kernels = [
@@ -465,7 +471,7 @@ def test_default_pipeline_reuses_kernel_but_keeps_both_output_allocations():
     assert len(kernels) == 1
     dispatches = calls(result)
     assert len(dispatches) == 2
-    # Tensor-to-tile lowering creates a separate output per invocation.
+    # Deduplication preserves the two distinct caller-provided destinations.
     assert dispatches[0].args[-1] is not dispatches[1].args[-1]
     main = result.get_function("main")
     assert main is not None
@@ -677,26 +683,36 @@ def test_mixed_kernel_deduplication_precedes_aic_aiv_expansion():
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
         def first(
-            self, a: pl.Tensor[[16, 16], pl.FP16], b: pl.Tensor[[16, 16], pl.FP16]
+            self,
+            a: pl.Tensor[[16, 16], pl.FP16],
+            b: pl.Tensor[[16, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             product = pl.matmul(a, b)
             result = pl.add(product, product)
-            return result
+            return pl.assemble(out, result, [0, 0])
 
         @pl.function(type=pl.FunctionType.InCore)
         def second(
-            self, x: pl.Tensor[[16, 16], pl.FP16], y: pl.Tensor[[16, 16], pl.FP16]
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            y: pl.Tensor[[16, 16], pl.FP16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             product = pl.matmul(x, y)
             result = pl.add(product, product)
-            return result
+            return pl.assemble(out, result, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
-            self, a: pl.Tensor[[16, 16], pl.FP16], b: pl.Tensor[[16, 16], pl.FP16]
+            self,
+            a: pl.Tensor[[16, 16], pl.FP16],
+            b: pl.Tensor[[16, 16], pl.FP16],
+            first: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            second: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
-            first = self.first(a, b)
-            second = self.second(a, b)
+            first = self.first(a, b, first)
+            second = self.second(a, b, second)
             return first, second
 
     result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)

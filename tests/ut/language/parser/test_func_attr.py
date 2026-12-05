@@ -89,13 +89,15 @@ class P:
         @pl.program
         class P:
             @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker, attrs={"audit_marker": 1})
-            def worker(x: pl.Tensor[[4], pl.FP32]) -> pl.Tensor[[4], pl.FP32]:
+            def worker(
+                x: pl.Tensor[[4], pl.FP32], destination: pl.Out[pl.Tensor[[4], pl.FP32]]
+            ) -> pl.Tensor[[4], pl.FP32]:
                 """Keep this callback docstring."""
                 pl.func_attr({"stationary": x})
                 pl.func_attr({"tag": "callback"})
                 if x is None:  # pyright: ignore[reportUnnecessaryComparison] — DSL body: probes the parser's None handling
-                    return None
-                return x
+                    return pl.assemble(destination, None, [0])
+                return pl.assemble(destination, x, [0])
 
         worker = _function(P, "worker")
         assert isinstance(worker.body, ir.InlineStmt)
@@ -400,15 +402,20 @@ class TestPrinter:
         @pl.program
         class P:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 pl.func_attr({"windowize": True})
                 with pl.scope():
-                    a = self.k1(x)
-                return a
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a = self.k1(x, k1_out)
+                return pl.assemble(destination, a, [0])
 
         text = ir.python_print(P)
         assert "auto_scope=False" in text, text

@@ -29,7 +29,7 @@ class SameCapture:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         self.touch(target)
         if pl.tensor.dim(profile, 0) > 8:
@@ -40,9 +40,9 @@ class SameCapture:
 
     @pl.function
     def main(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        return self.layer(target, profile)
+        return self.layer(profile, target)
 
 
 @pl.program
@@ -56,7 +56,7 @@ class ExpectedSameCapture:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         self.touch(target)
         if pl.tensor.dim(profile, 0) > 8:
@@ -67,9 +67,9 @@ class ExpectedSameCapture:
 
     @pl.function
     def main(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        return self.layer(target, profile)
+        return self.layer(profile, target)
 
 
 @pl.program
@@ -77,9 +77,9 @@ class DifferentCapture:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         left: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         right: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         if pl.tensor.dim(profile, 0) > 8:
             merged = left
@@ -90,18 +90,18 @@ class DifferentCapture:
     @pl.function
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         left: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         right: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        return self.layer(left, right, profile)
+        return self.layer(profile, left, right)
 
 
 @pl.program
 class ChangedView:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[8, 16], pl.FP32]:
         if pl.tensor.dim(profile, 0) > 8:
             merged = target
@@ -112,9 +112,9 @@ class ChangedView:
 
     @pl.function
     def main(
-        self, target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[8, 16], pl.FP32]:
-        return self.layer(target, profile)
+        return self.layer(profile, target)
 
 
 @pl.program
@@ -122,9 +122,9 @@ class MovingBoundary:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
         dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
         offset: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[32, 16], pl.FP32]:
         if pl.tensor.dim(profile, 0) > 8:
@@ -140,12 +140,12 @@ class MovingBoundary:
     @pl.function
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
         dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
         offset: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[32, 16], pl.FP32]:
-        return self.layer(target, dest, profile, offset)
+        return self.layer(profile, target, dest, offset)
 
 
 @pl.program
@@ -165,9 +165,9 @@ class NestedTupleCaptures:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> pl.Tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
         if pl.tensor.dim(profile, 0) > 8:
             left = first
@@ -179,11 +179,11 @@ class NestedTupleCaptures:
     @pl.function
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> pl.Tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
-        return self.layer(first, second, profile)
+        return self.layer(profile, first, second)
 
 
 # Match actual pool_select_spmd: two flat return positions, not one nested TupleType.
@@ -204,9 +204,9 @@ class SameTwoCaptures:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
         self.touch(first, second)
         if pl.tensor.dim(profile, 0) > 8:
@@ -219,11 +219,11 @@ class SameTwoCaptures:
     @pl.function
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
-        return self.layer(first, second, profile)
+        return self.layer(profile, first, second)
 
 
 def _prepare(program):
@@ -298,7 +298,7 @@ class SameOutCapture:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, target: pl.Out[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         if pl.tensor.dim(profile, 0) > 8:
             merged = self.write(target)
@@ -308,9 +308,9 @@ class SameOutCapture:
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
-        self, target: pl.Out[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        self.layer(target, profile)
+        self.layer(profile, target)
         return target
 
 
@@ -325,9 +325,9 @@ class SameSubmitCaptures:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.INT32]]:
         with pl.manual_scope():
             if pl.tensor.dim(profile, 0) > 8:
@@ -339,11 +339,11 @@ class SameSubmitCaptures:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.INT32]]:
-        self.layer(first, second, profile)
+        self.layer(profile, first, second)
         return first, second
 
 
@@ -364,9 +364,9 @@ class ExpectedSameTwoCaptures:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
         self.touch(first, second)
         if pl.tensor.dim(profile, 0) > 8:
@@ -379,11 +379,11 @@ class ExpectedSameTwoCaptures:
     @pl.function
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.InOut[pl.Tensor[[8, 16], pl.FP32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.FP32]]:
-        return self.layer(first, second, profile)
+        return self.layer(profile, first, second)
 
 
 @pl.program
@@ -396,7 +396,7 @@ class ExpectedSameOutCapture:
 
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
-        self, target: pl.Out[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         if pl.tensor.dim(profile, 0) > 8:
             _then_result = self.write(target)
@@ -406,9 +406,9 @@ class ExpectedSameOutCapture:
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
-        self, target: pl.Out[pl.Tensor[[16, 16], pl.FP32]], profile: pl.Tensor[[N, 16], pl.FP32]
+        self, profile: pl.Tensor[[N, 16], pl.FP32], target: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
     ) -> pl.Tensor[[16, 16], pl.FP32]:
-        self.layer(target, profile)
+        self.layer(profile, target)
         return target
 
 
@@ -423,9 +423,9 @@ class ExpectedSameSubmitCaptures:
     @pl.function(type=pl.FunctionType.Graph)
     def layer(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.INT32]]:
         with pl.manual_scope():
             if pl.tensor.dim(profile, 0) > 8:
@@ -437,11 +437,11 @@ class ExpectedSameSubmitCaptures:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
         self,
+        profile: pl.Tensor[[N, 16], pl.FP32],
         first: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         second: pl.Out[pl.Tensor[[8, 16], pl.INT32]],
-        profile: pl.Tensor[[N, 16], pl.FP32],
     ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[8, 16], pl.INT32]]:
-        self.layer(first, second, profile)
+        self.layer(profile, first, second)
         return first, second
 
 

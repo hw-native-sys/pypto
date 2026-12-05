@@ -67,22 +67,22 @@ def _build_multicore_allreduce_program(
         inp: pl.Tensor[[1, sz], pl.FP32],
         data: pl.InOut[pld.DistributedTensor[[1, sz], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, stride], pl.INT32]],
-    ) -> pld.DistributedTensor[[1, sz], pl.FP32]:
+    ) -> None:
         local = pl.load(
             inp,
             [0, 0],
             [stage_rows, stage_cols],
             valid_shape=[1, sz],
         )
-        return pl.store(local, [0, 0], data)
+        pl.store(local, [0, 0], data)
 
     @pl.jit
     def publish_orch(
         inp: pl.Tensor[[1, sz], pl.FP32],
         data: pl.InOut[pld.DistributedTensor[[1, sz], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, stride], pl.INT32]],
-    ) -> pld.DistributedTensor[[1, sz], pl.FP32]:
-        return publish_step(inp, data, signal)
+    ) -> None:
+        publish_step(inp, data, signal)
 
     @pl.jit.incore
     def consume_step(
@@ -90,7 +90,7 @@ def _build_multicore_allreduce_program(
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
+    ) -> None:
         ctx = pld.get_comm_ctx(signal)
         my_rank = pld.rank(ctx)
         for peer in pl.range(nr):
@@ -124,7 +124,6 @@ def _build_multicore_allreduce_program(
             valid_shape=[nr, stride],
         )
         pl.store(signal_values, [0, 0], signal_out)
-        return out
 
     @pl.jit
     def consume_orch(
@@ -132,15 +131,15 @@ def _build_multicore_allreduce_program(
         signal: pld.DistributedTensor[[nr, stride], pl.INT32],
         out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[1, sz], pl.FP32]:
-        return consume_step(data, signal, out, signal_out)
+    ) -> None:
+        consume_step(data, signal, out, signal_out)
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[nr, 1, sz], pl.FP32],
         outputs: pl.Out[pl.Tensor[[nr, 1, sz], pl.FP32]],
         signal_outputs: pl.Out[pl.Tensor[[nr, nr, stride], pl.INT32]],
-    ) -> pl.Tensor[[nr, 1, sz], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(sz * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(pld.world_size() * stride * pl.INT32.get_byte())
 
@@ -166,7 +165,6 @@ def _build_multicore_allreduce_program(
                 signal_outputs[rank],
                 device=rank,
             )
-        return outputs
 
     return host_orch
 

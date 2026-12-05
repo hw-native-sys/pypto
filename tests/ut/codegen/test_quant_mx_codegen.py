@@ -183,9 +183,12 @@ class TestQuantMxCodegen:
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, src: pl.Tensor[[64, 64], pl.BF16]) -> pl.Tensor[[64, 32], pl.FP4E2M1X2]:
+            def main(
+                self, src: pl.Tensor[[64, 64], pl.BF16], quant_out: pl.Out[pl.Tensor[[64, 32], pl.FP4E2M1X2]]
+            ) -> pl.Tensor[[64, 32], pl.FP4E2M1X2]:
                 quant, _scale = pl.quant_mx(src, group_axis=axis, dtype=pl.FP4E2M1X2)
-                return quant
+                quant_out = pl.assemble(quant_out, quant, [0, 0])
+                return quant_out
 
         mlir = _generate_mlir(Program)
         assert "quant_type MXFP4_E2M1" in mlir
@@ -428,9 +431,14 @@ class TestQuantMxCodegen:
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, src: pl.Tensor[[256, 512], pl.BF16]) -> pl.Tensor[[256, 512], pl.FP8E4M3FN]:
+            def main(
+                self,
+                src: pl.Tensor[[256, 512], pl.BF16],
+                quant_out: pl.Out[pl.Tensor[[256, 512], pl.FP8E4M3FN]],
+            ) -> pl.Tensor[[256, 512], pl.FP8E4M3FN]:
                 quant, _scale = pl.quant_mx(src, group_axis=1)
-                return quant
+                quant_out = pl.assemble(quant_out, quant, [0, 0])
+                return quant_out
 
         with pytest.raises(ValueError, match=r"Vec buffer usage \(\d+ bytes\) exceeds platform limit"):
             _optimize(Program)

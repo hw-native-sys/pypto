@@ -33,11 +33,10 @@ def _loop(function):
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 def test_hardware_loop_frontend(ascend_backend):
     @pl.function(type=pl.FunctionType.AIV)
-    def required(x: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+    def required(x: pl.Scalar[pl.INDEX]):
         with pl.reg_scope():
             for i, (acc,) in pl.hardware_loop(8, init_values=(x,)):
                 _result = pl.yield_(acc + i)
-        return x
 
     loop = _loop(required)
     assert loop.hardware_loop_policy == ir.HardwareLoopPolicy.Require

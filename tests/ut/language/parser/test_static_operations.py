@@ -34,9 +34,8 @@ class TestStaticPrint:
         """Test that static_print prints variable name and type."""
 
         @pl.function
-        def func(x: pl.Tensor[[128, 64], pl.FP16]) -> pl.Tensor[[128, 64], pl.FP16]:
+        def func(x: pl.Tensor[[128, 64], pl.FP16]):
             pl.static_print(x)
-            return x
 
         captured = capsys.readouterr()
         assert "x: pl.Tensor[[128, 64], pl.FP16]" in captured.out
@@ -45,9 +44,8 @@ class TestStaticPrint:
         """Test that string arguments are printed as-is."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print("my label")
-            return x
 
         captured = capsys.readouterr()
         assert "]: my label\n" in captured.out
@@ -56,9 +54,8 @@ class TestStaticPrint:
         """Test static_print with mixed string and variable args."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print("input:", x)
-            return x
 
         captured = capsys.readouterr()
         assert "]: input: x: pl.Tensor[[64], pl.FP32]\n" in captured.out
@@ -67,9 +64,8 @@ class TestStaticPrint:
         """Test static_print with a constant value."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print(42)
-            return x
 
         captured = capsys.readouterr()
         assert "]: 42: pl.Scalar[pl.INDEX]\n" in captured.out
@@ -78,9 +74,8 @@ class TestStaticPrint:
         """Test that static_print supports f-strings with IR variables."""
 
         @pl.function
-        def func(x: pl.Tensor[[128, 64], pl.FP16]) -> pl.Tensor[[128, 64], pl.FP16]:
+        def func(x: pl.Tensor[[128, 64], pl.FP16]):
             pl.static_print(f"input: {x}")
-            return x
 
         captured = capsys.readouterr()
         assert "]: input: x: pl.Tensor[[128, 64], pl.FP16]\n" in captured.out
@@ -89,9 +84,8 @@ class TestStaticPrint:
         """Test that static_print supports f-strings with constants."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print(f"value: {42}")
-            return x
 
         captured = capsys.readouterr()
         assert "]: value: 42: pl.Scalar[pl.INDEX]\n" in captured.out
@@ -100,9 +94,8 @@ class TestStaticPrint:
         """Test f-string with multiple expression placeholders."""
 
         @pl.function
-        def func(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[32], pl.FP16]) -> pl.Tensor[[64], pl.FP32]:
+        def func(a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[32], pl.FP16]):
             pl.static_print(f"a={a}, b={b}")
-            return a
 
         captured = capsys.readouterr()
         output = captured.out
@@ -113,15 +106,13 @@ class TestStaticPrint:
         """Test that static_print with f-strings produces no IR."""
 
         @pl.function
-        def with_print(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def with_print(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print(f"debug: {x}")
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         @pl.function
-        def without_print(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def without_print(x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         ir.assert_structural_equal(with_print, without_print)
 
@@ -129,15 +120,13 @@ class TestStaticPrint:
         """Test that static_print produces no IR — programs are structurally equal."""
 
         @pl.function
-        def with_print(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def with_print(x: pl.Tensor[[64], pl.FP32]):
             pl.static_print(x)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         @pl.function
-        def without_print(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def without_print(x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         ir.assert_structural_equal(with_print, without_print)
 
@@ -188,9 +177,11 @@ class TestStaticAssert:
         """Test that static_assert(True) succeeds."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             pl.static_assert(True)
-            return x
+            return pl.assemble(destination, x, [0])
 
         # The assertion is consumed at parse time — it leaves no runtime statement
         assert _stmt_kinds(func) == [ir.ReturnStmt]
@@ -201,9 +192,8 @@ class TestStaticAssert:
         with pytest.raises(ParserError, match="static_assert failed"):
 
             @pl.function
-            def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert(False)
-                return x
 
     def test_static_assert_with_message(self):
         """Test that custom message is included in error."""
@@ -211,17 +201,18 @@ class TestStaticAssert:
         with pytest.raises(ParserError, match="shape mismatch"):
 
             @pl.function
-            def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert(False, "shape mismatch")
-                return x
 
     def test_static_assert_nonzero_int_passes(self):
         """Test that static_assert(1) passes."""
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             pl.static_assert(1)
-            return x
+            return pl.assemble(destination, x, [0])
 
         assert _stmt_kinds(func) == [ir.ReturnStmt]
 
@@ -231,18 +222,19 @@ class TestStaticAssert:
         with pytest.raises(ParserError, match="static_assert failed"):
 
             @pl.function
-            def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert(0)
-                return x
 
     def test_static_assert_closure_var(self):
         """Test static_assert with closure variable expression."""
         N = 64
 
         @pl.function
-        def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             pl.static_assert(N > 32)
-            return x
+            return pl.assemble(destination, x, [0])
 
         # `N > 32` was evaluated against the closure at parse time and dropped
         assert _stmt_kinds(func) == [ir.ReturnStmt]
@@ -254,9 +246,8 @@ class TestStaticAssert:
         with pytest.raises(ParserError, match="static_assert failed"):
 
             @pl.function
-            def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert(N > 32)
-                return x
 
     def test_static_assert_non_static_fails(self):
         """Test static_assert with non-compile-time IR variable raises error."""
@@ -264,23 +255,20 @@ class TestStaticAssert:
         with pytest.raises(ParserError, match="compile-time evaluable"):
 
             @pl.function
-            def func(x: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+            def func(x: pl.Scalar[pl.INT32]):
                 pl.static_assert(x)
-                return x
 
     def test_static_assert_no_ir_generated(self):
         """Test that static_assert produces no IR."""
 
         @pl.function
-        def with_assert(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def with_assert(x: pl.Tensor[[64], pl.FP32]):
             pl.static_assert(True)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         @pl.function
-        def without_assert(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def without_assert(x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         ir.assert_structural_equal(with_assert, without_assert)
 
@@ -290,16 +278,14 @@ class TestStaticAssert:
         with pytest.raises(ParserSyntaxError, match="1 or 2 arguments"):
 
             @pl.function
-            def func(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert()
-                return x
 
         with pytest.raises(ParserSyntaxError, match="1 or 2 arguments"):
 
             @pl.function
-            def func2(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def func2(x: pl.Tensor[[64], pl.FP32]):
                 pl.static_assert(True, "msg", "extra")
-                return x
 
     def test_static_assert_via_text_parser(self):
         """Test that static_assert works with pl.parse()."""

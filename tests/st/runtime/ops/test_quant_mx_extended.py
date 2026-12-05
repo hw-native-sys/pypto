@@ -137,10 +137,19 @@ def _make_tensor_e5m2_quant(axis: int):
     rows = 16 if axis == 1 else 32
     q_shape = (rows, 64) if axis == 1 else (64, rows)
 
+    scale_shape = (rows, 2) if axis == 1 else (2, rows)
+    scale_layout = pl.MX_A_ZZ if axis == 1 else pl.MX_B_NN
+
     @pl.jit.incore
-    def quantize(src: pl.Tensor[[rows, 64], pl.FP32]):
+    def quantize(
+        src: pl.Tensor[[rows, 64], pl.FP32],
+        out_quant: pl.Out[pl.Tensor[q_shape, pl.FP8E5M2]],
+        out_scale: pl.Out[pl.Tensor[scale_shape, pl.FP8E8M0, scale_layout]],
+    ):
         quant, scale = pl.quant_mx(src, group_axis=axis, dtype=pl.FP8E5M2)
-        return quant, scale
+        out_quant = pl.assemble(out_quant, quant, [0, 0])
+        pl.assemble(out_scale, scale, [0, 0])
+        return out_quant, out_scale
 
     @pl.jit(auto_scope=False)
     def main(
@@ -148,8 +157,8 @@ def _make_tensor_e5m2_quant(axis: int):
         out_quant: pl.Out[pl.Tensor[q_shape, pl.FP8E5M2]],
         out_scale: pl.Out[pl.Tensor[[1, rows * 2], pl.UINT8]],
     ):
-        quant, scale = quantize(src)
-        out_quant = pl.assemble(out_quant, quant, [0, 0])
+        scale = pl.create_tensor(scale_shape, dtype=pl.FP8E8M0, layout=scale_layout)
+        out_quant, scale = quantize(src, out_quant, scale)
         # Read the true tensor return in a second outlined kernel. Explicit
         # SPMD avoids requiring specialization of a dependent function's
         # argument from quant_mx's tuple-valued builtin.

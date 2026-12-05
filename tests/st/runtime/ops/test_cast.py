@@ -234,7 +234,7 @@ def _tail_cast_single_step_case(source_dtype, target_dtype, width: int, keep_sou
         pl.store(converted, [0, 0], y)
         if keep_source:
             pl.store(source, [0, 0], echo)
-        return y
+        return y, echo
 
     @pl.jit
     def cast_program(

@@ -812,8 +812,10 @@ class TestMxMatmulCodegen:
                     [rhs_rows, rhs_cols], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)
                 ],
                 sb: pl.Tensor[[4, 192], pl.FP8E8M0, pl.MX_B_NN],
+                out: pl.Out[pl.Tensor[[m, 192], pl.FP32]],
             ) -> pl.Tensor[[m, 192], pl.FP32]:
-                return pl.matmul_mx(a, sa, b, sb)
+                out = pl.assemble(out, pl.matmul_mx(a, sa, b, sb), [0, 0])
+                return out
 
         mlir = _emit_incore_mlir(Program, planner=planner)
         lhs_token = "f4E2M1x2" if lhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
@@ -1211,13 +1213,18 @@ class TestMxMatmulCodegen:
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
-                self, src: pl.Tensor[[rows, 64], src_dtype]
+                self,
+                src: pl.Tensor[[rows, 64], src_dtype],
+                data_out: pl.Out[pl.Tensor[[payload_rows, payload_cols], dtype]],
+                scale_out: pl.Out[pl.Tensor[scale_shape, pl.FP8E8M0, scale_layout]],
             ) -> tuple[
                 pl.Tensor[[payload_rows, payload_cols], dtype],
                 pl.Tensor[scale_shape, pl.FP8E8M0, scale_layout],
             ]:
                 data, scale = pl.quant_mx(src, group_axis=axis, dtype=dtype)
-                return data, scale
+                data_out = pl.assemble(data_out, data, [0, 0])
+                pl.assemble(scale_out, scale, [0, 0])
+                return data_out, scale_out
 
         optimized = _run_default_pipeline(Program)
         kernel = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
@@ -1560,9 +1567,11 @@ class TestMxMatmulCodegen:
                 a_s: pl.Tensor[[m, groups], pl.FP8E8M0, pl.MX_A_ZZ],
                 b: pl.Tensor[[k, n], rhs_dtype],
                 b_s: pl.Tensor[[groups, n], pl.FP8E8M0, pl.MX_B_NN],
+                out_out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
             ) -> pl.Tensor[[m, n], pl.FP32]:
                 out: pl.Tensor[[m, n], pl.FP32] = pl.matmul_mx(a, a_s, b, b_s)
-                return out
+                out_out = pl.assemble(out_out, out, [0, 0])
+                return out_out
 
         mlir = _emit_incore_mlir(Program)
         lhs_pto = _PTO_FP8_SPELLING[lhs_dtype]

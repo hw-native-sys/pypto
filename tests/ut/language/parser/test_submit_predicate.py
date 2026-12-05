@@ -1017,7 +1017,9 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.manual_scope():
                 ready = pl.system.task_dummy(deps=[])
                 with pl.graph("recording") as done:
@@ -1026,7 +1028,7 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
                     ready = inner
                     pl.system.task_dummy(deps=[ready])
                 pl.system.task_dummy(deps=[ready, done])
-            return out
+            return pl.assemble(destination, out, [0])
 
     @pl.program
     class Expected:
@@ -1039,14 +1041,16 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
             return result
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.manual_scope():
                 outer_ready = pl.system.task_dummy(deps=[])
                 submission = pl.submit(self.recording, x)
                 result = submission[0]
                 completed = submission[1]
                 pl.system.task_dummy(deps=[outer_ready, completed])
-            return result
+            return pl.assemble(destination, result, [0])
 
     After = passes.outline_graph_scopes()(passes.convert_to_ssa()(Before))
     ir.assert_structural_equal(After, Expected)

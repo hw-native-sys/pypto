@@ -26,17 +26,15 @@ def test_nested_call_in_call_args():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), 1.0)
-            return result
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), 1.0)
 
     @pl.program
     class Expected:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(x, 2.0)
-            result: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(tmp0, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(tmp0, 1.0)
 
     After = passes.flatten_call_expr()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -48,18 +46,16 @@ def test_deeply_nested_calls():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(pl.exp(x), 1.0), 2.0)
-            return result
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.mul(pl.add(pl.exp(x), 1.0), 2.0)
 
     @pl.program
     class Expected:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.exp(x)
             tmp1: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(tmp0, 1.0)
-            result: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(tmp1, 2.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(tmp1, 2.0)
 
     After = passes.flatten_call_expr()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -75,9 +71,8 @@ def test_multiple_nested_calls():
             self,
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.mul(y, 3.0))
-            return result
+        ):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.mul(y, 3.0))
 
     @pl.program
     class Expected:
@@ -86,11 +81,10 @@ def test_multiple_nested_calls():
             self,
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(x, 2.0)
             tmp1: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(y, 3.0)
-            result: pl.Tensor[[64], pl.FP32] = pl.tensor.add(tmp0, tmp1)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.tensor.add(tmp0, tmp1)
 
     After = passes.flatten_call_expr()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -102,7 +96,7 @@ def test_nested_calls_in_control_flow():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             result: pl.Tensor[[64], pl.FP32] = x
             for i in pl.range(5):
                 temp: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(result, 2.0), pl.exp(x))
@@ -110,12 +104,11 @@ def test_nested_calls_in_control_flow():
                     result = temp
                 else:
                     result = pl.add(temp, 1.0)
-            return result
 
     @pl.program
     class Expected:
         @pl.function(strict_ssa=True)
-        def main(self, x0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x0: pl.Tensor[[64], pl.FP32]):
             r0: pl.Tensor[[64], pl.FP32] = x0
             for i0, (r1,) in pl.range(5, init_values=(r0,)):
                 tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(r1, 2.0)
@@ -127,8 +120,7 @@ def test_nested_calls_in_control_flow():
                 else:
                     r4: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(temp0, 1.0)
                     r3: pl.Tensor[[64], pl.FP32] = pl.yield_(r4)
-                r5: pl.Tensor[[64], pl.FP32] = pl.yield_(r3)
-            return r5
+                _r5: pl.Tensor[[64], pl.FP32] = pl.yield_(r3)
 
     After = passes.flatten_call_expr()(passes.convert_to_ssa()(Before))
     ir.assert_structural_equal(After, Expected)
@@ -140,18 +132,16 @@ def test_flatten_preserves_flat_code():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             temp: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(temp, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(temp, 1.0)
 
     @pl.program
     class Expected:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             temp: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(x, 2.0)
-            result: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(temp, 1.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(temp, 1.0)
 
     After = passes.flatten_call_expr()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -163,23 +153,21 @@ def test_complex_nested_expression_tree():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             a: pl.Tensor[[64], pl.FP32] = pl.mul(pl.exp(x), pl.add(x, 1.0))
             b: pl.Tensor[[64], pl.FP32] = pl.exp(pl.mul(x, 2.0))
-            result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
 
     @pl.program
     class Expected:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             tmp0: pl.Tensor[[64], pl.FP32] = pl.tensor.exp(x)
             tmp1: pl.Tensor[[64], pl.FP32] = pl.tensor.adds(x, 1.0)
             a: pl.Tensor[[64], pl.FP32] = pl.tensor.mul(tmp0, tmp1)
             tmp2: pl.Tensor[[64], pl.FP32] = pl.tensor.muls(x, 2.0)
             b: pl.Tensor[[64], pl.FP32] = pl.tensor.exp(tmp2)
-            result: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, b)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.tensor.add(a, b)
 
     After = passes.flatten_call_expr()(Before)
     ir.assert_structural_equal(After, Expected)

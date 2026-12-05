@@ -296,9 +296,11 @@ class TestNormalizeReturnOrder:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
                 y: pl.Tensor[[16], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(out, y, [0])
 
         After = _run_normalize(Before)
         ir.assert_structural_equal(After, Before)

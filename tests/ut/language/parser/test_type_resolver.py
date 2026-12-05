@@ -936,8 +936,8 @@ class TestDynamicShapeIntegration:
         @pl.function
         def func(
             x: pl.Tensor[[rows, cols], pl.FP32],
-        ) -> pl.Tensor[[rows, cols], pl.FP32]:
-            return x
+        ):
+            pass
 
         assert isinstance(func, ir.Function)
         param_type = func.params[0].type
@@ -953,8 +953,8 @@ class TestDynamicShapeIntegration:
         @pl.program
         class MyProgram:
             @pl.function
-            def add(self, a: pl.Tensor[[rows, cols], pl.FP32]) -> pl.Tensor[[rows, cols], pl.FP32]:
-                return a
+            def add(self, a: pl.Tensor[[rows, cols], pl.FP32]):
+                pass
 
         assert isinstance(MyProgram, ir.Program)
         func = list(MyProgram.functions.values())[0]
@@ -971,8 +971,8 @@ class TestDynamicShapeIntegration:
         M = pl.dynamic("M")
 
         @pl.function
-        def func(x: pl.Tensor[[M, 128], pl.FP32]) -> pl.Tensor[[M, 128], pl.FP32]:
-            return x
+        def func(x: pl.Tensor[[M, 128], pl.FP32]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -992,8 +992,8 @@ class TestDynamicShapeIntegration:
         def func(
             a: pl.Tensor[[M, K], pl.FP32],
             b: pl.Tensor[[K, N], pl.FP32],
-        ) -> pl.Tensor[[M, N], pl.FP32]:
-            return a
+        ):
+            pass
 
         a_type = func.params[0].type
         b_type = func.params[1].type
@@ -1037,8 +1037,8 @@ class TestDynamicShapeIntegration:
         @pl.program
         class MyProgram:
             @pl.function
-            def process(self, x: pl.Tensor[[M, N], pl.FP32]) -> pl.Tensor[[M, N], pl.FP32]:
-                return x
+            def process(self, x: pl.Tensor[[M, N], pl.FP32]):
+                pass
 
         func = list(MyProgram.functions.values())[0]
         param_type = func.params[0].type
@@ -1053,12 +1053,12 @@ class TestDynamicShapeIntegration:
         @pl.program
         class MyProgram:
             @pl.function
-            def func_a(self, x: pl.Tensor[[M, 64], pl.FP32]) -> pl.Tensor[[M, 64], pl.FP32]:
-                return x
+            def func_a(self, x: pl.Tensor[[M, 64], pl.FP32]):
+                pass
 
             @pl.function
-            def func_b(self, y: pl.Tensor[[M, 128], pl.FP32]) -> pl.Tensor[[M, 128], pl.FP32]:
-                return y
+            def func_b(self, y: pl.Tensor[[M, 128], pl.FP32]):
+                pass
 
         funcs = list(MyProgram.functions.values())
         a_type = funcs[0].params[0].type
@@ -1076,8 +1076,8 @@ class TestDynamicShapeIntegration:
         @pl.function
         def func(
             x: pl.Tensor[[rows, cols], pl.FP32],
-        ) -> pl.Tensor[[rows, cols], pl.FP32]:
-            return x
+        ):
+            pass
 
         assert isinstance(func, ir.Function)
         param_type = func.params[0].type
@@ -1092,8 +1092,8 @@ class TestDynamicShapeIntegration:
         dtype = pl.FP32
 
         @pl.function
-        def func(t: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-            return t
+        def func(t: pl.Tensor[shape, dtype]):
+            pass
 
         assert isinstance(func, ir.Function)
         param_type = func.params[0].type
@@ -1108,10 +1108,8 @@ class TestDynamicShapeIntegration:
         dtype = pl.FP32
 
         @pl.function
-        def func(
-            t: pl.Tensor[tensor_shape, dtype], tile: pl.Tensor[tile_shape, dtype]
-        ) -> pl.Tensor[tensor_shape, dtype]:
-            return t
+        def func(t: pl.Tensor[tensor_shape, dtype], tile: pl.Tensor[tile_shape, dtype]):
+            pass
 
         assert isinstance(func, ir.Function)
         assert isinstance(func.params[0].type, ir.TensorType)
@@ -1127,8 +1125,8 @@ class TestDynamicShapeIntegration:
         @pl.program
         class MyProgram:
             @pl.function
-            def process(self, x: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-                return x
+            def process(self, x: pl.Tensor[shape, dtype]):
+                pass
 
         func = list(MyProgram.functions.values())[0]
         param_type = func.params[0].type
@@ -1141,8 +1139,8 @@ class TestDynamicShapeIntegration:
         """pytest.mark.parametrize with shape as a list variable."""
 
         @pl.function
-        def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-            return x
+        def func(x: pl.Tensor[shape, pl.FP32]):
+            pass
 
         assert isinstance(func, ir.Function)
         param_type = func.params[0].type
@@ -1160,8 +1158,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[base * 2, base], pl.FP32],
-        ) -> pl.Tensor[[base * 2, base], pl.FP32]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1174,8 +1172,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[total // 4, total], pl.FP32],
-        ) -> pl.Tensor[[total // 4, total], pl.FP32]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1190,8 +1188,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[batch * heads, seq_len], pl.FP16],
-        ) -> pl.Tensor[[batch * heads, seq_len], pl.FP16]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1204,8 +1202,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[config["rows"], config["cols"]], pl.FP32],  # noqa: F821
-        ) -> pl.Tensor[[config["rows"], config["cols"]], pl.FP32]:  # noqa: F821
-            return x
+        ):  # noqa: F821
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1218,8 +1216,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[sizes[2], sizes[1]], pl.FP32],
-        ) -> pl.Tensor[[sizes[2], sizes[1]], pl.FP32]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1230,8 +1228,8 @@ class TestExpressionShapePatterns:
         shape = (128, 64)
 
         @pl.function
-        def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-            return x
+        def func(x: pl.Tensor[shape, pl.FP32]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1242,8 +1240,8 @@ class TestExpressionShapePatterns:
         shape = [256]
 
         @pl.function
-        def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-            return x
+        def func(x: pl.Tensor[shape, pl.FP32]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1256,8 +1254,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[batch, rows, cols], pl.FP32],
-        ) -> pl.Tensor[[batch, rows, cols], pl.FP32]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1307,8 +1305,8 @@ class TestExpressionShapePatterns:
         """User parametrizes dtype across test cases."""
 
         @pl.function
-        def func(x: pl.Tensor[[64, 64], dtype]) -> pl.Tensor[[64, 64], dtype]:
-            return x
+        def func(x: pl.Tensor[[64, 64], dtype]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1328,8 +1326,8 @@ class TestExpressionShapePatterns:
         @pl.function
         def func(
             x: pl.Tensor[[rows, cols], dtype],
-        ) -> pl.Tensor[[rows, cols], dtype]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1348,7 +1346,7 @@ class TestClosureVarsInFunctionBody:
 
         @pl.function
         def func(
-            t: pl.Tensor[tensor_shape, dtype], out: pl.Tensor[tensor_shape, dtype]
+            t: pl.Tensor[tensor_shape, dtype], out: pl.Out[pl.Tensor[tensor_shape, dtype]]
         ) -> pl.Tensor[tensor_shape, dtype]:
             a: pl.Tile[tile_shape, dtype] = pl.tile.load(t, offsets=[0, 0], shapes=tile_shape)
             result: pl.Tensor[tensor_shape, dtype] = pl.tile.store(a, offsets=[0, 0], output_tensor=out)
@@ -1373,7 +1371,7 @@ class TestClosureVarsInFunctionBody:
 
         @pl.function
         def func(
-            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
         ) -> pl.Tensor[[128, 128], pl.FP32]:
             a: pl.Tile[[32, 32], pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=tile_shape)
             result: pl.Tensor[[128, 128], pl.FP32] = pl.tile.store(a, offsets=[0, 0], output_tensor=out)
@@ -1391,9 +1389,8 @@ class TestClosureVarsInFunctionBody:
         @pl.function
         def func(
             x: pl.Tensor[[64, 128], pl.FP32],
-        ) -> pl.Tensor[[128, 64], pl.FP32]:
-            result: pl.Tensor[[128, 64], pl.FP32] = pl.transpose(x, axis1=0, axis2=swap_axis)
-            return result
+        ):
+            _result: pl.Tensor[[128, 64], pl.FP32] = pl.transpose(x, axis1=0, axis2=swap_axis)
 
         # axis2 picked up the closure's 1, not a default or axis1's 0
         call = _body_assigns(func)[0].value
@@ -1407,9 +1404,8 @@ class TestClosureVarsInFunctionBody:
         out_dtype = pl.FP16
 
         @pl.function
-        def func(x: pl.Tensor[[64, 64], pl.FP32]) -> pl.Tensor[[64, 64], pl.FP16]:
-            result: pl.Tensor[[64, 64], pl.FP16] = pl.cast(x, target_type=out_dtype)
-            return result
+        def func(x: pl.Tensor[[64, 64], pl.FP32]):
+            _result: pl.Tensor[[64, 64], pl.FP16] = pl.cast(x, target_type=out_dtype)
 
         # The dtype= closure var drove the cast's result type to FP16
         cast_stmt = _body_assigns(func)[0]
@@ -1427,7 +1423,9 @@ class TestClosureVarsInFunctionBody:
         tile_shape = [64, 64]
 
         @pl.function
-        def kernel_add(t: pl.Tensor[[x, y], dtype], out: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
+        def kernel_add(
+            t: pl.Tensor[[x, y], dtype], out: pl.Out[pl.Tensor[shape, dtype]]
+        ) -> pl.Tensor[shape, dtype]:
             a: pl.Tile[tile_shape, dtype] = pl.tile.load(t, offsets=[0, 0], shapes=tile_shape)
             b: pl.Tile[tile_shape, dtype] = pl.add(a, 5)
             result: pl.Tensor[shape, dtype] = pl.tile.store(b, offsets=[0, 0], output_tensor=out)
@@ -1449,7 +1447,7 @@ class TestClosureVarsInFunctionBody:
         class Prog:
             @pl.function
             def compute(
-                self, t: pl.Tensor[shape, dtype], out: pl.Tensor[shape, dtype]
+                self, t: pl.Tensor[shape, dtype], out: pl.Out[pl.Tensor[shape, dtype]]
             ) -> pl.Tensor[shape, dtype]:
                 a: pl.Tile[tile_shape, dtype] = pl.tile.load(t, offsets=[0, 0], shapes=tile_shape)
                 result: pl.Tensor[shape, dtype] = pl.tile.store(a, offsets=[0, 0], output_tensor=out)
@@ -1480,8 +1478,8 @@ class TestDynamicShapeEdgeCases:
         shape = [M, N]
 
         @pl.function
-        def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-            return x
+        def func(x: pl.Tensor[shape, pl.FP32]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1496,8 +1494,8 @@ class TestDynamicShapeEdgeCases:
         shape = [M, 128]
 
         @pl.function
-        def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-            return x
+        def func(x: pl.Tensor[shape, pl.FP32]):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1514,8 +1512,8 @@ class TestDynamicShapeEdgeCases:
         @pl.function
         def func(
             x: pl.Tensor[[M, base * 2], pl.FP32],
-        ) -> pl.Tensor[[M, base * 2], pl.FP32]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1550,7 +1548,7 @@ class TestDynamicShapeEdgeCases:
 
         @pl.function
         def func(
-            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+            t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
         ) -> pl.Tensor[[128, 128], pl.FP32]:
             a: pl.Tile[tile_shape, pl.FP32] = pl.tile.load(t, offsets=[0, 0], shapes=[32, 32])
             result: pl.Tensor[[128, 128], pl.FP32] = pl.tile.store(a, offsets=[0, 0], output_tensor=out)
@@ -1569,8 +1567,8 @@ class TestDynamicShapeEdgeCases:
         with pytest.raises(NameError, match=r"shaep|Cannot resolve|Unknown|undefined"):
 
             @pl.function
-            def func(x: pl.Tensor[shaep, pl.FP32]) -> pl.Tensor[shaep, pl.FP32]:  # noqa: F821
-                return x
+            def func(x: pl.Tensor[shaep, pl.FP32]):  # noqa: F821
+                pass
 
     def test_non_list_shape_variable_raises_error(self):
         """User accidentally passes a string as shape."""
@@ -1579,8 +1577,8 @@ class TestDynamicShapeEdgeCases:
         with pytest.raises(ParserTypeError, match=r"must be a list or tuple|Failed to evaluate"):
 
             @pl.function
-            def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-                return x
+            def func(x: pl.Tensor[shape, pl.FP32]):
+                pass
 
     def test_float_in_shape_raises_error(self):
         """User accidentally uses floats in shape."""
@@ -1589,8 +1587,8 @@ class TestDynamicShapeEdgeCases:
         with pytest.raises(ParserTypeError, match=r"must be int|element"):
 
             @pl.function
-            def func(x: pl.Tensor[shape, pl.FP32]) -> pl.Tensor[shape, pl.FP32]:
-                return x
+            def func(x: pl.Tensor[shape, pl.FP32]):
+                pass
 
     def test_nested_function_captures_correct_scope(self):
         """Shape variables from outer function are captured by inner @pl.function."""
@@ -1599,8 +1597,8 @@ class TestDynamicShapeEdgeCases:
             @pl.function
             def kernel(
                 x: pl.Tensor[[rows, cols], dtype],
-            ) -> pl.Tensor[[rows, cols], dtype]:
-                return x
+            ):
+                pass
 
             return kernel
 
@@ -1621,8 +1619,8 @@ class TestDynamicShapeEdgeCases:
 
         def make_kernel(shape, dtype):
             @pl.function
-            def kernel(x: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-                return x
+            def kernel(x: pl.Tensor[shape, dtype]):
+                pass
 
             return kernel
 
@@ -1888,8 +1886,8 @@ class TestLayoutIntegration:
         def func(
             a: pl.Tensor[[64, 128], pl.FP16, pl.NZ],
             b: pl.Tensor[[64, 128], pl.FP16],
-        ) -> pl.Tensor[[64, 128], pl.FP16]:
-            return a
+        ):
+            pass
 
         a_type = func.params[0].type
         b_type = func.params[1].type
@@ -1908,8 +1906,8 @@ class TestLayoutIntegration:
             def compute(
                 self,
                 x: pl.Tensor[[64, 128], pl.FP16, pl.NZ],
-            ) -> pl.Tensor[[64, 128], pl.FP16, pl.NZ]:
-                return x
+            ):
+                pass
 
         assert isinstance(MyProgram, ir.Program)
         func = list(MyProgram.functions.values())[0]
@@ -1925,8 +1923,8 @@ class TestLayoutIntegration:
         @pl.function
         def func(
             x: pl.Tensor[[64, 128], pl.FP16, layout],
-        ) -> pl.Tensor[[64, 128], pl.FP16, layout]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1948,8 +1946,8 @@ class TestLayoutIntegration:
         @pl.function
         def func(
             x: pl.Tensor[[64, 128], pl.FP16, layout],
-        ) -> pl.Tensor[[64, 128], pl.FP16, layout]:
-            return x
+        ):
+            pass
 
         param_type = func.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -1971,8 +1969,8 @@ class TestLayoutIntegration:
             @pl.function
             def func(
                 x: pl.Tensor[[16, 1], pl.FP16, pl.DN],
-            ) -> pl.Tensor[[16, 1], pl.FP16]:
-                return x
+            ):
+                pass
 
     def test_function_with_dn_return_layout_rejected(self):
         """The return annotation is checked too, not just the parameters.
@@ -2497,16 +2495,13 @@ def test_dynamic_alias_shadow_matches_body_tensor_shape(symbol_name):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.Opaque)
-        def first(self, x: pl.Tensor[[D, 16], pl.FP32]) -> pl.Tensor[[D, 16], pl.FP32]:
-            return x
+        def first(self, x: pl.Tensor[[D, 16], pl.FP32]):
+            pass
 
         @pl.function(type=pl.FunctionType.Opaque)
-        def second(
-            self, D: pl.Scalar[pl.INDEX], x: pl.Tensor[[D, 16], pl.FP32]
-        ) -> pl.Tensor[[D, 16], pl.FP32]:
+        def second(self, D: pl.Scalar[pl.INDEX], x: pl.Tensor[[D, 16], pl.FP32]):
             other = pl.create_tensor([D, 16], dtype=pl.FP32)
-            result = pl.add(x, other)
-            return result
+            _result = pl.add(x, other)
 
     first = Program.get_function("first")
     second = Program.get_function("second")
@@ -2585,14 +2580,12 @@ def test_local_shadow_keeps_unrelated_dynamic_symbols_shared():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.Opaque)
-        def first(
-            self, B: pl.Scalar[pl.INDEX], x: pl.Tensor[fresh_shape(), pl.FP32]
-        ) -> pl.Tensor[fresh_shape(), pl.FP32]:
-            return x
+        def first(self, B: pl.Scalar[pl.INDEX], x: pl.Tensor[fresh_shape(), pl.FP32]):
+            pass
 
         @pl.function(type=pl.FunctionType.Opaque)
-        def second(self, x: pl.Tensor[fresh_shape(), pl.FP32]) -> pl.Tensor[fresh_shape(), pl.FP32]:
-            return self.first(pl.const(1, pl.INDEX), x)
+        def second(self, x: pl.Tensor[fresh_shape(), pl.FP32]):
+            self.first(pl.const(1, pl.INDEX), x)
 
     first = Program.get_function("first")
     second = Program.get_function("second")

@@ -45,10 +45,10 @@ SIZE = 64
 @pl.jit.incore
 def put_step(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     src: pld.DistributedTensor[[1, SIZE], pl.FP32],
     dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[1, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: push (put) this rank's src slice into the next rank's dst."""
     ctx = pld.get_comm_ctx(src)
@@ -85,10 +85,10 @@ def put_step(
 @pl.jit.incore
 def get_step(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     src: pld.DistributedTensor[[1, SIZE], pl.FP32],
     dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[1, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: pull (get) the next rank's src slice into this rank's dst.
 
@@ -131,23 +131,23 @@ def get_step(
 @pl.jit
 def per_rank_put(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     src: pld.DistributedTensor[[1, SIZE], pl.FP32],
     dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[1, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
-    return put_step(x, y, src, dst, signal)
+    return put_step(x, src, dst, signal, y)
 
 
 @pl.jit
 def per_rank_get(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     src: pld.DistributedTensor[[1, SIZE], pl.FP32],
     dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[1, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
-    return get_step(x, y, src, dst, signal)
+    return get_step(x, src, dst, signal, y)
 
 
 @pl.jit.host
@@ -162,7 +162,7 @@ def ring_put(
         src = pld.window(src_buf, [1, SIZE], dtype=pl.FP32)
         dst = pld.window(dst_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-        per_rank_put(x[r], y[r], src, dst, signal, device=r)
+        per_rank_put(x[r], src, dst, signal, y[r], device=r)
 
 
 @pl.jit.host
@@ -177,7 +177,7 @@ def ring_get(
         src = pld.window(src_buf, [1, SIZE], dtype=pl.FP32)
         dst = pld.window(dst_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-        per_rank_get(x[r], y[r], src, dst, signal, device=r)
+        per_rank_get(x[r], src, dst, signal, y[r], device=r)
 
 
 def expected_ring(inputs: torch.Tensor, get_mode: bool) -> torch.Tensor:

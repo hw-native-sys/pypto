@@ -137,7 +137,7 @@ def _build_program():
             x: pl.Tensor[[ROWS, COLS], pl.FP32],
             scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
             out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+        ):
             with pl.manual_scope():
                 for i in pl.range(M):
                     row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -145,7 +145,6 @@ def _build_program():
                         col: pl.Scalar[pl.INDEX] = j * TILE_C
                         scratch, stage1_tid = pl.submit(self.stage1, x, scratch, row, col)
                         out, _ = pl.submit(self.stage2, scratch, out, row, col, deps=[stage1_tid])
-            return out
 
     return ManualScopePipelineProgram
 

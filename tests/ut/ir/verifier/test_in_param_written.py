@@ -120,10 +120,9 @@ class TestWrittenInParamIsRejected:
                 src: pl.Tile[[1, 128], pl.FP16, pl.Mem.Vec],
                 idx: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec],
                 scratch: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec],
-            ) -> pl.Tile[[1, 16], pl.FP16, pl.Mem.Vec]:
+            ):
                 tmp = pl.tile.set_validshape(scratch, 1, 16)
-                result = pl.tile.gather(src, idx, tmp)
-                return result
+                _result = pl.tile.gather(src, idx, tmp)
 
         messages = _messages(Prog)
         assert len(messages) == 1
@@ -270,10 +269,9 @@ def test_written_tile_param_is_reported():
             self,
             acc: pl.Tile[[16, 128], pl.FP32],
             src: pl.Tile[[16, 128], pl.FP32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             # `tile.assemble` declares ReadWrite on argument 0.
             acc = pl.tile.assemble(acc, src, [0, 0])
-            return acc
 
     messages = _messages(Prog)
     assert any("'acc'" in m for m in messages), messages
@@ -296,10 +294,12 @@ def test_written_param_reaching_a_submit_out_slot_is_reported():
             return dst
 
         @pl.function
-        def main(self, buf: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+        def main(
+            self, buf: pl.Tensor[[16, 128], pl.FP32], destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]]
+        ) -> pl.Tensor[[16, 128], pl.FP32]:
             with pl.manual_scope():
                 res, tid = pl.submit(self.writer, buf)
-            return res
+            return pl.assemble(destination, res, [0, 0])
 
     messages = _messages(Prog)
     assert any("'buf'" in m for m in messages), messages
@@ -322,10 +322,9 @@ def test_write_through_a_zero_copy_view_is_reported():
             self,
             acc: pl.Tile[[16, 128], pl.FP32],
             src: pl.Tile[[8, 128], pl.FP32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             view: pl.Tile[[8, 128], pl.FP32] = pl.tile.slice(acc, [8, 128], [0, 0])
             view = pl.tile.assemble(view, src, [0, 0])
-            return acc
 
     messages = _messages(Prog)
     assert any("'acc'" in m for m in messages), messages
@@ -369,10 +368,11 @@ def test_write_through_a_tensor_slice_view_is_reported():
             self,
             buf: pl.Tensor[[16, 128], pl.FP32],
             src: pl.Tensor[[8, 128], pl.FP32],
+            destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
         ) -> pl.Tensor[[16, 128], pl.FP32]:
             view: pl.Tensor[[8, 128], pl.FP32] = pl.slice(buf, [8, 128], [0, 0])
             view = pl.assemble(view, src, [0, 0])
-            return buf
+            return pl.assemble(destination, buf, [0, 0])
 
     messages = _messages(Prog)
     assert any("'buf'" in m for m in messages), messages
@@ -423,12 +423,11 @@ def test_may_write_through_a_branch_is_reported():
             src: pl.Tile[[128, 16], pl.FP32],
             patch: pl.Tile[[16, 128], pl.FP32],
             cond: pl.Scalar[pl.INT32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             v: pl.Tile[[16, 128], pl.FP32] = pl.tile.transpose(src, 0, 1)
             if cond > 0:
                 v = pl.tile.slice(bufA, [16, 128], [0, 0])
             v = pl.tile.assemble(v, patch, [0, 0])
-            return v
 
     messages = _messages(Prog)
     assert any("'bufA'" in m for m in messages), messages
@@ -458,11 +457,10 @@ def test_a_rebound_name_attributes_the_write_to_the_right_buffer():
             buf1: pl.Tile[[16, 128], pl.FP32],
             buf2: pl.Tile[[16, 128], pl.FP32],
             patch: pl.Tile[[16, 128], pl.FP32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             t: pl.Tile[[16, 128], pl.FP32] = buf1
             t = pl.tile.assemble(t, patch, [0, 0])
             t = buf2
-            return t
 
     reported = {m.split("'")[1] for m in _messages(Prog)}
     assert reported == {"buf1"}, reported
@@ -479,10 +477,9 @@ def test_write_inside_a_branch_is_reported():
             acc: pl.Tile[[16, 128], pl.FP32],
             patch: pl.Tile[[16, 128], pl.FP32],
             cond: pl.Scalar[pl.INT32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             if cond > 0:
                 acc = pl.tile.assemble(acc, patch, [0, 0])
-            return acc
 
     messages = _messages(Prog)
     assert any("'acc'" in m for m in messages), messages
@@ -498,10 +495,9 @@ def test_write_inside_a_loop_is_reported():
             self,
             acc: pl.Tile[[16, 128], pl.FP32],
             patch: pl.Tile[[16, 128], pl.FP32],
-        ) -> pl.Tile[[16, 128], pl.FP32]:
+        ):
             for _ in pl.range(4):
                 acc = pl.tile.assemble(acc, patch, [0, 0])
-            return acc
 
     messages = _messages(Prog)
     assert len([m for m in messages if "'acc'" in m]) == 1, messages

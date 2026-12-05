@@ -113,10 +113,10 @@ def _build_all_to_all_twice(n_ranks: int):
             self,
             first: pl.Tensor[[nr, SIZE], pl.FP32],
             second: pl.Tensor[[nr, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+        ):
             signal = pld.tensor.barrier(signal)
             data = pld.tensor.all_to_all(first, data, signal)
             data = pld.tensor.all_to_all(second, data, signal)
@@ -124,18 +124,17 @@ def _build_all_to_all_twice(n_ranks: int):
             for src in pl.range(nr):
                 chunk = pl.load(data, [src, 0], [1, SIZE])
                 pl.store(chunk, [src, 0], out)
-            return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             first: pl.Tensor[[nr, SIZE], pl.FP32],
             second: pl.Tensor[[nr, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
-            return self.exchange_twice(first, second, out, data, signal)
+            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+        ):
+            self.exchange_twice(first, second, data, signal, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -150,7 +149,7 @@ def _build_all_to_all_twice(n_ranks: int):
             for r in pl.range(pld.world_size()):
                 data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
                 sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-                self.chip_orch(firsts[r], seconds[r], outputs[r], data, sig, device=r)
+                self.chip_orch(firsts[r], seconds[r], data, sig, outputs[r], device=r)
             return outputs
 
     return AllToAllSignalReuse
@@ -167,27 +166,26 @@ def _build_allgather_twice(n_ranks: int):
             self,
             first: pl.Tensor[[1, SIZE], pl.FP32],
             second: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+        ):
             data = pld.tensor.allgather(first, data, signal)
             data = pld.tensor.allgather(second, data, signal)
             for src in pl.range(nr):
                 chunk = pl.load(data, [src, 0], [1, SIZE])
                 pl.store(chunk, [src, 0], out)
-            return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             first: pl.Tensor[[1, SIZE], pl.FP32],
             second: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[nr, SIZE], pl.FP32]:
-            return self.gather_twice(first, second, out, data, signal)
+            out: pl.Out[pl.Tensor[[nr, SIZE], pl.FP32]],
+        ):
+            self.gather_twice(first, second, data, signal, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -202,7 +200,7 @@ def _build_allgather_twice(n_ranks: int):
             for r in pl.range(pld.world_size()):
                 data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
                 sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-                self.chip_orch(firsts[r], seconds[r], outputs[r], data, sig, device=r)
+                self.chip_orch(firsts[r], seconds[r], data, sig, outputs[r], device=r)
             return outputs
 
     return AllGatherSignalReuse
@@ -219,11 +217,11 @@ def _build_reduce_scatter_twice(n_ranks: int):
             self,
             first: pl.Tensor[[1, nr * SIZE], pl.FP32],
             second: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             for j in pl.range(nr):
                 chunk = pl.load(first, [0, j * SIZE], [1, SIZE])
                 pl.store(chunk, [j, 0], data)
@@ -237,19 +235,19 @@ def _build_reduce_scatter_twice(n_ranks: int):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
 
             acc = pl.load(data, [my_rank, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], out)
+            pl.store(acc, [0, 0], out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             first: pl.Tensor[[1, nr * SIZE], pl.FP32],
             second: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.reduce_twice(first, second, out, data, signal, my_rank)
+        ):
+            self.reduce_twice(first, second, data, signal, out, my_rank)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -264,7 +262,7 @@ def _build_reduce_scatter_twice(n_ranks: int):
             for r in pl.range(pld.world_size()):
                 data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
                 sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-                self.chip_orch(firsts[r], seconds[r], outputs[r], data, sig, r, device=r)
+                self.chip_orch(firsts[r], seconds[r], data, sig, outputs[r], r, device=r)
             return outputs
 
     return ReduceScatterSignalReuse

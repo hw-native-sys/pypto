@@ -77,9 +77,8 @@ def test_remote_load_lifts_to_op_call_with_tile_return_type():
             self,
             data: pld.DistributedTensor[[64], pl.FP16],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[64], pl.FP16]:
-            t = pld.tile.remote_load(data, peer=peer, offsets=[0], shape=[32])
-            return t  # type: ignore[return-value]
+        ):
+            _t = pld.tile.remote_load(data, peer=peer, offsets=[0], shape=[32])
 
     func = _get_func(P, "kernel")
     call = _find_call(func, "pld.tile.remote_load")
@@ -101,9 +100,8 @@ def test_remote_load_threads_target_and_peer_through_args():
             self,
             data: pld.DistributedTensor[[64], pl.FP32],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            t = pld.tile.remote_load(data, peer=peer, offsets=[0], shape=[16])
-            return t  # type: ignore[return-value]
+        ):
+            _t = pld.tile.remote_load(data, peer=peer, offsets=[0], shape=[16])
 
     func = _get_func(P, "kernel")
     call = _find_call(func, "pld.tile.remote_load")
@@ -129,9 +127,8 @@ def test_remote_load_handles_multi_dim_shape():
             self,
             data: pld.DistributedTensor[[64, 32], pl.FP16],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[64, 32], pl.FP16]:
-            t = pld.tile.remote_load(data, peer=peer, offsets=[0, 0], shape=[16, 8])
-            return t  # type: ignore[return-value]
+        ):
+            _t = pld.tile.remote_load(data, peer=peer, offsets=[0, 0], shape=[16, 8])
 
     func = _get_func(P, "kernel")
     call = _find_call(func, "pld.tile.remote_load")
@@ -150,15 +147,14 @@ def test_remote_load_accepts_valid_shape_for_ragged_tail():
             self,
             data: pld.DistributedTensor[[1, 17], pl.FP32],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 17], pl.FP32]:
-            t = pld.tile.remote_load(
+        ):
+            _t = pld.tile.remote_load(
                 data,
                 peer=peer,
                 offsets=[0, 0],
                 shape=[1, 8192],
                 valid_shape=[1, 17],
             )
-            return t  # type: ignore[return-value]
 
     call = _find_call(_get_func(P, "kernel"), "pld.tile.remote_load")
     assert len(call.args) == 5
@@ -183,9 +179,8 @@ def test_remote_load_rejects_zero_positional():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(peer=peer, offsets=[0], shape=[32])  # type: ignore[call-arg]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_rejects_too_many_positional():
@@ -200,9 +195,8 @@ def test_remote_load_rejects_too_many_positional():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, peer, [0], [32], [17], 99)  # type: ignore[call-arg]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_accepts_positional_args():
@@ -215,9 +209,8 @@ def test_remote_load_accepts_positional_args():
             self,
             data: pld.DistributedTensor[[64], pl.FP32],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             t = pld.tile.remote_load(data, peer, [0], [32])  # noqa: F841
-            return data  # type: ignore[return-value]
 
     func = next(iter(P.functions.values()))
     call = _find_call(func, "pld.tile.remote_load")
@@ -234,9 +227,8 @@ def test_remote_load_rejects_missing_peer():
             def kernel(
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, offsets=[0], shape=[32])  # type: ignore[call-arg]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_rejects_missing_offsets():
@@ -249,9 +241,8 @@ def test_remote_load_rejects_missing_offsets():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, peer=peer, shape=[32])  # type: ignore[call-arg]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_rejects_missing_shape():
@@ -264,9 +255,8 @@ def test_remote_load_rejects_missing_shape():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, peer=peer, offsets=[0])  # type: ignore[call-arg]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_rejects_unknown_kwarg():
@@ -279,11 +269,10 @@ def test_remote_load_rejects_unknown_kwarg():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(  # type: ignore[call-arg]  # noqa: F841
                     data, peer=peer, offsets=[0], shape=[32], foo=1
                 )
-                return data  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -302,9 +291,8 @@ def test_remote_load_rejects_plain_tensor_target():
                 self,
                 data: pl.Tensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, peer=peer, offsets=[0], shape=[32])  # type: ignore[arg-type]  # noqa: F841
-                return data
 
 
 def test_remote_load_rejects_non_list_offsets():
@@ -322,9 +310,8 @@ def test_remote_load_rejects_non_list_offsets():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.remote_load(data, peer=peer, offsets=0, shape=[32])  # type: ignore[arg-type]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_rejects_unknown_subop():
@@ -338,9 +325,8 @@ def test_remote_load_rejects_unknown_subop():
                 self,
                 data: pld.DistributedTensor[[64], pl.FP32],
                 peer: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 t = pld.tile.no_such_op(data, peer=peer, offsets=[0], shape=[32])  # type: ignore[attr-defined]  # noqa: F841
-                return data  # type: ignore[return-value]
 
 
 def test_remote_load_short_form():
@@ -354,9 +340,8 @@ def test_remote_load_short_form():
             self,
             data: pld.DistributedTensor[[64], pl.FP32],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             t = pld.remote_load(data, peer=peer, offsets=[0], shape=[32])  # noqa: F841
-            return data  # type: ignore[return-value]
 
     func = _get_func(P, "kernel")
     call = _find_call(func, "pld.tile.remote_load")

@@ -525,8 +525,8 @@ class PagedAttentionTestCase(PTOTestCase):
             TensorSpec("value_cache", [total_pool_rows, D], DataType.BF16, init_value=torch.randn),
             TensorSpec("block_table", [B * max_blocks], DataType.INT32, init_value=make_block_table),
             TensorSpec("context_lens", [B], DataType.INT32, init_value=context_lens),
-            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
             TensorSpec("config", [7], DataType.INT64, init_value=config),
+            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:
@@ -657,8 +657,8 @@ class UnalignedPagedAttentionTestCase(PTOTestCase):
             TensorSpec("value_cache", [total_pool_rows, D], DataType.BF16, init_value=torch.randn),
             TensorSpec("block_table", [B * max_blocks], DataType.INT32, init_value=make_block_table),
             TensorSpec("context_lens", [B], DataType.INT32, init_value=context_lens),
-            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
             TensorSpec("config", [7], DataType.INT64, init_value=config),
+            TensorSpec("out", [B * H, D], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:

@@ -92,8 +92,8 @@ def test_store_discard_form_preserves_distributed_tensor_type():
         def kernel(
             self,
             inp: pl.Tensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             local = pl.load(inp, [0, 0], [1, 64])
             _ = pl.store(local, [0, 0], data)
@@ -128,8 +128,8 @@ def test_store_capture_form_rebinds_distributed_tensor_var():
         def kernel(
             self,
             inp: pl.Tensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             local = pl.load(inp, [0, 0], [1, 64])
             data = pl.store(local, [0, 0], data)
@@ -187,8 +187,8 @@ def test_tensor_slice_on_distributed_tensor_preserves_kind():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             sub = pl.tensor.slice(data, [1, 32], [0, 0])
             tile = pl.load(sub, [0, 0], [1, 32])
@@ -215,8 +215,8 @@ def test_tensor_assemble_target_distributed_tensor_keeps_kind():
         def kernel(
             self,
             src: pl.Tensor[[1, 64], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             data = pl.tensor.assemble(data, src, [0, 0])
             tile = pl.load(data, [0, 0], [1, 64])
@@ -246,8 +246,8 @@ def test_subscript_write_distributed_target_plain_source():
         def kernel(
             self,
             src: pl.Tensor[[1, 32], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             data[0:1, 0:32] = src
             tile = pl.load(data, [0, 0], [1, 64])
@@ -269,8 +269,8 @@ def test_subscript_write_plain_target_distributed_source_slice():
         def kernel(
             self,
             src_data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             plain: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             plain[0:1, 0:32] = src_data[0:1, 0:32]
             tile = pl.load(plain, [0, 0], [1, 64])
@@ -305,8 +305,8 @@ def test_narrow_plain_source_into_distributed_target():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             local_buf = pl.create_tensor([1, 32], dtype=pl.FP32)
             narrowed = pl.tensor.slice(local_buf, [1, 32], [0, 0], valid_shape=[1, 16])
@@ -332,8 +332,8 @@ def test_narrow_distributed_source_into_plain_target():
         def kernel(
             self,
             dist_data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
-            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             plain: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ) -> pl.Tensor[[1, 64], pl.FP32]:
             narrow_dist = pl.tensor.slice(dist_data, [1, 32], [0, 0], valid_shape=[1, 16])
             plain[0:1, 0:16] = narrow_dist
@@ -367,8 +367,8 @@ def test_unified_pl_slice_dispatches_to_distributed_tensor_kind():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, 64], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
         ) -> pl.Tensor[[1, 32], pl.FP32]:
             sub = pl.slice(data, [1, 32], [0, 0])
             tile = pl.load(sub, [0, 0], [1, 32])

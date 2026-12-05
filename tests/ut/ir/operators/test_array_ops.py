@@ -158,14 +158,16 @@ def test_pl_function_with_array_indexing():
     """The DSL parser desugars arr[i] / arr[i]=v into array.get_element / update_element."""
 
     @pl.function
-    def kernel(x: pl.Tensor[[16], pl.INT32]) -> pl.Tensor[[16], pl.INT32]:
+    def kernel(
+        x: pl.Tensor[[16], pl.INT32], destination: pl.Out[pl.Tensor[[16], pl.INT32]]
+    ) -> pl.Tensor[[16], pl.INT32]:
         arr = pl.array.create(8, pl.INT32)
         arr[0] = 7
         arr[3] = 42
         # Side-effecting reads ensure get_element calls survive in the body.
         _ = arr[0]
         _ = arr[3]
-        return x
+        return pl.assemble(destination, x, [0])
 
     # Walk the SeqStmts and confirm we see the expected ops.
     op_names = []

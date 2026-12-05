@@ -60,9 +60,9 @@ def _build_split_send_wait_program():
         def send(
             self,
             inp: pl.Tensor[[D, D], pl.FP32],
-            echo: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             dst: pld.DistributedTensor[[D, D], pl.FP32],
             signal: pld.DistributedTensor[[SIGNAL_ROWS, 1], pl.INT32],
+            echo: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[D, D], pl.FP32]:
             tile = pl.load(inp, [0, 0], [D, D])
@@ -80,9 +80,9 @@ def _build_split_send_wait_program():
         @pl.function(type=pl.FunctionType.InCore)
         def recv(
             self,
-            out: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             dst: pld.DistributedTensor[[D, D], pl.FP32],
             signal: pld.DistributedTensor[[SIGNAL_ROWS, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[D, D], pl.FP32]],
         ) -> pl.Tensor[[D, D], pl.FP32]:
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             return pl.store(pl.load(dst, [0, 0], [D, D]), [0, 0], out)
@@ -99,21 +99,21 @@ def _build_split_send_wait_program():
         def send_orch(
             self,
             inp: pl.Tensor[[D, D], pl.FP32],
-            echo: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             dst: pld.DistributedTensor[[D, D], pl.FP32],
             signal: pld.DistributedTensor[[SIGNAL_ROWS, 1], pl.INT32],
+            echo: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[D, D], pl.FP32]:
-            return self.send(inp, echo, dst, signal, peer)
+            return self.send(inp, dst, signal, echo, peer)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def recv_orch(
             self,
-            out: pl.Out[pl.Tensor[[D, D], pl.FP32]],
             dst: pld.DistributedTensor[[D, D], pl.FP32],
             signal: pld.DistributedTensor[[SIGNAL_ROWS, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[D, D], pl.FP32]],
         ) -> pl.Tensor[[D, D], pl.FP32]:
-            return self.recv(out, dst, signal)
+            return self.recv(dst, signal, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -143,18 +143,18 @@ def _build_split_send_wait_program():
                     _sent, send_task = pl.submit(
                         self.send_orch,
                         first,
-                        echoes[rank],
                         forward_dst,
                         forward_signal,
+                        echoes[rank],
                         rank + 1,
                         device=rank,
                     )
                     second = self.compute_orch(first, compute_1[rank], device=rank)
                     _received, _recv_task = pl.submit(
                         self.recv_orch,
-                        reverse[rank],
                         reverse_dst,
                         reverse_signal,
+                        reverse[rank],
                         device=rank,
                         deps=[send_task],
                     )
@@ -164,18 +164,18 @@ def _build_split_send_wait_program():
                     _sent, send_task = pl.submit(
                         self.send_orch,
                         first,
-                        echoes[rank],
                         reverse_dst,
                         reverse_signal,
+                        echoes[rank],
                         rank - 1,
                         device=rank,
                     )
                     second = self.compute_orch(first, compute_1[rank], device=rank)
                     _received, _recv_task = pl.submit(
                         self.recv_orch,
-                        forward[rank],
                         forward_dst,
                         forward_signal,
+                        forward[rank],
                         device=rank,
                         deps=[send_task],
                     )

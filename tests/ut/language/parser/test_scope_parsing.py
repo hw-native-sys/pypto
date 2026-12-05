@@ -66,10 +66,12 @@ class TestScopeParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         # Verify the program was parsed successfully
         assert TestProgram is not None
@@ -89,11 +91,10 @@ class TestScopeParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
 
         # Verify the program was parsed successfully
         assert TestProgram is not None
@@ -105,12 +106,11 @@ class TestScopeParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
 
         # Verify the program was parsed successfully
         assert TestProgram is not None
@@ -122,12 +122,11 @@ class TestScopeParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.CORE_GROUP):
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
-                return c
+                _c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
 
         # Verify the program was parsed successfully
         assert TestProgram is not None
@@ -139,10 +138,9 @@ class TestScopeParsing:
         @pl.program
         class Original:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         # Print the program
         printed = Original.as_python()
@@ -160,10 +158,9 @@ class TestScopeNameParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="my_kernel"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         assert TestProgram is not None
         main_func = list(TestProgram.functions.values())[0]
@@ -183,10 +180,9 @@ class TestScopeNameParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         main_func = list(TestProgram.functions.values())[0]
         body = main_func.body
@@ -215,10 +211,9 @@ class TestScopeNameParsing:
         @pl.program
         class Original:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="my_kernel"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         printed = Original.as_python()
         assert 'name_hint="my_kernel"' in printed
@@ -229,10 +224,9 @@ class TestScopeNameParsing:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.HOST, name_hint="host_func"):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         main_func = list(TestProgram.functions.values())[0]
         body = main_func.body
@@ -515,10 +509,9 @@ class TestSpmdForLoop:
         with pytest.raises(ParserSyntaxError, match="requires core_num"):
 
             @pl.function
-            def bad(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def bad(a: pl.Tensor[[64], pl.FP32]):
                 for i in pl.spmd():  # type: ignore[call-arg]
                     _ = i
-                return a
 
     def test_for_spmd_rejects_zero_core_num(self):
         """core_num must be a positive integer."""
@@ -881,7 +874,7 @@ class TestSpmdOptimizations:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(
                     level=pl.Level.CORE_GROUP,
                     optimizations=[
@@ -889,8 +882,7 @@ class TestSpmdOptimizations:
                         pl.cross_core_slot(slot_num=16),
                     ],
                 ):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         main_func = list(Prog.functions.values())[0]
         incore = _unique_descendant(main_func.body, ir.InCoreScopeStmt)
@@ -911,13 +903,12 @@ class TestSpmdOptimizations:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(
                     level=pl.Level.CORE_GROUP,
                     optimizations=[pl.cross_core_slot(slot_num=8)],
                 ):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         main_func = list(Prog.functions.values())[0]
         incore = _unique_descendant(main_func.body, ir.InCoreScopeStmt)

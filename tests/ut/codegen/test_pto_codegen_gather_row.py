@@ -45,6 +45,7 @@ def _build_program(*, transpose: bool):
             self,
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[a_shape, pl.BF16],
+            out: pl.Out[pl.Tensor[out_shape, pl.FP32]],
         ) -> pl.Tensor[out_shape, pl.FP32]:
             kv = pl.create_l1(acc_shape, pl.BF16, transpose=transpose)
             for r in pl.range(ROWS):
@@ -52,15 +53,16 @@ def _build_program(*, transpose: bool):
                     kv = pl.gather_row(kv, src, [0, r], [r, 0], [1, HEAD_DIM], transpose=True)
                 else:
                     kv = pl.gather_row(kv, src, [r, 0], [r, 0], [1, HEAD_DIM])
-            return pl.matmul(a, kv, out_dtype=pl.FP32)
+            return pl.assemble(out, pl.matmul(a, kv, out_dtype=pl.FP32), [0, 0])
 
         @pl.function
         def main(
             self,
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[a_shape, pl.BF16],
+            out: pl.Out[pl.Tensor[out_shape, pl.FP32]],
         ) -> pl.Tensor[out_shape, pl.FP32]:
-            r = self.kernel(src, a)
+            r = self.kernel(src, a, out)
             return r
 
     return Program
@@ -117,12 +119,17 @@ def test_gather_row_transpose_preserves_sampled_window_addressing(tmp_path):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, src: pl.Tensor[[64, 64], pl.BF16], a: pl.Tensor[[16, 64], pl.BF16]):
+        def kernel(
+            self,
+            src: pl.Tensor[[64, 64], pl.BF16],
+            a: pl.Tensor[[16, 64], pl.BF16],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+        ):
             window = pl.tensor.view(src, [16, 64], offsets=[1, 0], steps=[2, 1])
             kv = pl.create_l1([64, 16], pl.BF16, transpose=True)
             for r in pl.range(16):
                 kv = pl.gather_row(kv, window, [0, r], [r, 0], [1, 64], transpose=True)
-            return pl.matmul(a, kv, out_dtype=pl.FP32)
+            return pl.assemble(out, pl.matmul(a, kv, out_dtype=pl.FP32), [0, 0])
 
     mlir = _codegen_incore(Program)
     origin = next(line for line in mlir.splitlines() if " = pto.addptr " in line)
@@ -156,11 +163,12 @@ def _build_dynamic_valid_program():
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[[MM, ROWS], pl.BF16],
             n: pl.Tensor[[1], pl.INT32],
+            out: pl.Out[pl.Tensor[[MM, HEAD_DIM], pl.FP32]],
         ) -> pl.Tensor[[MM, HEAD_DIM], pl.FP32]:
             rows = pl.cast(pl.read(n, [0]), pl.INDEX)
             kv = pl.create_l1([ROWS, HEAD_DIM], pl.BF16)
             kv = pl.gather_row(kv, src, [0, 0], [0, 0], [ROWS, HEAD_DIM], valid_shape=[rows, HEAD_DIM])
-            return pl.matmul(a, kv, out_dtype=pl.FP32)
+            return pl.assemble(out, pl.matmul(a, kv, out_dtype=pl.FP32), [0, 0])
 
         @pl.function
         def main(
@@ -168,8 +176,9 @@ def _build_dynamic_valid_program():
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[[MM, ROWS], pl.BF16],
             n: pl.Tensor[[1], pl.INT32],
+            out: pl.Out[pl.Tensor[[MM, HEAD_DIM], pl.FP32]],
         ) -> pl.Tensor[[MM, HEAD_DIM], pl.FP32]:
-            r = self.kernel(src, a, n)
+            r = self.kernel(src, a, n, out)
             return r
 
     return Program
@@ -191,18 +200,20 @@ def _build_static_valid_program():
             self,
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[[MM, ROWS], pl.BF16],
+            out: pl.Out[pl.Tensor[[MM, HEAD_DIM], pl.FP32]],
         ) -> pl.Tensor[[MM, HEAD_DIM], pl.FP32]:
             kv = pl.create_l1([ROWS, HEAD_DIM], pl.BF16)
             kv = pl.gather_row(kv, src, [0, 0], [0, 0], [ROWS, HEAD_DIM], valid_shape=[STATIC_ROWS, HEAD_DIM])
-            return pl.matmul(a, kv, out_dtype=pl.FP32)
+            return pl.assemble(out, pl.matmul(a, kv, out_dtype=pl.FP32), [0, 0])
 
         @pl.function
         def main(
             self,
             src: pl.Tensor[[NSRC, HEAD_DIM], pl.BF16],
             a: pl.Tensor[[MM, ROWS], pl.BF16],
+            out: pl.Out[pl.Tensor[[MM, HEAD_DIM], pl.FP32]],
         ) -> pl.Tensor[[MM, HEAD_DIM], pl.FP32]:
-            r = self.kernel(src, a)
+            r = self.kernel(src, a, out)
             return r
 
     return Program

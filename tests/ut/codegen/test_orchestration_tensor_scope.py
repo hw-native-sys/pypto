@@ -75,7 +75,7 @@ def test_caller_allocated_output_scope(local_buffer, use_view, inout):
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
-            self, a: pl.Tensor[[16], pl.FP32], out: pl.Tensor[[16], pl.FP32]
+            self, a: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
         ) -> pl.Tensor[[16], pl.FP32]:
             with pl.scope():
                 if local_buffer:
@@ -106,8 +106,8 @@ def test_loop_yield_cannot_read_closed_scope_tensor():
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
-            self, a: pl.Tensor[[16, 16], pl.FP32], log: pl.Tensor[[2], pl.INDEX]
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            self, a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]], log: pl.Out[pl.Tensor[[2], pl.INDEX]]
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[2], pl.INDEX]]:
             for i in pl.range(2):
                 n = pl.min(i + 1, 2)
                 with pl.scope():
@@ -118,7 +118,7 @@ def test_loop_yield_cannot_read_closed_scope_tensor():
                 # Keep the scope before another observable statement. Its local
                 # tensor has gone out of scope when the loop reads its yield.
                 pl.tensor.write(log, [i], n)
-            return a
+            return a, log
 
     with pytest.raises(ValueError, match="used after its AUTO runtime scope has closed"):
         _generate_orch_full_pipeline(Program)
@@ -128,7 +128,7 @@ def test_sibling_scopes_can_reuse_tensor_source_name():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(self, a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.scope():
                 scratch = pl.create_tensor([16, 16], dtype=pl.FP32)
                 for bi in pl.spmd(1):
@@ -153,7 +153,7 @@ def test_nested_auto_carry_cannot_escape_outer_allocation():
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
-            self, a: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]
+            self, a: pl.Out[pl.Tensor[[16, 16], pl.FP32]], n: pl.Scalar[pl.INDEX]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.scope():
                 scratch = pl.create_tensor([16, 16], dtype=pl.FP32)
@@ -177,7 +177,7 @@ def test_nested_auto_carry_cannot_hide_inner_allocation(use_view, use_loop):
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
-            self, a: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]
+            self, a: pl.Out[pl.Tensor[[16, 16], pl.FP32]], n: pl.Scalar[pl.INDEX]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.scope():
                 with pl.scope():
@@ -204,7 +204,7 @@ def test_single_auto_carry_cannot_hide_local_allocation(use_loop):
     class Program:
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
-            self, a: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]
+            self, a: pl.Out[pl.Tensor[[16, 16], pl.FP32]], n: pl.Scalar[pl.INDEX]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.scope():
                 scratch = pl.create_tensor([16, 16], dtype=pl.FP32)

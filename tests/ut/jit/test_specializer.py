@@ -4232,7 +4232,7 @@ def test_jit_recorded_local_capture_name_can_be_reused():
                         pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
                 with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
                     pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
-        return c
+        return first, c
 
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         compiled = chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
@@ -4276,7 +4276,7 @@ def test_jit_graph_preserves_independent_kernel_tile_rebinding():
             with pl.at(level=pl.Level.CORE_GROUP):
                 tile = pl.load(recorded, [0, 0], [64, 64])
                 pl.store(tile, [0, 0], recorded)
-        return recorded
+        return first, recorded
 
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         compiled = chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))
@@ -4296,7 +4296,7 @@ def test_jit_graph_host_alias_keeps_independent_kernel_tensor_rebinding():
             with pl.at(level=pl.Level.CORE_GROUP):
                 out = pl.store(pl.load(recorded, [0, 0], [64, 64]), [0, 0], recorded)
             out = recorded
-        return out
+        return first, out
 
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         compiled = chain.compile(config=RunConfig(backend_type=BackendType.Ascend910))

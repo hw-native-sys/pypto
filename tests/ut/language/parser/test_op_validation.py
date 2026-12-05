@@ -50,10 +50,11 @@ class TestWrapperErrorsThroughParser:
             def main(
                 config: pl.Tensor[[1], pl.FP32],
                 out: pl.Tensor[[1], pl.FP32],
+                destination: pl.Out[pl.Tensor[[1], pl.FP32]],
             ) -> pl.Tensor[[1], pl.FP32]:
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 _ = pl.exp(a)  # pyright: ignore[reportArgumentType]
-                return out
+                return pl.assemble(destination, out, [0])
 
         msg = exc_info.value.message  # type: ignore[attr-defined]
         assert "pl.exp" in msg
@@ -131,9 +132,10 @@ class TestSpanPropagatesIntoWrapperConstructedNodes:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         # Walk the IR: locate the pl.add Call and verify its span filename
         # matches this test file (the parse site), not tile_ops.py /
@@ -189,6 +191,7 @@ class TestFullPythonCallingConvention:
             def main(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP16],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 # All positional
                 t_pos: pl.Tile[[16, 16], pl.FP16] = pl.tile.load(x, [0, 0], [16, 16])
@@ -200,7 +203,7 @@ class TestFullPythonCallingConvention:
                 t_add: pl.Tile[[16, 16], pl.FP16] = pl.add(lhs=t_pos, rhs=t_mix)
                 # Suppress "unused" warnings while exercising every call site
                 _ = (t_kw, t_add)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         # Each pl.tile.load lowers to one tile.load Call; the program should
         # contain exactly three of them regardless of how the source spelled
@@ -229,13 +232,14 @@ class TestFullPythonCallingConvention:
             def main(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
             ) -> pl.Tensor[[16, 16], pl.BF16]:
                 # Positional dtype attribute
                 a: pl.Tensor[[16, 16], pl.BF16] = pl.cast(x, pl.BF16)
                 # Keyword dtype attribute
                 b: pl.Tensor[[16, 16], pl.BF16] = pl.cast(x, target_type=pl.BF16)
                 _ = a
-                return b
+                return pl.assemble(destination, b, [0, 0])
 
         cast_calls: list[ir.Call] = []
 

@@ -108,16 +108,16 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
             x_norm: pl.Tensor[[T, D], pl.BF16],
             w_padded: pl.Tensor[[N_ROUTES, W_PAD], pl.FP32],
             idx_padded: pl.Tensor[[N_ROUTES, IDX_PAD], pl.INT32],
-            recv_x_out: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
-            recv_w_out: pl.Out[pl.Tensor[[L, R], pl.FP32]],
-            recv_idx_out: pl.Out[pl.Tensor[[L, R], pl.INT32]],
-            recv_count_out: pl.Out[pl.Tensor[[L, 1], pl.INT32]],
             pub_counts: pld.DistributedTensor[[N_RANKS * N_RANKS, L], pl.INT32],
             count_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
             recv_x: pld.DistributedTensor[[L * R, D], pl.BF16],
             recv_w: pld.DistributedTensor[[L * R, W_PAD], pl.FP32],
             recv_idx: pld.DistributedTensor[[L * R, IDX_PAD], pl.INT32],
             data_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+            recv_x_out: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
+            recv_w_out: pl.Out[pl.Tensor[[L, R], pl.FP32]],
+            recv_idx_out: pl.Out[pl.Tensor[[L, R], pl.INT32]],
+            recv_count_out: pl.Out[pl.Tensor[[L, 1], pl.INT32]],
             my_rank: pl.Scalar[pl.INT32],
         ) -> tuple[
             pl.Tensor[[L * R, D], pl.BF16],
@@ -339,10 +339,10 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
             self,
             recv_y: pl.Tensor[[L * R, D], pl.BF16],
             recv_idx_out: pl.Tensor[[L, R], pl.INT32],
-            routed_y_out: pl.Out[pl.Tensor[[T, D], pl.FP32]],
             pub_counts: pld.DistributedTensor[[N_RANKS * N_RANKS, L], pl.INT32],
             routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
             combine_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+            routed_y_out: pl.Out[pl.Tensor[[T, D], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[T, D], pl.FP32]:
             # ---------- push: TPUT recv_y rows to peer's routed_y_buf ----
@@ -408,12 +408,6 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
             x_norm: pl.Tensor[[T, D], pl.BF16],
             w_padded: pl.Tensor[[N_ROUTES, W_PAD], pl.FP32],
             idx_padded: pl.Tensor[[N_ROUTES, IDX_PAD], pl.INT32],
-            recv_x_out: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
-            recv_w_out: pl.Out[pl.Tensor[[L, R], pl.FP32]],
-            recv_idx_out: pl.Out[pl.Tensor[[L, R], pl.INT32]],
-            recv_count_out: pl.Out[pl.Tensor[[L, 1], pl.INT32]],
-            recv_y: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
-            routed_y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
             pub_counts: pld.DistributedTensor[[N_RANKS * N_RANKS, L], pl.INT32],
             count_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
             recv_x: pld.DistributedTensor[[L * R, D], pl.BF16],
@@ -422,33 +416,39 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
             data_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
             routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
             combine_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+            recv_x_out: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
+            recv_w_out: pl.Out[pl.Tensor[[L, R], pl.FP32]],
+            recv_idx_out: pl.Out[pl.Tensor[[L, R], pl.INT32]],
+            recv_count_out: pl.Out[pl.Tensor[[L, 1], pl.INT32]],
+            recv_y: pl.Out[pl.Tensor[[L * R, D], pl.BF16]],
+            routed_y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[T, D], pl.FP32]:
+        ):
             recv_x_out, recv_w_out, recv_idx_out, recv_count_out = self.dispatch_step(
                 indices,
                 x_norm,
                 w_padded,
                 idx_padded,
-                recv_x_out,
-                recv_w_out,
-                recv_idx_out,
-                recv_count_out,
                 pub_counts,
                 count_done,
                 recv_x,
                 recv_w,
                 recv_idx,
                 data_done,
+                recv_x_out,
+                recv_w_out,
+                recv_idx_out,
+                recv_count_out,
                 my_rank,
             )
             recv_y = self.local_expert_step(recv_x_out, recv_w_out, recv_count_out, recv_y)
-            return self.combine_step(
+            self.combine_step(
                 recv_y,
                 recv_idx_out,
-                routed_y,
                 pub_counts,
                 routed_y_buf,
                 combine_done,
+                routed_y,
                 my_rank,
             )
 
@@ -465,7 +465,7 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
             recv_count_outs: pl.Out[pl.Tensor[[N_RANKS, L, 1], pl.INT32]],
             recv_ys: pl.Out[pl.Tensor[[N_RANKS, L * R, D], pl.BF16]],
             routed_ys: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.FP32]],
-        ) -> pl.Tensor[[N_RANKS, T, D], pl.FP32]:
+        ):
             # Window allocations — one buffer per cross-rank slot. Barrier
             # signals are sized [N_RANKS, 1] to host per-src cells, matching
             # count_done_sig[N] / data_done_sig[N] / combine_done_sig[N].
@@ -492,12 +492,6 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
                     x_norms[r],
                     w_padded[r],
                     idx_padded[r],
-                    recv_x_outs[r],
-                    recv_w_outs[r],
-                    recv_idx_outs[r],
-                    recv_count_outs[r],
-                    recv_ys[r],
-                    routed_ys[r],
                     pub_counts,
                     count_done,
                     recv_x,
@@ -506,10 +500,15 @@ def _build_ep_dispatch_combine_program(n_ranks: int):
                     data_done,
                     routed_y_buf,
                     combine_done,
+                    recv_x_outs[r],
+                    recv_w_outs[r],
+                    recv_idx_outs[r],
+                    recv_count_outs[r],
+                    recv_ys[r],
+                    routed_ys[r],
                     r,
                     device=r,
                 )
-            return routed_ys
 
     return EpDispatchCombine
 

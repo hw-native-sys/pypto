@@ -95,10 +95,12 @@ def test_lower_composite_ops_noop_on_no_trig():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     After = passes.lower_composite_ops()(Before)
     ir.assert_structural_equal(After, Before)
@@ -121,10 +123,12 @@ def test_sin_is_decomposed_to_primitives():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     @pl.program
     class Expected:
@@ -172,10 +176,12 @@ def test_sin_is_decomposed_to_primitives():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0 = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
             r = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     After = passes.lower_composite_ops()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -198,10 +204,12 @@ def test_cos_is_decomposed_to_primitives():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     @pl.program
     class Expected:
@@ -252,10 +260,12 @@ def test_cos_is_decomposed_to_primitives():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0 = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
             r = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     After = passes.lower_composite_ops()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -278,10 +288,12 @@ def test_sin_lowering_is_idempotent():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     once = passes.lower_composite_ops()(Prog)
     twice = passes.lower_composite_ops()(once)
@@ -305,10 +317,12 @@ def test_cos_lowering_is_idempotent():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     once = passes.lower_composite_ops()(Prog)
     twice = passes.lower_composite_ops()(once)
@@ -458,10 +472,12 @@ def test_both_sin_and_cos_in_same_function():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0: pl.Tensor[[16, 16], pl.FP32] = pl.create_tensor([16, 16], dtype=pl.FP32)
             r: pl.Tensor[[16, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     @pl.program
     class Expected:
@@ -540,10 +556,12 @@ def test_both_sin_and_cos_in_same_function():
             return out_0
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             out_0 = pl.tensor.create([16, 16], dtype=pl.FP32, layout=pl.TensorLayout.ND)
             r = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     After = passes.lower_composite_ops()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -676,15 +694,15 @@ def _build_allreduce_before(
         def reduce_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             local = pl.load(inp, [0, 0], [1, SIZE])
             data = pl.store(local, [0, 0], data)
             data = pld.tensor.allreduce(data, signal, op=REDUCE_OP)
             acc = pl.load(data, [0, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], out)
+            pl.store(acc, [0, 0], out)
 
     return Before
 
@@ -829,14 +847,14 @@ def _build_all_to_all_v_before(size: int = _AAV_SIZE):
             self,
             inp: pl.Tensor[[total, SIZE], pl.FP32],
             counts: pl.Tensor[[nr, 1], pl.INT32],
-            out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[total, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
+        ):
             result = pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
             row = pl.load(result, [0, 0], [1, SIZE])
-            return pl.store(row, [0, 0], out)
+            pl.store(row, [0, 0], out)
 
     return AllToAllV
 
@@ -1215,8 +1233,8 @@ def test_all_to_all_v_in_chip_orchestrator_is_left_for_l2_collective_lowering():
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[total, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
+        ):
+            pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
 
     After = passes.lower_composite_ops()(ChipAllToAllV)
     op_names = set(_collect_op_names(After))
@@ -1243,14 +1261,14 @@ def test_incore_all_to_all_v_rejects_multi_core_request():
             self,
             inp: pl.Tensor[[total, SIZE], pl.FP32],
             counts: pl.Tensor[[nr, 1], pl.INT32],
-            out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[total, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
+        ):
             result = pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts, core_num=4)
             row = pl.load(result, [0, 0], [1, SIZE])
-            return pl.store(row, [0, 0], out)
+            pl.store(row, [0, 0], out)
 
     with pytest.raises(ValueError, match="requires a compile-time core_num=1"):
         passes.lower_composite_ops()(MultiCoreInCore)
@@ -1265,14 +1283,14 @@ def test_allreduce_without_signal_is_rejected_outside_host_orchestrator():
         def reduce_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             local = pl.load(inp, [0, 0], [1, SIZE])
             data = pl.store(local, [0, 0], data)
             data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)
             acc = pl.load(data, [0, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], out)
+            pl.store(acc, [0, 0], out)
 
     with pytest.raises(ValueError, match="requires an explicit signal outside host orchestrator"):
         passes.lower_composite_ops()(MissingSignal)
@@ -1306,9 +1324,8 @@ def test_allreduce_eval_stmt_with_signal_is_decomposed():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = passes.lower_composite_ops()(EvalAllreduce)
     op_names = set(_collect_op_names(After))
@@ -1329,9 +1346,8 @@ def test_incore_allreduce_rejects_local_multicore_request():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 4], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, core_num=4)
-            return data
 
     with pytest.raises(ValueError, match="supported only in a HOST orchestrator"):
         passes.lower_composite_ops()(MultiCoreAllreduce)
@@ -1353,10 +1369,9 @@ def test_allreduce_in_for_loop_now_succeeds():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = passes.lower_composite_ops()(LoopAllreduce)
     assert _static_wait_expectations(After) == [1]
@@ -1373,10 +1388,9 @@ def test_allreduce_in_while_loop_now_succeeds():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             while True:
                 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = passes.lower_composite_ops()(LoopAllreduce)
     assert _static_wait_expectations(After) == [1]
@@ -1402,10 +1416,9 @@ def test_all_to_all_v_in_for_loop_now_succeeds():
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[total, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
-            return data
 
     passes.lower_composite_ops()(LoopAllToAllV)
 
@@ -1426,10 +1439,9 @@ def test_all_to_all_v_in_while_loop_now_succeeds():
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[total, SIZE], pl.FP32]:
+        ):
             while True:
                 data = pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
-            return data
 
     passes.lower_composite_ops()(LoopAllToAllV)
 
@@ -1474,9 +1486,8 @@ def test_allreduce_flattens_target_to_2d_view_for_mesh_lowering():
             self,
             data: pl.InOut[pld.DistributedTensor[[2, 3, 4], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[2, 3, 4], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = passes.lower_composite_ops()(Before)
     op_names = _collect_op_names(After)
@@ -1515,13 +1526,8 @@ def test_allreduce_mesh_lowering_preserves_partial_valid_shape():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 3, 2], stride=[], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = passes.lower_composite_ops()(Before)
     func = After.get_function("reduce_step")
@@ -1658,13 +1664,8 @@ def test_allreduce_rejects_oversized_partial_valid_shape():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 65537],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 65537], stride=[], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     with pytest.raises(ValueError, match="partial valid_shape must fit within one 16384-byte mesh chunk"):
         passes.lower_composite_ops()(Before)
@@ -1681,6 +1682,7 @@ def test_allreduce_dynamic_partial_valid_shape_uses_bounded_physical_rectangle(
         @pl.function(type=pl.FunctionType.InCore)
         def reduce_step(
             self,
+            shape_anchor: pl.Tensor[[1, m], pl.FP32],
             data: pl.InOut[
                 pld.DistributedTensor[
                     [64, 64],
@@ -1688,15 +1690,9 @@ def test_allreduce_dynamic_partial_valid_shape_uses_bounded_physical_rectangle(
                     pl.TensorView(valid_shape=[1, m], stride=[], layout=pl.TensorLayout.ND),
                 ]
             ],
-            shape_anchor: pl.Tensor[[1, m], pl.FP32],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [64, 64],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, m], stride=[], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     # First pin the LowerCompositeOps contract directly: the source rectangle
     # stays statically bounded while only its valid width remains symbolic.
@@ -1765,13 +1761,8 @@ def test_allreduce_mesh_lowering_rejects_noncontiguous_partial_valid_shape():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[2, 2, 4], stride=[], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     with pytest.raises(ValueError, match="valid_shape cannot be represented by a single 2D view"):
         passes.lower_composite_ops()(Before)
@@ -1793,13 +1784,8 @@ def test_allreduce_mesh_lowering_rejects_strided_target_collapse():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(stride=[100, 10, 1], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     with pytest.raises(ValueError, match="requires a packed source"):
         passes.lower_composite_ops()(Before)
@@ -1821,12 +1807,8 @@ def test_allreduce_mesh_lowering_accepts_explicit_packed_nd_stride():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(stride=[12, 4, 1], layout=pl.TensorLayout.ND),
-        ]:
-            return pld.tensor.allreduce(data, signal)
+        ):
+            pld.tensor.allreduce(data, signal)
 
     After = passes.lower_composite_ops()(Before)
     op_names = _collect_op_names(After)
@@ -1850,12 +1832,8 @@ def test_allreduce_mesh_lowering_rejects_fully_valid_dn_target():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(stride=[12, 1, 3], layout=pl.TensorLayout.DN),
-        ]:
-            return pld.tensor.allreduce(data, signal)
+        ):
+            pld.tensor.allreduce(data, signal)
 
     with pytest.raises(ValueError, match="only supports ND layout"):
         passes.lower_composite_ops()(Before)
@@ -1877,13 +1855,8 @@ def test_allreduce_mesh_lowering_rejects_partial_dn_target_collapse():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 3, 2], stride=[12, 1, 3], layout=pl.TensorLayout.DN),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     with pytest.raises(ValueError, match="only supports ND layout"):
         passes.lower_composite_ops()(Before)
@@ -1905,13 +1878,8 @@ def test_allreduce_flattened_mesh_lowering_reaches_pto_codegen(default_pass_mana
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 3, 2], stride=[], layout=pl.TensorLayout.ND),
-        ]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     from pypto import codegen  # noqa: PLC0415
 
@@ -1947,9 +1915,8 @@ def test_allreduce_large_ragged_mesh_lowering_reaches_pto_codegen(default_pass_m
             self,
             data: pl.InOut[pld.DistributedTensor[[1, 65537], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, 65537], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     optimized = default_pass_manager.run_passes(Before)
     func = optimized.get_function("reduce_step")
@@ -2001,9 +1968,8 @@ def test_allreduce_dynamic_mesh_lowering_reaches_pto_codegen(default_pass_manage
             self,
             data: pl.InOut[pld.DistributedTensor[[1, n], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, n], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     # A dynamic dimension that appears only on DistributedTensor is not yet
     # self-contained in Python printer roundtrips. Keep pass verification, but
@@ -2055,10 +2021,12 @@ def test_allreduce_noop_when_only_user_call_chain():
             return pl.store(tile, [0, 0], out_0)
 
         @pl.function
-        def main(self, x: pl.Tensor[[1, 16], pl.FP32]) -> pl.Tensor[[1, 16], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[1, 16], pl.FP32], destination: pl.Out[pl.Tensor[[1, 16], pl.FP32]]
+        ) -> pl.Tensor[[1, 16], pl.FP32]:
             out_0: pl.Tensor[[1, 16], pl.FP32] = pl.create_tensor([1, 16], dtype=pl.FP32)
             r: pl.Tensor[[1, 16], pl.FP32] = self.main_incore_0(x, out_0)
-            return r
+            return pl.assemble(destination, r, [0, 0])
 
     After = passes.lower_composite_ops()(NoAllreduce)
     ir.assert_structural_equal(After, NoAllreduce)
@@ -2194,9 +2162,8 @@ def _build_broadcast_before():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.broadcast(data, signal, root=0)
-            return data
 
     return Before
 
@@ -2267,9 +2234,8 @@ def _build_allgather_before():
             inp: pl.Tensor[[1, SIZE], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
-            result = pld.tensor.allgather(inp, data, signal)
-            return result
+        ):
+            pld.tensor.allgather(inp, data, signal)
 
     return Before
 
@@ -2346,9 +2312,8 @@ def _build_reduce_scatter_before():
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     return Before
 
@@ -2401,9 +2366,8 @@ def _build_reduce_scatter_op_program(reduce_op):
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.reduce_scatter(data, signal, op=reduce_op)
-            return data
 
     return ReduceScatterOp
 
@@ -2439,9 +2403,8 @@ def _build_reduce_scatter_sized(size, dtype=pl.FP32):
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, size], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, size], dtype]:
+        ):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     return ReduceScatterSized
 
@@ -2579,9 +2542,8 @@ def test_reduce_scatter_accepts_a_dynamic_extent(default_pass_manager, ascend_ba
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, n], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, n], pl.FP32]:
+        ):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     After = _run_default_pipeline(default_pass_manager, Before)
 
@@ -2647,15 +2609,15 @@ def _build_ring_allreduce_before(
         def reduce_step(
             self,
             inp: pl.Tensor[[1, SIZE], DTYPE],
-            out: pl.Out[pl.Tensor[[1, SIZE], DTYPE]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], DTYPE]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], DTYPE]:
+            out: pl.Out[pl.Tensor[[1, SIZE], DTYPE]],
+        ):
             local = pl.load(inp, [0, 0], [1, SIZE])
             data = pl.store(local, [0, 0], data)
             data = pld.tensor.allreduce(data, signal, op=REDUCE_OP, mode="ring")
             acc = pl.load(data, [0, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], out)
+            pl.store(acc, [0, 0], out)
 
     return Before
 
@@ -2841,8 +2803,8 @@ def test_ring_allreduce_flattens_packed_nd_target():
             self,
             data: pl.InOut[pld.DistributedTensor[[2, 3, 17], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[[2, 3, 17], pl.FP32]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     After = passes.lower_composite_ops()(Before)
     func = After.get_function("reduce_step")
@@ -2881,12 +2843,8 @@ def test_ring_allreduce_preserves_contiguous_partial_valid_prefix(
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 3, 4], stride=[], layout=pl.TensorLayout.ND),
-        ]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     After = passes.lower_composite_ops()(Before)
     func = After.get_function("reduce_step")
@@ -2939,12 +2897,8 @@ def test_ring_allreduce_rejects_noncontiguous_partial_valid_box():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(valid_shape=[1, 3, 2], stride=[], layout=pl.TensorLayout.ND),
-        ]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     with pytest.raises(ValueError, match="contiguous row-major prefix"):
         passes.lower_composite_ops()(Before)
@@ -2966,12 +2920,8 @@ def test_ring_allreduce_rejects_strided_target():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(stride=[100, 10, 1], layout=pl.TensorLayout.ND),
-        ]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     with pytest.raises(ValueError, match="requires a packed source"):
         passes.lower_composite_ops()(Before)
@@ -2993,12 +2943,8 @@ def test_ring_allreduce_rejects_dn_target():
                 ]
             ],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[
-            [2, 3, 4],
-            pl.FP32,
-            pl.TensorView(stride=[12, 1, 3], layout=pl.TensorLayout.DN),
-        ]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     with pytest.raises(ValueError, match="only supports ND layout"):
         passes.lower_composite_ops()(Before)
@@ -3018,8 +2964,8 @@ def test_ring_allreduce_dynamic_nd_reaches_pto_codegen(default_pass_manager, asc
             self,
             data: pl.InOut[pld.DistributedTensor[[2, 3, n], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-        ) -> pld.DistributedTensor[[2, 3, n], pl.FP32]:
-            return pld.tensor.allreduce(data, signal, mode="ring")
+        ):
+            pld.tensor.allreduce(data, signal, mode="ring")
 
     ctx = _core_passes.PassContext(
         [_core_passes.VerificationInstrument(_core_passes.VerificationMode.BEFORE_AND_AFTER)]
@@ -3086,9 +3032,8 @@ def test_ring_allreduce_invalid_signal_shape_is_rejected():
                 self,
                 data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[2 * (nr - 1), nr], pl.FP32]],
-            ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            ):
                 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
-                return data
 
         passes.lower_composite_ops()(BadDtype)
 
@@ -3218,10 +3163,9 @@ def _build_two_all_to_all_program():
             second: pl.Tensor[[nr, SIZE], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.all_to_all(first, data, signal)
             data = pld.tensor.all_to_all(second, data, signal)
-            return data
 
     return Before
 
@@ -3243,10 +3187,9 @@ def _build_two_all_to_all_v_program():
             data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[total, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.all_to_all_v(first, data, signal, first_counts, recv_counts)
             data = pld.tensor.all_to_all_v(second, data, signal, second_counts, recv_counts)
-            return data
 
     return Before
 
@@ -3264,10 +3207,9 @@ def _build_two_allgather_program():
             second: pl.Tensor[[1, SIZE], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.allgather(first, data, signal)
             data = pld.tensor.allgather(second, data, signal)
-            return data
 
     return Before
 
@@ -3283,10 +3225,9 @@ def _build_two_reduce_scatter_program():
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
             data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     return Before
 
@@ -3302,10 +3243,9 @@ def _build_two_broadcast_program():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.broadcast(data, signal, root=0)
             data = pld.tensor.broadcast(data, signal, root=0)
-            return data
 
     return Before
 
@@ -3322,10 +3262,9 @@ def _build_two_ring_allreduce_program():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
-            return data
 
     return Before
 
@@ -3451,10 +3390,9 @@ def test_mesh_allreduce_epilogue_resets_signal_for_the_next_collective():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, 1], pl.INT32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
             signal = pld.tensor.barrier(signal)
-            return signal
 
     After = passes.lower_composite_ops()(Before)
     # The ready barrier waits for 1; the chunk barrier's expectation is derived
@@ -3483,10 +3421,9 @@ def test_dynamic_mesh_allreduce_signal_is_reusable():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, n], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, 1], pl.INT32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
             signal = pld.tensor.barrier(signal)
-            return signal
 
     After = passes.lower_composite_ops()(Before)
     assert _static_wait_expectations(After) == [1, 1]
@@ -3515,10 +3452,9 @@ def test_mixing_ring_and_mesh_barrier_protocols_on_one_signal_is_rejected():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pld.DistributedTensor[[total_rounds, nr], pl.INT32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
             signal = pld.tensor.barrier(signal)
-            return signal
 
     with pytest.raises(ValueError, match=r"signal shape\[1\] must be 1"):
         passes.lower_composite_ops()(Before)
@@ -3552,10 +3488,9 @@ def _build_broadcast_in_loop_program():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.broadcast(data, signal, root=0)
-            return data
 
     return Before
 
@@ -3572,10 +3507,9 @@ def _build_allgather_in_loop_program():
             inp: pl.Tensor[[1, SIZE], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.allgather(inp, data, signal)
-            return data
 
     return Before
 
@@ -3592,10 +3526,9 @@ def _build_all_to_all_in_loop_program():
             inp: pl.Tensor[[nr, SIZE], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.all_to_all(inp, data, signal)
-            return data
 
     return Before
 
@@ -3611,10 +3544,9 @@ def _build_reduce_scatter_in_loop_program():
             self,
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, SIZE], pl.FP32]:
+        ):
             for _ in pl.range(2):
                 data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
-            return data
 
     return Before
 
@@ -3742,9 +3674,8 @@ def test_ring_allreduce_epilogue_resets_every_row():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, SIZE], pl.FP32]:
+        ):
             data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
-            return data
 
     After = passes.lower_composite_ops()(Before)
     notifies = _collect_barrier_calls(After).notifies
@@ -3825,9 +3756,8 @@ def test_broadcast_stage_tile_is_capped_to_one_chunk(size):
             self,
             data: pl.InOut[pld.DistributedTensor[[1, size], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, size], pl.FP32]:
+        ):
             data = pld.tensor.broadcast(data, signal, root=0)
-            return data
 
     After = passes.lower_composite_ops()(Before)
     # 16 KiB budget / 4 B per FP32 = 4096 elements.
@@ -3848,9 +3778,8 @@ def test_broadcast_accepts_dynamic_target_shape():
             self,
             data: pl.InOut[pld.DistributedTensor[[1, n], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[1, n], pl.FP32]:
+        ):
             data = pld.tensor.broadcast(data, signal, root=0)
-            return data
 
     # A dynamic dimension that appears only on DistributedTensor is not yet
     # self-contained in Python printer roundtrips. Keep pass verification, but
@@ -3881,8 +3810,8 @@ def test_broadcast_stage_row_product_saturates_without_overflow():
             self,
             data: pl.InOut[pld.DistributedTensor[[huge, 4, 64], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[huge, 4, 64], pl.FP32]:
-            return pld.tensor.broadcast(data, signal, root=0)
+        ):
+            pld.tensor.broadcast(data, signal, root=0)
 
     After = passes.lower_composite_ops()(Before)
     # 4096 FP32 elements / 64 columns = 64 stage rows.
@@ -3906,9 +3835,8 @@ def test_allgather_stage_tile_is_capped_to_one_chunk(size):
             inp: pl.Tensor[[1, size], pl.FP32],
             data: pl.InOut[pld.DistributedTensor[[nr, size], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, size], pl.FP32]:
-            result = pld.tensor.allgather(inp, data, signal)
-            return result
+        ):
+            pld.tensor.allgather(inp, data, signal)
 
     After = passes.lower_composite_ops()(Before)
     assert (1, _expected_chunk_cols(size)) in _stage_tile_shapes(After)
@@ -3935,8 +3863,8 @@ def test_allgather_fp4_stage_uses_carrier_storage_width(size, expected_cols, dty
             inp: pl.Tensor[[1, size], dtype],
             data: pl.InOut[pld.DistributedTensor[[nr, size], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, size], dtype]:
-            return pld.tensor.allgather(inp, data, signal)
+        ):
+            pld.tensor.allgather(inp, data, signal)
 
     After = passes.lower_composite_ops()(Before)
     assert (1, expected_cols) in _stage_tile_shapes(After)
@@ -4004,8 +3932,9 @@ def _build_select_before(*, rows=16, cols=128, dtype=pl.FP32, batch=None, form="
             return pl.store(selected, zeros, out)
 
         @pl.function
-        def main(self, src: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-            out = pl.create_tensor(shape, dtype=dtype)
+        def main(
+            self, src: pl.Tensor[shape, dtype], out: pl.Out[pl.Tensor[shape, dtype]]
+        ) -> pl.Tensor[shape, dtype]:
             return self.main_incore_0(src, out)
 
     @pl.program
@@ -4020,8 +3949,9 @@ def _build_select_before(*, rows=16, cols=128, dtype=pl.FP32, batch=None, form="
             return pl.store(selected, zeros, out)
 
         @pl.function
-        def main(self, src: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-            out = pl.create_tensor(shape, dtype=dtype)
+        def main(
+            self, src: pl.Tensor[shape, dtype], out: pl.Out[pl.Tensor[shape, dtype]]
+        ) -> pl.Tensor[shape, dtype]:
             return self.main_incore_0(src, out)
 
     @pl.program
@@ -4036,8 +3966,9 @@ def _build_select_before(*, rows=16, cols=128, dtype=pl.FP32, batch=None, form="
             return pl.store(selected, zeros, out)
 
         @pl.function
-        def main(self, src: pl.Tensor[shape, dtype]) -> pl.Tensor[shape, dtype]:
-            out = pl.create_tensor(shape, dtype=dtype)
+        def main(
+            self, src: pl.Tensor[shape, dtype], out: pl.Out[pl.Tensor[shape, dtype]]
+        ) -> pl.Tensor[shape, dtype]:
             return self.main_incore_0(src, out)
 
     return {
@@ -4317,10 +4248,9 @@ def test_allgather_accepts_runtime_transfer_extent(default_pass_manager, ascend_
             inp: pl.Tensor[[1, w * d], pl.BF16],
             data: pl.InOut[pld.DistributedTensor[[nr * w, d], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[nr, w * d], pl.BF16]:
+        ):
             viewed = pl.tensor.view(data, [nr, w * d])
-            result = pld.tensor.allgather(inp, viewed, signal)
-            return result
+            pld.tensor.allgather(inp, viewed, signal)
 
     After = _run_default_pipeline(default_pass_manager, Before)
 
@@ -4367,17 +4297,17 @@ _SPMD_KERNEL = f"""
     def reduce_step(
         self,
         inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+    ):
         local = pl.load(inp, [0, 0], [1, {_SPMD_S}])
         data = pl.store(local, [0, 0], data)
         data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
         acc = pl.load(data, [0, 0], [1, {_SPMD_S}])
-        return pl.store(acc, [0, 0], out)
+        pl.store(acc, [0, 0], out)
 """
-_SPMD_CALL = "self.reduce_step(inp, out, data, signal)"
+_SPMD_CALL = "self.reduce_step(inp, data, signal, out)"
 
 
 def _spmd_program(body: str, params: str = "", orch_kwargs: str = "", kernels: str = ""):
@@ -4393,12 +4323,11 @@ class Prog:
     def main(
         self,
         inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
-        signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],{params}
-    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
+        signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],{params}
+    ):
 {body}
-        return out
 """)
 
 
@@ -4406,24 +4335,23 @@ def _lower_through_composites(program):
     """Run the Default pipeline up to and including LowerCompositeOps (after the SPMD outlining)."""
     manager = PassManager(OptimizationStrategy.Default)
     stop = manager.pass_names.index("LowerCompositeOps")
+    pipeline = passes.PassPipeline()
     for pass_obj in manager.passes[: stop + 1]:
-        pipeline = passes.PassPipeline()
         pipeline.add_pass(pass_obj)
-        program = pipeline.run(program)
-    return program
+    return pipeline.run(program)
 
 
 _SPMD_REJECTED = {
-    "scope_dispatch": (f"        with pl.spmd(4):\n            out = {_SPMD_CALL}\n", "", "", "4 blocks"),
+    "scope_dispatch": (f"        with pl.spmd(4):\n            {_SPMD_CALL}\n", "", "", "4 blocks"),
     "spmd_submit": (
         "        with pl.manual_scope():\n"
-        "            out, _tid = pl.spmd_submit(self.reduce_step, inp, out, data, signal, core_num=4)\n",
+        "            (), _tid = pl.spmd_submit(self.reduce_step, inp, data, signal, out, core_num=4)\n",
         "",
         ", auto_scope=False",
         "4 blocks",
     ),
     "cluster_nested_spmd": (
-        f"        with pl.cluster():\n            with pl.spmd(4):\n                out = {_SPMD_CALL}\n",
+        f"        with pl.cluster():\n            with pl.spmd(4):\n                {_SPMD_CALL}\n",
         "",
         "",
         "4 blocks",
@@ -4443,14 +4371,14 @@ _SPMD_REJECTED = {
     ),
     # A runtime width cannot be proven to be 1.
     "runtime_width": (
-        f"        with pl.spmd(n):\n            out = {_SPMD_CALL}\n",
+        f"        with pl.spmd(n):\n            {_SPMD_CALL}\n",
         "\n        n: pl.Scalar[pl.INDEX],",
         "",
         "a runtime number of blocks",
     ),
     # The launched kernel holds no collective itself but calls one that does.
     "nested_incore_call": (
-        "        with pl.spmd(4):\n            out = self.outer(inp, out, data, signal)\n",
+        "        with pl.spmd(4):\n            self.outer(inp, data, signal, out)\n",
         "",
         "",
         "4 blocks",
@@ -4459,12 +4387,11 @@ _SPMD_REJECTED = {
     def outer(
         self,
         inp: pl.Tensor[[1, {_SPMD_S}], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, {_SPMD_S}], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[{_SPMD_NR}, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, {_SPMD_S}], pl.FP32]:
-        out = {_SPMD_CALL}
-        return out
+        out: pl.Out[pl.Tensor[[1, {_SPMD_S}], pl.FP32]],
+    ):
+        {_SPMD_CALL}
 """,
     ),
 }
@@ -4516,8 +4443,8 @@ def test_composite_in_nested_cluster_wrapper_body_is_rejected(width):
 
 _SPMD_ACCEPTED = {
     # One block runs the collective once, exactly as an unlaunched kernel does.
-    "single_block_spmd": f"        with pl.spmd(1):\n            out = {_SPMD_CALL}\n",
-    "plain_dispatch": f"        out = {_SPMD_CALL}\n",
+    "single_block_spmd": f"        with pl.spmd(1):\n            {_SPMD_CALL}\n",
+    "plain_dispatch": f"        {_SPMD_CALL}\n",
 }
 
 
@@ -4535,7 +4462,7 @@ def test_composite_outside_a_multi_block_launch_is_lowered(case):
 # The same rejection before OutlineClusterScopes, when the width is still on the
 # raw SpmdScopeStmt rather than the dispatch.
 
-_UNOUTLINED_SCOPE = f"        with pl.spmd({{width}}):\n            out = {_SPMD_CALL}\n"
+_UNOUTLINED_SCOPE = f"        with pl.spmd({{width}}):\n            {_SPMD_CALL}\n"
 
 
 def test_unoutlined_spmd_scope_rejects_a_composite_launched_from_it():
@@ -4546,7 +4473,7 @@ def test_unoutlined_spmd_scope_rejects_a_composite_launched_from_it():
 
 def test_unoutlined_spmd_scope_rejects_a_runtime_width():
     program = _spmd_program(
-        "        with pl.spmd(n):\n" + f"            out = {_SPMD_CALL}\n",
+        "        with pl.spmd(n):\n" + f"            {_SPMD_CALL}\n",
         params="\n        n: pl.Scalar[pl.INDEX],",
     )
     with pytest.raises(ValueError, match="runs inside an SPMD launch of a runtime number of blocks"):
@@ -4591,7 +4518,7 @@ def test_unoutlined_scope_width_outranks_a_spec_on_the_child_dispatch():
     """The scope width outranks a stale ``core_num=1`` on the child dispatch."""
     body = (
         "        with pl.spmd(4):\n"
-        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 1})\n"
+        "            self.reduce_step(inp, data, signal, out, attrs={'core_num': 1})\n"
     )
     with pytest.raises(ValueError, match="runs inside an SPMD launch of 4 blocks"):
         passes.lower_composite_ops()(_spmd_program(body))
@@ -4602,7 +4529,7 @@ def test_outlined_child_spec_is_not_a_second_launch_site():
     must not be scanned as a second launch, or a safe one-block launch is rejected."""
     body = (
         "        with pl.spmd(1):\n"
-        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 4})\n"
+        "            self.reduce_step(inp, data, signal, out, attrs={'core_num': 4})\n"
     )
     lowered = _lower_through_composites(_spmd_program(body))
     assert "pld.tensor.allreduce" not in set(_collect_op_names(lowered))
@@ -4612,7 +4539,7 @@ def test_outlined_child_spec_of_one_does_not_mask_a_multi_block_launch():
     """The outer dispatch width wins; a retained ``core_num=1`` must not hide it."""
     body = (
         "        with pl.spmd(4):\n"
-        "            out = self.reduce_step(inp, out, data, signal, attrs={'core_num': 1})\n"
+        "            self.reduce_step(inp, data, signal, out, attrs={'core_num': 1})\n"
     )
     with pytest.raises(ValueError, match="pld.tensor.allreduce runs inside an SPMD launch of 4 blocks"):
         _lower_through_composites(_spmd_program(body))

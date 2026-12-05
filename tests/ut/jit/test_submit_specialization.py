@@ -172,13 +172,12 @@ def test_submitted_metadata_follows_return_order(kind):
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(a: pl.InOut[pl.Tensor], b: pl.InOut[pl.Tensor]):
         (first, second), done = pl.submit(reorder, a, b)
-        result, consumed = pl.submit(consume, first, deps=[done])
-        return result
+        (), consumed = pl.submit(consume, first, deps=[done])
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(32, 64))
     consumer = program.get_function("consume")
@@ -200,12 +199,12 @@ def test_graph_local_store_alias_preserves_return_metadata(keyword_store):
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(x: pl.Tensor, scratch: pl.InOut[pl.Tensor], out: pl.InOut[pl.Tensor]):
         result = stage(x, scratch, out, keyword=keyword_store)
-        return consume(result)
+        consume(result)
 
     program = entry.specialize(torch.empty(32, 64), torch.empty(16, 32), torch.empty(32, 64))
     consumer = program.get_function("consume")
@@ -225,12 +224,12 @@ def test_graph_assemble_alias_preserves_target_metadata(qualified):
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(x: pl.Tensor, scratch: pl.InOut[pl.Tensor], out: pl.InOut[pl.Tensor]):
         result = stage(x, scratch, out, tensor_op=qualified)
-        return consume(result)
+        consume(result)
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(8, 16), torch.empty(32, 64))
     consumer = program.get_function("consume")
@@ -245,14 +244,13 @@ def test_single_lhs_submit_projection_keeps_tensor_metadata():
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(x: pl.Tensor, out: pl.InOut[pl.Tensor]):
         launch = pl.submit(stage, x, out)
         value = launch[0]
-        result, done = pl.submit(consume, value)
-        return result
+        (), done = pl.submit(consume, value)
 
     assert len(_submissions(entry.specialize(torch.empty(16, 32), torch.empty(16, 32)))) == 2
 
@@ -319,7 +317,7 @@ def test_submit_tuple_metadata_tracks_binding_lifetime(binding):
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     samples: list[object]
     expected = [16, 32]
@@ -330,8 +328,7 @@ def test_submit_tuple_metadata_tracks_binding_lifetime(binding):
             launch = pl.submit(stage, x, out)
             saved = launch
             value = saved[0]
-            result, done = pl.submit(consume, value)
-            return result
+            (), done = pl.submit(consume, value)
 
         samples = [torch.empty(16, 32), torch.empty(16, 32)]
     elif binding == "join":
@@ -344,22 +341,20 @@ def test_submit_tuple_metadata_tracks_binding_lifetime(binding):
             else:
                 saved = launch
             value = saved[0]
-            result, done = pl.submit(consume, value)
-            return result
+            (), done = pl.submit(consume, value)
 
         samples = [torch.empty(16, 32), torch.empty(16, 32), 1]
     else:
 
         @pl.jit
-        def entry(x: pl.Tensor, out: pl.InOut[pl.Tensor], other: pl.Tensor):
+        def entry(x: pl.Tensor, other: pl.Tensor, out: pl.InOut[pl.Tensor]):
             launch = pl.submit(stage, x, out)
             saved = launch
             saved = other
             value = saved[0]
-            result, done = pl.submit(consume, value)
-            return result
+            (), done = pl.submit(consume, value)
 
-        samples = [torch.empty(16, 32), torch.empty(16, 32), torch.empty(32, 64)]
+        samples = [torch.empty(16, 32), torch.empty(32, 64), torch.empty(16, 32)]
         expected = [64]
     program = entry.specialize(*samples)
     consumer = program.get_function("consume")
@@ -421,13 +416,12 @@ def test_graph_call_expression_retains_single_output_metadata():
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(x: pl.Tensor, out: pl.InOut[pl.Tensor]):
         value, done = pl.submit(stage, x, out)
-        result, consumed = pl.submit(consume, value, deps=[done])
-        return result
+        (), consumed = pl.submit(consume, value, deps=[done])
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(16, 32))
     assert len(_submissions(program)) == 2
@@ -518,14 +512,13 @@ def test_single_lhs_forwarded_tuple_contract_preserves_all_slots():
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(a: pl.InOut[pl.Tensor], b: pl.InOut[pl.Tensor]):
         launch = pl.submit(forward, a, b)
         second = launch[1]
-        result, done = pl.submit(consume, second)
-        return result
+        (), done = pl.submit(consume, second)
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(32, 64))
     consumer = program.get_function("consume")
@@ -813,13 +806,12 @@ def test_submit_task_id_projection_is_not_inferred_as_a_tensor():
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
     def entry(x: pl.Tensor):
         launch = pl.submit(stage, x)
-        result, done = pl.submit(consume, launch[-1])
-        return result
+        (), done = pl.submit(consume, launch[-1])
 
     with pytest.raises(ValueError, match="missing inferred tensor metadata"):
         entry.specialize(torch.empty(16, 32))
@@ -833,13 +825,13 @@ def test_submitted_store_returns_actual_destination_not_first_out(keyword_store,
         @pl.jit.incore
         def kernel(x: pl.Tensor, scratch: pl.Out[pl.Tensor], out: pl.Out[pl.Tensor]):
             value = pl.load(x, [0, 0], [32, 64])
-            return pl.store(tile=value, offsets=[0, 0], output_tensor=out)
+            return scratch, pl.store(tile=value, offsets=[0, 0], output_tensor=out)
     else:
 
         @pl.jit.incore
         def kernel(x: pl.Tensor, scratch: pl.Out[pl.Tensor], out: pl.Out[pl.Tensor]):
             value = pl.load(x, [0, 0], [32, 64])
-            return pl.store(value, [0, 0], out)
+            return scratch, pl.store(value, [0, 0], out)
 
     @pl.jit.incore
     def consume(value: pl.Tensor, sink: pl.InOut[pl.Tensor]):
@@ -851,9 +843,9 @@ def test_submitted_store_returns_actual_destination_not_first_out(keyword_store,
     def entry(
         x: pl.Tensor, scratch: pl.InOut[pl.Tensor], out: pl.InOut[pl.Tensor], sink: pl.InOut[pl.Tensor]
     ):
-        value, done = pl.submit(kernel, x, scratch, out)
+        (_scratch, value), done = pl.submit(kernel, x, scratch, out)
         result, consumed = pl.submit(consume, value, sink, deps=[done])
-        return result
+        return _scratch, value, result
 
     samples = [torch.empty(32, 64), torch.empty(16, 32), torch.empty(32, 64), torch.empty(32, 64)]
     program = entry.specialize(*samples)
@@ -940,32 +932,31 @@ def test_supplied_input_validates_call_owned_packed_dtype():
 @pytest.mark.parametrize("via_alias", [False, True])
 def test_submitted_forward_uses_actual_incore_result(via_alias):
     @pl.jit.incore
-    def choose(a: pl.InOut[pl.Tensor], b: pl.Tensor):
+    def choose(b: pl.Tensor, a: pl.InOut[pl.Tensor]):
         return b
 
     if via_alias:
 
         @pl.jit.graph
-        def relay(a: pl.InOut[pl.Tensor], b: pl.Tensor):
-            result = choose(a, b)
+        def relay(b: pl.Tensor, a: pl.InOut[pl.Tensor]):
+            result = choose(b, a)
             return result
     else:
 
         @pl.jit.graph
-        def relay(a: pl.InOut[pl.Tensor], b: pl.Tensor):
-            return choose(a, b)
+        def relay(b: pl.Tensor, a: pl.InOut[pl.Tensor]):
+            return choose(b, a)
 
     @pl.jit.graph
     def consume(value: pl.Tensor):
-        return value
+        pass
 
     @pl.jit
-    def entry(a: pl.InOut[pl.Tensor], b: pl.Tensor):
-        value, done = pl.submit(relay, a, b)
-        result, _ = pl.submit(consume, value)
-        return result
+    def entry(b: pl.Tensor, a: pl.InOut[pl.Tensor]):
+        value, done = pl.submit(relay, b, a)
+        (), _ = pl.submit(consume, value)
 
-    program = entry.specialize(torch.empty(16, 32), torch.empty(32, 64))
+    program = entry.specialize(torch.empty(32, 64), torch.empty(16, 32))
     submit, _ = _submissions(program)
     assert isinstance(submit.type, ir.TupleType)
     expected = ir.TensorType([32, 64], pl.FP32)

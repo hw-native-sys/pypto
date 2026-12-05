@@ -99,14 +99,13 @@ class L3MultiChipProgram:
         b: pl.Tensor[[M, M], pl.FP32],
         sum_buf: pl.Out[pl.Tensor[[M, M], pl.FP32]],
         sub_buf: pl.Out[pl.Tensor[[M, M], pl.FP32]],
-    ) -> pl.Tensor[[M, M], pl.FP32]:
+    ):
         with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
             with pl.at(level=pl.Level.CORE_GROUP):
-                out_sum = pl.assemble(sum_buf, pl.add(a, b), [0, 0])
+                pl.assemble(sum_buf, pl.add(a, b), [0, 0])
         with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
             with pl.at(level=pl.Level.CORE_GROUP):
                 pl.assemble(sub_buf, pl.sub(a, b), [0, 0])
-        return out_sum
 
 
 @pytest.fixture

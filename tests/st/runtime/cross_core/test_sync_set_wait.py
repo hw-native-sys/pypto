@@ -57,10 +57,10 @@ def sync_set_wait_odd_shape(
     a: pl.Tensor[[ROWS, K], pl.FP32],
     b: pl.Tensor[[ROWS, K], pl.FP32],
     weight: pl.Tensor[[K, N], pl.FP32],
-    transfer: pl.InOut[pl.Tensor[[CUBE_PHYSICAL_ROWS, K], pl.FP32]],
     ffts_workspace: pl.Tensor[[FFTS_WORKSPACE_ELEMENTS], pl.INT64],
+    transfer: pl.InOut[pl.Tensor[[CUBE_PHYSICAL_ROWS, K], pl.FP32]],
     output: pl.InOut[pl.Tensor[[CUBE_PHYSICAL_ROWS, N], pl.FP32]],
-):
+) -> None:
     """Uneven 2/3-row AIV split followed by one AIC consumer.
 
     ``output`` is ``InOut`` rather than ``Out`` because the kernel fills only the
@@ -127,17 +127,16 @@ def sync_set_wait_odd_shape(
             pl.TileView(valid_shape=[ROWS, N]),
         ] = pl.matmul(transfer_left, weight_right)
         output = pl.store(result, [0, 0], output)
-    return output
 
 
 @pl.jit
 def sync_set_wait_odd_last_axis(
     input_tensor: pl.Tensor[[LR_ROWS, LR_COLS], pl.FP16],
     weight: pl.Tensor[[LR_CUBE_COLS, LR_OUTPUT_COLS], pl.FP16],
-    transfer: pl.InOut[pl.Tensor[[LR_CUBE_ROWS, LR_CUBE_COLS], pl.FP16]],
     ffts_workspace: pl.Tensor[[FFTS_WORKSPACE_ELEMENTS], pl.INT64],
+    transfer: pl.InOut[pl.Tensor[[LR_CUBE_ROWS, LR_CUBE_COLS], pl.FP16]],
     output: pl.Out[pl.Tensor[[LR_CUBE_ROWS, LR_OUTPUT_COLS], pl.FP32]],
-):
+) -> None:
     """Copy an odd trailing axis as explicit 127/128 left/right AIV shards."""
     for _ in pl.spmd(1, name_hint="sync_set_wait_odd_last_axis"):
         pl.system.set_ffts(ffts_workspace)
@@ -201,7 +200,6 @@ def sync_set_wait_odd_last_axis(
             pl.TileView(valid_shape=[LR_ROWS, LR_OUTPUT_COLS]),
         ] = pl.matmul(transfer_left, weight_right)
         output = pl.store(result, [0, 0], output)
-    return output
 
 
 def _odd_shape_case():
@@ -231,8 +229,8 @@ def _odd_shape_case():
         a,
         b,
         weight,
-        transfer,
         ffts_workspace,
+        transfer,
         output,
         name="sync_set_wait_odd_shape",
         golden=golden,
@@ -266,8 +264,8 @@ def _odd_last_axis_case():
         sync_set_wait_odd_last_axis,
         input_tensor,
         weight,
-        transfer,
         ffts_workspace,
+        transfer,
         output,
         name="sync_set_wait_odd_last_axis",
         golden=golden,

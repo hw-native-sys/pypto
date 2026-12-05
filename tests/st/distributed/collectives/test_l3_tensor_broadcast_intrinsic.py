@@ -61,11 +61,11 @@ def _build_broadcast_program(n_ranks: int, size: int):
     @pl.jit.incore
     def broadcast_step(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+    ) -> None:
         # Phase 1: root only stages data, chunked through a fixed-width
         # on-chip tile so a non-tile-aligned or larger-than-UB SIZE never
         # reserves an oversized or misaligned tile (STAGE_CHUNK is a
@@ -85,17 +85,16 @@ def _build_broadcast_program(n_ranks: int, size: int):
             valid = pl.min(STAGE_CHUNK, SIZE - col)
             acc = pl.load(data, [0, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
             pl.store(acc, [0, col], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-        return broadcast_step(inp, out, data, signal, my_rank)
+    ) -> None:
+        broadcast_step(inp, data, signal, out, my_rank)
 
     @pl.jit.host
     def host_orch(
@@ -108,7 +107,7 @@ def _build_broadcast_program(n_ranks: int, size: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, r, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], r, device=r)
         return outputs
 
     return host_orch
@@ -117,11 +116,11 @@ def _build_broadcast_program(n_ranks: int, size: int):
 @pl.jit.incore
 def _dynamic_broadcast_step(
     inp: pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32],
-    out: pl.Out[pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     data: pl.InOut[pld.DistributedTensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     signal: pl.InOut[pld.DistributedTensor[[DYNAMIC_NRANKS, 1], pl.INT32]],
+    out: pl.Out[pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]:
+) -> None:
     BROADCAST_RUNTIME_SIZE = pl.dynamic("BROADCAST_RUNTIME_SIZE")
     if my_rank == ROOT_RANK:
         for col in pl.range(0, BROADCAST_RUNTIME_SIZE, STAGE_CHUNK):
@@ -133,18 +132,17 @@ def _dynamic_broadcast_step(
         valid = pl.min(STAGE_CHUNK, BROADCAST_RUNTIME_SIZE - col)
         acc = pl.load(data, [0, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
         pl.store(acc, [0, col], out)
-    return out
 
 
 @pl.jit
 def _dynamic_broadcast_chip(
     inp: pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32],
-    out: pl.Out[pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     data: pl.InOut[pld.DistributedTensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     signal: pl.InOut[pld.DistributedTensor[[DYNAMIC_NRANKS, 1], pl.INT32]],
+    out: pl.Out[pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]],
     my_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[1, BROADCAST_RUNTIME_SIZE], pl.FP32]:
-    return _dynamic_broadcast_step(inp, out, data, signal, my_rank)
+) -> None:
+    _dynamic_broadcast_step(inp, data, signal, out, my_rank)
 
 
 @pl.jit.host
@@ -158,7 +156,7 @@ def _dynamic_broadcast_host(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, BROADCAST_RUNTIME_SIZE], dtype=pl.FP32)
         sig = pld.window(signal_buf, [DYNAMIC_NRANKS, 1], dtype=pl.INT32)
-        _dynamic_broadcast_chip(inputs[r], outputs[r], data, sig, r, device=r)
+        _dynamic_broadcast_chip(inputs[r], data, sig, outputs[r], r, device=r)
     return outputs
 
 

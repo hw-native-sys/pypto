@@ -210,9 +210,11 @@ def test_tensor_row_quant_lowers_distributed_window_operands():
             src: pld.DistributedTensor[[5, 64], pl.FP32],
             scale: pld.DistributedTensor[[5, 1], pl.FP32],
             offset: pld.DistributedTensor[[5, 1], pl.FP32],
+            out: pl.Out[pl.Tensor[[5, 64], pl.FP32]],
         ) -> pl.Tensor[[5, 64], pl.FP32]:
             codes = pl.quant(src, scale)
-            return pl.dequant(codes, scale, offset)
+            out = pl.assemble(out, pl.dequant(codes, scale, offset), [0, 0])
+            return out
 
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)
@@ -267,10 +269,16 @@ def test_gm_column_without_quant_preserves_ordinary_consumers():
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
-            self, src: pl.Tensor[[16, 64], pl.FP32], table: pl.Tensor[[16, 8], pl.FP32]
+            self,
+            src: pl.Tensor[[16, 64], pl.FP32],
+            table: pl.Tensor[[16, 8], pl.FP32],
+            out_0: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
+            out_1: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 64], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
             col = pl.slice(table, [16, 1], [0, 1])
-            return pl.add(src, col), pl.mul(col, 2.0)
+            out_0 = pl.assemble(out_0, pl.add(src, col), [0, 0])
+            out_1 = pl.assemble(out_1, pl.mul(col, 2.0), [0, 0])
+            return out_0, out_1
 
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)
@@ -291,9 +299,11 @@ def test_pointwise_scale_load_preserves_gm_extent_and_pads_tile_capacity():
             src: pl.Tensor[[5, 64], pl.FP32],
             table: pl.Tensor[[5, 8], pl.FP32],
             factor: pl.Tensor[[5, 1], pl.FP32],
+            out: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
         ) -> pl.Tensor[[5, 64], pl.INT8]:
             column = pl.slice(table, [5, 1], [0, 1])
-            return pl.quant(src, pl.mul(column, factor))
+            out = pl.assemble(out, pl.quant(src, pl.mul(column, factor)), [0, 0])
+            return out
 
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)
@@ -330,11 +340,16 @@ def test_tensor_quant_preserves_returned_coefficient_view():
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
-            self, src: pl.Tensor[[5, 64], pl.FP32]
+            self,
+            src: pl.Tensor[[5, 64], pl.FP32],
+            codes_out: pl.Out[pl.Tensor[[5, 64], pl.INT8]],
+            scale_out: pl.Out[pl.Tensor[[5, 1], pl.FP32]],
         ) -> tuple[pl.Tensor[[5, 64], pl.INT8], pl.Tensor[[5, 1], pl.FP32]]:
             scale = pl.full([5, 1], dtype=pl.FP32, value=3.0)
             codes = pl.quant(src, scale)
-            return codes, scale
+            codes_out = pl.assemble(codes_out, codes, [0, 0])
+            scale_out = pl.assemble(scale_out, scale, [0, 0])
+            return codes_out, scale_out
 
     backend.reset_for_testing()
     backend.set_backend_type(backend.BackendType.Ascend950)

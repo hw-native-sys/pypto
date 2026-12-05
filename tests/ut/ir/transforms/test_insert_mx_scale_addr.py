@@ -98,9 +98,10 @@ class TestInsertMxScaleAddr:
                 a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
                 b: pl.Tensor[[64, 32], pl.FP8E4M3FN],
                 b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+                destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 out = pl.create_tensor([16, 32], dtype=pl.FP32)
-                return self.kernel(a, a_s, b, b_s, out)
+                return pl.assemble(destination, self.kernel(a, a_s, b, b_s, out), [0, 0])
 
         after = self._run(Before)
         matmuls = self._collect_calls(after, "tile.matmul_mx")
@@ -157,9 +158,10 @@ class TestInsertMxScaleAddr:
                 a: pl.Tensor[[16, 64], pl.FP32],
                 b: pl.Tensor[[64, 32], pl.FP8E4M3FN],
                 b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+                destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 out = pl.create_tensor([16, 32], dtype=pl.FP32)
-                return self.kernel(a, b, b_s, out)
+                return pl.assemble(destination, self.kernel(a, b, b_s, out), [0, 0])
 
         after = self._run(passes.lower_composite_ops()(Before))
         moves = self._collect_calls(after, "tile.move")
@@ -209,9 +211,10 @@ class TestInsertMxScaleAddr:
                 a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
                 b: pl.Tensor[[64, 32], pl.FP8E4M3FN],
                 b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+                destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 out = pl.create_tensor([16, 32], dtype=pl.FP32)
-                return self.kernel(a, a_s, b, b_s, out)
+                return pl.assemble(destination, self.kernel(a, a_s, b, b_s, out), [0, 0])
 
         once = self._run(Before)
         twice = passes.insert_mx_scale_addr()(once)
@@ -259,9 +262,10 @@ class TestInsertMxScaleAddr:
                 a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
                 b: pl.Tensor[[64, 32], pl.FP8E4M3FN],
                 b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+                destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 out = pl.create_tensor([16, 32], dtype=pl.FP32)
-                return self.kernel(a, a_s, b, b_s, out)
+                return pl.assemble(destination, self.kernel(a, a_s, b, b_s, out), [0, 0])
 
         after = self._run(Before)
         tgets = self._collect_calls(after, "tile.tget_scale_addr")

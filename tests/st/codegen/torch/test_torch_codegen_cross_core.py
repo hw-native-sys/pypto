@@ -89,7 +89,7 @@ def v2c_nosplit(
 def c2v_lr(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(
         level=pl.Level.CORE_GROUP,
@@ -111,7 +111,7 @@ def c2v_lr(
 def c2v_ud(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(
         level=pl.Level.CORE_GROUP,
@@ -133,7 +133,7 @@ def c2v_ud(
 def c2v_nosplit(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(level=pl.Level.CORE_GROUP):
         for nb in pl.range(0, N_BLOCKS):
@@ -149,7 +149,7 @@ def c2v_nosplit(
 def bidirect_ud(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(
         level=pl.Level.CORE_GROUP,
@@ -174,7 +174,7 @@ def bidirect_ud(
 def bidirect_lr(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(
         level=pl.Level.CORE_GROUP,
@@ -199,7 +199,7 @@ def bidirect_lr(
 def bidirect_nosplit(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     with pl.at(level=pl.Level.CORE_GROUP):
         for nb in pl.range(0, N_BLOCKS):

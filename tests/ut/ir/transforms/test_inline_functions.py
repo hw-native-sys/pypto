@@ -43,17 +43,21 @@ class TestInlineFunctionsBasic:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y_inline: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 z: pl.Tensor[[1], pl.INT32] = y_inline
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -69,9 +73,11 @@ class TestInlineFunctionsBasic:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         names = [f.name for f in After.functions.values()]
@@ -84,9 +90,11 @@ class TestInlineFunctionsBasic:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y: pl.Tensor[[1], pl.INT32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Before)
@@ -375,16 +383,20 @@ class TestInlineFunctionsCallSiteForms:
                 return pl.add(x, x)
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 self.compute(a)  # EvalStmt call site — return value ignored
-                return a
+                return pl.assemble(destination, a, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 pl.add(a, a)
-                return a
+                return pl.assemble(destination, a, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -477,9 +489,8 @@ class TestInlineFunctionsCallSiteForms:
                 self,
                 x: pl.Tensor[[4], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[4], pl.FP32]:
+            ):
                 self.forward(n)
-                return x
 
         with pytest.raises(ValueError, match="wraps a call"):
             passes.inline_functions()(Before)
@@ -501,15 +512,14 @@ class TestInlineFunctionsCallSiteForms:
                 return x
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(self, a: pl.Tensor[[1], pl.INT32]):
                 a = self.passthrough(a)  # arg == LHS Var → redundant copy elided
-                return a
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                return a
+            def main(self, a: pl.Tensor[[1], pl.INT32]):
+                pass
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -533,11 +543,12 @@ class TestInlineFunctionsMultiCallSite:
                 self,
                 a: pl.Tensor[[1], pl.INT32],
                 b: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[1], pl.INT32]],
             ) -> pl.Tensor[[1], pl.INT32]:
                 a2: pl.Tensor[[1], pl.INT32] = self.square(a)
                 b2: pl.Tensor[[1], pl.INT32] = self.square(b)
                 s: pl.Tensor[[1], pl.INT32] = pl.add(a2, b2)
-                return s
+                return pl.assemble(destination, s, [0])
 
         @pl.program
         class Expected:
@@ -546,13 +557,14 @@ class TestInlineFunctionsMultiCallSite:
                 self,
                 a: pl.Tensor[[1], pl.INT32],
                 b: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[1], pl.INT32]],
             ) -> pl.Tensor[[1], pl.INT32]:
                 y_a_inline: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 a2: pl.Tensor[[1], pl.INT32] = y_a_inline
                 y_b_inline: pl.Tensor[[1], pl.INT32] = pl.mul(b, b)
                 b2: pl.Tensor[[1], pl.INT32] = y_b_inline
                 s: pl.Tensor[[1], pl.INT32] = pl.add(a2, b2)
-                return s
+                return pl.assemble(destination, s, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -578,9 +590,11 @@ class TestInlineFunctionsNested:
                 return sq2
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 r: pl.Tensor[[1], pl.INT32] = self.quad(a)
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.inline_functions()(Before)
 
@@ -594,7 +608,9 @@ class TestInlineFunctionsNested:
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 # First square (called from inlined quad on a)
                 y0_inline: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 sq_inline: pl.Tensor[[1], pl.INT32] = y0_inline
@@ -603,7 +619,7 @@ class TestInlineFunctionsNested:
                 sq2_inline: pl.Tensor[[1], pl.INT32] = y1_inline
                 # quad's return → main's call-site LHS
                 r: pl.Tensor[[1], pl.INT32] = sq2_inline
-                return r
+                return pl.assemble(destination, r, [0])
 
         ir.assert_structural_equal(After, Expected)
 
@@ -2306,9 +2322,10 @@ class TestInlineFunctionsDynamicTypes:
                 ids: pl.Tensor[[shared_rows], pl.INT32],
                 out: pl.Tensor[[caller_rows, 16], pl.FP32],
                 row: pl.Tensor[[1, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[caller_rows, 16], pl.FP32]],
             ) -> pl.Tensor[[caller_rows, 16], pl.FP32]:
                 out = self.fill(out, row, pl.tensor.dim(ids, 0))
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         @pl.program
         class Expected:
@@ -2318,10 +2335,11 @@ class TestInlineFunctionsDynamicTypes:
                 ids: pl.Tensor[[shared_rows], pl.INT32],
                 out: pl.Tensor[[caller_rows, 16], pl.FP32],
                 row: pl.Tensor[[1, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[caller_rows, 16], pl.FP32]],
             ) -> pl.Tensor[[caller_rows, 16], pl.FP32]:
                 if pl.tensor.dim(ids, 0) > 0:
                     out = pl.tensor.assemble(out, row, [0, 0])
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
 
@@ -2344,9 +2362,10 @@ class TestInlineFunctionsDynamicTypes:
                 self,
                 out: pl.Tensor[[shared_rows + 1, 16], pl.FP32],
                 row: pl.Tensor[[1, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[shared_rows + 1, 16], pl.FP32]],
             ) -> pl.Tensor[[shared_rows + 1, 16], pl.FP32]:
                 self.fill(out, row)
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         @pl.program
         class Expected:
@@ -2355,10 +2374,11 @@ class TestInlineFunctionsDynamicTypes:
                 self,
                 out: pl.Tensor[[shared_rows + 1, 16], pl.FP32],
                 row: pl.Tensor[[1, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[shared_rows + 1, 16], pl.FP32]],
             ) -> pl.Tensor[[shared_rows + 1, 16], pl.FP32]:
                 updated = pl.tensor.assemble(out, row, [0, 0])
                 out = updated
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
 
@@ -2432,10 +2452,11 @@ class TestInlineFunctionsDynamicTypes:
                 x: pl.Tensor[[16, 16], pl.FP32],
                 first_rows: pl.Scalar[pl.INDEX],
                 second_rows: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 self.helper(x, first_rows)
                 self.helper(x, second_rows)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         @pl.program
         class Expected:
@@ -2445,6 +2466,7 @@ class TestInlineFunctionsDynamicTypes:
                 x: pl.Tensor[[16, 16], pl.FP32],
                 first_rows: pl.Scalar[pl.INDEX],
                 second_rows: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 rows_first = first_rows + 1
                 out_first = pl.tensor.create([rows_first, 16], dtype=pl.FP32)
@@ -2456,7 +2478,7 @@ class TestInlineFunctionsDynamicTypes:
                 view_second = pl.tensor.slice(x, [8, 16], [0, 0], valid_shape=[rows_second, 16])
                 tile_second = pl.tile.load(view_second, [0, 0], [8, 16])
                 out_second = pl.tile.store(tile_second, [0, 0], out_second)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
 
@@ -2512,14 +2534,17 @@ class TestInlineFunctionsDynamicTypes:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
-                return x
+            def kernel(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Inline)
             def helper(self, x: pl.Tensor[[16], pl.FP32], n: pl.Scalar[pl.INDEX]):
                 with pl.manual_scope():
                     prior = pl.system.task_dummy(deps=[])
-                    out, tid = pl.spmd_submit(self.kernel, x, core_num=n, deps=[prior])
+                    kernel_out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.spmd_submit(self.kernel, x, kernel_out, core_num=n, deps=[prior])
                     _fence = pl.system.task_dummy(deps=[tid])
                 return out
 
@@ -2531,14 +2556,17 @@ class TestInlineFunctionsDynamicTypes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
-                return x
+            def kernel(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, x: pl.Tensor[[16], pl.FP32], blocks: pl.Scalar[pl.INDEX]):
                 with pl.manual_scope():
                     prior = pl.system.task_dummy(deps=[])
-                    out, tid = pl.spmd_submit(self.kernel, x, core_num=blocks, deps=[prior])
+                    kernel_out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.spmd_submit(self.kernel, x, kernel_out, core_num=blocks, deps=[prior])
                     _fence = pl.system.task_dummy(deps=[tid])
                 result = out
                 return result
@@ -2560,9 +2588,8 @@ class TestInlineFunctionsCycles:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                r: pl.Tensor[[1], pl.INT32] = self.loop(x)
-                return r
+            def main(self, x: pl.Tensor[[1], pl.INT32]):
+                _r: pl.Tensor[[1], pl.INT32] = self.loop(x)
 
         with pytest.raises(ValueError, match="Cycle detected"):
             passes.inline_functions()(Before)
@@ -2583,9 +2610,8 @@ class TestInlineFunctionsCycles:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                r: pl.Tensor[[1], pl.INT32] = self.a(x)
-                return r
+            def main(self, x: pl.Tensor[[1], pl.INT32]):
+                _r: pl.Tensor[[1], pl.INT32] = self.a(x)
 
         with pytest.raises(ValueError, match="Cycle detected.*Inline"):
             passes.inline_functions()(Before)
@@ -2611,18 +2637,22 @@ class TestInlineFunctionsBodyShapes:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.helper(a)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y_inline: pl.Tensor[[64], pl.FP32] = pl.add(a, a)
                 r: pl.Tensor[[64], pl.FP32] = y_inline
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2691,20 +2721,24 @@ class TestInlineFunctionsDumpMarks:
                 return x
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 pl.dump_tag(a)
                 r = self.helper(a)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 local = a
                 with pl.at(level=pl.Level.CORE_GROUP, dumps=[local]):
                     local = pl.add(local, local)
                 r = local
-                return r
+                return pl.assemble(destination, r, [0])
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2716,12 +2750,15 @@ class TestInlineFunctionsDumpMarks:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def double(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return pl.add(x, x)
+            def double(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, pl.add(x, x), [0])
 
             @pl.function(type=pl.FunctionType.Inline)
             def helper(self, x: pl.Tensor[[64], pl.FP32]):
-                x = self.double(x)
+                double_out = pl.create_tensor([64], dtype=pl.FP32)
+                x = self.double(x, double_out)
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, a: pl.Tensor[[64], pl.FP32]):
@@ -2731,14 +2768,17 @@ class TestInlineFunctionsDumpMarks:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def double(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return pl.add(x, x)
+            def double(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, pl.add(x, x), [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, a: pl.Tensor[[64], pl.FP32]):
                 local = a
                 pl.dump_tag(local)
-                local = self.double(local)
+                double_out = pl.create_tensor([64], dtype=pl.FP32)
+                local = self.double(local, double_out)
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2755,8 +2795,9 @@ class TestInlineFunctionsDumpMarks:
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
                 z: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                return pl.add(x, pl.add(y, z))
+                return pl.assemble(out, pl.add(x, pl.add(y, z)), [0])
 
             @pl.function(type=pl.FunctionType.Inline)
             def helper(
@@ -2764,10 +2805,12 @@ class TestInlineFunctionsDumpMarks:
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
                     prior = pl.system.task_dummy(deps=[])
-                    first, first_tid = pl.submit(self.kernel, x, y, x, deps=[prior], dumps=[y, y])
+                    kernel_out = pl.create_tensor([64], dtype=pl.FP32)
+                    first, first_tid = pl.submit(self.kernel, x, y, x, kernel_out, deps=[prior], dumps=[y, y])
                     x = first
+                    kernel_out_2 = pl.create_tensor([64], dtype=pl.FP32)
                     second, second_tid = pl.spmd_submit(
-                        self.kernel, x, y, x, core_num=2, deps=[first_tid], dumps=[y, y]
+                        self.kernel, x, y, x, kernel_out_2, core_num=2, deps=[first_tid], dumps=[y, y]
                     )
                     x = second
                     _fence = pl.system.task_dummy(deps=[second_tid])
@@ -2775,11 +2818,14 @@ class TestInlineFunctionsDumpMarks:
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
-                self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]
+                self,
+                a: pl.Tensor[[64], pl.FP32],
+                b: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 pl.dump_tag(a)
                 result = self.helper(a, b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
@@ -2789,25 +2835,40 @@ class TestInlineFunctionsDumpMarks:
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
                 z: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                return pl.add(x, pl.add(y, z))
+                return pl.assemble(out, pl.add(x, pl.add(y, z)), [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
-                self, a: pl.Tensor[[64], pl.FP32], b: pl.Tensor[[64], pl.FP32]
+                self,
+                a: pl.Tensor[[64], pl.FP32],
+                b: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 local = a
                 with pl.manual_scope():
                     prior = pl.system.task_dummy(deps=[])
-                    first, first_tid = pl.submit(self.kernel, local, b, local, deps=[prior], dumps=[b, local])
+                    kernel_out = pl.create_tensor([64], dtype=pl.FP32)
+                    first, first_tid = pl.submit(
+                        self.kernel, local, b, local, kernel_out, deps=[prior], dumps=[b, local]
+                    )
                     local = first
+                    kernel_out_2 = pl.create_tensor([64], dtype=pl.FP32)
                     second, second_tid = pl.spmd_submit(
-                        self.kernel, local, b, local, core_num=2, deps=[first_tid], dumps=[b, local]
+                        self.kernel,
+                        local,
+                        b,
+                        local,
+                        kernel_out_2,
+                        core_num=2,
+                        deps=[first_tid],
+                        dumps=[b, local],
                     )
                     local = second
                     _fence = pl.system.task_dummy(deps=[second_tid])
                 result = local
-                return result
+                return pl.assemble(destination, result, [0])
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2831,20 +2892,19 @@ class TestInlineFunctionsDumpMarks:
                 return x
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, a: pl.Tensor[[64], pl.FP32]):
                 pl.dump_tag(a)
-                return self.helper(a)
+                self.helper(a)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, a: pl.Tensor[[64], pl.FP32]):
                 outer = a
                 inner = outer
                 with pl.at(level=pl.Level.CORE_GROUP, dumps=[inner]):
                     inner = pl.add(inner, inner)
                 outer = inner
-                return outer
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2867,19 +2927,23 @@ class TestInlineFunctionsDumpMarks:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.helper(a)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster(dumps=[a]):
                     with pl.at(level=pl.Level.CORE_GROUP, dumps=[a]):
                         y_inline: pl.Tensor[[64], pl.FP32] = pl.add(a, a)
                 r: pl.Tensor[[64], pl.FP32] = y_inline
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2899,19 +2963,23 @@ class TestInlineFunctionsDumpMarks:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 r: pl.Tensor[[64], pl.FP32] = self.helper(a)
-                return r
+                return pl.assemble(destination, r, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.graph("g", dumps=[a]):
                     with pl.at(level=pl.Level.CORE_GROUP, dumps=[a]):
                         y_inline: pl.Tensor[[64], pl.FP32] = pl.add(a, a)
                 r: pl.Tensor[[64], pl.FP32] = y_inline
-                return r
+                return pl.assemble(destination, r, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2977,16 +3045,20 @@ class TestInlineFunctionsDeadCode:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y: pl.Tensor[[1], pl.INT32] = pl.mul(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y: pl.Tensor[[1], pl.INT32] = pl.mul(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3006,9 +3078,11 @@ class TestInlineFunctionsInDefaultPipeline:
                 return y
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(x)
-                return z
+                return pl.assemble(out, z, [0])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         After = pm.run_passes(P)
@@ -3067,19 +3141,19 @@ class TestInlineFunctionsNestedCallSites:
                 return bumped
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     with pl.scope(mode=pl.ScopeMode.MANUAL):
                         idx = n + 1
                         result = pl.yield_(self.bump(idx))
                 else:
                     result = pl.yield_(n)
-                return result
+                return pl.write(destination, [0], result)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, n: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, n: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if n > 0:
                     with pl.scope(mode=pl.ScopeMode.MANUAL):
                         idx = n + 1
@@ -3088,7 +3162,7 @@ class TestInlineFunctionsNestedCallSites:
                         result = pl.yield_(t_arg)
                 else:
                     result = pl.yield_(n)
-                return result
+                return pl.write(destination, [0], result)
 
         # The inlined addition reads idx, which is local to the runtime scope.
         ir.assert_structural_equal(passes.inline_functions()(Before), Expected)
@@ -3105,8 +3179,11 @@ class TestInlineFunctionsNestedCallSites:
 
             @pl.function(type=pl.FunctionType.InCore)
             def main(
-                self, a: pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec], cond: pl.Scalar[pl.BOOL]
-            ) -> pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec]:
+                self,
+                a: pl.Tile[[16, 8], pl.FP32, pl.Mem.Vec],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[16, 8], pl.FP32]],
+            ) -> pl.Tensor[[16, 8], pl.FP32]:
                 pl.func_attr({"split_aiv": True})
                 if cond:
                     for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
@@ -3114,7 +3191,7 @@ class TestInlineFunctionsNestedCallSites:
                     result = pl.yield_(self.scale(local))
                 else:
                     result = pl.yield_(a)
-                return result
+                return pl.store(result, [0, 0], destination)
 
         # AivSplitValid rejects the expanded vector op if it escapes the region.
         after = passes.inline_functions()(Before)
@@ -3133,18 +3210,22 @@ class TestInlineFunctionsNestedCallSites:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = pl.add(self.helper(a), a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y_inline: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 t_arg: pl.Tensor[[1], pl.INT32] = y_inline
                 z: pl.Tensor[[1], pl.INT32] = pl.add(t_arg, a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3160,18 +3241,18 @@ class TestInlineFunctionsNestedCallSites:
                 return m
 
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 k: pl.Scalar[pl.INT32] = self.half(n) + 1
-                return k
+                return pl.write(destination, [0], k)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 m_inline: pl.Scalar[pl.INT32] = n // 2
                 t_arg: pl.Scalar[pl.INT32] = m_inline
                 k: pl.Scalar[pl.INT32] = t_arg + 1
-                return k
+                return pl.write(destination, [0], k)
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3187,9 +3268,9 @@ class TestInlineFunctionsNestedCallSites:
                 return m
 
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+            def main(self, n: pl.Scalar[pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]):
                 k: pl.Scalar[pl.INT32] = self.half(self.half(n))
-                return k
+                return pl.write(destination, [0], k)
 
         After = passes.inline_functions()(Before)
         printed = ir.python_print(After)
@@ -3207,10 +3288,15 @@ class TestInlineFunctionsNestedCallSites:
                 return m
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32], n: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+            def main(
+                self,
+                a: pl.Tensor[[1], pl.INT32],
+                n: pl.Scalar[pl.INT32],
+                destination: pl.Out[pl.Tensor[[1], pl.INT32]],
+            ):
                 for _i in pl.range(self.half(n)):
                     _t: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
-                return n
+                return pl.write(destination, [0], n)
 
         After = passes.inline_functions()(Before)
         printed = ir.python_print(After)
@@ -3229,17 +3315,21 @@ class TestInlineFunctionsNestedCallSites:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 y_inline: pl.Tensor[[1], pl.INT32] = pl.mul(a, a)
                 z: pl.Tensor[[1], pl.INT32] = y_inline
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3304,10 +3394,12 @@ class Before:
                 return a, b
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 p, q = self.pair(x)
                 z: pl.Tensor[[1], pl.INT32] = pl.add(p, q)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         printed = ir.python_print(After)
@@ -3325,9 +3417,11 @@ class Before:
                 return y
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = pl.add(self.helper(a), a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         ps = core_passes.IRPropertySet()
@@ -3356,9 +3450,11 @@ class TestInlineFunctionsEliminatedVerifier:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(x)
-                return z
+                return pl.assemble(destination, z, [0])
 
         # Don't run the inline pass — feed P directly to the verifier.
         ps = self._make_property_set()
@@ -3382,9 +3478,11 @@ class TestInlineFunctionsEliminatedVerifier:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(x)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(P)
         ps = self._make_property_set()
@@ -3631,17 +3729,17 @@ class TestInlineFunctionsParamRebinding:
                 return m
 
             @pl.function
-            def main(self, k: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 y: pl.Scalar[pl.INDEX] = self.dbl(k + 1)
-                return y
+                return pl.write(destination, [0], y)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, k: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 m: pl.Scalar[pl.INDEX] = (k + 1) * 2
                 y: pl.Scalar[pl.INDEX] = m
-                return y
+                return pl.write(destination, [0], y)
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3662,20 +3760,20 @@ class TestInlineFunctionsParamRebinding:
                 return n
 
             @pl.function
-            def main(self, k: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 m: pl.Scalar[pl.INDEX] = self.bump(k)
                 s: pl.Scalar[pl.INDEX] = k + m
-                return s
+                return pl.write(destination, [0], s)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, k: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, k: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 n_inline0: pl.Scalar[pl.INDEX] = k  # call-site temporary
                 n_inline0 = n_inline0 + 1  # rebinding stays callee-local
                 m: pl.Scalar[pl.INDEX] = n_inline0
                 s: pl.Scalar[pl.INDEX] = k + m  # reads the ORIGINAL k
-                return s
+                return pl.write(destination, [0], s)
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3932,8 +4030,8 @@ class TestInlineFunctionsParamRebinding:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                a: pl.InOut[pl.Tensor[[8, 8], pl.FP32]],
                 x: pl.Tensor[[8, 8], pl.FP32],
+                a: pl.InOut[pl.Tensor[[8, 8], pl.FP32]],
                 out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
             ):
                 with pl.at(pl.Level.CORE_GROUP):
@@ -3946,8 +4044,8 @@ class TestInlineFunctionsParamRebinding:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                a: pl.InOut[pl.Tensor[[8, 8], pl.FP32]],
                 x: pl.Tensor[[8, 8], pl.FP32],
+                a: pl.InOut[pl.Tensor[[8, 8], pl.FP32]],
                 out: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
             ):
                 with pl.at(pl.Level.CORE_GROUP):
@@ -4321,9 +4419,8 @@ class TestInlineReturnAndMultiReturn:
                 x: pl.Tensor[[4], pl.FP32],
                 q: pl.Tensor[[4], pl.FP32],
                 k: pl.Tensor[[4], pl.FP32],
-            ) -> tuple[pl.Tensor[[4], pl.FP32], pl.Tensor[[4], pl.FP32]]:
-                q, saved = self.write(x, q, k)
-                return q, saved
+            ):
+                q, _saved = self.write(x, q, k)
 
         @pl.program
         class Expected:
@@ -4333,10 +4430,9 @@ class TestInlineReturnAndMultiReturn:
                 x: pl.Tensor[[4], pl.FP32],
                 q: pl.Tensor[[4], pl.FP32],
                 k: pl.Tensor[[4], pl.FP32],
-            ) -> tuple[pl.Tensor[[4], pl.FP32], pl.Tensor[[4], pl.FP32]]:
+            ):
                 q = pl.tensor.assemble(q, x, [0])
-                saved: pl.Tensor[[4], pl.FP32] = k
-                return q, saved
+                _saved: pl.Tensor[[4], pl.FP32] = k
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -4359,9 +4455,8 @@ class TestInlineReturnAndMultiReturn:
                 x: pl.Tensor[[8], pl.FP32],
                 q: pl.Tensor[[4], pl.FP32],
                 k: pl.Tensor[[4], pl.FP32],
-            ) -> tuple[pl.Tensor[[4], pl.FP32], pl.Tensor[[4], pl.FP32]]:
-                q, saved = self.view(x, k)
-                return q, saved
+            ):
+                _q, _saved = self.view(x, k)
 
         @pl.program
         class Expected:
@@ -4371,11 +4466,10 @@ class TestInlineReturnAndMultiReturn:
                 x: pl.Tensor[[8], pl.FP32],
                 q: pl.Tensor[[4], pl.FP32],
                 k: pl.Tensor[[4], pl.FP32],
-            ) -> tuple[pl.Tensor[[4], pl.FP32], pl.Tensor[[4], pl.FP32]]:
+            ):
                 part = pl.tensor.slice(x, [4], [2])
-                q: pl.Tensor[[4], pl.FP32] = part
-                saved: pl.Tensor[[4], pl.FP32] = k
-                return q, saved
+                _q: pl.Tensor[[4], pl.FP32] = part
+                _saved: pl.Tensor[[4], pl.FP32] = k
 
         after = passes.inline_functions()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -4551,10 +4645,12 @@ class TestInlineFunctionsSubmitCallSite:
                 return y
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
                     a, a_tid = pl.submit(self.helper, x)
-                return a
+                return pl.assemble(destination, a, [0])
 
         # inline_functions PRODUCES the InlineFunctionsEliminated property, so
         # with the now-Submit-aware verifier its own post-pass verification
@@ -5311,15 +5407,25 @@ class TestInlineFunctionsReservedDelimiter:
                 return result + 2 * requests
 
             @pl.function
-            def main(self, requests: pl.Scalar[pl.INDEX], tokens: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                requests: pl.Scalar[pl.INDEX],
+                tokens: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 first = self.wrapper(requests, tokens)
                 second = self.wrapper(tokens, requests)
-                return first + second
+                return pl.write(destination, [0], first + second)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, requests: pl.Scalar[pl.INDEX], tokens: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                requests: pl.Scalar[pl.INDEX],
+                tokens: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 first_group_base = (requests + 16) // 16 * 16
                 first_group_end = first_group_base + 4 * tokens
                 first_base = (first_group_end + 15) // 16 * 16
@@ -5330,7 +5436,7 @@ class TestInlineFunctionsReservedDelimiter:
                 second_base = (second_group_end + 15) // 16 * 16
                 second_layout = second_base + 48 + 4 * requests
                 second = second_layout + 2 * tokens
-                return first + second
+                return pl.write(destination, [0], first + second)
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5349,19 +5455,19 @@ class TestInlineFunctionsReservedDelimiter:
                 return t__inline_arg_v0
 
             @pl.function
-            def main(self, x: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 result = self.helper(x)
-                return result
+                return pl.write(destination, [0], result)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, x: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 first = x + 1
                 second = first * 2
                 third = second + 3
                 result = third
-                return result
+                return pl.write(destination, [0], result)
 
         After = passes.inline_functions()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5378,9 +5484,11 @@ class TestInlineFunctionsReservedDelimiter:
                 return _
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         printed = ir.python_print(After)
@@ -5398,9 +5506,11 @@ class TestInlineFunctionsReservedDelimiter:
                 return t_
 
             @pl.function
-            def main(self, a: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def main(
+                self, a: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 z: pl.Tensor[[1], pl.INT32] = self.helper(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         After = passes.inline_functions()(Before)
         printed = ir.python_print(After)

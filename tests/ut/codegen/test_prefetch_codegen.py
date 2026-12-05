@@ -40,7 +40,7 @@ class PrefetchProgram:
     def main(
         self,
         x: pl.Tensor[[1, 4096], pl.FP32],
-        out: pl.Tensor[[1, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ) -> pl.Tensor[[1, 128], pl.FP32]:
         ctx = pl.prefetch.make_context()
         evt = pl.prefetch.async_prefetch(x, ctx)
@@ -68,7 +68,7 @@ class OrderedSyntheticArgsProgram:
         self,
         prefetch_src: pl.Tensor[[1, 4096], pl.FP32],
         x: pl.Tensor[[_ROWS, 128], pl.FP32],
-        out: pl.Tensor[[_ROWS, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[_ROWS, 128], pl.FP32]],
     ) -> pl.Tensor[[_ROWS, 128], pl.FP32]:
         ctx = pl.prefetch.make_context()
         evt = pl.prefetch.async_prefetch(prefetch_src, ctx)
@@ -192,7 +192,7 @@ class MixedPrefetchProgram:
         self,
         a: pl.Tensor[[1, 128], pl.FP16],
         b: pl.Tensor[[128, 128], pl.FP16],
-        out: pl.Tensor[[1, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ) -> pl.Tensor[[1, 128], pl.FP32]:
         ctx = pl.prefetch.make_context()
         evt = pl.prefetch.async_prefetch(a, ctx)
@@ -248,7 +248,7 @@ class PrefetchArtifactProgram:
     def main(
         self,
         x: pl.Tensor[[1, 4096], pl.FP32],
-        out: pl.Tensor[[1, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ) -> pl.Tensor[[1, 128], pl.FP32]:
         ctx = pl.prefetch.make_context()
         evt = pl.prefetch.async_prefetch(x, ctx)
@@ -257,8 +257,9 @@ class PrefetchArtifactProgram:
         return pl.store(pl.load(x, [0, 0], [1, 128]), [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def orchestrate(self, x: pl.Tensor[[1, 4096], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-        out = pl.create_tensor([1, 128], dtype=pl.FP32)
+    def orchestrate(
+        self, x: pl.Tensor[[1, 4096], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+    ) -> pl.Tensor[[1, 128], pl.FP32]:
         return self.main(x, out)
 
 
@@ -270,13 +271,14 @@ class NonPrefetchArtifactProgram:
     def plain(
         self,
         x: pl.Tensor[[1, 128], pl.FP32],
-        out: pl.Tensor[[1, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
     ) -> pl.Tensor[[1, 128], pl.FP32]:
         return pl.store(pl.load(x, [0, 0], [1, 128]), [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def orchestrate(self, x: pl.Tensor[[1, 128], pl.FP32]) -> pl.Tensor[[1, 128], pl.FP32]:
-        out = pl.create_tensor([1, 128], dtype=pl.FP32)
+    def orchestrate(
+        self, x: pl.Tensor[[1, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+    ) -> pl.Tensor[[1, 128], pl.FP32]:
         return self.plain(x, out)
 
 

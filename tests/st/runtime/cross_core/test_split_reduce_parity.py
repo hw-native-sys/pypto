@@ -67,7 +67,7 @@ def split_none_reshape(
     x: pl.Tensor[[T, C], pl.BF16],
     y: pl.Out[pl.Tensor[[T, C], pl.BF16]],
     dummy_out: pl.Out[pl.Tensor[[NTASK * MM_M, MM_N], pl.BF16]],
-):
+) -> None:
     for t in pl.spmd(NTASK, name_hint="reduce_repro", optimizations=[pl.split(pl.SplitMode.NONE)]):
         t0 = t * T_TILE
         acc = pl.matmul(x[0:MM_M, 0:MM_K], x[0:MM_N, 0:MM_K], b_trans=True, out_dtype=pl.FP32)
@@ -79,7 +79,6 @@ def split_none_reshape(
         inv_col = pl.reshape(inv_row, [T_TILE, 1])  # -> [T_TILE, 1]
         yc = pl.row_expand_mul(xc, inv_col)
         y[t0 : t0 + T_TILE, 0:C] = pl.cast(yc, target_type=pl.BF16, mode="rint")
-    return y
 
 
 @pl.jit
@@ -87,7 +86,7 @@ def split_updown_reshape(
     x: pl.Tensor[[T, C], pl.BF16],
     y: pl.Out[pl.Tensor[[T, C], pl.BF16]],
     dummy_out: pl.Out[pl.Tensor[[NTASK * MM_M, MM_N], pl.BF16]],
-):
+) -> None:
     for t in pl.spmd(NTASK, name_hint="reduce_repro"):
         t0 = t * T_TILE
         acc = pl.matmul(x[0:MM_M, 0:MM_K], x[0:MM_N, 0:MM_K], b_trans=True, out_dtype=pl.FP32)
@@ -106,7 +105,6 @@ def split_updown_reshape(
             y[t0 + lane * (T_TILE // 2) : t0 + (lane + 1) * (T_TILE // 2), 0:C] = pl.cast(
                 yc, target_type=pl.BF16, mode="rint"
             )
-    return y
 
 
 @pl.jit
@@ -114,7 +112,7 @@ def split_none_direct(
     x: pl.Tensor[[T, C], pl.BF16],
     y: pl.Out[pl.Tensor[[T, C], pl.BF16]],
     dummy_out: pl.Out[pl.Tensor[[NTASK * MM_M, MM_N], pl.BF16]],
-):
+) -> None:
     for t in pl.spmd(NTASK, name_hint="reduce_repro", optimizations=[pl.split(pl.SplitMode.NONE)]):
         t0 = t * T_TILE
         acc = pl.matmul(x[0:MM_M, 0:MM_K], x[0:MM_N, 0:MM_K], b_trans=True, out_dtype=pl.FP32)
@@ -123,7 +121,6 @@ def split_none_direct(
         inv_col = pl.recip(pl.row_sum(xc))  # [T_TILE, 1] used directly
         yc = pl.row_expand_mul(xc, inv_col)
         y[t0 : t0 + T_TILE, 0:C] = pl.cast(yc, target_type=pl.BF16, mode="rint")
-    return y
 
 
 @pl.jit
@@ -131,7 +128,7 @@ def split_updown_direct(
     x: pl.Tensor[[T, C], pl.BF16],
     y: pl.Out[pl.Tensor[[T, C], pl.BF16]],
     dummy_out: pl.Out[pl.Tensor[[NTASK * MM_M, MM_N], pl.BF16]],
-):
+) -> None:
     for t in pl.spmd(NTASK, name_hint="reduce_repro"):
         t0 = t * T_TILE
         acc = pl.matmul(x[0:MM_M, 0:MM_K], x[0:MM_N, 0:MM_K], b_trans=True, out_dtype=pl.FP32)
@@ -147,7 +144,6 @@ def split_updown_direct(
             y[t0 + lane * (T_TILE // 2) : t0 + (lane + 1) * (T_TILE // 2), 0:C] = pl.cast(
                 yc, target_type=pl.BF16, mode="rint"
             )
-    return y
 
 
 _KERNELS = {

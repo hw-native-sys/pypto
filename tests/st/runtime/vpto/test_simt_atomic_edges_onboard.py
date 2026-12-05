@@ -28,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[4]
 
 @pl.jit.aiv
 def integer_kernel(
-    state: pl.InOut[pl.Tensor[[4, 32], pl.INT32]],
     values: pl.Tensor[[2, 32], pl.INT32],
+    state: pl.InOut[pl.Tensor[[4, 32], pl.INT32]],
     old: pl.InOut[pl.Tensor[[8, 32], pl.INT32]],
     copied: pl.Out[pl.Tensor[[4, 32], pl.INT32]],
 ):
@@ -60,18 +60,18 @@ def integer_kernel(
 
 @pl.jit
 def integer_entry(
-    state: pl.InOut[pl.Tensor[[4, 32], pl.INT32]],
     values: pl.Tensor[[2, 32], pl.INT32],
+    state: pl.InOut[pl.Tensor[[4, 32], pl.INT32]],
     old: pl.InOut[pl.Tensor[[8, 32], pl.INT32]],
     copied: pl.Out[pl.Tensor[[4, 32], pl.INT32]],
 ):
-    return integer_kernel(state, values, old, copied)
+    return integer_kernel(values, state, old, copied)
 
 
 @pl.jit.aiv
 def floating_kernel(
-    state: pl.InOut[pl.Tensor[[4, 32], pl.FP32]],
     values: pl.Tensor[[2, 32], pl.FP32],
+    state: pl.InOut[pl.Tensor[[4, 32], pl.FP32]],
     old: pl.InOut[pl.Tensor[[8, 32], pl.FP32]],
     copied: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
 ):
@@ -102,12 +102,12 @@ def floating_kernel(
 
 @pl.jit
 def floating_entry(
-    state: pl.InOut[pl.Tensor[[4, 32], pl.FP32]],
     values: pl.Tensor[[2, 32], pl.FP32],
+    state: pl.InOut[pl.Tensor[[4, 32], pl.FP32]],
     old: pl.InOut[pl.Tensor[[8, 32], pl.FP32]],
     copied: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
 ):
-    return floating_kernel(state, values, old, copied)
+    return floating_kernel(values, state, old, copied)
 
 
 def compile_case(directory: Path, *, entry=integer_entry):
@@ -143,7 +143,7 @@ def acceptance(output: Path, device: int | None):
         state = initial.repeat(4, 1)
         old = torch.empty((8, 32), dtype=torch.int32)
         copied = state.clone()
-        int_handle(state, values, old, copied)
+        int_handle(values, state, old, copied)
         expected = torch.stack(
             [
                 initial + updates,
@@ -172,7 +172,7 @@ def acceptance(output: Path, device: int | None):
         state_f = initial_f.repeat(4, 1)
         old_f = torch.empty((8, 32), dtype=torch.float32)
         copied_f = state_f.clone()
-        float_handle(state_f, torch.stack([updates_f, compares_bits.view(torch.float32)]), old_f, copied_f)
+        float_handle(torch.stack([updates_f, compares_bits.view(torch.float32)]), state_f, old_f, copied_f)
         torch.testing.assert_close(old_f.view(torch.int32), initial_bits.repeat(8, 1), rtol=0, atol=0)
         torch.testing.assert_close(state_f.view(torch.int32), copied_f.view(torch.int32), rtol=0, atol=0)
         # A5 CAS compares representations: opposite signed zeros do not match,

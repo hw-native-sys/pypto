@@ -329,21 +329,26 @@ def test_manual_scope_with_submit_suppresses_inner_for_wrap():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.manual_scope():
                 for i in pl.range(4):
-                    r, tid = pl.submit(self.kernel, a)
+                    kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                    r, tid = pl.submit(self.kernel, a, kernel_out)
             return r
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:  # pyright: ignore[reportReturnType] — DSL body: the parser collects the return paths; pyright cannot see them all
@@ -351,7 +356,8 @@ def test_manual_scope_with_submit_suppresses_inner_for_wrap():
                 with pl.manual_scope():
                     for i in pl.range(4):
                         # Submit is left bare inside the manual scope (no AUTO wrap).
-                        r, tid = pl.submit(self.kernel, a)
+                        kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                        r, tid = pl.submit(self.kernel, a, kernel_out)
                 return r
 
     ir.assert_structural_equal(_materialize_basic(Before), _derive_basic(Expected))

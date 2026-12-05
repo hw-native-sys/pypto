@@ -92,7 +92,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -113,7 +113,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -134,7 +134,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -155,7 +155,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -280,7 +280,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.mul(tile_a, 2.0)
@@ -303,7 +303,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.BF16],
-                output: pl.Tensor[[128, 128], pl.BF16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.BF16]],
             ) -> pl.Tensor[[128, 128], pl.BF16]:
                 tile_a: pl.Tile[[32, 32], pl.BF16] = pl.load(a, [0, 0], [32, 32])
                 # Scalar 0.0 is typed FP32 by default; result must still be BF16.
@@ -327,7 +327,7 @@ class TestTileElementwiseOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -351,7 +351,7 @@ class TestTileElementwiseOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.UINT8] = pl.cmps(tile_a, 0.0, cmp_type=0)
@@ -569,7 +569,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.log(tile_a)
@@ -633,7 +633,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.abs(tile_a)
@@ -652,7 +652,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.relu(tile_a)
@@ -671,7 +671,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.exp(tile_a)
@@ -690,7 +690,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.sqrt(tile_a)
@@ -747,7 +747,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.FP32] = pl.tile.create(
@@ -769,7 +769,7 @@ class TestTileUnaryOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.neg(tile_a)
@@ -994,7 +994,7 @@ class TestTileReductionOps:
         class RowMaxKernel:
             @pl.function(type=pl.FunctionType.InCore)
             def row_max_kernel(
-                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Tensor[[128, 1], pl.FP32]
+                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Out[pl.Tensor[[128, 1], pl.FP32]]
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1016,7 +1016,7 @@ class TestTileReductionOps:
         class RowSumKernel:
             @pl.function(type=pl.FunctionType.InCore)
             def row_sum_kernel(
-                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Tensor[[128, 1], pl.FP32]
+                self, input: pl.Tensor[[128, 128], pl.FP32], output: pl.Out[pl.Tensor[[128, 1], pl.FP32]]
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1254,7 +1254,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.FP32]],
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1276,7 +1276,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1298,7 +1298,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_max: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_max(tile_in)
@@ -1317,7 +1317,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_min: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_min(tile_in)
@@ -1336,7 +1336,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.FP32]],
             ) -> pl.Tensor[[128, 1], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1358,7 +1358,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tile_col_prod: pl.Tile[[1, 128], pl.FP32] = pl.tile.col_prod(tile_in)
@@ -1377,7 +1377,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.INT32]],
             ) -> pl.Tensor[[128, 1], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1399,7 +1399,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 1], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 1], pl.INT32]],
             ) -> pl.Tensor[[128, 1], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1421,7 +1421,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
             ) -> pl.Tensor[[1, 128], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1443,7 +1443,7 @@ class TestTileReductionOps:
             def main(
                 self,
                 input: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
             ) -> pl.Tensor[[1, 128], pl.INT32]:
                 tile_in: pl.Tile[[32, 128], pl.FP32] = pl.load(input, [0, 0], [32, 128])
                 tmp_tile: pl.Tile[[32, 128], pl.FP32] = pl.tile.create(
@@ -1665,7 +1665,7 @@ class TestTileBroadcastOps:
                 self,
                 target: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_target: pl.Tile[[32, 32], pl.FP32] = pl.load(target, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -1686,7 +1686,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1707,7 +1707,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1728,7 +1728,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1749,7 +1749,7 @@ class TestTileBroadcastOps:
                 self,
                 col: pl.Tensor[[128, 128], pl.FP32],
                 tile: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
@@ -1827,7 +1827,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2044,7 +2044,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2065,7 +2065,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2086,7 +2086,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2107,7 +2107,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2128,7 +2128,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2149,7 +2149,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2170,7 +2170,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2191,7 +2191,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2212,7 +2212,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 col: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_col: pl.Tile[[1, 32], pl.FP32] = pl.load(col, [0, 0], [1, 32])
@@ -2233,7 +2233,7 @@ class TestTileBroadcastOps:
                 self,
                 tile: pl.Tensor[[128, 128], pl.FP32],
                 row: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(tile, [0, 0], [32, 32])
                 tile_row: pl.Tile[[32, 1], pl.FP32] = pl.load(row, [0, 0], [32, 1])
@@ -2253,7 +2253,7 @@ class TestTileBroadcastOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.expands(tile_a, 1.0)
@@ -2928,7 +2928,7 @@ class TestTileMatMulOps:
                 self,
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -2953,7 +2953,7 @@ class TestTileMatMulOps:
                 acc_in: pl.Tensor[[128, 128], pl.FP32],
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_acc: pl.Tile[[32, 32], pl.FP32] = pl.load(acc_in, [0, 0], [32, 32])
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
@@ -3037,7 +3037,7 @@ class TestTileMatMulOps:
                 a: pl.Tensor[[128, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
                 bias: pl.Tensor[[1, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -3158,7 +3158,7 @@ class TestTileMatMulOps:
                 self,
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -3213,7 +3213,7 @@ class TestTileMatMulOps:
                 acc_in: pl.Tensor[[16, 128], pl.FP32],
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_acc: pl.Tile[[16, 32], pl.FP32] = pl.load(acc_in, [0, 0], [16, 32], valid_shape=[1, 32])
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
@@ -3236,7 +3236,7 @@ class TestTileMatMulOps:
                 a: pl.Tensor[[1, 64], pl.FP32],
                 b: pl.Tensor[[64, 128], pl.FP32],
                 bias: pl.Tensor[[1, 128], pl.FP32],
-                output: pl.Tensor[[1, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 16], pl.FP32] = pl.load(a, [0, 0], [1, 16])
                 tile_b: pl.Tile[[16, 32], pl.FP32] = pl.load(b, [0, 0], [16, 32])
@@ -3542,7 +3542,7 @@ class TestTileTransformOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 64], pl.FP32],
-                output: pl.Tensor[[64, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_c: pl.Tile[[16, 32], pl.FP32] = pl.transpose(tile_a, axis1=0, axis2=1)
@@ -4100,7 +4100,7 @@ class TestTileSliceReshapeOps:
             def main(
                 self,
                 a: pl.Tensor[[48, 64], pl.FP32],
-                output: pl.Tensor[[64, 64], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 src: pl.Tile[[48, 64], pl.FP32] = pl.load(a, [0, 0], [48, 64])
                 dst: pl.Tile[[64, 64], pl.FP32] = pl.tile.fillpad_expand(
@@ -4943,7 +4943,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -4966,7 +4966,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.FP32] = pl.tile.create(
@@ -5166,7 +5166,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5186,7 +5186,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.FP32] = pl.fmods(tile_a, 3.0)
@@ -5206,7 +5206,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -5227,7 +5227,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.INT32] = pl.ands(tile_a, scalar)
@@ -5247,7 +5247,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -5268,7 +5268,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_c: pl.Tile[[32, 32], pl.INT32] = pl.ors(tile_a, scalar)
@@ -5288,7 +5288,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 b: pl.Tensor[[128, 128], pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -5312,7 +5312,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.INT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.INT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
             ) -> pl.Tensor[[128, 128], pl.INT32]:
                 tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
                 tmp: pl.Tile[[32, 32], pl.INT32] = pl.tile.create(
@@ -5527,7 +5527,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5548,7 +5548,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.UINT32] = pl.shls(tile_a, scalar)
@@ -5567,7 +5567,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.FP32] = pl.maximum(tile_a, 0.0)
@@ -5586,7 +5586,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.FP32] = pl.minimum(tile_a, 0.0)
@@ -5606,7 +5606,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5627,7 +5627,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT32],
                 scalar: pl.Scalar[pl.INT32],
-                output: pl.Tensor[[128, 128], pl.UINT32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT32]],
             ) -> pl.Tensor[[128, 128], pl.UINT32]:
                 tile_a: pl.Tile[[16, 16], pl.UINT32] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.UINT32] = pl.shrs(tile_a, scalar)
@@ -5651,7 +5651,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT16],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT16]],
             ) -> pl.Tensor[[128, 128], pl.UINT16]:
                 tile_a: pl.Tile[[16, 16], pl.UINT16] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5676,7 +5676,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.UINT16],
                 b: pl.Tensor[[128, 128], pl.UINT32],
-                output: pl.Tensor[[128, 128], pl.UINT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.UINT16]],
             ) -> pl.Tensor[[128, 128], pl.UINT16]:
                 tile_a: pl.Tile[[16, 16], pl.UINT16] = pl.load(a, [0, 0], [16, 16])
                 tile_b: pl.Tile[[16, 16], pl.UINT32] = pl.load(b, [0, 0], [16, 16])
@@ -5696,7 +5696,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_x: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
                 slope: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -5806,7 +5806,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.INT16],
-                output: pl.Tensor[[128, 128], pl.INT16],
+                output: pl.Out[pl.Tensor[[128, 128], pl.INT16]],
             ) -> pl.Tensor[[128, 128], pl.INT16]:
                 tile_a: pl.Tile[[16, 16], pl.INT16] = pl.load(a, [0, 0], [16, 16])
                 tile_c: pl.Tile[[16, 16], pl.INT16] = pl.not_(tile_a)
@@ -5827,7 +5827,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 c: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5850,7 +5850,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 c: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5872,7 +5872,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -5893,7 +5893,7 @@ class TestTileBitwiseArithmeticOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -6005,7 +6005,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_out: pl.Tile[[32, 32], pl.FP32] = pl.lrelu(tile_a, 0.1)
@@ -6024,7 +6024,7 @@ class TestTileBitwiseArithmeticOps:
             def main(
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 mask: pl.Tile[[32, 32], pl.UINT8] = pl.cmps(tile_a, 0.0, cmp_type=4)
@@ -6224,7 +6224,7 @@ class TestTileBitwiseArithmeticOps:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
                 m: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 32], pl.FP32] = pl.load(a, [0, 0], [32, 32])
                 tile_b: pl.Tile[[32, 32], pl.FP32] = pl.load(b, [0, 0], [32, 32])
@@ -6593,9 +6593,8 @@ class TestTileLoadOp:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 M: pl.Scalar[pl.INT64],
                 N: pl.Scalar[pl.INT64],
-            ) -> pl.Tile[[128, 128], pl.FP32]:
-                tile: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128], valid_shape=[M, N])
-                return tile
+            ):
+                _tile: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128], valid_shape=[M, N])
 
         # Just verifying it builds without error
         assert Prog is not None
@@ -6686,7 +6685,7 @@ class TestTileLoadStoreOffsetElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a: pl.Tile[[64, 64], pl.FP32] = pl.load(t, [half, 0], [64, 64])
                 return pl.store(a, [0, 0], out)
@@ -6789,7 +6788,7 @@ class TestTileLoadStoreShapeElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a = pl.load(t, [0, 0], [64, 64], pairs)
                 return pl.store(a, [0, 0], out)
@@ -6802,7 +6801,7 @@ class TestTileLoadStoreShapeElements:
 
             @pl.function
             def func(
-                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Tensor[[128, 128], pl.FP32]
+                t: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 a = pl.load(t, [0, 0], [64, 64], valid_shape=pairs)
                 return pl.store(a, [0, 0], out)
@@ -6916,7 +6915,7 @@ class TestTileScalarOps:
             def main(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP16],
-                dst: pl.Tensor[[16, 16], pl.FP16],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t: pl.Tile[[16, 16], pl.FP16] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP16] = pl.read(t, [0, 0])
@@ -6936,7 +6935,7 @@ class TestTileScalarOps:
             def main(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP16],
-                dst: pl.Tensor[[16, 16], pl.FP16],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t: pl.Tile[[16, 16], pl.FP16] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP16] = pl.tile.read(t, [0, 0])
@@ -7901,7 +7900,7 @@ class TestTileConcatOps:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
-                output: pl.Tensor[[128, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 tile_a: pl.Tile[[32, 16], pl.FP32] = pl.load(a, [0, 0], [32, 16])
                 tile_b: pl.Tile[[32, 16], pl.FP32] = pl.load(b, [0, 0], [32, 16])
@@ -8108,9 +8107,9 @@ class TestTileStoreDistributedDest:
                 self,
                 src: pl.Tensor[[64], pl.FP32],
                 dst: pld.DistributedTensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 local: pl.Tile[[64], pl.FP32] = pl.load(src, [0], [64])
-                return pl.store(local, [0], dst)
+                _result = pl.store(local, [0], dst)
 
         ir_str = str(Program)
         assert "tile.store" in ir_str
@@ -9236,7 +9235,7 @@ class TestB03TriAndGatherOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[16, 32], pl.FP16],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP16]],
             ) -> pl.Tensor[[16, 32], pl.FP16]:
                 result = pl.tile.tri(
                     1,
@@ -9335,7 +9334,7 @@ class TestB03TriAndGatherOps:
                 self,
                 src: pl.Tensor[[16, 64], pl.FP16],
                 offsets: pl.Tensor[[8, 8], pl.UINT32],
-                out: pl.Tensor[[8, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
             ) -> pl.Tensor[[8, 64], pl.FP32]:
                 src_tile = pl.load(src, [0, 0], [16, 64])
                 offset_tile = pl.load(offsets, [0, 0], [8, 8], valid_shape=[5, 5])
@@ -9446,7 +9445,7 @@ class TestB03TriAndGatherOps:
                 mem: pl.Tensor[[64, 32], pl.FP16],
                 idx: pl.Tensor[[1, 16], pl.INT32],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,
@@ -9473,7 +9472,7 @@ class TestB03TriAndGatherOps:
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,
@@ -9501,7 +9500,7 @@ class TestB03TriAndGatherOps:
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered = pl.tile.mgather(
                     mem,

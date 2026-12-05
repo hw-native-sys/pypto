@@ -397,13 +397,13 @@ def test_codegen_preflight_precedes_submit(prepared, tmp_path, core, wrapper, ex
         if wrapper:
             declarations += f"""
     @pl.function(type=pl.FunctionType.Spmd)
-    def wrapped(self, scale: pl.Scalar[pl.FP32], out: pl.InOut[pl.Tensor[[3], pl.FP32]],
-                x: pl.Tensor[[3], pl.FP32]):
+    def wrapped(self, scale: pl.Scalar[pl.FP32], x: pl.Tensor[[3], pl.FP32],
+                out: pl.InOut[pl.Tensor[[3], pl.FP32]]):
         pl.func_attr({{"core_num": 1}})
         self.{callee}(x, scale, out)
 """
             callee = "wrapped"
-        args = "scale, out, x" if wrapper else "x, scale, out"
+        args = "scale, x, out" if wrapper else "x, scale, out"
         call = f"self.{callee}({args})"
         if explicit:
             call = f"with pl.manual_scope():\n    (), task = pl.submit(self.{callee}, {args})"

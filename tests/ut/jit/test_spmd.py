@@ -393,7 +393,7 @@ def test_jit_spmd_with_form_as_tid_captures_and_wires_deps():
             j = pl.tile.get_block_idx()
             u = pl.load(a, [j * 64, 0], [64, 128])
             out2 = pl.store(pl.add(u, u), [j * 64, 0], out2)
-        return out2
+        return out1, out2
 
     post = entry.lower(torch.randn(128, 128), torch.empty(128, 128), torch.empty(128, 128))
     spmd_fns = [f for f in post.functions.values() if f.func_type == ir.FunctionType.Spmd]

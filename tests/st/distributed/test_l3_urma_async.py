@@ -238,13 +238,13 @@ def _build_urma_exchange(n_ranks: int):
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
         inp2: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out_put: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
-        out_get: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         src: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out_put: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+        out_get: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         filled = fill_src(inp, src)
         staged = stage_put(inp, data)
         # Ordered after stage_put's completion by the InOut -> In dependency.
@@ -253,7 +253,7 @@ def _build_urma_exchange(n_ranks: int):
         waited = await_peers(announced)
         fetched = fetch(filled, waited, recv)
         readback_put(overwritten, waited, out_put)
-        return readback_get(fetched, waited, out_get)
+        readback_get(fetched, waited, out_get)
 
     @pl.jit.host
     def host_orch(
@@ -261,7 +261,7 @@ def _build_urma_exchange(n_ranks: int):
         inputs2: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
         outputs_put: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
         outputs_get: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         src_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         recv_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
@@ -271,8 +271,7 @@ def _build_urma_exchange(n_ranks: int):
             src = pld.window(src_buf, [n_ranks, SIZE], dtype=pl.FP32)
             recv = pld.window(recv_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], inputs2[r], outputs_put[r], outputs_get[r], data, src, recv, sig, device=r)
-        return outputs_put
+            chip_orch(inputs[r], inputs2[r], data, src, recv, sig, outputs_put[r], outputs_get[r], device=r)
 
     return host_orch
 
@@ -350,29 +349,28 @@ def _build_put_get_no_handshake(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out_put: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
-        out_get: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out_put: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+        out_get: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         published = publish(inp, data)
         fetched = fetch(published, recv)
         readback(published, out_put)
-        return readback(fetched, out_get)
+        readback(fetched, out_get)
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
         outputs_put: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
         outputs_get: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         recv_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
             recv = pld.window(recv_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], outputs_put[r], outputs_get[r], data, recv, device=r)
-        return outputs_put
+            chip_orch(inputs[r], data, recv, outputs_put[r], outputs_get[r], device=r)
 
     return host_orch
 
@@ -534,14 +532,14 @@ def _build_put_only_typed(n_ranks: int, dtype):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], dtype],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], dtype]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], dtype]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], dtype]:
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], dtype]],
+    ) -> None:
         published = publish(inp, data)
         announced = announce(published, signal)
         waited = await_peers(announced)
-        return readback(published, waited, out)
+        readback(published, waited, out)
 
     @pl.jit.host
     def host_orch(
@@ -553,7 +551,7 @@ def _build_put_only_typed(n_ranks: int, dtype):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=dtype)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -585,10 +583,10 @@ def _build_bad_peer(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
-        return publish(inp, data)
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        publish(inp, data)
 
     @pl.jit.host
     def host_orch(
@@ -598,7 +596,7 @@ def _build_bad_peer(n_ranks: int):
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], outputs[r], data, device=r)
+            chip_orch(inputs[r], data, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -617,10 +615,10 @@ def _build_undersized_window(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
-        return publish(inp, data)
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        publish(inp, data)
 
     @pl.jit.host
     def host_orch(
@@ -630,7 +628,7 @@ def _build_undersized_window(n_ranks: int):
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte() - 4)
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], outputs[r], data, device=r)
+            chip_orch(inputs[r], data, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -665,10 +663,10 @@ def _build_out_of_range(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
-        return publish(inp, data)
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        publish(inp, data)
 
     @pl.jit.host
     def host_orch(
@@ -678,7 +676,7 @@ def _build_out_of_range(n_ranks: int):
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], outputs[r], data, device=r)
+            chip_orch(inputs[r], data, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -690,10 +688,10 @@ def _invalid_chip_orch(n_ranks: int, publish):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
-        return publish(inp, data)
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        publish(inp, data)
 
     return chip_orch
 
@@ -709,7 +707,7 @@ def _invalid_host_orch(n_ranks: int, chip_orch):
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
-            chip_orch(inputs[r], outputs[r], data, device=r)
+            chip_orch(inputs[r], data, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -957,16 +955,16 @@ def _build_get_only(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         src: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         recv: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         filled = fill(inp, src)
         announced = announce(filled, signal)
         waited = await_peers(announced)
         fetched = fetch(filled, waited, recv)
-        return readback(fetched, out)
+        readback(fetched, out)
 
     @pl.jit.host
     def host_orch(
@@ -980,7 +978,7 @@ def _build_get_only(n_ranks: int):
             src = pld.window(src_buf, [n_ranks, SIZE], dtype=pl.FP32)
             recv = pld.window(recv_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], src, recv, sig, device=r)
+            chip_orch(inputs[r], src, recv, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -1069,14 +1067,14 @@ def _build_dynamic_subregion(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         published = publish(inp, data)
         announced = announce(published, signal)
         waited = await_peers(announced)
-        return readback(published, waited, out)
+        readback(published, waited, out)
 
     @pl.jit.host
     def host_orch(
@@ -1088,7 +1086,7 @@ def _build_dynamic_subregion(n_ranks: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -1172,14 +1170,14 @@ def _build_burst(n_ranks: int, repeats: int = 8):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         published = publish(inp, data)
         announced = announce(published, signal)
         waited = await_peers(announced)
-        return readback(published, waited, out)
+        readback(published, waited, out)
 
     @pl.jit.host
     def host_orch(
@@ -1191,7 +1189,7 @@ def _build_burst(n_ranks: int, repeats: int = 8):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -1498,10 +1496,10 @@ def _build_early_resolve(n_ranks: int):
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
         inp2: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
         # A17: the scheduler may pre-stage this task's consumers; the consumer
         # body must still not enter before the transfer retires.
         with pl.at(level=pl.Level.CORE_GROUP, allow_early_resolve=True):
@@ -1524,7 +1522,7 @@ def _build_early_resolve(n_ranks: int):
         overwritten = overwrite_after_completion(inp2, data)
         announced = announce(overwritten, signal)
         waited = await_peers(announced)
-        return readback(overwritten, waited, out)
+        readback(overwritten, waited, out)
 
     @pl.jit.host
     def host_orch(
@@ -1537,7 +1535,7 @@ def _build_early_resolve(n_ranks: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], inputs2[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], inputs2[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -1593,7 +1591,7 @@ def _build_producer_compute(n_ranks: int):
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         extra: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
+    ) -> tuple[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32], pl.Tensor[[n_ranks, SIZE], pl.FP32]]:
         ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
@@ -1613,7 +1611,7 @@ def _build_producer_compute(n_ranks: int):
                 )
         after = pl.add(row, 2.0)  # compute after submission
         extra = pl.store(after, [my_rank, 0], extra)
-        return data
+        return data, extra
 
     @pl.jit.incore
     def announce(
@@ -1666,29 +1664,28 @@ def _build_producer_compute(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
-        extra: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
-        staged = compute_put(inp, data, extra)
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+        extra: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        staged, _ = compute_put(inp, data, extra)
         announced = announce(staged, signal)
         waited = await_peers(announced)
-        return readback(staged, waited, out)
+        readback(staged, waited, out)
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
         outputs: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
         extras: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(n_ranks * pl.INT32.get_byte())
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], extras[r], data, sig, device=r)
-        return outputs, extras
+            chip_orch(inputs[r], data, sig, outputs[r], extras[r], device=r)
 
     return host_orch
 
@@ -1751,7 +1748,10 @@ def _build_chunked_put(n_ranks: int):
         inp: pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
         src: pl.InOut[pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
         dst: pl.InOut[pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
-    ) -> pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]:
+    ) -> tuple[
+        pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
+        pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
+    ]:
         ctx = pld.get_comm_ctx(src)
         my_rank = pld.rank(ctx)
         nranks = pld.nranks(ctx)
@@ -1762,7 +1762,7 @@ def _build_chunked_put(n_ranks: int):
             if peer != my_rank:
                 # Full-slice form: nbytes is CHUNK_BYTES, above the chunk limit.
                 pld.tensor.put_async(dst, peer=peer, src=src)
-        return src
+        return src, dst
 
     @pl.jit.incore
     def announce(
@@ -1815,15 +1815,15 @@ def _build_chunked_put(n_ranks: int):
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32],
-        out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
         dst: pl.InOut[pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
         src: pl.InOut[pld.DistributedTensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
-    ) -> pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]:
-        staged = fill_and_put(inp, src, dst)
+        out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
+    ) -> None:
+        staged, _ = fill_and_put(inp, src, dst)
         announced = announce(staged, signal)
         waited = await_peers(announced)
-        return readback(dst, waited, out)
+        readback(dst, waited, out)
 
     @pl.jit.host
     def host_orch(
@@ -1837,7 +1837,7 @@ def _build_chunked_put(n_ranks: int):
             src = pld.window(src_buf, [CHUNK_ROWS, CHUNK_COLS], dtype=pl.FP32)
             dst = pld.window(dst_buf, [CHUNK_ROWS, CHUNK_COLS], dtype=pl.FP32)
             sig = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], dst, src, sig, device=r)
+            chip_orch(inputs[r], dst, src, sig, outputs[r], device=r)
         return outputs
 
     return host_orch
@@ -1899,8 +1899,8 @@ def _build_local_async(case: str):
     @pl.jit.incore
     def put_local(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
         peer = 1 - pld.rank(pld.get_comm_ctx(data))
         # inp is a normal device allocation, never a communication-window view.
@@ -1909,8 +1909,8 @@ def _build_local_async(case: str):
     @pl.jit.incore
     def get_local(
         data: pld.DistributedTensor[[window_rows, SIZE], pl.FP32],
-        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
     ) -> pl.Tensor[[1, SIZE], pl.FP32]:
         ctx = pld.get_comm_ctx(data)
         peer = 1 - pld.rank(ctx)
@@ -1924,8 +1924,8 @@ def _build_local_async(case: str):
 
     @pl.jit.incore
     def scatter_get_local(
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
         # Read the peer's first row into the local window's second row.
         ctx = pld.get_comm_ctx(data)
@@ -1948,46 +1948,46 @@ def _build_local_async(case: str):
     def chip_put(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = put_local(inp, initialized, ready_signal)
+        transferred = put_local(inp, ready_signal, initialized)
         done_signal = rendezvous(transferred, done)
-        return readback(transferred, done_signal, out)
+        readback(transferred, done_signal, out)
 
     @pl.jit
     def chip_get(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = get_local(initialized, scratch, ready_signal)
+        transferred = get_local(initialized, ready_signal, scratch)
         done_signal = rendezvous(transferred, done)
-        return readback(transferred, done_signal, out)
+        readback(transferred, done_signal, out)
 
     @pl.jit
     def chip_scatter_get(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
-        transferred = scatter_get_local(initialized, ready_signal)
+        transferred = scatter_get_local(ready_signal, initialized)
         done_signal = rendezvous(transferred, done)
-        return readback(transferred, done_signal, out)
+        readback(transferred, done_signal, out)
 
     chip_orch = chip_scatter_get if registered_dst else (chip_put if case == "put_plain_src" else chip_get)
 
@@ -1996,7 +1996,7 @@ def _build_local_async(case: str):
         inputs: pl.Tensor[[2, 1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[2, 1, SIZE], pl.FP32]],
         outputs: pl.Out[pl.Tensor[[2, 1, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[2, 1, SIZE], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(window_rows * SIZE * pl.FP32.get_byte())
         ready_buf = pld.alloc_window_buffer(64)
         done_buf = pld.alloc_window_buffer(64)
@@ -2004,8 +2004,7 @@ def _build_local_async(case: str):
             data = pld.window(data_buf, [window_rows, SIZE], dtype=pl.FP32)
             ready = pld.window(ready_buf, [2, 1], dtype=pl.INT32)
             done = pld.window(done_buf, [2, 1], dtype=pl.INT32)
-            chip_orch(inputs[rank], scratch[rank], outputs[rank], data, ready, done, device=rank)
-        return outputs
+            chip_orch(inputs[rank], scratch[rank], data, ready, done, outputs[rank], device=rank)
 
     return host_orch
 

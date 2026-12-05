@@ -35,8 +35,10 @@ class TestDeepCloneBasic:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(destination, x, [0])
 
         func = _get_function(P, "main")
         cloned_body, var_map = ir.deep_clone(func.body)
@@ -50,9 +52,11 @@ class TestDeepCloneBasic:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                return y
+                return pl.assemble(destination, y, [0])
 
         func = _get_function(P, "main")
         _cloned_body, var_map = ir.deep_clone(func.body)
@@ -68,9 +72,11 @@ class TestDeepCloneBasic:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                return y
+                return pl.assemble(destination, y, [0])
 
         func = _get_function(P, "main")
         cloned_body, _var_map = ir.deep_clone(func.body)
@@ -232,9 +238,11 @@ class TestDeepCloneNoSharedIdentity:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                return y
+                return pl.assemble(destination, y, [0])
 
         func = _get_function(P, "main")
         _, map1 = ir.deep_clone(func.body)
@@ -291,10 +299,11 @@ class TestDeepCloneWithExpandMixedKernel:
                 self,
                 x: pl.Tensor[[16, 128], pl.BF16],
                 y: pl.Tensor[[128, 128], pl.BF16],
+                destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
                 out_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
                 z: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(x, y, out_0)
-                return z
+                return pl.assemble(destination, z, [0, 0])
 
         After = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(Before))
 

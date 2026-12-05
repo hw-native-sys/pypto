@@ -86,9 +86,11 @@ class TestTensorReadWriteOffsetCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch(self, t: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+            def orch(
+                self, t: pl.Tensor[[8], pl.FP32], destination: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> pl.Tensor[[8], pl.FP32]:
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [3])  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0])
 
         code = _generate_orch_code(Prog)
         assert "uint32_t indices_val[1] = {3};" in code
@@ -104,9 +106,11 @@ class TestTensorReadWriteOffsetCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
+            def orch(
+                self, t: pl.Tensor[[4, 8], pl.FP32], destination: pl.Out[pl.Tensor[[4, 8], pl.FP32]]
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [1, 3])  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0, 0])
 
         code = _generate_orch_code(Prog)
         # Multi-dim indices are passed as a uint32_t[N] array — the runtime
@@ -123,9 +127,11 @@ class TestTensorReadWriteOffsetCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch(self, t: pl.Tensor[[2, 4, 8], pl.FP32]) -> pl.Tensor[[2, 4, 8], pl.FP32]:
+            def orch(
+                self, t: pl.Tensor[[2, 4, 8], pl.FP32], destination: pl.Out[pl.Tensor[[2, 4, 8], pl.FP32]]
+            ) -> pl.Tensor[[2, 4, 8], pl.FP32]:
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [1, 2, 3])  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0, 0, 0])
 
         code = _generate_orch_code(Prog)
         assert "uint32_t indices_val[3] = {1, 2, 3};" in code
@@ -144,11 +150,12 @@ class TestTensorReadWriteOffsetCodegen:
                 self,
                 t: pl.Tensor[[4, 8], pl.FP32],
                 config: pl.Tensor[[2], pl.INT64],
+                destination: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 row: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 col: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [row, col])  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0, 0])
 
         code = _generate_orch_code(Prog)
         # Each read emits its own typed get_tensor_data<T> call.
@@ -167,7 +174,7 @@ class TestTensorReadWriteOffsetCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def orch(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
+            def orch(self, t: pl.InOut[pl.Tensor[[4, 8], pl.FP32]]) -> pl.Tensor[[4, 8], pl.FP32]:
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [0, 0])
                 pl.tensor.write(t, [1, 3], val)
                 return t
@@ -196,21 +203,19 @@ class TestTensorReadWriteOffsetCodegen:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 out: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 for i, (out_iter,) in pl.range(0, 64, 16, init_values=(out,)):
                     x_tile: pl.Tile[[16], pl.FP32] = pl.load(x, [i], [16])
                     out_next: pl.Tensor[[64], pl.FP32] = pl.store(x_tile, [i], out_iter)
-                    result = pl.yield_(out_next)
-                return result
+                    _result = pl.yield_(out_next)
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def orch(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 out: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                out = self.fill(x, out)
-                return out
+            ):
+                self.fill(x, out)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(OutputProgram)
@@ -232,23 +237,21 @@ class TestTensorReadWriteOffsetCodegen:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 acc: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 for i, (acc_iter,) in pl.range(0, 64, 16, init_values=(acc,)):
                     x_tile: pl.Tile[[16], pl.FP32] = pl.load(x, [i], [16])
                     acc_tile: pl.Tile[[16], pl.FP32] = pl.load(acc_iter, [i], [16])
                     sum_tile: pl.Tile[[16], pl.FP32] = pl.add(x_tile, acc_tile)
                     acc_next: pl.Tensor[[64], pl.FP32] = pl.store(sum_tile, [i], acc_iter)
-                    result = pl.yield_(acc_next)
-                return result
+                    _result = pl.yield_(acc_next)
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def orch(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 acc: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                acc = self.accumulate(x, acc)
-                return acc
+            ):
+                self.accumulate(x, acc)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(InOutProgram)
@@ -378,12 +381,12 @@ class TestTensorReadWriteOffsetCodegen:
             @pl.function(type=pl.FunctionType.InCore, attrs={"windowize": True})
             def kv_proj(
                 self,
-                k_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                v_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                ob_chunk: pl.Scalar[pl.INDEX],
                 normed_tile: pl.Tensor[[16, 512], pl.BF16],
                 wk: pl.Tensor[[512, 512], pl.BF16],
+                ob_chunk: pl.Scalar[pl.INDEX],
                 wv: pl.Tensor[[512, 512], pl.BF16],
+                k_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
+                v_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]]:
                 for ob, (k_proj_iter, v_proj_iter) in pl.range(
                     ob_chunk, ob_chunk + 4, init_values=(k_proj, v_proj)
@@ -413,7 +416,7 @@ class TestTensorReadWriteOffsetCodegen:
             ) -> tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]]:
                 for ob_chunk, (k_proj_iter, v_proj_iter) in pl.range(0, 8, 4, init_values=(k_proj, v_proj)):
                     result: tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]] = (
-                        self.kv_proj(k_proj_iter, v_proj_iter, ob_chunk, normed_tile, wk, wv)
+                        self.kv_proj(normed_tile, wk, ob_chunk, wv, k_proj_iter, v_proj_iter)
                     )
                     k_proj_next: pl.Tensor[[16, 512], pl.FP32] = result[0]
                     v_proj_next: pl.Tensor[[16, 512], pl.FP32] = result[1]
@@ -497,7 +500,7 @@ class TestTensorReadWriteOffsetCodegen:
                 x: pl.Tensor[[N, M], pl.FP32],
                 score: pl.Out[pl.Tensor[[N, M], pl.FP32]],
                 probe: pl.Out[pl.Tensor[[N, M], pl.FP32]],
-            ) -> pl.Tensor[[N, M], pl.FP32]:
+            ) -> tuple[pl.Tensor[[N, M], pl.FP32], pl.Tensor[[N, M], pl.FP32]]:
                 score_flat: pl.Tensor[[N, M], pl.FP32] = pl.reshape(score, [N, M])
                 for c0, (score_iter,) in pl.range(0, M, W, init_values=(score_flat,)):
                     score_next: pl.Tensor[[N, M], pl.FP32] = self.produce(x, score_iter, c0)
@@ -505,7 +508,7 @@ class TestTensorReadWriteOffsetCodegen:
                 for r, (probe_iter,) in pl.range(N, init_values=(probe,)):
                     probe_next: pl.Tensor[[N, M], pl.FP32] = self.consume(score_rv, probe_iter, r)
                     probe_rv = pl.yield_(probe_next)
-                return probe_rv
+                return score_rv, probe_rv
 
         transformed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(
             WindowedWriteFullParentReadProgram
@@ -1209,11 +1212,11 @@ class TestTensorReadWriteOffsetCodegen:
                 sink: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 task: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
                 with pl.cluster():
                     _cube_out, _cube_tid = pl.submit(self.cube_side, q, sink, task)
                     vec_out, _vec_tid = pl.submit(self.vec_side, out, task)
-                return vec_out
+                return _cube_out, vec_out
 
         transformed = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(SubmitPipeProgram)
         transformed_text = transformed.as_python()

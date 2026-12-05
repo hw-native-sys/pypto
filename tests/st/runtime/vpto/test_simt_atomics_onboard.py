@@ -33,8 +33,8 @@ def atomic_kernel(
     old_i: pl.InOut[pl.Tensor[[5, 32], pl.INT32]],
     old_f: pl.InOut[pl.Tensor[[5, 32], pl.FP32]],
     old_ub: pl.InOut[pl.Tensor[[5, 32], pl.INT32]],
-    ub_out: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     old_ubf: pl.InOut[pl.Tensor[[5, 32], pl.FP32]],
+    ub_out: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     ubf_out: pl.Out[pl.Tensor[[6, 32], pl.FP32]],
 ):
     ub = pl.load(integers, (0, 0), (6, 32))
@@ -91,7 +91,7 @@ def atomic_kernel(
         pl.simt.threadfence_block()
     pl.store(ub, (0, 0), ub_out)
     pl.store(ubf, (0, 0), ubf_out)
-    return integers, floats, old_i, old_f, old_ub, ub_out, old_ubf, ubf_out
+    return integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out
 
 
 @pl.jit
@@ -101,19 +101,19 @@ def atomic_entry(
     old_i: pl.InOut[pl.Tensor[[5, 32], pl.INT32]],
     old_f: pl.InOut[pl.Tensor[[5, 32], pl.FP32]],
     old_ub: pl.InOut[pl.Tensor[[5, 32], pl.INT32]],
-    ub_out: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     old_ubf: pl.InOut[pl.Tensor[[5, 32], pl.FP32]],
+    ub_out: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     ubf_out: pl.Out[pl.Tensor[[6, 32], pl.FP32]],
 ):
-    return atomic_kernel(integers, floats, old_i, old_f, old_ub, ub_out, old_ubf, ubf_out)
+    return atomic_kernel(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
 
 
 @pl.jit.aiv
 def barrier_kernel(
     src: pl.Tensor[[1, 128], pl.INT32],
     dst: pl.InOut[pl.Tensor[[1, 128], pl.INT32]],
-    copied: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
     published: pl.InOut[pl.Tensor[[1, 128], pl.INT32]],
+    copied: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
 ):
     tile = pl.load(src, (0, 0), (1, 128))
     with pl.simt_scope(dims=(128, 1, 1)):
@@ -130,17 +130,17 @@ def barrier_kernel(
         pl.simt.threadfence()
     # Outer MTE visibility is the launch protocol's responsibility.
     pl.store(tile, (0, 0), copied)
-    return dst, copied, published
+    return dst, published, copied
 
 
 @pl.jit
 def barrier_entry(
     src: pl.Tensor[[1, 128], pl.INT32],
     dst: pl.InOut[pl.Tensor[[1, 128], pl.INT32]],
-    copied: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
     published: pl.InOut[pl.Tensor[[1, 128], pl.INT32]],
+    copied: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
 ):
-    return barrier_kernel(src, dst, copied, published)
+    return barrier_kernel(src, dst, published, copied)
 
 
 def compile_case(directory: Path, *, entry=atomic_entry):
@@ -199,14 +199,14 @@ def acceptance(output: Path, device: int | None):
                 old_ub = old_i.clone()
                 ub_out = torch.empty_like(integers)
                 old_ubf, ubf_out = old_f.clone(), floats.clone()
-                atomic(integers, floats, old_i, old_f, old_ub, ub_out, old_ubf, ubf_out)
+                atomic(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
                 for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
                     check_atomics(state, old)
                     checks += 1
                 src = torch.full((1, 128), -777, dtype=torch.int32)
                 dst, copied = src.clone(), src.clone()
                 published = src.clone()
-                sync(src, dst, copied, published)
+                sync(src, dst, published, copied)
                 torch.testing.assert_close(
                     dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128)
                 )

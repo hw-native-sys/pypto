@@ -27,10 +27,9 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+            def main(self, x: pl.Tensor[[16], pl.FP32]):
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
-                return x
 
         printed = Before.as_python()
         assert "system.set_flag" in printed
@@ -45,9 +44,8 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.V, event_id=0)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.sync_src(" in printed
@@ -65,9 +63,8 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.sync_dst(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.V, event_id=0)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.sync_dst(" in printed
@@ -82,10 +79,9 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.sync_set(event_id=3, pipe=pl.PipeType.MTE3, ffts_mode=1)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.sync_set(pipe=pl.PipeType.MTE3, event_id=3, ffts_mode=1)" in printed
@@ -104,10 +100,9 @@ class TestSystemOpsParsing:
                 self,
                 ffts_workspace: pl.Tensor[[256], pl.INT64],
                 x: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 pl.system.set_ffts(ffts_workspace)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.set_ffts(ffts_workspace)" in printed
@@ -121,12 +116,9 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], event_id: pl.Scalar[pl.INDEX]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], event_id: pl.Scalar[pl.INDEX]):
                 pl.system.sync_set(event_id, pipe=pl.PipeType.MTE3)
                 pl.system.sync_wait(event_id, pipe=pl.PipeType.MTE2)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.sync_set(event_id, pipe=pl.PipeType.MTE3)" in printed
@@ -154,9 +146,8 @@ class TestSystemOpsParsing:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.barrier(pipe=pipe)
-                return x
 
         printed = Before.as_python()
         assert f"pl.system.barrier(pipe=pl.PipeType.{pipe.name})" in printed
@@ -348,9 +339,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.fence()
-                return x
 
         printed = Before.as_python()
         assert "pl.system.fence()" in printed
@@ -365,9 +355,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.cacheinvalid(x, [1], [4])
-                return x
 
         printed = Before.as_python()
         assert "pl.system.cacheinvalid(x, [1], [4])" in printed
@@ -382,9 +371,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32]):
                 pl.system.cacheinvalid(x, [16, 16], [0, 0])
-                return x
 
         printed = Before.as_python()
         assert "pl.system.cacheinvalid(x, [16, 16], [0, 0])" in printed
@@ -399,9 +387,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32]):
                 pl.system.cacheinvalid()
-                return x
 
         printed = Before.as_python()
         assert "pl.system.cacheinvalid()" in printed
@@ -453,9 +440,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.syncall(core_type=pl.KernelType.AIV)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.syncall(core_type=pl.KernelType.AIV)" in printed
@@ -470,9 +456,8 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.syncall()
-                return x
 
         printed = Before.as_python()
         assert "pl.system.syncall(core_type=pl.KernelType.MIX)" in printed
@@ -509,7 +494,7 @@ class Before:
                 x: pl.Tensor[[512, 128], pl.FP32],
                 out: pl.Tensor[[512, 128], pl.FP32],
                 ws: pl.Tensor[[16], pl.INT32],
-            ) -> pl.Tensor[[512, 128], pl.FP32]:
+            ):
                 off = pl.tile.get_block_idx() * 128
                 t = pl.load(x, [off, 0], [128, 128])
                 pl.system.syncall(
@@ -518,7 +503,7 @@ class Before:
                     gm_workspace=ws,
                     used_cores=4,
                 )
-                return pl.store(t, [off, 0], out)
+                _result = pl.store(t, [off, 0], out)
 
         printed = Before.as_python()
         # The high-level surface has no compiler-internal scratch operands.
@@ -538,14 +523,13 @@ class Before:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, ws: pl.Tensor[[16], pl.INT32]) -> pl.Tensor[[16], pl.INT32]:
+            def main(self, ws: pl.Tensor[[16], pl.INT32]):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.MIX,
                     gm_workspace=ws,
                     used_cores=0,
                 )
-                return ws
 
         printed = Before.as_python()
         syncall_line = next(line for line in printed.splitlines() if "pl.system.syncall" in line)
@@ -588,14 +572,13 @@ class Before:
                 self,
                 ws: pl.Tensor[[16], pl.INT32],
                 participants: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[16], pl.INT32]:
+            ):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.AIV,
                     gm_workspace=ws,
                     used_cores=participants,
                 )
-                return ws
 
         printed = Before.as_python()
         syncall_line = next(line for line in printed.splitlines() if "pl.system.syncall" in line)
@@ -634,12 +617,11 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.sync_src(set_pipe=pl.PipeType.MTE2, wait_pipe=pl.PipeType.V, event_id=0)
                 pl.system.barrier(pipe=pl.PipeType.V)
                 pl.system.sync_dst(set_pipe=pl.PipeType.V, wait_pipe=pl.PipeType.MTE3, event_id=0)
                 pl.system.barrier(pipe=pl.PipeType.ALL)
-                return x
 
         printed = Before.as_python()
         assert "pl.system.sync_src(" in printed
@@ -657,10 +639,9 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 pl.system.sync_src(set_pipe=pl.PipeType.MTE1, wait_pipe=pl.PipeType.M, event_id=1)
                 pl.system.sync_dst(set_pipe=pl.PipeType.MTE3, wait_pipe=pl.PipeType.S, event_id=2)
-                return x
 
         printed = Before.as_python()
         assert "pl.PipeType.MTE1" in printed
@@ -751,9 +732,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC)
-            def kernel(self, t: pl.Tile[[64], pl.FP32]) -> pl.Tile[[64], pl.FP32]:
+            def kernel(self, t: pl.Tile[[64], pl.FP32]):
                 pl.tile.tpush_to_aiv(t, split=0)
-                return t
 
         printed = Before.as_python()
         assert "pl.tile.tpush_to_aiv(" in printed
@@ -767,9 +747,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, t: pl.Tile[[64], pl.FP32]) -> pl.Tile[[64], pl.FP32]:
+            def kernel(self, t: pl.Tile[[64], pl.FP32]):
                 pl.tile.tpush_to_aic(t, split=0)
-                return t
 
         printed = Before.as_python()
         assert "pl.tile.tpush_to_aic(" in printed
@@ -782,9 +761,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self) -> pl.Tile[[64], pl.FP32]:
-                received: pl.Tile[[64], pl.FP32] = pl.tile.tpop_from_aic()
-                return received
+            def kernel(self):
+                _received: pl.Tile[[64], pl.FP32] = pl.tile.tpop_from_aic()
 
         printed = Before.as_python()
         assert "pl.tile.tpop_from_aic(" in printed
@@ -797,9 +775,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC)
-            def kernel(self) -> pl.Tile[[64], pl.FP32]:
-                received: pl.Tile[[64], pl.FP32] = pl.tile.tpop_from_aiv()
-                return received
+            def kernel(self):
+                _received: pl.Tile[[64], pl.FP32] = pl.tile.tpop_from_aiv()
 
         printed = Before.as_python()
         assert "pl.tile.tpop_from_aiv(" in printed
@@ -812,9 +789,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, t: pl.Tile[[64], pl.FP32]) -> pl.Tile[[64], pl.FP32]:
+            def kernel(self, t: pl.Tile[[64], pl.FP32]):
                 pl.tpush_to_aic(t, split=0)
-                return t
 
         printed = Before.as_python()
         assert "pl.tile.tpush_to_aic(" in printed
@@ -827,9 +803,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self) -> pl.Tile[[64], pl.FP32]:
-                received: pl.Tile[[64], pl.FP32] = pl.tpop_from_aic()
-                return received
+            def kernel(self):
+                _received: pl.Tile[[64], pl.FP32] = pl.tpop_from_aic()
 
         printed = Before.as_python()
         assert "pl.tile.tpop_from_aic(" in printed
@@ -858,9 +833,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC)
-            def kernel(self, t: pl.Tile[[64], pl.FP32]) -> pl.Tile[[64], pl.FP32]:
+            def kernel(self, t: pl.Tile[[64], pl.FP32]):
                 pl.tpush_to_aiv(t, split=0)
-                return t
 
         printed = Before.as_python()
         assert "pl.tile.tpush_to_aiv(" in printed
@@ -873,9 +847,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC)
-            def kernel(self) -> pl.Tile[[64], pl.FP32]:
-                received: pl.Tile[[64], pl.FP32] = pl.tpop_from_aiv()
-                return received
+            def kernel(self):
+                _received: pl.Tile[[64], pl.FP32] = pl.tpop_from_aiv()
 
         printed = Before.as_python()
         assert "pl.tile.tpop_from_aiv(" in printed
@@ -906,8 +879,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIC)
-            def aic_kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def aic_kernel(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
         printed = Before.as_python()
         assert "@pl.function(type=pl.FunctionType.AIC" in printed
@@ -920,8 +893,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
-            def aiv_kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def aiv_kernel(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
         printed = Before.as_python()
         assert "@pl.function(type=pl.FunctionType.AIV" in printed
@@ -934,8 +907,8 @@ class test_program:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Group)
-            def group_func(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def group_func(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
         printed = Before.as_python()
         assert "@pl.function(type=pl.FunctionType.Group" in printed
@@ -957,10 +930,9 @@ class TestLaunchShapeQueryParsing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 n = pl.system.available_cluster_count()  # noqa: F841 — the DSL parser binds it
                 pl.system.fence()
-                return x
 
         printed = Before.as_python()
         assert "pl.system.available_cluster_count()" in printed
@@ -976,10 +948,9 @@ class TestLaunchShapeQueryParsing:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 n = pl.system.available_aiv_count()  # noqa: F841 — the DSL parser binds it
                 pl.system.fence()
-                return x
 
         printed = Before.as_python()
         assert "pl.system.available_aiv_count()" in printed

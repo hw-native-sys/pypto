@@ -65,24 +65,24 @@ class TestFunctionDecorator:
         def add_tensors(
             x: pl.Tensor[[64, 128], pl.FP16],
             y: pl.Tensor[[64, 128], pl.FP16],
+            out: pl.Out[pl.Tensor[[64, 128], pl.FP16]],
         ) -> pl.Tensor[[64, 128], pl.FP16]:
             result: pl.Tensor[[64, 128], pl.FP16] = pl.add(x, y)
-            return result
+            return pl.assemble(out, result, [0, 0])
 
         assert isinstance(add_tensors, ir.Function)
         assert add_tensors.name == "add_tensors"
-        assert len(add_tensors.params) == 2
+        assert len(add_tensors.params) == 3
         assert len(add_tensors.return_types) == 1
 
     def test_function_with_multiple_statements(self):
         """Test function with multiple statements."""
 
         @pl.function
-        def multi_op(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def multi_op(x: pl.Tensor[[64], pl.FP32]):
             a: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
             b: pl.Tensor[[64], pl.FP32] = pl.add(a, 1.0)
-            c: pl.Tensor[[64], pl.FP32] = pl.sub(b, 0.5)
-            return c
+            _c: pl.Tensor[[64], pl.FP32] = pl.sub(b, 0.5)
 
         assert isinstance(multi_op, ir.Function)
         assert multi_op.name == "multi_op"
@@ -95,10 +95,9 @@ class TestFunctionDecorator:
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
             z: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             temp: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(temp, z)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(temp, z)
 
         assert len(three_param.params) == 3
 
@@ -106,9 +105,8 @@ class TestFunctionDecorator:
         """Test function that creates tensors."""
 
         @pl.function
-        def create_tensor(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64, 128], pl.FP32]:
-            result: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
-            return result
+        def create_tensor(n: pl.Tensor[[1], pl.INT32]):
+            _created: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
 
         create_stmt = _body_assigns(create_tensor)[0]
         assert _call_of(create_stmt).op.name == ir.get_op("tensor.create").name
@@ -120,10 +118,9 @@ class TestFunctionDecorator:
         """Test function with binary operations."""
 
         @pl.function
-        def binary_ops(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def binary_ops(x: pl.Tensor[[64], pl.FP32]):
             # Using operator overloading
-            result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.create_tensor([64], dtype=pl.FP32))
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(pl.mul(x, 2.0), pl.create_tensor([64], dtype=pl.FP32))
 
         # The nested calls stay nested as Call operands of the outer add
         add_call = _call_of(_body_assigns(binary_ops)[0])
@@ -136,10 +133,9 @@ class TestFunctionDecorator:
         """Test function that uses list arguments."""
 
         @pl.function
-        def with_lists(x: pl.Tensor[[64, 128], pl.FP32]) -> pl.Tensor[[32, 64], pl.FP32]:
+        def with_lists(x: pl.Tensor[[64, 128], pl.FP32]):
             # slice takes list arguments
-            result: pl.Tensor[[32, 64], pl.FP32] = pl.slice(x, [32, 64], [0, 0])
-            return result
+            _result: pl.Tensor[[32, 64], pl.FP32] = pl.slice(x, [32, 64], [0, 0])
 
         # Both list literals reach the op as MakeTuple args, in the order written
         slice_call = _call_of(_body_assigns(with_lists)[0])
@@ -151,14 +147,16 @@ class TestFunctionDecorator:
         """Test parsing evaluation statements into EvalStmt."""
 
         @pl.function
-        def with_eval_stmt(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def with_eval_stmt(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             # Standalone evaluation statements should become EvalStmt
             pl.create_tensor([32], dtype=pl.FP32)
             pl.create_tensor([64], dtype=pl.FP32)
 
             # Regular assignment
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(destination, result, [0])
 
         body = with_eval_stmt.body
         assert isinstance(body, ir.SeqStmts)
@@ -170,8 +168,8 @@ class TestFunctionDecorator:
         """Test that parsed functions can be serialized."""
 
         @pl.function
-        def simple(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def simple(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         # Should be able to serialize
         data = pypto.ir.serialize(simple)
@@ -190,9 +188,8 @@ class TestFunctionDecorator:
             fp16: pl.Tensor[[64], pl.FP16],
             fp32: pl.Tensor[[64], pl.FP32],
             int32: pl.Tensor[[64], pl.INT32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(pl.cast(fp16, target_type=pl.FP32), fp32)
-            return result
+        ):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(pl.cast(fp16, target_type=pl.FP32), fp32)
 
         assert len(dtypes.params) == 3
 
@@ -209,8 +206,8 @@ class TestFunctionDecorator:
         """Test that function name is preserved."""
 
         @pl.function
-        def my_custom_function_name(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def my_custom_function_name(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         assert my_custom_function_name.name == "my_custom_function_name"
 
@@ -238,9 +235,8 @@ class TestScalarParameters:
         def add_scalar(
             x: pl.Tensor[[64], pl.FP32],
             scalar: pl.Scalar[pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, scalar)
-            return result
+        ):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, scalar)
 
         assert isinstance(add_scalar, ir.Function)
         assert add_scalar.name == "add_scalar"
@@ -259,10 +255,9 @@ class TestScalarParameters:
             x: pl.Tensor[[64], pl.FP32],
             scale: pl.Scalar[pl.FP32],
             offset: pl.Scalar[pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             scaled: pl.Tensor[[64], pl.FP32] = pl.mul(x, scale)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(scaled, offset)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(scaled, offset)
 
         assert len(scale_and_offset.params) == 3
         assert isinstance(scale_and_offset.params[1].type, ir.ScalarType)
@@ -275,8 +270,8 @@ class TestScalarParameters:
         def mixed_scalars(
             fp_scalar: pl.Scalar[pl.FP32],
             int_scalar: pl.Scalar[pl.INT32],
-        ) -> pl.Scalar[pl.FP32]:
-            return fp_scalar
+        ):
+            pass
 
         assert isinstance(mixed_scalars.params[0].type, ir.ScalarType)
         assert mixed_scalars.params[0].type.dtype == pl.FP32
@@ -286,7 +281,7 @@ class TestScalarParameters:
     def test_function_returning_scalar(self):
         """Test function that returns a scalar."""
 
-        @pl.function
+        @pl.function(type=pl.FunctionType.Inline)
         def return_scalar(x: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
             return x
 
@@ -298,8 +293,8 @@ class TestScalarParameters:
         """Test legacy pl.Scalar(dtype) notation (annotation uses Scalar[dtype])."""
 
         @pl.function
-        def legacy_scalar(x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
-            return x
+        def legacy_scalar(x: pl.Scalar[pl.FP32]):
+            pass
 
         assert isinstance(legacy_scalar.params[0].type, ir.ScalarType)
         assert legacy_scalar.params[0].type.dtype == pl.FP32
@@ -341,7 +336,7 @@ class TestScalarParameters:
         def tile_add_scalar(
             input_tile: pl.Tensor[[64, 64], pl.FP32],
             scalar: pl.Scalar[pl.FP32],
-            output: pl.Tensor[[64, 64], pl.FP32],
+            output: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile: pl.Tile[[64, 64], pl.FP32] = pl.load(input_tile, [0, 0], [64, 64])
             result: pl.Tile[[64, 64], pl.FP32] = pl.add(tile, scalar)
@@ -359,7 +354,7 @@ class TestTensorReadParsing:
     def test_tensor_read_basic(self):
         """Test parsing pl.tensor.read with constant indices."""
 
-        @pl.function
+        @pl.function(type=pl.FunctionType.Inline)
         def read_elem(t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Scalar[pl.FP32]:
             val: pl.Scalar[pl.FP32] = pl.tensor.read(t, [0, 0])
             return val
@@ -372,11 +367,10 @@ class TestTensorReadParsing:
         """Test parsing pl.tensor.read with loop variable as index."""
 
         @pl.function
-        def read_in_loop(t: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
+        def read_in_loop(t: pl.Tensor[[64], pl.FP32]):
+            _out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             for i in pl.range(64):
                 _ = pl.tensor.read(t, [i])
-            return out
 
         # The read's index is the enclosing loop variable, not a copy or a constant
         for_stmt = next(s for s in _top_level_stmts(read_in_loop.body) if isinstance(s, ir.ForStmt))
@@ -400,10 +394,14 @@ class TestTupleReturnType:
         @pl.function
         def two_outputs(
             x: pl.Tensor[[64], pl.FP32],
+            sum_out: pl.Out[pl.Tensor[[64], pl.FP32]],
+            product_out: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
             a: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
             b: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-            return a, b
+            sum_out = pl.assemble(sum_out, a, [0])
+            product_out = pl.assemble(product_out, b, [0])
+            return sum_out, product_out
 
         assert isinstance(two_outputs, ir.Function)
         assert len(two_outputs.return_types) == 2
@@ -413,7 +411,7 @@ class TestTupleReturnType:
     def test_tuple_return_mixed_types(self):
         """Test function with tuple[Tensor, Scalar] return type."""
 
-        @pl.function
+        @pl.function(type=pl.FunctionType.Inline)
         def mixed_return(
             x: pl.Tensor[[64], pl.FP32],
             idx: pl.Scalar[pl.INT64],
@@ -436,9 +434,8 @@ class TestProgramDecorator:
         @pl.program
         class SimpleProgram:
             @pl.function
-            def add_one(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+            def add_one(self, x: pl.Tensor[[64], pl.FP32]):
+                _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         assert isinstance(SimpleProgram, ir.Program)
         assert SimpleProgram.name == "SimpleProgram"
@@ -458,15 +455,19 @@ class TestProgramDecorator:
         @pl.program
         class MathOps:
             @pl.function
-            def square(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def square(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, x)
-                return result
+                return pl.assemble(destination, result, [0])
 
             @pl.function
-            def double(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def double(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 two: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, two)
-                return result
+                return pl.assemble(destination, result, [0])
 
         assert isinstance(MathOps, ir.Program)
         assert MathOps.name == "MathOps"
@@ -484,19 +485,20 @@ class TestProgramDecorator:
         @pl.program
         class CallTest:
             @pl.function
-            def square(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def square(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, x)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def sum_of_squares(
-                self, a: pl.Tensor[[1], pl.INT32], b: pl.Tensor[[1], pl.INT32]
-            ) -> pl.Tensor[[1], pl.INT32]:
+            def sum_of_squares(self, a: pl.Tensor[[1], pl.INT32], b: pl.Tensor[[1], pl.INT32]):
                 # Call square method using self
-                a_squared: pl.Tensor[[1], pl.INT32] = self.square(a)
-                b_squared: pl.Tensor[[1], pl.INT32] = self.square(b)
-                result: pl.Tensor[[1], pl.INT32] = pl.add(a_squared, b_squared)
-                return result
+                square_out = pl.create_tensor([1], dtype=pl.INT32)
+                a_squared: pl.Tensor[[1], pl.INT32] = self.square(a, square_out)
+                square_out_2 = pl.create_tensor([1], dtype=pl.INT32)
+                b_squared: pl.Tensor[[1], pl.INT32] = self.square(b, square_out_2)
+                _result: pl.Tensor[[1], pl.INT32] = pl.add(a_squared, b_squared)
 
         assert isinstance(CallTest, ir.Program)
         assert len(CallTest.functions) == 2
@@ -513,15 +515,20 @@ class TestProgramDecorator:
         @pl.program
         class ForwardRef:
             @pl.function
-            def caller(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def caller(
+                self, x: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 # Call helper which is defined below
-                result: pl.Tensor[[1], pl.INT32] = self.helper(x)
-                return result
+                helper_out = pl.create_tensor([1], dtype=pl.INT32)
+                result: pl.Tensor[[1], pl.INT32] = self.helper(x, helper_out)
+                return pl.assemble(destination, result, [0])
 
             @pl.function
-            def helper(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def helper(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, 2)
-                return result
+                return pl.assemble(out, result, [0])
 
         assert isinstance(ForwardRef, ir.Program)
         assert len(ForwardRef.functions) == 2
@@ -532,13 +539,12 @@ class TestProgramDecorator:
         @pl.program
         class RecursiveTest:
             @pl.function
-            def factorial(self, n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def factorial(self, n: pl.Tensor[[1], pl.INT32]):
                 _zero: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
                 one: pl.Tensor[[1], pl.INT32] = pl.create_tensor([1], dtype=pl.INT32)
                 # Note: This is just for testing IR structure, not a real factorial implementation
                 # In real DSL, we'd need if statements for base case
-                result: pl.Tensor[[1], pl.INT32] = pl.add(n, one)
-                return result
+                _result: pl.Tensor[[1], pl.INT32] = pl.add(n, one)
 
         # A single-method program keeps exactly that one function, `self` stripped
         assert [f.name for f in RecursiveTest.functions] == ["factorial"]
@@ -552,19 +558,24 @@ class TestProgramDecorator:
         @pl.program
         class TransitiveCalls:
             @pl.function
-            def a(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                result: pl.Tensor[[1], pl.INT32] = self.b(x)
-                return result
+            def a(self, x: pl.Tensor[[1], pl.INT32]):
+                b_out = pl.create_tensor([1], dtype=pl.INT32)
+                _result: pl.Tensor[[1], pl.INT32] = self.b(x, b_out)
 
             @pl.function
-            def b(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                result: pl.Tensor[[1], pl.INT32] = self.c(x)
-                return result
+            def b(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
+                c_out = pl.create_tensor([1], dtype=pl.INT32)
+                result: pl.Tensor[[1], pl.INT32] = self.c(x, c_out)
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def c(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def c(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, 3)
-                return result
+                return pl.assemble(out, result, [0])
 
         assert isinstance(TransitiveCalls, ir.Program)
         assert len(TransitiveCalls.functions) == 3
@@ -575,11 +586,8 @@ class TestProgramDecorator:
         @pl.program
         class SelfTest:
             @pl.function
-            def test_func(
-                self, x: pl.Tensor[[1], pl.INT32], y: pl.Tensor[[1], pl.INT32]
-            ) -> pl.Tensor[[1], pl.INT32]:
-                result: pl.Tensor[[1], pl.INT32] = pl.add(x, y)
-                return result
+            def test_func(self, x: pl.Tensor[[1], pl.INT32], y: pl.Tensor[[1], pl.INT32]):
+                _result: pl.Tensor[[1], pl.INT32] = pl.add(x, y)
 
         func = SelfTest.get_function("test_func")
         assert func is not None
@@ -594,8 +602,8 @@ class TestProgramDecorator:
         @pl.program
         class MyCustomProgram:
             @pl.function
-            def dummy(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                return x
+            def dummy(self, x: pl.Tensor[[1], pl.INT32]):
+                pass
 
         assert MyCustomProgram.name == "MyCustomProgram"
 
@@ -615,8 +623,8 @@ class TestProgramDecorator:
         @pl.program
         class AttrProgram:
             @pl.function(attrs=expected_attrs)
-            def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                return x
+            def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                pass
 
         func = AttrProgram.get_function("kernel")
         assert func is not None
@@ -640,8 +648,10 @@ class TestProgramDecorator:
             @pl.program
             class InvalidAttrProgram:
                 @pl.function(attrs={"custom_list": [1, 2]})
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(
+                    self, x: pl.Tensor[[4], pl.FP16], destination: pl.Out[pl.Tensor[[4], pl.FP16]]
+                ) -> pl.Tensor[[4], pl.FP16]:
+                    return pl.assemble(destination, x, [0])
 
     def test_dsl_wrapper_attr_unwraps_and_round_trips(self):
         """A DSL wrapper attr stores the IR Expr it carries, so printed source reparses.
@@ -659,8 +669,8 @@ class TestProgramDecorator:
         @pl.program
         class LaunchQueryProgram:
             @pl.function(type=pl.FunctionType.Spmd, attrs={"core_num": pl.system.available_cluster_count()})
-            def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                return x
+            def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                pass
 
         func = LaunchQueryProgram.get_function("kernel")
         assert func is not None
@@ -680,8 +690,8 @@ class TestProgramDecorator:
             @pl.program
             class VarAttrProgram:
                 @pl.function(type=pl.FunctionType.Spmd, attrs={"core_num": n})
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
     def test_function_attr_expression_over_a_var_is_rejected(self):
         """The whole attr Expr tree is walked, not just its root node."""
@@ -693,8 +703,8 @@ class TestProgramDecorator:
             @pl.program
             class VarExprAttrProgram:
                 @pl.function(type=pl.FunctionType.Spmd, attrs={"core_num": core_num})
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
     def test_malformed_attrs_container_is_rejected(self):
         """A non-dict attrs= and a non-string key both raise a parser error."""
@@ -703,16 +713,16 @@ class TestProgramDecorator:
             @pl.program
             class NonDictAttrs:
                 @pl.function(attrs=5)  # type: ignore[arg-type]  # deliberate: validates runtime rejection
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
         with pytest.raises(ParserSyntaxError, match="keys must be strings"):
 
             @pl.program
             class NonStrKeyAttrs:
                 @pl.function(attrs={1: 2})  # type: ignore[arg-type]  # deliberate: validates runtime rejection
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
     def test_falsey_non_dict_attrs_is_rejected(self):
         """A falsey non-dict must reach the validator, not be read as absent.
@@ -726,16 +736,16 @@ class TestProgramDecorator:
             @pl.program
             class EmptyListAttrs:
                 @pl.function(attrs=[])  # type: ignore[arg-type]  # deliberate: validates runtime rejection
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
         with pytest.raises(ParserSyntaxError, match="must be a dict"):
 
             @pl.program
             class EmptyStrAttrs:
                 @pl.function(attrs="")  # type: ignore[arg-type]  # deliberate: validates runtime rejection
-                def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                    return x
+                def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                    pass
 
     def test_annotation_only_wrapper_attr_is_rejected(self):
         """Annotation-only wrappers raise ValueError or RuntimeError on unwrap.
@@ -750,8 +760,8 @@ class TestProgramDecorator:
                 @pl.program
                 class AnnotationAttrs:
                     @pl.function(attrs={"bad": annotation})
-                    def kernel(self, x: pl.Tensor[[4], pl.FP16]) -> pl.Tensor[[4], pl.FP16]:
-                        return x
+                    def kernel(self, x: pl.Tensor[[4], pl.FP16]):
+                        pass
 
     def test_empty_class_error(self):
         """Test that empty class raises error."""
@@ -787,10 +797,9 @@ class TestProgramDecorator:
                 return a, b
 
             @pl.function
-            def caller(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def caller(self, x: pl.Tensor[[64], pl.FP32]):
                 a, b = self.split(x)
-                result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return result
+                _result: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
 
         assert isinstance(TupleUnpack, ir.Program)
         assert len(TupleUnpack.functions) == 2
@@ -844,13 +853,16 @@ class TestProgramRoundTrip:
         @pl.program
         class WithCalls:
             @pl.function
-            def helper(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
+            def helper(
+                self, x: pl.Tensor[[1], pl.INT32], out: pl.Out[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[1], pl.INT32]:
                 result: pl.Tensor[[1], pl.INT32] = pl.mul(x, 2)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
             def caller(self, x: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[1], pl.INT32]:
-                result: pl.Tensor[[1], pl.INT32] = self.helper(x)
+                helper_out = pl.create_tensor([1], dtype=pl.INT32)
+                result: pl.Tensor[[1], pl.INT32] = self.helper(x, helper_out)
                 return result
 
         # Print to code
@@ -1025,28 +1037,32 @@ class TestExternalFunctionCalls:
         """External @pl.function is callable and added to Program."""
 
         @pl.function
-        def double(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def double(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class MyModel:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = double(x)
-                return result
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                double_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = double(x, double_out)
 
         @pl.program
         class Expected:
             @pl.function
-            def double(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def double(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.double(x)
-                return result
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                double_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = self.double(x, double_out)
 
         ir.assert_structural_equal(MyModel, Expected)
 
@@ -1054,27 +1070,33 @@ class TestExternalFunctionCalls:
         """Return type from external function propagates to caller's variable."""
 
         @pl.function
-        def ext_square(x: pl.Tensor[[32], pl.INT32]) -> pl.Tensor[[32], pl.INT32]:
+        def ext_square(
+            x: pl.Tensor[[32], pl.INT32], out: pl.Out[pl.Tensor[[32], pl.INT32]]
+        ) -> pl.Tensor[[32], pl.INT32]:
             result: pl.Tensor[[32], pl.INT32] = pl.mul(x, x)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class TypeProp:
             @pl.function
             def main(self, x: pl.Tensor[[32], pl.INT32]) -> pl.Tensor[[32], pl.INT32]:
-                y: pl.Tensor[[32], pl.INT32] = ext_square(x)
+                ext_square_out = pl.create_tensor([32], dtype=pl.INT32)
+                y: pl.Tensor[[32], pl.INT32] = ext_square(x, ext_square_out)
                 return y
 
         @pl.program
         class Expected:
             @pl.function
-            def ext_square(self, x: pl.Tensor[[32], pl.INT32]) -> pl.Tensor[[32], pl.INT32]:
+            def ext_square(
+                self, x: pl.Tensor[[32], pl.INT32], out: pl.Out[pl.Tensor[[32], pl.INT32]]
+            ) -> pl.Tensor[[32], pl.INT32]:
                 result: pl.Tensor[[32], pl.INT32] = pl.mul(x, x)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
             def main(self, x: pl.Tensor[[32], pl.INT32]) -> pl.Tensor[[32], pl.INT32]:
-                y: pl.Tensor[[32], pl.INT32] = self.ext_square(x)
+                ext_square_out = pl.create_tensor([32], dtype=pl.INT32)
+                y: pl.Tensor[[32], pl.INT32] = self.ext_square(x, ext_square_out)
                 return y
 
         ir.assert_structural_equal(TypeProp, Expected)
@@ -1083,40 +1105,50 @@ class TestExternalFunctionCalls:
         """Multiple external functions in one program."""
 
         @pl.function
-        def ext_add(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def ext_add(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.function
-        def ext_mul(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def ext_mul(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class MultiExt:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = ext_add(x)
-                z: pl.Tensor[[64], pl.FP32] = ext_mul(y)
-                return z
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ext_add_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = ext_add(x, ext_add_out)
+                ext_mul_out = pl.create_tensor([64], dtype=pl.FP32)
+                _z: pl.Tensor[[64], pl.FP32] = ext_mul(y, ext_mul_out)
 
         @pl.program
         class Expected:
             @pl.function
-            def ext_add(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def ext_add(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def ext_mul(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def ext_mul(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.ext_add(x)
-                z: pl.Tensor[[64], pl.FP32] = self.ext_mul(y)
-                return z
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ext_add_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.ext_add(x, ext_add_out)
+                ext_mul_out = pl.create_tensor([64], dtype=pl.FP32)
+                _z: pl.Tensor[[64], pl.FP32] = self.ext_mul(y, ext_mul_out)
 
         ir.assert_structural_equal(MultiExt, Expected)
 
@@ -1124,38 +1156,42 @@ class TestExternalFunctionCalls:
         """Same external called from 2 internal functions — added once to Program."""
 
         @pl.function
-        def shared_helper(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def shared_helper(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class SharedExt:
             @pl.function
-            def func_a(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = shared_helper(x)
-                return result
+            def func_a(self, x: pl.Tensor[[64], pl.FP32]):
+                shared_helper_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = shared_helper(x, shared_helper_out)
 
             @pl.function
-            def func_b(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = shared_helper(x)
-                return result
+            def func_b(self, x: pl.Tensor[[64], pl.FP32]):
+                shared_helper_out_2 = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = shared_helper(x, shared_helper_out_2)
 
         @pl.program
         class Expected:
             @pl.function
-            def shared_helper(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def shared_helper(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def func_a(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.shared_helper(x)
-                return result
+            def func_a(self, x: pl.Tensor[[64], pl.FP32]):
+                shared_helper_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = self.shared_helper(x, shared_helper_out)
 
             @pl.function
-            def func_b(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.shared_helper(x)
-                return result
+            def func_b(self, x: pl.Tensor[[64], pl.FP32]):
+                shared_helper_out_2 = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = self.shared_helper(x, shared_helper_out_2)
 
         ir.assert_structural_equal(SharedExt, Expected)
 
@@ -1219,16 +1255,18 @@ class TestExternalFunctionCalls:
         """Print program with external function → parse → structural equality."""
 
         @pl.function
-        def ext_add_one(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def ext_add_one(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class Original:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = ext_add_one(x)
-                return result
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ext_add_one_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = ext_add_one(x, ext_add_one_out)
 
         # Print and re-parse
         printed = Original.as_python()
@@ -1239,30 +1277,26 @@ class TestExternalFunctionCalls:
         """Aliased reference uses the function's original .name for the GlobalVar."""
 
         @pl.function
-        def original_name(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def original_name(x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         aliased = original_name  # Local alias
 
         @pl.program
         class AliasTest:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = aliased(x)
-                return result
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                aliased(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def original_name(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+            def original_name(self, x: pl.Tensor[[64], pl.FP32]):
+                _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.original_name(x)
-                return result
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                self.original_name(x)
 
         ir.assert_structural_equal(AliasTest, Expected)
 
@@ -1296,17 +1330,15 @@ class TestInlineFunctionCalls:
         @pl.program
         class InlineTest:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = double_it(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = double_it(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-                y: pl.Tensor[[64], pl.FP32] = result
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = result
 
         ir.assert_structural_equal(InlineTest, Expected)
 
@@ -1349,18 +1381,16 @@ class TestInlineFunctionCalls:
         @pl.program
         class MultiStmt:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = multi_step(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = multi_step(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, 2.0)
-                y: pl.Tensor[[64], pl.FP32] = b
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = b
 
         ir.assert_structural_equal(MultiStmt, Expected)
 
@@ -1375,17 +1405,15 @@ class TestInlineFunctionCalls:
         @pl.program
         class NoExtraFunc:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = inlined_op(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = inlined_op(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                y: pl.Tensor[[64], pl.FP32] = result
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = result
 
         # Verify no "inlined_op" function in the program
         assert len(NoExtraFunc.functions) == 1
@@ -1403,20 +1431,18 @@ class TestInlineFunctionCalls:
         @pl.program
         class TwiceCalled:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 y: pl.Tensor[[64], pl.FP32] = add_one(x)
-                z: pl.Tensor[[64], pl.FP32] = add_one(y)
-                return z
+                _z: pl.Tensor[[64], pl.FP32] = add_one(y)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
                 y: pl.Tensor[[64], pl.FP32] = result
                 result: pl.Tensor[[64], pl.FP32] = pl.add(y, 1.0)
-                z: pl.Tensor[[64], pl.FP32] = result
-                return z
+                _z: pl.Tensor[[64], pl.FP32] = result
 
         ir.assert_structural_equal(TwiceCalled, Expected)
 
@@ -1496,17 +1522,15 @@ class TestInlineFunctionCalls:
         @pl.program
         class ClosureTest:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = scale(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = scale(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 3.0)
-                y: pl.Tensor[[64], pl.FP32] = result
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = result
 
         ir.assert_structural_equal(ClosureTest, Expected)
 
@@ -1521,17 +1545,15 @@ class TestInlineFunctionCalls:
         @pl.program
         class WithInline:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = inlined_add(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = inlined_add(x)
 
         @pl.program
         class ManualExpand:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 tmp: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                y: pl.Tensor[[64], pl.FP32] = tmp
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = tmp
 
         ir.assert_structural_equal(WithInline, ManualExpand)
 
@@ -1555,9 +1577,8 @@ class TestFunctionCallArgCountValidation:
             @pl.program
             class Bad:
                 @pl.function
-                def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                    result: pl.Tensor[[64], pl.FP32] = compute(x)
-                    return result
+                def main(self, x: pl.Tensor[[64], pl.FP32]):
+                    _result: pl.Tensor[[64], pl.FP32] = compute(x)
 
     def test_external_function_correct_args(self):
         """External @pl.function called with correct args works."""
@@ -1566,9 +1587,10 @@ class TestFunctionCallArgCountValidation:
         def compute(
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class Good:
@@ -1577,9 +1599,9 @@ class TestFunctionCallArgCountValidation:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = compute(x, y)
-                return result
+            ):
+                compute_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = compute(x, y, compute_out)
 
         assert len(Good.functions) == 2
 
@@ -1600,9 +1622,8 @@ class TestFunctionCallArgCountValidation:
                     return result
 
                 @pl.function
-                def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                    result: pl.Tensor[[64], pl.FP32] = self.helper(x)
-                    return result
+                def main(self, x: pl.Tensor[[64], pl.FP32]):
+                    _result: pl.Tensor[[64], pl.FP32] = self.helper(x)
 
     def test_cross_function_correct_args(self):
         """self.method() called with correct args works."""
@@ -1614,18 +1635,19 @@ class TestFunctionCallArgCountValidation:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
             def main(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.helper(x, y)
-                return result
+            ):
+                helper_out = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = self.helper(x, y, helper_out)
 
         assert len(Good.functions) == 2
 
@@ -1645,9 +1667,8 @@ class TestFunctionCallArgCountValidation:
                     self,
                     x: pl.Tensor[[64], pl.FP32],
                     y: pl.Tensor[[64], pl.FP32],
-                ) -> pl.Tensor[[64], pl.FP32]:
-                    result: pl.Tensor[[64], pl.FP32] = single_arg(x, y)
-                    return result
+                ):
+                    _result: pl.Tensor[[64], pl.FP32] = single_arg(x, y)
 
 
 class TestCrossFunctionDynamicShapeSubstitution:
@@ -1674,9 +1695,10 @@ class TestCrossFunctionDynamicShapeSubstitution:
                 self,
                 a: pl.Tensor[[128, 128], pl.FP32],
                 b: pl.Tensor[[128, 128], pl.FP32],
+                destination: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 c: pl.Tensor[[128, 128], pl.FP32] = self.add_kernel(a, b)
-                return c
+                return pl.assemble(destination, c, [0, 0])
 
         orch_func = DynShape.get_function("orchestrator")
         assert orch_func is not None
@@ -1710,9 +1732,10 @@ class TestCrossFunctionDynamicShapeSubstitution:
             def orch(
                 self,
                 a: pl.Tensor[[256, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
             ) -> pl.Tensor[[256, 64], pl.FP32]:
                 c: pl.Tensor[[256, 64], pl.FP32] = self.kernel(a)
-                return c
+                return pl.assemble(destination, c, [0, 0])
 
         orch_func = PartialDyn.get_function("orch")
         assert orch_func is not None
@@ -1736,16 +1759,19 @@ class TestCrossFunctionDynamicShapeSubstitution:
             def helper(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                return x
+                return pl.assemble(out, x, [0])
 
             @pl.function
             def caller(
                 self,
                 x: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                c: pl.Tensor[[64], pl.FP32] = self.helper(x)
-                return c
+                helper_out = pl.create_tensor([64], dtype=pl.FP32)
+                c: pl.Tensor[[64], pl.FP32] = self.helper(x, helper_out)
+                return pl.assemble(destination, c, [0])
 
         caller_func = StaticShape.get_function("caller")
         assert caller_func is not None
@@ -1802,9 +1828,8 @@ class TestExternalFunctionControlFlow:
         @pl.program
         class ExtLoopModel:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = accumulate(x)
 
         @pl.program
         class Expected:
@@ -1817,9 +1842,8 @@ class TestExternalFunctionControlFlow:
                 return out
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = self.accumulate(x)
 
         ir.assert_structural_equal(ExtLoopModel, Expected)
 
@@ -1837,11 +1861,8 @@ class TestExternalFunctionControlFlow:
         @pl.program
         class ExtIfModel:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = cond_scale(x, flag)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
+                _y: pl.Tensor[[64], pl.FP32] = cond_scale(x, flag)
 
         @pl.program
         class Expected:
@@ -1856,11 +1877,8 @@ class TestExternalFunctionControlFlow:
                 return out
 
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.cond_scale(x, flag)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
+                _y: pl.Tensor[[64], pl.FP32] = self.cond_scale(x, flag)
 
         ir.assert_structural_equal(ExtIfModel, Expected)
 
@@ -1881,9 +1899,8 @@ class TestExternalFunctionControlFlow:
         @pl.program
         class ExtNestedModel:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = loop_cond(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = loop_cond(x)
 
         @pl.program
         class Expected:
@@ -1899,9 +1916,8 @@ class TestExternalFunctionControlFlow:
                 return out
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.loop_cond(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = self.loop_cond(x)
 
         ir.assert_structural_equal(ExtNestedModel, Expected)
 
@@ -1909,34 +1925,38 @@ class TestExternalFunctionControlFlow:
         """External function called inside caller's for loop with iter_args."""
 
         @pl.function
-        def step(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def step(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class CallerLoop:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
-                    updated: pl.Tensor[[64], pl.FP32] = step(acc)
-                    out = pl.yield_(updated)
-                return out
+                    step_out = pl.create_tensor([64], dtype=pl.FP32)
+                    updated: pl.Tensor[[64], pl.FP32] = step(acc, step_out)
+                    _out = pl.yield_(updated)
 
         @pl.program
         class Expected:
             @pl.function
-            def step(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def step(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
-                    updated: pl.Tensor[[64], pl.FP32] = self.step(acc)
-                    out = pl.yield_(updated)
-                return out
+                    step_out = pl.create_tensor([64], dtype=pl.FP32)
+                    updated: pl.Tensor[[64], pl.FP32] = self.step(acc, step_out)
+                    _out = pl.yield_(updated)
 
         ir.assert_structural_equal(CallerLoop, Expected)
 
@@ -1944,40 +1964,40 @@ class TestExternalFunctionControlFlow:
         """External function called inside caller's if/else with yield."""
 
         @pl.function
-        def double(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def double(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class CallerIf:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
-                    d: pl.Tensor[[64], pl.FP32] = double(x)
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
+                    double_out = pl.create_tensor([64], dtype=pl.FP32)
+                    d: pl.Tensor[[64], pl.FP32] = double(x, double_out)
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def double(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def double(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
-                    d: pl.Tensor[[64], pl.FP32] = self.double(x)
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
+                    double_out = pl.create_tensor([64], dtype=pl.FP32)
+                    d: pl.Tensor[[64], pl.FP32] = self.double(x, double_out)
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         ir.assert_structural_equal(CallerIf, Expected)
 
@@ -1985,42 +2005,46 @@ class TestExternalFunctionControlFlow:
         """External function called inside if/else yield inside caller's for loop."""
 
         @pl.function
-        def bump(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def bump(
+            x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class ComplexCaller:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
-                        stepped: pl.Tensor[[64], pl.FP32] = bump(acc)
+                        bump_out = pl.create_tensor([64], dtype=pl.FP32)
+                        stepped: pl.Tensor[[64], pl.FP32] = bump(acc, bump_out)
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(stepped)
                     else:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
-                    out = pl.yield_(val)
-                return out
+                    _out = pl.yield_(val)
 
         @pl.program
         class Expected:
             @pl.function
-            def bump(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def bump(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
-                        stepped: pl.Tensor[[64], pl.FP32] = self.bump(acc)
+                        bump_out = pl.create_tensor([64], dtype=pl.FP32)
+                        stepped: pl.Tensor[[64], pl.FP32] = self.bump(acc, bump_out)
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(stepped)
                     else:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
-                    out = pl.yield_(val)
-                return out
+                    _out = pl.yield_(val)
 
         ir.assert_structural_equal(ComplexCaller, Expected)
 
@@ -2030,6 +2054,7 @@ class TestExternalFunctionControlFlow:
         @pl.function
         def dual_accumulate(
             x: pl.Tensor[[64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             init_a: pl.Tensor[[64], pl.FP32] = x
             init_b: pl.Tensor[[64], pl.FP32] = x
@@ -2038,19 +2063,21 @@ class TestExternalFunctionControlFlow:
                 new_b: pl.Tensor[[64], pl.FP32] = pl.mul(b, 2.0)
                 out_a, out_b = pl.yield_(new_a, new_b)
             result: pl.Tensor[[64], pl.FP32] = pl.add(out_a, out_b)
-            return result
+            return pl.assemble(out, result, [0])
 
         @pl.program
         class ExtMultiIter:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = dual_accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                dual_accumulate_out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = dual_accumulate(x, dual_accumulate_out)
 
         @pl.program
         class Expected:
             @pl.function
-            def dual_accumulate(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def dual_accumulate(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 init_a: pl.Tensor[[64], pl.FP32] = x
                 init_b: pl.Tensor[[64], pl.FP32] = x
                 for i, (a, b) in pl.range(5, init_values=(init_a, init_b)):
@@ -2058,12 +2085,12 @@ class TestExternalFunctionControlFlow:
                     new_b: pl.Tensor[[64], pl.FP32] = pl.mul(b, 2.0)
                     out_a, out_b = pl.yield_(new_a, new_b)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(out_a, out_b)
-                return result
+                return pl.assemble(out, result, [0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.dual_accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                dual_accumulate_out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.dual_accumulate(x, dual_accumulate_out)
 
         ir.assert_structural_equal(ExtMultiIter, Expected)
 
@@ -2085,21 +2112,19 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class InlineLoopModel:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = accumulate(x)
 
         # Inline expansion: for loop is emitted directly in caller body
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
                     out = pl.yield_(new_acc)
-                y: pl.Tensor[[64], pl.FP32] = out
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = out
 
         assert len(InlineLoopModel.functions) == 1  # No extra function
         ir.assert_structural_equal(InlineLoopModel, Expected)
@@ -2118,25 +2143,19 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class InlineIfModel:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = cond_scale(x, flag)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
+                _y: pl.Tensor[[64], pl.FP32] = cond_scale(x, flag)
 
         # Inline expansion: if/else with yield is emitted directly in caller body
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.mul(x, 2.0))
                 else:
                     out: pl.Tensor[[64], pl.FP32] = pl.yield_(pl.add(x, 1.0))
-                y: pl.Tensor[[64], pl.FP32] = out
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = out
 
         assert len(InlineIfModel.functions) == 1
         ir.assert_structural_equal(InlineIfModel, Expected)
@@ -2158,14 +2177,13 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class InlineNestedModel:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = loop_cond(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = loop_cond(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
@@ -2173,8 +2191,7 @@ class TestInlineFunctionControlFlow:
                     else:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
                     out = pl.yield_(val)
-                y: pl.Tensor[[64], pl.FP32] = out
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = out
 
         assert len(InlineNestedModel.functions) == 1
         ir.assert_structural_equal(InlineNestedModel, Expected)
@@ -2190,24 +2207,22 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class CallerLoop:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     updated: pl.Tensor[[64], pl.FP32] = step(acc)
-                    out = pl.yield_(updated)
-                return out
+                    _out = pl.yield_(updated)
 
         # Inline expansion happens inside the for loop body
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     result: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
                     updated: pl.Tensor[[64], pl.FP32] = result
-                    out = pl.yield_(updated)
-                return out
+                    _out = pl.yield_(updated)
 
         assert len(CallerLoop.functions) == 1
         ir.assert_structural_equal(CallerLoop, Expected)
@@ -2223,30 +2238,24 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class CallerIf:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
                     d: pl.Tensor[[64], pl.FP32] = double(x)
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         # Inline expansion happens inside the if-then branch
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
                     d: pl.Tensor[[64], pl.FP32] = result
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(d)
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         assert len(CallerIf.functions) == 1
         ir.assert_structural_equal(CallerIf, Expected)
@@ -2262,7 +2271,7 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class ComplexCaller:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
@@ -2270,13 +2279,12 @@ class TestInlineFunctionControlFlow:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(stepped)
                     else:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
-                    out = pl.yield_(val)
-                return out
+                    _out = pl.yield_(val)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     if i == 0:
@@ -2285,8 +2293,7 @@ class TestInlineFunctionControlFlow:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(stepped)
                     else:
                         val: pl.Tensor[[64], pl.FP32] = pl.yield_(acc)
-                    out = pl.yield_(val)
-                return out
+                    _out = pl.yield_(val)
 
         assert len(ComplexCaller.functions) == 1
         ir.assert_structural_equal(ComplexCaller, Expected)
@@ -2310,14 +2317,13 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class InlineMultiIter:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = dual_accumulate(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = dual_accumulate(x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init_a: pl.Tensor[[64], pl.FP32] = x
                 init_b: pl.Tensor[[64], pl.FP32] = x
                 for i, (a, b) in pl.range(5, init_values=(init_a, init_b)):
@@ -2325,8 +2331,7 @@ class TestInlineFunctionControlFlow:
                     new_b: pl.Tensor[[64], pl.FP32] = pl.mul(b, 2.0)
                     out_a, out_b = pl.yield_(new_a, new_b)
                 result: pl.Tensor[[64], pl.FP32] = pl.add(out_a, out_b)
-                y: pl.Tensor[[64], pl.FP32] = result
-                return y
+                _y: pl.Tensor[[64], pl.FP32] = result
 
         assert len(InlineMultiIter.functions) == 1
         ir.assert_structural_equal(InlineMultiIter, Expected)
@@ -2342,28 +2347,22 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class YieldInlineArg:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(scale(x))
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(scale(x))
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         # Inline expansion as yield argument: statements emit before yield
         @pl.program
         class Expected:
             @pl.function
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], flag: pl.Scalar[pl.INT64]):
                 if flag == 0:
                     result: pl.Tensor[[64], pl.FP32] = pl.mul(x, 2.0)
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(result)
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(result)
                 else:
-                    out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
-                return out
+                    _out: pl.Tensor[[64], pl.FP32] = pl.yield_(x)
 
         assert len(YieldInlineArg.functions) == 1
         ir.assert_structural_equal(YieldInlineArg, Expected)
@@ -2379,21 +2378,19 @@ class TestInlineFunctionControlFlow:
         @pl.program
         class YieldInlineLoop:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
-                    out = pl.yield_(transform(acc))
-                return out
+                    _out = pl.yield_(transform(acc))
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = x
                 for i, (acc,) in pl.range(5, init_values=(init,)):
                     result: pl.Tensor[[64], pl.FP32] = pl.add(acc, 1.0)
-                    out = pl.yield_(result)
-                return out
+                    _out = pl.yield_(result)
 
         assert len(YieldInlineLoop.functions) == 1
         ir.assert_structural_equal(YieldInlineLoop, Expected)
@@ -2598,16 +2595,16 @@ class TestClassSourceLookup:
                 @pl.program
                 class Prog:
                     @pl.function
-                    def main(self, x: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
-                        return pl.add(x, 1.0)
+                    def main(self, x: pl.Tensor[[8], pl.FP32]):
+                        _result = pl.add(x, 1.0)
 
                 return Prog
 
             @pl.program
             class Prog:
                 @pl.function
-                def main(self, x: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
-                    return pl.mul(x, 3.0)
+                def main(self, x: pl.Tensor[[8], pl.FP32]):
+                    _result = pl.mul(x, 3.0)
 
             return Prog
 
@@ -2722,9 +2719,8 @@ class TestClassSourceLookup:
         @pl.program
         class LocalProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)  # line current_line + 6
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)  # line current_line + 6
 
         main_func = LocalProgram.get_function("main")
         assert main_func is not None

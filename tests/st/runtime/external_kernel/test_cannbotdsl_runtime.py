@@ -589,9 +589,9 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
     def entry(
         a0: pl.Tensor,
         b0: pl.Tensor,
-        out0: pl.InOut[pl.Tensor],
         a1: pl.Tensor,
         b1: pl.Tensor,
+        out0: pl.InOut[pl.Tensor],
         out1: pl.InOut[pl.Tensor],
     ):
         out0 = stage(a0, b0, out0)
@@ -606,11 +606,11 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
     out1 = torch.full((16, 16), float("nan"), dtype=torch.float32)
     config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        compiled = entry.compile(a0, b0, out0, a1, b1, out1, config=config)
+        compiled = entry.compile(a0, b0, a1, b1, out0, out1, config=config)
     compiled.load()
     if config.codegen_only:
         return
-    compiled(a0, b0, out0, a1, b1, out1, config=config)
+    compiled(a0, b0, a1, b1, out0, out1, config=config)
     p0 = (a0.float() + 1) @ (b0.float() + 1)
     p1 = (a1.float() + 1) @ (b1.float() + 1)
     torch.testing.assert_close(out0, (p0 + p0) * p0, rtol=0, atol=0)

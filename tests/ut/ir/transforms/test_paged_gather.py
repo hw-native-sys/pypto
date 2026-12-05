@@ -56,6 +56,7 @@ def _build_program(
             src: pl.Tensor[[256, 128], src_dtype],
             idx: pl.Tensor[[rows], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[out_shape, src_dtype]],
         ) -> pl.Tensor[out_shape, src_dtype]:
             out = pl.paged_gather(
                 src,
@@ -67,7 +68,8 @@ def _build_program(
                 space=space,
                 is_trans=is_trans,
             )
-            return out
+            ret_store = pl.assemble(ret_out, out, [0, 0])
+            return ret_store
 
         @pl.function
         def main(
@@ -75,8 +77,9 @@ def _build_program(
             src: pl.Tensor[[256, 128], src_dtype],
             idx: pl.Tensor[[rows], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[out_shape, src_dtype]],
         ) -> pl.Tensor[out_shape, src_dtype]:
-            r = self.kernel(src, idx, bt)
+            r = self.kernel(src, idx, bt, ret_out)
             return r
 
     return Program
@@ -142,10 +145,8 @@ def _build_expected(
             src: pl.Tensor[[256, 128], src_dtype],
             idx: pl.Tensor[[rows], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[out_shape, src_dtype]],
         ) -> pl.Tensor[out_shape, src_dtype]:
-            ret_out: pl.Tensor[out_shape, src_dtype] = pl.tensor.create(
-                out_shape, dtype=src_dtype, layout=pl.TensorLayout.ND
-            )
             r: pl.Tensor[out_shape, src_dtype] = self.kernel(src, idx, bt, ret_out)
             return r
 
@@ -213,10 +214,8 @@ def test_paged_gather_transpose_swaps_output_and_load():
             src: pl.Tensor[[256, 128], pl.FP16],
             idx: pl.Tensor[[16], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[[128, 16], pl.FP16]],
         ) -> pl.Tensor[[128, 16], pl.FP16]:
-            ret_out: pl.Tensor[[128, 16], pl.FP16] = pl.tensor.create(
-                [128, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND
-            )
             r: pl.Tensor[[128, 16], pl.FP16] = self.kernel(src, idx, bt, ret_out)
             return r
 
@@ -243,9 +242,11 @@ def test_paged_gather_dynamic_row_count():
             src: pl.Tensor[[256, 128], pl.FP16],
             idx: pl.Tensor[[rows], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[[64, 128], pl.FP16]],
         ) -> pl.Tensor[[64, 128], pl.FP16]:
             out = pl.paged_gather(src, idx, bt, block_size=128, size=128, max_indices=64)
-            return out
+            ret_store = pl.assemble(ret_out, out, [0, 0])
+            return ret_store
 
         @pl.function
         def main(
@@ -253,8 +254,9 @@ def test_paged_gather_dynamic_row_count():
             src: pl.Tensor[[256, 128], pl.FP16],
             idx: pl.Tensor[[rows], pl.INT32],
             bt: pl.Tensor[[8], pl.INT32],
+            ret_out: pl.Out[pl.Tensor[[64, 128], pl.FP16]],
         ) -> pl.Tensor[[64, 128], pl.FP16]:
-            r = self.kernel(src, idx, bt)
+            r = self.kernel(src, idx, bt, ret_out)
             return r
 
     # Static [64, 128] accumulator, dynamic loop bound taken from ROWS via

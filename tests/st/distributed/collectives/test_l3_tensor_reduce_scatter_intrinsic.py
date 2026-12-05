@@ -86,11 +86,11 @@ def _build_reduce_scatter_program(n_ranks: int, reduce_op):
         def reduce_step(
             self,
             inp: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             # Stage-in: write each chunk at its row.
             for j in pl.range(nr):
                 chunk = pl.load(inp, [0, j * SIZE], [1, SIZE])
@@ -101,18 +101,18 @@ def _build_reduce_scatter_program(n_ranks: int, reduce_op):
 
             # Stage-out: read my reduced chunk.
             acc = pl.load(data, [my_rank, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], out)
+            pl.store(acc, [0, 0], out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             inp: pl.Tensor[[1, nr * SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.reduce_step(inp, out, data, signal, my_rank)
+        ):
+            self.reduce_step(inp, data, signal, out, my_rank)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -126,7 +126,7 @@ def _build_reduce_scatter_program(n_ranks: int, reduce_op):
             for r in pl.range(pld.world_size()):
                 data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
                 sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs[r], data, sig, r, device=r)
+                self.chip_orch(inputs[r], data, sig, outputs[r], r, device=r)
             return outputs
 
     return ReduceScatterIntrinsicNRank

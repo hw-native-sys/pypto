@@ -68,12 +68,12 @@ def _build_all_to_all_v_program(n_ranks: int, max_recv: int, size: int = SIZE):
     def exchange_step(
         inp: pl.Tensor[[total, SIZE], pl.FP32],
         counts: pl.Tensor[[nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
-        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
+        out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
+        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
+    ) -> None:
         """Push variable rows per peer, then read the window via published counts."""
         result = pld.tensor.all_to_all_v(inp, data, signal, counts, recv_counts)
         # Copy the complete receive window through a bounded, aligned tile. The
@@ -96,19 +96,18 @@ def _build_all_to_all_v_program(n_ranks: int, max_recv: int, size: int = SIZE):
                     valid = pl.min(STAGE_CHUNK, SIZE - col)
                     chunk = pl.load(result, [flat_row, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
                     pl.store(chunk, [flat_row, col], out)
-        return out, recv_out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[total, SIZE], pl.FP32],
         counts: pl.Tensor[[nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
-        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         data: pl.InOut[pld.DistributedTensor[[total, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
-        return exchange_step(inp, counts, out, recv_out, data, signal, recv_counts)
+        out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
+        recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
+    ) -> None:
+        exchange_step(inp, counts, data, signal, recv_counts, out, recv_out)
 
     @pl.jit.host
     def host_orch(
@@ -128,11 +127,11 @@ def _build_all_to_all_v_program(n_ranks: int, max_recv: int, size: int = SIZE):
             chip_orch(
                 inputs[r],
                 send_counts[r],
-                outputs[r],
-                recv_outputs[r],
                 data,
                 sig,
                 recv,
+                outputs[r],
+                recv_outputs[r],
                 device=r,
             )
         return outputs, recv_outputs
@@ -149,18 +148,14 @@ def _build_all_to_all_v_reuse_program(n_ranks: int, max_recv: int, size: int, it
     def exchange_many(
         inp: pl.Tensor[[total, size], pl.FP32],
         counts: pl.Tensor[[iterations * nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, size], pl.FP32]],
-        recv_out: pl.Out[pl.Tensor[[iterations * nr, 1], pl.INT32]],
-        samples: pl.Out[pl.Tensor[[iterations * total, 2], pl.FP32]],
         current_counts: pl.InOut[pl.Tensor[[nr, 1], pl.INT32]],
         data: pl.InOut[pld.DistributedTensor[[total, size], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[
-        pl.Tensor[[total, size], pl.FP32],
-        pl.Tensor[[iterations * nr, 1], pl.INT32],
-        pl.Tensor[[iterations * total, 2], pl.FP32],
-    ]:
+        out: pl.Out[pl.Tensor[[total, size], pl.FP32]],
+        recv_out: pl.Out[pl.Tensor[[iterations * nr, 1], pl.INT32]],
+        samples: pl.Out[pl.Tensor[[iterations * total, 2], pl.FP32]],
+    ) -> None:
         for step in pl.range(iterations):
             for peer in pl.range(nr):
                 value = pl.read(counts, [step * nr + peer, 0])
@@ -180,49 +175,40 @@ def _build_all_to_all_v_reuse_program(n_ranks: int, max_recv: int, size: int, it
                         valid = pl.min(4096, size - col)
                         chunk = pl.load(result, [flat_row, col], [1, 4096], valid_shape=[1, valid])
                         pl.store(chunk, [flat_row, col], out)
-        return out, recv_out, samples
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[total, size], pl.FP32],
         counts: pl.Tensor[[iterations * nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, size], pl.FP32]],
-        recv_out: pl.Out[pl.Tensor[[iterations * nr, 1], pl.INT32]],
-        samples: pl.Out[pl.Tensor[[iterations * total, 2], pl.FP32]],
         current_counts: pl.InOut[pl.Tensor[[nr, 1], pl.INT32]],
         data: pl.InOut[pld.DistributedTensor[[total, size], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         recv_counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[
-        pl.Tensor[[total, size], pl.FP32],
-        pl.Tensor[[iterations * nr, 1], pl.INT32],
-        pl.Tensor[[iterations * total, 2], pl.FP32],
-    ]:
-        return exchange_many(
+        out: pl.Out[pl.Tensor[[total, size], pl.FP32]],
+        recv_out: pl.Out[pl.Tensor[[iterations * nr, 1], pl.INT32]],
+        samples: pl.Out[pl.Tensor[[iterations * total, 2], pl.FP32]],
+    ) -> None:
+        exchange_many(
             inp,
             counts,
-            out,
-            recv_out,
-            samples,
             current_counts,
             data,
             signal,
             recv_counts,
+            out,
+            recv_out,
+            samples,
         )
 
     @pl.jit.host
     def host_orch(
         inputs: pl.Tensor[[nr, total, size], pl.FP32],
         send_counts: pl.Tensor[[nr, iterations * nr, 1], pl.INT32],
+        current_counts: pl.InOut[pl.Tensor[[nr, nr, 1], pl.INT32]],
         outputs: pl.Out[pl.Tensor[[nr, total, size], pl.FP32]],
         recv_outputs: pl.Out[pl.Tensor[[nr, iterations * nr, 1], pl.INT32]],
         samples: pl.Out[pl.Tensor[[nr, iterations * total, 2], pl.FP32]],
-        current_counts: pl.InOut[pl.Tensor[[nr, nr, 1], pl.INT32]],
-    ) -> tuple[
-        pl.Tensor[[nr, total, size], pl.FP32],
-        pl.Tensor[[nr, iterations * nr, 1], pl.INT32],
-        pl.Tensor[[nr, iterations * total, 2], pl.FP32],
-    ]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(total * size * pl.FP32.get_byte())
         signal_buf = pld.alloc_window_buffer(nr * pl.INT32.get_byte())
         recv_buf = pld.alloc_window_buffer(nr * pl.INT32.get_byte())
@@ -233,16 +219,15 @@ def _build_all_to_all_v_reuse_program(n_ranks: int, max_recv: int, size: int, it
             chip_orch(
                 inputs[r],
                 send_counts[r],
-                outputs[r],
-                recv_outputs[r],
-                samples[r],
                 current_counts[r],
                 data,
                 sig,
                 recv,
+                outputs[r],
+                recv_outputs[r],
+                samples[r],
                 device=r,
             )
-        return outputs, recv_outputs, samples
 
     return host_orch
 

@@ -502,14 +502,14 @@ class StaticWindows:
     def kernel(self, x: pl.Tensor[[64, 64], pl.FP32],
                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                placed_out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
-               ) -> pl.Tensor[[64, 64], pl.FP32]:
+               ):
         whole = pl.load(x, [0, 0], [64, 64])
         {window}
         doubled = pl.add(window, window)
         canvas = pl.tile.full([32, 32], dtype=pl.FP32, value=-777.0)
         placed = pl.tile.assemble(canvas, doubled, [16, 0])
         pl.store(placed, [0, 0], placed_out)
-        return pl.store(whole, [0, 0], out)
+        pl.store(whole, [0, 0], out)
 """)
     lowered = _lower(program, planner, enabled)
     assert _kernel(lowered).ir_stage == (
