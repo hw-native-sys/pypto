@@ -737,6 +737,9 @@ jobs:
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
       PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
+      PTOAS_ROOT: ${{ github.workspace }}/ptoas-bin
+      PTOAS_VERSION: ${{ needs.toolchain.outputs.ptoas_version }}
+      PTOAS_SHA256: ${{ needs.toolchain.outputs.ptoas_sha256_x86_64 }}
     # Lint gate (see the lint-gate job) — don't spend a runner on a tree that
     # doesn't lint.
     #
@@ -750,7 +753,7 @@ jobs:
     # the required context uncreated, i.e. permanently "expected", and the PR
     # unmergeable — the opposite of the intent.
     #
-    # So the matrix always expands and the two expensive steps carry the
+    # So the matrix always expands and the expensive steps carry the
     # condition instead: on a docs-only PR the leg checks out, reports its
     # required context green, and finishes in seconds without building the C++
     # extension or running pytest. The runner is GitHub-hosted, so this costs
@@ -765,10 +768,11 @@ jobs:
     # so gating on it would let a tree merge with its unit tests never run. The
     # install step falls back to building in place instead, which is what this
     # job did before the prebuild existed.
-    needs: [changes, lint-gate, prebuild-wheels-github]
+    needs: [changes, toolchain, lint-gate, prebuild-wheels-github]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
+      needs.toolchain.result == 'success' &&
       needs.lint-gate.result == 'success' &&
       needs.changes.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
@@ -816,9 +820,8 @@ jobs:
         path: wheelhouse
         name: ${{ needs.prebuild-wheels-github.outputs.artifact_name }}
 
-    # The two steps the docs-only gate actually elides — installing the
-    # extension and running the suite. The job itself still runs, so both
-    # required matrix contexts are created and reported green.
+    # The docs-only gate elides dependency installation and the suite. The job
+    # itself still runs, so the required matrix context is reported green.
     - name: Install project and dependencies
       if: needs.changes.outputs.docs_only != 'true'
       run: |
@@ -838,9 +841,25 @@ jobs:
         # assert the ABI holds instead of discovering it through a test error.
         python -c "import pypto; print('env OK:', pypto.__file__)"
 
+    - name: Install pinned PTOAS
+      if: needs.changes.outputs.docs_only != 'true'
+      # Specializer regressions compile through PTOAS. Use the same verified
+      # wheel as the native codegen jobs, in an environment for this runner.
+      run: |
+        PTOAS_PACKAGE_VERSION="${PTOAS_VERSION#v}"
+        PTOAS_WHEEL_NAME="ptoas-${PTOAS_PACKAGE_VERSION}-cp310-cp310-manylinux_2_34_x86_64.whl"
+        PTOAS_WHEEL="$RUNNER_TEMP/$PTOAS_WHEEL_NAME"
+        curl --fail --location --retry 3 --retry-all-errors \
+          "https://github.com/hw-native-sys/PTOAS/releases/download/${PTOAS_VERSION}/${PTOAS_WHEEL_NAME}" \
+          -o "$PTOAS_WHEEL"
+        echo "${PTOAS_SHA256}  $PTOAS_WHEEL" | sha256sum -c -
+        python -m venv "$PTOAS_ROOT" --system-site-packages
+        "$PTOAS_ROOT/bin/python" -m pip install "$PTOAS_WHEEL"
+        "$PTOAS_ROOT/bin/ptoas" --version
+
     - name: Test unit tests
       if: needs.changes.outputs.docs_only != 'true'
-      run: pytest tests/ut -n auto --maxprocesses 8 -v
+      run: pytest tests/ut --require-ptoas -n auto --maxprocesses 8 -v
 
     - name: Skipped (documentation-only change)
       if: needs.changes.outputs.docs_only == 'true'
