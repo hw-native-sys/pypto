@@ -585,6 +585,7 @@ void IRPythonPrinter::VisitStmt_(const GraphScopeStmtPtr& op) {
   PrintScopeDepsAttr(op);
   PrintScopeDumpAttr(op);
   PrintScopeCalendarHashAttr(op);
+  if (op->GetAttr<bool>(kAttrPrestageRoots, false)) stream_ << ", prestage_roots=True";
   stream_ << ")";
   PrintScopeTaskIdVarSuffix(op);
   stream_ << ":\n";

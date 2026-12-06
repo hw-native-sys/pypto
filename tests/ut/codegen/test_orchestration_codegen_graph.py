@@ -45,6 +45,7 @@ from pypto import backend
 from pypto.backend import BackendType, pto_backend
 from pypto.ir.compile import compile as ir_compile
 from pypto.ir.compiled_program import CompiledProgram
+from pypto.ir.printer import python_print
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import codegen, passes
 from pypto.runtime import RunConfig
@@ -1978,7 +1979,8 @@ def test_calendar_hash_rejected_on_non_graph_calls():
                 return c
 
 
-def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_path):
+@pytest.mark.parametrize("prestage", [False, True])
+def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_path, prestage):
     """Runtime create_tensor hoists to caller; IfStmt and core_num auto-key GraphConfig.
 
     A pure kernel-forwarded scalar (`num_tokens`) must stay out of GraphConfig while
@@ -2031,6 +2033,14 @@ def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_
             self.layer(out, num_tokens, balanced)
             return out
 
+    if prestage:
+        text = python_print(AutoConfigGraph, format=False)
+        invocation = "self.layer(out, num_tokens, balanced)"
+        assert text.count(invocation) == 1, text
+        text = text.replace(
+            invocation, 'self.layer(out, num_tokens, balanced, attrs={"prestage_roots": True})'
+        )
+        AutoConfigGraph = pl.parse_program(text)
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         ir_compile(
             AutoConfigGraph,
@@ -2054,7 +2064,93 @@ def test_graph_auto_config_hoists_runtime_alloc_and_keys_structural_scalars(tmp_
     assert "_pypto_graph_config.scalar_" in graph_body, graph_body
     # Pure kernel-forwarded `num_tokens` (scalar slot 0) must stay out of Config.
     assert "scalar_0" not in orch, orch
+    assert (".set_prestage_roots(true);" in main_body) is prestage
     _assert_orchestration_compiles(source, runtime_name="host_build_graph")
+
+
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.HOST_BUILD_GRAPH, passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER]
+)
+@pytest.mark.parametrize("arch", ["a2a3", "a5"])
+def test_graph_prestage_roots_full_compile(tmp_path, monkeypatch, runtime, arch):
+    @pl.program
+    class PrestageRoots:
+        @pl.function(type=pl.FunctionType.InCore)
+        def inc(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.store(pl.add(pl.load(x, [0, 0], [16, 16]), 1.0), [0, 0], x)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            with pl.graph("first", prestage_roots=True):
+                x = self.inc(x)
+            with pl.graph("second", prestage_roots=True):
+                x = self.inc(x)
+            return x
+
+    monkeypatch.setattr(pto_backend, "_compile_pto_module", lambda *_a, **_kw: _STUB_PTOAS_OUTPUT)
+    with passes.PassContext([], runtime=runtime):
+        ir_compile(
+            PrestageRoots,
+            output_dir=str(tmp_path),
+            dump_passes=False,
+            backend_type=BackendType.Ascend910 if arch == "a2a3" else BackendType.Ascend950,
+        )
+    source = tmp_path / "orchestration" / "main.cpp"
+    entry = _entry_body(source.read_text())
+    expected = 2 if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH else 0
+    assert entry.count(".set_prestage_roots(true);") == expected
+    assert ("rt_submit_graph" in entry) is (expected > 0)
+    _assert_orchestration_compiles(source, runtime_name=passes.runtime_kind_to_name(runtime), arch=arch)
+
+
+def test_graph_prestage_roots_preserves_manual_completion_dependencies(tmp_path, monkeypatch):
+    @pl.program
+    class ManualPrestage:
+        @pl.function(type=pl.FunctionType.InCore)
+        def inc(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.store(pl.add(pl.load(x, [0, 0], [16, 16]), 1.0), [0, 0], x)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:
+            with pl.manual_scope():
+                x, seed = pl.submit(self.inc, x)
+                with pl.graph("layer", deps=[seed], prestage_roots=True) as done:
+                    x, _inner = pl.submit(self.inc, x)
+                x, _tail = pl.submit(self.inc, x, deps=[done])
+            return x
+
+    monkeypatch.setattr(pto_backend, "_compile_pto_module", lambda *_a, **_kw: _STUB_PTOAS_OUTPUT)
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ir_compile(ManualPrestage, output_dir=str(tmp_path), dump_passes=False)
+    source = tmp_path / "orchestration" / "main.cpp"
+    text = _entry_body(source.read_text())
+    assert text.count(".set_prestage_roots(true);") == 1
+    assert ".set_dependencies(" in text
+    _assert_orchestration_compiles(source)
+
+
+@pytest.mark.parametrize("kind", ["Spmd", "Group"])
+@pytest.mark.parametrize(
+    "hint, value", [("calendar_hash", "pl.const(0, pl.INT64)"), ("prestage_roots", "True")]
+)
+def test_direct_codegen_rejects_graph_hints_before_wrapper_dispatch(kind, hint, value):
+    # These IR calls deliberately bypass GraphBoundaryLegalized, as direct
+    # codegen clients can. Ownership must be checked before wrapper routing.
+    source = (
+        "@pl.program\nclass P:\n"
+        f"    @pl.function(type=pl.FunctionType.{kind})\n"
+        "    def wrapper(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:\n"
+        "        return x\n"
+        "    @pl.function(type=pl.FunctionType.Orchestration)\n"
+        "    def main(self, x: pl.InOut[pl.Tensor[[16, 16], pl.FP32]]) -> pl.Tensor[[16, 16], pl.FP32]:\n"
+        f'        x = self.wrapper(x, attrs={{"{hint}": {value}}})\n'
+        "        return x\n"
+    )
+    with (
+        passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        pytest.raises(ValueError, match=rf"{hint} is only valid on FunctionType.Graph"),
+    ):
+        _generate_orch_code(pl.parse_program(source))
 
 
 def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path):
