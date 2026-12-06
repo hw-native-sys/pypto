@@ -131,6 +131,8 @@ def analyze_contract(
 
     from .param_info import _extract_func_param_infos  # noqa: PLC0415
 
+    if explicit_comm_contexts and contract is not ArtifactExecutionMode.KERNEL:
+        raise ValueError("Explicit communication contexts require the kernel contract")
     if type(contract) is not ArtifactExecutionMode:
         raise TypeError(f"Expected ArtifactExecutionMode, got {contract!r}")
     if contract is ArtifactExecutionMode.KERNEL:

@@ -55,6 +55,7 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/512},
+      {/*supports_wide_nz_mat_load=*/true},
   };
   return spec;
 }
@@ -80,6 +81,7 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/128},
+      {/*supports_wide_nz_mat_load=*/false},
   };
   return spec;
 }
