@@ -126,6 +126,18 @@ predecessors order that outer task; they are not stored as internal edges of the
 recorded Definition. Graph functions still write into caller-supplied tensors;
 computed values and recorded-internal TaskIds cannot be returned to the caller.
 The runtime reuses the Definition within an orchestration run.
+
+`with pl.graph("layer", prestage_roots=True):` permits A3 HBG to prepare
+eligible roots before its unique predecessor Graph completes. After full body
+admission, the successor's S checks that every kernel in the direct predecessor
+has placed all blocks or completed. Earlier unfinished Graphs must also be fully
+admitted; other earlier work retains priority on the root's required core types.
+Other outer predecessors must complete. Actual computation still waits for all
+external dependencies. The hint defaults to `False` and requires
+a boolean literal; unsupported topologies retain ordinary scheduling. A5 ignores
+the hint, and TMR drops it when expanding the region. Native kernels that require
+completion suppress speculative preparation.
+
 To share an A5 Graph Calendar online PGO plan across runs with different scalar
 arguments but similar execution cost, pass an integer scalar expression as
 `calendar_hash=` on `pl.graph("layer", calendar_hash=bucket)`,

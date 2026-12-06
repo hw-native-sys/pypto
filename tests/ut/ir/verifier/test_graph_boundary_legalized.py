@@ -538,9 +538,12 @@ def test_graph_calendar_hash_verifier_accepts_int_and_rejects_invalid_attr():
             passes.legalize_graph_boundary()(outlined)
 
 
+@pytest.mark.parametrize(
+    "hint, value", [("calendar_hash", "pl.const(0, pl.INT64)"), ("prestage_roots", "True")]
+)
 @pytest.mark.parametrize("context", ["graph_free", "inside_graph", "alongside_graph"])
 @pytest.mark.parametrize("dispatch", ["call", "submit"])
-def test_calendar_hash_rejected_on_non_graph_target(context, dispatch):
+def test_graph_hint_rejected_on_non_graph_target(context, dispatch, hint, value):
     # Raw attrs bypass the DSL keyword check, so both IR checks must enforce ownership.
     signature = (
         "(self, a: pl.Tensor[[128, 128], pl.FP32], "
@@ -550,7 +553,7 @@ def test_calendar_hash_rejected_on_non_graph_target(context, dispatch):
     if context == "alongside_graph":
         sibling = f"    @pl.function(type=pl.FunctionType.Graph)\n    def layer{signature}{GRAPH_BODY}"
     caller_type = "Graph" if context == "inside_graph" else "Orchestration"
-    attrs = 'attrs={"calendar_hash": pl.const(0, pl.INT64)}'
+    attrs = f'attrs={{"{hint}": {value}}}'
     launch = (
         f"self.copy(a, c, {attrs})"
         if dispatch == "call"
@@ -570,11 +573,41 @@ def test_calendar_hash_rejected_on_non_graph_target(context, dispatch):
         "        return c\n"
     )
     bad_target = pl.parse_program(bad_target_src)
-    assert any("carries calendar_hash" in d.message for d in _graph_diags(bad_target))
+    assert any(f"carries {hint}" in d.message for d in _graph_diags(bad_target))
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(bad_target))
-        with pytest.raises(ValueError, match="carries calendar_hash"):
+        with pytest.raises(ValueError, match=hint):
             passes.legalize_graph_boundary()(outlined)
+
+
+@pytest.mark.parametrize("dispatch", ["call", "submit"])
+@pytest.mark.parametrize("value, valid", [("True", True), ("False", True), ("1", False)])
+def test_graph_prestage_verifier_validates_bool_for_both_dispatches(dispatch, value, valid):
+    signature = (
+        "(self, a: pl.Tensor[[128, 128], pl.FP32], "
+        "c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
+    )
+    attrs = f'attrs={{"prestage_roots": {value}}}'
+    launch = (
+        f"self.layer(a, c, {attrs})"
+        if dispatch == "call"
+        else f"_out, _tid = pl.submit(self.layer, a, c, {attrs})"
+    )
+    src = (
+        "@pl.program\nclass P:\n"
+        f"    @pl.function(type=pl.FunctionType.Graph)\n    def layer{signature}{GRAPH_BODY}"
+        f"    @pl.function\n    def main{signature}        {launch}\n        return c\n"
+    )
+    program = pl.parse_program(src)
+    messages = [d.message for d in _graph_diags(program)]
+    assert any("invalid prestage_roots" in m for m in messages) is not valid, messages
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(program))
+        if valid:
+            passes.legalize_graph_boundary()(outlined)
+        else:
+            with pytest.raises(ValueError, match="invalid prestage_roots"):
+                passes.legalize_graph_boundary()(outlined)
 
 
 if __name__ == "__main__":

@@ -826,11 +826,13 @@ class GraphContext:
         deps: list[Any] | None = None,
         dumps: list[Any] | None = None,
         calendar_hash: int | Scalar | _ir.Expr | None = None,
+        prestage_roots: bool = False,
     ) -> None:
         self.name = name
         self.deps = deps
         self.dumps = dumps
         self.calendar_hash = calendar_hash
+        self.prestage_roots = prestage_roots
 
     def __enter__(self) -> Any:
         """The DSL parser binds an optional outer completion TaskId capture."""
@@ -847,6 +849,7 @@ def graph(
     deps: list[Any] | None = None,
     dumps: list[Any] | None = None,
     calendar_hash: int | Scalar | _ir.Expr | None = None,
+    prestage_roots: bool = False,
 ) -> GraphContext:
     """Mark an orchestration region for runtime-specific Graph lowering.
 
@@ -875,6 +878,12 @@ def graph(
             argument binding independent. Ignored on runtimes without A5
             Calendar PGO (including TMR, where the region is inlined).
 
+        prestage_roots: Permit A3 HBG to prepare fully admitted roots once the
+            direct predecessor has placed every block and earlier work retains
+            its required core capacity. Computation still waits for every external
+            dependency. Unsupported topologies and runtimes retain ordinary scheduling.
+            Requires a boolean literal.
+
     On HBG, ``with pl.graph(..., deps=[ready]) as done:`` binds ``done`` to
     completion of the entire Graph, including its first recording. TMR rejects
     an outer completion capture at compile time.
@@ -893,7 +902,9 @@ def graph(
         ...         h = attention(x, wq, h)
         ...         x = mlp(h, w1, x)
     """
-    return GraphContext(name, deps=deps, dumps=dumps, calendar_hash=calendar_hash)
+    return GraphContext(
+        name, deps=deps, dumps=dumps, calendar_hash=calendar_hash, prestage_roots=prestage_roots
+    )
 
 
 class SpmdContext:

@@ -2213,6 +2213,9 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     scope_predicate = VisitExpr(scope_predicate);
   }
   ExprPtr scope_calendar_hash = op->GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
+  const bool scope_prestage_roots = op->GetAttr<bool>(kAttrPrestageRoots, false);
+  CHECK_SPAN(!op->HasAttr(kAttrPrestageRoots) || op->GetScopeKind() == ScopeKind::Graph, op->span_)
+      << "prestage_roots is only valid on pl.graph(...) scopes";
   if (scope_calendar_hash) {
     CHECK_SPAN(op->GetScopeKind() == ScopeKind::Graph, op->span_)
         << "calendar_hash is only valid on pl.graph(...) scopes";
@@ -2330,6 +2333,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     if (scope_calendar_hash) {
       submit_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
     }
+    if (scope_prestage_roots) submit_attrs.emplace_back(kAttrPrestageRoots, true);
     // Launch spec in the first-class Submit fields — the same shape
     // ``pl.spmd_submit(..., core_num=N)`` produces, so printing / codegen /
     // verification take one path.
@@ -2353,6 +2357,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     if (scope_calendar_hash) {
       call_attrs.emplace_back(kAttrCalendarHash, std::move(scope_calendar_hash));
     }
+    if (scope_prestage_roots) call_attrs.emplace_back(kAttrPrestageRoots, true);
     // Launch spec last: the printer emits bespoke keys first and the rest in
     // ``attrs_`` order, and a reparse rebuilds them in printed order — so
     // appending keeps the dispatch structurally equal across print -> parse.

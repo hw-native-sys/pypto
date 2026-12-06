@@ -1714,11 +1714,13 @@ class GraphCallSiteChecker : public IRVisitor {
       CHECK_SPAN(!op->HasAttr(kAttrCalendarHash), op->span_)
           << "Call to non-Graph target '" << (op->op_ ? op->op_->name_ : "<null>")
           << "' carries calendar_hash. calendar_hash is only valid on FunctionType.Graph calls/submits.";
+      CHECK_SPAN(!op->HasAttr(kAttrPrestageRoots), op->span_)
+          << "prestage_roots is only valid on FunctionType.Graph calls/submits.";
       return;
     }
     CheckArity(op->args_, callee, op->span_);
     CheckDirections(op->GetArgDirections(), callee, op->span_);
-    CheckCalendarHash(op, callee);
+    CheckGraphHints(op, callee);
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
@@ -1728,11 +1730,13 @@ class GraphCallSiteChecker : public IRVisitor {
       CHECK_SPAN(!op->HasAttr(kAttrCalendarHash), op->span_)
           << "Submit to non-Graph target '" << (op->op_ ? op->op_->name_ : "<null>")
           << "' carries calendar_hash. calendar_hash is only valid on FunctionType.Graph calls/submits.";
+      CHECK_SPAN(!op->HasAttr(kAttrPrestageRoots), op->span_)
+          << "prestage_roots is only valid on FunctionType.Graph calls/submits.";
       return;
     }
     CheckArity(op->args_, callee, op->span_);
     CheckDirections(op->GetArgDirections(), callee, op->span_);
-    CheckCalendarHash(op, callee);
+    CheckGraphHints(op, callee);
 
     // Explicit predecessors order the outer shell. SPMD metadata instead
     // changes a kernel launch and has no meaning for this composite Graph.
@@ -1749,7 +1753,13 @@ class GraphCallSiteChecker : public IRVisitor {
 
  private:
   template <typename CallT>
-  void CheckCalendarHash(const std::shared_ptr<const CallT>& op, const FunctionPtr& callee) const {
+  void CheckGraphHints(const std::shared_ptr<const CallT>& op, const FunctionPtr& callee) const {
+    for (const auto& [key, value] : op->attrs_) {
+      if (key == kAttrPrestageRoots) {
+        CHECK_SPAN(std::any_cast<bool>(&value) != nullptr, op->span_)
+            << "Graph function '" << callee->name_ << "' has invalid prestage_roots; expected bool.";
+      }
+    }
     if (!op->HasAttr(kAttrCalendarHash)) return;
     auto expr = op->template GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
     CHECK_SPAN(IsValidCalendarHashExpr(expr), op->span_)
