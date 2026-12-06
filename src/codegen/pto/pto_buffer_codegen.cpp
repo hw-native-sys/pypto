@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -310,9 +311,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     if (auto multi = As<ir::MultiBufferType>(expr->GetType())) {
       has_slots = true;
       const auto space = multi->element_type_->memory_space_;
-      CHECK_SPAN(multi->slot_count_ <= 16 && (space == ir::MemorySpace::Vec ||
-                                              space == ir::MemorySpace::Mat || space == ir::MemorySpace::Acc),
-                 expr->span_)
+      CHECK_SPAN(multi->slot_count_ <= ir::kMaxRotatingSlots && ir::IsMultiBufferSpace(space), expr->span_)
           << "Direct Buffer multi-buffer emission requires at most 16 slots in Vec, Mat or Acc";
       BufferTypeString(multi->element_type_, expr->span_);
       const auto bytes = backend::PhysicalBufferBytes(multi->element_type_);

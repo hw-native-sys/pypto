@@ -56,6 +56,7 @@
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
@@ -777,9 +778,8 @@ class BufferKernelSupport : public IRVisitor {
 
   bool QualifySlot(const TileTypePtr& tile, const MemRefPtr& memory) {
     const auto space = tile->GetMemorySpace();
-    if (!space || (*space != MemorySpace::Vec && *space != MemorySpace::Mat && *space != MemorySpace::Acc) ||
-        !memory->base_ || !memory->slot_index_ || !*memory->slot_index_ || memory->slot_count_ == 0 ||
-        memory->slot_count_ > 16) {
+    if (!IsMultiBufferSpace(space) || !memory->base_ || !memory->slot_index_ || !*memory->slot_index_ ||
+        memory->slot_count_ == 0 || memory->slot_count_ > kMaxRotatingSlots) {
       return false;
     }
     const auto capacity = allocation_capacities_.find(memory->base_.get());
@@ -793,10 +793,8 @@ class BufferKernelSupport : public IRVisitor {
         capacity->second / memory->slot_count_ != *bytes || capacity->second % memory->slot_count_ != 0) {
       return false;
     }
-    const auto valid = ValidShape(tile);
-    for (const auto& value : valid) {
-      if (!As<ConstInt>(value) || As<ConstInt>(value)->value_ <= 0) return false;
-    }
+    const auto valid = StaticSlotValidExtents(tile);
+    if (!valid || valid->first <= 0 || valid->second <= 0) return false;
     if (addressed_ && memory->slot_count_ > 1) slot_alignments_[*space] = alignment;
     // Earlier shape qualification proves whole dense/fractal boxes. Their
     // physical bytes equal this dense byte count. Keep every layout/valid field

@@ -69,6 +69,7 @@
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -514,43 +515,48 @@ bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b,
   return delta && delta->value_ % period->value_ != 0;
 }
 
-// The (valid_row, valid_col) extents a tile declares, when both are compile-time.
-//
-// Same source of truth as PlanTileAllocSpec — the author's valid_shape when
-// there is one, the physical shape otherwise — but as values rather than emitted
-// SSA, because a multi-buffer region states ONE valid extent for all its slots and
-// therefore has to compare them before declaring it. The tile_buf type string
-// cannot stand in for this comparison: it deliberately renders `v_row=?, v_col=?`,
-// so two slots differing only in valid_shape print identically.
-std::optional<std::pair<int64_t, int64_t>> StaticValidExtents(
-    const std::shared_ptr<const ir::TileType>& tile_type) {
-  const std::vector<ir::ExprPtr>* dims = nullptr;
-  if (const auto& tile_view = tile_type->tile_view_;
-      tile_view.has_value() && !tile_view->valid_shape.empty()) {
-    dims = &tile_view->valid_shape;
-  } else if (!tile_type->shape_.empty()) {
-    dims = &tile_type->shape_;
-  }
-  if (dims == nullptr || dims->empty()) return std::nullopt;
+TileTypeComponents SlotTileComponents(const ir::TileTypePtr& tile_type, const std::string& dtype,
+                                      bool addressed) {
+  auto c = ExtractTileTypeInfo(*tile_type, dtype);
 
-  std::vector<int64_t> extents;
-  for (size_t i = 0; i < dims->size() && i < 2; ++i) {
-    auto const_dim = As<ir::ConstInt>((*dims)[i]);
-    if (!const_dim) return std::nullopt;
-    extents.push_back(const_dim->value_);
+  if (!addressed) return c;
+  // Static zero has no PTO-ISA GetValidRow/GetValidCol overload. A dynamic
+  // view is initialized explicitly by its emitter, including the all-zero
+  // replay marker; a default-constructed reshape alone does not initialize it.
+  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile_type);
+  const auto& valid = view.valid_shape;
+  const bool empty = ir::tile_view_semantics::HasZeroValidExtent(valid);
+  if (!empty) {
+    if (valid.size() == 1) {
+      // Match ComputeAllocTileFields / ExtractTileTypeInfo: a 1-D valid_shape
+      // maps to rows=1, cols=shape[0]. Keep positive constant views static,
+      // including the implicit row, without a runtime metadata update.
+      if (auto v_col = As<ir::ConstInt>(valid[0])) {
+        c.v_row = 1;
+        c.v_col = v_col->value_;
+        c.v_row_dynamic = false;
+        c.v_col_dynamic = false;
+      }
+    } else if (valid.size() >= 2) {
+      auto v_row = As<ir::ConstInt>(valid[0]);
+      auto v_col = As<ir::ConstInt>(valid[1]);
+      if (v_row && v_col) {
+        c.v_row = v_row->value_;
+        c.v_col = v_col->value_;
+        c.v_row_dynamic = false;
+        c.v_col_dynamic = false;
+      }
+    }
   }
-  // Match ExtractTileTypeInfo: a 1-D tile is rows=1, cols=shape[0].
-  if (dims->size() == 1) return std::make_pair(static_cast<int64_t>(1), extents[0]);
-  return std::make_pair(extents[0], extents[1]);
+  return c;
 }
 
-// Memory spaces ptoas accepts for a `!pto.multi_tile_buf` slot. The multi-buffer
-// design ships with local vec / mat support; `acc` compiles as well (verified
-// against ptoas 0.54). A slotted allocation in any other space — gm above all —
-// is rejected here rather than left to fail in the ptoas verifier.
-bool IsMultiBufferMemorySpace(std::optional<ir::MemorySpace> space) {
-  return space.has_value() &&
-         (*space == ir::MemorySpace::Vec || *space == ir::MemorySpace::Mat || *space == ir::MemorySpace::Acc);
+// Compare what the backend can represent without rendering PTO types. The
+// payload of a dynamic valid dimension is supplied by a constructor operand.
+auto SlotLayoutKey(const TileTypeComponents& c) {
+  return std::make_tuple(c.dtype_str, c.rows, c.cols, c.blayout, c.slayout, c.fractal, c.pad, c.compact,
+                         c.v_row_dynamic, c.v_row_dynamic ? 0 : c.v_row, c.v_col_dynamic,
+                         c.v_col_dynamic ? 0 : c.v_col);
 }
 
 bool IsSameDimExpr(const ExprPtr& lhs, const ExprPtr& rhs) {
@@ -2041,17 +2047,38 @@ PTOCodegen::AllocTileOperands PTOCodegen::EmitAllocTileOperands(const TileAllocS
   return operands;
 }
 
-void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
-  fs_->multi_buffer.multi_buffer_regions.clear();
-  fs_->multi_buffer.multi_buffer_region_order.clear();
+namespace {
+/// One allocation's slots, accumulated over every tile bound to it. `blocker`
+/// is empty while the allocation can still become a region, and otherwise says
+/// what stopped it — the author has to hear that, because under this planner a
+/// slotted declaration has no fallback that keeps its slots apart.
+struct SlotRegionPlan {
+  uint64_t count = 1;
+  TileTypeComponents components;
+  /// The valid extent every slot must share, taken from the reference tile.
+  /// Held as plain values plus a flag rather than an optional: `blocker` is what
+  /// decides whether they are usable, and an optional here reads as if a null
+  /// extent were a state the emission below has to handle.
+  bool has_extents = false;
+  int64_t valid_row = 0;
+  int64_t valid_col = 0;
+  ir::VarPtr first_tile;      ///< Diagnostic anchor: the first tile seen
+  ir::VarPtr reference_tile;  ///< The first slot-selecting tile: geometry
+  std::string blocker;
+  std::optional<int64_t> base_address;
+};
 
-  INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, func->span_)
-      << "Internal error: multi-buffer planning requires a tile storage plan";
-  const auto& storage = *fs_->tile.tile_storage_plan;
-  if (emit_tile_addr_ && !storage.has_software_pipeline_slots) return;
+struct MultiBufferPlan {
+  std::vector<std::pair<const ir::Var*, SlotRegionPlan>> regions;
+  std::set<const ir::Expr*> unsigned_remainders;
+  bool addressed_subviews = false;
+};
 
+MultiBufferPlan BuildMultiBufferPlan(const FunctionPtr& func, const TileStoragePlan& storage,
+                                     const backend::Backend& backend, bool addressed) {
+  MultiBufferPlan plan;
   bool use_addressed_slots = false;
-  if (emit_tile_addr_) {
+  if (addressed) {
     // Runtime/predicated schedules use the ordinary shared-parent/subview
     // API; co-live static slots select the same safe representation below.
     // Do not encode a stronger event contract using private backend attributes.
@@ -2079,34 +2106,15 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   if (func->body_) {
     phi_collector.VisitStmt(func->body_);
     colive_collector.VisitStmt(func->body_);
-    if (emit_tile_addr_ || !colive_collector.bases.empty()) canonical_collector.VisitStmt(func->body_);
+    if (addressed || !colive_collector.bases.empty()) canonical_collector.VisitStmt(func->body_);
   }
   // PTOAS 0.64/0.65 mis-synchronize co-live prefetch slots even with static
   // trip counts (#1519). Parent subviews keep alias identity without relying
   // on the affected multi-tile startup/drain event calculation.
-  if (emit_tile_addr_ && !colive_collector.bases.empty()) use_addressed_slots = true;
-  if (emit_tile_addr_) fs_->core.unsigned_slot_remainders = std::move(canonical_collector.remainders);
+  if (addressed && !colive_collector.bases.empty()) use_addressed_slots = true;
+  if (addressed) plan.unsigned_remainders = std::move(canonical_collector.remainders);
 
-  /// One allocation's slots, accumulated over every tile bound to it. `blocker`
-  /// is empty while the allocation can still become a region, and otherwise says
-  /// what stopped it — the author has to hear that, because under this planner a
-  /// slotted declaration has no fallback that keeps its slots apart.
-  struct Candidate {
-    uint64_t count = 1;
-    std::string slot_type_str;
-    /// The valid extent every slot must share, taken from the reference tile.
-    /// Held as plain values plus a flag rather than an optional: `blocker` is what
-    /// decides whether they are usable, and an optional here reads as if a null
-    /// extent were a state the emission below has to handle.
-    bool has_extents = false;
-    int64_t valid_row = 0;
-    int64_t valid_col = 0;
-    ir::VarPtr first_tile;      ///< Diagnostic anchor: the first tile seen
-    ir::VarPtr reference_tile;  ///< The first slot-selecting tile: geometry
-    std::string blocker;
-    std::optional<int64_t> base_address;
-  };
-  std::map<const ir::Var*, Candidate> candidates;
+  std::map<const ir::Var*, SlotRegionPlan> candidates;
   std::vector<const ir::Var*> discovery_order;
 
   // Pass 1: find the slotted allocations, and take each one's geometry from the
@@ -2122,7 +2130,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     if (memref->slot_count_ <= 1) continue;
     const ir::Var* base = memref->base_.get();
     auto [it, fresh] = candidates.try_emplace(base);
-    Candidate& candidate = it->second;
+    SlotRegionPlan& candidate = it->second;
     if (fresh) {
       discovery_order.push_back(base);
       candidate.first_tile = tile_var;
@@ -2139,17 +2147,16 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     // so a slotted tile gets the same PyPTO diagnostic as a plain one instead
     // of reaching PTOAS. (The boxed-extent rule has the same gap here, but it
     // predates this check and widening it is not this change's business.)
-    CheckFlatTileExtents(*tile_type, ExtractTileTypeInfo(*tile_type, GetTypeString(tile_type->dtype_)),
+    CheckFlatTileExtents(*tile_type, ExtractTileTypeInfo(*tile_type, DataTypeToMLIR(tile_type->dtype_)),
                          &tile_var->span_);
-    candidate.slot_type_str =
-        emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type) : entry.alloc_spec.type_str;
-    const auto reference_extents = StaticValidExtents(tile_type);
+    candidate.components = SlotTileComponents(tile_type, DataTypeToMLIR(tile_type->dtype_), addressed);
+    const auto reference_extents = ir::StaticSlotValidExtents(tile_type);
     candidate.has_extents = reference_extents.has_value();
     candidate.valid_row = candidate.has_extents ? reference_extents->first : 0;
     candidate.valid_col = candidate.has_extents ? reference_extents->second : 0;
     candidate.reference_tile = tile_var;
   }
-  if (candidates.empty()) return;
+  if (candidates.empty()) return plan;
 
   // Pass 2: every tile on a slotted allocation has to select a slot of the same
   // type — ptoas requires `multi_tile_get`'s result to equal the region's slot
@@ -2161,15 +2168,13 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     auto memref = ir::GetDefinedMemRef(tile_type);
     auto it = candidates.find(memref->base_.get());
     if (it == candidates.end()) continue;
-    Candidate& candidate = it->second;
+    SlotRegionPlan& candidate = it->second;
     if (!candidate.blocker.empty()) continue;  // first reason wins
-    const std::string type_str =
-        emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type) : entry.alloc_spec.type_str;
-    // Compared separately from the type string, which renders `v_row=?, v_col=?`
-    // by design: the region declares ONE valid extent for every slot, so two slots
-    // that print alike but differ in valid_shape would silently give one of them
-    // the other's extent.
-    const auto extents = StaticValidExtents(tile_type);
+    const auto support = backend::CheckAscendIncoreDataTypeSupport(
+        backend.RequireExtension<backend::AscendTargetSpec>(), tile_type->dtype_);
+    CHECK(support.status == backend::OpSupportStatus::Supported) << support.reason;
+    const auto components = SlotTileComponents(tile_type, DataTypeToMLIR(tile_type->dtype_), addressed);
+    const auto extents = ir::StaticSlotValidExtents(tile_type);
     const bool static_extents = extents.has_value();
     const int64_t tile_valid_row = static_extents ? extents->first : 0;
     const int64_t tile_valid_col = static_extents ? extents->second : 0;
@@ -2178,12 +2183,14 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       candidate.blocker = "tile '" + tile_var->name_hint_ + "' binds it without selecting a slot";
     } else if (memref->slot_count_ != candidate.count) {
       candidate.blocker = "its tiles disagree on how many slots it has";
-    } else if (candidate.count > kMaxMultiTileBufSlots) {
-      candidate.blocker = "ptoas supports " + std::to_string(kMinMultiTileBufSlots) + " to " +
-                          std::to_string(kMaxMultiTileBufSlots) + " slots, and it declares " +
+    } else if (candidate.count > ir::kMaxRotatingSlots) {
+      candidate.blocker = "ptoas supports " + std::to_string(ir::kMinRotatingSlots) + " to " +
+                          std::to_string(ir::kMaxRotatingSlots) + " slots, and it declares " +
                           std::to_string(candidate.count);
-    } else if (type_str != candidate.slot_type_str &&
-               !(emit_tile_addr_ && candidate.reference_tile &&
+    } else if ((tile_type->memory_space_ !=
+                    As<TileType>(candidate.reference_tile->GetType())->memory_space_ ||
+                SlotLayoutKey(components) != SlotLayoutKey(candidate.components)) &&
+               !(addressed && candidate.reference_tile &&
                  ir::TileBufSignature::FromTileType(*tile_type)
                      .IsFullSlotAlias(ir::TileBufSignature::FromTileType(
                          *As<TileType>(candidate.reference_tile->GetType()))))) {
@@ -2196,21 +2203,20 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
                           "' has a runtime valid shape, and a region declares one static extent for "
                           "all its slots";
     } else if ((tile_valid_row != candidate.valid_row || tile_valid_col != candidate.valid_col) &&
-               !(emit_tile_addr_ && ir::TileBufSignature::FromTileType(*tile_type)
-                                        .IsFullSlotAlias(ir::TileBufSignature::FromTileType(
-                                            *As<TileType>(candidate.reference_tile->GetType()))))) {
+               !(addressed && ir::TileBufSignature::FromTileType(*tile_type)
+                                  .IsFullSlotAlias(ir::TileBufSignature::FromTileType(
+                                      *As<TileType>(candidate.reference_tile->GetType()))))) {
       candidate.blocker = "its slots declare different valid shapes (" + std::to_string(candidate.valid_row) +
                           "x" + std::to_string(candidate.valid_col) + " and " +
                           std::to_string(tile_valid_row) + "x" + std::to_string(tile_valid_col) +
                           "), and a region declares one valid extent for all of them";
-    } else if (!IsMultiBufferMemorySpace(tile_type->memory_space_)) {
+    } else if (!ir::IsMultiBufferSpace(tile_type->memory_space_)) {
       candidate.blocker = "ptoas multi-buffer covers the Vec, Mat and Acc memory spaces only";
     } else if (phi_collector.bases.count(memref->base_.get()) != 0) {
       candidate.blocker = "one of its slots is carried out of an if or a loop as a phi";
     } else if (colive_collector.bases.count(memref->base_.get()) != 0 &&
-               ((emit_tile_addr_
-                     ? !use_addressed_slots
-                     : colive_collector.may_read_previous_iteration.count(memref->base_.get()) != 0) ||
+               ((addressed ? !use_addressed_slots
+                           : colive_collector.may_read_previous_iteration.count(memref->base_.get()) != 0) ||
                 canonical_collector.unsupported_bases.count(memref->base_.get()) != 0)) {
       candidate.blocker =
           "two of its slots are live at once inside a loop, and ptoas mis-synchronizes one form of "
@@ -2219,10 +2225,10 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
           "slots with unconditional loads or fresh matmuls before consuming them in that iteration";
     }
 
-    if (emit_tile_addr_ && candidate.blocker.empty()) {
+    if (addressed && candidate.blocker.empty()) {
       const auto space = *tile_type->memory_space_;
-      const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, space, *backend_);
-      const auto alignment = backend_->GetMemAlignment(space);
+      const auto size = ir::utils::StaticPhysicalAllocationBytes(tile_type, space, backend);
+      const auto alignment = backend.GetMemAlignment(space);
       const auto base = FixedMultiBufferBase(memref);
       // Start with the flat Vec representation used by the software-pipeline
       // lowering. Packed carriers and matrix padding need a separate stride proof.
@@ -2241,10 +2247,10 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   }
 
   for (const ir::Var* base : discovery_order) {
-    Candidate& candidate = candidates.at(base);
+    SlotRegionPlan& candidate = candidates.at(base);
     // Ordinary addressed regions retain their per-tile representation. A verified
     // software schedule also requires slot identity for asynchronous dependencies.
-    if (emit_tile_addr_ && !candidate.blocker.empty()) {
+    if (addressed && !candidate.blocker.empty()) {
       CHECK_SPAN(!canonical_collector.verified_bases.count(base), candidate.first_tile->span_)
           << "Software pipeline slot representation is unsupported for region '" << base->name_hint_
           << "': " << candidate.blocker << ". Slot identity is required for asynchronous synchronization.";
@@ -2261,6 +2267,25 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
         << ". Under memory_planner=PTOAS the slots have no other way to stay apart — adjust the "
            "declaration, or compile with the default PyPTO memory planner.";
 
+    plan.regions.emplace_back(base, std::move(candidate));
+  }
+  plan.addressed_subviews = use_addressed_slots;
+  return plan;
+}
+}  // namespace
+
+void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
+  fs_->multi_buffer.multi_buffer_regions.clear();
+  fs_->multi_buffer.multi_buffer_region_order.clear();
+
+  INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, func->span_)
+      << "Internal error: multi-buffer planning requires a tile storage plan";
+  const auto& storage = *fs_->tile.tile_storage_plan;
+  if (emit_tile_addr_ && !storage.has_software_pipeline_slots) return;
+
+  auto plan = BuildMultiBufferPlan(func, storage, *backend_, emit_tile_addr_);
+  if (emit_tile_addr_) fs_->core.unsigned_slot_remainders = std::move(plan.unsigned_remainders);
+  for (const auto& [base, candidate] : plan.regions) {
     // The valid extent is stated once on the region: pass 2 established that every
     // slot agrees on it, and that it is static — the region is declared in the
     // function head, where a runtime extent's SSA value is not yet in scope.
@@ -2275,10 +2300,12 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     region.valid_row_ssa = GetOrEmitConstant(As<ir::ConstInt>(region_valid[0])->value_, DataType::INDEX);
     region.valid_col_ssa = GetOrEmitConstant(As<ir::ConstInt>(region_valid[1])->value_, DataType::INDEX);
     region.count = candidate.count;
-    region.slot_type_str = candidate.slot_type_str;
+    const auto slot_type = As<TileType>(candidate.reference_tile->GetType());
+    region.slot_type_str = emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(slot_type)
+                                           : GetTileBufTypeStringFromTileType(slot_type);
     region.mtb_type_str = FormatMultiTileBufTypeString(region.slot_type_str, region.count);
     region.region_ssa = NewNamedTemp(base->name_hint_ + "_mb");
-    if (use_addressed_slots) {
+    if (plan.addressed_subviews) {
       const auto type = As<TileType>(candidate.reference_tile->GetType());
       const auto c = ExtractTileTypeInfo(*type, GetTypeString(type->dtype_));
       region.slot_elements = static_cast<int64_t>(ir::GetDefinedMemRef(type)->size_) /
@@ -4146,36 +4173,7 @@ std::string PTOCodegen::GetViewTileBufTypeStringFromTileType(
   auto memory_space = tile_type->GetMemorySpace();
   INTERNAL_CHECK(memory_space.has_value()) << "Internal error: tile_type must have memory_space";
 
-  auto c = ExtractTileTypeInfo(*tile_type, GetTypeString(tile_type->dtype_));
-
-  // Static zero has no PTO-ISA GetValidRow/GetValidCol overload. A dynamic
-  // view is initialized explicitly by its emitter, including the all-zero
-  // replay marker; a default-constructed reshape alone does not initialize it.
-  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile_type);
-  const auto& valid = view.valid_shape;
-  const bool empty = ir::tile_view_semantics::HasZeroValidExtent(valid);
-  if (!empty) {
-    if (valid.size() == 1) {
-      // Match PlanTileAllocSpec / ExtractTileTypeInfo: a 1-D valid_shape
-      // maps to rows=1, cols=shape[0]. Keep positive constant views static,
-      // including the implicit row, without a runtime metadata update.
-      if (auto v_col = As<ir::ConstInt>(valid[0])) {
-        c.v_row = 1;
-        c.v_col = v_col->value_;
-        c.v_row_dynamic = false;
-        c.v_col_dynamic = false;
-      }
-    } else if (valid.size() >= 2) {
-      auto v_row = As<ir::ConstInt>(valid[0]);
-      auto v_col = As<ir::ConstInt>(valid[1]);
-      if (v_row && v_col) {
-        c.v_row = v_row->value_;
-        c.v_col = v_col->value_;
-        c.v_row_dynamic = false;
-        c.v_col_dynamic = false;
-      }
-    }
-  }
+  auto c = SlotTileComponents(tile_type, GetTypeString(tile_type->dtype_), true);
   return FormatTileBufTypeString(MemorySpaceToMLIR(*memory_space), c.dtype_str, c.rows, c.cols, c.blayout,
                                  c.slayout, c.fractal, c.pad, c.compact, c.v_row, c.v_col, c.v_row_dynamic,
                                  c.v_col_dynamic);
