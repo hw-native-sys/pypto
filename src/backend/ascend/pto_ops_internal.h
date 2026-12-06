@@ -158,6 +158,10 @@ void CheckSubviewTileCompat(const ir::TileType& source, const ir::TileType& resu
                             const std::string& op_name);
 std::string EmitIndexOperand(codegen::PTOCodegen& codegen, const ir::ExprPtr& expr, std::string_view context);
 
+void EmitPeerReserve(const ir::CallPtr& op, codegen::PTOCodegen& codegen);
+void EmitBufferPeerTransport(const ir::CallPtr& op, codegen::PTOCodegen& codegen,
+                             const std::pair<std::string, std::string>& valid = {});
+
 }  // namespace pto_ops_detail
 
 }  // namespace backend

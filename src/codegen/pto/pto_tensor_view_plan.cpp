@@ -73,7 +73,7 @@ TensorParameterView PrepareTensorParameterView(const ir::VarPtr& parameter, cons
 }  // namespace
 
 EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_ir,
-                                          const std::set<const ir::Var*>& ffts_workspaces) {
+                                          const std::set<const ir::Var*>& raw_parameters) {
   ir::var_collectors::VarDefUseCollector body_vars;
   if (func.body_) body_vars.VisitStmt(func.body_);
 
@@ -91,7 +91,7 @@ EntryParameterPlan PrepareEntryParameters(const ir::Function& func, bool buffer_
     // Outlining shares a public signature across cores. Unused parameters need
     // no view, and PTOAS cannot infer some unused layouts (e.g. MX).
     if ((!buffer_ir && parameter->name_hint_ == "__gm_pipe_buffer") ||
-        ffts_workspaces.count(parameter.get())) {
+        raw_parameters.count(parameter.get())) {
       continue;
     }
     plan.views.push_back(PrepareTensorParameterView(parameter, type));

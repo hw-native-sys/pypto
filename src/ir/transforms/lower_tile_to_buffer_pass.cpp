@@ -61,8 +61,10 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/type.h"
@@ -255,7 +257,9 @@ class StorageIndex : public IRVisitor {
   bool IsWindowDefinition(const ExprPtr& value) const {
     auto source = AsVarLike(value);
     if (auto call = As<Call>(value)) {
-      if (IsOp(call, "tile.slice")) return true;
+      if (IsOp(call, "tile.slice") || op_predicates::IsTPop(call)) {
+        return true;
+      }
       if (!IsOp(call, "tile.reshape") && !IsOp(call, "tile.reinterpret_view") &&
           !IsOp(call, "tile.set_validshape")) {
         return false;
@@ -813,6 +817,10 @@ class TileToBufferMutator : public IRMutator {
     if (As<TileType>(assign->var_->GetType())) {
       auto source = AsVarLike(assign->value_);
       if (source) {
+        if (auto borrow = peer_borrows_.find(source.get()); borrow != peer_borrows_.end()) {
+          peer_borrows_.emplace(assign->var_.get(), borrow->second);
+          return Empty(assign->span_);
+        }
         const auto recipe = window_recipes_.find(As<TileType>(source->GetType()).get());
         if (recipe != window_recipes_.end()) {
           window_recipes_[As<TileType>(assign->var_->GetType()).get()] = recipe->second;
@@ -981,6 +989,9 @@ class TileToBufferMutator : public IRMutator {
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
 
   VarPtr Handle(const ExprPtr& value) {
+    if (const auto it = peer_borrows_.find(AsVarLike(value).get()); it != peer_borrows_.end()) {
+      return it->second;
+    }
     auto tile = As<TileType>(value->GetType());
     INTERNAL_CHECK_SPAN(tile, value->span_) << "Internal error: Buffer conversion expected a Tile operand";
     if (auto slot = storage_.slots.find(tile.get()); slot != storage_.slots.end()) {
@@ -1041,6 +1052,13 @@ class TileToBufferMutator : public IRMutator {
   }
 
   StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
+    if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
+      return std::make_shared<EvalStmt>(call, call->span_);
+    }
+    if (cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPop(call) ||
+        op_predicates::IsTFree(call) || op_predicates::IsTPush(call)) {
+      return LowerPeerDefinition(call, result);
+    }
     if (!guarded_valid_) return WithValidState(call, result, LowerCall(call, result));
     const auto result_type = result ? As<TileType>(result->GetType()) : nullptr;
     if (result && IsOp(call, "tile.slice")) {
@@ -1183,6 +1201,52 @@ class TileToBufferMutator : public IRMutator {
                     const std::vector<std::pair<std::string, std::any>>& kwargs = {}) const {
     return std::make_shared<EvalStmt>(OpRegistry::GetInstance().CreateInternal(name, args, kwargs, span),
                                       span);
+  }
+
+  StmtPtr LowerPeerDefinition(const CallPtr& call, const VarPtr& result) {
+    if (IsOp(call, "system.reserve_buffer")) {
+      const auto space = MemorySpace::Vec;
+      const auto bytes = call->GetKwarg<int>("size");
+      const auto type = std::make_shared<BufferType>(std::vector<int64_t>{bytes}, DataType::UINT8, space,
+                                                     std::vector<int64_t>{bytes}, TileLayout::row_major,
+                                                     TileLayout::none_box, 1);
+      const auto reserve = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      peer_reserves_.emplace(result.get(), reserve);
+      const auto& registry = OpRegistry::GetInstance();
+      auto declaration = registry.CreateInternal("buffer.peer_reserve", {}, call->kwargs_, type, call->span_);
+      auto address = registry.CreateInternal("buffer.peer_reserve_addr", {reserve}, {}, call->span_);
+      return SeqStmts::Flatten({std::make_shared<AssignStmt>(reserve, declaration, call->span_),
+                                std::make_shared<AssignStmt>(result, address, call->span_)},
+                               call->span_);
+    }
+    if (IsOp(call, "system.import_peer_buffer") || op_predicates::IsInitializePipe(call)) {
+      if (const auto ring = cross_core_pipe::GetReceiveRing(call)) {
+        const auto reserve = peer_reserves_.find(ring->address);
+        CHECK_SPAN(reserve != peer_reserves_.end(), call->span_)
+            << "Buffer FIFO receive initializer lost its reserve";
+        receive_reserves_.emplace(ring->pipe_id, reserve->second);
+      }
+      // The address above has the same i32 identity at the authored ABI cut.
+      return result ? StmtPtr(std::make_shared<AssignStmt>(result, call, call->span_))
+                    : StmtPtr(std::make_shared<EvalStmt>(call, call->span_));
+    }
+    if (op_predicates::IsTPop(call)) {
+      const auto pipe = receive_reserves_.find(call->GetKwarg<int>("id", 0));
+      CHECK_SPAN(pipe != receive_reserves_.end(), call->span_)
+          << "Buffer FIFO pop requires a dominating local receive ring";
+      const auto& reserve = pipe->second;
+      const auto type = StorageDescriptor(As<TileType>(result->GetType()), result->span_);
+      const auto borrowed = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      peer_borrows_.emplace(result.get(), borrowed);
+      const auto pop = OpRegistry::GetInstance().CreateInternal("buffer.peer_pop", {reserve, Valid(result)},
+                                                                call->kwargs_, type, call->span_);
+      return std::make_shared<AssignStmt>(borrowed, pop, call->span_);
+    }
+    const auto payload = Handle(call->args_.front());
+    if (op_predicates::IsTFree(call)) {
+      return Operation("buffer.peer_free", {payload}, call->span_, call->kwargs_);
+    }
+    return Operation("buffer.peer_push", {payload, Valid(call->args_[0])}, call->span_, call->kwargs_);
   }
 
   StmtPtr LowerCall(const CallPtr& call, const VarPtr& result) {
@@ -1623,6 +1687,9 @@ class TileToBufferMutator : public IRMutator {
     return Empty(call->span_);
   }
 
+  std::unordered_map<const Var*, VarPtr> peer_reserves_;
+  std::unordered_map<const Var*, VarPtr> peer_borrows_;
+  std::map<int, VarPtr> receive_reserves_;
   const StorageIndex& storage_;
   bool guarded_valid_;
   std::unordered_map<const TileType*, CallPtr> window_recipes_;

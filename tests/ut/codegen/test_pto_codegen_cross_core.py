@@ -33,6 +33,7 @@ import pytest
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
 from pypto.backend.pto_backend import _build_group_mapping
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.runtime import RunConfig
 
 
@@ -45,6 +46,106 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     if next_start == -1:
         return mlir_code[start:]
     return mlir_code[start:next_start]
+
+
+@pl.program
+class C2VReceiveWrap:
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, x: pl.Tensor[[48, 16], pl.FP16]):
+        peer = pl.import_peer_buffer(name="ring", peer_func="vector")
+        pl.aic_initialize_pipe(
+            peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        right = pl.load(x, [0, 0], [16, 16])
+        for i in pl.unroll(3):
+            left = pl.load(x, [16 * i, 0], [16, 16])
+            pl.tpush_to_aiv(pl.matmul(left, right), split=0)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(self, out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]) -> pl.Tensor[[48, 16], pl.FP32]:
+        ring = pl.reserve_buffer(name="ring", size=2048, base=4096)
+        pl.aiv_initialize_pipe(
+            ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        for i in pl.unroll(3):
+            value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+            doubled = pl.add(value, value)
+            pl.tfree_to_aic(value)
+            out = pl.store(doubled, [16 * i, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(
+        self, x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
+        self.cube(x)
+        return self.vector(out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
+        return self.paired(x, out)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+@pytest.mark.parametrize("enabled", [None, False])
+def test_fifo_wrap_selects_both_device_functions(planner, enabled):
+    program = C2VReceiveWrap
+    options = {} if enabled is None else {"enable_buffer_ir": enabled}
+    with passes.PassContext([], memory_planner=planner, **options):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    expected = enabled is not False and planner != passes.MemoryPlanner.PTOAS
+    for name, op in (("cube", "buffer.peer_push"), ("vector", "buffer.peer_pop")):
+        endpoint = lowered.get_function(name)
+        assert endpoint is not None
+        assert (endpoint.ir_stage == ir.FunctionIRStage.Buffer) == expected
+        assert (op in ir.python_print(endpoint)) == expected
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_selection_checks_every_device_member_of_peer_emission_unit():
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        boundary = manager.get_pass_names().index("SelectBufferIRFunctions")
+        program = C2VReceiveWrap
+        for transform in manager.passes[:boundary]:
+            program = transform(program)
+        selector = passes.select_buffer_ir_functions()
+        original = selector(program)
+        for name in ("cube", "vector"):
+            endpoint = original.get_function(name)
+            assert endpoint is not None and endpoint.attrs["buffer_ir_selected"]
+
+        group = program.get_function("paired")
+        assert group is not None and isinstance(group.body, ir.SeqStmts)
+        span = group.span
+        extra = ir.Function("extra", [], [], ir.ReturnStmt([], span), span, ir.FunctionType.AIV)
+        call = ir.EvalStmt(ir.Call(ir.GlobalVar("extra"), [], ir.VoidType(), span), span)
+        group_body = group.body.stmts
+        assert isinstance(group_body[-1], ir.ReturnStmt)
+        updated = ir.Function(
+            group.name,
+            list(zip(group.params, group.param_directions, strict=True)),
+            group.return_types,
+            ir.SeqStmts([*group_body[:-1], call, group_body[-1]], span),
+            span,
+            ir.FunctionType.Group,
+            attrs=group.attrs,
+        )
+        functions = [updated if fn.name == group.name else fn for fn in program.functions.values()]
+        program = ir.Program([*functions, extra], program.name, program.span)
+        groups, _ = _build_group_mapping(program)
+        assert {fn.name for fn in groups[group.name]} == {"cube", "vector", "extra"}
+        selected = selector(program)
+
+    # Native PTO emits every member of the group as a single unit.
+    for name in ("cube", "vector", "extra"):
+        endpoint = selected.get_function(name)
+        assert endpoint is not None and not endpoint.attrs["buffer_ir_selected"]
 
 
 # ============================================================================

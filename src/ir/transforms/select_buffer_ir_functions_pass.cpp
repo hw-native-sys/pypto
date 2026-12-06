@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -19,9 +20,11 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
@@ -50,7 +53,10 @@
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/core_affinity.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -80,6 +86,8 @@ class BufferKernelSupport : public IRVisitor {
  public:
   explicit BufferKernelSupport(const FunctionPtr& function)
       : addressed_(GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS),
+        core_(function->func_type_),
+        lane_returns_(cross_core_pipe::TerminalPeerLaneReturns(function)),
         return_types_(function->return_types_),
         views_(function->body_),
         indexed_(function->body_),
@@ -96,6 +104,11 @@ class BufferKernelSupport : public IRVisitor {
   bool supported = true;
   bool has_load = false;
   bool has_fill = false;
+  bool has_peer = false;
+  bool has_flag = false;
+  bool has_lane_return = false;
+  bool has_pop = false;
+  bool has_push = false;
   bool has_store = false;
   bool HasSlotFamilies() const { return !slot_descriptors_.empty(); }
 
@@ -194,8 +207,14 @@ class BufferKernelSupport : public IRVisitor {
       supported = false;
       return;
     }
-    const auto physical_result = assigned_slot_types_.find(expr.get());
-    CheckType(physical_result == assigned_slot_types_.end() ? expr->GetType() : physical_result->second);
+    const auto call = As<Call>(expr);
+    const bool peer_effect = op_predicates::IsInitializePipe(call) || op_predicates::IsTPush(call) ||
+                             op_predicates::IsTFree(call) || IsOp(call, "system.set_flag") ||
+                             IsOp(call, "system.wait_flag");
+    if (!peer_effect || !As<UnknownType>(expr->GetType())) {
+      const auto physical_result = assigned_slot_types_.find(expr.get());
+      CheckType(physical_result == assigned_slot_types_.end() ? expr->GetType() : physical_result->second);
+    }
     if (const auto var = AsVarLike(expr)) {
       if (As<TupleType>(var->GetType())) supported = false;
       if (const auto tile = As<TileType>(var->GetType())) {
@@ -227,6 +246,13 @@ class BufferKernelSupport : public IRVisitor {
         !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt)) {
       supported = false;
       return;
+    }
+    const auto call = transform_utils::GetCallFromStmt(stmt);
+    if (cross_core_pipe::IsNativePeerSetup(call)) {
+      supported &= !region_ && CheckPeerSetup(stmt, call);
+      if (!supported) {
+        return;
+      }
     }
     IRVisitor::VisitStmt(stmt);
   }
@@ -362,7 +388,9 @@ class BufferKernelSupport : public IRVisitor {
     // Buffer lowering erases store-result and plain GM aliases. Its codegen ABI
     // requires the resulting parameter type to match the declared result,
     // including TensorView metadata introduced by earlier frontend passes.
-    if (region_ || ret->value_.size() != return_types_.size()) {
+    has_lane_return |= region_ != nullptr;
+    if ((region_ && ret != lane_returns_.first && ret != lane_returns_.second) ||
+        ret->value_.size() != return_types_.size()) {
       supported = false;
       return;
     }
@@ -460,7 +488,40 @@ class BufferKernelSupport : public IRVisitor {
       supported = false;
       return;
     }
-    if (IsOp(call, "tile.load")) {
+    if (cross_core_pipe::IsNativePeerSetup(call)) {
+      has_peer = true;
+    } else if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
+      has_flag = true;
+    } else if (op_predicates::IsTPush(call) || op_predicates::IsTPop(call) || op_predicates::IsTFree(call)) {
+      has_peer = true;
+      const bool push = IsOp(call, "tile.tpush_to_aiv") && core_ == FunctionType::AIC;
+      const bool pop = IsOp(call, "tile.tpop_from_aic") && core_ == FunctionType::AIV;
+      const bool free = IsOp(call, "system.tfree_to_aic") && core_ == FunctionType::AIV;
+      supported &= peer_id_ && *peer_id_ == GetIntKwarg(call->kwargs_, "id", 0);
+      supported &= (push || pop || free) && call->args_.size() == (pop ? 0u : 1u) &&
+                   GetIntKwarg(call->kwargs_, "split", free ? -1 : 0) == 0 &&
+                   std::all_of(call->kwargs_.begin(), call->kwargs_.end(), [](const auto& option) {
+                     return option.first == "split" || option.first == "id";
+                   });
+      if (supported && !free) {
+        const auto tile = As<TileType>(pop ? call->GetType() : call->args_[0]->GetType());
+        supported &= tile && tile->shape_.size() == 2 &&
+                     tile->GetMemorySpace() == (pop ? MemorySpace::Vec : MemorySpace::Acc);
+        if (supported) {
+          const auto bytes = cross_core_pipe::TryGetTileSlotSizeBytes(tile);
+          supported &= bytes && *bytes <= peer_slot_bytes_;
+          const auto valid = ValidShape(tile);
+          const bool empty_lane =
+              pop && valid.size() == 2 && std::all_of(valid.begin(), valid.end(), [](const auto& n) {
+                const auto v = As<ConstInt>(n);
+                return v && v->value_ == 0;
+              });
+          supported &= empty_lane || SameShape(valid, tile->shape_);
+        }
+      }
+      has_push |= push;
+      has_pop |= pop;
+    } else if (IsOp(call, "tile.load")) {
       has_load = true;
       CheckTransferParameter(call, 0, true);
       CheckTransferTypes(call, true);
@@ -645,6 +706,47 @@ class BufferKernelSupport : public IRVisitor {
                                   SameShape(entry->second->shape_, parent->shape_));
       }
     }
+  }
+
+  // The supported endpoint owns one ordinary C2V ring. Its setup must
+  // dominate payload uses and bind the actual reserve/import SSA result.
+  bool CheckPeerSetup(const StmtPtr& stmt, const CallPtr& call) {
+    if (IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer")) {
+      const auto assign = As<AssignStmt>(stmt);
+      const bool receive = IsOp(call, "system.reserve_buffer");
+      if (!assign || peer_address_ || !call->args_.empty() || receive != (core_ == FunctionType::AIV)) {
+        return false;
+      }
+      peer_address_ = assign->var_.get();
+      if (receive) {
+        peer_reserve_bytes_ = GetIntKwarg(call->kwargs_, "size", 0);
+      }
+      return !receive || peer_reserve_bytes_ > 0;
+    }
+    if (!As<EvalStmt>(stmt) || peer_id_ || !peer_address_ || call->args_.size() != 2 ||
+        AsVarLike(call->args_[0]).get() != peer_address_ ||
+        transform_utils::EvalConstInt(call->args_[1]) != 0 ||
+        GetIntKwarg(call->kwargs_, "dir_mask", 0) != core_affinity::kDirMaskC2V ||
+        ((core_ == FunctionType::AIC) != IsOp(call, "system.aic_initialize_pipe"))) {
+      return false;
+    }
+    // Preserve all authored initializer options on Tile until each has a Buffer encoding.
+    for (const auto& [key, value] : call->kwargs_) {
+      if (key != "dir_mask" && key != "slot_num" && key != "slot_size" && key != "local_slot_num" &&
+          key != "id") {
+        return false;
+      }
+    }
+    peer_id_ = GetIntKwarg(call->kwargs_, "id", 0);
+    peer_slot_bytes_ = GetIntKwarg(call->kwargs_, "slot_size", 0);
+    if (*peer_id_ < 0 || peer_slot_bytes_ <= 0) {
+      return false;
+    }
+    if (core_ == FunctionType::AIV) {
+      const auto ring = cross_core_pipe::GetReceiveRing(call);
+      return ring && ring->StorageBytes() <= peer_reserve_bytes_;
+    }
+    return true;
   }
 
   bool QualifySlot(const TileTypePtr& tile, const MemRefPtr& memory) {
@@ -872,6 +974,12 @@ class BufferKernelSupport : public IRVisitor {
   std::unordered_map<MemorySpace, uint64_t> slot_alignments_;
   bool addressed_;
   Region* region_ = nullptr;
+  const Var* peer_address_ = nullptr;
+  std::optional<int> peer_id_;
+  int peer_slot_bytes_ = 0;
+  int peer_reserve_bytes_ = 0;
+  FunctionType core_;
+  std::pair<ReturnStmtPtr, ReturnStmtPtr> lane_returns_;
   const std::vector<TypePtr>& return_types_;
   BufferViewAnalysis views_;
   BufferIndexedAnalysis indexed_;
@@ -899,7 +1007,13 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
   const auto* buffer_ir = backend ? backend->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
   support.supported = !device_helper && (!context || context->GetEnableBufferIR()) && buffer_ir != nullptr &&
                       buffer_ir->supports_selection;
-  for (const auto& param : function->params_) {
+  bool has_workspace = false;
+  for (size_t i = 0; i < function->params_.size(); ++i) {
+    const auto& param = function->params_[i];
+    if (cross_core_pipe::IsGMPipeWorkspaceParameter(*function, i)) {
+      has_workspace = true;
+      continue;
+    }
     // Device Tile parameters still require a separate helper ABI.
     if (!As<TensorType>(param->GetType()) && !As<ScalarType>(param->GetType())) support.supported = false;
     support.CheckType(param->GetType());
@@ -916,10 +1030,18 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
     support.supported = slots.unsupported_bases.empty() && support.HasAlignedSlotBases();
   }
   if (support.supported) support.supported = BufferValidAnalysis(function->body_).supported();
+  support.supported &= has_workspace == support.has_peer &&
+                       (!(support.has_flag || support.has_lane_return) || support.has_peer);
+  if (support.has_peer) {
+    const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
+    support.supported &= cross_core && cross_core->supports_local_pipe_depth &&
+                         (support.has_pop || support.has_push) &&
+                         GetFunctionMemoryPlanner(function) != MemoryPlanner::PtoAS;
+  }
   auto selected = std::make_shared<Function>(*function);
-  selected->attrs_.emplace_back(kAttrBufferIrSelected, support.supported &&
-                                                           (support.has_load || support.has_fill) &&
-                                                           support.has_store);
+  selected->attrs_.emplace_back(
+      kAttrBufferIrSelected, support.supported && (support.has_load || support.has_fill || support.has_pop) &&
+                                 (support.has_store || support.has_push));
   return selected;
 }
 
@@ -929,9 +1051,19 @@ class DeviceHelperCollector : public IRVisitor {
  public:
   std::unordered_set<std::string> callees;
 
+  std::unordered_set<std::string> imports;
+  bool peer = false;
+
  protected:
   void VisitVarLike_(const VarPtr&) override {}
-  void VisitExpr_(const CallPtr& call) override { Collect(call); }
+  void VisitExpr_(const CallPtr& call) override {
+    peer |= cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPush(call) ||
+            op_predicates::IsTPop(call) || op_predicates::IsTFree(call);
+    if (IsOp(call, "system.import_peer_buffer")) {
+      imports.insert(call->GetKwarg<std::string>("peer_func", ""));
+    }
+    Collect(call);
+  }
   void VisitExpr_(const SubmitPtr& submit) override {
     Collect(submit);
     for (const auto& dep : submit->deps_) VisitExpr(dep);
@@ -946,14 +1078,84 @@ class DeviceHelperCollector : public IRVisitor {
 };
 
 ProgramPtr SelectBufferFunctions(const ProgramPtr& program) {
-  DeviceHelperCollector helpers;
+  std::map<std::string, DeviceHelperCollector> inventories;
+  std::unordered_set<std::string> helpers;
   for (const auto& [global, function] : program->functions_) {
-    if (IsInCoreType(function->func_type_)) helpers.VisitStmt(function->body_);
+    if (IsInCoreType(function->func_type_) || function->func_type_ == FunctionType::Group) {
+      auto& inventory = inventories[function->name_];
+      inventory.VisitStmt(function->body_);
+      if (IsInCoreType(function->func_type_)) {
+        helpers.insert(inventory.callees.begin(), inventory.callees.end());
+      }
+    }
+  }
+  std::map<std::string, FunctionPtr> selected;
+  std::map<std::string, std::vector<std::string>> neighbors;
+  std::unordered_set<std::string> refused;
+  const auto link = [&](const auto& a, const auto& b) {
+    neighbors[a].push_back(b);
+    neighbors[b].push_back(a);
+  };
+  for (const auto& [global, function] : program->functions_) {
+    const auto& name = function->name_;
+    selected[name] = SelectBufferFunction(function, helpers.count(name) != 0);
+    const auto found = inventories.find(name);
+    if (found == inventories.end()) {
+      continue;
+    }
+    const auto& unit = found->second;
+    if (unit.peer) {
+      if (!selected[name]->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+        refused.insert(name);
+      }
+      for (const auto& peer : unit.imports) {
+        if (!inventories.count(peer) || !inventories.at(peer).peer) {
+          refused.insert(name);
+        } else {
+          link(name, peer);
+        }
+      }
+    }
+    if (function->func_type_ == FunctionType::Group &&
+        std::any_of(unit.callees.begin(), unit.callees.end(), [&](const auto& member) {
+          const auto it = inventories.find(member);
+          return it != inventories.end() && it->second.peer;
+        })) {
+      for (const auto& member : unit.callees) {
+        link(name, member);
+      }
+    }
+  }
+  // PTO emits a Group and all its device members as one module. A fallback
+  // must reach every connected member, including an endpoint shared by groups.
+  for (const auto& [name, edges] : neighbors) {
+    const auto it = selected.find(name);
+    if (it == selected.end() ||
+        (IsInCoreType(it->second->func_type_) && it->second->ir_stage_ != FunctionIRStage::Buffer &&
+         !it->second->GetAttr<bool>(kAttrBufferIrSelected, false))) {
+      refused.insert(name);
+    }
+  }
+  std::vector<std::string> pending(refused.begin(), refused.end());
+  while (!pending.empty()) {
+    const auto name = pending.back();
+    pending.pop_back();
+    for (const auto& peer : neighbors[name]) {
+      if (refused.insert(peer).second) {
+        pending.push_back(peer);
+      }
+    }
   }
   std::vector<FunctionPtr> functions;
-  functions.reserve(program->functions_.size());
-  for (const auto& [global, function] : program->functions_) {
-    functions.push_back(SelectBufferFunction(function, helpers.callees.count(function->name_) != 0));
+  for (const auto& [global, original] : program->functions_) {
+    auto function = selected.at(original->name_);
+    if (refused.count(original->name_) && function != original &&
+        function->GetAttr<bool>(kAttrBufferIrSelected, false)) {
+      auto fallback = std::make_shared<Function>(*original);
+      fallback->attrs_.emplace_back(kAttrBufferIrSelected, false);
+      function = fallback;
+    }
+    functions.push_back(function);
   }
   return std::make_shared<Program>(functions, program->name_, program->span_);
 }

@@ -120,9 +120,15 @@ assemble 目标的对齐，包括带显式 valid shape 的 slice。无法证明�
 `transpose_view`、`matmul` 和 `matmul_acc`。FP16/BF16/FP32 输入以 FP32 累加，
 INT8 输入以 INT32 累加。常量或运行时 `init_cond` 选择初始化或累加写入。
 较宽的 Acc valid 区域通过同一存储上的乘积视图写入。矩阵区域 carry 必须保持
-同一存储别名；任意矩阵 carry 复制、MX、FIFO、缩放/量化写回和其他 workspace
+同一存储别名；任意矩阵 carry 复制、MX、缩放/量化写回和其他 workspace
 操作仍不在默认范围。Torch 调试模拟分形布局及共享的已寻址矩阵存储，保留
 转置重标记和乘积视图；部分有效乘积之外仅完整未触及的 Acc box 保证保留。
+
+在 A2/A3 上使用 PyPTO 或 DSA_RP 分配内存时，只有一个普通无切分 Cube 到 Vector FIFO
+的组可以为两个设备端同时选择 Buffer IR。pop 从已初始化的本地预留区借用存储；
+free 将 FIFO 信用归还给生产者。
+传输沿用已有 GM 工作区和管道初始化。部分有效载荷（空重放通道除外）、切分传输、
+带类型转换的尾处理和 PTOAS 内存规划仍使整个组使用 Tile。
 
 均匀的 `pl.MemRef(slots=N)` 可降为一次 `buffer.alloc_multi` 分配。每次使用通过
 `buffer.slot(group, index)` 选择完整槽位，例如 `i % 3` 保留在原循环内。
