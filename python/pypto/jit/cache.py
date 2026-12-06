@@ -248,7 +248,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         ("dep_layouts", dep_layouts),
         ("runtime", runtime_implementation_name(runtime, platform)),
         ("enable_buffer_ir", enable_buffer_ir),
-        ("buffer_ir_version", 14 if enable_buffer_ir else 0),
+        ("buffer_ir_version", 16 if enable_buffer_ir else 0),
         # Tile fallback also changed: native compare gather needs its full scratch
         # backing, even when Buffer IR is disabled. Invalidate pre-contract kernels.
         ("gather_compare_scratch_version", 2),

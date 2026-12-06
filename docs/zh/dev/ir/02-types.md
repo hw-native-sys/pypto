@@ -85,6 +85,11 @@ multi_type = ir.MultiBufferType(buffer_type, slot_count=2)
 多缓冲分配中的相同槽位，槽位数必须为正数。控制流类型检查会在分支结果
 和循环携带值之间比较完整描述符，包括槽位数及嵌套 tuple 中的元素。
 
+如果所有槽位共用同一描述符、有效范围为静态值，且每个槽位都满足目标平台的对齐要求，
+均匀的 `pl.MemRef(slots=N)` 可降为一次 `buffer.alloc_multi` 分配。
+每次调用 `buffer.slot(group, index)` 选择一个完整槽位。如果 kernel 使用槽位的局部视图、
+跨循环迭代传递槽位句柄，或需要循环中的不同槽位同时存活，默认选择器会保留该 kernel 的 Tile IR。
+
 `VoidType` 表示确定没有 SSA 结果，与 `UnknownType` 不同。
 Void call 应放在 `EvalStmt` 中，不能绑定变量、用作操作数、放入 tuple，
 也不能作为值 yield 或 return。分配大小表达式（包括 `WindowBuffer.size`）
@@ -101,7 +106,7 @@ Void call 应放在 `EvalStmt` 中，不能绑定变量、用作操作数、放�
 物理形状静态、列数大于一的稠密 ND 二维 FP16/BF16/FP32/INT32 Tensor。
 算术配方分别施加更窄的 dtype 契约。规范化后的 Tensor
 返回值是这些参数的别名，原生内核仍返回 void。Buffer 参数 ABI、原生函数
-结果、分形子视图、分配时的可变视图元数据、slot、helper 和其他物理布局尚未支持，会明确报错。
+结果、分形子视图、分配时的可变视图元数据、helper 和其他物理布局尚未支持，会明确报错。
 Buffer 类型 dump 使用原生 `pypto.ir.BufferType(...)` 构造表达式，
 二进制序列化保留完整描述符。目前尚不支持通过 DSL parser 重新解析
 完整的 buffer 程序 dump。
