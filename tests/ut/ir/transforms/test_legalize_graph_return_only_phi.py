@@ -253,9 +253,9 @@ def test_moving_boundary_if_merge_hoists_slice_to_call_site():
         @pl.function(type=pl.FunctionType.Graph)
         def layer(
             self,
+            profile: pl.Tensor[[N, 16], pl.FP32],
             target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
             dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-            profile: pl.Tensor[[N, 16], pl.FP32],
             offset: pl.Scalar[pl.INDEX],
             view: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[32, 16], pl.FP32]:
@@ -271,13 +271,13 @@ def test_moving_boundary_if_merge_hoists_slice_to_call_site():
         @pl.function
         def main(
             self,
+            profile: pl.Tensor[[N, 16], pl.FP32],
             target: pl.InOut[pl.Tensor[[32, 16], pl.FP32]],
             dest: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
-            profile: pl.Tensor[[N, 16], pl.FP32],
             offset: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[32, 16], pl.FP32]:
             view = pl.tensor.slice(target, [16, 16], [offset, 0])
-            return self.layer(target, dest, profile, offset, view)
+            return self.layer(profile, target, dest, offset, view)
 
     ir.assert_structural_equal(_legalize(MovingBoundary), Expected)
 

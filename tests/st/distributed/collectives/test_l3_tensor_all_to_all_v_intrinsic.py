@@ -346,7 +346,7 @@ class TestL3TensorAllToAllVIntrinsic:
         recv_outputs = torch.zeros_like(send_counts)
         samples = torch.zeros((nr, iterations * total, 2), dtype=torch.float32)
         current_counts = torch.zeros((nr, nr, 1), dtype=torch.int32)
-        args = (inputs, send_counts, outputs, recv_outputs, samples, current_counts)
+        args = (inputs, send_counts, current_counts, outputs, recv_outputs, samples)
         program = _build_all_to_all_v_reuse_program(nr, mr, size, iterations)
         compiled = program.compile(
             *args,
