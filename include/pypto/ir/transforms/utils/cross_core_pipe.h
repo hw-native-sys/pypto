@@ -35,6 +35,7 @@ namespace cross_core_pipe {
 
 /// The consumer address and physical local slot layout from a pipe initializer.
 struct ReceiveRing {
+  // Non-owning SSA identity of the address operand. A literal has no identity even with known geometry.
   const Var* address = nullptr;
   int pipe_id = 0;
   int local_slots = 1;

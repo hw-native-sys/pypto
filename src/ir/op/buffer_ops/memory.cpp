@@ -127,6 +127,16 @@ bool IsPeerReserveDescriptor(const BufferTypePtr& type) {
          type->fractal_ == 1 && type->pad_ == PadValue::null && type->compact_ == CompactMode::null;
 }
 
+void CheckPeerExtents(const BufferTypePtr& type, const MakeTuplePtr& valid, const std::string& name) {
+  for (size_t axis = 0; axis < type->shape_.size(); ++axis) {
+    const auto& extent = valid->elements_[axis];
+    CheckValidExtent(extent, type->shape_[axis], axis, name);
+    const auto constant = As<ConstInt>(extent);
+    CHECK(type->valid_shape_[axis] < 0 || (constant && constant->value_ == type->valid_shape_[axis]))
+        << name << " valid operands must agree with the payload descriptor";
+  }
+}
+
 void ValidatePeerTile(const ExprPtr& arg) {
   CHECK(AsVarLike(arg)) << "Peer Buffer transfer requires an SSA handle";
   const auto type = As<BufferType>(arg->GetType());
@@ -362,13 +372,7 @@ REGISTER_OP("buffer.peer_pop")
       const auto bytes = backend::PhysicalBufferBytes(type);
       CHECK(bytes && *bytes <= static_cast<uint64_t>(reserve->shape_[0]))
           << "buffer.peer_pop payload must fit its backing reserve";
-      for (size_t axis = 0; axis < type->shape_.size(); ++axis) {
-        const auto& extent = valid->elements_[axis];
-        CheckValidExtent(extent, type->shape_[axis], axis, "buffer.peer_pop");
-        const auto constant = As<ConstInt>(extent);
-        CHECK(type->valid_shape_[axis] < 0 || (constant && constant->value_ == type->valid_shape_[axis]))
-            << "buffer.peer_pop valid operands must agree with the result descriptor";
-      }
+      CheckPeerExtents(type, valid, "buffer.peer_pop");
     });
 
 REGISTER_OP("buffer.peer_push")
@@ -394,13 +398,7 @@ REGISTER_OP("buffer.peer_push")
       const auto type = As<BufferType>(args[0]->GetType());
       const auto valid = As<MakeTuple>(args[1]);
       CHECK(valid && valid->elements_.size() == 2) << "buffer.peer_push needs native valid extents";
-      for (size_t axis = 0; axis < type->shape_.size(); ++axis) {
-        const auto& extent = valid->elements_[axis];
-        CheckValidExtent(extent, type->shape_[axis], axis, "buffer.peer_push");
-        const auto constant = As<ConstInt>(extent);
-        CHECK(type->valid_shape_[axis] < 0 || (constant && constant->value_ == type->valid_shape_[axis]))
-            << "buffer.peer_push valid operands must agree with its payload descriptor";
-      }
+      CheckPeerExtents(type, valid, "buffer.peer_push");
       return std::make_shared<VoidType>();
     });
 

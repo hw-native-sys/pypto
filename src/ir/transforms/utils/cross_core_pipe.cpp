@@ -650,7 +650,10 @@ std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
   if (!vector && !IsOp(initializer, "system.aic_initialize_pipe")) return std::nullopt;
   const int mask = initializer->GetKwarg<int>("dir_mask", 0);
   const int direction = vector ? core_affinity::kDirMaskC2V : core_affinity::kDirMaskV2C;
-  if ((mask & direction) == 0 || initializer->args_.size() != 2) return std::nullopt;
+  const int supported = core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C;
+  if ((mask & ~supported) != 0 || (mask & direction) == 0 || initializer->args_.size() != 2) {
+    return std::nullopt;
+  }
   const int slots = initializer->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
   const int depth = initializer->GetKwarg<int>("local_slot_num", slots);
   const int bytes = initializer->GetKwarg<int>("slot_size", 0);

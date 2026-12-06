@@ -78,23 +78,36 @@ def test_explicit_allocation_defines_a_buffer():
 
 
 def _receive_setup(
-    reserve, *, pipe=1, slots=2, local_slots: int | None = 2, slot_size=2048, cube=False
+    reserve,
+    *,
+    pipe=1,
+    slots=2,
+    local_slots: int | None = 2,
+    slot_size=2048,
+    cube=False,
+    mask=None,
+    copy_address=False,
 ) -> list[ir.Stmt]:
     address = _var(f"address_{pipe}", ir.ScalarType(DataType.INT32))
     addr = _call("buffer.peer_reserve_addr", [reserve], address.type)
     zero = ir.ConstInt(0, DataType.INT32, SPAN)
+    assignments: list[ir.Stmt] = [ir.AssignStmt(address, addr, SPAN)]
+    if copy_address:
+        alias = _var("alias", address.type)
+        assignments.append(ir.AssignStmt(alias, address, SPAN))
+        address = alias
     init = _call(
         "system.aic_initialize_pipe" if cube else "system.aiv_initialize_pipe",
         [zero, address] if cube else [address, zero],
         kwargs={
-            "dir_mask": 2 if cube else 1,
+            "dir_mask": (2 if cube else 1) if mask is None else mask,
             "slot_size": slot_size,
             "slot_num": slots,
             **({"local_slot_num": local_slots} if local_slots is not None else {}),
             "id": pipe,
         },
     )
-    return [ir.AssignStmt(address, addr, SPAN), ir.EvalStmt(init, SPAN)]
+    return [*assignments, ir.EvalStmt(init, SPAN)]
 
 
 @pytest.mark.parametrize(
@@ -264,6 +277,68 @@ def test_peer_fifo_concurrent_pipe_storage(first_base, base, disjoint):
         assert _verify(_program(stmts)) == []
     else:
         _assert_error(_program(stmts), "overlaps another pipe")
+
+
+@pytest.mark.parametrize("mask,valid", [(1, True), (3, True), (5, False), (2, False)])
+def test_peer_fifo_receive_mask_and_address_copy(mask, valid):
+    reserve, declaration = _peer_reserve()
+    payload = _var("payload")
+    stmts = [
+        declaration,
+        *_receive_setup(reserve, mask=mask, copy_address=True),
+        _peer_pop(payload, reserve),
+        _peer_free(payload),
+    ]
+    program = _program(ir.SeqStmts(stmts, SPAN), func_type=ir.FunctionType.AIV)
+    if valid:
+        assert _verify(program) == []
+    else:
+        _assert_error(program, "dominating receive initializer")
+
+
+@pytest.mark.parametrize("cube,mask", [(False, 1), (False, 3), (True, 2), (True, 3)])
+@pytest.mark.parametrize("both_operands", [False, True])
+def test_peer_fifo_local_reserve_cannot_occupy_peer_operand(cube, mask, both_operands):
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat if cube else ir.MemorySpace.Vec)
+    address = _var("address", ir.ScalarType(DataType.INT32))
+    bind = ir.AssignStmt(address, _call("buffer.peer_reserve_addr", [reserve], address.type), SPAN)
+    receive = address if both_operands else ir.ConstInt(0, DataType.INT32, SPAN)
+    init = _call(
+        "system.aic_initialize_pipe" if cube else "system.aiv_initialize_pipe",
+        [address, receive] if cube else [receive, address],
+        kwargs={"dir_mask": mask, "slot_size": 2048, "slot_num": 2},
+    )
+    body = ir.SeqStmts([declaration, bind, ir.EvalStmt(init, SPAN)], SPAN)
+    program = _program(body, func_type=ir.FunctionType.AIC if cube else ir.FunctionType.AIV)
+    _assert_error(program, "local reserve address cannot be used in the peer operand")
+
+
+@pytest.mark.parametrize("cube,func_type", [(True, ir.FunctionType.AIV), (False, ir.FunctionType.AIC)])
+def test_peer_fifo_initializer_core_side(cube, func_type):
+    reserve, declaration = _peer_reserve(space=ir.MemorySpace.Mat if cube else ir.MemorySpace.Vec)
+    body = ir.SeqStmts([declaration, *_receive_setup(reserve, cube=cube)], SPAN)
+    _assert_error(_program(body, func_type=func_type), "enclosing core side")
+
+
+@pytest.mark.parametrize("same_slot", [False, True])
+def test_peer_fifo_copy_between_live_borrows(same_slot):
+    reserve, declaration = _peer_reserve()
+    first, second, view = _var("first"), _var("second"), _var("view")
+    stmts = [
+        declaration,
+        *_receive_setup(reserve),
+        _peer_pop(first, reserve),
+        _peer_pop(second, reserve),
+        ir.AssignStmt(view, _call("buffer.reshape", [first], view.type), SPAN),
+        ir.EvalStmt(_call("buffer.copy", [view, first if same_slot else second]), SPAN),
+        _peer_free(first),
+        _peer_free(second),
+    ]
+    program = _program(ir.SeqStmts(stmts, SPAN))
+    if same_slot:
+        _assert_error(program, "rejects partially overlapping")
+    else:
+        assert _verify(program) == []
 
 
 def test_peer_fifo_cube_receive_uses_second_operand_and_implicit_local_depth():

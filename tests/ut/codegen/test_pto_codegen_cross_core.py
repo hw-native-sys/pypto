@@ -56,9 +56,12 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     "depth,messages,planner,base,event,expected",
     [
         (1, 3, None, 4096, None, [True, True]),
+        # At depth two the drain before receive three also completes the prior reader of slot one.
         (2, 4, None, 4096, None, [False, True, False]),
         (2, 3, None, 4096, "pl.tile.get_block_idx() % 8", [False, True]),
+        # Static flags transfer scheduling to the author.
         (2, 3, None, 4096, "3", [False, False]),
+        # One auto-placed reserve retains its declared depth even without a fixed base.
         (3, 3, passes.MemoryPlanner.PTOAS, None, None, [False, False]),
         (3, 3, passes.MemoryPlanner.PTOAS, 4096, None, [False, False]),
         (2, 4, passes.MemoryPlanner.PTOAS, None, None, [False, True, False]),

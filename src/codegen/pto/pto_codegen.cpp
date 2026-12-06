@@ -1327,7 +1327,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
-  if (IsAIVFunction() && GetBackendHandler()->SupportsLocalPipeDepth()) {
+  const auto* cross_core = backend_->GetExtension<backend::AscendCrossCoreSpec>();
+  if (IsAIVFunction() && cross_core && cross_core->supports_local_pipe_depth) {
     fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func->body_, emit_tile_addr_);
   }
 

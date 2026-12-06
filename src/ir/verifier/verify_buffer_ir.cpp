@@ -58,8 +58,8 @@ namespace {
 // walk; no storage handle triggers a rescan of the function.
 class BufferIRVisitor : public IRVisitor {
  public:
-  BufferIRVisitor(std::vector<Diagnostic>& diagnostics, std::string function_name)
-      : diagnostics_(diagnostics), function_name_(std::move(function_name)) {}
+  BufferIRVisitor(std::vector<Diagnostic>& diagnostics, const Function& function)
+      : diagnostics_(diagnostics), function_(function) {}
 
   [[nodiscard]] bool HasMalformedStructure() const { return malformed_structure_; }
 
@@ -208,7 +208,14 @@ class BufferIRVisitor : public IRVisitor {
         RegisterWindow(op->var_, window->second.root, window->second.offset, &window->second);
       }
     }
-    if (As<ScalarType>(op->var_->GetType())) constants_[op->var_.get()] = ConstantAddress(op->value_);
+    if (As<ScalarType>(op->var_->GetType())) {
+      constants_[op->var_.get()] = ConstantAddress(op->value_);
+      const auto source = reserve_addresses_.find(AsVarLike(op->value_).get());
+      if (source != reserve_addresses_.end() &&
+          structural_equal(op->var_->GetType(), op->value_->GetType())) {
+        reserve_addresses_[op->var_.get()] = source->second;
+      }
+    }
   }
 
   void VisitStmt_(const EvalStmtPtr& op) override {
@@ -467,6 +474,12 @@ class BufferIRVisitor : public IRVisitor {
   }
 
   void BindReceiveRing(const CallPtr& call) {
+    const bool vector = IsOp(call, "system.aiv_initialize_pipe");
+    if ((vector && function_.func_type_ == FunctionType::AIC) ||
+        (!vector && function_.func_type_ == FunctionType::AIV)) {
+      Error("Peer FIFO initializer does not match the enclosing core side", call->span_);
+      return;
+    }
     if (receive_rings_.count(call->GetKwarg<int>("id", 0))) {
       Error("Peer FIFO pipe already has a dominating receive initializer", call->span_);
       return;
@@ -481,10 +494,16 @@ class BufferIRVisitor : public IRVisitor {
       }
       return;
     }
+    // A valid receive ring always has two operands. The opposite endpoint
+    // may supply an imported address, but never a local reserve.
+    if (reserve_addresses_.count(AsVarLike(call->args_[vector ? 1 : 0]).get())) {
+      Error("Peer FIFO local reserve address cannot be used in the peer operand", call->span_);
+      return;
+    }
     const auto addr = reserve_addresses_.find(ring->address);
     if (addr == reserve_addresses_.end() || !reserves_.count(addr->second)) return;
     const auto type = As<BufferType>(addr->second->GetType());
-    const auto space = IsOp(call, "system.aiv_initialize_pipe") ? MemorySpace::Vec : MemorySpace::Mat;
+    const auto space = vector ? MemorySpace::Vec : MemorySpace::Mat;
     if (type->memory_space_ != space || ring->StorageBytes() > type->shape_[0]) {
       Error("Peer FIFO initializer needs enough local reserve storage in its consumer memory space",
             call->span_);
@@ -646,6 +665,12 @@ class BufferIRVisitor : public IRVisitor {
     const std::string name = call->op_->name_;
     if (src == windows_.end() || dst == windows_.end()) {
       Error(name + " requires proven allocation provenance for distinct operands", call->span_);
+      return;
+    }
+    // Capacity and FIFO release order keep distinct live pops on one reserve in different slots.
+    if (src->second.root == dst->second.root && src->second.borrow && dst->second.borrow &&
+        src->second.borrow != dst->second.borrow && !released_.count(src->second.borrow) &&
+        !released_.count(dst->second.borrow)) {
       return;
     }
     __int128 source_start = src->second.offset;
@@ -811,11 +836,11 @@ class BufferIRVisitor : public IRVisitor {
 
   void Error(const std::string& message, const Span& span) {
     diagnostics_.emplace_back(DiagnosticSeverity::Error, "BufferIR", /*error_code=*/1,
-                              message + " in function '" + function_name_ + "'", span);
+                              message + " in function '" + function_.name_ + "'", span);
   }
 
   std::vector<Diagnostic>& diagnostics_;
-  std::string function_name_;
+  const Function& function_;
   std::unordered_map<const Type*, uint8_t> type_flags_;
   std::unordered_set<const Type*> checked_metadata_types_;
   std::unordered_set<const MemRef*> checked_gm_memrefs_;
@@ -856,7 +881,7 @@ class BufferIRPropertyVerifierImpl : public PropertyVerifier {
           (!IsBufferIRSelected(function) && function->ir_stage_ != FunctionIRStage::Buffer)) {
         continue;
       }
-      BufferIRVisitor visitor(diagnostics, function->name_);
+      BufferIRVisitor visitor(diagnostics, *function);
       visitor.VisitFunction(function);
       // Other verifiers assume intact structural nodes. The diagnostics above
       // already reject missing callees or assignment fields; do not send those
