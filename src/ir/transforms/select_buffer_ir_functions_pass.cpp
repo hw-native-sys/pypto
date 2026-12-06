@@ -238,9 +238,8 @@ class BufferKernelSupport : public IRVisitor {
           if (memory->slot_count_ > 1 || memory->slot_index_) {
             const auto index = memory->slot_index_.value_or(nullptr);
             supported &= index && !view.window;
-            if (supported && !loop_slots_.empty()) {
-              auto [entry, inserted] = loop_slots_.front().emplace(memory->base_.get(), index);
-              supported &= inserted || structural_equal(entry->second, index);
+            if (supported) {
+              supported = loop_slots_.Allows(memory->base_.get(), index);
             }
           } else {
             supported &= offset ? offset->value_ >= 0 && offset->value_ % 32 == 0
@@ -481,9 +480,9 @@ class BufferKernelSupport : public IRVisitor {
       const auto step = transform_utils::EvalConstInt(for_stmt->step_);
       supported &= step && *step > 0;
     }
-    loop_slots_.emplace_back();
+    loop_slots_.EnterLoop();
     CheckLoop(loop);
-    loop_slots_.pop_back();
+    loop_slots_.ExitLoop();
   }
 
   void VisitExpr_(const SubmitPtr&) override { supported = false; }
@@ -778,8 +777,8 @@ class BufferKernelSupport : public IRVisitor {
 
   bool QualifySlot(const TileTypePtr& tile, const MemRefPtr& memory) {
     const auto space = tile->GetMemorySpace();
-    if (!IsMultiBufferSpace(space) || !memory->base_ || !memory->slot_index_ || !*memory->slot_index_ ||
-        memory->slot_count_ == 0 || memory->slot_count_ > kMaxRotatingSlots) {
+    if (!space || !IsMultiBufferSpace(space) || !memory->base_ || !memory->slot_index_ ||
+        !*memory->slot_index_ || memory->slot_count_ == 0 || memory->slot_count_ > kMaxRotatingSlots) {
       return false;
     }
     const auto capacity = allocation_capacities_.find(memory->base_.get());
@@ -993,7 +992,7 @@ class BufferKernelSupport : public IRVisitor {
 
   std::unordered_map<const Var*, uint64_t> allocation_capacities_;
   std::unordered_map<const Var*, TypePtr> slot_descriptors_;
-  std::vector<std::unordered_map<const Var*, ExprPtr>> loop_slots_;
+  BufferLoopSlotUses loop_slots_;
   // Greatest common divisor of allocation sizes (bytes) per memory space.
   std::unordered_map<MemorySpace, uint64_t> allocation_granularity_;
   std::unordered_map<MemorySpace, uint64_t> slot_alignments_;

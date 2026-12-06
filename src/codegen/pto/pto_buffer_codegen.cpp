@@ -383,11 +383,15 @@ class BufferEmissionPreflight : public ir::IRVisitor {
              "rewrite the loop with a positive constant step before emission";
     }
     const bool loop_scope = As<ir::ForStmt>(stmt) || As<ir::WhileStmt>(stmt);
-    if (loop_scope) loop_slots_.emplace_back();
+    if (loop_scope) {
+      loop_slots_.EnterLoop();
+    }
     if (region) ++depth_;
     IRVisitor::VisitStmt(stmt);
     if (region) --depth_;
-    if (loop_scope) loop_slots_.pop_back();
+    if (loop_scope) {
+      loop_slots_.ExitLoop();
+    }
   }
 
  protected:
@@ -473,14 +477,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
                  call->span_)
           << "Direct Buffer multi-buffer requires a proved native-aligned allocation base";
     }
-    if (ir::IsOp(call, "buffer.slot") && !loop_slots_.empty()) {
+    if (ir::IsOp(call, "buffer.slot")) {
       const auto group = ir::AsVarLike(call->args_[0]);
-      auto [entry, inserted] = loop_slots_.front().emplace(group.get(), call->args_[1]);
-      // Record in the outermost active loop: selections nested under it can
-      // still be co-live with selections in its enclosing or sibling bodies.
-      // This deliberately conservative single lookup avoids rescanning ancestors.
-      // PTOAS #1519: native multi-buffer synchronization cannot handle overlapping loop slots.
-      CHECK_SPAN(inserted || ir::structural_equal(entry->second, call->args_[1]), call->span_)
+      CHECK_SPAN(loop_slots_.Allows(group.get(), call->args_[1]), call->span_)
           << "Direct Buffer multi-buffer cannot represent distinct co-live loop slots";
     }
     if (ir::IsOp(call, "buffer.load") || ir::IsOp(call, "buffer.store")) {
@@ -525,7 +524,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
 
   bool returned_ = false;
   size_t depth_ = 0;
-  std::vector<std::unordered_map<const ir::Var*, ir::ExprPtr>> loop_slots_;
+  ir::BufferLoopSlotUses loop_slots_;
   ir::FunctionPtr function_;
   std::pair<ir::ReturnStmtPtr, ir::ReturnStmtPtr> lane_returns_;
   bool conversion_supported_;

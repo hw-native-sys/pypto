@@ -93,6 +93,36 @@ def test_rotating_tile_pipeline_preserves_one_allocation_and_lexical_selection()
     assert "count=3" in native
 
 
+@pytest.mark.parametrize("step,valid", [((1 << 63) - 2, True), ((1 << 63) - 1, False)])
+def test_direct_slot_requires_representable_final_increment(step, valid):
+    # Both loops start in slot one. Only the second overflows when it advances.
+    element = ir.BufferType([1, 32], DataType.FP32, ir.MemorySpace.Vec)
+    family = ir.MultiBufferType(element, 2)
+    group = ir.Var("ring", family, SPAN)
+    index = ir.Var("i", ir.ScalarType(DataType.INDEX), SPAN)
+    slot = ir.Var("slot", element, SPAN)
+    allocate = internal("buffer.alloc_multi", [ir.MakeTuple([], SPAN), integer(0)], family)
+    select = ir.AssignStmt(slot, internal("buffer.slot", [group, index], element), SPAN)
+    loop = ir.ForStmt(
+        index, integer(1), integer(2), integer(step), [], ir.ControlFlowBody([select], [], SPAN), [], SPAN
+    )
+    kernel = ir.Function(
+        "kernel",
+        [],
+        [],
+        ir.SeqStmts([ir.AssignStmt(group, allocate, SPAN), loop], SPAN),
+        SPAN,
+        type=ir.FunctionType.InCore,
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    program = ir.Program([kernel], "DirectSlot", SPAN)
+    if valid:
+        assert "pto.multi_tile_get" in codegen.PTOCodegen().generate(program, emit_tile_addr=True)
+    else:
+        with pytest.raises(ValueError, match="bounded constant or a canonical"):
+            codegen.PTOCodegen().generate(program, emit_tile_addr=True)
+
+
 @pytest.mark.parametrize("slots", [1, 2, 17, 1000000])
 def test_multibuffer_operation_preserves_numerical_count_without_enumeration(slots):
     element = ir.BufferType([1, 32], DataType.FP32, ir.MemorySpace.Vec)
