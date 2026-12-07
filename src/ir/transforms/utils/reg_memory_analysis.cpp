@@ -479,7 +479,7 @@ class InitializationChecker : public IRVisitor {
     const Var* root = nullptr;
     std::optional<int64_t> origin;
     int64_t prefix = 0;
-    bool caller_managed = true;
+    bool caller_managed = false;
     TileTypePtr tile;
     std::vector<YieldRegion> fields;
   };
@@ -593,8 +593,22 @@ class InitializationChecker : public IRVisitor {
       return index < tuple.fields.size() ? std::move(tuple.fields[index]) : YieldRegion{};
     }
     auto call = As<Call>(def->second);
+    if (auto bound = roots_.bound_calls.find(call.get()); bound != roots_.bound_calls.end()) {
+      auto returned = VFReturnedArguments(ResolveVFCall(call, program_), call);
+      YieldRegion region;
+      for (const auto& argument : returned) {
+        region.fields.push_back(ReadVFIncoming(bound->second, argument, budget));
+      }
+      if (As<TupleType>(value->GetType())) return region;
+      return region.fields.size() == 1 ? std::move(region.fields.front()) : YieldRegion{};
+    }
     auto tile = As<TileType>(value->GetType());
-    if (!call || !tile || HasDynamicExtents(tile)) return {};
+    if (!call || !tile) return {};
+    if (IsOp(call, "reg.store")) {
+      auto incoming = ReadIncoming(call->args_[0], budget);
+      AddIncomingStore(call, incoming);
+      return incoming;
+    }
     if (IsOp(call, "tile.create") || IsOp(call, "tile.alloc")) {
       return {nullptr, TileByteOrigin(tile, /*logical=*/true), 0, false, tile, {}};
     }
@@ -602,12 +616,67 @@ class InitializationChecker : public IRVisitor {
       return {nullptr,
               TileByteOrigin(tile, /*logical=*/true),
               std::min(InitializedTilePrefix(tile), DenseTileBytes(tile)),
-              false,
+              HasDynamicExtents(tile),
               tile,
               {}};
     }
     // Writes and views defined inside the loop may depend on previous iterations.
     return {};
+  }
+
+  void AddIncomingStore(const CallPtr& call, YieldRegion& incoming) const {
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    auto effect = GetRegMemoryEffect(call);
+    if (!effect.begin || !effect.end) {
+      incoming.caller_managed = true;
+      return;
+    }
+    const auto origin = TileByteOrigin(tile, /*logical=*/true);
+    const auto bytes = static_cast<int64_t>(tile->dtype_.GetByte());
+    if (!origin || bytes <= 0 || *effect.end > std::numeric_limits<int64_t>::max() / bytes ||
+        GetKwargOr<int>(call->kwargs_, "block_stride", 1) != 1) {
+      return;
+    }
+    const auto begin = *effect.begin * bytes;
+    if (begin < *origin || begin - *origin > incoming.prefix) return;
+    auto active = As<RegType>(call->args_[2]->GetType())->GetShape();
+    if (effect.mask) {
+      auto mask = roots_.definitions.find(AsVarLike(effect.mask).get());
+      if (mask != roots_.definitions.end()) {
+        auto generator = As<Call>(mask->second);
+        if (IsOp(generator, "reg.active_mask")) {
+          if (auto count = As<ConstInt>(generator->args_[0])) active = count->value_;
+        }
+      }
+    }
+    const auto end = (*effect.begin + std::min(active, *effect.end - *effect.begin)) * bytes;
+    incoming.prefix = std::min(DenseTileBytes(tile), std::max(incoming.prefix, end - *origin));
+    incoming.origin = origin;
+    incoming.tile = tile;
+  }
+
+  [[nodiscard]] YieldRegion ReadVFIncoming(const RegisterRoots::BoundVF& vf, const ExprPtr& argument,
+                                           size_t& budget) const {
+    auto incoming = ReadIncoming(argument, budget);
+    // VF returns alias captured arguments. Add direct writes guaranteed to
+    // execute before return, without using a helper's provisional result type.
+    auto seq = As<SeqStmts>(vf.region->body_);
+    const auto& body = seq ? seq->stmts_ : std::vector<StmtPtr>{vf.region->body_};
+    for (const auto& stmt : body) {
+      if (budget == 0) break;
+      --budget;
+      CallPtr store;
+      if (auto assigned = As<AssignStmt>(stmt)) store = As<Call>(assigned->value_);
+      if (auto eval = As<EvalStmt>(stmt)) store = As<Call>(eval->expr_);
+      if (!IsOp(store, "reg.store")) continue;
+      for (const auto& [parameter, original] : vf.borrowed) {
+        if (original == argument && roots_.StorageSource(store->args_[0]) == parameter.get()) {
+          AddIncomingStore(store, incoming);
+          break;
+        }
+      }
+    }
+    return incoming;
   }
 
   void CopyInitialization(const ExprPtr& source, const VarPtr& result) {

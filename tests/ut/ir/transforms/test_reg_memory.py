@@ -539,6 +539,31 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("active", [32, 64])
+def test_loop_carry_does_not_inherit_seed_beyond_backedge_store(active):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        initial = pl.tile.full([64], pl.FP32, 0.0)
+        scratch = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        for i, (carry,) in pl.range(2, init_values=(initial,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                mask = pl.reg.active_mask({active}, lanes=64)
+                updated = pl.reg.store(scratch, value=value, mask=mask)
+            result = pl.yield_(updated)
+""")
+    if active == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("stop", ["1", "count", "2"])
 @pytest.mark.parametrize("offset", [0, 64])
 @pytest.mark.parametrize("selected_seed", [False, True])
