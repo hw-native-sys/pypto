@@ -260,8 +260,16 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize(("slot", "other"), [("1", "0"), ("slot % 2", "(slot + 1) % 2"), ("s0", "s1")])
-def test_mx_scale_move_uses_payload_slot(tmp_path, slot, other):
+@pytest.mark.parametrize(
+    ("slot", "other", "dtype"),
+    [
+        ("1", "0", "INDEX"),
+        ("slot % 2", "(slot + 1) % 2", "INDEX"),
+        ("s0", "s1", "INDEX"),
+        ("s0", "s1", "INT64"),
+    ],
+)
+def test_mx_scale_move_uses_payload_slot(tmp_path, slot, other, dtype):
     selectors = "s0 = slot % 2\n        s1 = (slot + 1) % 2" if slot == "s0" else ""
     program = pl.parse_program(f"""
 @pl.program
@@ -274,7 +282,7 @@ class Program:
         sa: pl.Tensor[[64, 8], pl.FP8E8M0, pl.MX_A_ZZ],
         sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
         out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-        slot: pl.Scalar[pl.INDEX],
+        slot: pl.Scalar[pl.{dtype}],
     ):
         {selectors}
         am = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)

@@ -1295,7 +1295,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
      protected:
       void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
         if (auto type = As<ScalarType>(stmt->var_->GetType());
-            type && type->dtype_ == DataType::INDEX && !transform_utils::ExprContainsCallLike(stmt->value_)) {
+            type && (type->dtype_.IsInt() || type->dtype_ == DataType::INDEX) &&
+            !transform_utils::ExprContainsCallLike(stmt->value_)) {
           index_defs.emplace(stmt->var_.get(), stmt->value_);
         }
         auto call = As<ir::Call>(stmt->value_);
