@@ -692,6 +692,69 @@ class Program:
 
 
 class TestMxMatmulCodegen:
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32])
+    @pytest.mark.parametrize("cast_first", [True, False])
+    def test_mixed_rhs_if_yields_owned_right_operand(self, n, cast_first, tmp_path):
+        # Input to memory inference after tensor lowering: the Mat panel can
+        # come directly from GM, while narrowing FP16 runs on the vector lane.
+        cast_arm = f"""
+            narrow = pl.load(b_float, [0, 0], [64, {n}], target_memory=pl.Mem.Vec)
+            boxed = pl.tile.fillpad_expand(narrow, [64, 32])
+            active = pl.tile.set_validshape(boxed, 64, {n})
+            vec = pl.cast(active, pl.FP8E4M3FN)
+            rhs = pl.yield_(vec)"""
+        load_arm = f"""
+            mat = pl.load(b_fp8, [0, 0], [64, 32], [64, {n}], target_memory=pl.Mem.Mat)
+            rhs = pl.yield_(mat)"""
+        first, second = (cast_arm, load_arm) if cast_first else (load_arm, cast_arm)
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+               sa: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+               b_float: pl.Tensor[[64, {n}], pl.FP16], b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
+               sb: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN], flag: pl.Scalar[pl.INT64],
+               out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]]) -> pl.Tensor[[16, {n}], pl.FP32]:
+        if flag == 0:{first}
+        else:{second}
+        lhs = pl.load(a, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+        lhs_scale = pl.load(sa, [0, 0], [16, 2], target_memory=pl.Mem.Mat)
+        rhs_scale = pl.load(sb, [0, 0], [2, 32], [2, {n}], target_memory=pl.Mem.Mat)
+        acc = pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
+        return pl.store(acc, [0, 0], out)
+""")
+        set_backend_type(BackendType.Ascend950)
+        inferred = passes.infer_tile_memory_space()(program)
+        func = next(iter(inferred.functions.values()))
+        assert isinstance(func.body, ir.SeqStmts)
+        branch = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.IfStmt))
+        for arm in (branch.then_body, branch.else_body):
+            tile = arm.yield_values[0].type
+            assert isinstance(tile, ir.TileType) and tile.memory_space == pl.Mem.Right
+            assert [dim.value for dim in tile.shape if isinstance(dim, ir.ConstInt)] == [64, 32]
+            if n != 32:
+                assert tile.tile_view is not None
+                assert [d.value for d in tile.tile_view.valid_shape if isinstance(d, ir.ConstInt)] == [64, n]
+
+        optimized = _run_default_pipeline(inferred)
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1 and not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        assert mlir.count("pto.tpush_to_aic") == mlir.count("pto.tpop_from_aiv") == 1
+        assert mlir.count("pto.tmatmul.mx ") == 1
+        _assemble_mx(mlir, tmp_path)
+
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_KEEP])
     def test_mx_scale_load_preserves_layout_with_explicit_l2_hint(self, tmp_path, planner, hint):
