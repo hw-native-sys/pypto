@@ -462,7 +462,8 @@ class Before:
 
 
 @pytest.mark.parametrize("both_dynamic", [False, True])
-def test_branch_result_uses_each_arms_dynamic_valid_extent(both_dynamic):
+@pytest.mark.parametrize("projected", [False, True])
+def test_branch_result_uses_each_arms_dynamic_valid_extent(both_dynamic, projected):
     other = (
         "pl.tile.load(x, [0, 128], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)"
         if both_dynamic
@@ -479,10 +480,22 @@ class Before:
     ):
         if condition:
             left = pl.tile.load(x, [0, 0], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)
-            selected = pl.yield_(left)
+            if {projected}:
+                left_pair = (left, 0)
+                left_field = left_pair[0]
+                left_value = pl.yield_(left_field)
+            else:
+                left_value = pl.yield_(left)
+            selected = pl.yield_(left_value)
         else:
             right = {other}
-            selected = pl.yield_(right)
+            if {projected}:
+                right_pair = (right, 0)
+                right_field = right_pair[0]
+                right_value = pl.yield_(right_field)
+            else:
+                right_value = pl.yield_(right)
+            selected = pl.yield_(right_value)
         with pl.reg_scope():
             loaded = pl.reg.load(selected, lanes=64)
 """)
@@ -524,6 +537,166 @@ class Before:
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+@pytest.mark.parametrize("stop", ["1", "count", "2"])
+@pytest.mark.parametrize("offset", [0, 64])
+@pytest.mark.parametrize("selected_seed", [False, True])
+def test_rebinding_loop_uses_backedge_written_prefix(stop, offset, selected_seed):
+    seed = "initial" if selected_seed else "right"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], count: pl.Scalar[pl.INDEX]):
+        left = pl.tile.full([128], pl.FP32, 0.0)
+        right = pl.tile.full([128], pl.FP32, 1.0)
+        if condition:
+            initial = pl.yield_(left)
+        else:
+            initial = pl.yield_(right)
+        fallback = pl.tile.create([128], pl.FP32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            written = pl.reg.store(fallback, value=value)
+        if condition:
+            next_tile = pl.yield_(left)
+        else:
+            next_tile = pl.yield_(fallback)
+        for i, (carry,) in pl.range({stop}, init_values=({seed},)):
+            with pl.reg_scope():
+                prefix = pl.reg.load(carry, {offset if stop == "2" else 0}, lanes=64)
+            if {stop == "2"}:
+                if condition:
+                    next_value = pl.yield_(left)
+                else:
+                    next_value = pl.yield_(fallback)
+                replacement = pl.yield_(next_value)
+            else:
+                alias = next_tile
+                replacement = pl.yield_(alias)
+            result = pl.yield_(replacement)
+        with pl.reg_scope():
+            _ = pl.reg.load(result, {offset}, lanes=64)
+""")
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("join,loop", [(False, 0), (True, 0), (True, 1), (True, 2), (True, 3), (True, 4)])
+def test_vf_tuple_projection_preserves_selected_tile_write(join, loop):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.VF)
+    def write(
+        self, x: pl.InOut[pl.Tile[[64], pl.FP32, pl.Mem.Vec]], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
+    ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            _ = pl.reg.store(x, value=value)
+        return y, x
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], count: pl.Scalar[pl.INDEX]):
+        left = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        right = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(left)
+        else:
+            selected = pl.yield_(right)
+        other = pl.tile.full([64], pl.FP32, 0.0)
+        if {join}:
+            if condition:
+                then_pair = self.write(selected, other)
+                joined = pl.yield_(then_pair)
+            else:
+                another = pl.tile.full([64], pl.FP32, 1.0)
+                else_pair = self.write(selected, another)
+                joined = pl.yield_(else_pair)
+            pair = pl.yield_(joined)
+        else:
+            direct_pair = self.write(selected, other)
+            pair = pl.yield_(direct_pair)
+        if {loop == 1}:
+            for i, (carry,) in pl.range(count, init_values=(pair,)):
+                alias = carry
+                final_pair = pl.yield_(alias)
+            copy = pl.yield_(final_pair)
+        else:
+            if {loop >= 2}:
+                for j, (initial_pair,) in pl.range({"count" if loop >= 3 else "1"}, init_values=(pair,)):
+                    field = initial_pair[1]
+                    with pl.reg_scope():
+                        carried = pl.reg.load(field, lanes=64)
+                    alias = {"field" if loop == 4 else "selected"}
+                    replacement = self.write(alias, other)
+                    rebound = pl.yield_(replacement)
+                final_copy = pl.yield_(rebound)
+            else:
+                final_copy = pl.yield_(pair)
+            copy = pl.yield_(final_copy)
+        written = copy[1]
+        with pl.reg_scope():
+            _ = pl.reg.load(written, lanes=64)
+""")
+    initialize(program)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
+def test_projected_tuple_backedge_keeps_written_prefix(offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        full = pl.tile.full([128], pl.FP32, 0.0)
+        scratch = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            partial = pl.reg.store(scratch, value=value)
+        initial = (full, full)
+        for i, (carry,) in pl.range(2, init_values=(initial,)):
+            first = carry[0]
+            with pl.reg_scope():
+                loaded = pl.reg.load(first, {offset}, lanes=64)
+            outer = ((partial, full), full)
+            inner = outer[0]
+            result = pl.yield_(inner)
+""")
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+def test_join_allows_received_tile_without_memref():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        received = pl.tpop_from_aic(shape=[64], dtype=pl.FP32, split=0)
+        if condition:
+            selected = pl.yield_(received)
+        else:
+            selected = pl.yield_(received)
+        with pl.reg_scope():
+            loaded = pl.reg.load(selected, lanes=64)
+""")
+    initialize(program)
 
 
 @pytest.mark.parametrize("read_kind", ["gather", "dynamic_load"])
