@@ -869,8 +869,8 @@ def matmul_mx(lhs: Tensor, lhs_scale: Tensor, rhs: Tensor, rhs_scale: Tensor) ->
 
     Raises:
         ValueError: If the operands are not supported static 2D MX tensors, the
-            M/N/K dimensions are inconsistent, M is not divisible by 16 (32 for FP4), N is
-            not divisible by 16 (64 for FP4), K is not divisible by 64, or the scale tensors
+            M/N/K dimensions are inconsistent, M is not divisible by 16, N is
+            not divisible by 16, K is not divisible by 64, or the scale tensors
             have the wrong dtype, shape, or MX layout.
     """
     return Tensor(expr=_ir_ops.matmul_mx(lhs.unwrap(), lhs_scale.unwrap(), rhs.unwrap(), rhs_scale.unwrap()))

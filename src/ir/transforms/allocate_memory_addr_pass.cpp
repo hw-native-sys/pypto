@@ -395,7 +395,8 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
 std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
     const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
-    const RelativeMemRefOffsets& relative_offsets, const std::string& func_name) {
+    const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
+    const std::string& func_name) {
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
   // Group MemRefs by memory space
   std::unordered_map<MemorySpace, std::vector<MemRefPtr>> space_to_memrefs;
@@ -452,7 +453,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
         buffer_size = std::max(buffer_size, declared_size->second);
       }
       // Reserve this base-group's physical buffer; base_addr is where its members land.
-      const uint64_t base_addr = footprint.OpenBuffer(buffer_size);
+      const uint64_t base_addr = footprint.OpenBuffer(buffer_size, mx_bases.count(base_key) ? 1024 : 1);
 
       // Bump the whole group to `current_addr`, then preserve each member's
       // own offset within the slot: new byte_offset = base_addr + old offset.
@@ -637,8 +638,9 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
       const auto capacity = allocation_sizes.find(memory->base_.get());
       if (capacity != allocation_sizes.end()) reserved_sizes[memory->base_.get()] = capacity->second;
     }
-    memref_pairs = AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes,
-                                           relative_offsets, func->name_);
+    memref_pairs =
+        AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
+                                memref_collectors::CollectMxFp8Bases(func->body_), func->name_);
   }
 
   if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {

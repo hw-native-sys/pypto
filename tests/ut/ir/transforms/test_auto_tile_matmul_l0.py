@@ -3047,35 +3047,13 @@ class TestAutoTileMatmulL0Skips:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Before)
 
-    def test_sub_byte_dtype_skipped(self):
-        """An INT4 (sub-byte) operand makes ``DTypeBytes`` return 0, so the
-        pass emits ``PH-AT-003`` and leaves the matmul untouched (pass lines
-        448-453).  INT4 @ INT4 deduces an INT32 accumulator, so the matmul is
-        well-typed and Mat-resident — the skip is purely the sub-byte guard,
-        not a residency/shape filter.  The shape (16×64 @ 2048) would otherwise
-        be K-tiled, proving the sub-byte branch is what blocks the rewrite."""
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                lhs: pl.Tensor[[16, 2048], pl.INT4],
-                rhs: pl.Tensor[[2048, 64], pl.INT4],
-                out: pl.Out[pl.Tensor[[16, 64], pl.INT32]],
-            ) -> pl.Tensor[[16, 64], pl.INT32]:
-                lhs_mat: pl.Tile[[16, 2048], pl.INT4, pl.Mem.Mat] = pl.tile.load(
-                    lhs, [0, 0], [16, 2048], target_memory=pl.Mem.Mat
-                )
-                rhs_mat: pl.Tile[[2048, 64], pl.INT4, pl.Mem.Mat] = pl.tile.load(
-                    rhs, [0, 0], [2048, 64], target_memory=pl.Mem.Mat
-                )
-                c: pl.Tile[[16, 64], pl.INT32, pl.Mem.Acc] = pl.tile.matmul(lhs_mat, rhs_mat)
-                out = pl.store(c, [0, 0], out)
-                return out
-
-        After = passes.auto_tile_matmul_l0()(Before)
-        ir.assert_structural_equal(After, Before)
+    def test_sub_byte_dtype_rejected_before_tiling(self):
+        """An ordinary INT4 MAD cannot reach the L0 tiler through type inference."""
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 2048], pl.INT4, memory_space=pl.Mem.Mat), span)
+        rhs = ir.Var("rhs", ir.TileType([2048, 64], pl.INT4, memory_space=pl.Mem.Mat), span)
+        with pytest.raises(ValueError, match="requires a supported Cube operand pair"):
+            ir.op.tile.matmul(lhs, rhs)
 
     def test_chooser_rejected_config_skipped(self):
         """A K dimension below the cube minimum (K=8 < min_k=16) makes
@@ -5827,6 +5805,9 @@ def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tm
     _backend.reset_for_testing()
     _backend.set_backend_type(backend_type)
 
+    # One BF16 Mat row transferred to Left occupies a 512-byte DMA block.
+    physical_k = 256 if M == 1 else 64
+
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -5836,8 +5817,8 @@ def test_storage_small_bound_result_needs_no_tiling(planner, backend_type, M, tm
             b: pl.Tensor[[64, 64], pl.BF16],
             out: pl.Out[pl.Tensor[[M, 64], pl.FP32]],
         ) -> pl.Tensor[[M, 64], pl.FP32]:
-            at = pl.load(a, [0, 0], [M, 64], target_memory=pl.Mem.Mat)
-            bt = pl.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            at = pl.load(a, [0, 0], [M, physical_k], valid_shape=[M, 64], target_memory=pl.Mem.Mat)
+            bt = pl.load(b, [0, 0], [physical_k, 64], valid_shape=[64, 64], target_memory=pl.Mem.Mat)
             c: pl.Tile[[M, 64], pl.FP32, pl.MemRef("small_result", slots=2)[0], pl.Mem.Acc] = pl.tile.matmul(
                 at, bt
             )

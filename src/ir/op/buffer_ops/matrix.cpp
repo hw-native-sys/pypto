@@ -45,16 +45,7 @@ BufferTypePtr MatrixOperand(const std::vector<ExprPtr>& args, size_t index, Memo
   return buffer;
 }
 
-// A static valid extent is compared; a dynamic (-1) one is a runtime precondition.
-bool StaticLessEqual(int64_t lhs, int64_t rhs) { return lhs < 0 || rhs < 0 || lhs <= rhs; }
-
-// The cube reads lhs[M, K] from Left and rhs[K, N] from Right. Physical K must
-// agree because L0 boxes are indexed directly; rhs valid K must cover lhs valid
-// K. Both forms write exactly the product rectangle (lhs valid rows x rhs valid
-// columns), and PTOAS requires a static destination's valid extents to equal
-// it. A wider accumulator is written through a product-shaped view of the same
-// storage. The cube writes whole fractal boxes: boxes outside the product keep
-// their data, while the rest of a partially covered box does not.
+// A dynamic (-1) extent is checked at the instruction.
 TypePtr DeduceBufferMatmul(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs, bool accumulate) {
   const std::string op_name = accumulate ? "buffer.matmul_acc" : "buffer.matmul";
@@ -76,8 +67,8 @@ TypePtr DeduceBufferMatmul(const std::vector<ExprPtr>& args,
       << op_name << " requires physical shapes [M, K] x [K, N] -> [M, N], got [" << lhs->shape_[0] << ", "
       << lhs->shape_[1] << "] x [" << rhs->shape_[0] << ", " << rhs->shape_[1] << "] -> ["
       << destination->shape_[0] << ", " << destination->shape_[1] << "]";
-  CHECK(StaticLessEqual(lhs->valid_shape_[1], rhs->valid_shape_[0]))
-      << op_name << " requires rhs valid K to cover lhs valid K";
+  CHECK(lhs->valid_shape_[1] < 0 || rhs->valid_shape_[0] < 0 || lhs->valid_shape_[1] == rhs->valid_shape_[0])
+      << op_name << " requires matching valid K";
   for (size_t axis = 0; axis < 2; ++axis) {
     const auto product = axis == 0 ? lhs->valid_shape_[0] : rhs->valid_shape_[1];
     const auto written = destination->valid_shape_[axis];

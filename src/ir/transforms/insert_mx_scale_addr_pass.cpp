@@ -46,6 +46,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -91,7 +92,7 @@ class MxScaleAddrInserter : public IRMutator {
     auto visited = VisitStmt(body);
     auto assign = As<AssignStmt>(visited);
     auto call = assign ? As<Call>(assign->value_) : nullptr;
-    if (!assign || !call || GetDataScalePairs(call).empty()) return visited;
+    if (!assign || !call || op_predicates::GetMxDataScalePairs(call).empty()) return visited;
 
     bool changed = false;
     std::vector<StmtPtr> new_stmts;
@@ -102,7 +103,7 @@ class MxScaleAddrInserter : public IRMutator {
 
  protected:
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    if (GetDataScalePairs(op).empty()) {
+    if (op_predicates::GetMxDataScalePairs(op).empty()) {
       if (!LookupOpEntry(op->op_)) {
         ClearBindings();
       } else {
@@ -238,20 +239,19 @@ class MxScaleAddrInserter : public IRMutator {
                           span);
   }
 
-  static std::vector<std::pair<size_t, size_t>> GetDataScalePairs(const CallPtr& call) {
-    if (IsOp(call, "tile.matmul_mx") || IsOp(call, "tile.matmul_mx_bias") || IsOp(call, "tile.gemv_mx") ||
-        IsOp(call, "tile.gemv_mx_bias")) {
-      return {{0, 1}, {2, 3}};
-    }
-    if (IsOp(call, "tile.matmul_mx_acc") || IsOp(call, "tile.gemv_mx_acc")) {
-      return {{1, 2}, {3, 4}};
-    }
-    return {};
+  template <typename LoopPtr>
+  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
+    auto new_body = RewriteBody(body);
+    ClearBindings();
+    if (new_body.get() == body.get()) return op;
+    auto result = MutableCopy(op);
+    result->body_ = std::move(new_body);
+    return result;
   }
 
   StmtPtr InsertBindingsForMxMatmul(std::vector<StmtPtr>& new_stmts, const AssignStmtPtr& assign,
                                     const CallPtr& call, bool& changed) {
-    const auto pairs = GetDataScalePairs(call);
+    const auto pairs = op_predicates::GetMxDataScalePairs(call);
     if (pairs.empty()) return assign;
 
     if (backend::BackendConfig::IsConfigured()) {

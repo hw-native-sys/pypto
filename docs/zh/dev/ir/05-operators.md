@@ -167,10 +167,11 @@ REGISTER_OP("tensor.matmul")
 `pl.set_validshape`。这只是元数据推导，不新增 padding、清零或 K padding 硬件支持。
 一维、batched、distributed-window 和 `tensor.matmul_acc` 的类型推导保持不变。
 
-对于上述二维 tensor 形式以及 `tile.matmul`，物理装箱后的 K 维必须一致。PTO 从 lhs 的有效 K 推导收缩范围，
-因此该范围可以小于 rhs 的有效 K，但必须被后者包含。`tile.matmul_acc` 同样要求物理
-M/N/K 装箱严格兼容，同时允许累加器的有效 M/N 矩形以及 rhs 的有效 K 包含 PTO 根据
-lhs M/K 与 rhs N 实际计算的较小矩形。
+对于上述二维 tensor 形式以及普通 Tile GEMM/GEMV，左右操作数的物理 K 和有效 K 都须一致。
+累加器可以覆盖更大的 M/N 矩形。每条非空 MAD 指令的 M、K、N 均在 `[1,4095]` 范围内。
+PyPTO 在分块后检查指令，因此较大张量的每个计算块可以单独满足这一要求。
+内存分配器将 Acc 地址按 1024 字节对齐，Bias 地址按 64 字节对齐。普通 MAD 和打包 FP4 MX 的
+Left、Right 地址按 512 字节对齐，MXFP8 的 Left、Right 地址按 1024 字节对齐。视图的实际地址也须满足该要求。
 
 #### Cube 操作数类型配对（operand dtype pairs）
 
@@ -202,54 +203,13 @@ FP8 混合操作数**；累加器、`matmul_acc` 的输入以及 `matmul_bias` �
 FP32，`gemv_acc` 的累加器与 `gemv_bias` 的 bias 也仍为 FP32。**MX** GEMV 算子是另一条
 指令、另一张表，不在这些行的覆盖范围内。
 
-与矩阵乘不同，GEMV 的 dtype 校验（`ValidateGemvInputDtypes`，
-`src/ir/op/tile_ops/matmul.cpp`）是**封闭**白名单：GEMV 从未有过
-“两边 dtype 相同”这一历史兜底分支，因此表外配对在类型推导阶段就被拒绝，不会下达到 PTOAS。
-该校验把配对**逐条手写**，而不是去查 `FindCubeOperandPair`；同一文件中的
-`static_assert`（`HandWrittenGemvListMatchesCubeTable`）会在编译期双向校验手写列表与
-`kGemv` 行一致，并一并比对累加器 dtype。
-
-这条断言并非锦上添花。五行 FP8 / HF8 上的 `gemv` 族位还剩一个读者——codegen 的
-`CheckMatmulOperandArch`：它在 `kGemv` 行里查找操作数配对，**查不到就直接返回、不做校验**。
-于是“手写列表接受、但表里没有”的配对会悄悄失去“FP8 需要 a5 后端”这一拒绝，
-被下发到无法完成该乘法的硬件上。因此这个漂移方向在编译期就被钉死，而不是依赖评审发现。
-
-##### A5 GEMV：静态 valid 累加器桥接
-
-Ascend950 上的普通 GEMV 还需要在指令处**重新标注累加器类型**，这与操作数 dtype 无关。
-PTOAS v0.72 的 `verifyGemvTileOperandsA5` 会转调*矩阵乘*的操作数校验以复用 A5 布局规则，
-从而继承了它的形状规则——“static matmul tile shapes lhs[M,K], rhs[K,N], and dst[M,N]”。
-该规则比较 `getMatmulLogicalShapeVec`，而后者在类型的 valid 为动态时回退到*物理*尺寸。
-PyPTO 通用的 `pto.alloc_tile` 发出的是 `v_row=?, v_col=?`，真实尺寸由单独的
-`valid_row` / `valid_col` 操作数承载；而 GEMV 的结果必然是只有一个逻辑行的 16 行 FP32
-Acc 箱——于是该规则用 lhs 的 1 行去比 dst 的 16 行，在任何 dtype 下都拒绝 a5 的
-`pto.tgemv*`。A2/A3 不会走到这条规则：`verifyGemvTileOperandsA2A3` 使用
-`verifyGemvValidShapes`，只比较 *valid* 行。
-
-因此 `EmitStaticValidGemvAccView`（`src/backend/ascend/pto_ops_elementwise.cpp`）
-仅在 a5 上发出一个零拷贝的 `pto.treshape`，其*结果类型*携带累加器的静态 valid 尺寸——
-与 `pto.tquant.mx` 所用的桥接相同——并让 GEMV 的 `outs()`（以及 `.acc` 的 `ins()`
-累加器）指向该视图。累加器自身的分配与下游的 `pto.tstore` 保持不变，A2/A3 发出的指令
-逐字节不变。
-
-有两种情况刻意不做桥接：
-
-| 情况 | 原因 |
-| ---- | ---- |
-| 累加器的 valid 尺寸不是编译期常量 | 没有可用的静态类型；该由 PTOAS 报告，而不是由代码生成臆造常量 |
-| 累加器的 valid N 小于其物理 N | 静态的 dst N 会触发该规则的 `rhs logical N == dst logical N` 子句，而 rhs 类型的 valid 仍是动态的，该子句会读取 rhs 的*物理* N，从而引入新的不匹配。部分有效的 N 需要重新标注 GEMV 的每个操作数，而不只是累加器 |
+类型推导查询 Cube 操作数配对表，代码生成再检查目标架构是否支持该配对。
+在 A5 上，GEMV 指令使用带静态有效区的输入和单行累加器视图来计算尾块。
+写回仍使用 Acc 的 16 行物理行距。
 
 GEMV lhs 的物理 K 取决于操作数 dtype：Mat 到 Left 的提取（`TExtractToAVector`，
 pto-isa `npu/a5/TExtractCommon.hpp`）要求 `Cols % (512 / sizeof(dtype)) == 0`，
 即一个完整的 512 字节 K 块——1 字节操作数为 K = 512，2 字节为 256，4 字节为 128。
-
-该契约分两层实现，因为合法集合取决于编译目标，而类型推导看不到目标：类型推导
-（`ValidateMatmulOperandDataTypes`，`src/ir/op/type_inference.cpp`）接受表中的配对
-**或**两边 dtype 相同的配对——后者保留历史上“lhs 与 rhs 相同”的契约，使那些
-PTOAS 本来就会拒绝的类型仍像以前一样下达到后端；随后矩阵乘代码生成
-（`CheckMatmulOperandArch`，`src/backend/ascend/pto_ops_elementwise.cpp`）在 PTOAS
-之前拒绝当前目标不具备的表内配对（`a2a3` 上的 FP8 或 HF8 操作数），表外配对保持原样
-交给 PTOAS。
 
 省略 `out_dtype` 时，`tensor.matmul` 对 INT8 输入返回 INT32，对 FP8 或 HF8 输入返回
 FP32。这些累加器类型支持 FIXPIPE 无缩放写回。FP16、BF16 和 FP32 输入默认保留输入类型。
@@ -385,11 +345,11 @@ dtype。PyPTO 在 Ascend950 上通过 `matmul_mx` 算子族支持 host-prequant 
 | `tile.load` 读取 `pl.Tensor[..., pl.MX_A_ZZ \| pl.MX_B_NN]` | 源 TensorLayout 携带 MX scale GM layout。dtype 为 FP8E8M0，且不支持 strided source。公开 `pl.load` 在省略 target 时默认为 `Mat`；原始 IR 必须携带 `target_memory=Mat`。 |
 | `tile.move(..., target_memory=LeftScale/RightScale)` | Mat→Scale move；硬件 layout 固定为左侧 row/row/32、右侧 col/col/32，源 Mat tile 与 layout override 必须完全匹配。 |
 | `tile.create(..., target_memory=LeftScale/RightScale)` | 不支持；应先把 MX scale 数据加载到 Mat，再 move 到 scale 内存。 |
-| `tile.matmul_mx` / `pl.tile.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`；两侧 FP8 操作数各自支持 FP8E4M3FN 或 FP8E5M2。打包 FP4 的两侧可分别选用任一格式，FP4/FP8 混合需显式 cast。FP4 shape 使用载体单位，推导沿连续轴展开为逻辑 M/K/N。FP8E8M0 scale 为 `[M, K/32]` / `[K/32, N]`，FP32 Acc 为 `[M, N]`；两侧 scale 必须为不同 tile。物理逻辑维度按 16/64/16 对齐（当前 FP4 实现要求 N 按 64 对齐），并满足分块 tile 对齐。valid K 必须是 64 的倍数，且在当前 scale 绑定契约下等于物理 K。有效 M/N 无须对齐。常量维执行数值检查。原生 FP4 依赖 PTOAS #1700，见 [FP4](../fp4.md)。 |
-| `tensor.matmul_mx` | 静态二维 FP8 数据（两侧可独立选择 E4M3FN 或 E5M2）或打包 FP4 数据，支持两种 FP4 格式混合。ND FP4 形状 `[M,K/2]` / `[K,N/2]`，DN 为 `[M/2,K]` / `[K/2,N]`；缩放和 FP32 `[M,N]` 输出按逻辑维度计。物理逻辑 M/K/N 对齐为 16/64/16（FP4 搬运路径为 32/64/64）；FP8 右侧数据和 scale 按需将物理 N 补齐到 32。先直接加载到 Mat，再搬运至 Left/Right。 |
+| `tile.matmul_mx` / `pl.tile.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`；两侧 FP8 操作数各自支持 FP8E4M3FN 或 FP8E5M2。打包 FP4 的两侧可分别选用任一格式，FP4/FP8 混合需显式 cast。FP4 shape 使用载体单位，推导沿连续轴展开为逻辑 M/K/N。FP8E8M0 scale 为 `[M, K/32]` / `[K/32, N]`，FP32 Acc 为 `[M, N]`；两侧 scale 必须为不同 tile。物理逻辑维度按 16/64/16 对齐，并满足分块 tile 对齐。valid K 必须是 64 的倍数，且在当前 scale 绑定契约下等于物理 K。有效 M/N 无须对齐。常量维执行数值检查。原生 FP4 依赖 PTOAS #1700，见 [FP4](../fp4.md)。 |
+| `tensor.matmul_mx` | 静态二维 FP8 数据（两侧可独立选择 E4M3FN 或 E5M2）或打包 FP4 数据，支持两种 FP4 格式混合。ND FP4 形状 `[M,K/2]` / `[K,N/2]`，DN 为 `[M/2,K]` / `[K/2,N]`；缩放和 FP32 `[M,N]` 输出按逻辑维度计。物理逻辑 M/K/N 对齐为 16/64/16。FP4 在 Mat 布局需要更大的分块时补齐；FP8 右侧数据和 scale 按需将物理 N 补齐到 32。先直接加载到 Mat，再搬运至 Left/Right。 |
 | `tile.matmul_mx_acc` / `pl.matmul_mx_acc` | `Acc, Left, LeftScale, Right, RightScale → Acc`；通过 `set_output_reuses_input(0)` 原地执行；accumulator 的 physical/valid M、N 必须与 matmul 输出一致。 |
 | `tile.matmul_mx_bias` / `pl.matmul_mx_bias` | `Left, LeftScale, Right, RightScale, Bias → Acc`；bias 为 `[1, N]` FP32。 |
-| `tile.gemv_mx`、`tile.gemv_mx_acc`、`tile.gemv_mx_bias` | A5 MX GEMV。左侧物理行数和有效行数均为 1。支持 FP8E4M3FN / FP8E5M2 配对以及打包 FP4 配对。Mat 到 Left 的行向量以 512 字节为单位搬运。FP4 沿 K 打包，K/N 必须全有效。两侧使用不同的 FP8E8M0 scale tile，形状为 `[1, valid_K/32]` 和 `[valid_K/32, physical_N]`。从 GM 载入行主序左侧 scale 时使用 `MX_A_ND`。FP32 Acc 有 16 个物理行和 1 个有效行。累加复用输入 Acc，bias 为 FP32 `[1,N]`。 |
+| `tile.gemv_mx`、`tile.gemv_mx_acc`、`tile.gemv_mx_bias` | A5 MX GEMV。左侧物理行数和有效行数均为 1。支持 FP8E4M3FN / FP8E5M2 配对以及打包 FP4 配对。Mat 到 Left 的行向量以 512 字节为单位搬运。FP4 沿 K 打包，支持较小的有效 K/N。有效 K 必须是 64 的正整数倍。两侧使用不同的 FP8E8M0 scale tile，形状为 `[1, valid_K/32]` 和 `[valid_K/32, physical_N]`。从 GM 载入行主序左侧 scale 时使用 `MX_A_ND`。FP32 Acc 有 16 个物理行和 1 个有效行。累加复用输入 Acc，bias 为 FP32 `[1,N]`。 |
 | `tile.tget_scale_addr` | 编译器生成的 A5 绑定，接受 `LeftScale↔Left` 或 `RightScale↔Right`；对 `dst_scale` 原地 DPS。用户只编写 `matmul_mx` 算子族。 |
 | `tile.bind_scale_addr` | 从已解析的 MX payload 派生地址，创建空的 scale 句柄。 |
 | `tile.extract_into` | 将 Mat 窗口写入已绑定的 MX scale 或连续、全有效的 L0 数据目标，返回该目标的 SSA 别名。 |
@@ -442,7 +402,7 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 | layout | `mx_a_zz` → row-major ZZ；`mx_b_nn` → col-major NN；`TLoadMxCube*`（AZZ2ZZ 等） |
 | `TMov` `CommonCheckMX` | 允许 `uint8_t` Mat → `float8_e8m0` ScaleLeft/Right；canonical：ui8 Mat reshape 再 ui8→f8 Scale |
 | bind-then-fill | **先**绑定对应 Left/Right 地址再填 sidecar；level3 的 scale 分配地址为同侧 payload 字节地址右移 4 位 |
-| 对齐 | 逻辑物理维度 `M%16==0`、`K%64==0`、`N%16==0`（当前 FP4 实现要求 `N%64==0`），另须满足分块载体 tile 对齐；数值检查仅作用于常量维。 |
+| 对齐 | 逻辑物理维度 `M%16==0`、`K%64==0`、`N%16==0`，另须满足分块载体 tile 对齐；数值检查仅作用于常量维。 |
 
 #### MX / Ascend950：PTOAS 约束
 
@@ -460,17 +420,17 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 
 仅 tile 的 GEMV 家族逻辑形状为 `[1, N]`，但物理形状遵循 Cube 指令的对齐契约：
 Acc 结果使用 16 个物理行，物理列数沿用 RHS tile（并须满足目标平台通常的
-C0 对齐要求），bias 使用相同的物理列数；
+C0 对齐要求），bias 须覆盖有效输出列；
 各自的 `valid_shape` 仍保留逻辑 `[K, N]`、`[1, N]` 和 `[1, N]` 区域。
 lhs 的物理行数和逻辑行数都必须恰好为 1。
 单行 Mat load 使用 `blayout=row_major` 和 `slayout=none_box`，从而选择
 PTO-ISA 的行向量提取路径。
 
-rhs 的逻辑 K 必须覆盖 lhs 的逻辑 K。支持的 dtype 三元组为
+rhs 和 lhs 的逻辑 K 必须一致。支持的 dtype 三元组为
 `INT8 x INT8 -> INT32`，以及同类型 `FP16`、`BF16` 或 `FP32` 输入到
 `FP32`；`gemv_acc` 的 `acc` 使用对应输出 dtype，`gemv_bias` 的 `bias`
 也必须使用相同的输出 dtype，且 bias 的 valid shape 必须覆盖逻辑输出
-`[1, N]`；物理 N 一致时，bias 的 valid N 可以更宽。
+`[1, N]`；bias 的底层存储可以更宽。
 
 `tile.gemv_acc` 还接受可选的 `init_cond` 谓词 ——
 见[条件式累加器初始化](#条件式累加器初始化init_cond)。`tile.gemv_bias` 没有该操作数，

@@ -551,8 +551,8 @@ def matmul_mx(
 
     Raises:
         ValueError: If data tensors are not static 2D MX data tensors, the inner
-            dimensions do not agree, M is not divisible by 16 (32 for FP4), N is not
-            divisible by 16 (64 for FP4), K is not divisible by 64, or either scale tensor
+            dimensions do not agree, M is not divisible by 16, N is not
+            divisible by 16, K is not divisible by 64, or either scale tensor
             has the wrong dtype, shape, or MX layout.
     """
     actual_span = _get_span_or_capture(span)

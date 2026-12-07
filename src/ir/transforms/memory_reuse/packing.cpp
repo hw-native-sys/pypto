@@ -599,6 +599,14 @@ ReuseMap IdentifyReuseOpportunities(
   const backend::Backend* pack_be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
   auto alloc_policy = pack_be ? pack_be->CreateMemoryAllocatorPolicy() : nullptr;
 
+  const auto mx_bases = func ? memref_collectors::CollectMxFp8Bases(func->body_) : std::set<const Var*>{};
+  auto mx_alignment = [&](size_t index) -> uint64_t {
+    const auto tile = As<TileType>(lifetimes[index].variable->GetType());
+    return tile && tile->memref_.value_or(nullptr) && mx_bases.count(GetDefinedMemRef(tile)->base_.get())
+               ? 1024
+               : 1;
+  };
+
   for (auto& [space_binding, indices_binding] : by_space) {
     // Each space starts with the original predicate, independently of whether
     // an earlier space needed and accepted the retired-scratch retry.
@@ -724,7 +732,9 @@ ReuseMap IdentifyReuseOpportunities(
                   lifetimes[member.interval_index].variable->span_)
                   << "Internal error: reuse placement range overflows uint64";
               const uint64_t end = start + lifetimes[member.interval_index].size;
-              const uint64_t aligned = alloc_policy->AlignAddress(cursor, space);
+              const uint64_t alignment = mx_alignment(idx);
+              const uint64_t aligned =
+                  alloc_policy->AlignAddress((cursor + alignment - 1) & ~(alignment - 1), space);
               if (aligned <= start && cand.size <= start - aligned) {
                 chosen_offset = aligned;
                 break;
@@ -732,7 +742,9 @@ ReuseMap IdentifyReuseOpportunities(
               cursor = std::max(cursor, end);
             }
             if (!chosen_offset.has_value()) {
-              const uint64_t aligned = alloc_policy->AlignAddress(cursor, space);
+              const uint64_t alignment = mx_alignment(idx);
+              const uint64_t aligned =
+                  alloc_policy->AlignAddress((cursor + alignment - 1) & ~(alignment - 1), space);
               if (aligned <= buffer.capacity && cand.size <= buffer.capacity - aligned) {
                 chosen_offset = aligned;
               }
@@ -777,7 +789,10 @@ ReuseMap IdentifyReuseOpportunities(
       auto footprint = [&](const std::vector<PackedBuffer>& bufs) {
         SpaceFootprint fp(space, *alloc_policy, reserved_start);
         for (const auto& buf : bufs) {
-          (void)fp.OpenBuffer(buf.capacity);
+          uint64_t alignment = 1;
+          for (const auto& member : buf.members)
+            alignment = std::max(alignment, mx_alignment(member.interval_index));
+          (void)fp.OpenBuffer(buf.capacity, alignment);
         }
         return fp.HighWater();
       };

@@ -171,12 +171,13 @@ into a `[17,24]` destination without `pl.set_validshape`. This infers metadata;
 it does not add padding, clear memory, or extend hardware support for padded K.
 Vector, batched, distributed-window, and `tensor.matmul_acc` inference remain unchanged.
 
-For this 2D tensor form and for `tile.matmul`, the physical boxed K dimensions must match. PTO derives
-the contraction extent from the lhs valid K, so that extent may be smaller than
-the rhs valid K but must be contained by it. `tile.matmul_acc` likewise keeps
-exact physical M/N/K box compatibility while allowing the accumulator's valid
-M/N rectangle and the rhs valid K extent to contain the smaller rectangle PTO
-computes from lhs M/K and rhs N.
+For this 2D tensor form and for ordinary Tile GEMM/GEMV, both physical K and valid K
+must match across operands. An accumulator may cover a larger M/N rectangle.
+Each nonempty MAD instruction takes M, K, N in `[1,4095]`. PyPTO checks the
+instruction after tiling, so this limit applies to each tile of a larger tensor.
+The allocator aligns Acc addresses to 1024 bytes and Bias addresses to 64 bytes.
+Left and Right addresses use 512-byte alignment for ordinary MAD and packed FP4 MX,
+and 1024-byte alignment for MXFP8. The same rules apply to the effective address of a view.
 
 #### Cube operand dtype pairs
 
@@ -211,65 +212,15 @@ too, with the same FP32 result, FP32 `gemv_acc` accumulator and FP32 `gemv_bias`
 bias. The **MX** GEMV ops are a different instruction with a different table and
 are not covered by these rows.
 
-GEMV's dtype check (`ValidateGemvInputDtypes`, `src/ir/op/tile_ops/matmul.cpp`)
-is a *closed* allow-list, unlike matmul's: GEMV never had the historical
-same-dtype escape hatch, so an unlisted pair is rejected in type deduction rather
-than passed down to PTOAS. It writes its pairs out longhand instead of querying
-`FindCubeOperandPair`, and a `static_assert` in the same file
-(`HandWrittenGemvListMatchesCubeTable`) holds the two descriptions to each other
-in both directions, with the accumulator dtype.
-
-That assertion is load-bearing, not tidiness. The `gemv` family bits on the five
-FP8 / HF8 rows have one remaining reader — codegen's `CheckMatmulOperandArch`,
-which looks the operand pair up in the `kGemv` rows and **returns without
-checking when it finds none**. A pair the longhand list accepted but the table
-did not carry would therefore lose its "FP8 needs the a5 backend" rejection
-silently and reach PTOAS on hardware that cannot multiply it, so that drift
-direction is pinned at compile time rather than left to review.
-
-##### A5 GEMV: the static-valid accumulator bridge
-
-An ordinary GEMV on Ascend950 also needs its accumulator **re-typed at the
-instruction**, independently of the operand dtype. PTOAS v0.72's
-`verifyGemvTileOperandsA5` chains into the *matmul* operand verifier to pick up
-the A5 layout rules, and inherits its shape rule — "static matmul tile shapes
-lhs[M,K], rhs[K,N], and dst[M,N]". That rule compares `getMatmulLogicalShapeVec`,
-which falls back to the *physical* extent whenever the type's valid is dynamic.
-PyPTO's generic `pto.alloc_tile` emits `v_row=?, v_col=?` and carries the live
-extent in separate `valid_row` / `valid_col` operands, and a GEMV result is the
-mandatory 16-row FP32 Acc box holding one logical row — so the rule compared lhs
-rows 1 against dst rows 16 and rejected every `pto.tgemv*` for a5, at every
-dtype. A2/A3 never reaches that rule: `verifyGemvTileOperandsA2A3` uses
-`verifyGemvValidShapes`, which compares *valid* rows only.
-
-`EmitStaticValidGemvAccView` (`src/backend/ascend/pto_ops_elementwise.cpp`)
-therefore emits, on a5 only, a zero-copy `pto.treshape` whose *result type*
-carries the accumulator's static valid extents — the same bridge `pto.tquant.mx`
-uses — and points the GEMV's `outs()` (and, for `.acc`, its `ins()` accumulator)
-at that view. The accumulator's own allocation and the downstream `pto.tstore`
-are untouched, and the emitted A2/A3 instruction is byte-for-byte unchanged.
-
-Two cases decline the bridge, both deliberately:
-
-| Case | Why |
-| ---- | --- |
-| Accumulator valid extents not compile-time constants | There is no static type to offer; PTOAS reports it rather than codegen inventing a constant |
-| Accumulator valid N narrower than its physical N | A static dst N turns on the rule's `rhs logical N == dst logical N` clause, and the rhs type's valid stays dynamic, so that clause would read the rhs's *physical* N — a fresh mismatch. A partially-valid N needs every GEMV operand re-typed, not just the accumulator |
+Type inference uses the shared Cube operand-pair table. Code generation checks
+that the target supports the selected pair. On A5, a static GEMV tail uses
+instruction-local views of the narrowed inputs and the one-row Acc result.
+The store retains the physical 16-row Acc pitch.
 
 Physical K for a GEMV lhs is a function of the operand dtype: the Mat-to-Left
 extract (`TExtractToAVector`, pto-isa `npu/a5/TExtractCommon.hpp`) requires
 `Cols % (512 / sizeof(dtype)) == 0`, i.e. a whole 512-byte K block — K = 512 for a
 1-byte operand, 256 for 2-byte, 128 for 4-byte.
-
-The contract is split across two layers, because the legal set depends on the
-compilation target while type deduction does not see one. Type deduction
-(`ValidateMatmulOperandDataTypes`, `src/ir/op/type_inference.cpp`) accepts a pair
-that is in the table **or** whose operands share one dtype — the second arm
-preserves the historical "identical lhs and rhs" contract, so dtypes PTOAS would
-reject anyway still reach the backend as they always have. Matmul codegen
-(`CheckMatmulOperandArch`, `src/backend/ascend/pto_ops_elementwise.cpp`) then
-rejects a table pair the configured target lacks (an FP8 or HF8 operand on
-`a2a3`) before PTOAS sees it; pairs outside the table are left to PTOAS, unchanged.
 
 `tensor.matmul` defaults to INT32 for INT8 operands and FP32 for FP8 or HF8
 operands. These are the accumulator dtypes that the unscaled FIXPIPE writeback
@@ -427,10 +378,10 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 | IR / DSL | Contract |
 | -------- | -------- |
 | `tile.load`, `tile.move` | Load non-strided FP8E8M0 scales with TensorLayout `MX_A_ZZ` or `MX_B_NN` into Mat. `pl.load` defaults to Mat. Raw IR must specify `target_memory=Mat`. Move to `LeftScale` or `RightScale` instead of creating a tile there. The source and layout overrides must match row/row/32 (left) or col/col/32 (right). |
-| `tile.matmul_mx` / `pl.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`. Use distinct FP8E8M0 scales of logical shape `[M, K/32]` / `[K/32, N]` and FP32 Acc `[M,N]`. Physical M/K/N align to 16/64/16, with the current FP4 implementation requiring N aligned to 64 and additional boxed tile alignment. Valid K must be a multiple of 64 and equal physical K under the current scale-binding contract. Valid M/N need not be aligned. PyPTO checks constant extents. |
-| `tensor.matmul_mx` | Static oriented 2D data, loaded to Mat before Left/Right staging. Physical logical M/K/N align to 16/64/16 (FP4 staging: 32/64/64); FP8 RHS data and scales are padded to 32-column staging boxes when needed. For FP4, the contiguous axis counts packed bytes: ND shapes `[M,K/2]` / `[K,N/2]`, DN `[M/2,K]` / `[K/2,N]`. Scales and FP32 output retain their logical shapes. The canonical M/K/N of 128/64/64 uses `[128,2]` / `[2,64]` scales in ZZ/NN for both FP8 and FP4. |
+| `tile.matmul_mx` / `pl.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`. Use distinct FP8E8M0 scales of logical shape `[M, K/32]` / `[K/32, N]` and FP32 Acc `[M,N]`. Physical M/K/N align to 16/64/16, with additional alignment for boxed layouts. Valid K must be a multiple of 64 and equal physical K under the current scale-binding contract. Valid M/N need not be aligned. PyPTO checks constant extents. |
+| `tensor.matmul_mx` | Static oriented 2D data, loaded to Mat before Left/Right staging. Physical logical M/K/N align to 16/64/16. FP4 staging pads the Mat tile when its layout requires a larger box; FP8 RHS data and scales are padded to 32-column staging boxes when needed. For FP4, the contiguous axis counts packed bytes: ND shapes `[M,K/2]` / `[K,N/2]`, DN `[M/2,K]` / `[K/2,N]`. Scales and FP32 output retain their logical shapes. The canonical M/K/N of 128/64/64 uses `[128,2]` / `[2,64]` scales in ZZ/NN for both FP8 and FP4. |
 | `tile.matmul_mx_acc` / `pl.matmul_mx_acc`, `tile.matmul_mx_bias` / `pl.matmul_mx_bias` | Acc prepends an accumulator and updates it in place via `set_output_reuses_input(0)`. Its physical and valid M/N must match the result. Bias appends an FP32 `[1,N]` operand. |
-| `tile.gemv_mx`, `tile.gemv_mx_acc`, `tile.gemv_mx_bias` | A5 MX GEMV. The left operand has one physical and valid row. FP8E4M3FN / FP8E5M2 pairs and packed FP4 pairs are supported. The Mat-to-Left row vector moves in 512-byte blocks. Packed FP4 packs along K and requires full valid K/N. The distinct FP8E8M0 scales have shapes `[1, valid_K/32]` and `[valid_K/32, physical_N]`. Load a row-major GM left scale with `MX_A_ND`. The FP32 result uses a 16-row Acc buffer with one valid row. Acc shares input storage and Bias takes FP32 `[1,N]`. |
+| `tile.gemv_mx`, `tile.gemv_mx_acc`, `tile.gemv_mx_bias` | A5 MX GEMV. The left operand has one physical and valid row. FP8E4M3FN / FP8E5M2 pairs and packed FP4 pairs are supported. The Mat-to-Left row vector moves in 512-byte blocks. Packed FP4 packs along K and supports shorter valid K/N. Valid K must be a positive multiple of 64. The distinct FP8E8M0 scales have shapes `[1, valid_K/32]` and `[valid_K/32, physical_N]`. Load a row-major GM left scale with `MX_A_ND`. The FP32 result uses a 16-row Acc buffer with one valid row. Acc shares input storage and Bias takes FP32 `[1,N]`. |
 | `tile.bind_scale_addr` | Creates an empty scale handle at the address derived from an MX payload. |
 | `tile.extract_into` | Writes a Mat window into a bound MX scale or dense, full-valid L0 data destination and returns its SSA alias. |
 | `tile.tget_scale_addr` | Internal DPS binding that updates `dst_scale` in place (`LeftScale↔Left`, `RightScale↔Right`). `InsertMxScaleAddr` inserts it after `InferTileMemorySpace`. |
@@ -457,16 +408,16 @@ PTOAS uses one `loc=scaling`. EmitC recovers the side. UINT8 in that location se
 The tile-only GEMV family uses logical shape `[1, N]` but follows the Cube
 instruction's padded physical contract. Its Acc result has 16 physical rows,
 while its physical column count follows the RHS tile (and must satisfy the
-target's normal C0 alignment); the bias uses the same physical column count.
+target's normal C0 alignment); a bias row must cover the active output columns.
 Their `valid_shape` retains the logical `[K, N]`, `[1, N]`, and `[1, N]`
 regions. The lhs must have exactly one physical and logical row. A single-row Mat load uses `blayout=row_major` and
 `slayout=none_box`, selecting PTO-ISA's row-vector extraction path.
 
-The rhs logical K must cover the lhs logical K. Supported dtype triples
+The rhs and lhs logical K must match. Supported dtype triples
 are `INT8 x INT8 -> INT32` and same-type `FP16`, `BF16`, or `FP32` inputs to
 `FP32`; `gemv_acc` uses that output dtype for `acc`, and `gemv_bias` requires
 the same output dtype for `bias`. The bias valid shape must cover the logical
-output shape `[1, N]`; its valid N may be wider when the physical N matches.
+output shape `[1, N]`; its backing row may be wider.
 
 `tile.gemv_acc` additionally takes the optional `init_cond` predicate — see
 [Conditional accumulator initialization](#conditional-accumulator-initialization-init_cond).

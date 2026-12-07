@@ -2703,8 +2703,16 @@ class TestTileMatMulOps:
         with pytest.raises(ValueError, match="matching physical inner dimensions"):
             tile.matmul(lhs, rhs)
 
-    def test_matmul_allows_rhs_valid_k_to_contain_lhs_valid_k(self):
-        """PTO reads lhs valid K and permits a wider valid window on rhs."""
+    @pytest.mark.parametrize("dtype", [DataType.UINT8, DataType.INT32, DataType.INT64, DataType.FP8E8M0])
+    def test_matmul_rejects_unlisted_same_dtype(self, dtype):
+        span = ir.Span.unknown()
+        lhs = ir.Var("lhs", ir.TileType([16, 64], dtype), span)
+        rhs = ir.Var("rhs", ir.TileType([64, 16], dtype), span)
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
+            tile.matmul(lhs, rhs)
+
+    def test_matmul_rejects_wider_rhs_valid_k(self):
+        """MAD has a single contraction extent."""
         span = ir.Span.unknown()
 
         def dims(*values):
@@ -2729,10 +2737,8 @@ class TestTileMatMulOps:
             span,
         )
 
-        result = tile.matmul(lhs, rhs).type
-        assert isinstance(result, ir.TileType)
-        assert _const_values(result.shape) == [16, 16]
-        assert _valid_of(result) == [16, 16]
+        with pytest.raises(ValueError, match="matching valid K"):
+            tile.matmul(lhs, rhs)
 
     def test_matmul_rejects_rhs_valid_k_smaller_than_lhs(self):
         """The rhs valid K window must contain every lhs K element PTO reads."""
@@ -2760,7 +2766,7 @@ class TestTileMatMulOps:
             span,
         )
 
-        with pytest.raises(ValueError, match="rhs valid K to cover lhs valid K"):
+        with pytest.raises(ValueError, match="matching valid K"):
             tile.matmul(lhs, rhs)
 
     def test_matmul_acc_allows_acc_valid_shape_to_contain_product(self):
@@ -2850,7 +2856,7 @@ class TestTileMatMulOps:
         [
             ((15, 32), (16, 16), (16, 24), "acc valid M"),
             ((16, 23), (16, 16), (16, 24), "acc valid N"),
-            ((16, 32), (16, 16), (15, 24), "rhs valid K"),
+            ((16, 32), (16, 16), (15, 24), "matching valid K"),
         ],
     )
     def test_matmul_acc_rejects_valid_shape_not_containing_product(
@@ -3136,7 +3142,7 @@ class TestTileMatMulOps:
         lhs = ir.Var("lhs", ir.TileType([16, 64], lhs_dtype), span)
         rhs = ir.Var("rhs", ir.TileType([64, 32], rhs_dtype), span)
 
-        with pytest.raises(ValueError, match="identical lhs and rhs data types"):
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.matmul(lhs, rhs)
 
     def test_tile_matmul_mixed_fp8_rejects_tf32_mode(self):
@@ -3331,7 +3337,7 @@ class TestTileMatMulOps:
             span,
         )
 
-        with pytest.raises(ValueError, match="rhs valid K to cover lhs valid K"):
+        with pytest.raises(ValueError, match="matching valid K"):
             tile.gemv(lhs, rhs)
 
     def test_tile_gemv_rejects_unsupported_input_dtype(self):
@@ -3339,9 +3345,7 @@ class TestTileMatMulOps:
         lhs = ir.Var("lhs", ir.TileType([1, 128], DataType.INT16), span)
         rhs = ir.Var("rhs", ir.TileType([128, 128], DataType.INT16), span)
 
-        # A same-dtype pair outside the list clears the "identical lhs and rhs"
-        # arm and is stopped by GEMV's own closed allow-list.
-        with pytest.raises(ValueError, match="supports only INT8"):
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.gemv(lhs, rhs)
 
     # --- A5 FP8 / HF8 operand pairs (pto.tgemv / .acc / .bias) ---------------
@@ -3426,7 +3430,7 @@ class TestTileMatMulOps:
 
         # Reported by matmul's shared operand-pair check, which GEMV's type
         # deduction runs first; either message is a rejection of the same pair.
-        with pytest.raises(ValueError, match="identical lhs and rhs data types"):
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.gemv(lhs, rhs)
 
     def test_tile_gemv_rejects_mixed_input_dtypes(self):
@@ -3434,7 +3438,7 @@ class TestTileMatMulOps:
         lhs = ir.Var("lhs", ir.TileType([1, 128], DataType.FP16), span)
         rhs = ir.Var("rhs", ir.TileType([128, 128], DataType.FP32), span)
 
-        with pytest.raises(ValueError, match="identical lhs and rhs data types"):
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.gemv(lhs, rhs)
 
     def test_tile_gemv_bias_rejects_input_dtype_bias(self):
@@ -4751,7 +4755,7 @@ class TestTileBatchMatMulOps:
         lhs = ir.Var("lhs", lhs_type, span)
         rhs = ir.Var("rhs", rhs_type, span)
 
-        with pytest.raises(ValueError, match="identical"):
+        with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.batch_matmul(lhs, rhs, span)
 
     def test_batch_matmul_int_accumulation(self):
@@ -8735,8 +8739,8 @@ class TestDestinationSpaceLayoutDeduction:
     def test_gemv_bias_uses_the_shared_product_geometry_contract(self):
         """Shared bias geometry preserves GEMV's padded Acc box and valid N."""
         lhs = _partial_tile([1, 64], [1, 48], name="lhs")
-        rhs = _partial_tile([64, 32], [64, 16], name="rhs")
-        bias = _partial_tile([1, 32], [1, 24], name="bias")
+        rhs = _partial_tile([64, 32], [48, 16], name="rhs")
+        bias = _partial_tile([1, 48], [1, 24], name="bias")
 
         result_type = tile.gemv_bias(lhs, rhs, bias).type
 
@@ -9964,8 +9968,12 @@ def test_packed_fp4_extract_and_assemble_native_boundaries(dtype):
     assert extracted.type.get_effective_tile_view().blayout == ir.TileLayout.col_major
     with pytest.raises(ValueError, match="extraction requires zero offset on the packed axis"):
         tile.extract(mat, 1, 64, [16, 64], target_memory=ir.MemorySpace.Left)
+    assert _tile_result_shape(tile.extract(mat, 0, 0, [16, 64], target_memory=ir.MemorySpace.Right)) == [
+        32,
+        32,
+    ]
     with pytest.raises(ValueError, match="cannot change the packed FP4 packing axis"):
-        tile.extract(mat, 0, 0, [16, 64], target_memory=ir.MemorySpace.Right)
+        tile.extract(mat, 0, 8, [16, 64], target_memory=ir.MemorySpace.Right)
 
 
 @pytest.mark.parametrize("namespace", ["tensor", "tile"])

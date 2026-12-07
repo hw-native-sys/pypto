@@ -450,7 +450,7 @@ def test_both_forms_write_exactly_the_destination_valid_rectangle(name):
     assert isinstance(internal_call(name, narrower_product).type, ir.VoidType)
     uncovered_k = matmul_args()
     uncovered_k[1] = matrix_var("rhs", ir.MemorySpace.Right, [64, 32], DataType.FP16, valid_shape=[48, 32])
-    with pytest.raises(ValueError, match="rhs valid K to cover lhs valid K"):
+    with pytest.raises(ValueError, match="matching valid K"):
         internal_call(name, uncovered_k)
 
 

@@ -219,10 +219,9 @@ TypePtr DeduceTensorMatMulType(const std::vector<ExprPtr>& args,
           << "tensor.matmul requires valid_shape rank to match the 2D operand shape";
       const auto& valid_k_lhs = lhs_valid[a_trans ? 0 : 1];
       const auto& valid_k_rhs = rhs_valid[b_trans ? 1 : 0];
-      // Match tile.matmul: PTO contracts over lhs valid K, which rhs must cover.
-      CHECK_SPAN(ProveValidExtentLessEqual(valid_k_lhs, valid_k_rhs) != ProofResult::kFalse, args[0]->span_)
-          << "tensor.matmul requires rhs valid K to cover lhs valid K, but got lhs K="
-          << PythonPrint(valid_k_lhs) << " and rhs K=" << PythonPrint(valid_k_rhs);
+      CHECK_SPAN(ProveValidExtentEqual(valid_k_lhs, valid_k_rhs) != ProofResult::kFalse, args[0]->span_)
+          << "tensor.matmul requires matching valid K, but got lhs K=" << PythonPrint(valid_k_lhs)
+          << " and rhs K=" << PythonPrint(valid_k_rhs);
 
       // The product owns fresh storage. Do not inherit either operand's view
       // layout, strides, padding policy, or memory reference. TensorType removes
@@ -394,11 +393,6 @@ TypePtr DeduceTensorMatMulMxType(const std::vector<ExprPtr>& args,
       << kOpName << " requires matching K dimensions, but got " << k_lhs->value_ << " and " << k_rhs->value_;
   CHECK_SPAN(m->value_ % 16 == 0 && n->value_ % 16 == 0 && k_lhs->value_ % 64 == 0, span)
       << kOpName << " requires M divisible by 16, N divisible by 16, and K divisible by 64";
-  // A 16-row Left box holds 32 logical FP4 rows because the bridge packs two rows per carrier row.
-  CHECK_SPAN(!packed || m->value_ % 32 == 0, span)
-      << kOpName << " requires FP4 logical M divisible by 32 for boxed carrier rows";
-  CHECK_SPAN(!packed || n->value_ % 64 == 0, span)
-      << kOpName << " requires FP4 logical N divisible by 64 for a 32-byte carrier row";
   const int64_t groups = k_lhs->value_ / 32;
   auto check_shape = [span, kOpName](const std::vector<ExprPtr>& shape, int64_t dim0, int64_t dim1,
                                      const char* operand) {

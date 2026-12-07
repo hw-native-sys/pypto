@@ -37,9 +37,9 @@ class SpaceFootprint {
 
   /// Reserve one physical buffer of `slot_size` bytes. Returns its base address and advances the
   /// high-water mark past it. `slot_size` is the buffer's largest member (a base-group's slot size).
-  [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size) {
-    const uint64_t base = current_addr_;
-    current_addr_ = policy_->AlignAddress(current_addr_ + slot_size, space_);
+  [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size, uint64_t alignment = 1) {
+    const uint64_t base = (current_addr_ + alignment - 1) & ~(alignment - 1);
+    current_addr_ = policy_->AlignAddress(base + slot_size, space_);
     return base;
   }
 

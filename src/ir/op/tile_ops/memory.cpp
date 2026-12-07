@@ -98,41 +98,6 @@ void ValidateIntScalarTupleElements(const MakeTuplePtr& tuple, const std::string
   }
 }
 
-// A packed tile counts byte carriers along BLayout's contiguous axis. Changing
-// that axis must preserve logical rows/columns, not the raw carrier shape:
-// row-major [M,K/2] becomes column-major [M/2,K]. PTOAS expands only the
-// destination's packing axis when declaring the ISA tile.
-void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
-                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
-                               const std::string& op_name) {
-  if (!dtype.IsPackedFp4() || source_layout == target_layout) return;
-  CHECK_SPAN(shape.size() >= 2, span)
-      << op_name << ": changing a packed FP4 packing axis requires at least two dimensions";
-  const size_t old_axis = source_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
-  const size_t new_axis = target_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
-  auto convert = [&](std::vector<ExprPtr>& dims) {
-    if (dims.empty()) return;
-    auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
-    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
-    CHECK_SPAN(DimensionsEqual(MakeFloorMod(dims[new_axis], two, span), zero), span)
-        << op_name << ": packed FP4 layout conversion requires an even extent on the new packing axis";
-    if (auto extent = As<ConstInt>(dims[new_axis])) {
-      dims[new_axis] = std::make_shared<ConstInt>(extent->value_ / 2, extent->dtype(), span);
-    } else {
-      dims[new_axis] = MakeFloorDiv(dims[new_axis], two, span);
-    }
-    if (auto extent = As<ConstInt>(dims[old_axis])) {
-      CHECK_SPAN(extent->value_ <= std::numeric_limits<int64_t>::max() / 2, span)
-          << op_name << ": packed FP4 layout conversion extent overflows int64";
-      dims[old_axis] = std::make_shared<ConstInt>(extent->value_ * 2, extent->dtype(), span);
-    } else {
-      dims[old_axis] = MakeMul(dims[old_axis], two, span);
-    }
-  };
-  convert(shape);
-  convert(view.valid_shape);
-}
-
 }  // namespace
 
 TypePtr DeduceTileGetBlockIdxType(const std::vector<ExprPtr>& args,
@@ -1109,14 +1074,15 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
                               source_view.blayout == TileLayout::row_major && phys_rows &&
                               phys_rows->value_ == 1;
   const bool packed_left_vector = to_left_vector && out_dtype.IsPackedFp4();
-  if (packed_left_vector) {
+  if (to_left_vector) {
     const auto cols = As<ConstInt>(input_shape[1]);
     constexpr int64_t kCubeFractalBytes = 512;
-    // A5 copies a whole 512-byte L0A vector block even when fewer K values are
-    // active. Packed FP4 IR columns already count bytes.
-    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % kCubeFractalBytes == 0), args[0]->span_)
-        << op_name
-        << " requires an A5 packed FP4 Mat-to-Left row vector to be physically "
+    // TExtractToAVector copies whole blocks for every payload type. For packed FP4,
+    // an IR column counts one byte carrier with two logical K values.
+    const auto block_cols = kCubeFractalBytes / static_cast<int64_t>(out_dtype.GetByte());
+    CHECK_SPAN(!cols || (cols->value_ > 0 && cols->value_ % block_cols == 0), args[0]->span_)
+        << op_name << " requires a " << out_dtype.ToString()
+        << " Mat-to-Left row vector to be physically "
            "padded to a multiple of 512 bytes; keep K in valid_shape";
   }
   if (!packed_left_vector) {

@@ -143,19 +143,6 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
     };
     CHECK(is_one_row(m_phys) && is_one_row(m_valid))
         << "The operator " << op_name << " requires lhs physical and valid M to be 1";
-    // PTOAS cannot give a packed FP4 descriptor an instruction-local static
-    // valid view with TRESHAPE. The assembler compares the physical extents
-    // of these descriptors, so packed inputs need matching full valid extents.
-    CHECK(!lhs_type->dtype_.IsPackedFp4() ||
-          (ProveValidExtentEqual(k_valid_lhs, k_phys_lhs) == ProofResult::kTrue &&
-           ProveValidExtentEqual(k_valid_rhs, k_phys_rhs) == ProofResult::kTrue &&
-           ProveValidExtentEqual(n_valid, n_phys) == ProofResult::kTrue))
-        << "The operator " << op_name << " requires full valid K and N for packed FP4";
-    // The standard one-row Mat-to-Left path loads a complete 512-byte block.
-    const int64_t k_align = lhs_type->dtype_.IsPackedFp4() ? 1024 : 512;
-    CHECK(!k_phys_lhs_c || (k_phys_lhs_c->value_ > 0 && k_phys_lhs_c->value_ % k_align == 0))
-        << "The operator " << op_name << " requires lhs physical K divisible by " << k_align
-        << " for a 512-byte L0A vector block";
   } else {
     auto m_phys_c = As<ConstInt>(m_phys);
     auto n_phys_c = As<ConstInt>(n_phys);
@@ -165,7 +152,7 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
           << " requires physical M divisible by 16 (ISA/PTOAS tmatmul_mx), but got M=" << m_phys_c->value_;
     }
     if (n_phys_c) {
-      int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 16;
+      int64_t n_align = 16;
       if (IsMxFp8DataType(rhs_type->dtype_)) {
         const auto box = tile_view_semantics::GetBoxedTileAlignment(*rhs_type);
         if (box && box->cols > n_align) n_align = box->cols;
@@ -353,17 +340,10 @@ TypePtr DeduceTileMatMulMxBiasType(const std::vector<ExprPtr>& args,
   std::vector<ExprPtr> mx_args = {args[0], args[1], args[2], args[3]};
   auto out_type = DeduceTileMatMulMxType(mx_args, kwargs, op_name, is_gemv);
   auto out_tile = As<TileType>(out_type);
-  auto n_out = As<ConstInt>(out_tile->shape_[1]);
   auto bias_rows = As<ConstInt>(bias_type->shape_[0]);
-  auto bias_cols = As<ConstInt>(bias_type->shape_[1]);
   if (bias_rows) {
     CHECK(bias_rows->value_ == 1) << "The operator " << op_name << " requires bias shape [1, N]";
   }
-  if (n_out && bias_cols) {
-    CHECK(n_out->value_ == bias_cols->value_)
-        << "The operator " << op_name << " requires bias cols to match N";
-  }
-
   const auto out_valid = GetValidShape(out_tile);
   auto bias_valid_rows = As<ConstInt>(bias_valid[0]);
   if (bias_valid_rows) {
@@ -371,7 +351,8 @@ TypePtr DeduceTileMatMulMxBiasType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name << " requires bias valid rows to be 1, but got "
         << bias_valid_rows->value_;
   }
-  CheckDimMatch(out_valid[1], bias_valid[1], op_name, "bias", "valid", "cols");
+  CHECK(ProveValidExtentLessEqual(out_valid[1], bias_valid[1]) != ProofResult::kFalse)
+      << "The operator " << op_name << " requires bias valid N to cover output valid N";
   return out_type;
 }
 
@@ -385,7 +366,7 @@ REGISTER_OP("tile.matmul_mx")
     .add_argument(
         "rhs",
         "Right-hand side tile (TileType, 2D, FP8 E4M3/E5M2 or packed FP4); physical K % 64 == 0, N % 16 "
-        "== 0 (64 for FP4)")
+        "== 0")
     .add_argument("rhs_scale", "Right scale tile (TileType, 2D, FP8E8M0); physical/valid [ceil(K/32), N]")
     .set_attr<int>("acc_phase")
     .set_input_memory(0, MemorySpace::Left)

@@ -75,11 +75,6 @@ inline constexpr uint8_t kMatmulGemvMx = kMatmulGemv | static_cast<uint8_t>(Cube
  * ``pto.tmatmul``), so every row belongs to both. A5 MX accepts all four E4M3FN/E5M2
  * pairs. Packed FP4 MX pairs use separate logical-shape and carrier checks.
  *
- * The ``kGemv`` bits are not decoration: ``CheckMatmulOperandArch`` skips the
- * architecture check entirely for a pair it cannot find here, so clearing one
- * would silently stop rejecting that pair on a2a3. GEMV's own dtype allow-list is
- * written out longhand in ``ValidateGemvInputDtypes``, and a ``static_assert``
- * there holds the two in agreement.
  */
 inline constexpr CubeOperandPair kCubeOperandPairs[] = {
     {DataType::INT8, DataType::INT8, DataType::INT32, kCubeArchAll, cube_operand_detail::kMatmulGemv},

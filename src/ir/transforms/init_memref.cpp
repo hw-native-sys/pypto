@@ -46,6 +46,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
@@ -506,6 +507,7 @@ class MaterializePtoScratchMutator : public IRMutator {
 
 /// Slot geometry derived for one declared allocation.
 struct DeclaredAlloc {
+  uint64_t slot_alignment = 1;
   uint64_t slot_size = 0;  ///< Bytes per slot — the largest tile bound to any slot
   /// How many slots the author declared; 0 until the first binding records it.
   /// The sentinel must be a value a real declaration can never carry — 1 would
@@ -631,8 +633,11 @@ bool IsDenseVectorPrefix(const CallPtr& call, const ShapedTypePtr& parent, const
 /// (the largest bound tile) and checking the bound tiles agree on memory space.
 class DeclaredAllocCollector : public IRVisitor {
  public:
-  DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors)
-      : backend_(target), align_vectors_(align_vectors) {}
+  DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors,
+                         const StmtPtr& body)
+      : backend_(target),
+        align_vectors_(align_vectors),
+        mx_fp8_bases_(memref_collectors::CollectMxFp8Bases(body, &has_unbound_mx_fp8_)) {}
 
   DeclaredAllocMap buffers;
 
@@ -663,7 +668,17 @@ class DeclaredAllocCollector : public IRVisitor {
     auto& alloc = buffers[base.get()];
     // One slot must hold the largest tile bound to ANY slot: the slots are
     // uniform, so a per-slot size would make the stride inconsistent.
-    alloc.slot_size = std::max(alloc.slot_size, *size);
+    if (binding->slot_count_ > 1 && (space == MemorySpace::Left || space == MemorySpace::Right ||
+                                     space == MemorySpace::Acc || space == MemorySpace::Bias)) {
+      DefaultMemoryAllocatorPolicy policy;
+      auto alignment = policy.AlignAddress(1, space);
+      if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
+          (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get())))
+        alignment = 1024;
+      alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
+    }
+    alloc.slot_size =
+        (std::max(alloc.slot_size, *size) + alloc.slot_alignment - 1) & ~(alloc.slot_alignment - 1);
 
     CHECK_SPAN(binding->slot_count_ >= 1, var->span_)
         << "Declared allocation '" << base->name_hint_ << "' must have at least one slot, got "
@@ -688,6 +703,8 @@ class DeclaredAllocCollector : public IRVisitor {
 
   const backend::Backend* backend_ = nullptr;
   const VectorCastAlignment& align_vectors_;
+  bool has_unbound_mx_fp8_ = false;
+  std::set<const Var*> mx_fp8_bases_;
   std::map<const Var*, MemorySpace> spaces_;
 };
 
@@ -1451,7 +1468,7 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
   // bound to it, which is only known after the whole function has been seen.
   VectorCastAlignment align_vectors(normalized_func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
   if (align_vectors.enabled) align_vectors.VisitStmt(normalized_func->body_);
-  DeclaredAllocCollector declared_alloc_collector(target, align_vectors);
+  DeclaredAllocCollector declared_alloc_collector(target, align_vectors, normalized_func->body_);
   declared_alloc_collector.VisitStmt(normalized_func->body_);
   const DeclaredAllocMap& declared_allocs = declared_alloc_collector.buffers;
 

@@ -2793,6 +2793,155 @@ bool PTOCodegen::IsLocallyBoundTileName(const std::string& ssa_name) const {
          fs_.locally_bound_subview_names.count(root) > 0;
 }
 
+void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, bool mx) {
+  auto require_alignment = [&](const std::string& addr, int64_t alignment) {
+    const auto rem = NewTemp(), ok = NewTemp();
+    Emit(rem + " = arith.remui " + addr + ", " + GetOrEmitConstant(alignment, DataType::INT64) + " : i64");
+    Emit(ok + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INT64) + " : i64");
+    Emit("pto.assert " + ok + " {message = \"unaligned Cube operand address\"} : i1");
+  };
+  auto check_address = [&](const ir::TypePtr& type, const std::string& ssa, int64_t alignment) {
+    const auto tile = As<ir::TileType>(type);
+    const auto buffer = As<ir::BufferType>(type);
+    const auto space = tile ? tile->GetMemorySpace() : std::optional<ir::MemorySpace>(buffer->memory_space_);
+    if (!space) return;
+    const auto* subview = FindSubviewAncestor(ssa);
+    if (tile && !subview && !IsParameterBackedTile(tile)) {
+      // PTOAS aligns fresh allocations. For addressed tiles, AllocateMemoryAddr
+      // has already folded the base and any declared slot displacement.
+      if (!emit_tile_addr_ || !tile->memref_.value_or(nullptr)) return;
+      const auto& offset = ir::GetDefinedMemRef(tile)->byte_offset_;
+      if (auto fixed = ir::GetConstantDimension(offset)) {
+        CHECK_SPAN(*fixed >= 0 && *fixed % alignment == 0, op->span_)
+            << op->op_->name_ << " requires a " << alignment << "-byte aligned "
+            << ir::MemorySpaceToString(*space) << " address, got " << *fixed;
+      } else {
+        require_alignment(EmitCastToI64(offset, GetExprAsCode(offset)), alignment);
+      }
+      return;
+    }
+    if (*space == ir::MemorySpace::Bias) {
+      // Bias is one contiguous row. PTO-ISA exposes its address as an integer,
+      // so use the original base and column displacements for a sliced row.
+      auto addr = GetOrEmitConstant(int64_t{0}, DataType::INT64);
+      const auto bytes = GetOrEmitConstant(static_cast<int64_t>(tile->dtype_.GetByte()), DataType::INT64);
+      std::string root = ssa;
+      while (const auto* view = FindSubviewAncestor(root)) {
+        const auto col = EmitCastToI64(view->col_offset, GetExprAsCode(view->col_offset));
+        const auto displacement = NewTemp(), next = NewTemp();
+        Emit(displacement + " = arith.muli " + col + ", " + bytes + " : i64");
+        Emit(next + " = arith.addi " + addr + ", " + displacement + " : i64");
+        addr = next;
+        root = view->source_ssa;
+      }
+      auto it = fs_.ssa_to_tile_type.find(root);
+      if (emit_tile_addr_ && it != fs_.ssa_to_tile_type.end() && it->second->memref_.value_or(nullptr)) {
+        const auto base = ir::GetDefinedMemRef(it->second)->byte_offset_;
+        const auto sum = NewTemp();
+        Emit(sum + " = arith.addi " + addr + ", " + EmitCastToI64(base, GetExprAsCode(base)) + " : i64");
+        addr = sum;
+      }
+      require_alignment(addr, alignment);
+      return;
+    }
+    // A boxed subview's logical MemRef offset is not its physical byte offset.
+    // Buffer IR likewise exposes the final descriptor (including slot selection).
+    const std::string ptr_type = "!pto.ptr<" + GetTypeString(tile ? tile->dtype_ : buffer->dtype_) + ", " +
+                                 MemorySpaceToMLIR(*space) + ">";
+    const auto ptr = NewTemp(), addr = NewTemp();
+    Emit(ptr + " = pto.tile_buf_addr " + ssa + " : " + GetSSATileBufType(ssa) + " -> " + ptr_type);
+    Emit(addr + " = pto.castptr " + ptr + " : " + ptr_type + " -> i64");
+    require_alignment(addr, alignment);
+  };
+  for (const size_t i : {lhs, rhs}) {
+    const auto& arg = op->args_[i];
+    const auto tile = As<ir::TileType>(arg->GetType());
+    check_address(arg->GetType(), GetExprAsCode(arg),
+                  mx && tile && ir::IsMxFp8DataType(tile->dtype_) ? 1024 : 512);
+  }
+  if (auto result = GetCurrentResultTileType()) check_address(result, GetCurrentResultTarget(), 1024);
+  const auto& last = op->args_.back();
+  if (As<ir::BufferType>(last->GetType())) check_address(last->GetType(), GetExprAsCode(last), 1024);
+  if (auto bias = As<ir::TileType>(last->GetType()); bias && bias->GetMemorySpace() == ir::MemorySpace::Bias)
+    check_address(bias, GetExprAsCode(last), 64);
+  // Fetch symbolic extents from the live descriptor, in logical elements even for FP4.
+  // Buffer IR represents a dynamic dimension by -1; Tile IR carries an expression.
+  struct Extent {
+    std::optional<int64_t> value;
+    std::string ssa;
+  };
+  std::map<size_t, std::pair<std::string, std::string>> live_shapes;
+  auto live_dimension = [&](size_t index, size_t axis) {
+    auto [it, fresh] = live_shapes.try_emplace(index);
+    if (fresh) {
+      const auto& operand = op->args_[index];
+      it->second = {NewTemp(), NewTemp()};
+      Emit(it->second.first + ", " + it->second.second + " = pto.get_validshape " + GetExprAsCode(operand) +
+           " : " + GetExprTypeAnnotation(operand));
+    }
+    return axis == 0 ? it->second.first : it->second.second;
+  };
+  auto extent = [&](size_t index, size_t axis) -> Extent {
+    const auto& arg = op->args_[index];
+    std::optional<int64_t> value;
+    if (auto tile = As<ir::TileType>(arg->GetType())) {
+      value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
+    } else {
+      const auto buffer = As<ir::BufferType>(arg->GetType());
+      INTERNAL_CHECK(buffer) << "Internal error: matrix instruction operand must be a tile or buffer";
+      if (buffer->valid_shape_[axis] >= 0) value = buffer->valid_shape_[axis];
+    }
+    if (value) {
+      // MX type deduction owns the constant range and alignment contract.
+      CHECK_SPAN(mx || (*value > 0 && *value <= 4095), op->span_)
+          << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
+      return {value, ""};
+    }
+    const auto dim = live_dimension(index, axis);
+    const auto lo = NewTemp(), hi = NewTemp(), ok = NewTemp();
+    Emit(lo + " = arith.cmpi sgt, " + dim + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
+         " : index");
+    Emit(hi + " = arith.cmpi sle, " + dim + ", " + GetOrEmitConstant(int64_t{4095}, DataType::INDEX) +
+         " : index");
+    Emit(ok + " = arith.andi " + lo + ", " + hi + " : i1");
+    Emit("pto.assert " + ok + " {message = \"MAD valid extent outside [1,4095]\"} : i1");
+    return {std::nullopt, dim};
+  };
+  extent(lhs, 0);
+  const auto n = extent(rhs, 1);
+  const auto a = extent(lhs, 1), b = extent(rhs, 0);
+  auto as_index = [&](const Extent& e) {
+    return e.value ? GetOrEmitConstant(*e.value, DataType::INDEX) : e.ssa;
+  };
+  if (const auto bias = As<ir::TileType>(last->GetType());
+      bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
+    const auto width = ir::GetConstantDimension(ir::GetValidShape(bias)[1]);
+    if (!n.value || !width) {
+      const size_t bias_index = op->args_.size() - 1;
+      const auto bias_width =
+          width ? GetOrEmitConstant(*width, DataType::INDEX) : live_dimension(bias_index, 1);
+      const auto ok = NewTemp();
+      Emit(ok + " = arith.cmpi sge, " + bias_width + ", " + as_index(n) + " : index");
+      Emit("pto.assert " + ok + " {message = \"bias row must cover MAD valid N\"} : i1");
+    }
+  }
+  if (!a.value || !b.value) {
+    auto equal = NewTemp();
+    Emit(equal + " = arith.cmpi eq, " + as_index(a) + ", " + as_index(b) + " : index");
+    Emit("pto.assert " + equal + " {message = \"MAD operands require matching valid K\"} : i1");
+  } else {
+    CHECK_SPAN(*a.value == *b.value, op->span_) << op->op_->name_ << " requires matching valid K";
+  }
+  if (mx && (!a.value || !b.value)) {
+    auto rem = NewTemp(), aligned = NewTemp();
+    Emit(rem + " = arith.remui " + (a.value ? b.ssa : a.ssa) + ", " +
+         GetOrEmitConstant(int64_t{64}, DataType::INDEX) + " : index");
+    Emit(aligned + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
+         " : index");
+    Emit("pto.assert " + aligned + " {message = \"MAD_MX valid K must be divisible by 64\"} : i1");
+  }
+}
+
 std::string PTOCodegen::EnsureTileView(
     const std::string& source, const std::string& source_type,
     const std::shared_ptr<const ir::TileType>& tile_type, const std::string& name_hint,

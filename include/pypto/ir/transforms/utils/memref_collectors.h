@@ -29,7 +29,9 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -38,6 +40,32 @@ namespace memref_collectors {
 // ============================================================================
 // Visitor-based collector
 // ============================================================================
+
+/// A5 MAD_MX requires 1024-byte payload addresses for FP8. Track the backing
+/// allocation so that views and ordinary operands sharing it inherit the alignment.
+inline std::set<const Var*> CollectMxFp8Bases(const StmtPtr& body, bool* has_unbound = nullptr) {
+  class Collector : public IRVisitor {
+   public:
+    std::set<const Var*> bases;
+    bool unbound = false;
+
+    void VisitExpr_(const CallPtr& op) override {
+      for (const auto& [data, scale] : op_predicates::GetMxDataScalePairs(op)) {
+        const auto tile = As<TileType>(op->args_[data]->GetType());
+        if (!tile || !IsMxFp8DataType(tile->dtype_)) continue;
+        const auto ref = tile->memref_.value_or(nullptr);
+        if (ref && ref->base_)
+          bases.insert(ref->base_.get());
+        else
+          unbound = true;  // An operand can still be unbound before InitMemRef.
+      }
+      IRVisitor::VisitExpr_(op);
+    }
+  } collector;
+  collector.VisitStmt(body);
+  if (has_unbound) *has_unbound = collector.unbound;
+  return collector.bases;
+}
 
 /// Collects unique (MemRefPtr, MemorySpace) pairs from TileType variables.
 ///

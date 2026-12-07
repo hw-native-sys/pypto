@@ -999,6 +999,48 @@ def test_matrix_descriptor_renders_its_space_and_fractal_layout(space, dtype, lo
     assert "blayout=col_major, slayout=row_major" in declaration and "v_row=32, v_col=64" in declaration
 
 
+@pytest.mark.parametrize("active_k", [0, 1, 4095, 4096, None])
+def test_cube_instruction_valid_k_range(tmp_path, active_k):
+    dynamic = active_k is None
+    ka, kb = _scalar("ka"), _scalar("kb")
+    valid_k = -1 if dynamic else active_k
+    left = ir.BufferType(
+        [16, 4096],
+        DataType.FP16,
+        ir.MemorySpace.Left,
+        [16, valid_k],
+        ir.TileLayout.col_major,
+        ir.TileLayout.row_major,
+        512,
+    )
+    right = ir.BufferType(
+        [4096, 16],
+        DataType.FP16,
+        ir.MemorySpace.Right,
+        [valid_k, 16],
+        ir.TileLayout.row_major,
+        ir.TileLayout.col_major,
+        512,
+    )
+    a, alloc_a = _alloc("a", left, [ka] if dynamic else [], _int(0))
+    b, alloc_b = _alloc("b", right, [kb] if dynamic else [], _int(0))
+    c, alloc_c = _alloc("c", _matrix_type(ir.MemorySpace.Acc, (16, 16), DataType.FP32), address=_int(0))
+    program = _program(
+        [alloc_a, alloc_b, alloc_c, _eval("buffer.matmul", a, b, c)],
+        [ka, kb] if dynamic else [],
+        ir_stage=ir.FunctionIRStage.Buffer,
+    )
+    if active_k in (0, 4096):
+        with pytest.raises(ValueError, match="between 1 and 4095"):
+            _emit(program)
+        return
+    text = _emit(program)
+    assert "pto.tmatmul " in text
+    assert ("MAD operands require matching valid K" in text) == dynamic
+    assert ("MAD valid extent outside [1,4095]" in text) == dynamic
+    _compile_native(tmp_path, text, addressed=True)
+
+
 def test_matrix_descriptor_rejects_types_the_cube_cannot_hold():
     _, allocation = _alloc("operand", _matrix_type(ir.MemorySpace.Acc, (32, 64), DataType.FP16))
     with pytest.raises(ValueError, match="cube operands or FP32/INT32 accumulators in Acc"):

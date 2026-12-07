@@ -331,15 +331,8 @@ DataType MatmulAccumulatorDataType(DataType lhs, DataType rhs);
 /**
  * @brief Validate a matmul operand pair and return its accumulator dtype
  *
- * Accepts a pair when it is a known-good Cube matmul pair (``backend::
- * kCubeOperandPairs``, which on A5 includes the mixed FP8 orders E4M3FN x E5M2
- * and E5M2 x E4M3FN) **or** when both operands share one dtype. The second arm
- * preserves the historical "identical lhs and rhs" contract: dtypes PTOAS would
- * reject anyway still reach it as they always have, and only the backend's own
- * check rejects them. Per-architecture availability is not decided here — the
- * same DSL program is legal or not depending on the compilation target, which
- * type deduction does not see; the matmul codegen checks it against the
- * configured backend instead.
+ * Checks the shared Cube operand-pair table; availability on the configured
+ * architecture is checked at instruction emission.
  *
  * @param lhs Left operand element type
  * @param rhs Right operand element type
@@ -902,6 +895,11 @@ inline void StampCompactForNarrowedAccRows(TileView& dst, const std::vector<Expr
 /// byte-carrier extents along the contiguous layout axis. Requires rank two.
 [[nodiscard]] std::vector<ExprPtr> GetMatmulLogicalShape(const TileTypePtr& tile,
                                                          bool use_valid_shape = false);
+
+/// Preserve logical geometry when a packed FP4 DMA changes the carrier axis.
+void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
+                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
+                               const std::string& op_name);
 
 namespace detail {
 

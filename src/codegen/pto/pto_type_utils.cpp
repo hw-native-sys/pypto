@@ -277,8 +277,15 @@ void CheckBoxedTileExtents(const DataType& dtype, std::optional<ir::MemorySpace>
   if (!box) return;
   // Plain locals rather than a structured binding: the lambda below captures
   // them, which C++17 does not allow for binding names.
-  const int64_t inner_rows = box->first;
-  const int64_t inner_cols = box->second;
+  // BoxGranularity uses bytes. Convert each logical FP4 box to the
+  // carrier units of TileTypeComponents on the axis packed in this space.
+  const auto axis = GetPtoFp4LogicalAxis(space ? MemorySpaceToMLIR(*space) : "", components.dtype_str,
+                                         components.blayout, components.rows);
+  const int64_t logical_rows = box->first * (axis && components.slayout == ir::TileLayout::col_major ? 2 : 1);
+  const int64_t logical_cols =
+      box->second * (axis && components.slayout == ir::TileLayout::row_major ? 2 : 1);
+  const int64_t inner_rows = logical_rows / (axis == 0 ? 2 : 1);
+  const int64_t inner_cols = logical_cols / (axis == 1 ? 2 : 1);
 
   const std::string where = space.has_value() ? ir::MemorySpaceToString(*space) : std::string("unresolved");
   auto report = [&](const char* axis, int64_t extent, int64_t inner) {

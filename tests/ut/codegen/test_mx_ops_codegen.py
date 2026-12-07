@@ -1090,16 +1090,16 @@ class Program:
     @pytest.mark.parametrize(
         "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
     )
-    @pytest.mark.parametrize("m", [32, 64])
+    @pytest.mark.parametrize(("m", "n"), [(32, 192), (64, 192), (16, 16)])
     @pytest.mark.parametrize("lhs_dtype", [pl.FP4E2M1X2, pl.FP4E1M2X2])
     @pytest.mark.parametrize("rhs_dtype", [pl.FP4E2M1X2, pl.FP4E1M2X2])
     @pytest.mark.parametrize("lhs_layout", [pl.ND, pl.DN])
     @pytest.mark.parametrize("rhs_layout", [pl.ND, pl.DN])
     def test_tensor_native_fp4_matmul(
-        self, lhs_dtype, rhs_dtype, lhs_layout, rhs_layout, planner, m, tmp_path
+        self, lhs_dtype, rhs_dtype, lhs_layout, rhs_layout, planner, m, n, tmp_path
     ):
         lhs_rows, lhs_cols = (m // 2, 128) if lhs_layout == pl.DN else (m, 64)
-        rhs_rows, rhs_cols = (64, 192) if rhs_layout == pl.DN else (128, 96)
+        rhs_rows, rhs_cols = (64, n) if rhs_layout == pl.DN else (128, n // 2)
         lhs_s0, lhs_s1 = (1, lhs_rows) if lhs_layout == pl.DN else (lhs_cols, 1)
         rhs_s0, rhs_s1 = (1, rhs_rows) if rhs_layout == pl.DN else (rhs_cols, 1)
 
@@ -1115,9 +1115,9 @@ class Program:
                 b: pl.Tensor[
                     [rhs_rows, rhs_cols], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)
                 ],
-                sb: pl.Tensor[[4, 192], pl.FP8E8M0, pl.MX_B_NN],
-                out: pl.Out[pl.Tensor[[m, 192], pl.FP32]],
-            ) -> pl.Tensor[[m, 192], pl.FP32]:
+                sb: pl.Tensor[[4, n], pl.FP8E8M0, pl.MX_B_NN],
+                out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
+            ) -> pl.Tensor[[m, n], pl.FP32]:
                 out = pl.assemble(out, pl.matmul_mx(a, sa, b, sb), [0, 0])
                 return out
 
@@ -1133,8 +1133,8 @@ class Program:
         rhs_token = "f4E2M1x2" if rhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
         assert "pto.tcvt" not in mlir
         assert f"loc=left, dtype=!pto.{lhs_token}, rows={m}, cols=128" in mlir
-        assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols=192" in mlir
-        assert f"loc=acc, dtype=f32, rows={m}, cols=192" in mlir
+        assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols={n}" in mlir
+        assert f"loc=acc, dtype=f32, rows={m}, cols={n}" in mlir
         assert "pto.tmatmul.mx" in mlir
         _assert_fixed_mx_scale_addresses(mlir)
         cpp = _assemble_mx(mlir, tmp_path)
@@ -1144,19 +1144,22 @@ class Program:
         "memory, physical, valid",
         [
             (pl.Mem.Vec, (16, 32), (8, 32)),
-            (pl.Mem.Mat, (32, 32), (16, 32)),
-            (pl.Mem.Left, (32, 32), (16, 32)),
-            (pl.Mem.Right, (32, 64), (8, 64)),
+            (pl.Mem.Mat, (32, 64), (16, 32)),
+            (pl.Mem.Left, (32, 64), (16, 32)),
+            (pl.Mem.Right, (64, 64), (8, 64)),
         ],
     )
     def test_fp4_set_validshape_uses_memory_space_units(self, memory, physical, valid):
-        carrier_rows = 32 if memory == pl.Mem.Right else 16
+        carrier_rows = 64 if memory == pl.Mem.Right else 16
+        carrier_cols = 64 if memory in (pl.Mem.Mat, pl.Mem.Left) else 32
 
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def main(self):
-                created = pl.tile.create([carrier_rows, 32], dtype=pl.FP4E2M1X2, target_memory=memory)
+                created = pl.tile.create(
+                    [carrier_rows, carrier_cols], dtype=pl.FP4E2M1X2, target_memory=memory
+                )
                 pl.set_validshape(created, 8, 32)
 
         mlir = _emit_incore_mlir(Program)
@@ -2591,7 +2594,8 @@ def test_mx_scale_gather_two_pages_has_expected_b_nn_bytes(tmp_path):
 
 @pytest.mark.parametrize("use_gemv", [False, True], ids=["gemm", "gemv"])
 @pytest.mark.parametrize("assemble", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)])
-def test_mx_matrix_family_accumulation_phases(tmp_path, use_gemv, assemble):
+@pytest.mark.parametrize("bias_n, active_n", [(64, 32), (16, 16)])
+def test_mx_matrix_family_accumulation_phases(tmp_path, use_gemv, assemble, bias_n, active_n):
     m = 1 if use_gemv else 16
     family = "gemv_mx" if use_gemv else "matmul_mx"
     a_scale_layout = "MX_A_ND" if use_gemv else "MX_A_ZZ"
@@ -2607,15 +2611,15 @@ class Program:
         a_s: pl.Tensor[[{m}, 4], pl.FP8E8M0, pl.{a_scale_layout}],
         b: pl.Tensor[[128, 32], pl.FP8E5M2],
         b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
-        bias: pl.Tensor[[1, 32], pl.FP32],
+        bias: pl.Tensor[[1, {bias_n}], pl.FP32],
         out: pl.Out[pl.Tensor[[{m}, 32], pl.FP32]],
         out_bias: pl.Out[pl.Tensor[[{m}, 32], pl.FP32]],
     ):
         lhs = pl.load(a, [0, 0], [{m}, {lhs_k_physical}], valid_shape=[{m}, 128])
         lhs_scale = pl.load(a_s, [0, 0], [{m}, 4])
-        rhs = pl.load(b, [0, 0], [128, 32])
-        rhs_scale = pl.load(b_s, [0, 0], [4, 32])
-        bias_tile = pl.load(bias, [0, 0], [1, 32])
+        rhs = pl.load(b, [0, 0], [128, 32], valid_shape=[128, {active_n}])
+        rhs_scale = pl.load(b_s, [0, 0], [4, 32], valid_shape=[4, {active_n}])
+        bias_tile = pl.load(bias, [0, 0], [1, {bias_n}])
         c = pl.{family}(lhs, lhs_scale, rhs, rhs_scale, acc_phase=pl.AccPhase.Partial)
         c = pl.{family}_acc(c, lhs, lhs_scale, rhs, rhs_scale, acc_phase=pl.AccPhase.Final)
         pl.store(c, [0, 0], out, st_phase=pl.STPhase.Final)
@@ -2645,25 +2649,65 @@ class Program:
         assert cpp.count(f"{intrinsic}<pto::AccPhase::Final>(") == 2
 
 
+def test_mx_fp8_alignment_depends_on_the_consumer():
+    reset_for_testing()
+    set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def main(
+            self,
+            sa: pl.Tensor[[1, 16], pl.FP8E8M0, pl.MX_A_ND],
+            sb: pl.Tensor[[16, 32], pl.FP8E8M0, pl.MX_B_NN],
+        ):
+            first = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            scaled = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            plain = pl.tile.create([1, 512], pl.FP8E4M3FN, target_memory=pl.Mem.Left)
+            right = pl.tile.create([512, 32], pl.FP8E5M2, target_memory=pl.Mem.Right)
+            scale_a = pl.move(pl.load(sa, [0, 0], [1, 16]), pl.Mem.LeftScale)
+            scale_b = pl.move(pl.load(sb, [0, 0], [16, 32]), pl.Mem.RightScale)
+            _a = pl.gemv(first, right)
+            _b = pl.gemv_mx(scaled, scale_a, right, scale_b)
+            _c = pl.gemv(plain, right)
+
+    program = passes.allocate_memory_addr()(passes.init_mem_ref()(Program))
+    body = next(iter(program.functions.values())).body
+    assert isinstance(body, ir.SeqStmts)
+    offsets = {}
+    for stmt in body.stmts:
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.var.type, ir.TileType):
+            ref = stmt.var.type.memref
+            if ref is not None and isinstance(ref.byte_offset_, ir.ConstInt):
+                offsets[stmt.var.name_hint] = ref.byte_offset_.value
+    assert [offsets[name] for name in ("first", "scaled", "plain")] == [0, 1024, 1536]
+
+
 @pytest.mark.ptoas_compile
-def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path):
+@pytest.mark.parametrize(("active_k", "active_n"), [(1024, 64), (64, 32)])
+def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active_n):
+    groups = active_k // 32
+    carrier_k = active_k // 2
+
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
             a: pl.Tensor[[1, 512], pl.FP4E2M1X2],
-            a_s: pl.Tensor[[1, 32], pl.FP8E8M0, pl.MX_A_ND],
+            a_s: pl.Tensor[[1, groups], pl.FP8E8M0, pl.MX_A_ND],
             b: pl.Tensor[[64, 512], pl.FP4E1M2X2],
-            b_s: pl.Tensor[[32, 64], pl.FP8E8M0, pl.MX_B_NN],
+            b_s: pl.Tensor[[groups, 64], pl.FP8E8M0, pl.MX_B_NN],
             out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
         ):
-            lhs_mat = pl.load(a, [0, 0], [1, 512], target_memory=pl.Mem.Mat)
+            lhs_mat = pl.load(a, [0, 0], [1, 512], valid_shape=[1, carrier_k], target_memory=pl.Mem.Mat)
             lhs = pl.move(lhs_mat, pl.Mem.Left)
-            rhs_nk = pl.load(b, [0, 0], [64, 512], target_memory=pl.Mem.Mat)
+            rhs_nk = pl.load(
+                b, [0, 0], [64, 512], valid_shape=[active_n, carrier_k], target_memory=pl.Mem.Mat
+            )
             rhs = pl.move(pl.tile.transpose_view(rhs_nk), pl.Mem.Right)
-            lhs_scale = pl.load(a_s, [0, 0], [1, 32])
-            rhs_scale = pl.load(b_s, [0, 0], [32, 64])
+            lhs_scale = pl.load(a_s, [0, 0], [1, groups])
+            rhs_scale = pl.load(b_s, [0, 0], [groups, 64], valid_shape=[groups, active_n])
             c = pl.gemv_mx(lhs, lhs_scale, rhs, rhs_scale)
             pl.store(c, [0, 0], out)
 
