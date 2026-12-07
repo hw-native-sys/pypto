@@ -269,7 +269,7 @@ print(pto_code)
 | `tile.load(tensor, [row, col], [h, w])` | `pto.partition_view` + `pto.tload` |
 | `tile.store(tile, [row, col], tensor)` | `pto.partition_view` + `pto.tstore` |
 | `tile.slice(tile, [h, w], [row, col][, valid_shape=...])` | `pto.subview` (zero-copy view; `valid [...]` clause emitted only when `valid_shape` is supplied) |
-| `tile.assemble(target, source, [row, col])` | (optional) `pto.tmov target -> dst`, then `pto.tinsert` for supported ND Vec copies / A5 BF16 NZ Vec-to-Mat inserts / FIXPIPE writebacks; otherwise `pto.subview` + `pto.tmov` |
+| `tile.assemble(target, source, [row, col])` | (optional) `pto.tmov target -> dst`, then `pto.tinsert` for supported ND Vec copies / A5 BF16/FP32 NZ Vec-to-Mat inserts / FIXPIPE writebacks; otherwise `pto.subview` + `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col], st_phase=...)` | A5 direct split-M FIXPIPE: `pto.tinsert`, or `pto.tmov` with `stPhase=final` for a complete final writeback |
 | `tile.tpush_to_aiv(acc, split=0, dst=bf16_dst, aiv_subblockid=lane)` | A5 direct FP32 Acc → BF16 Vec `pto.tmov` with `single_mode_vec0` or `single_mode_vec1` |
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | Single-lane A5 FIXPIPE uses `pto.tmov` for the whole mailbox, `pto.textract` for `src_offset`, and `pto.tinsert` for a destination window. |
@@ -313,24 +313,21 @@ On A2/A3, the insertion column offset must be 32-byte aligned (8 FP32 or
 16 FP16/BF16 elements). Codegen diagnoses a constant offset violating this
 restriction; callers must preserve it for dynamic offsets too.
 
-A5 BF16 Vec-to-Mat insertion with matching non-compact NZ layouts
-(`col_major`, `row_major`, fractal 512, no padding) also uses `pto.tinsert`
-on MTE3. It keeps the parent Mat tile's physical pitch, allowing successive
-16-row chunks to fill a 128-row target at row offsets 0, 16, ..., 112.
-The result must reuse the Mat target; a separate result is rejected because
-preserving the other target elements would require an unsupported Mat-to-Mat
-copy. The source valid column count and column offset must be compile-time
-multiples of 16: the NZ transfer copies whole 32-byte BF16 column blocks.
-The same alignment requirement applies to every `set_validshape` update of
-the source handle, including updates through aliases. This conservative check
-covers the whole function, including later updates and loop backedges; a
-dynamic or unaligned update is rejected even if a later update restores alignment.
-Use an explicit `FunctionType.AIV` function. Generic InCore expansion rejects
-this transfer because it cannot keep both handles on the vector core; an
-explicit AIC function is rejected by codegen as well.
-This path does not enable ND-to-NZ conversion, other dtypes, or A2/A3
-Vec-to-Mat insertion. Shared L1 lifetime and synchronization with a Cube
-consumer remain the mixed kernel's responsibility.
+In an explicit A5 `FunctionType.AIV` function, `tile.assemble` lowers a same-dtype
+BF16 or FP32 Vec-to-Mat insert to MTE3 `pto.tinsert`. Both tiles use NZ
+(`col_major`, `row_major`, fractal 512). The Mat target uses the standard
+non-compact layout. A fully valid Vec source with zero origin can use
+`CompactMode.row_plus_one` to add one 32-byte row to the pitch of each panel. A
+`[16, 512]` FP32 source with this layout occupies 34,816 bytes. Inserting it at
+`[16, 0]` in a `[32, 512]` Mat tile writes rows 16–31 and preserves rows 0–15.
+
+The result must reuse the Mat target. The source valid column count and the
+column offset must each be a compile-time multiple of one 32-byte block
+(8 FP32 or 16 BF16 elements). Both offsets must fit in 16 bits and a transfer
+can cover at most 4095 column blocks. The same width limits apply to every
+`set_validshape` update of the source handle, including updates through aliases
+and across loop backedges. The mixed kernel manages shared L1 lifetime and
+synchronization with the Cube consumer.
 
 **FIXPIPE epilogue on the Acc writeback.**  A *converting* `Acc → Mat` assemble
 and every `Acc → GM` store are the cube's fix-pipe draining L0C, which can

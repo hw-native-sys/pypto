@@ -35,6 +35,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -1988,10 +1989,15 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // A later textual update may execute before an insertion on a loop backedge.
   // Conservatively require every update to a consumed descriptor to be aligned;
   // an aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& [source, span] : fs_.nz_insert_sources) {
-    CHECK_SPAN(fs_.unaligned_valid_column_updates.count(source) == 0, span)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires every valid column update to its "
-           "source handle (including aliases) to be a compile-time multiple of 16";
+  for (const auto& node : fs_.shape_nodes) {
+    const auto insert = fs_.nz_insert_sources.find(node.descriptor);
+    if (insert == fs_.nz_insert_sources.end()) continue;
+    const auto& [column_block, span] = insert->second;
+    const auto width = As<ir::ConstInt>(node.shape.back());
+    CHECK_SPAN(width && backend::IsValidA5NZInsertWidth(width->value_, column_block), span)
+        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to its "
+           "source handle (including aliases) to be a compile-time multiple of "
+        << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
   }
 
   if (!fs_.vf_received_tiles.empty()) {
@@ -2927,8 +2933,9 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
   return fs_.tile_view_names.count(ssa_name) > 0;
 }
 
-void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span) {
-  fs_.nz_insert_sources.emplace(ssa_name, span);
+void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
+                                                int64_t column_block) {
+  fs_.nz_insert_sources.emplace(ssa_name, FunctionState::NZInsertAlignment{column_block, span});
 }
 
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
@@ -2937,8 +2944,6 @@ void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                             const ir::ExprPtr& cols) {
-  const auto width = As<ir::ConstInt>(cols);
-  if (!width || width->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
   RecordTileShapeDefinition(ssa_name, {rows, cols});
 }
 

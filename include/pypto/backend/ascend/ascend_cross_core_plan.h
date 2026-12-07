@@ -12,6 +12,8 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_
 
+#include <cstdint>
+
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
 
@@ -32,12 +34,20 @@ struct AscendCrossCoreSpec {
   bool c2v_consumer_ring_uses_transport_slots = false;
   /// Keep split AIV loads and tpop destinations from aliasing in-place.
   bool requires_split_load_tpop_workaround = false;
-  /// Mixed-kernel expansion cannot distribute a BF16 NZ Vec-to-Mat insert.
+  /// Native NZ Vec-to-Mat inserts require both handles on an explicit AIV.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
+  bool rejects_mixed_fp32_nz_vec_to_mat_assemble = false;
+  [[nodiscard]] bool RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const;
 };
 
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend910CrossCoreSpec();
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend950CrossCoreSpec();
+
+/// MTE3 encodes the number of 32-byte-wide NZ panels in a 12-bit burst count.
+inline constexpr int kMaxA5NZInsertPanels = 4095;
+[[nodiscard]] inline bool IsValidA5NZInsertWidth(int64_t cols, int64_t block_cols) {
+  return cols >= 0 && cols % block_cols == 0 && cols / block_cols <= kMaxA5NZInsertPanels;
+}
 
 [[nodiscard]] int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num,
                                                     int local_slot_num);

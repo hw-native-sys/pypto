@@ -574,7 +574,8 @@ class PTOCodegen : public CodegenBase {
     int64_t verified_width;
     bool requires_full_width;
   };
-  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
+  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
+                                      int64_t column_block = 16);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
@@ -1286,8 +1287,11 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    std::map<std::string, ir::Span> nz_insert_sources;
-    std::set<std::string> unaligned_valid_column_updates;
+    struct NZInsertAlignment {
+      int64_t column_block;
+      ir::Span span;
+    };
+    std::map<std::string, NZInsertAlignment> nz_insert_sources;
     // Node zero is function entry. Writes name the emitted descriptor. Empty
     // names are joins with predecessors from both branches or a loop backedge.
     struct ShapeNode {
@@ -1464,7 +1468,6 @@ class PTOCodegen : public CodegenBase {
       tile_view_names.clear();
       mutable_tile_names.clear();
       nz_insert_sources.clear();
-      unaligned_valid_column_updates.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
       scaled_move_shapes.clear();

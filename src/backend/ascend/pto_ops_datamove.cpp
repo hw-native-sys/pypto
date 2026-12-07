@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
@@ -81,8 +82,8 @@ using pto_ops_detail::MakePartitionTensorViewType;
 using pto_ops_detail::mask_patterns;
 using pto_ops_detail::MaterializeSubviewOperandIfNeeded;
 
-static bool FitsFixpipeInsertOffset(const ExprPtr& offset, const ExprPtr& target_extent,
-                                    const ExprPtr& source_extent) {
+static bool FitsTInsertOffset(const ExprPtr& offset, const ExprPtr& target_extent,
+                              const ExprPtr& source_extent) {
   constexpr int64_t kMaxOffset = std::numeric_limits<uint16_t>::max();
   if (const auto value = As<ir::ConstInt>(offset)) {
     return value->value_ >= 0 && value->value_ <= kMaxOffset;
@@ -100,7 +101,7 @@ static bool FitsFixpipeInsertOffset(const ExprPtr& offset, const ExprPtr& target
 // Writes source tile into target tile at a given row/col offset.  Lowering:
 //   1. (optional) pto.tmov target → dst when buffer reuse did not merge them
 //      (preserves any data outside the insertion window).
-//   2. pto.tinsert for supported ND Vec copies, A5 BF16 NZ Vec->Mat inserts,
+//   2. pto.tinsert for supported ND Vec copies, A5 NZ Vec->Mat inserts,
 //      and FIXPIPE Acc->Mat writebacks;
 //      otherwise pto.subview + pto.tmov into the destination window.
 // Arguments: args[0] = target (destination base), args[1] = source, args[2] = offset MakeTuple
@@ -132,18 +133,19 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
                                       result_tile_type->memory_space_ == ir::MemorySpace::Mat;
   const auto source_view = ir::tile_view_semantics::GetEffectiveTileView(*source_tile_type);
   const auto target_view = ir::tile_view_semantics::GetEffectiveTileView(*target_tile_type);
-  const bool is_a5_bf16_vec_to_mat =
-      pto_target == AscendPtoTarget::kA5 && source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
-      result_tile_type->memory_space_ == ir::MemorySpace::Mat && source_tile_type->dtype_ == DataType::BF16;
-  const bool padded_bf16_mat_insert =
-      is_a5_bf16_vec_to_mat && target_tile_type->dtype_ == DataType::BF16 &&
+  const auto* cross_core = codegen.GetBackend().GetExtension<AscendCrossCoreSpec>();
+  const bool a5_nz_mat_insert = source_tile_type->memory_space_ == ir::MemorySpace::Vec &&
+                                result_tile_type->memory_space_ == ir::MemorySpace::Mat && cross_core &&
+                                cross_core->RequiresAIVNZMatInsert(source_tile_type->dtype_, source_view);
+  const bool padded_mat_insert =
+      a5_nz_mat_insert && target_tile_type->dtype_ == source_tile_type->dtype_ &&
       source_view.compact == ir::CompactMode::row_plus_one && target_view.compact == ir::CompactMode::null &&
       target_view.blayout == source_view.blayout && target_view.slayout == source_view.slayout &&
       target_view.fractal == source_view.fractal && target_view.pad == ir::PadValue::null &&
       source_view.pad == ir::PadValue::null;
   // TINSERT copies NZ panels with independent source/destination pitches.
   // Unlike a subview, the padded Vec source need not share Mat's compact mode.
-  if (!cross_space_acc_to_mat && !padded_bf16_mat_insert) {
+  if (!cross_space_acc_to_mat && !padded_mat_insert) {
     CheckSubviewTileCompat(*target_tile_type, *source_tile_type, "tile.assemble");
   } else if (cross_space_acc_to_mat) {
     // Element-type, address-space, and full-config equality with the base are
@@ -194,33 +196,27 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
 
-  const bool a5_bf16_mat_insert = is_a5_bf16_vec_to_mat && source_view.blayout == ir::TileLayout::col_major &&
-                                  source_view.slayout == ir::TileLayout::row_major &&
-                                  source_view.fractal == 512 &&
-                                  (source_view.compact == ir::CompactMode::null || padded_bf16_mat_insert);
-  if (a5_bf16_mat_insert) {
-    CHECK_SPAN(codegen.IsAIVFunction(), op->span_)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires an explicit FunctionType.AIV function";
-    // A5's MTE3 TINSERT takes the parent Mat tile and explicit offsets. A
-    // source-typed subview would incorrectly turn the Mat destination into Vec.
-    // CheckSubviewTileCompat above keeps this path within matching BF16 NZ
-    // configs; other dtypes/layouts/architectures retain their existing lowering.
-    CHECK_SPAN(target == dst, op->span_)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires the result to reuse the Mat target "
-           "in-place; a preservation copy from Mat is unsupported";
-    CHECK_SPAN(source_view.valid_shape.size() == 2 && result_tile_type->shape_.size() == 2, op->span_)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires two-dimensional tiles";
-    // NZ UB->L1 copies operate on whole 32-byte column blocks (16 BF16
-    // elements). A partial block or a shifted block would overwrite data
-    // outside the logical insertion window. Keep uncertain alignment rejected
-    // until a lowering that preserves those surrounding elements is available.
+  if (a5_nz_mat_insert) {
+    const auto diagnostic = "tile.assemble: A5 " + DataTypeToString(source_tile_type->dtype_) +
+                            " NZ Vec->Mat insertion requires ";
+    CHECK_SPAN(codegen.IsAIVFunction(), op->span_) << diagnostic << "an explicit FunctionType.AIV function";
+    // MTE3 inserts into the parent Mat handle at an offset. Keeping that handle
+    // preserves the destination rows and columns outside the insertion window.
+    CHECK_SPAN(target == dst, op->span_) << diagnostic << "the result to reuse the Mat target in-place";
+    CHECK_SPAN(source_tile_type->shape_.size() == 2 && source_view.valid_shape.size() == 2 &&
+                   target_tile_type->shape_.size() == 2,
+               op->span_)
+        << diagnostic << "two-dimensional tiles";
+    // Each DMA burst covers a whole 32-byte NZ column block.
+    const int64_t block_cols = ir::tensor_view_semantics::NzC0Elems(source_tile_type->dtype_);
     const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     const auto col_offset = ir::As<ir::ConstInt>(offset_tuple->elements_[1]);
-    CHECK_SPAN(valid_cols && col_offset && valid_cols->value_ % 16 == 0 && col_offset->value_ % 16 == 0,
+    CHECK_SPAN(valid_cols && col_offset && IsValidA5NZInsertWidth(valid_cols->value_, block_cols) &&
+                   col_offset->value_ % block_cols == 0,
                op->span_)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires a compile-time valid column count "
-           "and column offset that are each a multiple of 16";
-    codegen.RequireNZInsertSourceAlignment(src, op->span_);
+        << diagnostic << "a compile-time valid column count and column offset that are each a multiple of "
+        << block_cols << ", spanning at most " << kMaxA5NZInsertPanels << " NZ panels per transfer";
+    codegen.RequireNZInsertSourceAlignment(src, op->span_, block_cols);
   }
 
   if (source_tile_type->dtype_.IsPackedFp4()) {
@@ -320,14 +316,6 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
                    target_view.compact == ir::CompactMode::null && source_view.valid_shape.size() == 2,
                op->span_)
         << "tile.assemble with pre_quant requires a noncompact, 512-byte NZ Mat target and a 2D Acc";
-    // PTOAS narrows both offsets to uint16_t in EmitC.
-    for (size_t axis = 0; axis < 2; ++axis) {
-      CHECK_SPAN(FitsFixpipeInsertOffset(offset_tuple->elements_[axis], target_tile_type->shape_[axis],
-                                         source_tile_type->shape_[axis]),
-                 op->span_)
-          << "tile.assemble with pre_quant requires TINSERT offset " << axis
-          << " to fit uint16 (at most 65535); bound the offset or use a smaller Mat window";
-    }
     const int64_t block_cols = result_tile_type->dtype_.GetBit() == 8 ? 32 : 16;
     const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     CHECK_SPAN(ir::AreExprsEqual(source_tile_type->shape_[0], source_view.valid_shape[0]) && valid_cols &&
@@ -341,6 +329,16 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
         full_window_acc_to_mat && ir::AreExprsEqual(source_tile_type->shape_[1], source_view.valid_shape[1]);
     codegen.RequireNZInsertShape(src, {op->span_, block_cols, source_tile_type->shape_[0], valid_cols->value_,
                                        target != dst && full_window_acc_to_mat});
+  }
+  if (a5_nz_mat_insert || (fixpipe_insert && has_epilogue)) {
+    // PTOAS narrows both TINSERT offsets to uint16_t in EmitC.
+    for (size_t axis = 0; axis < 2; ++axis) {
+      CHECK_SPAN(FitsTInsertOffset(offset_tuple->elements_[axis], target_tile_type->shape_[axis],
+                                   source_tile_type->shape_[axis]),
+                 op->span_)
+          << "tile.assemble requires TINSERT offset " << axis
+          << " to fit uint16 (at most 65535); bound the offset or use a smaller Mat window";
+    }
   }
   if (target != dst && !full_window_acc_to_mat) {
     // A partial, non-merged insert needs target's out-of-window data copied into
@@ -413,7 +411,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
         << "tile.assemble: A2/A3 ND Vec insertion requires a 32-byte-aligned column offset (a multiple of "
         << 32 / dtype.GetByte() << " elements for " << dtype.ToString() << ")";
   }
-  if (fixpipe_insert || vec_insert || a5_bf16_mat_insert) {
+  if (fixpipe_insert || vec_insert || a5_nz_mat_insert) {
     std::ostringstream tins;
     tins << "pto.tinsert ins(" << src << ", " << row_off << ", " << col_off;
     if (!src_type.empty()) tins << " : " << src_type << ", index, index";

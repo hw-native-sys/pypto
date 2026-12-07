@@ -140,7 +140,7 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
 
 
 @pytest.mark.parametrize("start_offset", [None, 0])
-def test_row_plus_one_bf16_panel_geometry(start_offset):
+def test_row_plus_one_panel_geometry(start_offset):
     view = ir.TileView(
         start_offset=start_offset,
         blayout=ir.TileLayout.col_major,
@@ -148,9 +148,12 @@ def test_row_plus_one_bf16_panel_geometry(start_offset):
         fractal=512,
         compact=ir.CompactMode.row_plus_one,
     )
-    # A BF16 panel has 16 columns; an FP8 panel still has 32 columns.
+    # Each NZ panel row occupies 32 bytes.
+    assert ir.TileType([16, 8], DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec)
     assert ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
     for shape, dtype in (
+        ([16, 7], DataType.FP32),
+        ([15, 8], DataType.FP32),
         ([16, 15], DataType.BF16),
         ([15, 16], DataType.BF16),
         ([16, 16], DataType.FP8E4M3FN),
@@ -162,7 +165,8 @@ def test_row_plus_one_bf16_panel_geometry(start_offset):
 
 
 @pytest.mark.parametrize("start_offset", [1, 16, -1, "dynamic"])
-def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
+@pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP32])
+def test_row_plus_one_rejects_nonzero_view_origin(start_offset, dtype):
     if start_offset == "dynamic":
         start_offset = ir.Var("origin", ir.ScalarType(DataType.INDEX), SPAN)
     view = ir.TileView(
@@ -172,10 +176,9 @@ def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
         fractal=512,
         compact=ir.CompactMode.row_plus_one,
     )
-    # Register stores use physical offsets relative to the full padded tile.
-    # Nonzero origins would shift the row and potentially cross into padding.
+    # A nonzero origin would shift the logical rows relative to panel padding.
     with pytest.raises(ValueError, match="RowPlusOne.*start_offset"):
-        ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
+        ir.TileType([16, 16], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
 
 
 def test_broadcast_one_lane_register_reduction():

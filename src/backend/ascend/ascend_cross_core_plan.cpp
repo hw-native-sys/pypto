@@ -27,6 +27,7 @@ const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
       /*c2v_consumer_ring_uses_transport_slots=*/false,
       /*requires_split_load_tpop_workaround=*/true,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/false,
+      /*rejects_mixed_fp32_nz_vec_to_mat_assemble=*/false,
   };
   return spec;
 }
@@ -41,8 +42,17 @@ const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
       /*c2v_consumer_ring_uses_transport_slots=*/true,
       /*requires_split_load_tpop_workaround=*/false,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/true,
+      /*rejects_mixed_fp32_nz_vec_to_mat_assemble=*/true,
   };
   return spec;
+}
+
+bool AscendCrossCoreSpec::RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const {
+  const bool enabled = (dtype == DataType::BF16 && rejects_mixed_bf16_nz_vec_to_mat_assemble) ||
+                       (dtype == DataType::FP32 && rejects_mixed_fp32_nz_vec_to_mat_assemble);
+  return enabled && view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major &&
+         view.fractal == 512 &&
+         (view.compact == ir::CompactMode::null || view.compact == ir::CompactMode::row_plus_one);
 }
 
 int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num, int local_slot_num) {

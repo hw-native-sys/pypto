@@ -243,7 +243,7 @@ print(pto_code)
 | `tile.load(tensor, [row, col], [h, w])` | `pto.partition_view` + `pto.tload` |
 | `tile.store(tile, [row, col], tensor)` | `pto.partition_view` + `pto.tstore` |
 | `tile.slice(tile, [h, w], [row, col][, valid_shape=...])` | `pto.subview`（零拷贝视图；仅在传入 `valid_shape` 时输出 `valid [...]` 子句） |
-| `tile.assemble(target, source, [row, col])` | （可选）`pto.tmov target -> dst`；支持的 ND Vec 复制 / A5 BF16 NZ Vec-to-Mat 插入 / FIXPIPE 写回使用 `pto.tinsert`，其他情况使用 `pto.subview` + `pto.tmov` |
+| `tile.assemble(target, source, [row, col])` | （可选）`pto.tmov target -> dst`；支持的 ND Vec 复制 / A5 BF16/FP32 NZ Vec-to-Mat 插入 / FIXPIPE 写回使用 `pto.tinsert`，其他情况使用 `pto.subview` + `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col], st_phase=...)` | A5 split-M FIXPIPE 直接写回：`pto.tinsert`，或整窗 final 写回使用带 `stPhase=final` 的 `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=0, dst=bf16_dst, aiv_subblockid=lane)` | A5 FP32 Acc → BF16 Vec 直写：使用 `single_mode_vec0` 或 `single_mode_vec1` 的 `pto.tmov` |
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | A5 单 lane FIXPIPE 将整块写回转换为 `pto.tmov`，将 `src_offset` 源窗口转换为 `pto.textract`，将目标窗口转换为 `pto.tinsert`。 |
@@ -285,20 +285,18 @@ print(pto_code)
 A2/A3 的插入列偏移必须满足 32 字节对齐（8 个 FP32 或 16 个 FP16/BF16 元素）。
 代码生成会拒绝违反该限制的常量偏移；动态偏移也必须由调用方保证满足此条件。
 
-A5 上，BF16 Vec-to-Mat 插入在源目标使用相同的非紧凑 NZ 布局
-（`col_major`、`row_major`、fractal 512、无填充）时也通过 MTE3 的
-`pto.tinsert` 下沉。它保留父 Mat tile 的物理步长（physical pitch），支持
-在行偏移 0、16、……、112 处依次插入 16 行数据，填满 128 行目标。
-结果必须原地复用 Mat 目标；独立结果会被拒绝，因为保留目标其他元素需要
-不支持的 Mat-to-Mat 拷贝。源有效列数和列偏移必须是编译期确定的 16 的倍数：
-NZ 搬运按完整的 32 字节 BF16 列块复制。
-源句柄上的每次 `set_validshape` 更新（包括通过别名更新）也必须满足此对齐要求。
-该保守检查覆盖整个函数，包括后续更新和循环回边；动态或未对齐的更新会被拒绝，
-即使后续更新恢复了对齐也不例外。
-请使用显式 `FunctionType.AIV` 函数。通用 InCore 展开无法保证两个句柄都位于向量核，
-因此会拒绝此搬运；代码生成也会拒绝显式 AIC 函数中的此操作。
-此路径不扩展 ND-to-NZ 转换、其他 dtype 或 A2/A3 Vec-to-Mat 插入的支持范围。
-共享 L1 的生命周期以及与 Cube 消费者之间的同步仍由混合内核负责。
+在 A5 的显式 `FunctionType.AIV` 函数中，源和目标同为 BF16 或同为 FP32 时，
+`tile.assemble` 将 Vec-to-Mat 插入降为 MTE3 的 `pto.tinsert`。两个 tile 都使用
+NZ 布局（`col_major`、`row_major`、fractal 512）。Mat 目标使用标准非紧凑布局。
+当 Vec 源的整个逻辑区域有效且起始偏移为零时，可使用 `CompactMode.row_plus_one`，使每个面板的步距增加一行
+（32 字节）。例如，此布局下 `[16, 512]` 的 FP32 源占用 34,816 字节。在
+`[32, 512]` 的 Mat tile 中从 `[16, 0]` 开始插入时，写入第 16–31 行，第 0–15 行保留原值。
+
+结果必须原地复用 Mat 目标。源的有效列数和列偏移都必须在编译期确定，并按
+32 字节对齐（8 个 FP32 或 16 个 BF16 元素）。行、列偏移均须在 0 至 65535 范围内，
+单次传输最多覆盖 4095 个列块。源句柄的每次 `set_validshape` 更新都须满足
+相同的列宽限制，包括通过别名和循环回边生效的更新。
+共享 L1 的生命周期以及与 Cube 消费者之间的同步由混合内核管理。
 
 **Acc 写回上的 FIXPIPE epilogue。** **发生类型转换的** `Acc → Mat` assemble，
 以及**任何** `Acc → GM` store，都是 cube 的 fix-pipe 在排空 L0C——它可以在写出的
