@@ -169,7 +169,9 @@ class InitializationChecker : public IRVisitor {
       if (fields && index < fields->size()) {
         BindAlias(stmt->var_, (*fields)[index]);
       } else if (As<TileType>(stmt->var_->GetType())) {
-        aliases_[stmt->var_.get()] = nullptr;
+        aliases_[stmt->var_.get()] = fields ? stmt->var_.get() : nullptr;
+      } else if (fields && As<TupleType>(stmt->var_->GetType())) {
+        tuples_[stmt->var_.get()] = std::make_shared<const std::vector<ExprPtr>>();
       }
       return;
     }
@@ -356,6 +358,11 @@ class InitializationChecker : public IRVisitor {
     return tile && tile->memref_ ? (*tile->memref_)->base_.get() : nullptr;
   }
 
+  [[nodiscard]] bool IsSelected(const Var* root) const {
+    auto it = aliases_.find(root);
+    return it != aliases_.end() && it->second == root;
+  }
+
   void BindAlias(const VarPtr& result, const ExprPtr& source) {
     if (As<TileType>(result->GetType())) aliases_[result.get()] = Root(source);
     if (auto fields = TupleFields(source)) tuples_[result.get()] = std::move(fields);
@@ -404,9 +411,7 @@ class InitializationChecker : public IRVisitor {
     const auto* root = Root(effect.target);
     if (!root) return;
     auto tile = As<TileType>(effect.target->GetType());
-    const auto selection = aliases_.find(root);
-    const bool selected = selection != aliases_.end() && selection->second == root;
-    if (!effect.begin || !effect.end || (!selected && HasDynamicExtents(tile))) {
+    if (!effect.begin || !effect.end || (!IsSelected(root) && HasDynamicExtents(tile))) {
       // A runtime write may cover bytes only inside its destination view.
       if (effect.access != ArgEffect::Read) CoverView(effect.target);
       return;
@@ -486,7 +491,7 @@ class InitializationChecker : public IRVisitor {
     auto origin = TileByteOrigin(tile, /*logical=*/true);
     const auto bytes = DenseTileBytes(tile);
     YieldCoverage result{root, origin, std::nullopt, {}};
-    if (!root || !origin || HasDynamicExtents(tile) || bytes <= 0 ||
+    if (!root || !origin || (!IsSelected(root) && HasDynamicExtents(tile)) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - *origin) {
       return result;
     }
@@ -540,7 +545,7 @@ class InitializationChecker : public IRVisitor {
         BindYield(field, left.fields[i], right.fields[i]);
         fields->push_back(std::move(field));
       }
-      if (count > 0) tuples_[result.get()] = std::move(fields);
+      tuples_[result.get()] = std::move(fields);
       return;
     }
     auto tile = As<TileType>(result->GetType());

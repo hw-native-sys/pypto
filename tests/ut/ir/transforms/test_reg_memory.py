@@ -739,5 +739,55 @@ class Before:
         initialize(program)
 
 
+def test_nested_branch_preserves_tracked_dynamic_selected_view():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, data: pl.Tensor[[64], pl.FP32], outer: pl.Scalar[pl.BOOL],
+               inner: pl.Scalar[pl.BOOL], valid: pl.Scalar[pl.INDEX]):
+        if outer:
+            if inner:
+                loaded = pl.tile.load(data, [0], [64], valid_shape=[valid], target_memory=pl.Mem.Vec)
+                selected = pl.yield_(loaded)
+            else:
+                empty = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+                selected = pl.yield_(empty)
+            joined = pl.yield_(selected)
+        else:
+            full = pl.tile.full([64], pl.FP32, 1.0)
+            joined = pl.yield_(full)
+        with pl.reg_scope():
+            result = pl.reg.load(joined, lanes=64)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+def test_branch_projection_after_tuple_budget_stays_checked():
+    prefix = "0, " * 256
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, choose: pl.Scalar[pl.BOOL]):
+        if choose:
+            full = pl.tile.full([64], pl.FP32, 1.0)
+            joined = pl.yield_(({prefix}full))
+        else:
+            empty = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+            joined = pl.yield_(({prefix}empty))
+        field = joined[256]
+        with pl.reg_scope():
+            result = pl.reg.load(field, lanes=64)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
