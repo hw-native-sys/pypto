@@ -36,8 +36,15 @@ share one invalidate before the loop when every trip consumes the pending GET
 and the body has no new GET wait or early exit. The pass conservatively treats
 scalar cached payload accesses as possible aliases of any GET destination.
 
-On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
-issues a whole-GM invalidate at entry. An ordinary tile DMA copy needs no entry invalidate.
+On A5 `HOST_BUILD_GRAPH`, if a kernel has only 1–4 top-level (non-loop)
+`tensor.read` ops on provably read-only `TensorType` inputs and no other cached
+GM accesses (`tensor.write`, distributed/prefetch ops, opaque calls, or explicit
+`bypass_l1=False`), the pass annotates those reads with `bypass_l1=True` so
+codegen lowers them to L1-bypassing `ld_dev` loads and omits the entry
+whole-GM invalidate. Loop-nested reads, bulk reads (> 4 sites), mutated inputs,
+and any other kernel that may use its scalar D-cache keep the cached `pto.load`
+path and issue a whole-GM invalidate at entry. An ordinary tile DMA copy needs
+no entry invalidate.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:

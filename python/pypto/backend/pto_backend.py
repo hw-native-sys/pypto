@@ -1092,6 +1092,115 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     return "\n".join(parts)
 
 
+def _collect_scalar_bypass_dtypes(func: _ir_core.Function) -> set[_DataType]:
+    """Collect element dtypes for every ``tensor.read(..., bypass_l1=True)`` in *func*."""
+
+    class _BypassReadFinder(_ir_core.IRVisitor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dtypes: set[_DataType] = set()
+
+        def visit_call(self, op: _ir_core.Call) -> None:
+            ir_op = getattr(op, "op", None)
+            if (
+                isinstance(ir_op, _ir_core.Op)
+                and ir_op.name == "tensor.read"
+                and op.kwargs
+                and op.kwargs.get("bypass_l1") is True
+                and op.args
+            ):
+                src_type = op.args[0].type
+                if isinstance(src_type, _ir_core.TensorType):
+                    self.dtypes.add(src_type.dtype)
+            super().visit_call(op)
+
+    finder = _BypassReadFinder()
+    finder.visit_stmt(func.body)
+    return finder.dtypes
+
+
+def _generate_scalar_bypass_adapter(*functions: _ir_core.Function) -> str:
+    """Render inline ``ld_dev`` C++ adapters for L1-bypassing scalar GM reads.
+
+    On A5 onboard hardware, ``ld_dev(ptr + off, 0)`` reads directly from L2/GM
+    while bypassing the per-core scalar L1 data cache. Passing literal ``0`` as
+    the immediate offset avoids ``int16_t`` offset-range truncation on dynamic
+    element indices. Float types (``f16``/``bf16``/``f32``) load raw integer
+    bits with ``ld_dev`` and bitcast via a union.
+    """
+    dtypes = {dtype for func in functions for dtype in _collect_scalar_bypass_dtypes(func)}
+    if not dtypes:
+        return ""
+    wrappers: list[str] = []
+    supported_suffixes = {
+        "i8",
+        "ui8",
+        "i16",
+        "ui16",
+        "i32",
+        "ui32",
+        "i64",
+        "ui64",
+        "f16",
+        "bf16",
+        "f32",
+        "f64",
+    }
+    for dtype in sorted(dtypes, key=str):
+        suffix = _codegen_core.data_type_to_mlir(dtype)
+        if suffix not in supported_suffixes:
+            raise ValueError(f"tensor.read(bypass_l1=True) does not support element type {suffix!r}")
+        cpp_type = dtype.to_c_type_string()
+        if suffix in {"f16", "bf16"}:
+            device_body = (
+                f"  union {{ uint16_t u; {cpp_type} f; }} v;\n"
+                "  v.u = static_cast<uint16_t>(ld_dev(reinterpret_cast<__gm__ uint16_t*>(ptr + off), 0));\n"
+                "  return v.f;\n"
+            )
+        elif suffix == "f32":
+            device_body = (
+                "  union { uint32_t u; float f; } v;\n"
+                "  v.u = static_cast<uint32_t>(ld_dev(reinterpret_cast<__gm__ uint32_t*>(ptr + off), 0));\n"
+                "  return v.f;\n"
+            )
+        elif suffix == "f64":
+            device_body = (
+                "  union { uint64_t u; double f; } v;\n"
+                "  v.u = static_cast<uint64_t>(ld_dev(reinterpret_cast<__gm__ uint64_t*>(ptr + off), 0));\n"
+                "  return v.f;\n"
+            )
+        else:
+            device_body = f"  return static_cast<{cpp_type}>(ld_dev(ptr + off, 0));\n"
+        wrappers.append(
+            'extern "C" {\n'
+            f"static __aicore__ inline {cpp_type} pypto_gm_ld_dev_{suffix}("
+            f"__gm__ {cpp_type}* ptr, int64_t off) {{\n"
+            "#if defined(__CPU_SIM) || defined(__COSTMODEL)\n"
+            "  return ptr[off];\n"
+            "#else\n"
+            f"{device_body}"
+            "#endif\n"
+            "}\n"
+            '} // extern "C"'
+        )
+    return "\n\n".join(wrappers) + "\n\n"
+
+
+def _resolve_scalar_bypass_adapter(
+    func: _ir_core.Function,
+    ptoas_code: str,
+    module_scalar_bypass_adapter: str | None,
+) -> str:
+    """Return the C++ ``ld_dev`` adapter only when *ptoas_code* references it."""
+    if "pypto_gm_ld_dev_" not in ptoas_code:
+        return ""
+    return (
+        _generate_scalar_bypass_adapter(func)
+        if module_scalar_bypass_adapter is None
+        else module_scalar_bypass_adapter
+    )
+
+
 def _uses_l2_cache_offset(
     func: _ir_core.Function, *, abi: _backend_core.AscendKernelAbi | None = None
 ) -> bool:
@@ -1446,6 +1555,7 @@ def _generate_kernel_wrapper(
     *,
     group_uses_spmd: bool = False,
     module_urma_adapter: str | None = None,
+    module_scalar_bypass_adapter: str | None = None,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
 ) -> str:
@@ -1463,6 +1573,9 @@ def _generate_kernel_wrapper(
     uses_spmd = group_uses_spmd or abi.uses_spmd_block_ops
     if module_urma_adapter is None:
         module_urma_adapter = _generate_urma_transfer_adapter(func) if abi.uses_urma_transfer else ""
+    module_scalar_bypass_adapter = _resolve_scalar_bypass_adapter(
+        func, ptoas_code, module_scalar_bypass_adapter
+    )
     ptoas_body = _preprocess_ptoas_output(ptoas_code)
     if reg_saturation_vf_adapters:
         ptoas_body = _wrap_vf_adapters_for_reg_saturation(ptoas_body, reg_saturation_vf_adapters)
@@ -1619,7 +1732,8 @@ def _generate_kernel_wrapper(
             "#endif\n"
         )
     return (
-        f"{explicit_lane_guard}{header}\n{deferred_completion_adapter}{module_urma_adapter}{fifo_lane_arg_bridge}"
+        f"{explicit_lane_guard}{header}\n{deferred_completion_adapter}"
+        f"{module_urma_adapter}{module_scalar_bypass_adapter}{fifo_lane_arg_bridge}"
         f"// --- ptoas-generated code ---\n{ptoas_body}\n{fifo_lane_arg_cleanup}{wrapper_func}"
     )
 
@@ -2167,12 +2281,14 @@ def _emit_group_output(
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.
     module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
+    module_scalar_bypass_adapter = _generate_scalar_bypass_adapter(*members)
     for func in members:
         result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
             func,
             ptoas_cpp,
             group_uses_spmd=group_uses_spmd,
             module_urma_adapter=module_urma_adapter,
+            module_scalar_bypass_adapter=module_scalar_bypass_adapter,
             uses_reg_saturation=None
             if entry_reg_saturation_vf_adapters is None
             else func.name in entry_reg_saturation_vf_adapters,

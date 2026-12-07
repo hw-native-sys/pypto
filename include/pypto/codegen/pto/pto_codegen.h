@@ -356,6 +356,10 @@ class PTOCodegen : public CodegenBase {
   /// so mixing both access styles cannot bind one SSA to two types (issue #1493).
   std::string GetTensorBasePtr(const ir::VarPtr& tensor) const;
 
+  /// Register and return the external L1-bypassing scalar GM load helper name
+  /// for `dtype` (implemented in the generated kernel wrapper via `ld_dev`).
+  std::string RequireScalarBypassLoadAdapter(DataType dtype, const ir::Span& span);
+
   /**
    * @brief Get the IR variable currently being assigned
    */
@@ -1056,6 +1060,9 @@ class PTOCodegen : public CodegenBase {
   /// Emit the external URMA async transfer helper declarations.
   void EmitUrmaTransferAdapterDeclarations();
 
+  /// Emit the external L1-bypassing scalar GM load helper declarations.
+  void EmitScalarBypassAdapterDeclarations();
+
   /**
    * @brief Build variable identity to MemRef mapping from function body
    */
@@ -1543,6 +1550,9 @@ class PTOCodegen : public CodegenBase {
 
   /// External URMA helper symbols and their PTOAS function signatures.
   std::map<std::string, std::string> urma_adapter_signatures_;
+
+  /// External L1-bypass scalar GM load helper symbols and PTOAS signatures.
+  std::map<std::string, std::string> scalar_bypass_signatures_;
 
   /// Sites already reported by WarnIfHighPrecisionIgnored, cleared by Generate
   /// so a second compilation in the same process warns again.

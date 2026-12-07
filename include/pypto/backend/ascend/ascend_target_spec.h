@@ -55,6 +55,8 @@ struct AscendKernelAbiSpec {
   bool strips_no_split_single_lane_prologue_guard = false;
   /// HBG kernels own D-cache maintenance before their first cached GM access.
   bool requires_hbg_entry_dcache_invalidation = false;
+  /// Target supports L1-bypassing scalar GM loads (`ld_dev`) for `tensor.read(bypass_l1=True)`.
+  bool supports_scalar_bypass_l1_load = false;
 };
 
 struct AscendMemorySpec {

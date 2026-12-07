@@ -1007,6 +1007,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   gm_slot_buffer_offsets_.clear();
   needs_deferred_completion_adapter_ = false;
   urma_adapter_signatures_.clear();
+  scalar_bypass_signatures_.clear();
   reported_precision_sites_.clear();
   for (const auto& [_, function] : program->functions_) {
     if (function->func_type_ == ir::FunctionType::SIMT) simt_functions_.emplace(function->name_, function);
@@ -1059,6 +1060,13 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     }
   }
 
+  for (const auto& entry : scalar_bypass_signatures_) {
+    for (const auto& [gvar, func] : program->functions_) {
+      CHECK_SPAN(func->name_ != entry.first, func->span_)
+          << "Function name '" << entry.first << "' is reserved for PyPTO's scalar GM bypass load adapter";
+    }
+  }
+
   for (const auto& [type, symbol] : c2v_release_symbols_) {
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != symbol, func->span_) << "Reserved C2V release symbol: " << symbol;
@@ -1069,6 +1077,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   EmitDeferredCompletionAdapterDeclaration();
   EmitUrmaTransferAdapterDeclarations();
+  EmitScalarBypassAdapterDeclarations();
   for (const auto& helper : vf_helpers_) {
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
@@ -1232,6 +1241,23 @@ std::string PTOCodegen::RegisterUrmaTransferAdapter(bool is_put, DataType dtype)
 
 void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   for (const auto& entry : urma_adapter_signatures_) {
+    stream_ << "  func.func private @" << entry.first << entry.second << "\n";
+  }
+}
+
+std::string PTOCodegen::RequireScalarBypassLoadAdapter(DataType dtype, const ir::Span& span) {
+  const std::string element = GetTypeString(dtype);
+  const bool supported = element == "i8" || element == "ui8" || element == "i16" || element == "ui16" ||
+                         element == "i32" || element == "ui32" || element == "i64" || element == "ui64" ||
+                         element == "f16" || element == "bf16" || element == "f32" || element == "f64";
+  CHECK_SPAN(supported, span) << "L1-bypass scalar GM load does not support element type '" << element << "'";
+  const std::string symbol = "pypto_gm_ld_dev_" + element;
+  scalar_bypass_signatures_[symbol] = "(!pto.ptr<" + element + ">, index) -> " + element;
+  return symbol;
+}
+
+void PTOCodegen::EmitScalarBypassAdapterDeclarations() {
+  for (const auto& entry : scalar_bypass_signatures_) {
     stream_ << "  func.func private @" << entry.first << entry.second << "\n";
   }
 }

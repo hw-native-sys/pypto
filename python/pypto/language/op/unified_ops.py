@@ -2004,23 +2004,26 @@ def set_validshape(input: object, valid_rows: IntLike, valid_cols: IntLike) -> T
 
 
 @overload
-def read(src: Tensor, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
+def read(src: Tensor, offset: IntLike | Sequence[IntLike], *, bypass_l1: bool | None = None) -> Scalar: ...
 @overload
 def read(src: Tile, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
-def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
+def read(src: object, offset: IntLike | Sequence[IntLike], *, bypass_l1: bool | None = None) -> Scalar:
     """Read a scalar value at given indices, dispatched by source type.
 
     Args:
         src: Source tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the source
+        bypass_l1: Optional L1 scalar D-cache bypass control (Tensor only).
 
     Returns:
         Scalar wrapping the read value
     """
     if isinstance(src, Tensor):
-        return _tensor.read(src, offset)
+        return _tensor.read(src, offset, bypass_l1=bypass_l1)
     if isinstance(src, Tile):
+        if bypass_l1 is not None:
+            raise TypeError("pl.read: bypass_l1 is only supported for Tensor sources")
         return _tile.read(src, offset)
     raise TypeError(f"pl.read: expected Tensor or Tile, got {type(src).__name__}")
 

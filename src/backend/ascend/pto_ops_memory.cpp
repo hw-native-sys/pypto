@@ -27,6 +27,7 @@
 
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
@@ -977,6 +978,14 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
   }
 
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
+
+  if (op->GetKwarg<bool>("bypass_l1", false) &&
+      codegen.GetBackend().RequireExtension<AscendTargetSpec>().kernel_abi.supports_scalar_bypass_l1_load) {
+    const std::string helper = codegen.RequireScalarBypassLoadAdapter(tensor_type_ptr->dtype_, op->span_);
+    codegen.Emit(result + " = func.call @" + helper + "(" + src + ", " + off + ") : (" + src_type +
+                 ", index) -> " + scalar_type);
+    return "";
+  }
 
   std::ostringstream oss;
   oss << result << " = pto.load " << src << "[" << off << "]";

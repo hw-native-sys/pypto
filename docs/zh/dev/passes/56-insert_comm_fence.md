@@ -28,8 +28,12 @@ GET(a) → wait(a) → PUT → wait(PUT) → GET(b) → wait(b)
 pass 在分支汇合、循环回边及退出处合并待处理状态。如果能静态确定 `for` 循环至少执行一次，
 每次迭代都访问缓存，并且循环体内没有新的 GET 等待或提前退出，就可以在循环前统一执行一次缓存失效。
 pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区重叠。
-A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
-纯 tile DMA 拷贝无需入口维护。
+在 A5 `HOST_BUILD_GRAPH` 下，若 kernel 仅包含 1–4 处顶层（非循环内）对可证明只读
+`TensorType` 输入的 `tensor.read`，且不存在其他标量缓存 GM 访问（如 `tensor.write`、
+分布式/预取 op、不透明调用或显式 `bypass_l1=False`），本 pass 会将这些读标注为
+`bypass_l1=True`，使 codegen 降级为绕过 L1 的 `ld_dev` 加载并省略入口全 GM 缓存失效；
+循环内标量读、批量读（> 4 处）、存在写入的输入以及其他可能使用本核标量 D-cache 的 kernel
+仍保留缓存 `pto.load` 路径并在入口插入一条全 GM 缓存失效指令。纯 tile DMA 拷贝无需入口维护。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 

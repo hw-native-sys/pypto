@@ -561,6 +561,7 @@ REGISTER_OP("tensor.read")
     .set_description("Read a scalar value from a tensor at given indices")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .set_attr<bool>("bypass_l1")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorReadType(args, kwargs);

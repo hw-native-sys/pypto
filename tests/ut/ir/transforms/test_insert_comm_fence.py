@@ -1026,8 +1026,7 @@ def test_cached_gm_at_task_entry(ascend_backend, runtime, entry_acquire):
     class Expected:
         @pl.function(type=pl.FunctionType.AIV)
         def scalar_read(self, data: pl.Tensor[[8], pl.INT32]):
-            pl.system.cacheinvalid()
-            if pl.read(data, [0]) > 0:
+            if pl.read(data, [0], bypass_l1=True) > 0:
                 pl.system.fence()
 
         @pl.function(type=pl.FunctionType.AIV)
@@ -1397,3 +1396,190 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_hbg_scalar_read_bypass_l1_safety_and_opt_out(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def route_guard_dma(
+            self,
+            route: pl.Tensor[[8], pl.INT32],
+            src: pl.Tensor[[1, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+        ):
+            if pl.read(route, [0]) > 0:
+                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def opt_out_cached(self, data: pl.Tensor[[8], pl.INT32]):
+            if pl.read(data, [0], bypass_l1=False) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_after_write_same_tensor(
+            self,
+            cfg: pl.Tensor[[8], pl.INT32],
+            buf: pl.InOut[pl.Tensor[[8], pl.INT32]],
+        ):
+            v = pl.read(cfg, [0])
+            pl.write(buf, [0], v)
+            if pl.read(buf, [0]) > 0:
+                pl.write(buf, [1], pl.read(buf, [0]))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_via_readonly_slice(self, data: pl.Tensor[[16], pl.INT32]):
+            sub = pl.tensor.slice(data, [8], [4])
+            if pl.read(sub, [0]) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_after_store_via_slice(
+            self,
+            src: pl.Tensor[[1, 8], pl.INT32],
+            data: pl.Tensor[[2, 8], pl.INT32],
+        ):
+            sub = pl.tensor.slice(data, [1, 8], [0, 0])
+            pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], sub)
+            if pl.read(data, [0, 0]) > 0:
+                pl.system.fence()
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def route_guard_dma(
+            self,
+            route: pl.Tensor[[8], pl.INT32],
+            src: pl.Tensor[[1, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+        ):
+            if pl.read(route, [0], bypass_l1=True) > 0:
+                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def opt_out_cached(self, data: pl.Tensor[[8], pl.INT32]):
+            pl.system.cacheinvalid()
+            if pl.read(data, [0], bypass_l1=False) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_after_write_same_tensor(
+            self,
+            cfg: pl.Tensor[[8], pl.INT32],
+            buf: pl.InOut[pl.Tensor[[8], pl.INT32]],
+        ):
+            pl.system.cacheinvalid()
+            v = pl.read(cfg, [0])
+            pl.write(buf, [0], v)
+            if pl.read(buf, [0]) > 0:
+                pl.write(buf, [1], pl.read(buf, [0]))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_via_readonly_slice(self, data: pl.Tensor[[16], pl.INT32]):
+            sub = pl.tensor.slice(data, [8], [4])
+            if pl.read(sub, [0], bypass_l1=True) > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_after_store_via_slice(
+            self,
+            src: pl.Tensor[[1, 8], pl.INT32],
+            data: pl.Tensor[[2, 8], pl.INT32],
+        ):
+            pl.system.cacheinvalid()
+            sub = pl.tensor.slice(data, [1, 8], [0, 0])
+            pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], sub)
+            if pl.read(data, [0, 0]) > 0:
+                pl.system.fence()
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        after = passes.insert_comm_fence()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_hbg_scalar_read_keeps_cached_path_for_loops_and_bulk_reads(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_table_read(
+            self,
+            table: pl.Tensor[[64], pl.INT32],
+            src: pl.Tensor[[1, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+        ):
+            acc = pl.cast(0, pl.INT32)
+            for i in pl.range(16):
+                acc = acc + pl.read(table, [i])
+            if acc > 0:
+                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def five_top_level_reads(self, data: pl.Tensor[[8], pl.INT32]):
+            s = (
+                pl.read(data, [0])
+                + pl.read(data, [1])
+                + pl.read(data, [2])
+                + pl.read(data, [3])
+                + pl.read(data, [4])
+            )
+            if s > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def top_level_read_with_dma_loop(
+            self,
+            route: pl.Tensor[[8], pl.INT32],
+            src: pl.Tensor[[4, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[4, 8], pl.INT32]],
+        ):
+            if pl.read(route, [0]) > 0:
+                for i in pl.range(4):
+                    pl.store(pl.load(src, [i, 0], [1, 8]), [i, 0], dst)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_table_read(
+            self,
+            table: pl.Tensor[[64], pl.INT32],
+            src: pl.Tensor[[1, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
+        ):
+            pl.system.cacheinvalid()
+            acc = pl.cast(0, pl.INT32)
+            for i in pl.range(16):
+                acc = acc + pl.read(table, [i])
+            if acc > 0:
+                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def five_top_level_reads(self, data: pl.Tensor[[8], pl.INT32]):
+            pl.system.cacheinvalid()
+            s = (
+                pl.read(data, [0])
+                + pl.read(data, [1])
+                + pl.read(data, [2])
+                + pl.read(data, [3])
+                + pl.read(data, [4])
+            )
+            if s > 0:
+                pl.system.fence()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def top_level_read_with_dma_loop(
+            self,
+            route: pl.Tensor[[8], pl.INT32],
+            src: pl.Tensor[[4, 8], pl.INT32],
+            dst: pl.Out[pl.Tensor[[4, 8], pl.INT32]],
+        ):
+            if pl.read(route, [0], bypass_l1=True) > 0:
+                for i in pl.range(4):
+                    pl.store(pl.load(src, [i, 0], [1, 8]), [i, 0], dst)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        after = passes.insert_comm_fence()(Before)
+        ir.assert_structural_equal(after, Expected)
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)

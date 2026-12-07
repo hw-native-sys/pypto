@@ -207,7 +207,11 @@ def random(
 
 
 def read(
-    tensor: Expr, indices: Expr | list[int | Expr] | _ir_core.MakeTuple, span: Span | None = None
+    tensor: Expr,
+    indices: Expr | list[int | Expr] | _ir_core.MakeTuple,
+    *,
+    bypass_l1: bool | None = None,
+    span: Span | None = None,
 ) -> Call:
     """Read a scalar value from a tensor at given indices.
 
@@ -215,6 +219,10 @@ def read(
         tensor: Input tensor expression
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
+        bypass_l1: Optional L1 scalar D-cache bypass control on A5 HBG. When
+            ``True``, lowers to a non-cacheable device load (``ld_dev``); when
+            ``False``, forces the cached scalar load path; when ``None``,
+            the compiler selects the default policy.
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -229,7 +237,8 @@ def read(
     indices_tuple = _to_make_tuple(indices, actual_span)
 
     args = [tensor, indices_tuple]
-    return _ir_core.create_op_call("tensor.read", args, {}, actual_span)
+    kwargs = {"bypass_l1": bool(bypass_l1)} if bypass_l1 is not None else {}
+    return _ir_core.create_op_call("tensor.read", args, kwargs, actual_span)
 
 
 def write(

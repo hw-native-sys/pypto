@@ -129,13 +129,281 @@ bool EventNeedsLocalAcquire(const CallPtr& call, AsyncHandleDefinitions& definit
   return !producer || As<GlobalVar>(producer->op_) || !IsOp(producer, "pld.tile.put_async");
 }
 
-// Device scalar LD/ST use the per-core D-cache. Communication and prefetch
-// helpers may also touch cached GM (e.g. descriptor fields and peer offsets).
-// MTE tile transfers and register/VF arithmetic do not read GM through it.
+bool SupportsScalarBypassLoadDtype(DataType dtype) {
+  switch (dtype.Code()) {
+    case DataType::kInt8Code:
+    case DataType::kUInt8Code:
+    case DataType::kInt16Code:
+    case DataType::kUInt16Code:
+    case DataType::kInt32Code:
+    case DataType::kUInt32Code:
+    case DataType::kInt64Code:
+    case DataType::kUInt64Code:
+    case DataType::kFp16Code:
+    case DataType::kBf16Code:
+    case DataType::kFp32Code:
+    case DataType::kFp64Code:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasKwarg(const CallPtr& call, const char* key) {
+  for (const auto& [k, _] : call->kwargs_) {
+    if (k == key) return true;
+  }
+  return false;
+}
+
+bool IsPureTensorViewOp(const CallPtr& call) {
+  if (!call || !call->op_) return false;
+  const std::string& name = call->op_->name_;
+  return name == "tensor.slice" || name == "tensor.reshape" || name == "tensor.view" ||
+         name == "tensor.reinterpret_view" || name == "tensor.set_validshape";
+}
+
+bool IsPureGmReadOrViewOp(const CallPtr& call, const OpRegistryEntry* entry) {
+  if (!call || !call->op_) return false;
+  const std::string& name = call->op_->name_;
+  return name == "tensor.read" || name == "tensor.dim" || IsPureTensorViewOp(call) || name == "tile.load" ||
+         name == "tile.gather" || name == "tile.gather_row" || name == "tile.mgather" ||
+         name == "system.cacheinvalid" || (entry && entry->GetOpCategory() == "PrefetchOp");
+}
+
+// Identify read-only GM TensorType input parameters that are provably never
+// mutated anywhere inside `func`. Scalar reads from such parameters on A5 HBG
+// can safely bypass the per-core L1 D-cache via `ld_dev`, avoiding an entry
+// `ENTIRE_DATA_CACHE` flush that evicts scheduler state and prefetched args.
+// Maximum number of top-level (non-loop) read-only `tensor.read` sites that
+// automatically lower to L1-bypassing `ld_dev` to eliminate an A5 HBG entry
+// `ENTIRE_DATA_CACHE` flush. On A5 silicon, each `ld_dev` hits L2 (~88 ns) vs
+// ~11.5 ns amortized for cached L1 hits on contiguous lines, so loop-nested or
+// bulk scalar reads are faster with the cached path, while 1-4 top-level
+// control-flow/routing reads beat an entry `ENTIRE_DATA_CACHE` flush and avoid
+// evicting scheduler state and prefetched immutable kernel arguments.
+constexpr size_t kMaxAutoBypassScalarReads = 4;
+
+// Identify read-only GM TensorType input parameters that are provably never
+// mutated anywhere inside `func`, and check whether converting all of `func`'s
+// non-explicit `tensor.read` sites to `bypass_l1=true` (`ld_dev`) is both safe
+// and profitable (eliminates the entry `ENTIRE_DATA_CACHE` flush without
+// putting `ld_dev` inside loops or kernels that already need an entry flush).
+class ReadOnlyScalarLoadAnalyzer : public IRVisitor {
+ public:
+  ReadOnlyScalarLoadAnalyzer(const FunctionPtr& func, const ProgramPtr& program) : program_(program) {
+    for (size_t i = 0; i < func->params_.size(); ++i) {
+      if (i < func->param_directions_.size() && func->param_directions_[i] != ParamDirection::In) {
+        continue;
+      }
+      const auto& param = func->params_[i];
+      // Strict `As<TensorType>` intentionally excludes `DistributedTensorType`
+      // windows so distributed signal/wait semantics stay unchanged.
+      auto tensor_type = As<TensorType>(param->GetType());
+      if (!tensor_type) continue;
+      candidate_roots_.insert(param.get());
+      var_to_root_[param.get()] = param.get();
+    }
+    if (func->body_) {
+      VisitStmt(func->body_);
+    }
+    for (const Var* root : candidate_roots_) {
+      if (mutated_roots_.count(root) == 0) {
+        readonly_roots_.insert(root);
+      }
+    }
+  }
+
+  bool IsReadOnly(const ExprPtr& expr) const {
+    const Var* root = ResolveRoot(expr);
+    return root != nullptr && readonly_roots_.count(root) != 0;
+  }
+
+  // True iff rewriting eligible top-level read-only `tensor.read` calls in
+  // `func` will eliminate the entry `ENTIRE_DATA_CACHE` flush with <=
+  // `kMaxAutoBypassScalarReads` non-loop bypass loads.
+  bool ShouldAutoBypassFunction() const {
+    if (has_other_cached_access_ || has_loop_or_nested_scope_read_) return false;
+    if (candidate_reads_.empty() || candidate_reads_.size() > kMaxAutoBypassScalarReads) return false;
+    for (const Call* read_call : candidate_reads_) {
+      if (read_call->args_.empty() || !IsReadOnly(read_call->args_[0])) return false;
+      auto tensor_type = As<TensorType>(read_call->args_[0]->GetType());
+      if (!tensor_type || !SupportsScalarBypassLoadDtype(tensor_type->dtype_)) return false;
+    }
+    return true;
+  }
+
+ private:
+  const Var* ResolveRoot(const ExprPtr& expr) const {
+    if (auto var = As<Var>(expr)) {
+      auto it = var_to_root_.find(var.get());
+      return it == var_to_root_.end() ? nullptr : it->second;
+    }
+    if (auto call = As<Call>(expr); call && IsPureTensorViewOp(call) && !call->args_.empty()) {
+      return ResolveRoot(call->args_[0]);
+    }
+    return nullptr;
+  }
+
+  void MarkAllMutated() { mutated_roots_.insert(candidate_roots_.begin(), candidate_roots_.end()); }
+
+  void MarkExprRootMutated(const ExprPtr& expr) {
+    if (const Var* root = ResolveRoot(expr)) {
+      mutated_roots_.insert(root);
+    }
+  }
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (auto src = As<Var>(op->value_)) {
+      if (const Var* root = ResolveRoot(src)) {
+        var_to_root_[op->var_.get()] = root;
+      }
+    } else if (auto call = As<Call>(op->value_); call && IsPureTensorViewOp(call) && !call->args_.empty()) {
+      if (const Var* root = ResolveRoot(call->args_[0])) {
+        var_to_root_[op->var_.get()] = root;
+      }
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    VisitExpr(loop->loop_var_);
+    VisitExpr(loop->start_);
+    VisitExpr(loop->stop_);
+    VisitExpr(loop->step_);
+    for (const auto& arg : loop->iter_args_) {
+      MarkExprRootMutated(arg->initValue_);
+      VisitExpr(arg);
+    }
+    ++loop_depth_;
+    VisitControlFlowBody(loop->body_);
+    --loop_depth_;
+    for (const auto& ret : loop->return_vars_) VisitExpr(ret);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    for (const auto& arg : loop->iter_args_) {
+      MarkExprRootMutated(arg->initValue_);
+      VisitExpr(arg);
+    }
+    ++loop_depth_;
+    VisitExpr(loop->condition_);
+    VisitControlFlowBody(loop->body_);
+    --loop_depth_;
+    for (const auto& ret : loop->return_vars_) VisitExpr(ret);
+  }
+
+  void VisitStmt_(const RegScopeStmtPtr& op) override {
+    ++nested_scope_depth_;
+    IRVisitor::VisitStmt_(op);
+    --nested_scope_depth_;
+  }
+
+  void VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    ++nested_scope_depth_;
+    IRVisitor::VisitStmt_(op);
+    --nested_scope_depth_;
+  }
+
+  void VisitExpr_(const CallPtr& call) override {
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry) {
+      if (!ResolveVFCall(call, program_)) {
+        MarkAllMutated();
+        has_other_cached_access_ = true;
+      } else {
+        for (const auto& arg : call->args_) MarkExprRootMutated(arg);
+      }
+    } else {
+      const auto& category = entry->GetOpCategory();
+      if (IsOp(call, "tensor.read")) {
+        if (HasKwarg(call, "bypass_l1")) {
+          if (!call->GetKwarg<bool>("bypass_l1", false)) {
+            has_other_cached_access_ = true;
+          }
+        } else if (loop_depth_ > 0 || nested_scope_depth_ > 0) {
+          has_loop_or_nested_scope_read_ = true;
+        } else {
+          candidate_reads_.push_back(call.get());
+        }
+      } else {
+        if (!IsPureGmReadOrViewOp(call, entry)) {
+          for (const auto& arg : call->args_) MarkExprRootMutated(arg);
+        }
+        const bool distributed = category == "DistributedOp";
+        const bool soft_sync = IsOp(call, "system.syncall") && !call->args_.empty();
+        if (IsOp(call, "tensor.write") ||
+            (distributed && !IsOp(call, "pld.system.get_comm_ctx") &&
+             !IsOp(call, "pld.system.defer_wait_event")) ||
+            category == "PrefetchOp" || soft_sync) {
+          has_other_cached_access_ = true;
+        }
+      }
+    }
+    IRVisitor::VisitExpr_(call);
+  }
+
+  void VisitExpr_(const SubmitPtr& op) override {
+    MarkAllMutated();
+    has_other_cached_access_ = true;
+    IRVisitor::VisitExpr_(op);
+  }
+
+  const ProgramPtr& program_;
+  int loop_depth_ = 0;
+  int nested_scope_depth_ = 0;
+  bool has_other_cached_access_ = false;
+  bool has_loop_or_nested_scope_read_ = false;
+  std::vector<const Call*> candidate_reads_;
+  std::unordered_set<const Var*> candidate_roots_;
+  std::unordered_map<const Var*, const Var*> var_to_root_;
+  std::unordered_set<const Var*> mutated_roots_;
+  std::unordered_set<const Var*> readonly_roots_;
+};
+
+// Annotate eligible top-level read-only GM `tensor.read` calls with
+// `bypass_l1=true` so codegen lowers them to `ld_dev` on A5 HBG. Respects an
+// explicit `bypass_l1` kwarg and leaves RegScope/SimtLaunch bodies untouched.
+class MarkBypassScalarReads : public IRMutator {
+ public:
+  explicit MarkBypassScalarReads(const ReadOnlyScalarLoadAnalyzer& analyzer) : analyzer_(analyzer) {}
+
+ protected:
+  StmtPtr VisitStmt_(const RegScopeStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override { return op; }
+
+  ExprPtr VisitExpr_(const CallPtr& call) override {
+    auto visited_expr = IRMutator::VisitExpr_(call);
+    auto visited = As<Call>(visited_expr);
+    if (!visited || !IsOp(visited, "tensor.read") || visited->args_.empty() ||
+        HasKwarg(visited, "bypass_l1")) {
+      return visited_expr;
+    }
+    if (!analyzer_.IsReadOnly(visited->args_[0])) {
+      return visited_expr;
+    }
+    auto tensor_type = As<TensorType>(visited->args_[0]->GetType());
+    if (!tensor_type || !SupportsScalarBypassLoadDtype(tensor_type->dtype_)) {
+      return visited_expr;
+    }
+    auto updated = MutableCopy(visited);
+    updated->kwargs_.emplace_back("bypass_l1", true);
+    return updated;
+  }
+
+ private:
+  const ReadOnlyScalarLoadAnalyzer& analyzer_;
+};
+
+// Device scalar LD/ST use the per-core D-cache unless a read explicitly bypasses
+// L1 (`bypass_l1=true`). Communication and prefetch helpers may also touch
+// cached GM (e.g. descriptor fields and peer offsets). MTE tile transfers and
+// register/VF arithmetic do not read GM through it.
 class KernelCacheAccess : public IRVisitor {
  public:
-  KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions)
-      : program_(program), definitions_(definitions) {}
+  KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
+                    bool include_bypass_reads = false)
+      : program_(program), definitions_(definitions), include_bypass_reads_(include_bypass_reads) {}
   bool may_access = false;
   bool has_event_acquire = false;
   bool cached_payload = false;
@@ -193,7 +461,9 @@ class KernelCacheAccess : public IRVisitor {
     } else {
       has_event_acquire |= EventNeedsLocalAcquire(call, definitions_);
       const auto& category = entry->GetOpCategory();
-      const bool scalar = IsOp(call, "tensor.read") || IsOp(call, "tensor.write");
+      const bool scalar_read =
+          IsOp(call, "tensor.read") && (include_bypass_reads_ || !call->GetKwarg<bool>("bypass_l1", false));
+      const bool scalar = scalar_read || IsOp(call, "tensor.write");
       // Async submissions and waits operate on private descriptors, the CQ,
       // and transport metadata. Their payload moves through DMA. Visit their
       // arguments below: an offset or peer may itself be a cached scalar load.
@@ -224,6 +494,7 @@ class KernelCacheAccess : public IRVisitor {
   bool operands_only_ = false;
   const ProgramPtr& program_;
   AsyncHandleDefinitions& definitions_;
+  bool include_bypass_reads_ = false;
 };
 
 // Classify a call-like statement (EvalStmt / AssignStmt). A submit is treated
@@ -787,13 +1058,13 @@ class InsertCommMarkers : public IRMutator {
 
   template <typename LoopPtr>
   WaitPurity ClassifyWaitLoop(const LoopPtr& loop) {
-    KernelCacheAccess header(program_, definitions_);
+    KernelCacheAccess header(program_, definitions_, /*include_bypass_reads=*/true);
     header.InspectOperands(loop);
     return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
   }
 
   bool ExprMayRead(const ExprPtr& expr) const {
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, /*include_bypass_reads=*/true);
     if (expr) access.VisitExpr(expr);
     return access.may_access;
   }
@@ -843,17 +1114,25 @@ Pass InsertCommFence() {
     const auto* backend = ctx && IsHostBuildGraph(ctx->GetRuntime()) ? ctx->TryGetBackend() : nullptr;
     const auto* target = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
     const bool hbg_entry = target && target->kernel_abi.requires_hbg_entry_dcache_invalidation;
+    const bool supports_bypass_l1 = target && target->kernel_abi.supports_scalar_bypass_l1_load;
     auto result = MutableCopy(program);
     for (auto& [gvar, func] : result->functions_) {
       // Orchestration/HOST calls dispatch tasks, rather than publishing GM
       // data in this kernel. Only InCore variants need communication markers.
       if (!func || !func->body_ || !IsInCoreType(func->func_type_)) continue;
-      AsyncHandleDefinitions definitions(func->body_);
-      KernelCacheAccess cache(program, definitions);
-      cache.VisitStmt(func->body_);
+      auto body = func->body_;
+      if (hbg_entry && supports_bypass_l1) {
+        ReadOnlyScalarLoadAnalyzer ro_analyzer(func, program);
+        if (ro_analyzer.ShouldAutoBypassFunction()) {
+          body = MarkBypassScalarReads(ro_analyzer).VisitStmt(body);
+        }
+      }
+      AsyncHandleDefinitions definitions(body);
+      KernelCacheAccess cache(program, definitions, /*include_bypass_reads=*/!supports_bypass_l1);
+      cache.VisitStmt(body);
       const bool entry_acquire = hbg_entry && cache.may_access;
       InsertCommMarkers mutator(program, definitions, entry_acquire || cache.has_event_acquire);
-      auto body = mutator.MarkTopLevel(func->body_, entry_acquire);
+      body = mutator.MarkTopLevel(body, entry_acquire);
       if (cache.has_event_acquire) {
         body = GetPayloadAcquires(program, definitions).Run(body);
       }

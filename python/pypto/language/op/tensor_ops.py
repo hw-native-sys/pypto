@@ -436,13 +436,19 @@ def set_cache_policy(tensor: Tensor, policy: CachePolicy) -> None:
     """
 
 
-def read(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
+def read(
+    tensor: Tensor,
+    indices: IntLike | Sequence[IntLike],
+    *,
+    bypass_l1: bool | None = None,
+) -> Scalar:
     """Read a scalar value from a tensor at given indices.
 
     Args:
         tensor: Input tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
+        bypass_l1: Optional L1 scalar D-cache bypass control on A5 HBG.
 
     Returns:
         Scalar wrapping the read operation
@@ -450,7 +456,7 @@ def read(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
     tensor_expr = tensor.unwrap()
     # Allow a bare IntLike as a flat 1-D index for backwards compatibility
     indices_seq: Sequence[IntLike] = [indices] if not isinstance(indices, Sequence) else indices
-    call_expr = _ir_ops.read(tensor_expr, _normalize_intlike(indices_seq))
+    call_expr = _ir_ops.read(tensor_expr, _normalize_intlike(indices_seq), bypass_l1=bypass_l1)
     return Scalar(expr=call_expr)
 
 
