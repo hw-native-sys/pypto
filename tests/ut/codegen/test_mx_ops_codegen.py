@@ -1901,6 +1901,117 @@ class Program:
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize(
+        "producer",
+        [
+            "fp4_cast",
+            "fp4_other",
+            "fp4_slice",
+            "fp8_cast",
+            "fp8_reverse",
+            "transpose",
+            "transpose_e5",
+            "reshape",
+            "reshape_vec",
+            "reshape_vec_e5",
+            "reshape_padded_vec",
+            "load",
+        ],
+    )
+    def test_tensor_matmul_mx_boxes_rhs_producer_geometry(self, n, producer, tmp_path):
+        # Every producer must emit its own legal descriptors before the MX
+        # bridge reconciles the data and scale panels' physical N.
+        shape, dtype, expression = {
+            "fp4_cast": ([64, n // 2], "FP4E2M1X2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp4_other": ([64, n // 2], "FP4E1M2X2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp4_slice": (
+                [64, 32],
+                "FP4E2M1X2",
+                f"pl.cast(pl.slice(b, [64, {n // 2}], [0, 0]), pl.FP8E4M3FN)",
+            ),
+            "fp8_cast": ([64, n], "FP8E5M2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp8_reverse": ([64, n], "FP8E4M3FN", "pl.cast(b, pl.FP8E5M2)"),
+            "transpose": ([n, 64], "FP8E4M3FN", "pl.transpose(b, 0, 1)"),
+            "transpose_e5": ([n, 64], "FP8E5M2", "pl.transpose(b, 0, 1)"),
+            "reshape": ([32, 2 * n], "FP8E4M3FN", f"pl.reshape(b, [64, {n}])"),
+            "reshape_vec": (
+                [32, 2 * n],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E4M3FN), [64, {n}])",
+            ),
+            "reshape_vec_e5": (
+                [32, 2 * n],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E5M2), [64, {n}])",
+            ),
+            "reshape_padded_vec": (
+                [128, n // 2],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E4M3FN), [64, {n}])",
+            ),
+            "load": ([64, n], "FP8E4M3FN", "b"),
+        }[producer]
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[{shape}, pl.{dtype}],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+    ) -> pl.Tensor[[16, {n}], pl.FP32]:
+        rhs = {expression}
+        return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+"""
+        )
+        optimized = _run_default_pipeline(program)
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        if groups:
+            assert len(groups) == 1 and not ungrouped
+            group_name, members = next(iter(groups.items()))
+            grouped = ir.Program(members, group_name, optimized.span)
+            mlir, _, _ = pto_backend._generate_pto_bundle(
+                grouped,
+                skip_ptoas=False,
+                memory_planner=passes.MemoryPlanner.PYPTO,
+                emit_source_loc=False,
+                is_group=True,
+            )
+        else:
+            mlir = _emit_incore_mlir(program)
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        rhs_spelling = (
+            "f8E5M2" if producer in ("fp8_reverse", "transpose_e5", "reshape_vec_e5") else "f8E4M3FN"
+        )
+        rhs_desc = f"loc=right, dtype={rhs_spelling}, rows=64, cols={physical_n},"
+        scale_desc = f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n},"
+        assert rhs_desc in matmul and scale_desc in matmul
+        for desc, rows in ((rhs_desc, 64), (scale_desc, 2)):
+            alloc = next(line for line in mlir.splitlines() if "pto.alloc_tile" in line and desc in line)
+            assert f"valid_row = %c{rows}_index valid_col = %c{n}_index" in alloc
+        for line in mlir.splitlines():
+            if "pto.alloc_tile" in line and (
+                "loc=vec, dtype=f8E" in line or "loc=vec, dtype=!pto.f4" in line
+            ):
+                match = re.search(r"cols=(\d+),", line)
+                assert match is not None
+                # Vec FP4 extents count byte carriers, so ISA storage alignment
+                # is 32 carriers even when the assembler would accept 16.
+                assert int(match.group(1)) % 32 == 0
+        if producer.startswith("transpose"):
+            trans = next(line for line in mlir.splitlines() if "pto.ttrans " in line)
+            assert f"dtype=i8, rows=64, cols={physical_n}," in trans
+        if producer.startswith("reshape_"):
+            assert "pto.tgather " in mlir
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
     @pytest.mark.parametrize("case", ["conditional", "for", "while", "shared", "reshape_source"])
     def test_tensor_matmul_mx_cast_rhs_other_consumers(self, n, case, tmp_path):
         if case == "conditional":

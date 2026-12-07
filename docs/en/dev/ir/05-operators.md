@@ -460,9 +460,11 @@ The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_
 
 For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
 
-For a narrow FP8 RHS cast in Vec, the padded pitch is retained for the MX operation.
-To also obtain a compact reshaped FP8 value, reshape the wider source before casting;
-a flat FP8 tile's physical row pitch must be a multiple of 32 bytes.
+Tensor lowering derives FP8 RHS storage from producer and consumer layouts. A flat FP8 Vec tile
+requires a 32-byte pitch, so casts and transposes allocate legal inputs and outputs before the MX
+bridge. Dense GM reshapes load the reshaped view directly; row-major on-chip reshapes with complete
+byte pairs repack the bytes into the new padded pitch. B and its scale share physical N, while
+valid N remains the original logical extent.
 
 #### MX / Ascend950: pto-isa constraints
 

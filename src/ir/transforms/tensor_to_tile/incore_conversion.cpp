@@ -115,6 +115,52 @@ std::vector<ExprPtr> BoxCubeMAxis(const std::vector<ExprPtr>& shape, int64_t ali
   return boxed;
 }
 
+/// Derive addressable extents from the actual tile's layout. Flat Vec TCVT
+/// and TTRANS use a 32-byte row pitch. Packed FP4 IR extents count x2
+/// byte carriers; the native Tile descriptor still requires 32 actual
+/// bytes, even though PTOAS accepts 16 carriers. The other layouts use
+/// the same box geometry as the cube bridge.
+std::vector<ExprPtr> BoxTileForStorage(const TileType& tile, const std::vector<ExprPtr>& shape,
+                                       const Span& span) {
+  if (shape.size() != 2) return shape;
+  const auto view = tile_view_semantics::GetEffectiveTileView(tile);
+  if (const auto box = tile_view_semantics::GetBoxedTileAlignment(view, tile.dtype_)) {
+    return BoxCubeMAxis(BoxCubeMAxis(shape, box->rows, 0, span), box->cols, 1, span);
+  }
+  if (view.slayout != TileLayout::none_box) return shape;
+  const auto bytes = static_cast<int64_t>(tile.dtype_.GetByte());
+  if (bytes <= 0 || 32 % bytes != 0) return shape;
+  const int64_t align = 32 / bytes;
+  return BoxCubeMAxis(shape, align, view.blayout == TileLayout::col_major ? 0 : 1, span);
+}
+
+bool IsLowPrecisionPayload(const DataType& dtype) { return IsMxFp8DataType(dtype) || dtype.IsPackedFp4(); }
+
+/// A flat FP8 reshape that changes the logical row width to a partial box
+/// needs materialization, so its source must not inherit a Mat-space demand.
+bool IsFp8PitchChangingReshape(const CallPtr& call) {
+  if (!IsOp(call, "tensor.reshape") || call->args_.empty()) return false;
+  const auto source = AsTensorTypeLike(call->args_[0]->GetType());
+  const auto result = AsTensorTypeLike(call->GetType());
+  if (!source || !result || !IsMxFp8DataType(result->dtype_) || source->shape_.size() != 2 ||
+      result->shape_.size() != 2) {
+    return false;
+  }
+  const auto src_cols = GetConstantDimension(source->shape_[1]);
+  const auto dst_cols = GetConstantDimension(result->shape_[1]);
+  return src_cols && dst_cols && *src_cols != *dst_cols && (*src_cols % 32 != 0 || *dst_cols % 32 != 0);
+}
+
+bool CanLoadDenseGmReshape(const CallPtr& call) {
+  if (!IsFp8PitchChangingReshape(call)) return false;
+  const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
+  if (!gm || !AreExprVectorsEqual(GetValidShape(gm), gm->shape_)) return false;
+  return !gm->tensor_view_ ||
+         (gm->tensor_view_->layout == TensorLayout::ND &&
+          (gm->tensor_view_->stride.empty() ||
+           AreExprVectorsEqual(gm->tensor_view_->stride, RowMajorStridesFromShape(gm->shape_, call->span_))));
+}
+
 /// Whether @p call reads the operand @p req describes transposed, which moves
 /// that operand's M from its row axis to its column axis.
 bool ReadsOperandTransposed(const CallPtr& call, const InputSpaceReq& req) {
@@ -450,7 +496,7 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
       // Skip ops whose inputs are handled by their own converter (self-loading):
       // they create loads with specific offsets/spaces, so Phase-1 default Vec loads
       // would be redundant or wrong.
-      if (!UsesDefaultTileInputs(call)) {
+      if (!UsesDefaultTileInputs(call) || CanLoadDenseGmReshape(call)) {
         IRVisitor::VisitStmt_(op);
         return;
       }
@@ -525,6 +571,14 @@ struct ConsumerSpaceReq {
   size_t cube_m_axis = 0;
 };
 
+bool NeedsFp8Boxing(const Var* var, const ConsumerSpaceReq& req) {
+  const auto type = AsTensorTypeLike(var->GetType());
+  return type && IsMxFp8DataType(type->dtype_) && type->shape_.size() == 2 && req.space == MemorySpace::Mat &&
+         req.cube_m_align > 0 &&
+         !AreExprVectorsEqual(type->shape_,
+                              BoxCubeMAxis(type->shape_, req.cube_m_align, req.cube_m_axis, var->span_));
+}
+
 /// Fold @p incoming into @p existing, the requirement already recorded for a
 /// shared producer.
 ///
@@ -569,6 +623,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   }
 
   bool FeedsRowCoefficient(const Var* var) const { return row_coefficients_.count(var) != 0; }
+  bool NeedsLowPrecisionStorage(const Var* var) const { return low_precision_storage_.count(var) != 0; }
 
   // A carried or yielded tensor and its phi value must share a tile descriptor
   // on every path, including the initializer of a zero-trip loop.
@@ -634,6 +689,30 @@ class ConsumerSpaceCollector : public IRVisitor {
       if (!inserted) MergeConsumerReq(&ins_it->second, req);
     }
     PropagateFp8Boxing();
+
+    // Low-bit producers can themselves need aligned operands before their
+    // instruction executes. Follow data dependencies independently of the
+    // memory-space demand: TCVT/TTRANS compute in Vec, and a reshape whose
+    // logical row width changes can require a fresh allocation.
+    std::vector<const Var*> pending;
+    for (const auto& [var, req] : consumer_reqs_) {
+      if (NeedsFp8Boxing(var, req) && low_precision_storage_.insert(var).second) {
+        pending.push_back(var);
+      }
+    }
+    while (!pending.empty()) {
+      const auto* var = pending.back();
+      pending.pop_back();
+      const auto visit = [&](const auto& edges) {
+        const auto it = edges.find(var);
+        if (it == edges.end()) return;
+        for (const auto* source : it->second) {
+          if (low_precision_storage_.insert(source).second) pending.push_back(source);
+        }
+      };
+      visit(low_precision_producers_);
+      visit(fp8_value_edges_);
+    }
   }
 
  protected:
@@ -685,6 +764,20 @@ class ConsumerSpaceCollector : public IRVisitor {
     if (!op) return;
     auto is_shaped = [](const TypePtr& t) { return As<TensorType>(t) || As<TileType>(t); };
     const auto output_type = AsTensorTypeLike(op->var_->GetType());
+    if (output_type && output_type->shape_.size() == 2 && IsLowPrecisionPayload(output_type->dtype_)) {
+      const auto record = [&](const ExprPtr& input) {
+        const auto var = AsVarLike(input);
+        const auto type = var ? AsTensorTypeLike(var->GetType()) : nullptr;
+        if (type && type->shape_.size() == 2) {
+          low_precision_producers_[op->var_.get()].push_back(var.get());
+        }
+      };
+      if (const auto call = As<Call>(op->value_)) {
+        for (const auto& input : call->args_) record(input);
+      } else {
+        record(op->value_);
+      }
+    }
     if (output_type && output_type->dtype_ == DataType::FP32 && output_type->shape_.size() == 2 &&
         IsConstValue(output_type->shape_[1], 1)) {
       auto record_input = [&](const ExprPtr& input) {
@@ -725,7 +818,8 @@ class ConsumerSpaceCollector : public IRVisitor {
                                      output_type->shape_.size() == 2 && IsOp(call, "tensor.assemble");
         if (resident_update) resident_updates_.insert(op->var_.get());
         if (resident_update || (op_reg.IsRegistered(call->op_->name_) &&
-                                op_reg.GetEntry(call->op_->name_).OutputMemoryInheritsInput())) {
+                                op_reg.GetEntry(call->op_->name_).OutputMemoryInheritsInput() &&
+                                !IsFp8PitchChangingReshape(call))) {
           for (const auto& arg : call->args_) {
             if (auto arg_var = AsVarLike(arg); arg_var && is_shaped(arg_var->GetType())) {
               propagation_edges_.emplace_back(op->var_.get(), arg_var.get());
@@ -775,25 +869,24 @@ class ConsumerSpaceCollector : public IRVisitor {
 
  private:
   void PropagateFp8Boxing() {
-    const ConsumerSpaceReq boxed{MemorySpace::Mat, 32, 1};
-    const auto needs_box = [&](const ConsumerSpaceReq& req) {
-      return req.space == boxed.space && req.cube_m_align == boxed.cube_m_align &&
-             req.cube_m_axis == boxed.cube_m_axis;
-    };
     std::vector<const Var*> pending;
     std::unordered_set<const Var*> seen;
     for (const auto& [var, req] : consumer_reqs_) {
-      if (needs_box(req) && fp8_value_edges_.count(var) && seen.insert(var).second) pending.push_back(var);
+      if (NeedsFp8Boxing(var, req) && fp8_value_edges_.count(var) && seen.insert(var).second) {
+        pending.push_back(var);
+      }
     }
     // Phi inputs and outputs share one descriptor, including loop backedges.
     while (!pending.empty()) {
       const auto* var = pending.back();
       pending.pop_back();
+      const auto boxed = consumer_reqs_.at(var);
+      if (!NeedsFp8Boxing(var, boxed)) continue;
       for (const auto* next : fp8_value_edges_.at(var)) {
         if (!seen.insert(next).second) continue;
         auto [it, inserted] = consumer_reqs_.try_emplace(next, boxed);
         if (!inserted) MergeConsumerReq(&it->second, boxed);
-        if (needs_box(it->second)) pending.push_back(next);
+        if (NeedsFp8Boxing(next, it->second)) pending.push_back(next);
       }
     }
   }
@@ -806,6 +899,8 @@ class ConsumerSpaceCollector : public IRVisitor {
   std::unordered_set<const Var*> row_coefficients_;
   std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
   std::unordered_map<const Var*, std::vector<const Var*>> fp8_value_edges_;
+  std::unordered_set<const Var*> low_precision_storage_;
+  std::unordered_map<const Var*, std::vector<const Var*>> low_precision_producers_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -1134,6 +1229,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // feeding into tensor.matmul → load to Mat instead of default Vec).
     if (IsOp(call, "tensor.slice")) {
       auto consumer_req = consumer_collector_.GetConsumerReq(op->var_.get());
+      if (!consumer_req && consumer_collector_.NeedsLowPrecisionStorage(op->var_.get())) {
+        consumer_req = ConsumerSpaceReq{MemorySpace::Vec};
+      }
       if (consumer_req) {
         auto override_load = HandleConsumerDrivenLoad(op, call, *consumer_req);
         if (override_load) return override_load;
@@ -1153,12 +1251,14 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
 
     // Auto-bridge: load TensorType args to the memory space required by input_reqs
-    auto [bridged_args, bridge_stmts] =
-        BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0));
+    const bool gm_reshape =
+        consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()) && CanLoadDenseGmReshape(call);
+    auto [bridged_args, bridge_stmts] = BridgeInputSpaces(
+        call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
-    PadFp8CastForCubeConsumer(op->var_, call, bridged_args, bridge_stmts);
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
-    auto conv_result = ConvertWithCoefficientLayout(*entry, op->var_, call, bridged_args);
+    auto conv_result =
+        ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
     RestoreWideCastShape(op->var_, call, bridged_args, conv_result);
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
@@ -1403,30 +1503,255 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return SeqStmts::Flatten(std::move(stmts), op->span_);
   }
 
-  void PadFp8CastForCubeConsumer(const VarPtr& result, const CallPtr& call, std::vector<ExprPtr>& args,
-                                 std::vector<StmtPtr>& stmts) {
-    if (!IsOp(call, "tensor.cast") || args.empty()) return;
-    const auto tensor = AsTensorTypeLike(result->GetType());
-    const auto req = consumer_collector_.GetConsumerReq(result.get());
-    const auto src = As<TileType>(args[0]->GetType());
-    if (!tensor || !IsMxFp8DataType(tensor->dtype_) || !req || req->space != MemorySpace::Mat ||
-        req->cube_m_align != 32 || req->cube_m_axis != 1 || !src || src->dtype_.GetBit() < 16 ||
-        src->shape_.size() != 2) {
-      return;
+  // Preserve the active rectangle when expanding storage for a producer.
+  ExprPtr ExpandStorage(const ExprPtr& source, const std::vector<ExprPtr>& shape, const Span& span,
+                        std::vector<StmtPtr>& stmts) {
+    const auto type = As<TileType>(source->GetType());
+    INTERNAL_CHECK_SPAN(type, span) << "Internal error: storage expansion requires a tile";
+    if (AreExprVectorsEqual(type->shape_, shape)) return source;
+    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+    if (view.slayout == TileLayout::none_box && view.blayout == TileLayout::col_major) {
+      // TFILLPAD addresses rows. Work in the transposed flat descriptor
+      // when the contiguous dimension is a column, then recover the layout.
+      auto transpose = [&](const ExprPtr& value) {
+        auto call = op_registry_.Create("tile.transpose_view", {value}, {}, span);
+        auto var = std::make_shared<Var>("boxed_transpose_view", call->GetType(), span);
+        stmts.push_back(std::make_shared<AssignStmt>(var, call, span));
+        return var;
+      };
+      auto expanded = ExpandStorage(transpose(source), {shape[1], shape[0]}, span, stmts);
+      return transpose(expanded);
     }
-    const auto boxed = BoxCubeMAxis(src->shape_, req->cube_m_align, req->cube_m_axis, call->span_);
-    if (AreExprVectorsEqual(boxed, src->shape_)) return;
+    auto expand = op_registry_.Create("tile.fillpad_expand", {source, MakeShapeTuple(shape, span)}, {}, span);
+    auto storage = std::make_shared<Var>("boxed_storage", expand->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(storage, expand, span));
+    auto valid = GetValidShape(type);
+    auto narrow = op_registry_.Create("tile.set_validshape", {storage, valid[0], valid[1]}, {}, span);
+    auto active = std::make_shared<Var>("boxed_active", narrow->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(active, narrow, span));
+    return active;
+  }
 
-    // Box before narrowing the dtype so the FP8 Vec result has a legal pitch.
-    const auto valid = GetValidShape(src);
-    auto expand = op_registry_.Create("tile.fillpad_expand", {args[0], MakeShapeTuple(boxed, call->span_)},
-                                      {}, call->span_);
-    auto padded = std::make_shared<Var>("cube_cast_padded", expand->GetType(), call->span_);
-    stmts.push_back(std::make_shared<AssignStmt>(padded, expand, call->span_));
-    auto narrow = op_registry_.Create("tile.set_validshape", {padded, valid[0], valid[1]}, {}, call->span_);
-    auto active = std::make_shared<Var>("cube_cast_active", narrow->GetType(), call->span_);
-    stmts.push_back(std::make_shared<AssignStmt>(active, narrow, call->span_));
-    args[0] = std::move(active);
+  ConversionResult LoadGmFp8Reshape(const CallPtr& call, const TensorTypePtr& logical, MemorySpace space,
+                                    std::vector<StmtPtr>& stmts) {
+    const auto span = call->span_;
+    auto view = op_registry_.Create("tensor.view", {call->args_[0], MakeShapeTuple(logical->shape_, span)},
+                                    {{"layout", TensorLayout::ND}}, span);
+    const auto gm_view = std::make_shared<Var>("reshape_gm", view->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(gm_view, view, span));
+    std::vector<std::pair<std::string, std::any>> kwargs{{"target_memory", space}};
+    AppendCachePolicyKwarg(call->args_[0], cache_policies_, &kwargs);
+    const auto view_layout = tile_view_semantics::GetImplicitTileView(logical->shape_, space);
+    const TileType tile(logical->shape_, logical->dtype_, std::nullopt, view_layout, space);
+    auto physical = BoxTileForStorage(tile, logical->shape_, span);
+    return ConversionResult{MarkCompilerMatBridge(
+        op_registry_.Create("tile.load",
+                            {gm_view, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
+                             MakeShapeTuple(GetValidShape(logical), span)},
+                            kwargs, span),
+        space)};
+  }
+
+  /// A reshape changes the logical indexing, not the bytes of each FP8 value.
+  /// If the destination needs a wider row pitch, a simple TRESHAPE aliases
+  /// the wrong addresses. Reload a canonical GM source with its reshaped
+  /// descriptor, or repack an on-chip value by gathering byte-preserving
+  /// words into the new pitch. The latter never materializes an illegal
+  /// narrow FP8 descriptor.
+  ConversionResult RepackFp8Reshape(const CallPtr& original, const CallPtr& call,
+                                    const TensorTypePtr& logical, const ExprPtr& source,
+                                    std::vector<StmtPtr>& stmts) {
+    const auto span = call->span_;
+    const auto declared = AsTensorTypeLike(original->args_[0]->GetType());
+    const auto type = As<TileType>(source->GetType());
+    auto desired = BoxTileForStorage(*type, logical->shape_, span);
+    const auto valid = GetValidShape(logical);
+    auto emit = [&](const CallPtr& op, const std::string& name) -> VarPtr {
+      auto var = std::make_shared<Var>(name, op->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(var, op, span));
+      RecordPackedTile(var, op);
+      return var;
+    };
+
+    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+    const auto src_cols = GetConstantDimension(declared->shape_[1]);
+    const auto src_rows = GetConstantDimension(declared->shape_[0]);
+    const auto storage_cols = GetConstantDimension(type->shape_[1]);
+    const auto dst_cols = GetConstantDimension(logical->shape_[1]);
+    const auto dst_rows = GetConstantDimension(logical->shape_[0]);
+    const auto padded_cols = GetConstantDimension(desired[1]);
+    CHECK_SPAN(src_cols && src_rows && storage_cols && dst_cols && dst_rows && padded_cols && *src_cols > 0 &&
+                   *src_rows > 0 && *dst_cols > 0 && *src_cols % 2 == 0 && *dst_cols % 2 == 0 &&
+                   view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box,
+               span)
+        << "FP8 reshape with a padded pitch requires a static row-major source with complete byte "
+           "pairs; use a GM tensor view for other layouts";
+    // Gather words to preserve all FP8 bit patterns, including NaN encodings.
+    // Choose 32-bit words whenever the logical row permits it; the 16-bit
+    // gather path handles even row widths that are not word-aligned.
+    const int64_t word_bytes = *src_cols % 4 == 0 && *dst_cols % 4 == 0 ? 4 : 2;
+    const DataType word_dtype = word_bytes == 4 ? DataType::INT32 : DataType::INT16;
+    auto idx = [&](int64_t val) -> ExprPtr { return std::make_shared<ConstInt>(val, DataType::INDEX, span); };
+    auto i32 = [&](int64_t val) -> ExprPtr { return std::make_shared<ConstInt>(val, DataType::INT32, span); };
+    auto emit_op = [&](const std::string& op, const std::vector<ExprPtr>& args,
+                       const std::string& name) -> VarPtr {
+      return emit(op_registry_.Create(op, args, span), name);
+    };
+    ExprPtr packed = source;
+    if (!AreExprVectorsEqual(GetValidShape(type), type->shape_)) {
+      packed = emit_op("tile.fillpad", {source}, "reshape_full_storage");
+    }
+    // A sliced source may retain its parent's pitch. Materialize it before
+    // reinterpreting the contiguous words, which is an address alias.
+    if (conversion_context_.packed_tiles.count(packed) == 0) {
+      packed = emit(
+          op_registry_.Create("tile.extract", {packed, idx(0), idx(0), MakeShapeTuple(type->shape_, span)},
+                              {{"target_memory", MemorySpace::Vec}}, span),
+          "reshape_packed_source");
+    }
+    auto carriers =
+        emit(op_registry_.Create("tile.reinterpret_view", {packed}, {{"dtype", DataType::INT8}}, span),
+             "reshape_carriers");
+    auto words = emit(op_registry_.Create("tile.reinterpret_view", {carriers}, {{"dtype", word_dtype}}, span),
+                      "reshape_words");
+    const int64_t width = *padded_cols / word_bytes;
+    const int64_t source_width = *src_cols / word_bytes;
+    const int64_t source_pitch = *storage_cols / word_bytes;
+    const int64_t target_width = *dst_cols / word_bytes;
+    const auto word_shape = MakeShapeTuple({idx(*dst_rows), idx(width)}, span);
+    auto sequence =
+        emit(op_registry_.Create("tile.ci", {i32(0), MakeShapeTuple({idx(1), idx(*dst_rows * width)}, span)},
+                                 {{"dtype", DataType::INT32}, {"descending", false}}, span),
+             "reshape_linear");
+    auto linear = emit_op("tile.reshape", {sequence, word_shape}, "reshape_linear_2d");
+    auto row = emit_op("tile.divs", {linear, i32(width)}, "reshape_row");
+    auto row_offset = emit_op("tile.muls", {row, i32(width)}, "reshape_physical_row");
+    auto col = emit_op("tile.sub", {linear, row_offset}, "reshape_col");
+    auto row_base = emit_op("tile.muls", {row, i32(target_width)}, "reshape_logical_row");
+    auto logical_index = emit_op("tile.add", {row_base, col}, "reshape_logical_index");
+    auto bounded =
+        emit_op("tile.minimums", {logical_index, i32(*src_rows * source_width - 1)}, "reshape_bounded");
+    ExprPtr indices = bounded;
+    if (source_pitch != source_width) {
+      auto source_row = emit_op("tile.divs", {bounded, i32(source_width)}, "reshape_source_row");
+      auto gap = emit_op("tile.muls", {source_row, i32(source_pitch - source_width)}, "reshape_source_gap");
+      indices = emit_op("tile.add", {bounded, gap}, "reshape_source_index");
+    }
+    auto tmp =
+        emit(op_registry_.Create("tile.create", {word_shape},
+                                 {{"dtype", DataType::INT32}, {"target_memory", MemorySpace::Vec}}, span),
+             "reshape_scratch");
+    auto repacked = emit_op("tile.gather", {words, indices, tmp}, "reshape_repacked");
+    auto bytes =
+        emit(op_registry_.Create("tile.reinterpret_view", {repacked}, {{"dtype", DataType::INT8}}, span),
+             "reshape_bytes");
+    auto payload =
+        emit(op_registry_.Create("tile.reinterpret_view", {bytes}, {{"dtype", logical->dtype_}}, span),
+             "reshape_payload");
+    // A reinterpret descriptor is a view, so narrow its validity with a
+    // zero-origin slice rather than mutating the shared underlying handle.
+    return ConversionResult{op_registry_.Create(
+        "tile.slice",
+        {payload, MakeShapeTuple(desired, span), MakeZeroOffsets(2, span), MakeShapeTuple(valid, span)},
+        span)};
+  }
+
+  /// The physical shape is reconciled with the result's own layout and its
+  /// cube consumer. The producer-specific part is solely the inverse mapping
+  /// of that storage requirement (TCVT's carrier ratio or TTRANS's axes).
+  ConversionResult ConvertLowPrecisionProducer(const ConversionEntry& entry, const VarPtr& result,
+                                               const CallPtr& original, const CallPtr& call,
+                                               std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
+    const auto logical = AsTensorTypeLike(result->GetType());
+    if (logical && !args.empty() && AsTensorTypeLike(args[0]->GetType()) &&
+        consumer_collector_.NeedsLowPrecisionStorage(result.get()) && CanLoadDenseGmReshape(call)) {
+      const auto req = consumer_collector_.GetConsumerReq(result.get());
+      return LoadGmFp8Reshape(call, logical, req ? req->space : MemorySpace::Vec, stmts);
+    }
+    const auto source = args.empty() ? nullptr : As<TileType>(args[0]->GetType());
+    if (logical && source && IsFp8PitchChangingReshape(original) &&
+        (consumer_collector_.NeedsLowPrecisionStorage(result.get()) ||
+         !AreExprVectorsEqual(source->shape_, AsTensorTypeLike(original->args_[0]->GetType())->shape_))) {
+      return RepackFp8Reshape(original, call, logical, args[0], stmts);
+    }
+    auto lowered = ConvertWithCoefficientLayout(entry, result, call, args);
+    if (!logical || !source || !consumer_collector_.NeedsLowPrecisionStorage(result.get())) return lowered;
+    const auto producer = As<Call>(lowered.result);
+    const auto tile = producer ? As<TileType>(producer->GetType()) : nullptr;
+    if (!tile || tile->shape_.size() != 2 || source->shape_.size() != 2 ||
+        !IsLowPrecisionPayload(tile->dtype_) || logical->shape_.size() != 2) {
+      return lowered;
+    }
+
+    const auto span = call->span_;
+    auto shape = BoxTileForStorage(*tile, logical->shape_, span);
+    if (const auto req = consumer_collector_.GetConsumerReq(result.get())) {
+      shape = BoxCubeMAxis(shape, req->cube_m_align, req->cube_m_axis, span);
+    }
+    // PTOAS 0.79 does not accept FP8 TTRANS directly. The A5 byte
+    // transpose is bitwise, so use the legal signed-byte descriptor for the
+    // operation and restore the FP8 dtype as an alias.
+    const bool carrier_transpose = IsMxFp8DataType(tile->dtype_) && IsOp(producer, "tile.transpose");
+    if (!carrier_transpose && AreExprVectorsEqual(shape, tile->shape_) &&
+        AreExprVectorsEqual(GetValidShape(logical), GetValidShape(tile))) {
+      return lowered;
+    }
+
+    auto required = shape;
+    if (IsOp(producer, "tile.cast")) {
+      // Packed FP4 counts carriers, so a 32-column FP8 output needs 16
+      // packed source columns. TCVT keeps the other dimension unchanged.
+      const auto view = tile_view_semantics::GetEffectiveTileView(*source);
+      if (view.blayout == TileLayout::col_major) std::swap(required[0], required[1]);
+      required = AdjustPackedFp4CastLastDim(required, tile->dtype_, source->dtype_, span);
+      if (view.blayout == TileLayout::col_major) std::swap(required[0], required[1]);
+    } else if (IsOp(producer, "tile.transpose")) {
+      std::swap(required[0], required[1]);
+    } else {
+      // Producers that already allocate in their required layout are handled
+      // at the consumer bridge; never pad them by guessing an input mapping.
+      return lowered;
+    }
+    required = BoxTileForStorage(*source, required, span);
+    for (size_t axis = 0; axis < required.size(); ++axis) {
+      const auto present = GetConstantDimension(source->shape_[axis]);
+      const auto needed = GetConstantDimension(required[axis]);
+      if (!present || !needed) return lowered;
+      if (*present >= *needed) required[axis] = source->shape_[axis];
+    }
+    args[0] = ExpandStorage(args[0], required, span, stmts);
+    if (carrier_transpose) {
+      auto alias = op_registry_.Create("tile.reinterpret_view", {args[0]}, {{"dtype", DataType::INT8}}, span);
+      auto bytes = std::make_shared<Var>("transpose_bytes", alias->GetType(), span);
+      stmts.push_back(std::make_shared<AssignStmt>(bytes, alias, span));
+      lowered = ConversionResult{op_registry_.Create("tile.transpose", {bytes, args[1], args[2]}, span)};
+    } else {
+      lowered = ConvertWithCoefficientLayout(entry, result, call, args);
+    }
+    auto produced = As<TileType>(lowered.result->GetType());
+    INTERNAL_CHECK_SPAN(produced, span) << "Internal error: expected a tile after producer conversion";
+    // A producer may allocate a still larger legal pitch to satisfy its input
+    // and output constraints together. Repack into the canonical consumer
+    // geometry while retaining the original logical rectangle.
+    const auto storage = std::make_shared<Var>("producer_storage", produced, span);
+    lowered.prologue.push_back(std::make_shared<AssignStmt>(storage, lowered.result, span));
+    ExprPtr active = storage;
+    if (!AreExprVectorsEqual(produced->shape_, shape)) {
+      auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+      auto extract = op_registry_.Create("tile.extract", {storage, zero, zero, MakeShapeTuple(shape, span)},
+                                         {{"target_memory", MemorySpace::Vec}}, span);
+      auto window = std::make_shared<Var>("producer_window", extract->GetType(), span);
+      lowered.prologue.push_back(std::make_shared<AssignStmt>(window, extract, span));
+      active = window;
+    }
+    const auto valid = GetValidShape(logical);
+    lowered.result = op_registry_.Create("tile.set_validshape", {active, valid[0], valid[1]}, {}, span);
+    if (carrier_transpose) {
+      auto bytes = std::make_shared<Var>("transposed_bytes", lowered.result->GetType(), span);
+      lowered.prologue.push_back(std::make_shared<AssignStmt>(bytes, lowered.result, span));
+      lowered.result = op_registry_.Create("tile.reinterpret_view", {bytes}, {{"dtype", tile->dtype_}}, span);
+    }
+    return lowered;
   }
 
   void RestoreWideCastShape(const VarPtr& result, const CallPtr& call, const std::vector<ExprPtr>& args,
@@ -1478,9 +1803,17 @@ class TensorToTileMutator : public TypePropagatingMutator {
       auto boxed = BoxCubeMAxis(tensor_type->shape_, req->cube_m_align, req->cube_m_axis, span);
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
     }
-    auto load = MarkCompilerMatBridge(
-        op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span),
-        req ? req->space : MemorySpace::Vec);
+    auto load = op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span);
+    if (var && consumer_collector_.NeedsLowPrecisionStorage(var.get()) &&
+        (!req || req->space == MemorySpace::Vec)) {
+      const auto tile = As<TileType>(load->GetType());
+      auto boxed = BoxTileForStorage(*tile, tile->shape_, span);
+      if (!AreExprVectorsEqual(boxed, tile->shape_)) {
+        load = op_registry_.Create("tile.load", {source, offsets, MakeShapeTuple(boxed, span), valid}, kwargs,
+                                   span);
+      }
+    }
+    load = MarkCompilerMatBridge(load, req ? req->space : MemorySpace::Vec);
     auto tile =
         std::make_shared<Var>(MakeTileValueName(var ? var->name_hint_ : "operand"), load->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(tile, load, span));
@@ -1610,10 +1943,19 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // operand gets a zero-copy tile.transpose_view at the matmul site instead.
     std::vector<std::pair<std::string, std::any>> load_kwargs = {{"target_memory", req.space}};
     AppendCachePolicyKwarg(input, cache_policies_, &load_kwargs);
-    auto load_call = MarkCompilerMatBridge(
-        op_registry_.Create("tile.load", {input, offset_arg, physical_shape_arg, valid_shape}, load_kwargs,
-                            call->span_),
-        req.space);
+    auto load_call = op_registry_.Create("tile.load", {input, offset_arg, physical_shape_arg, valid_shape},
+                                         load_kwargs, call->span_);
+    if (req.space == MemorySpace::Vec && drop_dims.empty() &&
+        consumer_collector_.NeedsLowPrecisionStorage(op->var_.get())) {
+      const auto tile = As<TileType>(load_call->GetType());
+      auto physical = BoxTileForStorage(*tile, tile->shape_, call->span_);
+      if (!AreExprVectorsEqual(physical, tile->shape_)) {
+        load_call = op_registry_.Create(
+            "tile.load", {input, offset_arg, MakeShapeTuple(physical, call->span_), valid_shape}, load_kwargs,
+            call->span_);
+      }
+    }
+    load_call = MarkCompilerMatBridge(load_call, req.space);
 
     auto tile_name = MakeTileValueName(op->var_->name_hint_);
     if (drop_dims.empty()) {
@@ -1684,7 +2026,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
   /// Returns the (possibly modified) args and any load statements to prepend.
   std::pair<std::vector<ExprPtr>, std::vector<StmtPtr>> BridgeInputSpaces(
       const CallPtr& call, const std::unordered_map<size_t, InputSpaceReq>& input_reqs,
-      bool preserve_packed_fp4_dn) {
+      bool preserve_packed_fp4_dn, bool preserve_gm_reshape = false) {
     auto args = call->args_;
     std::vector<StmtPtr> stmts;
     const bool row_quant = IsOp(call, "tensor.quant") || IsOp(call, "tensor.dequant");
@@ -1702,7 +2044,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (UsesDefaultTileInputs(call)) {
       std::unordered_map<const Expr*, ExprPtr> loaded_args;
       for (size_t i = 0; i < args.size(); ++i) {
-        if (input_reqs.count(i) || !AsTensorTypeLike(args[i]->GetType())) continue;
+        if (input_reqs.count(i) || !AsTensorTypeLike(args[i]->GetType()) || (i == 0 && preserve_gm_reshape)) {
+          continue;
+        }
         if (NeedsPackedFp4DnCastLoad(call, i)) {
           auto source_type = AsTensorTypeLike(args[i]->GetType());
           auto shape = source_type->shape_;
@@ -1755,12 +2099,12 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // whenever no padding applies, so a fractal-sized operand keeps its
     // historical byte-identical load.
     auto emit_load = [&](const ExprPtr& arg, const TensorTypePtr& tensor_type, MemorySpace space, size_t idx,
-                         int64_t m_align, size_t m_axis) -> VarPtr {
+                         int64_t m_align, size_t m_axis, const ExprPtr& shared_n) -> VarPtr {
       auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), call->span_);
-      auto valid = MakeShapeTuple(tensor_type->shape_, call->span_);
+      auto valid = MakeShapeTuple(GetValidShape(tensor_type), call->span_);
       auto boxed = BoxCubeMAxis(tensor_type->shape_, m_align, m_axis, call->span_);
-      auto shapes =
-          AreExprVectorsEqual(boxed, tensor_type->shape_) ? valid : MakeShapeTuple(boxed, call->span_);
+      if (shared_n) boxed[m_axis] = shared_n;
+      auto shapes = MakeShapeTuple(boxed, call->span_);
       std::vector<std::pair<std::string, std::any>> load_kw = {{"target_memory", space}};
       AppendCachePolicyKwarg(arg, cache_policies_, &load_kw);
       auto load = MarkCompilerMatBridge(
@@ -1831,13 +2175,29 @@ class TensorToTileMutator : public TypePropagatingMutator {
         // tile.transpose_view below reinterprets the row axis as the matmul's K,
         // so M is the column extent the natural load allocates.
         const auto [box_align, boxed_axis] = ResolveBoxedAxis(call, input_reqs, idx, req);
-        auto loaded = emit_load(args[idx], tensor_type, req.demanded_space.Get(), idx, box_align, boxed_axis);
+        ExprPtr shared_n;
+        if (req.n_extent_from_arg && *req.n_extent_from_arg < idx) {
+          const auto data = As<TileType>(args[*req.n_extent_from_arg]->GetType());
+          if (data && IsMxFp8DataType(data->dtype_) && data->shape_.size() == 2) {
+            shared_n = data->shape_[1];
+          }
+        }
+        auto loaded =
+            emit_load(args[idx], tensor_type, req.demanded_space.Get(), idx, box_align, boxed_axis, shared_n);
         args[idx] = use_view ? emit_view(loaded) : loaded;
         continue;
       }
 
-      // Tile operand. Only a transposed operand needs rewriting; a non-transposed
-      // tile passes through.
+      // A computed FP8 operand may already be a legal Vec tile yet still
+      // need the staging box. Use its actual physical shape, and retain
+      // its valid window. The scale bridge uses this same N alignment.
+      if (auto type = As<TileType>(args[idx]->GetType());
+          type && IsMxFp8DataType(type->dtype_) && req.cube_n_axis && !use_view &&
+          type->GetMemorySpace().value_or(MemorySpace::Vec) == MemorySpace::Vec) {
+        const auto [align, axis] = ResolveBoxedAxis(call, input_reqs, idx, req);
+        const auto boxed = BoxCubeMAxis(type->shape_, align, axis, call->span_);
+        args[idx] = ExpandStorage(args[idx], boxed, call->span_, stmts);
+      }
       if (!use_view) continue;
       auto var = As<Var>(args[idx]);
       if (!var) continue;  // non-Var tile expr: leave as-is
