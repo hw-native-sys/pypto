@@ -316,6 +316,7 @@ def test_huge_strided_store_keeps_analysis_bounded_and_conservative(initialized,
 @pytest.mark.parametrize("read_view", [False, True])
 def test_dynamic_remote_write_is_local_to_its_view(read_view):
     target = "view" if read_view else "storage"
+    offset = 0 if read_view else 64
     program = parse_program(f"""
 import pypto.language as pl
 
@@ -327,7 +328,7 @@ class Before:
         view = pl.tile.slice(storage, [64], [64], valid_shape=[valid])
         pl.tile.mark_remote_written(view)
         with pl.reg_scope():
-            loaded = pl.reg.load({target}, lanes=1)
+            loaded = pl.reg.load({target}, {offset}, lanes=1)
 """)
     if read_view:
         initialize(program)
@@ -789,6 +790,30 @@ class Before:
         field = joined[256]
         with pl.reg_scope():
             result = pl.reg.load(field, lanes=64)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+def test_branch_of_non_dense_views_keeps_unwritten_arm_checked():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, choose: pl.Scalar[pl.BOOL]):
+        left = pl.tile.create([8, 8], pl.FP32, pl.Mem.Vec)
+        right = pl.tile.create([8, 8], pl.FP32, pl.Mem.Vec)
+        if choose:
+            left_view = pl.tile.transpose_view(left)
+            selected = pl.yield_(left_view)
+        else:
+            right_view = pl.tile.transpose_view(right)
+            selected = pl.yield_(right_view)
+        flat = pl.reshape(selected, [64])
+        with pl.reg_scope():
+            result = pl.reg.load(flat, lanes=64)
 """)
     with pytest.raises(ValueError, match="uninitialized"):
         initialize(program)

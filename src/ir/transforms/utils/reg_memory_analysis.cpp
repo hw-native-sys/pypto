@@ -208,7 +208,10 @@ class InitializationChecker : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "tile.mark_remote_written")) {
-      Initialize(call->args_[0]);
+      const auto& view = call->args_[0];
+      if (IsSelected(Root(view)) || !HasDynamicExtents(As<TileType>(view->GetType()))) {
+        Initialize(view);
+      }
       return;
     }
     if (auto helper = ResolveVFCall(call, program_)) {
@@ -483,13 +486,14 @@ class InitializationChecker : public IRVisitor {
     if (auto it = masks_.find(AsVarLike(value).get()); it != masks_.end()) {
       result.masks = &it->second;
     }
-    if (!root || !origin || (!IsSelected(root) && HasDynamicExtents(tile)) || bytes <= 0 ||
+    if (!root || !origin || (!IsSelected(root) && HasDynamicExtents(tile)) ||
         bytes > std::numeric_limits<int64_t>::max() - *origin) {
       return result;
     }
-    result.ranges.emplace();
     auto state = initialized_.find(root);
-    if (state == initialized_.end()) return result;
+    if (state != initialized_.end() && !state->second.empty() && bytes <= 0) return result;
+    result.ranges.emplace();
+    if (state == initialized_.end() || bytes <= 0) return result;
     auto it = state->second.upper_bound(*origin);
     if (it != state->second.begin()) --it;
     for (; it != state->second.end() && it->first < *origin + bytes; ++it) {
@@ -556,7 +560,7 @@ class InitializationChecker : public IRVisitor {
       aliases_[result.get()] = left.root;
       return;
     }
-    if (!origin || DenseTileBytes(tile) <= 0 || (!left.ranges && !right.ranges)) {
+    if (!origin || (!left.ranges && !right.ranges)) {
       aliases_[result.get()] = nullptr;
       return;
     }
