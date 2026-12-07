@@ -110,7 +110,7 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto suffix = element.rfind("!pto.", 0) == 0 ? element.substr(5) : element;
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
   const auto name = adapter + suffix;
-  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionPtr + ", !pto.ptr<ui8>, " +
+  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
                          ptr + ", " + ptr + ", i64, i64)";
   urma_adapter_signatures_[name] = signature;
   const auto& params = fs_.current_function->params_;
@@ -136,9 +136,15 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // fail downstream in PTOAS as an unrelated parse error.
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << "Internal error: " << kind << " has no CommContext bound to its window endpoint";
-  Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " +
-       GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " +
-       GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
+  const auto session = GetExprAsCode(op->args_[3]);
+  // PTOAS lowers a native session in an external function signature by value.
+  // Bind a C++ reference so the adapter shares the builder's mutable session.
+  const auto session_ref = NewTemp();
+  Emit(session_ref + " = builtin.unrealized_conversion_cast " + session + " : !pto.async_session<urma> to " +
+       kSessionRef);
+  Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref +
+       ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " + GetTensorBasePtr(src) +
+       ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
 }
 
 void PTOCodegen::EmitUrmaScatterGet(const ir::CallPtr& op) { EmitUrmaTileTransfer(op, /*is_put=*/false); }

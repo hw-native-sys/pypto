@@ -55,9 +55,9 @@ GM cache maintenance is unnecessary. Explicit and release markers remain untagge
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
 
-## Ordinary-GM Gather PUT sources
+## Gather PUT source publication
 
-Before an A5 `pld.tile.put_async` reads an ordinary GM source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. Incoming GM tensors may alias even when they have different IR identities, so a potentially aliasing store contributes to the same release state. Across control-flow boundaries or for unknown or Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
+Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass tracks pending writes per source buffer, resolving a value to the buffer it borrows storage from through writeback and zero-copy view operands, so a store into an alias of the source still releases it while a write to an unrelated buffer does not. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
 
 ## What the pass inserts
 

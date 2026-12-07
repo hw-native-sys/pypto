@@ -480,7 +480,10 @@ static __aicore__ void pypto_urma_scatter_get(
   if (!session.valid) return;  // The builder already published the error.
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
-  if (peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
+  const auto width = session.cfg.urma.qpCount;
+  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
+  if (width == 0 || session.qpIdxBase / width >= slots ||
+      peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
@@ -516,23 +519,26 @@ static_assert(sizeof(PyptoGatherDescriptors) == 64);
 
 template <typename T>
 static __aicore__ void pypto_urma_gather_put(
-    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, simpler::urma::UrmaSession* session,
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
     __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
-  if (!session->valid) return;  // The builder already published the error.
+  if (!session.valid) return;  // The builder already published the error.
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   // PUT's window-bound endpoint is dst, where GET's is src. The offset is taken
   // from this rank's window and re-based onto the peer's, exactly as V1 does for
   // whichever endpoint is remote.
   const auto offset = reinterpret_cast<uint64_t>(dst) - comm->windowsIn[comm->rankId];
-  if (peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
+  const auto width = session.cfg.urma.qpCount;
+  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoGatherDescriptors);
+  if (width == 0 || session.qpIdxBase / width >= slots ||
+      peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId)) {
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(async);
     return;
   }
-  auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[async.urma_sender_id];
-  desc.destination.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session->domain_workspace, peer, offset);
+  auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[session.qpIdxBase / width];
+  desc.destination.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
   desc.destination.segCount = 1;
   desc.destination.peer = static_cast<uint32_t>(peer);
   desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
@@ -544,7 +550,7 @@ static __aicore__ void pypto_urma_gather_put(
   dsb(DSB_DDR);
 #endif
   // Simpler publishes submission and registration failures to this task.
-  send_request_entry(async, UrmaTput(&desc.destination, 1, &desc.source, 1), *session);
+  send_request_entry(async, UrmaTput(&desc.destination, 1, &desc.source, 1), session);
 }
 #endif
 """
@@ -1111,7 +1117,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
             bucket = scatter_wrappers if name == _URMA_SCATTER_OP else gather_wrappers
             bucket.append(
                 f'extern "C" {{ static __aicore__ void {helper}_{suffix}(\n'
-                "    __gm__ int64_t* args, __gm__ int64_t* comm, simpler::urma::UrmaSession* session,\n"
+                "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
                 f"  {helper}(args, comm, session, scratch, dst, src, bytes, peer);\n}} }}"
@@ -1137,10 +1143,13 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         parts.append(
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
-    if scatter_wrappers:
-        parts.extend([_URMA_SCATTER_ADAPTER, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
-    if gather_wrappers:
-        parts.extend([_URMA_GATHER_ADAPTER, "#if defined(PTO_URMA_SUPPORTED)", *gather_wrappers, "#endif"])
+    for template, typed_wrappers in (
+        (_URMA_SCATTER_ADAPTER, scatter_wrappers),
+        (_URMA_GATHER_ADAPTER, gather_wrappers),
+    ):
+        if typed_wrappers:
+            adapter = template.replace("__PYPTO_SCATTER_BYTES__", str(_get_urma_descriptor_scratch_bytes()))
+            parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *typed_wrappers, "#endif"])
     return "\n".join(parts)
 
 
@@ -1936,10 +1945,10 @@ def _get_extra_ptoas_flags() -> list[str]:
     return spec.extra_ptoas_flags
 
 
-def _get_urma_scatter_scratch_bytes() -> int:
+def _get_urma_descriptor_scratch_bytes() -> int:
     spec = _backend_core.get_ascend_urma_spec()
     if spec is None:
-        raise ValueError("URMA scatter adapter requires an Ascend URMA specification")
+        raise ValueError("URMA tile transfer adapter requires an Ascend URMA specification")
     return spec.scatter_scratch_bytes
 
 

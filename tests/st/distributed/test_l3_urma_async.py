@@ -2002,8 +2002,8 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     @pl.jit.incore
     def gather_put_local(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
     ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
         # The mirror of scatter_get_local: PUT's window-bound endpoint is the
         # destination, so the offset is taken from dst and re-based onto the peer.
@@ -2020,10 +2020,10 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     @pl.jit.incore
     def gather_put_from_scratch(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
-        ready: pld.DistributedTensor[[2, 1], pl.INT32],
-    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+    ) -> tuple[pl.Tensor[[1, SIZE], pl.FP32], pld.DistributedTensor[[window_rows, SIZE], pl.FP32]]:
         ctx = pld.get_comm_ctx(data)
         session = pld.system.make_session(ctx)
         dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
@@ -2042,7 +2042,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
             dst_next = pl.tensor.view(data, [1, SIZE], offsets=[2, 0])
             _, next_event = pld.tile.put_async(dst_next, peer, src, session)
             pld.system.defer_wait_event(next_event, session)
-        return data
+        return scratch, data
 
     @pl.jit.incore
     def readback(
@@ -2056,11 +2056,11 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     def chip_put(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[output_rows, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
         transferred = put_local(inp, ready_signal, initialized)
@@ -2071,11 +2071,11 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     def chip_get(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[output_rows, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
         transferred = get_local(initialized, ready_signal, scratch)
@@ -2086,11 +2086,11 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     def chip_scatter_get(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[output_rows, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
+    ) -> None:
         initialized = fill(inp, data)
         ready_signal = rendezvous(initialized, ready)
         transferred = scatter_get_local(ready_signal, initialized)
@@ -2101,20 +2101,20 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
     def chip_gather_put(
         inp: pl.Tensor[[1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
         ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[output_rows, SIZE], pl.FP32]],
+    ) -> None:
         # Seed a distinct payload so a stale read fails the correctness check.
         initialized = fill(scratch, data)
         ready_signal = rendezvous(initialized, ready)
         if gather_from_scratch:
-            transferred = gather_put_from_scratch(inp, scratch, initialized, ready_signal)
+            _, transferred = gather_put_from_scratch(inp, ready_signal, scratch, initialized)
         else:
-            transferred = gather_put_local(inp, initialized, ready_signal)
+            transferred = gather_put_local(inp, ready_signal, initialized)
         done_signal = rendezvous(transferred, done)
-        return readback(transferred, done_signal, out)
+        readback(transferred, done_signal, out)
 
     chip_orch = {
         "put_plain_src": chip_put,
@@ -2130,7 +2130,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         inputs: pl.Tensor[[2, 1, SIZE], pl.FP32],
         scratch: pl.InOut[pl.Tensor[[2, 1, SIZE], pl.FP32]],
         outputs: pl.Out[pl.Tensor[[2, output_rows, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[2, output_rows, SIZE], pl.FP32]:
+    ) -> None:
         data_buf = pld.alloc_window_buffer(window_rows * SIZE * pl.FP32.get_byte())
         ready_buf = pld.alloc_window_buffer(64)
         done_buf = pld.alloc_window_buffer(64)

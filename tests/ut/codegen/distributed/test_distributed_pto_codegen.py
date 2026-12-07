@@ -2690,6 +2690,8 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     """
     from pypto.backend.pto_backend import _generate_urma_transfer_adapter  # noqa: PLC0415
 
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
     func = _gather_put_program().get_function("kernel")
     assert func is not None
     adapter = _generate_urma_transfer_adapter(func)
@@ -2703,6 +2705,46 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     # No pipe_barrier(PIPE_ALL) before the descriptor publish; see
     # pypto_urma_gather_put's own comment and test_put_barrier_stress.
     assert "pipe_barrier(PIPE_ALL);" not in adapter
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("with_get", [False, True], ids=["put", "put_and_get"])
+def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, with_get):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def transfer(
+            self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(window))
+            destination = pl.tensor.view(window, [32], offsets=[0])
+            _, sent = pld.tile.put_async(destination, 1, src, session)
+            pld.system.defer_wait_event(sent, session)
+            if with_get:
+                remote = pl.tensor.view(window, [32], offsets=[32])
+                local = pl.tensor.view(window, [32], offsets=[64])
+                _, fetched = pld.tile.get_async(local, 1, remote, session)
+                pld.system.defer_wait_event(fetched, session)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, src: pl.Tensor[[32], pl.FP32], window: pl.InOut[pld.DistributedTensor[[96], pl.FP32]]):
+            self.transfer(src, window)
+
+    # Compile through PTOAS and compare each wrapper's slot bound to the single
+    # task-owned allocation injected into the orchestration signature.
+    backend.reset_for_testing()
+    compiled = ir.compile(P, output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    orch = (compiled.output_dir / "orchestration/main.cpp").read_text()
+    (scratch_bytes,) = re.findall(r"uint32_t urma_scatter_scratch_\w+_ci_shapes\[1\] = \{(\d+)\};", orch)
+    source = (compiled.output_dir / "kernels/aiv/transfer.cpp").read_text()
+    assert "pypto_urma_gather_put_f32(" in source
+    assert f"{scratch_bytes} / sizeof(PyptoGatherDescriptors)" in source
+    assert ("pypto_urma_scatter_get_f32(" in source) == with_get
+    if with_get:
+        assert f"{scratch_bytes} / sizeof(PyptoScatterDescriptors)" in source
 
 
 def test_urma_gather_put_orders_producer_store_before_submission():
@@ -2741,6 +2783,7 @@ def test_urma_gather_put_orders_producer_store_before_submission():
         "rewrite",
         "existing_fence",
         "registered_mscatter",
+        "unrelated_write",
     ],
 )
 def test_urma_gather_put_payload_release_placement(scenario):
@@ -2780,6 +2823,23 @@ def test_urma_gather_put_payload_release_placement(scenario):
             src = pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], scratch)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
             _, first = pld.tile.put_async(row, 1, src, session)
+            pld.system.defer_wait_event(first, session)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def unrelated_write(
+            self,
+            inp: pl.Tensor[[1, 32], pl.FP32],
+            scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            other: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
+            dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
+        ):
+            session = pld.system.make_session(pld.system.get_comm_ctx(dst))
+            # The store lands in `other`; the PUT reads `scratch`, which this
+            # kernel never writes. Releasing `other` would not order this
+            # payload, so the transfer must get no cache clean and no fence.
+            pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], other)
+            row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
+            _, first = pld.tile.put_async(row, 1, scratch, session)
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
@@ -2864,6 +2924,8 @@ def test_urma_gather_put_payload_release_placement(scenario):
     assert func is not None
     program = ir.Program([func], func.name, Probe.span)
     readonly = scenario in ("readonly", "readonly_distributed")
+    # A write to a buffer this PUT does not read must not order the transfer.
+    unrelated = scenario == "unrelated_write"
     repeated = scenario in ("repeat", "rewrite")
     rewrite = scenario == "rewrite"
     submit = "func.call @pypto_urma_gather_put_f32"
@@ -2874,7 +2936,7 @@ def test_urma_gather_put_payload_release_placement(scenario):
     assert mlir.count(submit) == total, mlir
     assert (cache_op in mlir) == (scenario == "registered_mscatter"), mlir
     for index, interval in enumerate(mlir.split(submit)[:total]):
-        needs_fence = not readonly and (index == 0 or rewrite)
+        needs_fence = not readonly and not unrelated and (index == 0 or rewrite)
         assert interval.count(fence_op) == int(needs_fence), mlir
         if needs_fence:
             write_op = "pto.mscatter" if scenario == "registered_mscatter" else "pto.tstore"
@@ -2946,11 +3008,17 @@ def test_urma_gather_put_reuses_session_and_destination():
     for moves from call argument 5 to argument 4.
     """
     mlir = _generate_mlir_a5(_gather_put_program())
-    assert mlir.count("func.call @pypto_urma_make_session") == 1
+    assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_gather_put_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
     first, second = (args.split(", ") for args in calls)
-    assert first[:-1] == second[:-1]
+    (session,) = re.findall(r"(%\w+), %\w+ = pto.comm.build_urma_session", mlir)
+    for ref in (first[2], second[2]):
+        assert (
+            f"{ref} = builtin.unrealized_conversion_cast {session} : !pto.async_session<urma> "
+            'to !emitc.opaque<"pto::comm::AsyncSession&">' in mlir
+        )
+    assert first[:2] == second[:2] and first[3:-1] == second[3:-1]
     assert first[-1] != second[-1]
     assert "scf.if" in mlir and "scf.for" in mlir
     assert f"{first[4]} = pto.addptr" in mlir
