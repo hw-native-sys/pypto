@@ -19,7 +19,7 @@
  * the op names in the exclude_ops set.
  */
 
-#include "pypto/backend/910/backend_910.h"
+#include "pypto/backend/ascend/910/backend_910.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 
 namespace pypto {

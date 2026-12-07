@@ -46,7 +46,7 @@ struct CubeOperandPair {
     return (families & static_cast<uint8_t>(family)) != 0;
   }
 
-  /// @param pto_target_arch BackendHandler::GetPtoTargetArch() ("a2a3" / "a5")
+  /// @param pto_target_arch Backend::GetTargetName() ("a2a3" / "a5")
   [[nodiscard]] bool SupportsArch(std::string_view pto_target_arch) const {
     if (pto_target_arch == "a2a3") return (archs & kCubeArchA2A3) != 0;
     if (pto_target_arch == "a5") return (archs & kCubeArchA5) != 0;

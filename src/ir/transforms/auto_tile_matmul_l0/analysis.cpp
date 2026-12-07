@@ -22,7 +22,6 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -59,16 +58,16 @@ namespace {
 void CheckExplicitL0OperandCapacity(const VarPtr& operand, const TileTypePtr& tile,
                                     MemorySpace expected_space, const char* operand_role,
                                     const char* hardware_name, const char* op_name,
-                                    const backend::BackendHandler* handler) {
-  if (!operand || !tile || !handler || tile->GetMemorySpace() != expected_space) return;
+                                    const backend::Backend* backend) {
+  if (!operand || !tile || !backend || tile->GetMemorySpace() != expected_space) return;
 
-  const auto required = utils::StaticPhysicalAllocationBytes(tile, expected_space, handler);
+  const auto required = utils::StaticPhysicalAllocationBytes(tile, expected_space, backend);
   if (!required) return;  // This targeted diagnostic requires an exact static footprint.
 
   INTERNAL_CHECK_SPAN(expected_space == MemorySpace::Left || expected_space == MemorySpace::Right,
                       operand->span_)
       << "Internal error: explicit matmul operand capacity check only accepts Left or Right";
-  const uint64_t capacity = handler->GetCapacityBytes(expected_space);
+  const uint64_t capacity = backend->GetMemSize(expected_space);
   if (capacity == 0 || *required <= capacity) return;
 
   // This is a user-authored scheduling error, not an internal pass invariant.
@@ -160,14 +159,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // space. Failing before MemoryReuse avoids a misleading packing fallback
   // warning for a failure no packing strategy can repair.
   const auto* ctx = PassContext::Current();
-  const auto* diagnostic_handler =
-      pypto::backend::BackendConfig::IsConfigured()
-          ? (ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler())
-          : nullptr;
+  const auto* diagnostic_backend = pypto::backend::BackendConfig::IsConfigured()
+                                       ? (ctx ? ctx->GetBackend() : pypto::backend::GetBackend())
+                                       : nullptr;
   CheckExplicitL0OperandCapacity(lhs, lhs_tile, MemorySpace::Left, "left", "L0A", op_name.c_str(),
-                                 diagnostic_handler);
+                                 diagnostic_backend);
   CheckExplicitL0OperandCapacity(rhs, rhs_tile, MemorySpace::Right, "right", "L0B", op_name.c_str(),
-                                 diagnostic_handler);
+                                 diagnostic_backend);
 
   VarPtr bias_var;
   TileTypePtr bias_tile;
@@ -251,8 +249,6 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // explicit-L0 diagnostic above is optional when capacity is unavailable.
   const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
   const auto& l0 = backend->RequireExtension<backend::AscendL0Spec>();
-  const auto* handler = backend->GetHandler();
-  INTERNAL_CHECK(handler) << "Internal error: BackendHandler is null";
   if (is_bias && bias_tile->GetMemorySpace() == MemorySpace::Mat &&
       !l0.SupportsMatToBiasMove(bias_tile->dtype_, out_tile->dtype_)) {
     hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-011",
@@ -268,9 +264,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.M = static_cast<int>(M);
   cfg.N = static_cast<int>(N);
   cfg.K = static_cast<int>(K);
-  const uint64_t l0a_bytes = handler->GetCapacityBytes(MemorySpace::Left);
-  const uint64_t l0b_bytes = handler->GetCapacityBytes(MemorySpace::Right);
-  const uint64_t l0c_bytes = handler->GetCapacityBytes(MemorySpace::Acc);
+  const uint64_t l0a_bytes = backend->GetMemSize(MemorySpace::Left);
+  const uint64_t l0b_bytes = backend->GetMemSize(MemorySpace::Right);
+  const uint64_t l0c_bytes = backend->GetMemSize(MemorySpace::Acc);
   // The general capacity API is 64-bit; the L0 chooser still uses 32-bit limits.
   // Keep that local representation from silently truncating future SoC data.
   INTERNAL_CHECK_SPAN(std::max({l0a_bytes, l0b_bytes, l0c_bytes}) <= std::numeric_limits<uint32_t>::max(),
@@ -327,7 +323,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   }
   int single_bias_max_n = 0;
   if (is_bias) {
-    const uint64_t bias_bytes = handler->GetCapacityBytes(MemorySpace::Bias);
+    const uint64_t bias_bytes = backend->GetMemSize(MemorySpace::Bias);
     INTERNAL_CHECK_SPAN(bias_bytes > 0, assign->span_)
         << "Internal error: backend reports a zero-byte bias table";
     const uint64_t max_bias_n = bias_bytes / bytes_c;

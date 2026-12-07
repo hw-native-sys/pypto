@@ -13,11 +13,14 @@
 #define PYPTO_BACKEND_COMMON_BACKEND_REGISTRY_H_
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/soc.h"
 
 namespace pypto {
@@ -31,6 +34,13 @@ namespace backend {
  */
 class BackendRegistry {
  public:
+  using SingletonGetter = const Backend* (*)();
+  void RegisterSingleton(BackendType type, const std::string& type_name, const std::string& enum_name,
+                         SingletonGetter getter);
+  [[nodiscard]] const Backend* GetSingleton(BackendType type) const;
+  [[nodiscard]] std::string GetBackendTypeName(BackendType type) const;
+  [[nodiscard]] const std::vector<const Backend*>& GetAllSingletons() const { return ordered_singletons_; }
+
   using CreateFunc = std::function<std::unique_ptr<Backend>(std::shared_ptr<const SoC>)>;
 
   /**
@@ -51,8 +61,7 @@ class BackendRegistry {
   /**
    * @brief Create a backend instance (deprecated for singleton backends)
    *
-   * Backends are singletons; this always throws. Use Backend910::Instance()
-   * or Backend950::Instance() instead.
+   * Backends are singletons; this always throws. Use GetBackendInstance() instead.
    *
    * @param type_name Backend type name
    * @param soc SoC structure (includes memory hierarchy)
@@ -69,6 +78,14 @@ class BackendRegistry {
   [[nodiscard]] bool IsRegistered(const std::string& type_name) const;
 
  private:
+  struct Singleton {
+    std::string type_name;
+    std::string enum_name;
+    const Backend* instance;
+  };
+  std::map<BackendType, Singleton> singletons_;
+  // Preserve the public enumeration reference even when another target registers later.
+  std::vector<const Backend*> ordered_singletons_;
   BackendRegistry() = default;
   std::unordered_map<std::string, CreateFunc> registry_;
 };
@@ -76,8 +93,7 @@ class BackendRegistry {
 /**
  * @brief Create backend from registry (deprecated for singleton backends)
  *
- * Backends are singletons; this always throws. Use Backend910::Instance()
- * or Backend950::Instance() instead.
+ * Backends are singletons; this always throws. Use GetBackendInstance() instead.
  *
  * @param type_name Backend type name
  * @param soc SoC structure (includes memory hierarchy)

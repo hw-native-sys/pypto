@@ -439,16 +439,16 @@ set(PYPTO_SOURCES
     src/codegen/array_op_codegen.cpp
 
     # Backend
-    src/backend/910/backend_910.cpp
-    src/backend/910/backend_910_handler.cpp
-    src/backend/910/backend_910_ops.cpp
-    src/backend/950/backend_950.cpp
-    src/backend/950/backend_950_handler.cpp
-    src/backend/950/backend_950_ops.cpp
+    src/backend/ascend/ascend_lowering_passes.cpp
+    src/backend/ascend/910/backend_910.cpp
+    src/backend/ascend/910/backend_910_ops.cpp
+    src/backend/ascend/950/backend_950.cpp
+    src/backend/ascend/950/backend_950_ops.cpp
     src/backend/ascend/ascend_buffer_ir_spec.cpp
     src/backend/ascend/ascend_cross_core_plan.cpp
     src/backend/ascend/ascend_kernel_abi.cpp
     src/backend/ascend/ascend_cast_spec.cpp
+    src/backend/ascend/ascend_fixpipe_spec.cpp
     src/backend/ascend/ascend_flat_gather_spec.cpp
     src/backend/ascend/ascend_l0_spec.cpp
     src/backend/ascend/ascend_local_software_pipeline_spec.cpp
@@ -458,15 +458,14 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_sync_resources.cpp
     src/backend/ascend/ascend_target_spec.cpp
     src/backend/ascend/ascend_urma_spec.cpp
+    src/backend/ascend/isa_macro_resources.cpp
+    src/backend/ascend/isa_macro_resources_validation.cpp
+    src/backend/ascend/isa_macro_resources_npu.cpp
+    src/backend/ascend/isa_macro_resources_comm.cpp
+    src/backend/ascend/isa_macro_resources_protocol.cpp
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
-    src/backend/common/backend_handler.cpp
     src/backend/common/backend_registry.cpp
-    src/backend/common/isa_macro_resources.cpp
-    src/backend/common/isa_macro_resources_validation.cpp
-    src/backend/common/isa_macro_resources_npu.cpp
-    src/backend/common/isa_macro_resources_comm.cpp
-    src/backend/common/isa_macro_resources_protocol.cpp
     src/backend/common/buffer_conversion_recipes.cpp
     src/backend/common/buffer_indexed_recipes.cpp
     src/backend/common/buffer_elementwise_recipes.cpp

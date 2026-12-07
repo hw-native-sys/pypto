@@ -182,8 +182,8 @@ L0C. The same applies when the logical N exceeds the instruction's 4095
 limit: each emitted store must satisfy that limit after tiling.
 
 At final emission, every actual source is checked against both the ISA field
-limits and `StaticPhysicalAllocationBytes` / the backend handler's
-`GetCapacityBytes(MemorySpace::Acc)`. These checks apply to each emitted Acc
+limits and the physical tile footprint from `StaticPhysicalAllocationBytes`,
+using the capacity from `Backend::GetMemSize(MemorySpace::Acc)`. These checks apply to each emitted Acc
 tile, not the GM tensor's total size. If full M leaves no legal N/K tile,
 `AutoTileMatmulL0` reports a dedicated compile-time diagnostic. A producer/use
 pattern that cannot be retiled remains subject to allocation checks and the

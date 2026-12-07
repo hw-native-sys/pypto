@@ -24,7 +24,6 @@ class Backend;
 
 enum class AscendPtoTarget { kA2A3, kA5 };
 
-// The legacy handlers forward to the same predicates as the registered op rules.
 [[nodiscard]] bool SupportsAscendOrderingCompare(AscendPtoTarget target, const DataType& dtype);
 [[nodiscard]] bool SupportsAscendBf16AtomicAdd(AscendPtoTarget target);
 [[nodiscard]] bool SupportsAscendVecFp8NzStore(AscendPtoTarget target);

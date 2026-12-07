@@ -407,10 +407,10 @@ class SoftwarePipelineMutator : public IRMutator {
     }
     // Fixed-address multi_tile buffers require their physical slot stride to
     // satisfy target alignment. This is an encoding check, not a UB budget.
-    const auto* handler = PassContext::CurrentBackendHandler();
+    const auto* backend = PassContext::CurrentBackend();
     for (const auto& [owner, base] : plan.bases) {
       auto bytes =
-          utils::StaticPhysicalAllocationBytes(As<TileType>(owner->GetType()), MemorySpace::Vec, handler);
+          utils::StaticPhysicalAllocationBytes(As<TileType>(owner->GetType()), MemorySpace::Vec, backend);
       if (!bytes) return Decline(reason, "slot size is not statically known");
       if (backend::BackendConfig::IsConfigured()) {
         const auto alignment = backend::GetBackend()->GetMemAlignment(MemorySpace::Vec);

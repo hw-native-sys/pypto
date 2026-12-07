@@ -380,7 +380,7 @@ allocations. SIMT kernels stay in Functional IR under automatic Buffer IR select
 
 ## Derived resources and implementation boundary
 
-`infer_simt_resources(launch)` consults the current target's `BackendHandler`
+`infer_simt_resources(launch)` consults the current target’s `AscendSimtSpec`
 through `PassContext`. Ascend950 accepts at most 2,048 threads, including the
 product of all three dimensions, and derives these limits:
 

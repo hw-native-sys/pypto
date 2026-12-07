@@ -724,9 +724,8 @@ ChainVerdict JudgeChain(ChainCollector& graph, const std::vector<const Var*>& me
   if (head.row_windows) {
     auto packed_type =
         std::make_shared<TileType>(Make2DShapeExprs(rows, batch_count * cols, head.call->span_), head.dtype);
-    const auto* handler =
-        backend::BackendConfig::IsConfigured() ? backend::GetBackend()->GetHandler() : nullptr;
-    auto physical_bytes = utils::StaticPhysicalAllocationBytes(packed_type, MemorySpace::Acc, handler);
+    const auto* backend = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
+    auto physical_bytes = utils::StaticPhysicalAllocationBytes(packed_type, MemorySpace::Acc, backend);
     if (!physical_bytes || *physical_bytes > budget) {
       verdict.reason = "the packed row windows exceed the target's physical L0C capacity after row alignment";
       return verdict;

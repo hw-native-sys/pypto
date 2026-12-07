@@ -516,7 +516,7 @@ def resolve_backend(dump: Path, requested: str | None = None) -> BackendChoice:
     """Decide which backend's capacities to scale the panels by.
 
     An explicit request wins. Otherwise the case's ``.pto`` target arch is
-    matched against each backend's own ``get_pto_target_arch()``, so the mapping
+    matched against each backend's own ``get_target_name()``, so the mapping
     stays in step with the backends rather than duplicating a table here. With
     neither, :data:`DEFAULT_BACKEND` is assumed and flagged as such on the page.
 
@@ -532,7 +532,7 @@ def resolve_backend(dump: Path, requested: str | None = None) -> BackendChoice:
     """
 
     def arch_of(name: str) -> str:
-        return backend_instance(name).get_handler().get_pto_target_arch()
+        return backend_instance(name).get_target_name()
 
     if requested is not None:
         return BackendChoice(name=_backend_type(requested).name, arch=arch_of(requested), detected=True)

@@ -17,7 +17,7 @@
 | ------ | ----------------- | --- |
 | Verification level | `PassContext([], VerificationLevel.BASIC)` | Global set/get functions |
 | Pass instruments | `PassContext([VerificationInstrument(...)])` | Global registries |
-| Backend behaviour dispatch | `PassContext::GetBackend()` for registered op rules and typed extensions, `GetBackendHandler()` for legacy behaviour | `if (GetBackendType() == ...)` branches in passes |
+| Backend behaviour dispatch | `PassContext::GetBackend()` for registered op rules and typed extensions | `if (GetBackendType() == ...)` branches in passes |
 | Future: logging level | `PassContext(..., log_level=...)` | Global log config |
 
 ### Backend dispatch
@@ -34,18 +34,11 @@ instances during backend construction. For Ascend, `backend/ascend/` defines
 parameter and runtime-lane decisions between PTO codegen and the Python wrapper.
 Keep architecture-specific types and includes out of the common backend header.
 
-The existing 40 business virtual methods on `BackendHandler` are frozen.
-Keep using the legacy accessor at established call sites and put new behavior
-in registered op rules or in an architecture-specific extension.
-
-```cpp
-const auto* handler = ir::PassContext::CurrentBackendHandler();
-if (handler->RequiresGMPipeBuffer()) { ... }
-```
-
-The `check-backend-boundaries` hook enforces the handler freeze and common
-backend include boundary. Update its per-file baseline when removing a
-remaining direct target comparison or `BackendType` reference.
+Passes query the selected backend for operator support or a typed capability.
+For example, `backend->CheckOpSupport(call)` returns the registered operand rule's diagnostic.
+Use `Backend::PopulateLoweringPasses` to append architecture-family passes after the common frontend.
+The boundary check enforces architecture-neutral common headers, the family directory layout,
+and zero direct target comparisons in shared pass code.
 
 ## How to Add New Pass Config
 

@@ -1318,8 +1318,12 @@ def test_vec_fp8_nz_store_backend_capability_is_independent_of_acc_store(backend
 
     reset_for_testing()
     set_backend_type(backend_type)
-    assert backend.get_handler().supports_vec_fp8_nz_gm_store() == (backend_type == BackendType.Ascend950)
     program = _vec_fp8_nz_store_ir()
+    function = program.get_function("vec_nz_store")
+    assert function is not None and isinstance(function.body, ir.EvalStmt)
+    assert isinstance(function.body.expr, ir.Call)
+    support = backend.get_backend().check_op_support(function.body.expr)
+    assert (support.status == backend.OpSupportStatus.Supported) == (backend_type == BackendType.Ascend950)
     if backend_type == BackendType.Ascend950:
         assert "[1, 8, 2, 16, 32]" in passes.block_nz_tensor_views()(program).as_python()
     else:

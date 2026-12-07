@@ -24,7 +24,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -386,18 +385,10 @@ const backend::Backend* PassContext::CurrentBackend() {
   return ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
 }
 
-const backend::BackendHandler* PassContext::CurrentBackendHandler() { return CurrentBackend()->GetHandler(); }
-
 const backend::Backend* PassContext::GetBackend() const { return backend::BackendConfig::GetBackend(); }
 
 const backend::Backend* PassContext::TryGetBackend() const {
   return backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr;
-}
-
-const backend::BackendHandler* PassContext::GetBackendHandler() const {
-  // Handler ownership lives with the Backend itself; PassContext is just a
-  // convenient access path that satisfies the "pass-context-config" rule.
-  return GetBackend()->GetHandler();
 }
 
 HardwareLoopProfile PassContext::GetHardwareLoopProfile() const {

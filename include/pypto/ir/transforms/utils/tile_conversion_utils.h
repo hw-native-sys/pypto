@@ -23,7 +23,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -128,11 +127,10 @@ inline ExprPtr MakeSignalOffsets(const ExprPtr& rank_expr, const ExprPtr& row_ex
   return std::make_shared<MakeTuple>(std::move(elements), span);
 }
 
-/// The BackendHandler a conversion should consult, or nullptr when no backend
-/// is configured (the plain-IR unit-test paths).
-inline const backend::BackendHandler* ActiveBackendHandler() {
-  if (!backend::BackendConfig::IsConfigured()) return nullptr;
-  return PassContext::CurrentBackendHandler();
+/// Standalone conversions can run without a configured target.
+inline const backend::Backend* ActiveBackend() {
+  if (const auto* ctx = PassContext::Current()) return ctx->TryGetBackend();
+  return backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
 }
 
 /// Query the registered select rule before constructing a Call. Standalone
@@ -140,11 +138,10 @@ inline const backend::BackendHandler* ActiveBackendHandler() {
 /// preserve that fallback here, without assigning defaults to other backends.
 inline backend::OpScratchPlan PlanSelectScratch(const std::string& op_name,
                                                 const backend::OpScratchRequest& request) {
-  if (!backend::BackendConfig::IsConfigured()) {
+  const auto* target = ActiveBackend();
+  if (!target) {
     return {backend::OpScratchStatus::Required, backend::TileScratchSpec{DataType::UINT8, 1, 32}, ""};
   }
-  const auto* ctx = PassContext::Current();
-  const auto* target = ctx ? ctx->GetBackend() : backend::BackendConfig::GetBackend();
   const auto plan = target->PlanOpScratch(op_name, request);
   INTERNAL_CHECK(plan.has_value()) << "Internal error: missing scratch rule for " << op_name;
   return *plan;

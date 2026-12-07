@@ -76,8 +76,8 @@ def _ptoas_flags(pto_content: str) -> list[str]:
     (level2). This keeps the rebuild path in sync with whichever
     ``memory_planner`` produced the ``.pto``.
 
-    Backend-specific extras (from ``get_handler().get_extra_ptoas_flags()``)
-    are intentionally omitted — the rebuild path has no backend handler in
+    Backend-specific extras (from the Ascend target specification)
+    are intentionally omitted — the rebuild path has no target backend in
     scope. Edits that rely on backend-specific flags require a fresh
     ``ir.compile()`` instead of a ``.pto`` splice.
     """

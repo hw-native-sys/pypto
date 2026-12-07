@@ -28,7 +28,7 @@ from pypto._target import (
     runtime_implementation_name,
 )
 from pypto.backend import BackendType
-from pypto.backend.pto_backend import PartialCodegenError, generate, multi_chip_orch_names
+from pypto.backend.driver import PartialCodegenError, get_compile_driver
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as _ir_core
@@ -304,6 +304,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
     with ctx:
         pm = PassManager.get_strategy(
             strategy,
+            backend=_backend_core.get_backend_instance(effective_backend_type),
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
         with passes_stage:
@@ -534,7 +535,8 @@ def compile(  # noqa: PLR0913
             ),
         )
 
-    names = multi_chip_orch_names(lowered_program)
+    driver = get_compile_driver(_backend_core.get_backend_instance(result.backend_type))
+    names = sorted(driver.multi_chip_orch_names(lowered_program))
     if names:
         children: dict[str, CompiledArtifact] = {}
         for name in names:
@@ -739,11 +741,10 @@ def _compile_to_files(  # noqa: PLR0913
         if _is_distributed(transformed_program):
             _invalidate_distributed_build(Path(output_dir))
 
-        # Codegen target selection is owned by the per-backend BackendHandler;
-        # any value of the ``BackendType`` enum is a valid PTO codegen target.
+        driver = get_compile_driver(_backend_core.get_backend_instance(effective_backend_type))
         try:
             with _stage("codegen"):
-                files = generate(
+                files = driver.generate(
                     transformed_program,
                     output_dir,
                     skip_ptoas=skip_ptoas,

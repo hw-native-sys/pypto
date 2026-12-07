@@ -433,11 +433,7 @@ class ArtifactMetadata:
             if platform is None:
                 from pypto.pypto_core import backend  # noqa: PLC0415
 
-                platform = (
-                    backend.get_backend_instance(meta["backend_type"])
-                    .get_handler()
-                    .get_default_sim_platform()
-                )
+                platform = backend.get_backend_instance(meta["backend_type"]).get_default_sim_platform()
             return cls(
                 tuple(meta["param_infos"]),
                 lowered,

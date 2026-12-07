@@ -15,6 +15,7 @@
 #include <optional>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/core/logging.h"
 
 namespace pypto {

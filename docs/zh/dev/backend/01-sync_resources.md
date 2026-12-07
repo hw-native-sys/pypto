@@ -1,22 +1,21 @@
 # 同步硬件资源
 
 每个后端拥有自己的同步资源目录（resource catalog），记录资源域、ID 范围及编译器预留策略。
-持有明确后端的调用方在 C++ 中使用 `BackendHandler::GetSyncResourceCatalog()`，
-在 Python 中使用 `handler.get_sync_resource_catalog()`。持有目标字符串的调用方可以使用
+持有明确后端的调用方在 C++ 中使用 `Backend::GetSyncResourceCatalog()`，
+在 Python 中使用 `target.get_sync_resource_catalog()`。持有目标字符串的调用方可以使用
 `pypto::sync::FindResourceCatalog` 或 `sync.find_resource_catalog`，按 `a2a3` 或 `a5`
 选取同一个后端目录。查询不会分配 ID、查找 ISA 安装目录或改变当前后端。
 
 ## 通过后端查询
 
-明确指定的 handler 总是返回所属后端的目录，即使进程全局后端尚未配置或配置成了其他目标：
+明确指定的后端 总是返回所属后端的目录，即使进程全局后端尚未配置或配置成了其他目标：
 
 ```python
 from pypto.pypto_core import backend, sync
 
 target = backend.get_backend_instance(backend.BackendType.Ascend950)
-handler = target.get_handler()
-catalog = handler.get_sync_resource_catalog()
-assert catalog.target == handler.get_pto_target_arch() == "a5"
+catalog = target.get_sync_resource_catalog()
+assert catalog is not None and catalog.target == target.get_target_name() == "a5"
 assert sync.find_resource_catalog("a5") is catalog
 ```
 
@@ -24,7 +23,7 @@ assert sync.find_resource_catalog("a5") is catalog
 
 ```cpp
 const auto* target = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
-const auto& catalog = target->GetHandler()->GetSyncResourceCatalog();
+const auto* catalog = target->GetSyncResourceCatalog();
 ```
 
 ## 资源域
@@ -81,14 +80,12 @@ assert pool.reserved_ids == [7]
 
 | 层次 | 职责 |
 | ---- | ---- |
-| 后端 | 拥有目标相关的资源事实，通过 handler 提供目录 |
+| 后端 | 拥有目标相关的资源事实，通过已注册的扩展提供目录 |
 | 通用资源模型（`pypto::sync`） | 定义类型化资源域，校验并规范化 key，返回独立的资源池快照 |
 | 编译调用方 | 维护单次编译的占用和分配状态；目录本身不实现分配器 |
 
-Ascend910 和 Ascend950 的 handler 各自拥有一个静态目录。Ascend 共用的常量与初始化规则位于
-`src/backend/common/sync_resources.cpp`，handler 提供目标相关的事实，包括缓冲区信用容量。
-目标字符串查询使用明确指定的后端实例，匹配 handler 的 `GetPtoTargetArch()`，
-无需维护第二份目标注册表，也不读取全局后端配置。
+每个 Ascend 后端都注册来自 `src/backend/ascend/ascend_sync_resources.cpp` 的静态目录。
+`src/backend/common/sync_resources.cpp` 遍历已注册的后端，按目录自身的目标名查找，与全局后端选择无关。
 
 `src/sync/resource_catalog.cpp` 实现通用资源模型，不注册硬件目标。
 查询会校验并规范化 `PoolKey`，查找对应原型，然后返回保留所请求 replica 的 `PoolSpec` 快照。

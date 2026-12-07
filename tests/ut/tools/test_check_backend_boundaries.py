@@ -35,66 +35,65 @@ def _write(root: Path, path: str | Path, text: str) -> None:
     destination.write_text(text, encoding="utf-8")
 
 
-@pytest.fixture
-def synthetic_root(tmp_path: Path) -> Path:
-    _write(tmp_path, HANDLER, (ROOT / HANDLER).read_text(encoding="utf-8"))
-    return tmp_path
-
-
 def test_real_repository_passes():
     result = _run(ROOT)
     assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
-    ("edit", "diagnostic"),
+    ("path", "declaration"),
     [
-        ("virtual void NewCapability() const = 0;", "new virtual method NewCapability"),
-        ("virtual void GetPtoTargetArch(int) const = 0;", "duplicate virtual method GetPtoTargetArch"),
-        ("", "stale frozen method GetPtoTargetArch"),
+        (HANDLER, ""),
+        ("include/pypto/backend/common/backend.h", "class BackendHandler;"),
+        ("include/pypto/ir/transforms/pass_context.h", "int GetHandler();"),
     ],
 )
-def test_rule_a_rejects_virtual_interface_changes(synthetic_root, edit, diagnostic):
-    path = synthetic_root / HANDLER
-    current = path.read_text(encoding="utf-8")
-    declaration = "[[nodiscard]] virtual std::string GetPtoTargetArch() const = 0;"
-    changed = current.replace(declaration, f"{declaration}\n  {edit}" if edit else "// " + declaration)
-    path.write_text(changed, encoding="utf-8")
-    result = _run(synthetic_root)
+def test_rule_a_rejects_retired_handler(tmp_path, path, declaration):
+    _write(tmp_path, path, declaration)
+    result = _run(tmp_path)
     assert result.returncode == 1
-    assert f"Rule A: {diagnostic}" in result.stderr
+    assert "Rule A: retired handler" in result.stderr
 
 
-def test_rule_b_checks_nested_common_files_and_exact_factory_exceptions(synthetic_root):
+@pytest.mark.parametrize("base", ["src", "include/pypto"])
+@pytest.mark.parametrize("arch", ["910", "950"])
+def test_rule_b_rejects_old_layout(tmp_path, base, arch):
+    _write(tmp_path, f"{base}/backend/{arch}/nested/file.txt", "")
+    assert "Rule B: architecture files belong under backend/ascend/" in _run(tmp_path).stderr
+
+
+def test_rule_b_checks_nested_common_files_and_factory_includes(tmp_path):
     _write(
-        synthetic_root,
+        tmp_path,
         "src/backend/common/backend.cpp",
-        '#include "pypto/backend/910/backend_910.h"\n'
-        '#include "pypto/backend/950/backend_950.h"\n'
-        '#include "pypto/backend/910/backend_910_handler.h"\n',
+        '#include "pypto/backend/ascend/910/backend_910.h"\n'
+        '#include "pypto/backend/ascend/950/backend_950.h"\n'
+        '#include "src/backend/ascend/isa_macro_resources.h"\n',
     )
     _write(
-        synthetic_root,
+        tmp_path,
         "src/backend/common/detail/helper.cpp",
-        '# include <pypto/backend/950/backend_950.h>\n// #include "pypto/backend/ascend/comment_only.h"\n',
+        "# include <pypto/backend/ascend/950/backend_950.h>\n"
+        '// #include "pypto/backend/ascend/comment_only.h"\n',
     )
     _write(
-        synthetic_root,
+        tmp_path,
         "include/pypto/backend/common/backend.h",
         '#include "pypto/backend/ascend/ascend_target_spec.h"\n'
         "struct AscendTargetSpec;\n"
         "// AscendKernelAbi was mentioned in a comment.\n",
     )
-    result = _run(synthetic_root)
+    result = _run(tmp_path)
     assert result.returncode == 1
     rule_b = [line for line in result.stderr.splitlines() if "Rule B" in line]
-    assert len(rule_b) == 4
+    assert len(rule_b) == 6
     assert any(
-        "backend.cpp: Rule B: architecture include pypto/backend/910/backend_910_handler.h" in line
+        "backend.cpp: Rule B: architecture include src/backend/ascend/isa_macro_resources.h" in line
         for line in rule_b
     )
     assert any(
-        "helper.cpp: Rule B: architecture include pypto/backend/950/backend_950.h" in line for line in rule_b
+        "helper.cpp: Rule B: architecture include pypto/backend/ascend/950/backend_950.h" in line
+        for line in rule_b
     )
     assert any(
         "backend.h: Rule B: architecture include pypto/backend/ascend/ascend_target_spec.h" in line
@@ -103,32 +102,34 @@ def test_rule_b_checks_nested_common_files_and_exact_factory_exceptions(syntheti
     assert any("backend.h: Rule B: Ascend-specific identifier AscendTargetSpec" in line for line in rule_b)
 
 
-def test_rule_c_counts_new_and_stale_uses_and_ignores_exclusions(synthetic_root):
+def test_rule_c_counts_forbidden_uses_and_ignores_exclusions(tmp_path):
     _write(
-        synthetic_root,
+        tmp_path,
         "src/backend/common/backend.cpp",
-        '// case BackendType::Ascend910:\nconst auto* example = R"(handler->GetPtoTargetArch() == "a5")";\n',
+        "// case BackendType::Ascend910:\n"
+        "auto type = BackendType::Ascend950;\n"
+        'const auto* example = R"(handler->GetPtoTargetArch() == "a5")";\n',
     )
     _write(
-        synthetic_root,
+        tmp_path,
         "python/pypto/backend/pto_backend.py",
         "# handler.get_pto_target_arch() != 'a2a3'\n"
         "example = \"handler.get_pto_target_arch() != 'a5'\"\n"
-        "a = 'a5' != handler.get_pto_target_arch()\n"
+        "a = 'a5' != target.get_target_name()\n"
         "b = (handler.get_pto_target_arch()\n    == 'a2a3')\n",
     )
-    source = 'if ("a2a3" == ctx->GetBackendHandler()->GetPtoTargetArch()) use(BackendType :: Ascend910B);\n'
-    _write(synthetic_root, "include/pypto/wrapper.hpp", source)
-    _write(synthetic_root, "include/pypto/backend/ascend/detail.hpp", source)
-    _write(synthetic_root, "src/backend/ascend/pto_ops_sample.cpp", source)
-    _write(synthetic_root, "src/backend/910/target.cpp", source)
-    _write(synthetic_root, "src/backend/950/target.cpp", source)
-    _write(synthetic_root, "python/bindings/modules/backend.cpp", source)
-    result = _run(synthetic_root)
+    source = 'if ("a2a3" == ctx->GetBackend()->GetTargetName()) use(BackendType :: Ascend910B);\n'
+    _write(tmp_path, "include/pypto/wrapper.hpp", source)
+    _write(tmp_path, "include/pypto/backend/ascend/detail.hpp", source)
+    _write(tmp_path, "src/backend/ascend/pto_ops_sample.cpp", source)
+    _write(tmp_path, "src/backend/ascend/910/target.cpp", source)
+    _write(tmp_path, "src/backend/ascend/950/target.cpp", source)
+    _write(tmp_path, "python/bindings/modules/backend.cpp", source)
+    result = _run(tmp_path)
     stderr = result.stderr
     assert result.returncode == 1
     assert (
-        "backend.cpp: Rule C: expected 0 target comparisons and 4 BackendType references, found 0 and 0"
+        "backend.cpp: Rule C: expected 0 target comparisons and 0 BackendType references, found 0 and 1"
         in stderr
     )
     assert (

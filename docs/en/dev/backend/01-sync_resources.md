@@ -2,24 +2,23 @@
 
 Each backend owns a synchronization resource catalog recording its resource
 domains, ID ranges, and compiler reservation policy. Callers with an explicit
-backend use `BackendHandler::GetSyncResourceCatalog()` in C++ or
-`handler.get_sync_resource_catalog()` in Python. Callers with a target string
+backend use `Backend::GetSyncResourceCatalog()` in C++ or
+`target.get_sync_resource_catalog()` in Python. Callers with a target string
 can use `pypto::sync::FindResourceCatalog` or `sync.find_resource_catalog`;
 these select the same backend-owned catalog for `a2a3` or `a5`. Queries do not
 allocate IDs, discover an ISA installation, or change the active backend.
 
 ## Query through the backend
 
-An explicit handler selects its own catalog even when the process-global backend
+An explicit backend selects its own catalog even when the process-global backend
 is unconfigured or configured for another target:
 
 ```python
 from pypto.pypto_core import backend, sync
 
 target = backend.get_backend_instance(backend.BackendType.Ascend950)
-handler = target.get_handler()
-catalog = handler.get_sync_resource_catalog()
-assert catalog.target == handler.get_pto_target_arch() == "a5"
+catalog = target.get_sync_resource_catalog()
+assert catalog is not None and catalog.target == target.get_target_name() == "a5"
 assert sync.find_resource_catalog("a5") is catalog
 ```
 
@@ -27,7 +26,7 @@ The corresponding native query borrows a process-lifetime catalog:
 
 ```cpp
 const auto* target = pypto::backend::GetBackendInstance(pypto::backend::BackendType::Ascend950);
-const auto& catalog = target->GetHandler()->GetSyncResourceCatalog();
+const auto* catalog = target->GetSyncResourceCatalog();
 ```
 
 ## Resource domains
@@ -91,16 +90,13 @@ The responsibilities are separated into three layers:
 
 | Layer | Responsibility |
 | ----- | -------------- |
-| Backend | Own target facts and expose the catalog through its handler |
+| Backend | Own target facts and expose the catalog through its registered extension |
 | Shared resource model (`pypto::sync`) | Define typed domains, validate and canonicalize keys, and return independent pool snapshots |
 | Compilation consumer | Maintain occupancy and allocation state for one compilation; this catalog does not implement an allocator |
 
-The Ascend910 and Ascend950 handlers each own a static catalog. Shared Ascend
-constants and initialization rules live in `src/backend/common/sync_resources.cpp`;
-the handlers supply their target-specific facts, including buffer-credit
-capacity. Target-string lookup uses explicit backend instances and matches each
-handler's `GetPtoTargetArch()`, so it does not maintain a second target registry
-or consult the global backend selection.
+Each Ascend backend registers a static catalog from `src/backend/ascend/ascend_sync_resources.cpp`.
+Target-string lookup in `src/backend/common/sync_resources.cpp` matches the catalog’s target
+across registered backends, independently of the global selection.
 
 `src/sync/resource_catalog.cpp` implements the shared resource model without
 registering hardware targets. Queries validate and canonicalize a `PoolKey`,
