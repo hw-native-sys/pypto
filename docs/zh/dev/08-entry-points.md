@@ -285,11 +285,40 @@ with passes.PassContext([], sync_strategy=passes.AutoSyncStrategy.BUFID):
 转储和性能分析会继承此设置。内存规划保持独立：A5 上三种 planner 都能选择两种策略。
 JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 
+编译选项给每个 PTOAS 编译单元（`.pto`）设置默认策略。全局使用 BUFID 时，
+可以在 `project` 的内核函数体中声明一次 EVENT。未声明策略的相邻内核仍使用 BUFID。
+
+```python
+@pl.function(type=pl.FunctionType.InCore)
+def project(self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+    pl.func_attr({"sync_strategy": pl.AutoSyncStrategy.EVENT})
+    tile = pl.load(x, [0, 0], [32, 32])
+    pl.store(pl.add(tile, 1.0), [0, 0], out)
+```
+
+如果内核由编排函数中的作用域生成，在对应的作用域上声明即可。
+
+```python
+with pl.at(level=pl.Level.CORE_GROUP, name_hint="project", sync_strategy=pl.AutoSyncStrategy.EVENT):
+    ...
+```
+
+`pl.AutoSyncStrategy` 与 `passes.AutoSyncStrategy` 是同一枚举。编排函数创建内核时，
+可以在作用域上指定策略。已有内核应通过 `pl.func_attr` 声明策略。
+通过内联函数引入的作用域也遵循这条规则。
+
+省略选项或传 `None` 时，成员继承同一 PTOAS 单元内由 Group 或其他成员声明的策略。
+整个单元都未声明时，才使用编译默认值。两个 Group 可以复用同一对 Cube 和 Vector
+函数并各选一种策略。与其他单元共用入口的 Group 将各入口的代码保存到
+`kernels/<core>/<group>/<entry>.cpp`，供运行时分发使用。对应的元数据记录
+`group_scoped_wrappers: true`，重放时只更新该 Group 的代码。
+
 每个已编译的 `ptoas/<unit>.pto` 都有同级 `<unit>.json`，记录
 `sync_strategy`（`event` 或 `bufid`）和 `ptoas_flags`（含级别、目标的语义标志，
 不含转储路径）。Debug replay 对根目录及逐 rank 单元恢复这些标志。
-混合内核的两个成员都设置 `ptoas_buffer_id_sync=True` 时，该编译单元使用 BUFID，
-包括全局策略为 EVENT 的情况。回放旧产物时，带 `// pypto.ptoas_buffer_id_sync`
+兼容旧写法：两个 pipe initializer 都设置 `ptoas_buffer_id_sync=True` 时，
+该单元使用 BUFID。如果同时在该单元显式指定 EVENT，编译器会报告冲突。
+回放旧产物时，带 `// pypto.ptoas_buffer_id_sync`
 标记的 PTO 文件沿用 BUFID，其余使用 EVENT。元数据文件应与 PTO 文件放在一起。
 更改策略或分配级别需要重新编译。
 
@@ -297,7 +326,7 @@ JIT 缓存身份包含最终策略，包括从上下文继承的选择。
 若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。若单元中还有使用自动
 ID 的函数，PTOAS v0.79 会跳过含静态手动 ID 的函数，继续为其他自动函数分配 ID。
 此时，若某个手动函数只含动态 ID，v0.79 可能分配与其冲突的 ID。PyPTO 会在编译
-和回放时对这种组合报错。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
+和回放时对这种组合报错。需要改用 EVENT 时，可以只在受影响的内核上选择 EVENT，
 并在两端保留 `ptoas_buffer_id_sync=False`。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。
 
 ## 层与层之间的箭头朝哪

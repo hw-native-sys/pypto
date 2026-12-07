@@ -55,12 +55,13 @@ std::string GraphFunctionSymbol(const std::string& func_name);
 // while code_name identifies the binary compiled once for all registrations.
 class KernelRegistrations {
  public:
-  int GetOrCreate(const std::string& name, ir::CoreType core_type, std::vector<std::string> signature);
+  int GetOrCreate(const std::string& name, ir::CoreType core_type, std::vector<std::string> signature,
+                  const std::string& compilation_unit);
 
   std::vector<KernelRegistration> entries;
 
  private:
-  std::map<std::tuple<std::string, ir::CoreType, std::vector<std::string>>, int> ids_;
+  std::map<std::tuple<std::string, std::string, ir::CoreType, std::vector<std::string>>, int> ids_;
 };
 
 // Private statement visitor shared by entry and Graph emission. Implementations
@@ -239,7 +240,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   static const char* ArgDirectionToRuntimeName(ir::ArgDirection dir);
 
-  int RegisterKernel(const std::string& name, ir::CoreType core_type, const std::vector<ParamEntry>& params);
+  int RegisterKernel(const ir::FunctionPtr& kernel, ir::CoreType core_type,
+                     const std::vector<ParamEntry>& params, const std::string& group_name = {});
 
   std::vector<ParamEntry> BuildTaskParams(const ir::CallPtr& call, const ir::FunctionPtr& callee_func);
 

@@ -20,6 +20,8 @@ from .diagnostics import (
 )
 from .enum_utils import (
     extract_enum_value,
+    parse_sync_strategy_literal,
+    sync_strategy_name,
 )
 from .parser_state import (
     ParseCallbacks,
@@ -116,6 +118,17 @@ class AttrParser:
                 span=self.services.span_tracker.get_span(node),
             )
         return self.services.expr_evaluator.eval_expr(node)
+
+    def parse_sync_strategy(self, node: ast.expr) -> str | None:
+        if references_ir_binding(node, self.services.scope_manager.lookup_var):
+            raise ParserSyntaxError(
+                "sync_strategy must be known at compile time", span=self.services.span_tracker.get_span(node)
+            )
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Constant)):
+            resolved, value = self.services.expr_evaluator.try_eval_expr(node)
+            if resolved:
+                return sync_strategy_name(value)
+        return parse_sync_strategy_literal(node)
 
     def parse_attr_value(self, method_name: str, key: str, value_node: ast.expr) -> Any:
         """Reconstruct one generic ``attrs={...}`` value from its Python AST node.

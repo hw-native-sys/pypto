@@ -474,7 +474,8 @@ Rules worth knowing:
 | Rule | Why |
 | ---- | --- |
 | Must precede every other statement | An attribute describes the whole function; it must not appear to start applying partway down a body. This also bounds what it can reference to the parameters. |
-| A bare name is always a parameter | `pl.func_attr({"n": k})` records the parameter `k`, never a same-named Python variable from the enclosing scope. Write Python constants as literals. |
+| A bare name in a generic attribute refers to a parameter | `pl.func_attr({"n": k})` records the parameter `k`. Write Python constants as literals. |
+| A kernel can select its PTOAS synchronization policy | `pl.func_attr({"sync_strategy": pl.AutoSyncStrategy.EVENT})` selects EVENT for this compilation unit. BUFID is available on A5. Omission or `None` inherits the unit's policy. A unit with no declaration uses the compile default. [Scope form and replay](../../dev/08-entry-points.md#automatic-synchronization-with-sync_strategy) |
 | Multiple calls merge | A key declared twice is an error naming the key, so which value wins is never a matter of parse order. |
 | `auto_scope=` and `external_source=` stay on the decorator | The parser reads them *before* it walks the body, so a body-position declaration would arrive too late to take effect. |
 

@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast, overload
 
-from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
+from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR, SYNC_STRATEGY_ATTR
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import ir
 
@@ -35,7 +35,15 @@ from .diagnostics import (
     concise_error_message,
 )
 from .dispatch_semantics import validate_placement_callee
-from .enum_utils import FUNCTION_TYPE_MAP, LEVEL_MAP, ROLE_MAP, SPLIT_MODE_MAP, extract_enum_value
+from .enum_utils import (
+    FUNCTION_TYPE_MAP,
+    LEVEL_MAP,
+    ROLE_MAP,
+    SPLIT_MODE_MAP,
+    extract_enum_value,
+    parse_sync_strategy_literal,
+    sync_strategy_name,
+)
 from .parser_state import JIT_GRAPH_REBINDS_ATTR, JIT_SUBMIT_RETURNS_ATTR
 from .source_lookup import DuplicateClassDefinitionError, get_class_source_lines
 from .type_semantics import ParameterReturnDims, derive_return_types_from_body
@@ -466,6 +474,10 @@ def _normalize_attrs(attrs: Any) -> dict[str, Any] | None:
                 f"`@pl.function(attrs=...)` keys must be strings, got {key!r}",
                 hint='Use string keys, e.g. attrs={"core_num": 8}.',
             )
+        if key == SYNC_STRATEGY_ATTR:
+            if (strategy := sync_strategy_name(value)) is not None:
+                result[key] = strategy
+            continue
         if isinstance(value, ir.SplitMode):
             if value != ir.SplitMode.NONE:
                 result[key] = value.value
@@ -642,7 +654,10 @@ def _extract_function_attrs_from_decorator(node: ast.FunctionDef) -> dict[str, A
                     hint='Use string literal keys, e.g. attrs={"split": ...}.',
                 )
             attr_key = k.value
-            if attr_key == "split":
+            if attr_key == SYNC_STRATEGY_ATTR:
+                if (strategy := parse_sync_strategy_literal(v)) is not None:
+                    attrs[attr_key] = strategy
+            elif attr_key == "split":
                 split_mode = extract_enum_value(v, SPLIT_MODE_MAP, "SplitMode", "pl.SplitMode")
                 if split_mode != ir.SplitMode.NONE:
                     attrs["split"] = split_mode.value

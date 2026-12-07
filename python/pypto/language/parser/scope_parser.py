@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from pypto._function_attrs import SYNC_STRATEGY_ATTR
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
 from pypto.language.constructs.optimizations import SPLIT_SLOT_NUM_DEPRECATION, CrossCoreSlot, cross_core_slot
@@ -176,6 +177,7 @@ class AtKwargState:
     # ``Submit::predicate_`` by the outliner.
     predicate_kw: "ast.keyword | None" = field(default=None)
     windowize: bool = False
+    sync_strategy: str | None = None
 
 
 SPMD_SCOPE_NAME_SUFFIX = "_spmd"
@@ -469,6 +471,8 @@ class ScopeParser:
                     hint="Write allow_early_resolve=True to opt this scope into early-dispatch.",
                 )
             state.allow_early_resolve = kw.value.value
+        elif kw.arg == "sync_strategy":
+            state.sync_strategy = self.attrs.parse_sync_strategy(kw.value)
         elif kw.arg == "windowize":
             if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, bool):
                 raise ParserSyntaxError(
@@ -491,7 +495,7 @@ class ScopeParser:
                 span=self.services.span_tracker.get_span(kw),
                 hint=(
                     "Supported arguments: level, role, optimizations, deps, no_dep_args, dumps, "
-                    "allow_early_resolve, predicate, name_hint, windowize"
+                    "allow_early_resolve, predicate, name_hint, windowize, sync_strategy"
                 ),
             )
 
@@ -2200,6 +2204,15 @@ class ScopeParser:
         span = self.services.span_tracker.get_span(stmt)
 
         is_core_group = level == ir.Level.CORE_GROUP
+        if state.sync_strategy is not None:
+            if not is_core_group:
+                raise ParserSyntaxError("sync_strategy requires level=pl.Level.CORE_GROUP", span=span)
+            if not self._can_outline_incore_scope() or self.regions.is_inside_scope(ir.ScopeKind.InCore):
+                raise ParserSyntaxError(
+                    "pl.at(sync_strategy=...) must define a kernel from orchestration",
+                    span=span,
+                    hint="Set sync_strategy with pl.func_attr on the kernel, or on its outlining scope.",
+                )
 
         # Both optimizations= entries lower onto the InCore scope: pl.split(...)
         # into split_, pl.cross_core_slot(...) into the slot_num attr. Neither
@@ -2231,6 +2244,8 @@ class ScopeParser:
             deps_kw, no_dep_args_kw, dumps_kw, optional_vars, state.allow_early_resolve, predicate, span
         )
         scope_attrs = self.append_cross_core_slots_attr(scope_attrs, state.cross_core_slots)
+        if state.sync_strategy is not None:
+            scope_attrs = [*(scope_attrs or []), (SYNC_STRATEGY_ATTR, state.sync_strategy)]
         if state.windowize:
             scope_attrs = list(scope_attrs or [])
             scope_attrs.append(("windowize", True))
@@ -2294,6 +2309,11 @@ class ScopeParser:
         if tid_var is not None and capture_name is not None:
             tid_var = self._finalize_dispatch_capture(capture_name, tid_var, previous_capture, span)
             self.dispatch.record_scope_producer(stmt.body, tid_var)
+
+    def _can_outline_incore_scope(self) -> bool:
+        # InlineFunctions supplies the final caller before OutlineIncoreScopes checks placement again.
+        kind = self.function.func_type
+        return kind in (ir.FunctionType.Opaque, ir.FunctionType.Inline) or ir.is_orchestration_like(kind)
 
     def parse_at_predicate(
         self, kw: "ast.keyword | None", is_core_group: bool, span: "ir.Span"
@@ -2369,10 +2389,7 @@ class ScopeParser:
         # ``InlineFunctions`` (pass 1) substitutes the body into its caller, and
         # a caller at orchestration top level is a legal placement. Which caller
         # it is cannot be known here, so the outlining passes re-check it.
-        if self.function.func_type not in (
-            ir.FunctionType.Opaque,
-            ir.FunctionType.Inline,
-        ) and not ir.is_orchestration_like(self.function.func_type):
+        if not self._can_outline_incore_scope():
             raise ParserSyntaxError(
                 "`pl.at(..., predicate=(...))` is not supported inside a "
                 f"{self.function.func_type.name} function — the scope is never outlined into its own task "

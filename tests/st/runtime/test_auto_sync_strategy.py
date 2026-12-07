@@ -74,5 +74,41 @@ def test_tagged_loop_reuse_on_a5(test_config, tmp_path, strategy, planner):
         )
 
 
+@pl.jit
+def per_unit_sync(
+    x: pl.Tensor[[32, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+) -> pl.Tensor[[32, 32], pl.FP32]:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="project", sync_strategy=pl.AutoSyncStrategy.EVENT):
+        a = pl.load(x, [0, 0], [32, 32])
+        projected = pl.store(pl.add(a, 1.0), [0, 0], out)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="neighbor"):
+        b = pl.load(projected, [0, 0], [32, 32])
+        result = pl.store(pl.add(b, 2.0), [0, 0], projected)
+    return result
+
+
+@pytest.mark.platforms("a5")
+def test_per_unit_sync_on_a5(test_config, tmp_path):
+    config = replace(
+        test_config,
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        sync_strategy=passes.AutoSyncStrategy.BUFID,
+        save_kernels_dir=str(tmp_path),
+    )
+    compiled = per_unit_sync.compile(config=config)
+    project = (tmp_path / "ptoas/project.cpp").read_text()
+    neighbor = (tmp_path / "ptoas/neighbor.cpp").read_text()
+    assert "set_flag(" in project and "get_buf(" not in project
+    assert "get_buf(" in neighbor and "rls_buf(" in neighbor
+    if config.codegen_only:
+        return
+    x = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
+    out = torch.full_like(x, -1)
+    compiled(x, out, config=config)
+    torch.testing.assert_close(out, x + 3, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

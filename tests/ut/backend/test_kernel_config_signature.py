@@ -33,6 +33,7 @@ from pypto.pypto_core.codegen import KernelRegistration
 
 def _registration(**fields) -> KernelRegistration:
     # Detached metadata fixture; native result records are read-only.
+    fields.setdefault("compilation_unit", fields["code_name"])
     return cast(KernelRegistration, SimpleNamespace(**fields))
 
 

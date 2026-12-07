@@ -8,8 +8,11 @@
 # -----------------------------------------------------------------------------------------------------------
 
 import json
+import os
 import re
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pypto.language as pl
 import pytest
@@ -17,12 +20,28 @@ from pypto import ir, passes
 from pypto.backend import BackendType, _ptoas_buffer_sync, pto_backend
 from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER
 from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.runtime._artifact_sources import read_kernel_config
 from pypto.runtime.debug import pto_rebuild
 
 
 def _member(**attrs) -> ir.Function:
     span = ir.Span.unknown()
     return ir.Function("peer", [], [], ir.SeqStmts([], span), span, attrs=attrs)
+
+
+def _emit_raw_group(members, pto, *, group=None, default=passes.AutoSyncStrategy.EVENT):
+    unit = pto_backend._CodegenUnit(
+        group.name if group is not None else "mixed",
+        pto,
+        members,
+        True,
+        pto_backend.StageRecord(name="test", start=0),
+        group=group,
+    )
+    result = pto_backend._emit_unit(unit, "", skip_ptoas=True, sync_strategy=default)
+    if result.error is not None:
+        raise result.error
+    return result.files
 
 
 def test_mixed_group_can_delegate_memory_planning_to_ptoas():
@@ -73,17 +92,9 @@ def test_local_ptoas_planning_legalizes_mixed_fp4_cast_before_outlining(tmp_path
 
 def test_mixed_group_keeps_ptoas_options_when_rebuilding(tmp_path, monkeypatch):
     members = [_member(ptoas_plan_memory=True, ptoas_buffer_id_sync=True) for _ in range(2)]
-    result_files = {}
     pto_code = 'module attributes {pto.target_arch = "a5"} {\n  func.func @aic()\n}\n'
 
-    pto_backend._emit_group_output(
-        result_files,
-        "mixed",
-        members,
-        pto_code,
-        output_dir=str(tmp_path),
-        skip_ptoas=True,
-    )
+    result_files = _emit_raw_group(members, pto_code)
 
     emitted = result_files["kernels/mixed.pto"]
     assert emitted.splitlines()[1] == PTOAS_BUFFER_ID_SYNC_MARKER
@@ -117,28 +128,176 @@ def test_mixed_group_rejects_inconsistent_buffer_id_sync_options():
     members = [_member(ptoas_buffer_id_sync=True), _member(ptoas_buffer_id_sync=False)]
 
     with pytest.raises(ValueError, match="Grouped kernels must agree on ptoas_buffer_id_sync"):
-        pto_backend._emit_group_output(
-            {},
-            "mixed",
-            members,
-            'module attributes {pto.target_arch = "a5"} {\n}\n',
-            output_dir="unused",
-            skip_ptoas=True,
-        )
+        _emit_raw_group(members, 'module attributes {pto.target_arch = "a5"} {\n}\n')
 
 
 def test_buffer_id_sync_marker_requires_a5_pto():
     members = [_member(ptoas_buffer_id_sync=True)]
 
     with pytest.raises(ValueError, match="ptoas_buffer_id_sync requires A5 PTO code generation"):
-        pto_backend._emit_group_output(
-            {},
-            "mixed",
-            members,
-            'module attributes {pto.target_arch = "a2a3"} {\n}\n',
-            output_dir="unused",
-            skip_ptoas=True,
-        )
+        _emit_raw_group(members, 'module attributes {pto.target_arch = "a2a3"} {\n}\n')
+
+
+def test_explicit_group_policy_applies_to_both_members_and_rejects_conflicts():
+    span = ir.Span.unknown()
+
+    def kernel(name, kind, **attrs):
+        return ir.Function(name, [], [], ir.SeqStmts([], span), span, type=kind, attrs=attrs)
+
+    # A hand-written Group has its own declaration, independent of each member.
+    group = kernel("pair", ir.FunctionType.Group, sync_strategy="EVENT")
+    cube = kernel("cube", ir.FunctionType.AIC)
+    vector = kernel("vector", ir.FunctionType.AIV)
+    pto = 'module attributes {pto.target_arch = "a5"} {\n}\n'
+    files = _emit_raw_group([cube, vector], pto, group=group, default=passes.AutoSyncStrategy.BUFID)
+    assert files["kernels/pair.pto"] == pto
+
+    other = kernel("other", ir.FunctionType.AIV, sync_strategy="BUFID")
+    with pytest.raises(ValueError, match="same PTOAS unit must agree"):
+        _emit_raw_group([cube, other], pto, group=group)
+    manual_peers = [_member(ptoas_buffer_id_sync=True), _member(ptoas_buffer_id_sync=True)]
+    with pytest.raises(ValueError, match="EVENT conflicts with ptoas_buffer_id_sync=True"):
+        _emit_raw_group(manual_peers, pto, group=group)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["imported-peer", "group"])
+def test_compiled_peer_pair_honors_one_declaration(tmp_path, grouped):
+    peer_strategy = None if grouped else pl.AutoSyncStrategy.BUFID
+    group_strategy = pl.AutoSyncStrategy.BUFID if grouped else None
+
+    @pl.program
+    class Peers:
+        @pl.function(type=pl.FunctionType.AIC)
+        def producer(self, x: pl.Tensor[[16, 16], pl.FP16]):
+            peer = pl.import_peer_buffer(name="c2v", peer_func="consumer")
+            pl.aic_initialize_pipe(peer, dir_mask=1, slot_size=1024, slot_num=2)
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            pl.tpush_to_aiv(pl.matmul(lhs, rhs), split=0)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def consumer(self, out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+            pl.func_attr({"sync_strategy": peer_strategy})
+            local = pl.reserve_buffer(name="c2v", size=2048)
+            pl.aiv_initialize_pipe(local, dir_mask=1, slot_size=1024, slot_num=2)
+            tile = pl.tpop_from_aic(shape=[16, 16], dtype=pl.FP32, split=0)
+            pl.store(tile, [0, 0], out)
+            pl.tfree_to_aic(tile)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def pair(self, x: pl.Tensor[[16, 16], pl.FP16], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+            pl.func_attr({"sync_strategy": group_strategy})
+            self.producer(x)
+            self.consumer(out)
+
+    # Without a Group, the producer still imports the consumer's body for its pipe storage.
+    members = [f for f in Peers.functions.values() if f.func_type != ir.FunctionType.Group]
+    program = Peers if grouped else ir.Program(members, Peers.name, Peers.span)
+    ir.compile(
+        program,
+        backend_type=BackendType.Ascend950,
+        output_dir=str(tmp_path),
+        dump_passes=False,
+        skip_ptoas=True,
+    )
+    pto = (tmp_path / ("kernels/pair.pto" if grouped else "kernels/aic/producer.pto")).read_text()
+    assert "func.func @consumer(" in pto and "func.func @producer(" in pto
+    assert PTOAS_BUFFER_ID_SYNC_MARKER in pto.splitlines()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.skipif(find_ptoas_binary() is None, reason="PTOAS is required to verify compiled wrappers")
+def test_shared_group_entries_keep_their_unit_through_dispatch_and_replay(tmp_path, monkeypatch):
+    @pl.program
+    class Shared:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+        ):
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            pl.store(pl.matmul(lhs, rhs), [0, 0], c)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vector(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+        ):
+            val = pl.load(x, [0, 0], [16, 16])
+            pl.store(pl.add(val, 1.0), [0, 0], v)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def bufid(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+        ):
+            pl.func_attr({"sync_strategy": pl.AutoSyncStrategy.BUFID})
+            self.cube(x, c, v)
+            self.vector(x, c, v)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def event(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+        ):
+            self.cube(x, c, v)
+            self.vector(x, c, v)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[16, 16], pl.FP16],
+            c1: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v1: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+            c2: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v2: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+            c3: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            v3: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
+        ):
+            self.bufid(x, c1, v1)
+            self.event(x, c2, v2)
+            self.vector(x, c3, v3)
+
+    ir.compile(Shared, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), dump_passes=False)
+    # Reading the generated config only needs the names of its tensor directions.
+    directions = SimpleNamespace(IN="IN", OUT="OUT")
+    monkeypatch.setitem(sys.modules, "simpler.task_interface", SimpleNamespace(ArgDirection=directions))
+    kernels = read_kernel_config(tmp_path / "kernel_config.py").KERNELS
+    paths = {Path(kernel["source"]).relative_to(tmp_path).as_posix(): kernel["func_id"] for kernel in kernels}
+    grouped = {
+        unit: {f"kernels/aic/{unit}/cube.cpp", f"kernels/aiv/{unit}/vector.cpp"}
+        for unit in ("bufid", "event")
+    }
+    assert paths.keys() == grouped["bufid"] | grouped["event"] | {"kernels/aiv/vector.cpp"}
+    assert len(set(paths.values())) == 5
+    for path in paths:
+        assert ("get_buf(" in (tmp_path / path).read_text()) == (path in grouped["bufid"])
+
+    # Equal tensor signatures still need different IDs in the orchestration.
+    orch = (tmp_path / "orchestration/main.cpp").read_text()
+    for unit in grouped:
+        mixed_ids = f"{{{paths[f'kernels/aic/{unit}/cube.cpp']}, {paths[f'kernels/aiv/{unit}/vector.cpp']},"
+        assert mixed_ids in orch
+    assert f"rt_submit_aiv_task({paths['kernels/aiv/vector.cpp']}," in orch
+
+    for unit, expected in {**grouped, "vector": {"kernels/aiv/vector.cpp"}}.items():
+        other = {path: (tmp_path / path).read_bytes() for path in paths.keys() - expected}
+        os.utime(tmp_path / f"ptoas/{unit}.cpp", (1, 1))
+        assert set(pto_rebuild.rebuild_kernel_cpp_from_pto(tmp_path)) == expected
+        for path in expected:
+            assert ("get_buf(" in (tmp_path / path).read_text()) == (unit == "bufid")
+        assert all((tmp_path / path).read_bytes() == content for path, content in other.items())
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

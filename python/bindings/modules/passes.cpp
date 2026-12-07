@@ -23,6 +23,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/ir_property.h"
@@ -419,7 +420,7 @@ void BindPass(nb::module_& m) {
            nb::arg("memory_planner") = MemoryPlanner::PyPTO,
            nb::arg("enable_pypto_l0c_double_buffer") = false, nb::arg("runtime") = kDefaultRuntimeKind,
            nb::arg("enable_buffer_ir") = true, nb::arg("enable_software_pipeline") = false,
-           nb::arg("report_hardware_loops") = false, nb::arg("sync_strategy") = AutoSyncStrategy::Event,
+           nb::arg("report_hardware_loops") = false, nb::arg(kAttrSyncStrategy) = AutoSyncStrategy::Event,
            "Create a PassContext with instruments, verification level, diagnostic phase gate, "
            "optional disabled diagnostic checks, memory planner selection, the stored legacy "
            "L0C double-buffer compatibility flag, the target Simpler runtime ABI, and default-on "

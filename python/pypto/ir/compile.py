@@ -453,9 +453,11 @@ def compile(  # noqa: PLR0913
         disabled_diagnostics: Set of diagnostic checks to disable (covers both
             warnings and performance hints). None uses the default
             (UnusedControlFlowResult disabled, perf hints enabled).
-        sync_strategy: PTOAS auto synchronization policy. None inherits PassContext,
-            otherwise defaults to AutoSyncStrategy.EVENT. BUFID requires Ascend950 (A5).
-            An explicit value conflicts with an active PassContext.
+        sync_strategy: Default PTOAS synchronization for each compilation unit.
+            None inherits PassContext or defaults to AutoSyncStrategy.EVENT. A kernel's
+            ``pl.func_attr`` or its ``pl.at(level=pl.Level.CORE_GROUP)`` scope can override
+            the default. BUFID requires Ascend950 (A5). An explicit compile argument
+            conflicts with an active PassContext.
         memory_planner: Who plans on-chip buffer memory. ``None`` uses the
             default (``MemoryPlanner.PYPTO`` — PyPTO's AllocateMemoryAddr bakes
             physical addresses and ptoas runs at ``--pto-level=level3``).

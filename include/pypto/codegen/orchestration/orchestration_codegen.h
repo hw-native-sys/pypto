@@ -29,6 +29,7 @@ struct KernelRegistration {
   std::string code_name;
   ir::CoreType core_type;
   std::vector<std::string> signature;  ///< Tensor directions in payload order; scalars excluded.
+  std::string compilation_unit;        ///< Owning PTOAS module for this entry point.
 };
 
 /// One template-rendered artifact, with no operator-specific decisions left

@@ -3093,8 +3093,13 @@ AICORE void split_vec() {
         result_files = {}
         _emit_group_output(
             result_files,
-            "mixed_group",
-            [split_cube, split_vec],
+            pto_backend._CodegenUnit(
+                "mixed_group",
+                "unused grouped pto",
+                [split_cube, split_vec],
+                True,
+                pto_backend.StageRecord(name="test", start=0),
+            ),
             "unused grouped pto",
             str(tmp_path),
             skip_ptoas=False,

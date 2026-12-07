@@ -85,11 +85,12 @@ std::string CoreTypeToSubmitPrefix(CoreType core_type) {
 }  // namespace
 
 int KernelRegistrations::GetOrCreate(const std::string& name, CoreType core_type,
-                                     std::vector<std::string> signature) {
-  auto key = std::make_tuple(name, core_type, signature);
+                                     std::vector<std::string> signature,
+                                     const std::string& compilation_unit) {
+  auto key = std::make_tuple(compilation_unit, name, core_type, signature);
   const int id = static_cast<int>(entries.size());
   auto [it, inserted] = ids_.try_emplace(std::move(key), id);
-  if (inserted) entries.push_back({id, name, core_type, std::move(signature)});
+  if (inserted) entries.push_back({id, name, core_type, std::move(signature), compilation_unit});
   return it->second;
 }
 
@@ -361,15 +362,21 @@ const char* OrchestrationStmtCodegen::ArgDirectionToRuntimeName(ArgDirection dir
 
 // Compute the registration only after wrapper bridging and direction analysis.
 // Scalar payloads have their own store and do not consume tensor signature slots.
-int OrchestrationStmtCodegen::RegisterKernel(const std::string& name, CoreType core_type,
-                                             const std::vector<ParamEntry>& params) {
+int OrchestrationStmtCodegen::RegisterKernel(const FunctionPtr& kernel, CoreType core_type,
+                                             const std::vector<ParamEntry>& params,
+                                             const std::string& group_name) {
   std::vector<std::string> signature;
   for (const auto& param : params) {
     if (param.direction != ArgDirection::Scalar) {
       signature.emplace_back(ArgDirectionToRuntimeName(param.direction));
     }
   }
-  return registrations_->GetOrCreate(name, core_type, std::move(signature));
+  // Two Groups may compile the same DSL entry with different PTOAS flags.
+  // External and builtin entries already have one source independent of any Group.
+  const bool group_source = !group_name.empty() && !kernel->HasAttr(ir::kAttrExternalSource) &&
+                            !kernel->HasAttr(ir::kAttrBuiltinTemplateDir);
+  return registrations_->GetOrCreate(kernel->name_, core_type, std::move(signature),
+                                     group_source ? group_name : kernel->name_);
 }
 
 std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::BuildTaskParams(
@@ -1214,7 +1221,7 @@ void OrchestrationStmtCodegen::GenerateFunctionCallCode(const CallPtr& call, con
   CoreType core_type = InferFunctionCoreType(callee_func);
 
   auto params = BuildTaskParams(call, callee_func);
-  int func_id = RegisterKernel(callee_name, core_type, params);
+  int func_id = RegisterKernel(callee_func, core_type, params);
 
   // SPMD launch spec for pl.spmd_submit targeting an AIC/AIV kernel directly
   // (no Spmd-wrapper function). core_num/sync_start ride on the Submit and
@@ -1315,7 +1322,7 @@ void OrchestrationStmtCodegen::GenerateSpmdCallCode(const CallPtr& call, const F
   CoreType core_type = InferFunctionCoreType(info.inner_callee);
 
   auto params = BuildWrapperReorderedParams(call, spmd_func, info.inner_call);
-  int func_id = RegisterKernel(callee_name, core_type, params);
+  int func_id = RegisterKernel(info.inner_callee, core_type, params);
 
   BuildSpmdCallDispatchPlan(call, spmd_func, info.inner_callee, callee_name, core_type, func_id,
                             std::move(params), capture_plain_task_id)
@@ -1343,7 +1350,7 @@ void OrchestrationStmtCodegen::GenerateGroupCallCode(const CallPtr& call, const 
     INTERNAL_CHECK(info.inner_call != nullptr && info.inner_callee != nullptr)
         << "Internal error: no inner call found in AIV-only Group '" << group_name << "'";
     auto params = BuildWrapperReorderedParams(call, group_func, info.inner_call, bridge);
-    int aiv_id = RegisterKernel(info.aiv_name, CoreType::VECTOR, params);
+    int aiv_id = RegisterKernel(aiv_func, CoreType::VECTOR, params, group_name);
 
     BuildAivOnlyGroupDispatchPlan(call, launch_func, group_name, aiv_func, aiv_id, std::move(params),
                                   capture_plain_task_id)
@@ -1367,8 +1374,8 @@ void OrchestrationStmtCodegen::GenerateGroupCallCode(const CallPtr& call, const 
   INTERNAL_CHECK(info.inner_call != nullptr && info.inner_callee != nullptr)
       << "Internal error: no inner call found in MixedKernels Group '" << group_name << "'";
   auto params = BuildWrapperReorderedParams(call, group_func, info.inner_call, bridge);
-  int aic_id = RegisterKernel(info.aic_name, CoreType::CUBE, params);
-  int aiv_id = RegisterKernel(info.aiv_name, CoreType::VECTOR, params);
+  int aic_id = RegisterKernel(aic_func, CoreType::CUBE, params, group_name);
+  int aiv_id = RegisterKernel(aiv_func, CoreType::VECTOR, params, group_name);
 
   BuildMixedGroupDispatchPlan(call, launch_func, group_name, aic_id, aiv_id, aic_func, aiv_func,
                               std::move(params), capture_plain_task_id)

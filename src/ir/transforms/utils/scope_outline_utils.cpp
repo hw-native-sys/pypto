@@ -2125,6 +2125,9 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     append_split_attr(incore->split_);
     append_slot_num_attr();
     append_windowize_attr();
+    if (incore->HasAttr(kAttrSyncStrategy)) {
+      outlined_attrs.emplace_back(kAttrSyncStrategy, incore->GetAttr<std::string>(kAttrSyncStrategy));
+    }
     append_deferred_completion_waiter_attr();
     append_split_aiv_attr(incore->split_);
   }

@@ -2058,11 +2058,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
     // EVENT insertion still orders the GM store before TFREE in a caller with manual tokens.
     // The Buffer-ID allocator skips that caller, leaving the FIFO credit unprotected.
-    CHECK_SPAN(!fs_.has_manual_buffer_tokens ||
-                   !func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false),
-               func->span_)
+    const bool requests_bufid = func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false) ||
+                                func->GetAttr<std::string>(ir::kAttrSyncStrategy) == "BUFID";
+    CHECK_SPAN(!fs_.has_manual_buffer_tokens || !requests_bufid, func->span_)
         << "VF C2V capture with manual buffer tokens requires sync_strategy=passes.AutoSyncStrategy.EVENT "
-           "and ptoas_buffer_id_sync=False on both peers so PTOAS can order the FIFO release";
+           "on this compilation unit and ptoas_buffer_id_sync=False on both peers so PTOAS can order "
+           "the FIFO release";
   }
   std::string body_content = stream_.str();
 

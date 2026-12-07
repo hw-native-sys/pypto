@@ -96,6 +96,7 @@ void BindCodegen(nb::module_& m) {
   nb::class_<KernelRegistration>(codegen_module, "KernelRegistration")
       .def_ro("func_id", &KernelRegistration::func_id)
       .def_ro("code_name", &KernelRegistration::code_name)
+      .def_ro("compilation_unit", &KernelRegistration::compilation_unit)
       .def_ro("core_type", &KernelRegistration::core_type)
       .def_ro("signature", &KernelRegistration::signature);
 

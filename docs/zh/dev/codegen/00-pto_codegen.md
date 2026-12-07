@@ -51,9 +51,12 @@ ISA 将 INT32 中间结果保存在 scratch 中，不会写回输入。
 
 ### 同步模式选择
 
-自动提取的 A5 混合内核默认使用事件同步。在 `aic_initialize_pipe` 和
-`aiv_initialize_pipe` 中同时设置 `ptoas_buffer_id_sync=True` 可选择自动
-Buffer-ID 同步。生成的 PTO 会记录该选项，以便重编产物。若两个初始化器还同时
+A5 内核、生成它的 `CORE_GROUP` 作用域或所属 Group 均可为整个 PTOAS 单元选择
+EVENT 或 BUFID。单元内所有入口共享该策略，整个单元都未声明时使用编译默认值。
+每个单元保存自己的选择供重编使用。[按内核选择同步策略](../08-entry-points.md#使用-sync_strategy-选择自动同步策略)
+
+已有混合内核仍可通过在 `aic_initialize_pipe` 和 `aiv_initialize_pipe`
+中同时设置 `ptoas_buffer_id_sync=True` 选择 BUFID。若两个初始化器还同时
 设置 `ptoas_plan_memory=True`，则由 PTOAS 通过 `--pto-level=level2`
 负责片上内存规划。
 

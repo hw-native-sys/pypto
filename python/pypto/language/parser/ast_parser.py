@@ -13,7 +13,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn, cast
 
-from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
+from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR, SYNC_STRATEGY_ATTR
 from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
@@ -589,6 +589,8 @@ class ASTParser:
         The decorator form evaluated its dict as Python and could capture such a
         value; body position resolves names against the signature instead.
         """
+        if key == SYNC_STRATEGY_ATTR:
+            return self.attrs.parse_sync_strategy(value_node) or OMIT_ATTR
         if key == SPLIT_ATTR:
             # ``split`` is an enum whose printed spelling (pl.SplitMode.X) the
             # generic path would resolve to its int value, changing the stored

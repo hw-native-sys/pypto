@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast, overload
 
 if TYPE_CHECKING:
     from pypto.language.typing import Array, Tensor, Tile
     from pypto.pypto_core import ir
+    from pypto.pypto_core.passes import AutoSyncStrategy
 
 from pypto.language.typing.scalar import Scalar
 from pypto.pypto_core import ir as _ir
@@ -747,9 +749,12 @@ def func_attr(attrs: dict[str, Any]) -> None:
       must not appear to start applying partway down a body; pinning it to the
       prologue also keeps the printed form deterministic. Consequently only
       parameters — not body-locals — are referenceable.
-    * **A bare name is always a parameter reference.** ``pl.func_attr({"n": k})``
+    * **In a generic attribute a bare name is a parameter reference.** ``pl.func_attr({"n": k})``
       records the parameter ``k``, never the value of an enclosing Python
       variable named ``k``. Write Python-level constants as literals.
+    * On a kernel, ``{"sync_strategy": pl.AutoSyncStrategy.EVENT}`` or
+      ``BUFID`` selects synchronization for its PTOAS compilation unit.
+      This attribute takes a compile-time enum. Omission or ``None`` inherits.
     * **Multiple calls merge.** A key repeated across two calls — or between
       ``pl.func_attr`` and a decorator ``attrs=`` — is a ``ParserSyntaxError``
       naming the key.
@@ -1398,6 +1403,7 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
     return SplitAivContext(n=n, mode=mode)
 
 
+@dataclass(eq=False, repr=False)
 class AtContext:
     """Context manager for hierarchy-level scope.
 
@@ -1408,30 +1414,18 @@ class AtContext:
     - ScopeStmt(Hierarchy) for all other levels
     """
 
-    def __init__(
-        self,
-        level: ir.Level,
-        role: ir.Role | None = None,
-        *,
-        optimizations: list[Optimization] | None = None,
-        deps: list[Any] | None = None,
-        no_dep_args: list[Any] | None = None,
-        dumps: list[Any] | None = None,
-        allow_early_resolve: bool = False,
-        predicate: Any = None,
-        name_hint: str = "",
-        windowize: bool = False,
-    ) -> None:
-        self.level = level
-        self.role = role
-        self.optimizations = optimizations
-        self.deps = deps
-        self.no_dep_args = no_dep_args
-        self.dumps = dumps
-        self.allow_early_resolve = allow_early_resolve
-        self.predicate = predicate
-        self.name_hint = name_hint
-        self.windowize = windowize
+    level: ir.Level
+    role: ir.Role | None = None
+    _: KW_ONLY
+    optimizations: list[Optimization] | None = None
+    deps: list[Any] | None = None
+    no_dep_args: list[Any] | None = None
+    dumps: list[Any] | None = None
+    allow_early_resolve: bool = False
+    predicate: Any = None
+    name_hint: str = ""
+    windowize: bool = False
+    sync_strategy: AutoSyncStrategy | None = None
 
     def __enter__(self) -> Any:
         # The parser intercepts the ``with pl.at(...) [as tid]:`` pattern and
@@ -1446,7 +1440,7 @@ class AtContext:
         pass
 
 
-def at(
+def at(  # noqa: PLR0913 — public DSL keywords mirror the pl.at scope parser
     level: ir.Level,
     role: ir.Role | None = None,
     *,
@@ -1458,6 +1452,7 @@ def at(
     predicate: Any = None,
     name_hint: str = "",
     windowize: bool = False,
+    sync_strategy: AutoSyncStrategy | None = None,
 ) -> AtContext:
     """Mark a region of code for execution at a specific hierarchy level.
 
@@ -1544,6 +1539,9 @@ def at(
             valid identifier).
         windowize: Explicitly allow local windowization for the outlined InCore
             kernel. The default is False.
+        sync_strategy: PTOAS automatic synchronization for the kernel outlined
+            from a CORE_GROUP scope in orchestration. Inside a kernel, use
+            ``pl.func_attr`` on the kernel. None inherits the unit's strategy.
 
     Returns:
         Context manager for the appropriate scope.
@@ -1581,6 +1579,7 @@ def at(
         predicate=predicate,
         name_hint=name_hint,
         windowize=windowize,
+        sync_strategy=sync_strategy,
     )
 
 

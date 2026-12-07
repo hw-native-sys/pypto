@@ -39,17 +39,26 @@ namespace ir {
 
 namespace {
 
-/// Whether this body still carries an InCore scope — the same condition under
-/// which the pass below promotes an Opaque parent to Orchestration.
-class HasInCoreScope : public IRVisitor {
+/// Check placement after inlining, when an inline helper knows its caller.
+/// A nested scope inside device code cannot choose a separate PTOAS invocation.
+class InCoreScopePlacement : public IRVisitor {
  public:
+  explicit InCoreScopePlacement(bool can_select_strategy) : can_select_strategy_(can_select_strategy) {}
   bool found_ = false;
 
  protected:
   void VisitStmt_(const InCoreScopeStmtPtr& op) override {
     found_ = true;
+    CHECK_SPAN(can_select_strategy_ || !op->HasAttr(kAttrSyncStrategy), op->span_)
+        << "pl.at(sync_strategy=...) must define a kernel from orchestration. "
+           "Set sync_strategy on the enclosing kernel with pl.func_attr, or on its outlining scope.";
+    const bool previous = std::exchange(can_select_strategy_, false);
     IRVisitor::VisitStmt_(op);
+    can_select_strategy_ = previous;
   }
+
+ private:
+  bool can_select_strategy_;
 };
 
 /// Assert every dispatch predicate left in @p func still has a runtime carrier.
@@ -164,7 +173,11 @@ Pass OutlineIncoreScopes() {
       // Process Opaque and orchestration-like (Orchestration / Graph) bodies;
       // other function types (InCore/Group/Spmd) are already outlined or not
       // expected to carry InCore scopes.
-      if (func->func_type_ != FunctionType::Opaque && !IsOrchestrationLike(func->func_type_)) {
+      const bool can_outline =
+          func->func_type_ == FunctionType::Opaque || IsOrchestrationLike(func->func_type_);
+      InCoreScopePlacement scopes(can_outline);
+      if (func->body_ && func->func_type_ != FunctionType::Inline) scopes.VisitStmt(func->body_);
+      if (!can_outline) {
         new_functions.push_back(func);
         continue;
       }
@@ -187,10 +200,8 @@ Pass OutlineIncoreScopes() {
         // established orchestration form. Canonicalize them before capture,
         // or an outlined Tensor type can retain a caller-local shape alias.
         source_body = FoldParamDimReads(func->params_, source_body);
-      } else if (func->func_type_ == FunctionType::Opaque) {
-        HasInCoreScope probe;
-        probe.VisitStmt(source_body);
-        if (probe.found_) source_body = FoldParamDimReads(func->params_, source_body);
+      } else if (func->func_type_ == FunctionType::Opaque && scopes.found_) {
+        source_body = FoldParamDimReads(func->params_, source_body);
       }
 
       // Build symbol table for this function

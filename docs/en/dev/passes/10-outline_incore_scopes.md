@@ -13,6 +13,9 @@ This pass transforms `InCoreScopeStmt` nodes into separate `Function(InCore)` de
   unchanged). An Orchestration function carries InCore scopes when the parser
   desugars a high-level construct such as `for i in pl.spmd(...)`; an Opaque
   parent that outlines at least one scope is promoted to Orchestration
+- After inlining, a scope carrying `sync_strategy` must outline a kernel. A
+  scope inside an existing kernel raises an error directing the author to set
+  the strategy on the enclosing kernel with `pl.func_attr`.
 
 **When to use**: Run after ConvertToSSA when you need to extract InCore computation regions into separate callable functions.
 

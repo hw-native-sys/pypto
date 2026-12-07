@@ -2512,7 +2512,8 @@ class ScopeStmt(Stmt):
     attrs: Final[Mapping[str, Any]]
     """Scope-level attributes. Reserved keys: ``task_id_var`` (a ``Var`` of dtype
     ``TASK_ID`` populated by ``with pl.at(...) as tid:``) and ``manual_dep_edges``
-    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``)."""
+    (a ``list[Var]`` of TaskId producers populated by ``pl.at(..., deps=[...])``).
+    On an InCore scope, ``sync_strategy`` is the optional PTOAS policy name."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         """ScopeStmt is abstract — construct an InCoreScopeStmt, ClusterScopeStmt,
@@ -2849,6 +2850,9 @@ class Function(IRNode):
 
     ``external_return_params`` holds an ordered ``list[Var]`` referencing this
     external function's parameters, one per returned tensor.
+    On PTOAS kernels, ``sync_strategy`` stores the enum name (EVENT or BUFID).
+    An absent key inherits the strategy declared by the Group or another member
+    of the same PTOAS unit. A unit without a declaration uses the compile default.
     """
 
     ir_stage: Final[FunctionIRStage]

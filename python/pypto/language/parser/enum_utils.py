@@ -13,6 +13,7 @@ import ast
 from typing import Any
 
 from pypto.pypto_core import ir
+from pypto.pypto_core.passes import AutoSyncStrategy
 
 from .diagnostics import ParserSyntaxError
 
@@ -114,11 +115,30 @@ def extract_enum_value(
     if (
         isinstance(value.value, ast.Attribute)
         and isinstance(value.value.value, ast.Name)
-        and value.value.value.id == "pl"
+        and value.value.value.id in {"pl", qualified.partition(".")[0]}
         and value.value.attr == enum_name
     ):
         return enum_map[value.attr]
     raise ParserSyntaxError(f"Expected {qualified}.<name>")
+
+
+def sync_strategy_name(value: object) -> str | None:
+    """Canonical IR storage for a kernel's optional PTOAS strategy."""
+    if value is None:
+        return None
+    if not isinstance(value, AutoSyncStrategy):
+        raise ParserSyntaxError("sync_strategy must be AutoSyncStrategy.EVENT, BUFID or None")
+    return value.name
+
+
+def parse_sync_strategy_literal(value: ast.expr) -> str | None:
+    """Read an enum literal when parsing source without its original Python namespace."""
+    if isinstance(value, ast.Constant) and value.value is None:
+        return None
+    strategy: AutoSyncStrategy = extract_enum_value(
+        value, dict(AutoSyncStrategy.__members__), "AutoSyncStrategy", "passes.AutoSyncStrategy"
+    )
+    return strategy.name
 
 
 __all__ = [

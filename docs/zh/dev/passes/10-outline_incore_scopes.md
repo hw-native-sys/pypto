@@ -12,6 +12,8 @@
 - 处理 Opaque 与 Orchestration 函数（InCore 函数保持不变）。当解析器将
   `for i in pl.spmd(...)` 这类高层构造展开时，Orchestration 函数同样会携带
   InCore 作用域；至少提取出一个作用域的 Opaque 父函数会被提升为 Orchestration
+- 内联展开后，带有 `sync_strategy` 的作用域必须能提取成内核。若该作用域位于已有
+  内核内部，编译器会报错，提示作者通过 `pl.func_attr` 为外层内核指定策略。
 
 **使用时机**：在 ConvertToSSA 之后运行，当需要将 InCore 计算区域提取为独立的可调用函数时使用。
 
