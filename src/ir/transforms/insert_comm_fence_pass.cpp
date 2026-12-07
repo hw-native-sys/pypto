@@ -632,8 +632,9 @@ bool AppendAcquire(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& follow
 // on task return: a later kernel owns its own entry acquire.
 class GetPayloadAcquires : public IRMutator {
  public:
-  GetPayloadAcquires(const ProgramPtr& program, AsyncHandleDefinitions& definitions)
-      : program_(program), definitions_(definitions) {}
+  GetPayloadAcquires(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
+                     bool include_bypass_reads = false)
+      : program_(program), definitions_(definitions), include_bypass_reads_(include_bypass_reads) {}
 
   StmtPtr Run(const StmtPtr& body) {
     Analyze(body, false, false);
@@ -691,7 +692,7 @@ class GetPayloadAcquires : public IRMutator {
     if (!flow.next || body->yield_values_.empty()) return flow;
 
     // Region results are evaluated on fallthrough, after the last statement.
-    KernelCacheAccess yields(program_, definitions_);
+    KernelCacheAccess yields(program_, definitions_, include_bypass_reads_);
     yields.InspectYields(body);
     if (*flow.next && yields.cached_payload) {
       after_.insert(body->stmts_.get());
@@ -708,7 +709,7 @@ class GetPayloadAcquires : public IRMutator {
   LoopUse ClassifyLoopUse(const ControlFlowBodyPtr& body) {
     const auto use = ClassifyLoopUse(body->stmts_);
     if (use == LoopUse::kKeepInside || body->yield_values_.empty()) return use;
-    KernelCacheAccess yields(program_, definitions_);
+    KernelCacheAccess yields(program_, definitions_, include_bypass_reads_);
     yields.InspectYields(body);
     if (yields.has_event_acquire) return LoopUse::kKeepInside;
     return yields.cached_payload ? LoopUse::kConsumes : use;
@@ -726,7 +727,7 @@ class GetPayloadAcquires : public IRMutator {
     if (IsCacheInvalidAll(stmt) || IsA<BreakStmt>(stmt) || IsA<ContinueStmt>(stmt) || IsA<ReturnStmt>(stmt)) {
       return LoopUse::kKeepInside;
     }
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, include_bypass_reads_);
     access.InspectOperands(stmt);
     if (access.has_event_acquire) return LoopUse::kKeepInside;
     bool consumes = access.cached_payload || IsA<InlineStmt>(stmt);
@@ -781,7 +782,7 @@ class GetPayloadAcquires : public IRMutator {
       return flow;
     }
 
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, include_bypass_reads_);
     access.InspectOperands(stmt);
     const bool consumer = access.cached_payload || IsA<InlineStmt>(stmt);
     if (pending && consumer) {
@@ -805,7 +806,7 @@ class GetPayloadAcquires : public IRMutator {
     }
     if (auto loop = As<WhileStmt>(stmt)) {
       // Only the condition is re-evaluated on the back edge.
-      KernelCacheAccess condition(program_, definitions_);
+      KernelCacheAccess condition(program_, definitions_, include_bypass_reads_);
       condition.InspectOperand(loop->condition_);
       return AnalyzeLoop(loop->body_, pending, condition.cached_payload);
     }
@@ -836,6 +837,7 @@ class GetPayloadAcquires : public IRMutator {
 
   const ProgramPtr& program_;
   AsyncHandleDefinitions& definitions_;
+  bool include_bypass_reads_ = false;
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 4>> memo_;
   std::unordered_map<const Stmt*, LoopUse> loop_uses_;
   std::unordered_set<const Stmt*> before_;
@@ -1137,7 +1139,8 @@ Pass InsertCommFence() {
       InsertCommMarkers mutator(program, definitions, entry_acquire || cache.has_event_acquire);
       body = mutator.MarkTopLevel(body, entry_acquire);
       if (cache.has_event_acquire) {
-        body = GetPayloadAcquires(program, definitions).Run(body);
+        body =
+            GetPayloadAcquires(program, definitions, /*include_bypass_reads=*/!supports_bypass_l1).Run(body);
       }
       if (body == func->body_) continue;
       auto updated = MutableCopy(func);

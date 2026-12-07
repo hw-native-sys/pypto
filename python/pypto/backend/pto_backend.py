@@ -2281,7 +2281,9 @@ def _emit_group_output(
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.
     module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
-    module_scalar_bypass_adapter = _generate_scalar_bypass_adapter(*members)
+    module_scalar_bypass_adapter = (
+        _generate_scalar_bypass_adapter(*members) if "pypto_gm_ld_dev_" in ptoas_cpp else ""
+    )
     for func in members:
         result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
             func,
