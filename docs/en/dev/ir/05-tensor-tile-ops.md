@@ -202,7 +202,8 @@ FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
 `pl.tile.dequant(src, scale, offset)` emits `pto.tdequant`. Each valid
 element is `(float(src[i,j]) - offset[i,0]) * scale[i,0]`. Scale and
-offset each have one valid column and as many valid rows as the source.
+offset use the first column of each valid row, including for wider row-major or column-major
+parameter tiles such as `[rows, 8]`. Their valid row counts match the source.
 They must share their physical shape and layout because the PTO ISA
 intrinsic uses one template type for both.
 Coefficient views, including reshapes and subviews with explicitly narrowed valid
@@ -211,9 +212,10 @@ counts before lowering. The copies read only the valid coefficient values using
 the original view's pitch.
 
 The A5 instruction reads full 64-element source vectors, including the
-last partial vector. On both backends, the frontend requires a 32-byte-aligned physical row
-wide enough to cover the valid columns rounded up to 64 elements. With a
-runtime valid width, the physical width must be a multiple of 64 elements.
+last partial vector. Both backends require a 32-byte-aligned physical row.
+Ascend910 masks the tail using the valid width. On Ascend950 the physical row
+must cover the valid columns rounded up to 64 elements. With a runtime valid
+width on Ascend950, the physical width must be a multiple of 64 elements.
 For a `[16, 96]` tensor, `pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 allocates the required tile width and reads the 96 valid columns.
 

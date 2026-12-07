@@ -118,8 +118,8 @@ def quant_mx_raw(
     FP4 output halves physical and valid columns; native FP4 additionally
     requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
 
-    Both workspaces use the source dtype and are write-only, and their physical
-    capacity is checked, not just their valid extent. Axis0 workspaces must have
+    The source and both workspaces use unboxed row-major tiles. Both workspaces
+    use the source dtype and need the physical capacity required by TQUANT. Axis0 workspaces must have
     valid shape ``[valid_rows/32, valid_cols]`` and the source's physical column
     stride. Axis1 takes either the flat valid shape
     ``[1, valid_rows*valid_cols/32]`` or the grouped ``[valid_rows, valid_cols/32]``

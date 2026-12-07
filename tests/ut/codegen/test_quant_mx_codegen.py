@@ -122,6 +122,35 @@ class TestQuantMxCodegen:
         assert "dtype=ui8, rows=1, cols=32, v_row=1, v_col=6" in mlir
 
     @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize(
+        ("dtype", "rows", "axis", "scratch_rows", "scratch_cols", "scale_cols"),
+        [
+            (pl.BF16, 16, 1, 1, 32, 128),
+            (pl.FP32, 32, 1, 1, 64, 128),
+            (pl.BF16, 64, 0, 2, 64, 64),
+        ],
+    )
+    def test_raw_workspace_geometry_assembles(
+        self, dtype, rows, axis, scratch_rows, scratch_cols, scale_cols, tmp_path
+    ):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def raw_workspace_kernel(
+                self, src: pl.Tensor[[rows, 64], dtype], out: pl.Tensor[[rows, 64], pl.INT8]
+            ):
+                values = pl.tile.load(src, [0, 0], [rows, 64])
+                amax = pl.tile.create([scratch_rows, scratch_cols], dtype)
+                scaling = pl.tile.set_validshape(
+                    pl.tile.create([scratch_rows, scale_cols], dtype), scratch_rows, scratch_cols
+                )
+                quant, _exp = pl.tile.quant_mx_raw(values, amax, scaling, group_axis=axis)
+                pl.tile.store(quant, [0, 0], out)
+
+        cpp = _assemble_a5(_generate_mlir(Program), tmp_path)
+        assert f"TQUANT<{axis}, pto::MxQuantAlg::OcpMxFp8E4M3>" in cpp
+
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("algorithm", ["ocp", "nv"])
     def test_canonical_axis1_compiles_with_padded_source(self, algorithm, tmp_path):
         @pl.program

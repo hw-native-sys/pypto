@@ -14,7 +14,7 @@ from pathlib import Path
 import pypto.language as pl
 import pytest
 from pypto import ir
-from pypto.backend import BackendType
+from pypto.backend import BackendType, get_backend_instance
 from pypto.runtime import ExecutionMode, RunConfig
 
 
@@ -48,7 +48,7 @@ def test_dequant_result_preserves_tile_shape(src_dtype, src_cols, valid_cols):
     [
         (pl.UINT8, [16, 1], pl.FP32, "signed INT8 or INT16"),
         (pl.INT8, [16, 1], pl.FP16, "rank-2 FP32 offset"),
-        (pl.INT8, [16, 2], pl.FP32, "one valid column"),
+        (pl.INT8, [16, 2], pl.FP32, "matching physical shapes"),
         (pl.INT8, [8, 1], pl.FP32, "same valid row count"),
     ],
 )
@@ -77,15 +77,33 @@ def test_dequant_rejects_mismatched_parameter_descriptors():
     ("src_dtype", "src_cols", "valid_cols"),
     [(pl.INT8, 32, 32), (pl.INT16, 96, 96), (pl.INT16, 96, None)],
 )
-def test_dequant_rejects_incomplete_source_vectors(src_dtype, src_cols, valid_cols):
+def test_dequant_source_vector_support_depends_on_target(src_dtype, src_cols, valid_cols):
     span = ir.Span.unknown()
     if valid_cols is None:
         valid_cols = ir.Var("valid_cols", ir.ScalarType(pl.INDEX), span)
     src = ir.Var("src", ir.TileType([16, src_cols], src_dtype, tile_view=ir.TileView([16, valid_cols])), span)
     params = ir.TileType([16, 1], pl.FP32)
 
-    with pytest.raises(ValueError, match="physical source columns to cover every 64-element vector"):
-        ir.op.tile.dequant(src, ir.Var("scale", params, span), ir.Var("offset", params, span))
+    call = ir.op.tile.dequant(src, ir.Var("scale", params, span), ir.Var("offset", params, span))
+    assert get_backend_instance(BackendType.Ascend910).check_op_support(call).supported
+    a5 = get_backend_instance(BackendType.Ascend950).check_op_support(call)
+    assert not a5.supported
+    assert "physical source columns to cover every 64-element vector" in a5.reason
+
+
+def test_dequant_a5_rejects_unpadded_tile(tmp_path):
+    @pl.jit.incore
+    def kernel(
+        src: pl.Tensor[[16, 32], pl.INT8],
+        scale: pl.Tensor[[16, 1], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ) -> pl.Tensor[[16, 32], pl.FP32]:
+        values = pl.tile.load(src, [0, 0], [16, 32])
+        coeff = pl.tile.load(scale, [0, 0], [16, 1])
+        return pl.tile.store(pl.tile.dequant(values, coeff, coeff), [0, 0], out)
+
+    with pytest.raises(RuntimeError, match="every 64-element vector"):
+        kernel.compile(config=RunConfig(backend_type=BackendType.Ascend950, save_kernels_dir=str(tmp_path)))
 
 
 @pytest.mark.ptoas_compile
@@ -93,6 +111,7 @@ def test_dequant_rejects_incomplete_source_vectors(src_dtype, src_cols, valid_co
     ("src_dtype", "pto_dtype", "width", "offset_rows", "coeff_cols", "valid_rows"),
     [
         (pl.INT8, "i8", 32, 16, 1, 16),
+        (pl.INT16, "i16", 16, 16, 8, 16),
         (pl.INT16, "i16", 96, 16, 1, 16),
         (pl.INT8, "i8", 64, 32, 1, 16),
         (pl.INT8, "i8", 64, 32, 1, 10),
@@ -105,7 +124,7 @@ def test_dequant_rejects_incomplete_source_vectors(src_dtype, src_cols, valid_co
 def test_dequant_assembles(
     src_dtype, pto_dtype, width, offset_rows, coeff_cols, valid_rows, backend_type, tmp_path
 ):
-    physical_width = (width + 63) // 64 * 64
+    physical_width = width if backend_type == BackendType.Ascend910 else (width + 63) // 64 * 64
     offset_cols = 16 if offset_rows == 1 else coeff_cols
 
     @pl.jit.incore
@@ -127,10 +146,8 @@ def test_dequant_assembles(
                 else:
                     offsets = pl.tile.slice(offsets, [16, 1], [0, 0], valid_shape=[valid_rows, 1])
         elif valid_rows == 16:
-            scales = pl.tile.load(scale, [0, 0], [16, coeff_cols], valid_shape=[16, 1])
-            offsets = pl.tile.load(offset, [0, 0], [offset_rows, coeff_cols], valid_shape=[16, 1])
-            scales = pl.tile.slice(scales, [16, 1], [0, 0])
-            offsets = pl.tile.slice(offsets, [16, 1], [0, 0])
+            scales = pl.tile.load(scale, [0, 0], [16, coeff_cols])
+            offsets = pl.tile.load(offset, [0, 0], [offset_rows, coeff_cols])
         else:
             scales = pl.tile.load(scale, [0, 0], [16, coeff_cols])
             offsets = pl.tile.load(offset, [0, 0], [offset_rows, coeff_cols])

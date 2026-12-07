@@ -357,6 +357,9 @@ void CheckRawWorkspaceGeometry(const TileTypePtr& max_type, const TileTypePtr& s
           << "The operator " << op_name << " requires group_axis=1 " << name << " valid_shape [1, "
           << g.groups << "] or [" << g.grouped_rows << ", " << g.grouped_cols << "], but got ["
           << valid_rows->value_ << ", " << valid_cols->value_ << "]";
+      CHECK_SPAN(valid_cols->value_ <= physical_cols->value_, span)
+          << "The operator " << op_name << " requires group_axis=1 " << name
+          << " valid columns to fit in one physical row";
       CHECK_SPAN(valid_rows->value_ == 1 || physical_cols->value_ == valid_cols->value_, span)
           << "The operator " << op_name << " requires a multi-row group_axis=1 " << name
           << " to be compact: its physical column stride (" << physical_cols->value_
@@ -467,6 +470,13 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
       << src_type->dtype_.ToString() << "), but got "
       << (scaling_type ? scaling_type->dtype_.ToString() : std::string("<non-tile>"));
 
+  for (const auto& [type, name] : {std::pair{src_type, "src"}, std::pair{max_type, "max scratch"},
+                                   std::pair{scaling_type, "scaling scratch"}}) {
+    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+    CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box, span)
+        << "The operator " << kOpName << " requires a row-major unboxed " << name << " tile";
+  }
+
   const int64_t grouped_rows = group_axis == 0 ? valid_rows->value_ / kMXGroupSize : valid_rows->value_;
   const int64_t grouped_cols = group_axis == 0 ? valid_cols->value_ : valid_cols->value_ / kMXGroupSize;
   CHECK_SPAN(grouped_rows <= std::numeric_limits<int64_t>::max() / grouped_cols, span)
@@ -497,15 +507,15 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
     check_scratch(max_type, "max");
     check_scratch(scaling_type, "scaling");
   } else {
+    CHECK_SPAN(GetStaticElementCount(max_type, "max scratch", kOpName, span) == groups, span)
+        << "The operator " << kOpName << " requires max scratch valid element count " << groups;
+    CHECK_SPAN(GetStaticElementCount(scaling_type, "scaling scratch", kOpName, span) == groups, span)
+        << "The operator " << kOpName << " requires scaling scratch valid element count " << groups;
     CheckRawWorkspaceGeometry(
         max_type, scaling_type,
         MxRawWorkspaceGeometry{src_type->dtype_, dim0_const->value_, dim1_const->value_, valid_rows->value_,
                                grouped_rows, grouped_cols, groups, group_axis},
         kOpName, span);
-    CHECK_SPAN(GetStaticElementCount(max_type, "max scratch", kOpName, span) == groups, span)
-        << "The operator " << kOpName << " requires max scratch valid element count " << groups;
-    CHECK_SPAN(GetStaticElementCount(scaling_type, "scaling scratch", kOpName, span) == groups, span)
-        << "The operator " << kOpName << " requires scaling scratch valid element count " << groups;
   }
 
   TileView dst_view;

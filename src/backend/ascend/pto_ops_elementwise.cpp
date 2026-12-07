@@ -189,8 +189,6 @@ static const std::unordered_set<std::string_view>& LayoutAwareOps() {
       "tile.row_expand_max",
       "tile.row_expand_min",
       "tile.row_expand_expdif",
-      // Dequantization broadcasts per-row coefficients using their layout.
-      "tile.dequant",
       // Padding writes the tile's physical edge.
       "tile.fillpad",
       // Fractal / window / index addressed.
@@ -527,6 +525,25 @@ static std::string MakeModalCodegenPTO(const std::string& pto_op_name, size_t ar
 // pairing here so the user gets an error instead of wrong data.
 bool SupportsAscendOrderingCompare(AscendPtoTarget target, const DataType& dtype) {
   return target == AscendPtoTarget::kA5 || dtype != DataType::INT32;
+}
+
+static OpSupportResult CheckDequantSupport(AscendPtoTarget target, const CallPtr& call) {
+  if (target != AscendPtoTarget::kA5) return {OpSupportStatus::Supported, ""};
+  const auto src = call->args_.empty() ? nullptr : As<ir::TileType>(call->args_[0]->GetType());
+  if (!src || src->shape_.size() != 2) return {OpSupportStatus::Unknown, "dequant requires a 2D source tile"};
+  const auto cols = As<ir::ConstInt>(src->shape_[1]);
+  if (!cols) return {OpSupportStatus::Unknown, "dequant requires a static physical source width"};
+  const auto valid = ir::GetValidShape(src);
+  if (valid.size() != 2) return {OpSupportStatus::Unknown, "dequant requires 2D valid extents"};
+  const auto valid_cols = As<ir::ConstInt>(valid[1]);
+  // A5 loads a full FP32 vector before masking. A2/A3 predicates its source reads.
+  constexpr int64_t kVectorLanes = 64;
+  if ((valid_cols ? valid_cols->value_ : cols->value_) > cols->value_ / kVectorLanes * kVectorLanes) {
+    return {OpSupportStatus::Unsupported,
+            "A5 tile.dequant requires physical source columns to cover every 64-element vector of the valid "
+            "columns. Pad the physical tile width and preserve its valid_shape"};
+  }
+  return {OpSupportStatus::Supported, ""};
 }
 
 static OpSupportResult CheckCompareSupport(AscendPtoTarget target, const CallPtr& call) {
@@ -1111,7 +1128,6 @@ static const SimpleOpEntry kSimpleOps[] = {
     {"tile.row_expand_max", nullptr,                2},
     {"tile.row_expand_min", nullptr,                2},
     {"tile.row_expand_expdif", "pto.trowexpandexpdif", 2},
-    {"tile.dequant",         "pto.tdequant",        3},
     // Padding operations
     {"tile.fillpad",         "pto.tfillpad",         1},
     // Data movement/layout operations
@@ -1201,6 +1217,16 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, op_name)) return;
     backend.RegisterOp(op_name).f_codegen(std::move(fn));
   };
+
+  if (ShouldRegister(exclude_ops, "tile.dequant")) {
+    backend.RegisterOp("tile.dequant")
+        .f_check_support([pto_target](const CallPtr& op) { return CheckDequantSupport(pto_target, op); })
+        .f_codegen([](const CallPtr& op, codegen::CodegenBase& codegen) {
+          const auto support = AsPto(codegen).GetBackend().CheckOpSupport(op);
+          CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
+          return MakeNaryCodegenPTO("pto.tdequant", 3, op, codegen);
+        });
+  }
 
   reg("tile.fillpad_inplace", [](const CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);

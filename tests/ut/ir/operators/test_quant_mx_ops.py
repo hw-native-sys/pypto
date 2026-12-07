@@ -339,6 +339,36 @@ class TestQuantMxTypes:
         )
         assert isinstance(call.type, ir.TupleType)
 
+    @pytest.mark.parametrize("bad_operand", ["src", "max", "scaling"])
+    @pytest.mark.parametrize("layout", ["col_major", "boxed"])
+    def test_raw_requires_nd_style_operands(self, bad_operand, layout):
+        operands = []
+        for name, shape, valid in [
+            ("src", [16, 64], [16, 64]),
+            ("max", [1, 32], [1, 32]),
+            ("scaling", [1, 128], [1, 32]),
+        ]:
+            view = ir.TileView(valid_shape=valid)
+            if name == bad_operand:
+                view = (
+                    ir.TileView(valid_shape=valid, blayout=ir.TileLayout.col_major)
+                    if layout == "col_major"
+                    else ir.TileView(valid_shape=valid, slayout=ir.TileLayout.row_major)
+                )
+            operands.append(_tile(name, shape, pl.BF16, view=view))
+        with pytest.raises(ValueError, match=f"row-major unboxed {bad_operand}"):
+            src, amax, scaling = [pl.Tile(expr=operand) for operand in operands]
+            pl.tile.quant_mx_raw(src, amax, scaling, group_axis=1)
+
+    def test_raw_rejects_flat_workspace_spanning_physical_rows(self):
+        with pytest.raises(ValueError, match="max scratch valid columns to fit in one physical row"):
+            ir.op.tile.tquant_mx_raw(
+                _tile("src", (16, 64), pl.BF16),
+                _tile("max", (2, 16), pl.BF16, valid_shape=[1, 32]),
+                _tile("scaling", (1, 128), pl.BF16, valid_shape=[1, 32]),
+                group_axis=1,
+            )
+
     def test_raw_rejects_noncompact_axis1_workspace(self):
         with pytest.raises(ValueError, match="multi-row group_axis=1 max scratch to be compact"):
             ir.op.tile.tquant_mx_raw(

@@ -240,8 +240,8 @@ source dtype, and their physical capacity is checked rather than only their
 valid extent. Axis0 workspaces must use the canonical `[valid_rows/32,
 valid_cols]` valid shape and retain the source physical column stride. Axis1
 takes either its own grouped shape `[valid_rows, valid_cols/32]` or the flat
-`[1, groups]` one, must be compact
-when it has more than one row, and sizes its `scaling` buffer from the group
+`[1, groups]` one, and must be compact when it has more than one row. The
+flat axis1 instruction sizes its `scaling` buffer from the group
 count rounded up to a whole vector length: 128 elements for FP16/BF16, 64 for
 FP32, doubled when an FP32 source takes the unrolled path — over 1024 physical
 elements, with both the physical element count and `valid_rows * physical_cols`

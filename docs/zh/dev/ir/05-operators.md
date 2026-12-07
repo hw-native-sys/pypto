@@ -372,7 +372,7 @@ lhs/rhs 广播后的 batch 形状完全一致；matmul 的 (M, N) 必须与 acc 
 
 ### 逐行整数量化
 
-`pl.quant(src, scale, offset=None)` 和 `pl.dequant(src, scale, offset)` 均接受 Tensor 或 Tile，系数为形状 `[rows, 1]` 的 FP32 列。Tensor 系数的物理行数须为编译时已知的正整数，有效行数可以动态指定。在 Ascend950 上，量化将 `src * scale` 舍入并饱和至 INT8；提供偏移时将 `src * scale + offset` 舍入并饱和至 UINT8，中点舍入到偶数。在 Ascend910 和 Ascend950 上，反量化接受有符号 INT8 或 INT16，计算 `(float(src) - offset) * scale`。Tensor 形式降为现有 Tile 算子并保留源有效区域。物理 Tile 宽度须覆盖按 64 列发起的整向量读取。
+`pl.quant(src, scale, offset=None)` 和 `pl.dequant(src, scale, offset)` 均接受 Tensor 或 Tile，Tensor 系数为形状 `[rows, 1]` 的 FP32 列。Tile 反量化还支持更宽的无分形系数 tile，并读取第 0 列。Tensor 系数的物理行数须为编译时已知的正整数，有效行数可以动态指定。在 Ascend950 上，量化将 `src * scale` 舍入并饱和至 INT8；提供偏移时将 `src * scale + offset` 舍入并饱和至 UINT8，中点舍入到偶数。在 Ascend910 和 Ascend950 上，反量化接受有符号 INT8 或 INT16，计算 `(float(src) - offset) * scale`。Tensor 形式降为现有 Tile 算子并保留源有效区域。Ascend950 上的物理 Tile 宽度须覆盖按 64 列发起的整向量读取。
 
 ### MX block-scale matmul（Ascend950）
 
