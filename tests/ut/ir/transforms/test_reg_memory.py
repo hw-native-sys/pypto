@@ -220,8 +220,12 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(self):
         seed = pl.tile.full([1, 64], pl.FP32, 1.0)
-        produced: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[0], pl.Mem.Vec] = pl.tile.add(seed, seed)
-        empty: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[1], pl.Mem.Vec] = pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)
+        produced: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[0], pl.Mem.Vec] = pl.tile.add(
+            seed, seed
+        )
+        empty: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[1], pl.Mem.Vec] = pl.tile.create(
+            [1, 64], pl.FP32, pl.Mem.Vec
+        )
         flat = pl.reshape({target}, [64])
         with pl.reg_scope():
             loaded = pl.reg.load(flat, lanes=64)
