@@ -1,21 +1,41 @@
 # 寄存器作用域用户手册
 
-本手册面向在 A5 上开发 AIV 子算子的 PyPTO 用户。正文使用 FP32 向量加法说明寄存器加载、计算和掩码写回。第 7 章列出寄存器接口与约束。
+## 1. 背景与使用场景
 
-## 1. 使用场景
+`pl.reg_scope()` 面向 A5 AIV kernel 开发，提供更细粒度的向量指令控制。Tile 操作以数据块为单位。在寄存器作用域中，可以指定向量加载与写回的宽度、lane 掩码和寄存器运算顺序。对于分组归约、尾部处理或多步逐元素运算等性能敏感场景，将中间值保留在寄存器中可以减少对 `Vec` 的读写。
 
-`pl.reg_scope()` 在 InCore 代码中划出一个寄存器计算区域。典型用途包括多步向量表达式、掩码写回、分组归约，以及通过寄存器访问 `Vec`。
+[PyPTO 编程模型](../03-programming-model.md) · [内存与数据搬运](03-memory.md)
 
-| 写法 | 适用操作 |
-| ---- | -------- |
-| 普通 Tile 操作 | 用 Tile 表达搬运、矩阵乘、向量计算和流水边界 |
-| `pl.reg_scope()` | 从 Vec Tile 载入向量，在寄存器中执行多步计算，再将选定的 lane 写回 |
+## 2. Quickstart
 
-[PyPTO 编程模型](../03-programming-model.md) · [内存与数据搬运](03-memory.md) · [编译指南](../execution/00-compile.md)
+在 A5 AIV kernel 中准备两个各有 64 个元素的一维 FP32 Vec Tile，`src_tile` 和 `dst_tile`。读取前先初始化 `src_tile`。
 
-## 2. 第一个 RegScope 片段
+```python
+with pl.reg_scope():
+    x = pl.reg.load(src_tile, lanes=64)
+    y = pl.reg.add(x, x)
+    dst_tile = pl.reg.store(dst_tile, value=y)
+```
 
-在 A5 AIV kernel 中准备三个已初始化的一维 FP32 Vec Tile，`lhs_tile`、`rhs_tile` 和 `out_tile` 各有 64 个元素。INDEX Scalar `n` 指定更新的元素数，取值范围为 `[0, 64]`。
+`pl.reg.load` 加载得到向量寄存器 `x`，加法在寄存器中产生 `y`。`store` 写回全部 64 个元素，并返回目标 Tile 的别名。
+
+## 3. 编程模式
+
+1. **从 Tile 到寄存器**。在作用域外准备源 Vec Tile 和目标 Vec Tile，在作用域内通过 `pl.reg.load(tile, offset=0, lanes=...)` 读取源 Tile。连续访问 FP32 Tile 时，`offset` 以元素为单位，加载范围内的元素均须已初始化。
+2. **在寄存器中计算**。将加载得到的值传给一组 `pl.reg` 操作。通过掩码指定参与运算的 lane，中间结果保留在寄存器中。
+3. **从寄存器写回 Tile**。用 `pl.reg.store` 将计算结果写回 Vec Tile。掩码写回保留未选中的元素。返回值是目标 Tile 的别名，沿用原有的 `valid_shape`。作用域外可用这个 Tile 继续计算，也可以通过 `pl.store` 写回 GM。
+
+### 常用编程模式
+
+| 任务 | 写法和约束 |
+| ---- | ---------- |
+| 固定向量宽度的尾部 | 用 `active_mask` 表示前缀，或用 `index_gen` 加 `compare` 构造每个分块的掩码。 |
+| 类型转换 | 用 `convert` 做数值转换，按 dtype 对指定舍入和饱和属性。用 `interpret_cast` 保留位模式，总位宽决定新 lane 数。 |
+| 分组计算 | 用 `reduce_max` 等得到每组一个 lane，再用 `group_broadcast` 展回向量。组数合法值为 1、2、4、8。 |
+| 索引访存 | `gather_lanes` 在寄存器中重排。`Vec` 上的间接读写用 `gather`、`scatter`，活动索引由调用方保证有效，scatter 的活动索引必须互异。 |
+| 固定分块或循环 | 小规模静态分块可用 `pl.unroll`。要求硬件循环时使用 `pl.hardware_loop(stop, init_values=...)`。 |
+
+下面的片段更新输出 Tile 的前 `n` 个元素。三个 Tile 都是已初始化的 64 元素 FP32 Vec Tile，INDEX Scalar `n` 的取值范围为 `[0, 64]`。
 
 ```python
 with pl.reg_scope():
@@ -26,32 +46,40 @@ with pl.reg_scope():
     out_tile = pl.reg.store(out_tile, value=summed, mask=active)
 ```
 
-两次加载各读取完整的 64 个元素。掩码将写回限制在前 `n` 个元素，`out_tile` 的其余元素保留原值。后续 Tile 操作可以使用返回的 Tile 别名。
+## 4. 主要接口与类型
 
-## 3. 类型、访存与作用域
+### `pl.reg_scope(*, auto_sync=True)`
 
-- `pl.Reg[lanes, dtype]` 表示 VecReg。掩码用 `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]`。通常由 OP 推导类型。逻辑 lane 数是静态正整数，实际寄存器布局由后端决定。
-- 区域隐式捕获外部 Vec Tile 和读取的外部 Scalar。先在区域外准备 Tile，区域内用 `pl.reg.load` 和 `pl.reg.store` 访问这些 Tile。
-- 寄存器值和区域内定义的 Scalar 的使用范围限于该区域。要把计算结果传给区域外的 Tile 操作，应在区域内写回外部 Tile，并使用 `reg.store`、`reg.scatter` 或流式写回返回的 Tile 别名。别名共享目标存储，写入范围也不会扩展目标的 `valid_shape`。
-- 进入 `reg_scope` 时必须处于设备执行上下文。显式 `pl.at(level=pl.Level.CORE_GROUP)` 可提供该上下文。Mixed kernel 中的寄存器作用域必须在 AIV 上执行。寄存器作用域不能嵌套，也不能直接用作编排作用域。
+在设备执行上下文中使用，例如 InCore AIV 函数或混合核的 AIV 部分。可用 `pl.at(level=pl.Level.CORE_GROUP)` 建立设备执行上下文。作用域内可以使用外部 Vec Tile 和只读 Scalar。寄存器和作用域内定义的 Scalar 仅在该作用域内有效。寄存器作用域不能嵌套，也不能直接用于编排。
 
-例如，区域内定义的 `value = pl.reg.load(src, lanes=64)` 若被外层函数返回，会违反寄存器生命周期。把 `pl.reg.store(dst, value=value)` 的结果赋给 Tile 变量，区域外即可继续执行 `pl.store` 或其他 Tile 操作。
+### `pl.hardware_loop(stop, *, init_values=None)`
 
-## 4. 常用编程模式
+在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。使用 `init_values` 和 `pl.yield_` 跨迭代传递 VecReg 或 MaskReg。UReg 连续写出使用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
 
-| 任务 | 写法和约束 |
-| ---- | ---------- |
-| 固定向量宽度的尾部 | 用 `active_mask` 表示前缀，或用 `index_gen` 加 `compare` 构造每个分块的掩码。掩码写回保留目标中未写入的元素。 |
-| 类型转换 | 用 `convert` 做数值转换，按 dtype 对指定舍入和饱和属性。用 `interpret_cast` 保留位模式，总位宽决定新 lane 数。 |
-| 分组计算 | 用 `reduce_max` 等得到每组一个 lane，再用 `group_broadcast` 展回向量。组数合法值为 1、2、4、8。 |
-| 索引访存 | `gather_lanes` 在寄存器中重排。`Vec` 上的间接读写用 `gather`、`scatter`，活动索引由调用方保证有效，scatter 的活动索引必须互异。 |
-| 固定分块或循环 | 小规模静态分块可用 `pl.unroll`。要求硬件循环时使用 `pl.hardware_loop(stop, init_values=...)`。 |
+[控制流](02-control-flow.md) · [硬件循环约束](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
-`pl.hardware_loop` 只能写在 RegScope 内。循环固定从 0 开始、步长为 1，最多嵌套四层。静态非空计数不得超过 65,535，动态计数和访存范围由调用方保证。硬件循环可携带 VecReg、MaskReg，通过 `init_values` 和 `pl.yield_` 传递。UReg 连续写出使用第 7.5 节的顺序 `pl.range` 模式。RegScope 不支持运行时分支和 `while`。需要逐 lane 选择时可以使用掩码和 `select`。
+### 寄存器类型
 
-[控制流](02-control-flow.md) · [硬件循环后端范围](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
+| 类型 | 用法 |
+| ---- | ---- |
+| VecReg | `pl.Reg[lanes, dtype]` 表示向量寄存器。`lanes` 是静态正整数，`dtype` 是元素类型。 |
+| MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示逐 lane 谓词。掩码的 lane 数须与操作输入匹配。 |
+| UReg | `pl.reg.squeeze_store_init` 返回连续写出的不透明状态。通过 `squeeze_store_step` 更新状态，最后用 `squeeze_store_flush` 消费最终状态。 |
 
-## 5. 同步与 Tile 交接
+操作通常会推导结果类型。后端根据逻辑寄存器类型选择物理布局。
+
+## 5. 编译选项
+
+| 配置 | 使用方式 |
+| ---- | -------- |
+| 设备目标 | RegScope 的目标为 A5 AIV。JIT 显式编译用 `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`。 |
+| 自动 `Vec` 屏障 | `pl.reg_scope(auto_sync=True)` 是默认值。该开关按作用域设置。 |
+| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill，即物理寄存器数量不足时将部分寄存器值存入内存。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该开关按编译配置生效。 |
+| 保存产物 | JIT 的 `RunConfig(save_kernels_dir=...)` 保存编译产物。 |
+
+[编译选项与产物](../execution/00-compile.md)
+
+## 6. 同步接口
 
 | 位置 | 同步来源 |
 | ---- | -------- |
@@ -59,7 +87,7 @@ with pl.reg_scope():
 | 单个 RegScope 内的 `Vec` 访问 | 默认 `auto_sync=True`，自动为冲突访问插入屏障。 |
 | 手动同步 | `pl.reg_scope(auto_sync=False)` 关闭作用域内的自动 `Vec` 屏障。用 `pl.reg.mem_bar` 为同一作用域内的冲突访问排序。 |
 
-以下片段假定 `tile` 是外部已初始化的连续 FP32 Vec Tile。首次 load 与后续 store 是 WAR，store 与下一次 load 是 RAW，连续两次 store 对同一区域形成 WAW。
+`pl.reg.mem_bar(kind)` 用作 RegScope 内的语句，`kind` 是区分大小写的编译期字符串。以下片段假定 `tile` 是外部已初始化的连续 FP32 Vec Tile。首次 load 与后续 store 是 WAR，store 与下一次 load 是 RAW，连续两次 store 对同一区域形成 WAW。
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -74,22 +102,18 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
-`mem_bar` 仅提供本 RegScope 内的 `Vec` 访问排序。DMA、GM、跨作用域和跨核的同步由相应的调用方或流水机制承担。手动模式也要处理跨迭代冲突。`VV_ALL` 对应向量读写组合，涉及标量 `Vec` 访问时参见第 7.2 节的其他屏障类型。
+`mem_bar` 仅提供本 RegScope 内的 `Vec` 访问排序。DMA、GM、跨作用域和跨核的同步由相应的调用方或流水机制承担。手动模式也要处理跨迭代冲突。`VV_ALL` 对应向量读写组合，涉及标量 `Vec` 访问时，按读写方向选择对应的屏障。
+
+| 屏障类别 | `kind` |
+| -------- | ------ |
+| 向量 → 向量 | `VV_ALL`、`VST_VLD`、`VLD_VST`、`VST_VST` |
+| 向量 → 标量 | `VS_ALL`、`VST_LD`、`VLD_ST`、`VST_ST` |
+| 标量 → 向量 | `SV_ALL`、`ST_VLD`、`LD_VST`、`ST_VST` |
+| 标量 → 标量 | `SS_ALL`、`ST_LD`、`LD_ST`、`ST_ST` |
 
 [同步细节](../../dev/codegen/03-vpto-vf-integration.md)
 
-## 6. 编译选项速查
-
-| 配置 | 使用方式 |
-| ---- | -------- |
-| 设备目标 | RegScope 的目标为 A5 AIV。JIT 显式编译用 `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`。 |
-| 自动 `Vec` 屏障 | `pl.reg_scope(auto_sync=True)` 是默认值。该开关按作用域设置。 |
-| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该开关按编译配置生效。 |
-| 保存产物 | JIT 的 `RunConfig(save_kernels_dir=...)` 保存编译产物。 |
-
-[编译选项与产物](../execution/00-compile.md)
-
-## 7. 寄存器 API 参考
+## 7. API 参考列表
 
 表中的短签名均使用 `pl.reg.` 前缀。各表列出参数、返回值和类型约束。
 
@@ -181,13 +205,6 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 | `mem_bar(kind)` | 对同一 RegScope 内的 `Vec` 操作排序。属性 `kind` 为大小写敏感的编译期字符串。 | 仅语句。 |
 
 索引和 `base_offset` 均按元素相对 Tile view 起点计算。动态地址由调用方保证在范围内，gather 的活动目标还需已初始化。
-
-| 屏障类别 | `kind` |
-| -------- | ------ |
-| 向量 → 向量 | `VV_ALL`、`VST_VLD`、`VLD_VST`、`VST_VST` |
-| 向量 → 标量 | `VS_ALL`、`VST_LD`、`VLD_ST`、`VST_ST` |
-| 标量 → 向量 | `SV_ALL`、`ST_VLD`、`LD_VST`、`ST_VST` |
-| 标量 → 标量 | `SS_ALL`、`ST_LD`、`LD_ST`、`ST_ST` |
 
 ### 7.3 向量、掩码与逐元素运算
 

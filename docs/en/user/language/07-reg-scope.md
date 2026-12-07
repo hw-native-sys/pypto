@@ -1,28 +1,57 @@
 # RegScope User Manual
 
-Use this manual to write A5 AIV kernels with `pl.reg_scope()`. The vector
-addition example covers register loads, arithmetic, and masked writeback.
-Chapter 7 lists the register APIs and their constraints.
+## 1. Background and use cases
 
-## 1. When to use RegScope
+`pl.reg_scope()` gives A5 AIV kernel authors finer control over vector instructions.
+Tile operations work on blocks of data. Inside a RegScope, you specify the
+register load and store widths, lane masks, and sequence of vector operations.
+For performance-sensitive work such as grouped reductions, tail handling, or
+multi-step element-wise computations, keeping intermediate values in registers
+can reduce accesses to `Vec`.
 
-RegScope defines a register computation within InCore code. Use it for
-multi-step vector expressions, masked writeback, grouped reductions, and
-register-level access to `Vec`.
+[Programming model](../03-programming-model.md) · [Memory and data movement](03-memory.md)
 
-| Construct | Use |
-| --------- | --- |
-| Tile operations | Express data movement, matmul, and vector computation on Tiles. |
-| `pl.reg_scope()` | Load vectors from Vec Tiles, compute in registers, and write selected lanes back. |
+## 2. Quickstart
 
-[Programming model](../03-programming-model.md) · [Memory and data movement](03-memory.md) · [Compilation](../execution/00-compile.md)
+In an A5 AIV kernel, prepare two one-dimensional FP32 Vec Tiles, `src_tile`
+and `dst_tile`, each with 64 elements. Initialize `src_tile` before loading it.
 
-## 2. Write your first RegScope
+```python
+with pl.reg_scope():
+    x = pl.reg.load(src_tile, lanes=64)
+    y = pl.reg.add(x, x)
+    dst_tile = pl.reg.store(dst_tile, value=y)
+```
 
-Inside an A5 AIV kernel, prepare initialized FP32 Vec Tiles
-`lhs_tile`, `rhs_tile`, and `out_tile`. Each Tile is one-dimensional with
-64 elements. The INDEX Scalar `n` gives the number of elements to update
-and must be in `[0, 64]`.
+`pl.reg.load` produces the vector register `x`. The addition produces `y`
+in registers. The store writes all 64 elements and returns the destination Tile alias.
+
+## 3. Programming model
+
+1. **Tile to register.** Prepare the source and destination Vec Tiles outside
+   the scope. Inside, `pl.reg.load(tile, offset=0, lanes=...)` reads from the
+   source Tile. For contiguous FP32 accesses, `offset` counts elements and
+   the full load range must be initialized.
+2. **Compute in registers.** Chain `pl.reg` operations on the loaded values.
+   Use masks to control active lanes and keep intermediate results in registers.
+3. **Register to Tile.** Call `pl.reg.store` to write the result to a Vec Tile.
+   A masked store preserves unwritten elements. The result aliases the
+   destination and retains its `valid_shape`. Use that Tile outside the scope
+   in later Tile computations or write it to GM with `pl.store`.
+
+### Common patterns
+
+| Task | Pattern |
+| ---- | ------- |
+| Handle a tail | Use `active_mask` for a prefix or `index_gen` and `compare` for a per-chunk mask. |
+| Convert types | Use `convert` with the rounding and saturation settings for the dtype pair. Use `interpret_cast` to preserve the bits and adjust the lane count to the element width. |
+| Compute in groups | Use `reduce_max` or another grouped reduction to produce one lane per group. Expand the result with `group_broadcast`. Group counts are 1, 2, 4, and 8. |
+| Access by index | Use `gather_lanes` to reorder a register or `gather` and `scatter` to access `Vec`. Keep active indices in range and active scatter indices distinct. |
+| Repeat an operation | Use `pl.unroll` for small static repetitions or `pl.hardware_loop(stop, init_values=...)` to require hardware loop lowering. |
+
+For example, the following scope updates the first `n` elements of a 64-element
+output Tile. The three Tiles are initialized FP32 Vec Tiles, and the INDEX
+Scalar `n` is in `[0, 64]`.
 
 ```python
 with pl.reg_scope():
@@ -33,45 +62,52 @@ with pl.reg_scope():
     out_tile = pl.reg.store(out_tile, value=summed, mask=active)
 ```
 
-The loads read all 64 input elements. The mask limits the store to the
-first `n` elements, preserving the other elements of `out_tile`.
-Use the returned Tile alias in later Tile operations.
+## 4. Main interfaces and types
 
-## 3. Types, memory, and scope
+### `pl.reg_scope(*, auto_sync=True)`
 
-- `pl.Reg[lanes, dtype]` describes a VecReg. Use `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]`
-  for a mask. Operations usually infer the type. The lane count is a positive
-  static integer, and the backend chooses the physical register layout.
-- The region implicitly captures external Vec Tiles and read-only Scalars.
-  Prepare the Tiles outside and use `pl.reg.load` and `pl.reg.store` inside.
-- Registers and locally defined Scalars stay in the region. Write results to
-  an external Tile with `reg.store`, `reg.scatter`, or a dense store. The
-  returned Tile aliases the destination and retains its `valid_shape`.
-- Enter `reg_scope` from a device context. Use
-  `pl.at(level=pl.Level.CORE_GROUP)` to establish a device context.
-  In a mixed kernel the region runs on AIV. RegScope cannot nest or run
-  directly in orchestration.
+Use it in a device context, such as an InCore AIV function or the AIV part of a
+mixed kernel. `pl.at(level=pl.Level.CORE_GROUP)` can establish a device context.
+Vec Tiles and read-only Scalars defined outside the region are available inside.
+Registers and locally defined Scalars stay inside their defining region.
+RegScopes cannot nest or run directly in orchestration.
 
-## 4. Common patterns
+### `pl.hardware_loop(stop, *, init_values=None)`
 
-| Task | Pattern |
-| ---- | ------- |
-| Handle a tail | Use `active_mask` for a prefix or `index_gen` and `compare` for a per-chunk mask. Masked stores preserve unwritten elements. |
-| Convert types | Use `convert` with the rounding and saturation settings for the dtype pair. Use `interpret_cast` to preserve the bits and adjust the lane count to the element width. |
-| Compute in groups | Use `reduce_max` or another grouped reduction to produce one lane per group. Expand the result with `group_broadcast`. Group counts are 1, 2, 4, and 8. |
-| Access by index | Use `gather_lanes` to reorder a register or `gather` and `scatter` to access `Vec`. Keep active indices in range and active scatter indices distinct. |
-| Repeat an operation | Use `pl.unroll` for small static repetitions or `pl.hardware_loop(stop, init_values=...)` to require hardware loop lowering. |
+Use this interface inside a RegScope to require a sequential hardware loop.
+It iterates over `[0, stop)` with step one and supports up to four nested
+levels. Integer stops can be static or dynamic. A nonempty static loop can
+iterate up to 65,535 times. The caller keeps dynamic counts and memory accesses
+in range. Use `init_values` and `pl.yield_` to carry VecRegs or MaskRegs between
+iterations. For UReg dense stores, use the sequential `pl.range` pattern in
+section 7.5. Use masks and `pl.reg.select` for per-lane choices. RegScope rejects
+runtime branches and `while`.
 
-`pl.hardware_loop` goes inside RegScope. It starts at zero, takes unit steps,
-and supports up to four nested levels. A nonempty static count is at most
-65,535. The caller is responsible for dynamic counts and memory bounds. Carry
-VecRegs and MaskRegs through `init_values` and `pl.yield_`. For UReg dense
-stores, use the sequential `pl.range` pattern in section 7.5. Use masks and
-`select` for per-lane choices. RegScope rejects runtime branches and `while`.
+[Control flow](02-control-flow.md) · [Hardware loop constraints](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
-[Control flow](02-control-flow.md) · [Hardware loops](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
+### Register types
 
-## 5. Synchronization and Tile handoff
+| Type | Usage |
+| ---- | ----- |
+| VecReg | `pl.Reg[lanes, dtype]` describes a vector register. `lanes` is a positive static integer and `dtype` is the element type. |
+| MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes one predicate per lane. Match the mask lane count to the operation's input. |
+| UReg | `pl.reg.squeeze_store_init` returns opaque state for a dense-store stream. Pass it through `squeeze_store_step` and consume the final state with `squeeze_store_flush`. |
+
+Operations usually infer their result types. The backend selects the physical
+layout for each logical register.
+
+## 5. Compilation options
+
+| Setting | Usage |
+| ------- | ----- |
+| Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
+| Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
+| Register spill | `allow_reg_spill=True` is the default. Spill uses memory for register values when physical registers are insufficient. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to treat A5 RegScope spill as a compilation error. |
+| Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
+
+[Compilation options and artifacts](../execution/00-compile.md)
+
+## 6. Synchronization interfaces
 
 | Boundary | Synchronization |
 | -------- | --------------- |
@@ -79,9 +115,11 @@ stores, use the sequential `pl.range` pattern in section 7.5. Use masks and
 | `Vec` accesses within one RegScope | `auto_sync=True` inserts barriers for conflicting accesses. |
 | Explicit synchronization | `pl.reg_scope(auto_sync=False)` disables automatic `Vec` barriers within the region. Use `pl.reg.mem_bar` to order conflicting accesses. |
 
-The snippet assumes `tile` is an initialized, contiguous FP32 Vec Tile. A
-load followed by a store forms a WAR dependency. A store followed by a load
-forms a RAW dependency. The final two stores form a WAW dependency.
+`pl.reg.mem_bar(kind)` is a statement in a RegScope. `kind` is a
+case-sensitive compile-time string. In the example, `tile` is an initialized,
+contiguous FP32 Vec Tile. A load followed by a store forms a WAR dependency.
+A store followed by a load forms a RAW dependency. The final two stores form a
+WAW dependency.
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -99,22 +137,18 @@ with pl.reg_scope(auto_sync=False):
 `mem_bar` orders `Vec` accesses within one RegScope. The caller or the relevant
 pipeline mechanism handles DMA, GM, cross-scope, and cross-core synchronization.
 Manual scopes also need barriers for loop-carried conflicts. `VV_ALL` covers
-vector memory accesses. Section 7.2 lists the other barrier types.
+vector memory accesses.
+
+| Barrier family | `kind` |
+| -------------- | ------ |
+| Vector → vector | `VV_ALL`, `VST_VLD`, `VLD_VST`, `VST_VST` |
+| Vector → scalar | `VS_ALL`, `VST_LD`, `VLD_ST`, `VST_ST` |
+| Scalar → vector | `SV_ALL`, `ST_VLD`, `LD_VST`, `ST_VST` |
+| Scalar → scalar | `SS_ALL`, `ST_LD`, `LD_ST`, `ST_ST` |
 
 [Synchronization details](../../dev/codegen/03-vpto-vf-integration.md#two-synchronization-boundaries)
 
-## 6. Compilation options
-
-| Setting | Usage |
-| ------- | ----- |
-| Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
-| Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
-| Register spill | `allow_reg_spill=True` is the default. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to treat A5 RegScope spill as a compilation error. |
-| Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
-
-[Compilation options and artifacts](../execution/00-compile.md)
-
-## 7. Register API reference
+## 7. API reference
 
 The signatures use the `pl.reg.` prefix. The tables give parameters, results,
 and supported types.
@@ -216,13 +250,6 @@ aliases the destination and has exactly the destination Tile type.
 
 The indices and `base_offset` count elements relative to the Tile view origin.
 The caller maintains bounds and initialization for the active addresses.
-
-| Barrier family | `kind` |
-| -------------- | ------ |
-| Vector → vector | `VV_ALL`, `VST_VLD`, `VLD_VST`, `VST_VST` |
-| Vector → scalar | `VS_ALL`, `VST_LD`, `VLD_ST`, `VST_ST` |
-| Scalar → vector | `SV_ALL`, `ST_VLD`, `LD_VST`, `ST_VST` |
-| Scalar → scalar | `SS_ALL`, `ST_LD`, `LD_ST`, `ST_ST` |
 
 ### 7.3 Vectors, masks, and element-wise operations
 
