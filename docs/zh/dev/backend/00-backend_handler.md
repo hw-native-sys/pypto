@@ -55,6 +55,12 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
   `AscendMxSpec`（缩放因子寻址）和 `AscendFlatGatherSpec`（使用扁平索引对整个二维 tile 做 gather）。
   缺少 gather 扩展时，降级过程逐行处理。
 
+`pypto.pypto_core.backend.get_ascend_urma_spec(target)` 返回已注册的
+`AscendUrmaSpec`；目标没有 URMA 扩展时返回 `None`。省略目标时使用已配置的后端。
+只读属性 `scatter_scratch_bytes` 以字节为单位，为每个物理 AIV 发送者保留一条
+描述符缓存行 (descriptor cache line)。临时空间注入、PTO 代码生成和 Python
+scatter 包装器共用此契约。
+
 架构无关的 `HardwareLoopCapability` 位于 `backend/common/`。注册后，
 `PassContext::GetHardwareLoopProfile()` 返回该扩展的配置。两个内置目标目前均使用默认的不支持配置。
 

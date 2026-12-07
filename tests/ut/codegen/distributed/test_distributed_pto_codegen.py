@@ -2541,6 +2541,43 @@ def test_urma_scatter_get_single_segment_byte_limit(elements):
             _generate_mlir_a5(P)
 
 
+@pytest.mark.ptoas_compile
+def test_urma_scatter_compile_uses_backend_descriptor_scratch(tmp_path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+
+    @pl.program
+    class P:
+        @pl.function(type=pl.FunctionType.InCore)
+        def fetch(
+            self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[32], pl.FP32]]
+        ) -> pl.Tensor[[32], pl.FP32]:
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            result, event = pld.tile.get_async(dst, 1, src, session)
+            pld.system.defer_wait_event(event)
+            return result
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, src: pld.DistributedTensor[[32], pl.FP32]):
+            with pl.manual_scope():
+                result, _tid = pl.submit(self.fetch, src)
+
+    # skip_ptoas would bypass the wrapper and miss stale backend queries. Run
+    # the public default pipeline through real PTOAS, without requiring CANN.
+    backend.reset_for_testing()
+    compiled = ir.compile(P, output_dir=str(tmp_path), backend_type=BackendType.Ascend950)
+    # The wrapper must use exactly the descriptor capacity materialized by the
+    # C++ lowering pass, so no sender can index beyond the allocated tensor.
+    orch = (compiled.output_dir / "orchestration/main.cpp").read_text()
+    scratch = re.search(r"uint32_t (urma_scatter_scratch_\w+)_ci_shapes\[1\] = \{(\d+)\};", orch)
+    assert scratch is not None
+    name, scratch_bytes = scratch.groups()
+    assert f"TensorCreateInfo {name}_ci({name}_ci_shapes, 1, DataType::UINT8" in orch
+    source = (compiled.output_dir / "kernels/aiv/fetch.cpp").read_text()
+    assert "pypto_urma_scatter_get_f32" in source
+    assert f"constexpr auto slots = {scratch_bytes} / sizeof(PyptoScatterDescriptors);" in source
+
+
 @pytest.mark.parametrize("dtype", [pl.FP32, pl.HF8], ids=["fp32", "hf8"])
 def test_urma_scatter_get_compiles_with_a5_runtime(tmp_path, dtype):
     if not (os.getenv("ASCEND_HOME_PATH") and os.getenv("PTO_ISA_ROOT") and find_ptoas_binary()):

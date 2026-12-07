@@ -66,6 +66,12 @@ A null result means the target does not support that feature.
   `AscendUrmaSpec` for descriptor scratch, `AscendMxSpec` for scale addressing, and `AscendFlatGatherSpec` for full-tile
   2D flat-index gather. Without the gather extension, lowering processes one row at a time.
 
+`pypto.pypto_core.backend.get_ascend_urma_spec(target)` exposes the registered
+`AscendUrmaSpec`, or `None` when the target has no URMA extension. Omitting the
+target uses the configured backend. Its read-only `scatter_scratch_bytes`
+counts bytes for one descriptor cache line per physical AIV sender. Scratch
+injection, PTO codegen, and the Python scatter wrapper share this contract.
+
 The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.
 `PassContext::GetHardwareLoopProfile()` returns its profile when registered.
 Both built-in targets currently use the default unsupported profile.
