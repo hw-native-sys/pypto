@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -503,10 +504,13 @@ class CoLiveSlotCollector : public ir::IRVisitor {
 };
 
 // Power-of-two periods preserve distinct residues across integer wraparound.
-bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b) {
+bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b,
+                           const std::unordered_map<const ir::Var*, ExprPtr>& index_defs) {
   if (a->base_ != b->base_ || a->size_ != b->size_ || a->slot_count_ != b->slot_count_) return false;
-  const auto lhs = As<ir::FloorMod>(a->slot_index_.value_or(nullptr));
-  const auto rhs = As<ir::FloorMod>(b->slot_index_.value_or(nullptr));
+  const auto base = FixedMultiBufferBase(a);
+  if (!base || base != FixedMultiBufferBase(b)) return false;
+  const auto lhs = As<ir::FloorMod>(transform_utils::Substitute(*a->slot_index_, index_defs));
+  const auto rhs = As<ir::FloorMod>(transform_utils::Substitute(*b->slot_index_, index_defs));
   if (!lhs || !rhs) return false;
   const auto period = As<ir::ConstInt>(lhs->right_);
   if (!period || period->value_ <= 1 || (period->value_ & (period->value_ - 1)) != 0 ||
@@ -514,8 +518,6 @@ bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b) {
       !ir::AreExprsEqual(lhs->right_, rhs->right_)) {
     return false;
   }
-  const auto base = FixedMultiBufferBase(a);
-  if (!base || base != FixedMultiBufferBase(b)) return false;
   auto difference = std::make_shared<ir::Sub>(lhs->left_, rhs->left_, DataType::INDEX, a->span_);
   const auto delta = As<ir::ConstInt>(ir::arith::Analyzer().Simplify(difference));
   return delta && delta->value_ % period->value_ != 0;
@@ -1284,10 +1286,15 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       // loop-carried SSA handles. Keep their incoming value graph separately.
       std::map<const ir::Var*, std::vector<ir::VarPtr>> incoming_values;
       std::map<const ir::Var*, size_t> definitions;
+      std::unordered_map<const ir::Var*, ExprPtr> index_defs;
       size_t next_definition = 1;
 
      protected:
       void VisitStmt_(const ir::AssignStmtPtr& stmt) override {
+        if (auto type = As<ScalarType>(stmt->var_->GetType());
+            type && type->dtype_ == DataType::INDEX && !transform_utils::ExprContainsCallLike(stmt->value_)) {
+          index_defs.emplace(stmt->var_.get(), stmt->value_);
+        }
         auto call = As<ir::Call>(stmt->value_);
         auto tile = As<ir::TileType>(stmt->var_->GetType());
         if (tile && (tile->GetMemorySpace() == ir::MemorySpace::LeftScale ||
@@ -1544,7 +1551,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
                                 ? static_cast<uint64_t>(b_off->value_ - a_off->value_) < a_ref->size_
                                 : static_cast<uint64_t>(a_off->value_ - b_off->value_) < b_ref->size_;
               } else if (a_ref->base_ == b_ref->base_) {
-                overlaps |= !DisjointRotatingSlots(a_ref, b_ref);
+                overlaps |= !DisjointRotatingSlots(a_ref, b_ref, collector.index_defs);
               }
             }
           }
