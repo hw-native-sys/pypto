@@ -673,8 +673,9 @@ class DeclaredAllocCollector : public IRVisitor {
       DefaultMemoryAllocatorPolicy policy;
       auto alignment = policy.AlignAddress(1, space);
       if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
-          (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get())))
+          (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
         alignment = 1024;
+      }
       alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
     }
     alloc.slot_size =

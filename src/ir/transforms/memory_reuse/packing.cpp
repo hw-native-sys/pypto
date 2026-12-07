@@ -790,8 +790,9 @@ ReuseMap IdentifyReuseOpportunities(
         SpaceFootprint fp(space, *alloc_policy, reserved_start);
         for (const auto& buf : bufs) {
           uint64_t alignment = 1;
-          for (const auto& member : buf.members)
+          for (const auto& member : buf.members) {
             alignment = std::max(alignment, mx_alignment(member.interval_index));
+          }
           (void)fp.OpenBuffer(buf.capacity, alignment);
         }
         return fp.HighWater();

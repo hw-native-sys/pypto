@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"

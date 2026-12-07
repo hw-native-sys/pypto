@@ -350,8 +350,9 @@ static TileOperand GemvInput(const ExprPtr& arg, codegen::PTOCodegen& codegen) {
 
 static TileOperand GemvResult(codegen::PTOCodegen& codegen) {
   const auto type = codegen.GetCurrentResultTileType();
-  if (!HasStaticValidShape(type))
+  if (!HasStaticValidShape(type)) {
     return {codegen.GetCurrentResultTarget(), codegen.GetCurrentResultTileBufTypeString()};
+  }
   auto name = codegen.EnsureTileView(codegen.GetCurrentResultTarget(),
                                      codegen.GetCurrentResultTileBufTypeString(), type, "gemv_acc_static");
   return {name, codegen.GetSSATileBufType(name)};
@@ -364,8 +365,9 @@ static TileOperand MxGemvBias(const ExprPtr& arg, codegen::PTOCodegen& codegen) 
   const auto result = codegen.GetCurrentResultTileType();
   const auto valid = ir::GetValidShape(result);
   if (ir::DimensionsEqual(bias->shape_[1], result->shape_[1]) &&
-      ir::DimensionsEqual(ir::GetValidShape(bias)[1], valid[1]))
+      ir::DimensionsEqual(ir::GetValidShape(bias)[1], valid[1])) {
     return GemvInput(arg, codegen);
+  }
   auto view = ir::tile_view_semantics::GetEffectiveTileView(*bias);
   view.valid_shape = valid;
   auto shape = bias->shape_;

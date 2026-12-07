@@ -52,6 +52,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
@@ -2862,8 +2863,10 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   if (auto result = GetCurrentResultTileType()) check_address(result, GetCurrentResultTarget(), 1024);
   const auto& last = op->args_.back();
   if (As<ir::BufferType>(last->GetType())) check_address(last->GetType(), GetExprAsCode(last), 1024);
-  if (auto bias = As<ir::TileType>(last->GetType()); bias && bias->GetMemorySpace() == ir::MemorySpace::Bias)
+  if (auto bias = As<ir::TileType>(last->GetType());
+      bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
     check_address(bias, GetExprAsCode(last), 64);
+  }
   // Fetch symbolic extents from the live descriptor, in logical elements even for FP4.
   // Buffer IR represents a dynamic dimension by -1; Tile IR carries an expression.
   struct Extent {

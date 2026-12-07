@@ -54,10 +54,11 @@ inline std::set<const Var*> CollectMxFp8Bases(const StmtPtr& body, bool* has_unb
         const auto tile = As<TileType>(op->args_[data]->GetType());
         if (!tile || !IsMxFp8DataType(tile->dtype_)) continue;
         const auto ref = tile->memref_.value_or(nullptr);
-        if (ref && ref->base_)
+        if (ref && ref->base_) {
           bases.insert(ref->base_.get());
-        else
+        } else {
           unbound = true;  // An operand can still be unbound before InitMemRef.
+        }
       }
       IRVisitor::VisitExpr_(op);
     }
