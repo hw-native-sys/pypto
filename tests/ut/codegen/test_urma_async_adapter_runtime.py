@@ -74,7 +74,7 @@ def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, mo
     spec = backend.get_ascend_urma_spec()
     assert spec is not None
 
-    def compile_stub(pto_code, name, *_args):
+    def compile_stub(pto_code, name, *_args, **_kwargs):
         assert "func.call @pypto_urma_scatter_get_f32(" in pto_code
         return f"__global__ AICORE void {name}() {{}}"
 
