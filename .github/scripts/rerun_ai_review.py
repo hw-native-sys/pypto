@@ -58,7 +58,7 @@ def report(message: str) -> None:
 
 
 def snapshot_matches(repo: str, run: dict, pr: dict) -> bool:
-    """Verify run identity using a trusted manifest or a legacy discussion snapshot."""
+    """Verify that a Gemini-only run reviewed this PR using its manifest or discussion snapshot."""
     # Fork pull_request_target runs can have an empty pull_requests array.
     # A branch/SHA alone cannot distinguish PRs against different base branches.
     page = 1
@@ -73,8 +73,8 @@ def snapshot_matches(repo: str, run: dict, pr: dict) -> bool:
         page += 1
     candidates = []
     for artifact in artifacts:
-        # Older runs keep their original artifact names when GitHub reruns them.
-        match = re.fullmatch(rf"(?:ai-review|codex)-(target|context)-{run['id']}-([0-9]+)", artifact["name"])
+        # Reruns execute the original workflow revision. Older artifact names identify runs that start Codex.
+        match = re.fullmatch(rf"gemini-review-(target|context)-{run['id']}-([0-9]+)", artifact["name"])
         if match and not artifact["expired"]:
             candidates.append((int(match[2]), match[1] == "target", artifact))
     if not candidates:
@@ -176,7 +176,7 @@ def target_is_current(repo: str, pr: dict) -> bool:
 
 
 def matching_run(repo: str, run: dict, pr: dict) -> bool:
-    """Only rerun workflows that review with both models."""
+    """Only rerun a Gemini-only workflow for the same PR revision."""
     if not (
         run["event"] == "pull_request_target"
         and is_review_workflow(run["path"], include_legacy=False)

@@ -342,28 +342,30 @@ The `AI Review` GitHub Actions workflow reviews only non-draft pull requests tar
 they are opened, reopened, updated, or marked ready for review. It uses the
 trusted workflow from the default branch, checks out the pull request head as
 untrusted input, and posts the result from a separate GitHub-hosted job.
-These PR events create four checks. After `prepare` authorizes the PR, `codex-review`
-and `gemini-review` run in parallel. The shared `publish` job posts each successful
-result on the reviewed commit. Both models receive the complete source, merge-base-to-head diff and discussion. When both
-models pass and the PR is eligible, `github-actions[bot]` submits one **AI Review**
-approval. Gemini feedback is labeled **Gemini Review** and Codex findings appear under **Codex Review**.
+These PR events create three checks. After `prepare` authorizes the PR, `gemini-review` sends the
+source, the diff for this review round and PR discussion to Gemini Neon. The `publish` job posts
+one review on the examined commit. A passing result on an eligible PR produces an **AI Review**
+approval from `github-actions[bot]`. Other valid results appear under **Gemini Review**.
 
-Findings from either reviewer with verified diff locations appear as inline review comments, which
+Findings with verified diff locations appear as inline review comments, which
 can be replied to and resolved independently. Findings outside the diff, without
 a location, or with an invalid location remain in the review summary. Reported
 locations outside the diff link to the reviewed head or merge-base commit when
 available. If optional location metadata requests fail, findings still appear
 in the summary without inline anchors or unavailable links.
 An identical inline comment from this workflow on the same commit is not posted
-again. Location validation does not affect the approval policy: any finding
-still prevents automatic approval.
+again. Each actionable finding prevents automatic approval, including unanchored findings.
 
 ### Discussion context and re-review
 
 Every run fetches the current PR description, conversation comments, review
 bodies, and all inline threads and replies, including resolved/outdated state.
-Both reviewers use the discussion as evidence. They must reassess disputed findings against expert explanations and current code,
-and explain any remaining disagreement. A repeated actionable finding can cite
+The first Neon review covers the full PR on normal entry points and common supported boundaries.
+A follow-up rechecks earlier findings at the current head and reviews only direct regressions in
+commits since the last covered head. With an unchanged head it only reassesses earlier findings.
+For unresolved non-inline findings, Neon cites the earlier review and gives a short status.
+Gemini uses the discussion as evidence, reassesses disputed findings against expert explanations
+and current code, and explains any remaining disagreement. A repeated actionable finding can cite
 its own existing thread instead of posting a new inline comment; it still
 prevents approval. The model judges semantic equivalence using the discussion;
 the publisher verifies the reviewer marker and accepts only a workflow-bot root comment from this PR whose file
@@ -371,6 +373,18 @@ matches the finding or was renamed to the finding's current file according to
 the PR file metadata. Matching line numbers or diff sides are not required.
 Missing or oversized discussion input fails the run rather
 than silently omitting context (the snapshot limit is 8 MiB).
+
+P2 requires a PR-induced regression with a realistic trigger, an observable consequence and
+a reason to fix it before merge. A finding outside the PR diff must trace a normal-pipeline
+crash, silent wrong result or build failure directly to the change. P1 requires a mainline
+silent wrong result, race, deadlock, definite crash or out-of-bounds access, injection, or broken
+main build or submodule resolution. Diagnostic wording, documentation or test assertion
+synchronization, xfail style and optional verifier parity are P3 and omitted.
+
+Each finding identifies its trigger scope and whether it already reproduced at the PR merge base.
+The publisher filters pre-existing issues, synthetic or unsupported Raw IR triggers, and explicit P3s
+from the summary, inline comments and approval decision. A regression in the supported contract of a
+public low-level API changed by the PR remains actionable.
 
 Approval uses the discussion snapshot collected at the start of that review.
 Later discussion changes do not invalidate an otherwise valid approval; request
@@ -418,25 +432,27 @@ workflow, event, base repository, and artifact's repository, PR number, head
 SHA, and base ref, without relying on workflow-run source metadata. A changed
 head stops routing, including standalone fallback.
 A small identity artifact is retained for 30 days; discussion content still
-expires after one day. Older runs can be verified from an unexpired discussion
-snapshot. If no verifiable run exists within GitHub's 30-day rerun window, the
+expires after one day. An unexpired discussion snapshot can also verify a run. If no verifiable run exists within GitHub's 30-day rerun window, the
 command falls back to standalone review and explicitly reports that existing
 PR Actions checks will not be replaced. Reruns use the original workflow revision.
-Review commands skip pre-rename, Codex-only runs and start a standalone AI Review
-when no matching two-model workflow run exists.
+Only `gemini-review-target-*` and `gemini-review-context-*` identify runs from the Gemini-only
+workflow. On a PR with only historical Codex or joint-review runs, the command starts a standalone
+Neon review.
 
-Each reviewer keeps its own conversation and checkpoint in two Docker volumes, keyed by the
-base repository ID and PR number. Codex resumes the saved root session with `codex exec resume`.
-Gemini passes the saved `conversation_id` to `agy --conversation`. The trusted host checks the
-returned ID before advancing the checkpoint. Every turn checks the full diff, source and latest
-discussion. If the runner loses the volumes, both reviewers can start fresh using that snapshot.
+Gemini keeps its conversation and checkpoint in two Docker volumes keyed by base repository ID
+and PR number. It passes the saved `conversation_id` to `agy --conversation`. The trusted host
+verifies the returned ID and records the covered head and PR merge base together. The driver
+supplies an incremental diff only if that head is an ancestor and the merge base still matches.
+A rewritten history, a missing or pre-Neon checkpoint, or an incomplete previous round requires a
+fresh full-PR review. The full Git history and current discussion remain available in every round.
 
-When a PR closes, `AI Review Cleanup` deletes each reviewer's
-`pypto-<provider>-sessions-<repository-id>-<pr-number>` volume and its `-index` companion,
-whether merged or unmerged, including draft or
-bot-authored PRs and when reviews are disabled. Codex uses one runner lock for review, cleanup and
-credential maintenance. Gemini review and cleanup share an exclusive lock per repository ID and PR
-number through the checkpoint update or volume removal. Different PRs can run concurrently.
+When a PR closes, `AI Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
+and its `-index` volume, including for drafts, merged PRs and when reviews are disabled.
+On installations with a legacy Codex lock, cleanup reclaims containers and private networks from
+completed Codex attempts before retiring that PR's old volumes under the original lock.
+Gemini review and cleanup hold an exclusive lock per repository ID and PR number
+through the checkpoint update or volume removal. Different PRs can run concurrently.
+
 Before creating or resuming volumes, a trusted host query checks
 the live PR state/head and its latest close event. Volume labels record that
 close event, so a reopened PR starts fresh and delayed cleanup preserves its
@@ -444,11 +460,9 @@ new session while removing older volumes. A queued review of a closed, draft,
 or superseded head skips without publishing an artifact. GitHub state can
 change after a read; queued review and cleanup jobs recheck under the lock.
 
-Ephemeral review containers and private networks carry provider-specific repository, run and attempt
-labels. Their identities are recorded before startup. Shell traps and a separate
-`always()` step remove this attempt's containers, private network and credential
-snapshots, including when the review is cancelled. Session volumes and the shared
-egress network/relay are preserved.
+The host launcher labels temporary Gemini containers and private networks with the repository,
+run and attempt IDs. An `always()` cleanup step removes this attempt's containers and private
+network, including after cancellation. The session volumes and shared relay persist.
 
 Before starting another review, trusted host code reconciles leftover resources
 under the review lock. It queries GitHub with **Actions: read** permission
@@ -464,27 +478,18 @@ Administrators enable or disable reviews with the repository Actions variable
 `AI_REVIEW_ENABLED`. Set it to `true` to enable reviews or `false` to disable them.
 If unset, the workflow reads `CODEX_REVIEW_ENABLED`. Close-event session cleanup runs in either case.
 
-Both review jobs require a dedicated self-hosted runner labelled `Linux`,
-`ARM64`, and `cpu-codex`. The runner provides the following host-managed
-resources, none of which come from the pull request:
+The Gemini job uses the existing self-hosted runner labelled `Linux`, `ARM64` and `cpu-codex`.
+The trusted driver uses GitHub CLI (`gh`) for host-side state checks and the installed launcher at
+`~/.local/share/pypto-gemini-review/run`. The model container receives no GitHub token.
 
-- GitHub CLI (`gh`) for trusted host-only state checks; its read token is never
-  passed to the model container
-- `/home/ci-runner/.codex-ci/auth.json`, readable only by the runner account
-- the digest-pinned review and proxy images in the local registry
-- the `pypto-codex-egress` Docker network
-- a healthy `pypto-codex-proxy-relay` container on relay port `17895`
-- a loopback-only mixed proxy on `127.0.0.1:7895`
-
-The trusted Gemini driver calls the installed launcher at `~/.local/share/pypto-gemini-review/run`.
 Deploy these commands on the review runner before enabling the workflow:
 
 ```text
-run review-session [--session-lock-fd FD] --model MODEL --effort medium --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
+run review-session [--session-lock-fd FD] --model MODEL --effort high --session-volume VOLUME [--print-timeout 20m] [--conversation UUID] INPUT_DIR RESULTS_DIR
 run auth-maintenance --model MODEL
 ```
 
-The review workflow selects `gemini-4-hydrogen-medium` with medium reasoning effort.
+The review workflow selects `gemini-4-neon-high` with high reasoning effort.
 Account maintenance uses the same model ID. The launcher runs the pinned
 image `localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e`
 as the existing non-root account with its Google OAuth snapshot and proxy. It mounts
@@ -557,30 +562,14 @@ dedicated Python 3.8 helper-test check. The review workflow uses the host
 interpreter and does not install Python or depend on the Python version inside
 the review container.
 
-Each Codex review checks out the exact PR head into a fresh, full Git repository in a
-unique directory, without reusing the runner's cached object store. Before
-starting the container, the host fetches the complete base, head, and trusted
-workflow history, rejects shallow or partial clones, verifies reachable objects,
-and renders the full merge-base-to-head diff, including binary contents. Missing
-objects fail the job before review starts; the container does not need Git fetch
-access. The temporary checkout is removed after the review.
+Gemini gets three result-upload attempts, each limited to two minutes. After failures it waits
+10 and then 30 seconds, replacing any partial artifact for the same run and attempt. If all
+uploads fail, the Gemini check fails and the publisher withdraws any earlier automatic approval
+on the current revision.
 
-Codex runs as UID/GID `1002:1003` in a read-only container with a read-only
-repository mount, dropped capabilities, resource limits, and an internal Docker
-network. The GitHub token with pull-request write access is available only to
-the separate publishing job. Review output is rejected if it contains an exact
-long-form value from the Codex credential and is labelled as automated,
-untrusted content when posted.
-
-Both reviewers share three result-upload attempts, each limited to two minutes. Failed
-attempts wait 10 and then 30 seconds before retrying, replacing any leftover
-artifact with the same run-specific name. Retries stop after a successful upload
-or cancellation. If all attempts fail, that reviewer’s check fails. The other reviewer’s feedback can still be published.
-
-The `AI Review Auth Maintenance` workflow runs weekly or via **Run workflow**. Independent jobs
-check the ChatGPT and Google accounts. The Gemini launcher's `auth-maintenance` command runs a
-trusted prompt in an empty environment with no PR mounts and persists any required token refresh
-under its OAuth lock. Normal review containers continue to use temporary credential snapshots.
+`AI Review Auth Maintenance` runs weekly or via **Run workflow**. The Gemini launcher's
+`auth-maintenance` command runs a trusted prompt with no PR mounts and persists any required
+Google token refresh under its OAuth lock. Review containers use temporary credential snapshots.
 
 ### Automatic approval
 
@@ -588,17 +577,17 @@ Set the repository Actions variable `AI_REVIEW_AUTO_APPROVE=true` and allow GitH
 to create and approve pull requests. Set it to `false` for feedback only. During migration,
 clear `CODEX_REVIEW_AUTO_APPROVE` so manual reruns of historical Codex-only workflows
 cannot issue approvals. The new workflow falls back to that variable only when the new
-variable is unset and always requires both models. Required CI checks still apply.
+variable is unset. Required CI checks still apply.
 PRs authored by `github-actions[bot]` receive comments instead of approvals,
 because GitHub does not allow authors to approve their own PRs.
 
-The workflow checks out the authorized snapshot's exact head SHA and requests structured
-JSON through `codex exec --output-schema` and `agy --json-schema`. The shared prompt, schema and publisher
-come from the commit supplying the workflow file (`github.workflow_sha`),
-independently of the PR's base revision. The publisher requires two validated
-`pass` verdicts with empty findings from the same run and attempt, after checking the head SHA, base branch name, and
-reviewed merge base are unchanged. Retargeting to a different branch at the
-same SHA also invalidates the review, because the reviewed target branch has changed.
+The trusted Gemini driver reviews the authorized head and requests structured JSON from
+`agy --json-schema`. The prompt, schema and publisher come from the workflow commit
+(`github.workflow_sha`). An approval requires a schema-valid, complete Neon review from the
+current attempt with no findings left after the policy filter. The publisher checks the head SHA,
+base branch name and reviewed merge base before approving. Retargeting to another branch at the same
+SHA invalidates the review.
+
 Invalid, empty, oversized, inconsistent, or incomplete output never approves.
 The publisher does not read branch protection rules, CI results, or mergeability
 to decide whether to approve. An `APPROVE` records the code-review result; it
@@ -614,12 +603,12 @@ If merge-base verification fails, the publisher keeps findings visible in a
 `COMMENT` summary without unverified inline anchors, and withholds approval.
 The publisher checks revisions again after approval and dismisses its approval
 if an update raced with publication or verification failed. A replacement review
-withdraws this workflow's earlier approval even if a model fails or an artifact is missing.
-The other model's available feedback is still published. Human approvals are preserved.
+withdraws this workflow's earlier approval even if Gemini fails or the artifact is missing.
+The workflow preserves human approvals.
 
 `AI Review Retarget` handles PR edits. When the base branch changes,
 its GitHub-hosted job runs only trusted workflow-revision code and
-revokes earlier joint and historical Codex approvals, even when reviews are disabled, the
+revokes its Gemini, joint and historical Codex approvals, even when reviews are disabled, the
 PR is a draft, or a bot retargets it. A fresh eligible review starts only after
 invalidation succeeds. Title/body-only edits do not start review or cancel an
 existing review. Invalidation has a separate concurrency group that does not
@@ -627,16 +616,16 @@ cancel running jobs when another event arrives. GitHub event delivery and job sc
 revocation is not atomic with the base edit.
 
 Changes under `.github`, `.claude`, `.codex`, or `.agents`, and changes to
-`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, or `.gitmodules` require human review. Renaming those
-files does not bypass this restriction. If the complete changed-file list
-cannot be verified, automatic approval is withheld.
+`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, or `.gitmodules` require human review. The
+publisher also requires human review for changes to the root `runtime` submodule gitlink,
+including a pointer update, removal, replacement or rename. It checks both paths on renames.
+Automatic approval requires a complete, verifiable changed-file list.
 
 Automatic approval is an AI assessment, not proof of correctness. Prompt
 injection and missed defects remain possible even with structured output.
 Enabling the Actions approval setting applies repository-wide to workflows
 with pull-request write permission. The existing credential snapshot inside
-the isolated reviewer and exact-string leak filter do not eliminate encoded
-credential leaks. Prefer a credential-isolating API proxy for public-repository
+the isolated reviewer can still be exposed in encoded output. Prefer a credential-isolating API proxy for public-repository
 review infrastructure. No model process receives the GitHub approval token.
 
 The workflow must be merged into the default branch before these changes take

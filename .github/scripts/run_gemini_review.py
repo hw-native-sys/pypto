@@ -24,6 +24,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 from cleanup_ai_review_resources import reconcile
 from gemini_review_locks import file_lock, review_lock
@@ -31,6 +32,7 @@ from manage_ai_review_session import manage_session
 from publish_ai_review import GEMINI_MARKER, MAX_BYTES, ReviewFormatError, parse_review, unique_object
 
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SHA = re.compile(r"[0-9a-f]{40}")
 POLICY = Path(__file__).resolve().parents[1]
 PRINT_TIMEOUT = "20m"
 # Reserve 21m for the host, 6m40s for uploads and backoff, 2m for Docker cleanup,
@@ -258,18 +260,26 @@ def launch(
             raise subprocess.CalledProcessError(process.returncode, command)
 
 
-def checkpoint(index: str, session_id: str | None = None) -> str:
-    """Only a trusted, offline helper can read or atomically replace this index."""
-    script = "if test -e /index/id; then cat /index/id; fi"
+class ReviewCheckpoint(NamedTuple):
+    session_id: str
+    merge_base: str = ""
+    head: str = ""
+
+
+def checkpoint(index: str, update: ReviewCheckpoint | None = None) -> ReviewCheckpoint | None:
+    """Keep Neon's native ID and last covered revision together outside the model container."""
+    # Older drivers write only /index/id and cannot establish coverage under this policy.
+    script = "if test -e /index/neon-round; then cat /index/neon-round; fi"
     mount = f"type=volume,src={index},dst=/index,volume-nocopy"
     args = []
-    if session_id is None:
+    if update is None:
         mount += ",readonly"
     else:
-        if not UUID.fullmatch(session_id):
-            raise ValueError("Invalid Gemini conversation ID")
-        script = 'umask 077; printf "%s\\n" "$1" > /index/id.tmp && mv /index/id.tmp /index/id'
-        args = ["sh", session_id]
+        script = (
+            'umask 077; printf "%s\\n" "$1" > /index/neon-round.tmp && '
+            "mv /index/neon-round.tmp /index/neon-round"
+        )
+        args = ["sh", " ".join(update).rstrip()]
     result = subprocess.run(
         [
             "docker",
@@ -297,14 +307,30 @@ def checkpoint(index: str, session_id: str | None = None) -> str:
         capture_output=True,
         text=True,
     )
-    saved = result.stdout.rstrip("\n")
-    if saved and not UUID.fullmatch(saved):
+    if update is not None:
+        return update
+    if not result.stdout:
+        return None
+    fields = result.stdout.rstrip("\n").split(" ")
+    if (
+        len(fields) not in (1, 3)
+        or not UUID.fullmatch(fields[0])
+        or not all(SHA.fullmatch(value) for value in fields[1:])
+    ):
         raise ValueError("Invalid Gemini conversation checkpoint")
-    return saved
+    return ReviewCheckpoint(*fields)
 
 
-def prepare_context(inputs: Path, discussion: Path, repo: str, number: str, base: str, head: str) -> None:
-    """Bind the discussion and the workflow's trusted review policy to the fetched revision."""
+def prepare_context(
+    inputs: Path,
+    discussion: Path,
+    repo: str,
+    number: str,
+    base: str,
+    head: str,
+    previous: ReviewCheckpoint | None,
+) -> str:
+    """Bind the discussion, diff and review mode to the authorized Git history."""
     snapshot = json.loads(discussion.read_bytes(), object_pairs_hook=unique_object)
     if (
         snapshot["repository"],
@@ -314,15 +340,45 @@ def prepare_context(inputs: Path, discussion: Path, repo: str, number: str, base
         snapshot["base_ref"],
     ) != (repo, int(number), base, head, "main"):
         raise ValueError("Gemini discussion does not match the authorized PR revision")
+    git = ["git", "-C", str(inputs / "workspace")]
+    merge_base = subprocess.check_output([*git, "merge-base", base, head], text=True).strip()
+    start = merge_base
+    mode = "Fresh review"
+    if previous and previous.merge_base == merge_base:
+        # A force-pushed head may no longer exist in this checkout. Fall back to the full PR.
+        ancestor = subprocess.run(
+            [*git, "merge-base", "--is-ancestor", previous.head, head], stderr=subprocess.DEVNULL, check=False
+        )
+        if ancestor.returncode == 0:
+            start = previous.head
+            mode = "Resumed review"
+    with (inputs / "pr.diff").open("wb") as diff:
+        subprocess.run(
+            [
+                *git,
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "--ignore-submodules=none",
+                start,
+                head,
+            ],
+            stdout=diff,
+            check=True,
+        )
     shutil.copyfile(discussion, inputs / "discussion.json")
     shutil.copyfile(POLICY / "ai-review-schema.json", inputs / "schema.json")
     policy = (POLICY / "ai-review-prompt.txt").read_text()
     (inputs / "prompt.txt").write_text(
-        f"You are the Gemini reviewer ({GEMINI_MARKER}). Base {base}, head {head}. "
-        "The complete diff is in /pr.diff and the read-only Git checkout is in /workspace.\n" + policy
+        f"You are the Gemini reviewer ({GEMINI_MARKER}). {mode}. PR merge base {merge_base}, head {head}.\n"
+        f"/pr.diff covers {start}..{head} for this round. The read-only Git checkout is in /workspace.\n"
+        + policy
     )
-    for name in ("discussion.json", "schema.json", "prompt.txt"):
+    for name in ("discussion.json", "schema.json", "prompt.txt", "pr.diff"):
         (inputs / name).chmod(0o644)
+    return merge_base
 
 
 def extract_result(path: Path, previous: str) -> tuple[str, str]:
@@ -425,13 +481,14 @@ def review(workdir: Path, model: str, effort: str, *, session_lock_fd: int | Non
     with host_phase("checkpoint read"):
         previous = checkpoint(volume + "-index")
     inputs = workdir / "input"
-    prepare_context(
+    merge_base = prepare_context(
         inputs,
         Path(os.environ["RUNNER_TEMP"]) / "ai-review-context/discussion.json",
         repo,
         number,
         base,
         head,
+        previous,
     )
     arguments = [
         "review-session",
@@ -444,12 +501,16 @@ def review(workdir: Path, model: str, effort: str, *, session_lock_fd: int | Non
         "--print-timeout",
         PRINT_TIMEOUT,
     ]
-    if previous:
-        arguments += ["--conversation", previous]
-    session_id, text = run_review_turn(workdir, arguments, previous, session_lock_fd=session_lock_fd)
-    (workdir / "response.txt").write_text(text, encoding="utf-8")
+    conversation = previous.session_id if previous else ""
+    if conversation:
+        arguments += ["--conversation", conversation]
+    session_id, text = run_review_turn(workdir, arguments, conversation, session_lock_fd=session_lock_fd)
     with host_phase("checkpoint write"):
-        checkpoint(volume + "-index", session_id)
+        covered = ReviewCheckpoint(session_id, merge_base, head)
+        if json.loads(text)["verdict"] == "incomplete":
+            covered = ReviewCheckpoint(session_id)
+        checkpoint(volume + "-index", covered)
+    (workdir / "response.txt").write_text(text, encoding="utf-8")
     return True
 
 

@@ -20,6 +20,7 @@ import yaml
 
 HEAD = "a" * 40
 BASE = "b" * 40
+COMMON_EDGE = {"trigger_scope": "common_edge", "pre_existing": False}
 
 
 @pytest.fixture
@@ -115,7 +116,12 @@ def located_review(review_file, api):
     ]
 
     def write(location, **extra):
-        finding = {"title": "[P1] Bug", "body": "This change breaks empty inputs.", "location": location}
+        finding = {
+            **COMMON_EDGE,
+            "title": "[P2] Bug",
+            "body": "This change breaks empty inputs.",
+            "location": location,
+        }
         finding.update(extra)
         review_file.write_text(
             json.dumps({"verdict": "findings", "summary": "Needs attention", "findings": [finding]})
@@ -133,9 +139,8 @@ def test_inline_findings(publisher, review_file, api, located_review, side, line
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     posted = api["posted"][0]
     assert posted["commit_id"] == HEAD and posted["event"] == "COMMENT"
-    assert posted["comments"] == [
-        {**location, "body": f"{publisher.MARKER}\n### {finding['title']}\n\n{finding['body']}"}
-    ]
+    expected = f"{publisher.GEMINI_MARKER}\n**Gemini Review**\n\n### {finding['title']}\n\n{finding['body']}"
+    assert posted["comments"] == [{**location, "body": expected}]
     assert finding["body"] not in posted["body"]
 
 
@@ -327,7 +332,7 @@ def test_mixed_findings_and_batch_limit(publisher, review_file, api, located_rev
     """A full inline batch must retain every remaining finding in the summary."""
     finding = located_review({"path": "src/example.cpp", "line": 21, "side": "RIGHT"})
     findings = [{**finding, "title": f"Bug {index}"} for index in range(101)]
-    findings.append({"title": "General issue", "body": "Unanchored issue", "location": None})
+    findings.append({**COMMON_EDGE, "title": "General issue", "body": "Unanchored issue", "location": None})
     review_file.write_text(json.dumps({"verdict": "findings", "summary": "Issues", "findings": findings}))
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     posted = api["posted"][0]
@@ -345,42 +350,20 @@ def test_inline_size_budget(publisher, review_file, api, located_review):
     assert not api["posted"]
 
 
-@pytest.mark.parametrize("gemini", ["pass", "findings", "incomplete", "contradictory", "missing"])
-def test_joint_approval_on_reviewed_commit(publisher, review_file, api, tmp_path, gemini):
-    """Only two passing reviews of this revision produce one GitHub approval."""
-    target = ("owner/repo", "12", HEAD, BASE, "main")
-    verdict = None
-    if gemini != "missing":
-        feedback = tmp_path / "response.txt"
-        finding = {"title": "[P1] Empty input", "body": "The division has a zero denominator."}
-        feedback.write_text(
-            json.dumps(
-                {
-                    "verdict": "pass" if gemini == "contradictory" else gemini,
-                    "summary": "Gemini reviewed the diff.",
-                    "findings": [finding] if gemini in {"findings", "contradictory"} else [],
-                }
-            )
-        )
-        verdict = publisher.publish_gemini(feedback, *target)
-        assert verdict == ("incomplete" if gemini == "contradictory" else gemini)
-        assert api["posted"][0]["event"] == "COMMENT"
-        if gemini == "findings":
-            assert finding["body"] in api["posted"][0]["body"]
-    publisher.publish(review_file, *target, enabled=True, gemini_verdict=verdict)
-    approvals = [review for review in api["posted"] if review["event"] == "APPROVE"]
-    assert len(approvals) == (1 if gemini == "pass" else 0)
-    assert all(review["commit_id"] == HEAD for review in api["posted"])
-    if approvals:
-        assert (
-            "## AI Review" in approvals[0]["body"] and "Codex and Gemini both passed" in approvals[0]["body"]
-        )
+def test_single_validated_gemini_pass_approves_the_reviewed_commit(publisher, review_file, api):
+    """The current Gemini artifact alone produces exactly one review on the authorized head."""
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", enabled=True)
+    (review,) = api["posted"]
+    assert review["event"] == "APPROVE" and review["commit_id"] == HEAD
+    # Older workflow revisions must also be able to revoke this approval.
+    assert review["body"].startswith("<!-- pypto-codex-review -->\n## AI Review")
+    assert "Review verdict: `pass`" in review["body"]
 
 
 def test_actions_bot_authored_pr_is_comment_only(publisher, review_file, api):
     """Keep a clean review visible when the bot cannot approve its own PR."""
     api["pr"]["user"]["login"] = "github-actions[bot]"
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["posted"][0]["event"] == "COMMENT"
     assert "cannot approve its own pull request" in api["posted"][0]["body"]
 
@@ -390,9 +373,14 @@ def test_bodyless_prior_bot_approval_does_not_block_review(publisher, review_fil
     """Skip unmarked bodyless approvals while replacing this workflow's review."""
     api["reviews"] = [
         {"id": 1, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": body},
-        {"id": 2, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": publisher.MARKER},
+        {
+            "id": 2,
+            "user": {"login": "github-actions[bot]"},
+            "state": "APPROVED",
+            "body": publisher.APPROVAL_MARKER,
+        },
     ]
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert len(api["dismissed"]) == 1
     assert "/reviews/2/dismissals" in api["dismissed"][0][2]
     assert api["posted"][0]["event"] == "APPROVE"
@@ -401,7 +389,7 @@ def test_bodyless_prior_bot_approval_does_not_block_review(publisher, review_fil
 @pytest.mark.parametrize(
     "verdict,findings",
     [
-        ("findings", [{"title": "[P1] Bug", "body": "src/example.cpp:10 has an overflow."}]),
+        ("findings", [{**COMMON_EDGE, "title": "[P1] Bug", "body": "src/example.cpp:10 has an overflow."}]),
         ("incomplete", []),
     ],
 )
@@ -410,7 +398,7 @@ def test_nonpassing_review_never_approves(publisher, review_file, api, verdict, 
     review_file.write_text(
         json.dumps({"verdict": verdict, "summary": "Needs attention", "findings": findings})
     )
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["posted"][0]["event"] == "COMMENT"
 
 
@@ -442,6 +430,70 @@ def test_invalid_results_cannot_approve(publisher, review_file, api, contents):
     assert not api["posted"]
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {},
+        {"pre_existing": False},
+        {"trigger_scope": "mainline_dsl"},
+        {"trigger_scope": "unknown", "pre_existing": False},
+        {"trigger_scope": "mainline_dsl", "pre_existing": 0},
+        {"trigger_scope": "mainline_dsl", "pre_existing": "false"},
+    ],
+)
+def test_finding_requires_valid_scope_and_provenance(publisher, review_file, api, invalid):
+    finding = {"title": "[P2] Failure", "body": "Details", **invalid}
+    review_file.write_text(json.dumps({"verdict": "findings", "summary": "Reviewed", "findings": [finding]}))
+    with pytest.raises(publisher.ReviewFormatError):
+        publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
+    assert not api["posted"]
+
+
+@pytest.mark.parametrize(
+    "remaining_scope,verdict,event",
+    [
+        (None, "findings", "APPROVE"),
+        (None, "incomplete", "COMMENT"),
+        ("mainline_dsl", "findings", "COMMENT"),
+        ("common_edge", "findings", "COMMENT"),
+        ("changed_public_api", "findings", "COMMENT"),
+    ],
+)
+def test_only_pr_induced_supported_findings_reach_github(
+    publisher, api, review_file, located_review, remaining_scope, verdict, event
+):
+    base = located_review({"path": "src/example.cpp", "line": 21, "side": "RIGHT"})
+    findings = [
+        {**base, "title": "[P1] Excluded synthetic case", "trigger_scope": "raw_ir_or_synthetic"},
+        {**base, "title": "[P2] Excluded prior defect", "pre_existing": True},
+        {**base, "title": "[P3] Excluded wording"},
+    ]
+    if remaining_scope:
+        findings.append({**base, "title": "[P2] Supported regression", "trigger_scope": remaining_scope})
+    review_file.write_text(
+        json.dumps({"verdict": verdict, "summary": "Excluded content", "findings": findings})
+    )
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
+    (posted,) = api["posted"]
+    assert posted["event"] == event
+    assert "Excluded" not in json.dumps(posted)
+    if remaining_scope:
+        (inline,) = posted["comments"]
+        assert "Supported regression" in inline["body"]
+    else:
+        assert "comments" not in posted
+    if verdict == "incomplete":
+        assert "incomplete" in posted["body"]
+
+
+def test_review_schema_and_publisher_agree_on_finding_classification(publisher):
+    schema = json.loads((Path(__file__).resolve().parents[3] / ".github/ai-review-schema.json").read_text())
+    finding = schema["properties"]["findings"]["items"]
+    assert {"trigger_scope", "pre_existing"} <= set(finding["required"])
+    assert set(finding["properties"]["trigger_scope"]["enum"]) == set(publisher.TRIGGER_SCOPES)
+    assert finding["properties"]["pre_existing"]["type"] == "boolean"
+
+
 def test_symlink_rejected(publisher, review_file, api, tmp_path):
     """Reject an artifact symlink before reading model output."""
     link = tmp_path / "link"
@@ -451,11 +503,18 @@ def test_symlink_rejected(publisher, review_file, api, tmp_path):
     assert not api["posted"]
 
 
-def test_gemini_posts_plain_text_on_reviewed_commit(publisher, api, tmp_path):
-    feedback = tmp_path / "response.txt"
-    feedback.write_text("Line 12: a < b\n</pre><img src='example'>")
+def test_gemini_escapes_feedback_on_reviewed_commit(publisher, api, review_file):
+    review_file.write_text(
+        json.dumps(
+            {
+                "verdict": "incomplete",
+                "summary": "Line 12: a < b\n</pre><img src='example'>",
+                "findings": [],
+            }
+        )
+    )
     api["pr"]["base"]["sha"] = "d" * 40  # Same merge base, so the reviewed diff is still current.
-    assert publisher.publish_gemini(feedback, "owner/repo", "12", HEAD, BASE, "main") == "incomplete"
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     (review,) = api["posted"]
     assert review["event"] == "COMMENT" and review["commit_id"] == HEAD
     assert "## Gemini Review" in review["body"]
@@ -470,15 +529,15 @@ def test_gemini_reuses_only_its_own_inline_thread(publisher, api, located_review
         "id": 123,
         "path": location["path"],
         "user": {"login": "github-actions[bot]"},
-        "body": publisher.MARKER,
+        "body": publisher.APPROVAL_MARKER,
     }
     api["comments"] = [thread]
     target = ("owner/repo", "12", HEAD, BASE, "main")
-    assert publisher.publish_gemini(review_file, *target) == "findings"
+    publisher.publish(review_file, *target, enabled=True)
     (inline,) = api["posted"][-1]["comments"]
     assert inline["line"] == 21 and inline["body"].startswith(publisher.GEMINI_MARKER)
     thread["body"] = inline["body"]
-    assert publisher.publish_gemini(review_file, *target) == "findings"
+    publisher.publish(review_file, *target, enabled=True)
     assert "comments" not in api["posted"][-1] and "#discussion_r123" in api["posted"][-1]["body"]
 
 
@@ -489,16 +548,24 @@ def test_gemini_skips_stale_diff(publisher, api, review_file, change):
     else:
         api["pr"]["base"]["sha"] = "d" * 40
         api["merge_base_changed"] = True
-    assert publisher.publish_gemini(review_file, "owner/repo", "12", HEAD, BASE, "main") is None
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert not api["posted"] and not api["dismissed"]
 
 
-@pytest.mark.parametrize("response", [b" \n", b"x" * 60001, b"<" * 20000, b"\xff"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        b" \n",
+        b"x" * 60001,
+        b"\xff",
+        json.dumps({"verdict": "pass", "summary": "<" * 20000, "findings": []}).encode(),
+    ],
+)
 def test_gemini_rejects_invalid_feedback(publisher, api, tmp_path, response):
     feedback = tmp_path / "response.txt"
     feedback.write_bytes(response)
     with pytest.raises(ValueError):
-        publisher.publish_gemini(feedback, "owner/repo", "12", HEAD, BASE, "main")
+        publisher.publish(feedback, "owner/repo", "12", HEAD, BASE, "main", True)
     assert not api["posted"] and not api["dismissed"]
 
 
@@ -521,8 +588,41 @@ def test_gemini_rejects_invalid_feedback(publisher, api, tmp_path, response):
 def test_policy_changes_require_human_review(publisher, review_file, api, path, rename):
     """Withhold approval for policy paths and their renamed originals."""
     api["files"] = [{"filename": "renamed.txt", "previous_filename": path} if rename else {"filename": path}]
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["posted"][0]["event"] == "COMMENT"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"filename": "runtime", "status": "modified"},
+        {"filename": "runtime", "status": "removed"},
+        {"filename": "runtime", "status": "added"},
+        {"filename": "runtime", "status": "changed"},
+        {"filename": "renamed", "status": "renamed", "previous_filename": "runtime"},
+        {"filename": "runtime", "status": "renamed", "previous_filename": "old"},
+    ],
+)
+def test_runtime_gitlink_requires_human_review_even_on_pass(publisher, review_file, api, change):
+    api["files"] = [change]
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
+    (posted,) = api["posted"]
+    assert posted["event"] == "COMMENT" and "Submodule changes require human review" in posted["body"]
+
+
+@pytest.mark.parametrize("path", ["src/runtime", "runtime_helpers.py", "examples/runtime/example.py"])
+def test_runtime_gate_checks_the_root_gitlink_path(publisher, review_file, api, path):
+    api["files"] = [{"filename": path}]
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
+    assert api["posted"][0]["event"] == "APPROVE"
+
+
+@pytest.mark.parametrize("change", [{}, {"filename": ""}, {"filename": "renamed", "status": "renamed"}])
+def test_unverifiable_changed_paths_require_human_review(publisher, review_file, api, change):
+    api["files"] = [change]
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
+    (posted,) = api["posted"]
+    assert posted["event"] == "COMMENT" and "Cannot verify the complete changed-file list" in posted["body"]
 
 
 @pytest.mark.parametrize(
@@ -540,10 +640,24 @@ def test_review_gates_fail_closed(publisher, review_file, api, gate):
     if gate == "no_files":
         api["files"] = []
         api["pr"]["changed_files"] = 0
-    publisher.publish(
-        review_file, "owner/repo", "12", HEAD, BASE, "main", gate != "disabled", gemini_verdict="pass"
-    )
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", gate != "disabled")
     assert api["posted"][0]["event"] == "COMMENT"
+
+
+def test_file_list_request_failure_keeps_clean_gemini_feedback(publisher, review_file, api, monkeypatch):
+    request = publisher.github_api
+
+    def fail_files(endpoint, *args, **kwargs):
+        if "/files?" in endpoint:
+            raise publisher.subprocess.CalledProcessError(1, ["gh", "api"])
+        return request(endpoint, *args, **kwargs)
+
+    monkeypatch.setattr(publisher, "github_api", fail_files)
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", enabled=True)
+    (review,) = api["posted"]
+    assert review["event"] == "COMMENT"
+    assert "Reviewed all changes." in review["body"]
+    assert "Cannot verify the complete changed-file list" in review["body"]
 
 
 @pytest.mark.parametrize("change", ["head", "draft", "closed"])
@@ -563,9 +677,7 @@ def test_obsolete_or_closed_pr_skipped(publisher, review_file, api, change):
 def test_base_advance_does_not_invalidate_approval(publisher, review_file, api, base_change_at):
     """A base-branch commit must not invalidate a review of the same PR head."""
     api["base_change_at"] = base_change_at
-    assert publisher.publish(
-        review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass"
-    ).startswith("Approved")
+    assert publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True).startswith("Approved")
     assert api["pr"]["base"]["sha"] != BASE
     assert api["posted"][0]["event"] == "APPROVE"
     assert not api["dismissed"]
@@ -576,20 +688,19 @@ def test_merge_base_change_blocks_stale_approval(publisher, review_file, api, ba
     """Reject a base rewrite that changes the diff despite an unchanged PR head."""
     api["base_change_at"] = base_change_at
     api["merge_base_changed"] = True
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     if base_change_at == 3:
         assert api["posted"][0]["event"] == "APPROVE"
         assert len(api["dismissed"]) == 1
         assert "/reviews/42/dismissals" in api["dismissed"][0][2]
     else:
-        assert api["posted"][0]["event"] == "COMMENT"
-        assert "Cannot verify that the reviewed PR diff is current" in api["posted"][0]["body"]
+        assert not api["posted"]
 
 
 def test_invalid_merge_base_fails_closed(publisher, review_file, api):
     """Do not publish an approval from an invalid GitHub compare response."""
     api["invalid_merge_base"] = True
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["posted"][0]["event"] == "COMMENT"
 
 
@@ -608,7 +719,7 @@ def test_compare_failure_around_publication(publisher, review_file, api, monkeyp
         return request(endpoint, *args, **kwargs)
 
     monkeypatch.setattr(publisher, "github_api", fail_late_compare)
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     if failure_at == 3:
         assert api["posted"][0]["event"] == "COMMENT"
         assert not api["dismissed"]
@@ -656,7 +767,7 @@ def test_post_publication_pr_read_failure_dismisses_approval(publisher, review_f
         return request(endpoint, *args, **kwargs)
 
     monkeypatch.setattr(publisher, "github_api", fail_final_read)
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["posted"][0]["event"] == "APPROVE"
     assert len(api["dismissed"]) == 1
 
@@ -665,7 +776,7 @@ def test_post_publication_pr_read_failure_dismisses_approval(publisher, review_f
 def test_revision_races(publisher, review_file, api, change_at):
     """Skip or revoke approvals when the head changes around posting."""
     api["change_at"] = change_at
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     if change_at == 2:
         assert not api["posted"]
     else:
@@ -678,7 +789,7 @@ def test_revision_races(publisher, review_file, api, change_at):
 def test_same_sha_base_retarget_invalidates_review(publisher, review_file, api, retarget_at):
     """Detect base retargets even when the commit SHA stays unchanged."""
     api["retarget_at"] = retarget_at
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True, gemini_verdict="pass")
+    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     assert api["pr"]["base"]["sha"] == BASE
     if retarget_at in {1, 2}:
         assert not api["posted"]
@@ -692,8 +803,13 @@ def test_same_sha_base_retarget_invalidates_review(publisher, review_file, api, 
 def test_invalid_replacement_revokes_only_our_approval(publisher, review_file, api, missing):
     """Revoke our earlier approval before rejecting a bad replacement."""
     api["reviews"] = [
-        {"id": 1, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": publisher.MARKER},
-        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.MARKER},
+        {
+            "id": 1,
+            "user": {"login": "github-actions[bot]"},
+            "state": "APPROVED",
+            "body": publisher.APPROVAL_MARKER,
+        },
+        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
         {"id": 3, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": "Other workflow"},
     ]
     if missing:
@@ -721,11 +837,21 @@ def test_retarget_revokes_only_workflow_approvals(publisher, api):
     api["pr"]["draft"] = True
     api["pr"]["base"]["ref"] = "release"
     api["reviews"] = [
-        {"id": 1, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": publisher.MARKER},
-        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.MARKER},
-        {"id": 3, "user": {"login": "other[bot]"}, "state": "APPROVED", "body": publisher.MARKER},
+        {
+            "id": 1,
+            "user": {"login": "github-actions[bot]"},
+            "state": "APPROVED",
+            "body": publisher.APPROVAL_MARKER,
+        },
+        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
+        {"id": 3, "user": {"login": "other[bot]"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
         {"id": 4, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": "Other workflow"},
-        {"id": 5, "user": {"login": "github-actions[bot]"}, "state": "DISMISSED", "body": publisher.MARKER},
+        {
+            "id": 5,
+            "user": {"login": "github-actions[bot]"},
+            "state": "DISMISSED",
+            "body": publisher.APPROVAL_MARKER,
+        },
     ]
     publisher.revoke_approvals("owner/repo", "12")
     assert len(api["dismissed"]) == 1
@@ -739,7 +865,12 @@ def test_retarget_revokes_only_workflow_approvals(publisher, api):
 def test_revocation_errors_fail_closed(publisher, review_file, api, monkeypatch, operation, failure):
     """Abort invalidation or replacement publication if revocation cannot finish."""
     api["reviews"] = [
-        {"id": 1, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": publisher.MARKER}
+        {
+            "id": 1,
+            "user": {"login": "github-actions[bot]"},
+            "state": "APPROVED",
+            "body": publisher.APPROVAL_MARKER,
+        }
     ]
     request = publisher.github_api
 
@@ -847,14 +978,12 @@ def test_ordinary_prs_create_only_review_checks(workflow):
     assert workflow["name"] == "AI Review"
     assert {job.get("name", key) for key, job in jobs.items()} == {
         "prepare",
-        "codex-review",
         "gemini-review",
         "publish",
     }
     assert "needs" not in jobs["prepare"]
-    assert jobs["review"]["needs"] == jobs["gemini"]["needs"] == "prepare"
-    assert jobs["review"]["if"] == jobs["gemini"]["if"]
-    assert set(jobs["publish"]["needs"]) == {"prepare", "review", "gemini"}
+    assert jobs["gemini"]["needs"] == "prepare"
+    assert set(jobs["publish"]["needs"]) == {"prepare", "gemini"}
 
 
 def test_retarget_entry_requires_revocation_before_calling_review():
@@ -914,55 +1043,50 @@ def test_workflow_retarget_gates(
 
 
 @pytest.mark.parametrize(
-    "codex,completed,gemini,cancelled,publish_codex,publish_gemini",
+    "gemini,completed,downloaded,decision,cancelled,downloads,publishes,withdraws",
     [
-        ("success", "true", "success", False, True, True),
-        ("success", "true", "failure", False, True, False),
-        ("failure", "true", "success", False, False, True),
-        ("success", "", "failure", False, False, False),
-        ("failure", "", "failure", False, False, False),
-        ("success", "true", "success", True, False, False),
+        ("success", "true", "success", "success", False, True, True, False),
+        ("failure", "", "skipped", "skipped", False, False, False, True),
+        ("success", "", "skipped", "skipped", False, False, False, True),
+        ("success", "true", "failure", "skipped", False, True, False, True),
+        ("success", "true", "success", "failure", False, True, True, True),
+        ("cancelled", "", "skipped", "skipped", True, False, False, True),
     ],
 )
-def test_publish_available_reviews(
-    workflow, codex, completed, gemini, cancelled, publish_codex, publish_gemini
+def test_publish_or_withdraw_gemini_review(
+    workflow, gemini, completed, downloaded, decision, cancelled, downloads, publishes, withdraws
 ):
-    publish = workflow["jobs"]["publish"]
+    job = workflow["jobs"]["publish"]
     prepare_outputs = {"ready": "true"}
     context = {
         "needs": {
             "prepare": {"result": "success", "outputs": prepare_outputs},
-            "review": {"result": codex, "outputs": {"completed": completed}},
-            "gemini": {"result": gemini, "outputs": {"completed": "true" if gemini == "success" else ""}},
+            "gemini": {"result": gemini, "outputs": {"completed": completed}},
         },
         "steps": {
             "trusted": {"outcome": "success"},
-            "codex_result": {"outcome": "success" if publish_codex else "skipped"},
-            "gemini_result": {"outcome": gemini},
-            "gemini_feedback": {"outcome": gemini, "outputs": {"verdict": "pass"}},
-            "decision": {"outcome": "success" if publish_codex else "skipped"},
+            "gemini_result": {"outcome": downloaded},
+            "decision": {"outcome": decision},
         },
     }
-    assert workflow_expression(
-        publish["if"], context, cancelled=cancelled, success=codex == gemini == "success"
-    )
-    steps = {step.get("id"): step for step in publish["steps"]}
+    assert workflow_expression(job["if"], context, cancelled=cancelled, success=False)
+    steps = {step.get("id"): step for step in job["steps"]}
     for step, expected in (
-        ("codex_result", publish_codex),
-        ("decision", publish_codex),
-        ("gemini_result", publish_gemini),
-        ("gemini_feedback", publish_gemini),
+        (steps["gemini_result"], downloads),
+        (steps["decision"], publishes),
+        (job["steps"][-1], withdraws),
     ):
-        assert workflow_expression(steps[step]["if"], context, cancelled=cancelled, success=False) == expected
-    vote = steps["decision"]["env"]["GEMINI_VERDICT"]
-    assert workflow_expression(vote, context) == ("pass" if gemini == "success" else "")
-    withdraw = publish["steps"][-1]
-    assert "--withdraw-current" in withdraw["run"]
-    assert workflow_expression(withdraw["if"], context, cancelled=cancelled, success=False) == (
-        not publish_codex
+        assert workflow_expression(step["if"], context, cancelled=cancelled, success=False) == expected
+    result = steps["gemini_result"]["with"]
+    assert result["name"] == "gemini-review-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert result["path"] == "${{ runner.temp }}/gemini-review-artifact"
+    assert steps["decision"]["run"].endswith('"$RUNNER_TEMP/gemini-review-artifact/response.txt"')
+    assert steps["decision"]["env"]["AUTO_APPROVE"] == (
+        "${{ vars.AI_REVIEW_AUTO_APPROVE || vars.CODEX_REVIEW_AUTO_APPROVE }}"
     )
+    assert "--withdraw-current" in job["steps"][-1]["run"]
     prepare_outputs["ready"] = ""
-    assert not workflow_expression(publish["if"], context)
+    assert not workflow_expression(job["if"], context)
 
 
 def test_invalidation_is_independent_of_review_cancellation(workflow):
@@ -971,7 +1095,7 @@ def test_invalidation_is_independent_of_review_cancellation(workflow):
     retarget = load_workflow("ai-review-retarget")
     assert "concurrency" not in retarget and "concurrency" not in retarget["jobs"]["review"]
     revoke = retarget["jobs"]["invalidate"]["concurrency"]
-    review = workflow["jobs"]["review"]["concurrency"]
+    review = workflow["jobs"]["gemini"]["concurrency"]
     publish = workflow["jobs"]["publish"]["concurrency"]
     assert revoke["cancel-in-progress"] is False
     assert review["cancel-in-progress"] is True and publish["cancel-in-progress"] is False
@@ -1032,7 +1156,7 @@ def test_repeat_finding_links_existing_thread(
         {
             "id": 123,
             "user": {"login": reference_author},
-            "body": publisher.MARKER + "previous wording" if marked else "unrelated review",
+            "body": publisher.GEMINI_MARKER + "previous wording" if marked else "unrelated review",
             "in_reply_to_id": None if root else 12,
             "path": "src/example.cpp",
             "line": 10,
@@ -1055,7 +1179,7 @@ def test_repeat_finding_keeps_current_location(publisher, review_file, api, loca
         {
             "id": 123,
             "user": {"login": "github-actions[bot]"},
-            "body": publisher.MARKER + "previous finding",
+            "body": publisher.GEMINI_MARKER + "previous finding",
             "path": "src/example.cpp",
             "line": None,
             "original_line": 10,
@@ -1103,7 +1227,7 @@ def test_thread_reference_requires_matching_file(
         {
             "id": 123,
             "user": {"login": "github-actions[bot]"},
-            "body": publisher.MARKER + "old finding",
+            "body": publisher.GEMINI_MARKER + "old finding",
             "path": previous_path,
             "line": 9,
             "side": "LEFT",
@@ -1116,7 +1240,7 @@ def test_thread_reference_requires_matching_file(
     assert ("#discussion_r123" in posted["body"]) == links
     assert bool(posted.get("comments")) == (location and not links)
     if not location:
-        assert "## Codex Review" in posted["body"]
+        assert "## Gemini Review" in posted["body"]
 
 
 @pytest.mark.parametrize("reference", [True, 0, -1, "123"])
@@ -1131,10 +1255,10 @@ def test_invalid_thread_reference_rejected(publisher, review_file, api, located_
 @pytest.mark.parametrize("ready,result", [("true", "success"), ("", "success"), ("true", "failure")])
 def test_review_requires_authorized_context(workflow, ready, result):
     context = {"needs": {"prepare": {"result": result, "outputs": {"ready": ready}}}}
-    assert bool(workflow_expression(workflow["jobs"]["review"]["if"], context)) == (
+    assert bool(workflow_expression(workflow["jobs"]["gemini"]["if"], context)) == (
         ready == "true" and result == "success"
     )
-    assert not workflow_expression(workflow["jobs"]["review"]["if"], context, cancelled=True)
+    assert not workflow_expression(workflow["jobs"]["gemini"]["if"], context, cancelled=True)
 
 
 def test_comment_command_requires_a_trusted_caller(workflow):
@@ -1164,23 +1288,12 @@ def test_comment_trigger_and_session_isolation(workflow):
     ):
         checkout = next(step for step in job["steps"] if "checkout@" in step.get("uses", ""))
         assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    review = next(
-        step["run"] for step in jobs["review"]["steps"] if step["name"] == "Review in an isolated container"
-    )
-    assert "pypto-codex-sessions-${REPOSITORY_ID}-${PR_NUMBER}" in review
-    assert "dst=/codex-home/sessions" in review and "dst=/codex-state" in review
-    assert "--tmpfs /codex-home:" in review
-    assert 'resume_args=(resume "$previous_session")' in review
-    assert 'exec "${resume_args[@]}" --json --output-schema' in review
-    assert "dst=/review-discussion.json,readonly" in review
-    assert "GH_TOKEN" not in review
-    assert jobs["prepare"]["permissions"]["pull-requests"] == "read"
-    assert jobs["review"]["permissions"]["pull-requests"] == "read"
-    assert 'git show "$TRUSTED_WORKFLOW_SHA:.github/scripts/manage_ai_review_session.py"' in review
-    assert 'git show "$TRUSTED_WORKFLOW_SHA:.github/scripts/publish_ai_review.py"' in review
-    assert review.index("flock --exclusive 9") < review.index("session_status=$(python")
-    assert review.index("session_status=$(python") < review.index("docker run")
-    upload = next(step for step in jobs["review"]["steps"] if step["name"] == "Upload review result")
+    gemini = jobs["gemini"]
+    checkout = next(step for step in gemini["steps"] if step.get("id") == "trusted")
+    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert jobs["prepare"]["permissions"]["pull-requests"] == gemini["permissions"]["pull-requests"] == "read"
+    upload = next(step for step in gemini["steps"] if step["name"] == "Upload review result")
     assert upload["if"] == "steps.model.outputs.completed == 'true'"
 
 
@@ -1188,77 +1301,40 @@ def test_close_cleanup_is_independent_of_review_eligibility():
     """Every close reaches trusted cleanup even with reviews disabled or the PR in draft."""
     workflow = load_workflow("ai-review-cleanup")
     assert workflow["on"] == {"pull_request_target": {"types": ["closed"]}}
-    assert set(workflow["jobs"]) == {"cleanup-sessions", "gemini-cleanup-sessions"}
-    for job in workflow["jobs"].values():
-        checkout, verify = job["steps"][:2]
-        assert checkout["uses"].startswith("actions/checkout@")
-        assert {"ref", "repository"}.isdisjoint(checkout["with"])
-        assert not checkout["with"].get("allow-unsafe-pr-checkout")
-        assert checkout["with"]["persist-credentials"] is False
-        assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
-        assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
-    gemini = workflow["jobs"]["gemini-cleanup-sessions"]
-    assert "if" not in gemini and "run_gemini_review.py cleanup" in gemini["steps"][-1]["run"]
-    cleanup = workflow["jobs"]["cleanup-sessions"]
-    assert "if" not in cleanup
-    assert "concurrency" not in cleanup
-    run = cleanup["steps"][-1]["run"]
-    assert run.index("flock --exclusive 9") < run.index("manage_ai_review_session.py cleanup")
-    assert "docker run" not in run
+    assert set(workflow["jobs"]) == {"gemini-cleanup-sessions"}
+    job = workflow["jobs"]["gemini-cleanup-sessions"]
+    checkout, verify = job["steps"][:2]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert {"ref", "repository"}.isdisjoint(checkout["with"])
+    assert not checkout["with"].get("allow-unsafe-pr-checkout")
+    assert checkout["with"]["persist-credentials"] is False
+    assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
+    assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
+    assert "if" not in job and "concurrency" not in job
+    gemini, legacy = job["steps"][-2:]
+    assert "run_gemini_review.py cleanup" in gemini["run"]
+    assert legacy["if"] == "${{ !cancelled() && steps.verify.outcome == 'success' }}"
+    assert legacy["env"] == gemini["env"]
+    run = legacy["run"]
+    assert run.index('if [ -f "$lock" ]; then') < run.index("flock --exclusive 9")
+    assert run.index("flock --exclusive 9") < run.index(
+        "python .github/scripts/cleanup_ai_review_resources.py"
+    )
+    assert run.index("cleanup_ai_review_resources.py") < run.index("manage_ai_review_session.py cleanup")
 
 
 def test_auth_maintenance_only_runs_on_schedule_or_dispatch():
     workflow = load_workflow("ai-review-auth-maintenance")
     assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
-    job = workflow["jobs"]["auth-maintenance"]
-    gemini = workflow["jobs"]["gemini-auth-maintenance"]
-    assert job["if"] == gemini["if"]
-    assert gemini["steps"][-1]["run"] == (
-        "python .github/scripts/run_gemini_review.py auth-maintenance --model gemini-4-hydrogen-medium"
+    assert set(workflow["jobs"]) == {"gemini-auth-maintenance"}
+    job = workflow["jobs"]["gemini-auth-maintenance"]
+    assert job["steps"][-1]["run"] == (
+        "python .github/scripts/run_gemini_review.py auth-maintenance --model gemini-4-neon-high"
     )
     assert workflow_expression(job["if"], {"vars": {"CODEX_REVIEW_ENABLED": "true"}})
     assert not workflow_expression(
         job["if"], {"vars": {"AI_REVIEW_ENABLED": "false", "CODEX_REVIEW_ENABLED": "true"}}
     )
-
-
-@pytest.mark.parametrize(
-    "failure", [None, "missing_id", "duplicate_id", "bad_id", "missing_completion", "failed", "bad_json"]
-)
-def test_session_checkpoint_requires_valid_completed_review(publisher, tmp_path, failure):
-    """Select the root thread ID and final answer, never a tool result or failed turn."""
-    session_id = "12345678-1234-1234-1234-123456789abc"
-    result = {"verdict": "pass", "summary": "Reviewed", "findings": []}
-    events: list[dict[str, Any]] = [
-        {"type": "thread.started", "thread_id": session_id},
-        {"type": "item.completed", "item": {"type": "agent_message", "text": "Working..."}},
-        {
-            "type": "item.completed",
-            "item": {"type": "command_execution", "aggregated_output": "not review JSON"},
-        },
-        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(result)}},
-        {"type": "turn.completed"},
-    ]
-    if failure == "missing_id":
-        events.pop(0)
-    elif failure == "duplicate_id":
-        events.insert(0, events[0])
-    elif failure == "bad_id":
-        events[0]["thread_id"] = "$(shell text)"
-    elif failure == "missing_completion":
-        events.pop()
-    elif failure == "failed":
-        events.append({"type": "turn.failed"})
-    elif failure == "bad_json":
-        events[-2]["item"]["text"] = "{}"
-    source, output = tmp_path / "events.jsonl", tmp_path / "review.json"
-    source.write_text("".join(json.dumps(event) + "\n" for event in events))
-    if failure:
-        with pytest.raises(ValueError):
-            publisher.extract_session(source, output)
-    else:
-        assert publisher.extract_session(source, output) == session_id
-        assert json.loads(output.read_text()) == result
 
 
 @pytest.mark.parametrize(
@@ -1281,9 +1357,9 @@ def test_review_upload_retries_preserve_publish_gate(
 ):
     """Evaluate real step gates, including outcome before continue-on-error conversion."""
     jobs = workflow["jobs"]
-    steps = jobs["review"]["steps"]
+    steps = jobs["gemini"]["steps"]
     first = next(i for i, step in enumerate(steps) if step["name"] == "Upload review result")
-    last = next(i for i, step in enumerate(steps) if step["name"] == "Remove review checkout")
+    last = next(i for i, step in enumerate(steps) if step.get("id") == "upload_review_final") + 1
     context: dict[str, Any] = {"steps": {"model": {"outputs": {"completed": "true" if completed else ""}}}}
     cancelled = cancel_after == 0
     success = True
@@ -1311,27 +1387,23 @@ def test_review_upload_retries_preserve_publish_gate(
     publish_context = {
         "steps": {"trusted": {"outcome": "success"}},
         "needs": {
-            "review": {
+            "gemini": {
                 "result": "cancelled" if cancelled else "success" if success else "failure",
                 "outputs": context["steps"]["model"]["outputs"],
             }
         },
     }
-    download = next(step for step in jobs["publish"]["steps"] if step.get("id") == "codex_result")
+    download = next(step for step in jobs["publish"]["steps"] if step.get("id") == "gemini_result")
     assert bool(workflow_expression(download["if"], publish_context, cancelled=cancelled)) == publishes
 
 
 def test_review_upload_attempts_replace_only_current_run_artifact(workflow):
     """Partial uploads cannot conflict on retry, and the final failure stays fatal."""
-    steps = workflow["jobs"]["review"]["steps"]
+    steps = workflow["jobs"]["gemini"]["steps"]
     uploads = [step for step in steps if step.get("id", "").startswith("upload_review")]
     assert len(uploads) == 3
-    gemini = workflow["jobs"]["gemini"]
-    assert uploads == [step for step in gemini["steps"] if step.get("id", "").startswith("upload_review")]
-    assert gemini["env"]["REVIEW_ARTIFACT_PREFIX"] == "gemini-review"
-    assert workflow["jobs"]["review"]["env"]["REVIEW_ARTIFACT_PREFIX"] == "codex-review"
     expected = {
-        "name": "${{ env.REVIEW_ARTIFACT_PREFIX }}-${{ github.run_id }}-${{ github.run_attempt }}",
+        "name": "gemini-review-${{ github.run_id }}-${{ github.run_attempt }}",
         "path": "${{ steps.model.outputs.artifact }}",
         "if-no-files-found": "error",
         "retention-days": 1,

@@ -58,118 +58,23 @@ def review_history(tmp_path, monkeypatch):
     return origin, base, head, merge_base, old_blob
 
 
-@pytest.fixture
-def review_steps():
-    """Load the actual trusted shell steps instead of reimplementing preparation."""
-    root = Path(__file__).resolve().parents[3]
-    workflow = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())
-    return {step["name"]: step for step in workflow["jobs"]["review"]["steps"]}
-
-
-def verify_checkout(repository, steps, base, head):
-    """Execute the workflow's preparation step with the test routing identity."""
-    step = steps["Fetch and verify complete review objects"]
-    return subprocess.run(
-        ["bash", "-c", step["run"]],
-        cwd=repository,
-        env=os.environ
-        | {"BASE_SHA": base, "HEAD_SHA": head, "TRUSTED_WORKFLOW_SHA": base}
-        | {"GIT_NO_LAZY_FETCH": step["env"]["GIT_NO_LAZY_FETCH"]},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
-def damaged_checkout(destination, history):
-    """Keep current source and commits while removing the old file-content object."""
-    origin, _, head, _, old_blob = history
-    git(destination.parent, "clone", "--no-hardlinks", str(origin), str(destination))
-    git(destination, "checkout", "--detach", head)
-    (destination / ".git/objects" / old_blob[:2] / old_blob[2:]).unlink()
-    assert (destination / "python/pypto/ir/compile.py").read_text() == "# updated compile implementation\n"
-    assert git(destination, "rev-parse", "HEAD") == head
-
-
-def test_fresh_checkout_ignores_incomplete_runner_repository(tmp_path, review_history, review_steps):
-    """A fresh checkout recovers readable merge-base contents despite a broken cache."""
-    origin, base, head, merge_base, old_blob = review_history
-    workspace = tmp_path / "runner-workspace"
-    damaged_checkout(workspace, review_history)
-    git(workspace, "config", "remote.origin.promisor", "true")
-    git(workspace, "config", "remote.origin.partialclonefilter", "blob:none")
-    output = tmp_path / "step-output"
-    subprocess.run(
-        ["bash", "-c", review_steps["Create a fresh review checkout directory"]["run"]],
-        cwd=workspace,
-        env=os.environ | {"GITHUB_WORKSPACE": str(workspace), "GITHUB_OUTPUT": str(output)},
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    relative = output.read_text().strip().removeprefix("path=")
-    fresh = workspace / relative
-    assert fresh.is_dir() and not (fresh / ".git").exists()
-    assert fresh.stat().st_mode & 0o777 == 0o755
-    git(workspace, "clone", "--no-local", "--no-checkout", str(origin), str(fresh))
-    git(fresh, "checkout", "--detach", head)
-    result = verify_checkout(fresh, review_steps, base, head)
-    assert result.returncode == 0, result.stderr
-    assert f"Complete review diff verified: {merge_base}..{head}" in result.stdout
-    assert git(fresh, "cat-file", "-p", old_blob) == "# original compile implementation"
-
-
-def test_missing_historical_blob_stops_review(tmp_path, review_history, review_steps):
-    """Commit presence and current source cannot pass the complete-object gate."""
-    _, base, head, _, _ = review_history
-    checkout = tmp_path / "incomplete-checkout"
-    damaged_checkout(checkout, review_history)
-    result = verify_checkout(checkout, review_steps, base, head)
-    assert result.returncode != 0
-    assert "Complete review diff verified" not in result.stdout
-
-
-def test_partial_clone_stops_review(tmp_path, review_history, review_steps):
-    """Reject partial-clone metadata even when the immediate diff is readable."""
-    origin, base, head, _, _ = review_history
-    checkout = tmp_path / "partial-checkout"
-    git(tmp_path, "clone", "--no-local", str(origin), str(checkout))
-    git(checkout, "checkout", "--detach", head)
-    git(checkout, "config", "remote.origin.promisor", "true")
-    git(checkout, "config", "remote.origin.partialclonefilter", "blob:none")
-    result = verify_checkout(checkout, review_steps, base, head)
-    assert result.returncode != 0
-    assert "Review checkout must not be a partial clone" in result.stderr
-
-
-def test_preparation_and_container_use_fresh_checkout(review_steps):
-    """The validated repository must be the one mounted read-only for review."""
-    checkout = review_steps["Checkout PR head"]["with"]
-    verification = review_steps["Fetch and verify complete review objects"]
-    container = review_steps["Review in an isolated container"]
-    assert checkout["path"] == verification["working-directory"] == container["working-directory"]
-    assert checkout["fetch-depth"] == 0 and checkout["filter"] == ""
-    assert checkout["persist-credentials"] is False
-    names = list(review_steps)
-    assert names.index("Fetch and verify complete review objects") < names.index(
-        "Review in an isolated container"
-    )
-    assert "src=$PWD,dst=/workspace,readonly" in container["run"]
-
-
 def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_history, monkeypatch, capsys):
     """Use real Git/launcher arguments and native envelopes; substitute only GitHub and the index volume."""
-    origin, base, head, merge_base, _ = review_history
+    origin, base, head, merge_base, old_blob = review_history
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / ".github/scripts"))
     driver = importlib.import_module("run_gemini_review")
     job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
     assert job["timeout-minutes"] == job["steps"][0]["env"]["JOB_TIMEOUT_MINUTES"] == 50
     steps = {step.get("id"): step for step in job["steps"]}
+    assert "GIT_CONFIG_GLOBAL" not in job["env"]
+    for step in (steps["workspace"], steps["model"]):
+        assert step["env"]["GIT_CONFIG_GLOBAL"] == "/dev/null"
+        assert step["env"]["GIT_NO_LAZY_FETCH"] == "1"
     prepare = steps["workspace"]["run"]
     remove = job["steps"][-1]["run"]
-    model = "gemini-4-hydrogen-medium"
-    effort = "medium"
+    model = "gemini-4-neon-high"
+    effort = "high"
     assert f"run_gemini_review.py review --model {model} --effort {effort}" in steps["model"]["run"]
     remote = tmp_path / "owner/repo.git"
     remote.parent.mkdir()
@@ -231,7 +136,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
             if turn == "write_error":
                 raise subprocess.CalledProcessError(1, ["docker", "private command"], stderr="private error")
             saved[name] = session
-        return saved.get(name, "")
+        return saved.get(name)
 
     def authorize(repo, number, repo_id, mode, sha, *, provider):
         assert (repo, number, repo_id, mode, sha, provider) == (
@@ -247,13 +152,21 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     monkeypatch.setattr(driver, "reconcile", lambda *args, **kwargs: None)
     monkeypatch.setattr(driver, "checkpoint", checkpoint)
     monkeypatch.setattr(driver, "manage_session", authorize)
-    for turn in ("new", "resume", "write_error", "wrong_id", "failed_result"):
+    for turn in (
+        "new",
+        "resume",
+        "incomplete",
+        "after_incomplete",
+        "write_error",
+        "wrong_id",
+        "failed_result",
+    ):
         subprocess.run(["bash", "-c", prepare], check=True, capture_output=True)
         workdir = Path((tmp_path / "outputs").read_text().splitlines()[-1].removeprefix("path="))
         inputs = workdir / "input"
-        assert (inputs / "pr.diff").read_text().strip() == git(origin, "diff", "--binary", merge_base, head)
         assert git(inputs / "workspace", "rev-parse", "HEAD") == head
         assert (inputs / "workspace/python/pypto/ir/compile.py").is_file()
+        assert git(inputs / "workspace", "cat-file", "-p", old_blob) == "# original compile implementation"
         if turn == "write_error":
             capsys.readouterr()
             with pytest.raises(subprocess.CalledProcessError) as failure:
@@ -262,6 +175,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
             assert failure.value.returncode == 1
             assert "host launcher exited status=0" in log and "checkpoint write failed status=1" in log
             assert "private command" not in log and "private error" not in log
+            assert not (workdir / "response.txt").exists()
         elif turn == "wrong_id":
             record.write_text(
                 json.dumps(dict(native, conversation_id="aaaaaaaa-1234-1234-1234-123456789abc"))
@@ -275,8 +189,10 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
                 driver.review(workdir, model, effort)
             assert not (workdir / "response.txt").exists()
         else:
+            result = dict(valid, verdict="incomplete") if turn == "incomplete" else valid
+            record.write_text(json.dumps(dict(native, structured_output=result)))
             assert driver.review(workdir, model, effort)
-            assert json.loads((workdir / "response.txt").read_text()) == valid
+            assert json.loads((workdir / "response.txt").read_text()) == result
         args = args_file.read_text().splitlines()
         assert args[:7] == [
             "review-session",
@@ -289,12 +205,81 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
         ]
         assert args[7:9] == ["--print-timeout", "20m"]
         assert args[9:-2] == ([] if turn == "new" else ["--conversation", session_id])
-        assert saved == {"pypto-gemini-sessions-42-12-index": session_id}
+        expected = driver.ReviewCheckpoint(session_id, merge_base, head)
+        if turn == "incomplete":
+            expected = driver.ReviewCheckpoint(session_id)
+        assert saved == {"pypto-gemini-sessions-42-12-index": expected}
         assert (inputs / "discussion.json").read_bytes() == snapshot.read_bytes()
         assert (inputs / "schema.json").read_bytes() == (root / ".github/ai-review-schema.json").read_bytes()
-        assert "review-discussion.json" in (inputs / "prompt.txt").read_text()
+        prompt = (inputs / "prompt.txt").read_text()
+        assert "review-discussion.json" in prompt
+        fresh = turn in ("new", "after_incomplete")
+        start = merge_base if fresh else head
+        assert ("Fresh review." if fresh else "Resumed review.") in prompt.splitlines()[0]
+        assert f"{start}..{head}" in prompt.splitlines()[1]
+        assert (inputs / "pr.diff").read_text().strip() == git(origin, "diff", "--binary", start, head)
+        assert (inputs / "pr.diff").stat().st_mode & 0o004
         subprocess.run(["bash", "-c", remove], check=True, env=os.environ | {"REVIEW_DIR": str(workdir)})
         assert not workdir.exists()
+
+
+@pytest.mark.parametrize("history", ["followup", "rewritten_head", "missing_head", "changed_merge_base"])
+def test_gemini_round_diff_uses_only_verified_coverage(tmp_path, review_history, monkeypatch, history):
+    origin, base, head, merge_base, _ = review_history
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    workspace = tmp_path / "workspace"
+    git(tmp_path, "clone", str(origin), str(workspace))
+    git(workspace, "checkout", "--detach", head)
+    (workspace / "fix.txt").write_text("follow-up fix\n")
+    git(workspace, "add", "fix.txt")
+    git(workspace, "commit", "-m", "Fix review finding")
+    current = git(workspace, "rev-parse", "HEAD")
+    discussion = tmp_path / "snapshot.json"
+    discussion.write_text(
+        json.dumps({"repository": "a/b", "number": 1, "base": base, "head": current, "base_ref": "main"})
+    )
+    previous_head = {"rewritten_head": base, "missing_head": "f" * 40}.get(history, head)
+    previous_base = base if history == "changed_merge_base" else merge_base
+    previous = driver.ReviewCheckpoint("12345678-1234-1234-1234-123456789abc", previous_base, previous_head)
+    assert driver.prepare_context(tmp_path, discussion, "a/b", "1", base, current, previous) == merge_base
+    resumed = history == "followup"
+    expected_start = head if resumed else merge_base
+    assert (tmp_path / "pr.diff").read_text().strip() == git(
+        workspace, "diff", "--binary", expected_start, current
+    )
+    prompt = (tmp_path / "prompt.txt").read_text().splitlines()
+    assert ("Resumed review." if resumed else "Fresh review.") in prompt[0]
+    assert f"{expected_start}..{current}" in prompt[1]
+
+
+def test_gemini_checkpoint_migrates_only_verified_neon_rounds(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setenv("GEMINI_REVIEW_IMAGE", "test-image")
+    session_id = "12345678-1234-1234-1234-123456789abc"
+    (tmp_path / "id").write_text(session_id)
+    run = subprocess.run
+
+    def offline_helper(args, **kwargs):
+        assert args[args.index("--network") + 1] == "none"
+        mount = args[args.index("--mount") + 1]
+        script, *params = args[args.index("-ec") + 1 :]
+        assert mount.endswith(",readonly") == (not params)
+        return run(["sh", "-ec", script.replace("/index/", "./"), *params], cwd=tmp_path, **kwargs)
+
+    monkeypatch.setattr(driver.subprocess, "run", offline_helper)
+    assert driver.checkpoint("index") is None
+    for saved in (
+        driver.ReviewCheckpoint(session_id, "b" * 40, "a" * 40),
+        driver.ReviewCheckpoint(session_id),
+    ):
+        driver.checkpoint("index", saved)
+        assert driver.checkpoint("index") == saved
+    assert (tmp_path / "id").read_text() == session_id
+    (tmp_path / "neon-round").write_text(f"{session_id} invalid {'a' * 40}")
+    with pytest.raises(ValueError, match="Invalid Gemini conversation checkpoint"):
+        driver.checkpoint("index")
 
 
 def test_gemini_reports_lock_and_process_phases_while_the_launcher_is_running(tmp_path):
@@ -428,7 +413,15 @@ def test_gemini_does_not_launch_when_the_first_call_will_not_fit(tmp_path, monke
                 "structured_output": {
                     "verdict": "findings",
                     "summary": "private",
-                    "findings": [{"title": "private", "body": "private"}, {"title": "private", "body": True}],
+                    "findings": [
+                        {
+                            "title": "private",
+                            "body": body,
+                            "trigger_scope": "common_edge",
+                            "pre_existing": False,
+                        }
+                        for body in ("private", True)
+                    ],
                 }
             },
             "field=$.findings[1].body reason=wrong_type expected=string actual=boolean",
@@ -597,6 +590,7 @@ def test_gemini_auth_maintenance_runs_without_pr_data(tmp_path):
     launcher.write_text(
         "#!/bin/sh\nset -eu\n"
         'test "$#" = 3 && test "$1" = auth-maintenance && test "$2" = --model\n'
+        'test "$3" = gemini-4-neon-high\n'
         'test -z "${GH_TOKEN-}${GITHUB_TOKEN-}${ACTIONS_RUNTIME_TOKEN-}" && test -z "$(ls -A)"\n'
         f'pwd > "{tmp_path}/refreshed"\n'
     )
