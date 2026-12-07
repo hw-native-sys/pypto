@@ -154,8 +154,8 @@ class InnerResultEscapeProbe : public IRVisitor {
       pending.pop_back();
       if (!seen.insert(var).second) continue;
       if (result_vars_.count(var) > 0) return true;
-      auto alias = aliases_.find(var);
-      if (alias != aliases_.end()) pending.push_back(alias->second);
+      auto range = aliases_.equal_range(var);
+      for (auto it = range.first; it != range.second; ++it) pending.push_back(it->second);
     }
     return false;
   }
@@ -177,11 +177,29 @@ class InnerResultEscapeProbe : public IRVisitor {
  protected:
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (IsInnerCall(op->value_)) result_vars_.insert(op->var_.get());
-    if (auto rhs = AsVarLike(op->value_)) {
-      aliases_.emplace(op->var_.get(), rhs.get());
-    } else if (auto element = As<TupleGetItemExpr>(op->value_)) {
-      if (auto tuple = AsVarLike(element->tuple_)) aliases_.emplace(op->var_.get(), tuple.get());
+    RecordValueAliases(op->var_.get(), op->value_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  // Control-flow return_vars receive one of the yield values of each body. Any
+  // Var-like source — including an IterArg that captured the inner result on an
+  // earlier iteration — must become a backward alias from the return_var.
+  void VisitStmt_(const IfStmtPtr& op) override {
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto* return_var = op->return_vars_[i].get();
+      RecordValueAliases(return_var, op->then_body_->yield_values_[i]);
+      RecordValueAliases(return_var, op->else_body_->yield_values_[i]);
     }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override {
+    RecordLoopReturnAliases(op->return_vars_, op->iter_args_, op->body_->yield_values_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    RecordLoopReturnAliases(op->return_vars_, op->iter_args_, op->body_->yield_values_);
     IRVisitor::VisitStmt_(op);
   }
 
@@ -201,12 +219,38 @@ class InnerResultEscapeProbe : public IRVisitor {
   }
 
  private:
+  // Add every Var-like source reachable from `value` as a backward alias of
+  // `dst`. A tuple projection aliases the tuple itself; the walk from
+  // return_vars re-reads the inner-call projection if one exists.
+  void RecordValueAliases(const Var* dst, const ExprPtr& value) {
+    if (auto rhs = AsVarLike(value)) {
+      aliases_.emplace(dst, rhs.get());
+    } else if (auto element = As<TupleGetItemExpr>(value)) {
+      if (auto tuple = AsVarLike(element->tuple_)) aliases_.emplace(dst, tuple.get());
+    }
+  }
+
+  // A loop's return_vars_[i] can be reached by the body's yield value for slot
+  // `i` or by the iter_arg whose initValue was that materialized view. Alias
+  // both edges so the escape walk crosses every loop-carried path back.
+  void RecordLoopReturnAliases(const std::vector<VarPtr>& return_vars,
+                               const std::vector<IterArgPtr>& iter_args,
+                               const std::vector<ExprPtr>& yield_values) {
+    for (size_t i = 0; i < return_vars.size(); ++i) {
+      const auto* return_var = return_vars[i].get();
+      RecordValueAliases(return_var, yield_values[i]);
+      const auto& iter_arg = iter_args[i];
+      aliases_.emplace(return_var, iter_arg.get());
+      RecordValueAliases(iter_arg.get(), iter_arg->initValue_);
+    }
+  }
+
   CallPtr inner_call_;
   FunctionPtr wrapper_;
   std::unordered_set<const Var*> result_vars_;
   std::unordered_set<const Var*> return_vars_;
   std::vector<const Var*> return_vars_ordered_;
-  std::unordered_map<const Var*, const Var*> aliases_;
+  std::unordered_multimap<const Var*, const Var*> aliases_;
   bool direct_return_{false};
 };
 
