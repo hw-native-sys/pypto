@@ -78,6 +78,8 @@ def mm(a: pl.Tensor[[32, 32], pl.FP16],
 
 `pl.MemorySpace` 与 `pl.Mem` 是同一个枚举的两个名字。
 
+在 `pl.reg_scope()` 内，`pl.reg.load` 从 Vec Tile 读取数据到向量寄存器，`pl.reg.store` 将结果写入 Vec Tile 并返回 Tile 别名。在 `pl.reg_scope()` 外准备这些 Tile。后续 Tile 操作可以直接使用写回返回的别名，也可以用 `pl.store` 将结果写回 DDR。 [寄存器作用域用户手册](07-reg-scope.md)
+
 这是数据流而非包含关系 —— 两个矩阵乘操作数**汇合**到 `Acc`，所以这是一张图，不是一棵树：
 
 ```text

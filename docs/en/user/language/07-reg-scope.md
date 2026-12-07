@@ -1,116 +1,41 @@
 # RegScope User Manual
 
 Use this manual to write A5 AIV kernels with `pl.reg_scope()`. The vector
-addition example covers Tile movement, register arithmetic, and masked
-writeback. Chapter 7 describes the register operations and their IR.
+addition example covers register loads, arithmetic, and masked writeback.
+Chapter 7 lists the register APIs and their constraints.
 
 ## 1. When to use RegScope
 
 RegScope defines a register computation within InCore code. Use it for
 multi-step vector expressions, masked writeback, grouped reductions, and
-register-level access to the unified buffer (UB).
+register-level access to `Vec`.
 
 | Construct | Use |
 | --------- | --- |
 | Tile operations | Express data movement, matmul, and vector computation on Tiles. |
 | `pl.reg_scope()` | Load vectors from Vec Tiles, compute in registers, and write selected lanes back. |
-| `pl.simt_scope()` | Express per-thread indexing and computation. |
 
-Native VF execution uses **A5 (Ascend950), AIV, and ONBOARD**. It runs in
-standalone AIV kernels and on the AIV side of supported mixed Groups. Use
-PTOAS v0.79 or newer, the matching CANN/Bisheng toolchain, and the Simpler
-runtime pinned by PyPTO. Compiling and linking can run without a device.
-Running and checking the result require an allocated A5 device.
+[Programming model](../03-programming-model.md) · [Memory and data movement](03-memory.md) · [Compilation](../execution/00-compile.md)
 
-[Programming model](../03-programming-model.md) · [VF execution](../../dev/codegen/03-vpto-vf-integration.md) · [Compilation](../execution/00-compile.md)
+## 2. Write your first RegScope
 
-## 2. Write your first RegScope kernel
-
-Save the example as `vector_add_reg.py`. Each input and the output have
-storage for 64 elements. Passing `n=64` updates the whole row. Smaller values
-update only the prefix. Loading the old output preserves inactive lanes when
-the entire Tile is written back to GM.
+Inside an A5 AIV kernel, prepare initialized FP32 Vec Tiles
+`lhs_tile`, `rhs_tile`, and `out_tile`. Each Tile is one-dimensional with
+64 elements. The INDEX Scalar `n` gives the number of elements to update
+and must be in `[0, 64]`.
 
 ```python
-import argparse
-
-import pypto.language as pl
-import torch
-from pypto.backend import BackendType
-from pypto.runtime import ExecutionMode, RunConfig
-
-
-@pl.jit.incore
-def add_body(
-    lhs: pl.Tensor[[1, 64], pl.FP32],
-    rhs: pl.Tensor[[1, 64], pl.FP32],
-    out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
-    n: pl.Scalar[pl.INDEX],
-) -> pl.Tensor[[1, 64], pl.FP32]:
-    a = pl.reshape(pl.load(lhs, [0, 0], [1, 64], target_memory=pl.MemorySpace.Vec), [64])
-    b = pl.reshape(pl.load(rhs, [0, 0], [1, 64], target_memory=pl.MemorySpace.Vec), [64])
-    c = pl.reshape(pl.load(out, [0, 0], [1, 64], target_memory=pl.MemorySpace.Vec), [64])
-    with pl.reg_scope():
-        x = pl.reg.load(a, lanes=64)
-        y = pl.reg.load(b, lanes=64)
-        active = pl.reg.active_mask(n, lanes=64)
-        summed = pl.reg.add(x, y)
-        c = pl.reg.store(c, value=summed, mask=active)
-    return pl.store(pl.reshape(c, [1, 64]), [0, 0], out)
-
-
-@pl.jit
-def vector_add(
-    lhs: pl.Tensor[[1, 64], pl.FP32],
-    rhs: pl.Tensor[[1, 64], pl.FP32],
-    out: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
-    n: pl.Scalar[pl.INDEX],
-) -> pl.Tensor[[1, 64], pl.FP32]:
-    return add_body(lhs, rhs, out, n)
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", type=int)
-    args = parser.parse_args()
-    cfg = RunConfig(
-        backend_type=BackendType.Ascend950,
-        execution_mode=ExecutionMode.ONBOARD,
-        save_kernels_dir="build/vector_add_reg",
-        dump_passes=True,
-    )
-    compiled = vector_add.compile(config=cfg)
-    compiled.load()
-    print(compiled.output_dir)
-    if args.device is None:
-        return
-    run_cfg = RunConfig(
-        backend_type=BackendType.Ascend950,
-        execution_mode=ExecutionMode.ONBOARD,
-        device_id=args.device,
-    )
-    lhs = torch.arange(64, dtype=torch.float32).reshape(1, 64)
-    rhs = torch.full_like(lhs, 2)
-    for n in (0, 37, 64):
-        out = torch.full_like(lhs, -1)
-        compiled(lhs, rhs, out, n, config=run_cfg)
-        expected = torch.full_like(lhs, -1)
-        expected[:, :n] = lhs[:, :n] + rhs[:, :n]
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
-
-if __name__ == "__main__":
-    main()
+with pl.reg_scope():
+    x = pl.reg.load(lhs_tile, lanes=64)
+    y = pl.reg.load(rhs_tile, lanes=64)
+    active = pl.reg.active_mask(n, lanes=64)
+    summed = pl.reg.add(x, y)
+    out_tile = pl.reg.store(out_tile, value=summed, mask=active)
 ```
 
-Run `python vector_add_reg.py` to compile and link. On an allocated device,
-run `python vector_add_reg.py --device <device_id>` to check an empty prefix,
-a partial prefix, and the entire row. With task-submit, use
-`task-submit --device auto --run 'python vector_add_reg.py --device "$TASK_DEVICE"'`.
-
-The caller keeps the runtime `active_mask` count in `[0, 64]`. Each input
-`reg.load` reads the full 64 elements and requires all of them to be
-initialized. The mask controls only the elements written by `reg.store`.
+The loads read all 64 input elements. The mask limits the store to the
+first `n` elements, preserving the other elements of `out_tile`.
+Use the returned Tile alias in later Tile operations.
 
 ## 3. Types, memory, and scope
 
@@ -118,19 +43,14 @@ initialized. The mask controls only the elements written by `reg.store`.
   for a mask. Operations usually infer the type. The lane count is a positive
   static integer, and the backend chooses the physical register layout.
 - The region implicitly captures external Vec Tiles and read-only Scalars.
-  Prepare Tiles outside and access their UB storage with `pl.reg.load` and
-  `pl.reg.store` inside.
+  Prepare the Tiles outside and use `pl.reg.load` and `pl.reg.store` inside.
 - Registers and locally defined Scalars stay in the region. Write results to
   an external Tile with `reg.store`, `reg.scatter`, or a dense store. The
   returned Tile aliases the destination and retains its `valid_shape`.
-- Enter `reg_scope` from a device context. An explicit
-  `pl.at(level=pl.Level.CORE_GROUP)` can establish it before outlining.
-  Mixed expansion must place the region on AIV. RegScope cannot nest or run
+- Enter `reg_scope` from a device context. Use
+  `pl.at(level=pl.Level.CORE_GROUP)` to establish a device context.
+  In a mixed kernel the region runs on AIV. RegScope cannot nest or run
   directly in orchestration.
-- Contiguous offsets typically count elements. Packed FP4 counts byte
-  carriers. Padded BF16 NZ RowPlusOne stores count physical BF16 elements.
-  Static accesses are checked against capacity and initialization. For dynamic
-  accesses, the caller is responsible for both.
 
 ## 4. Common patterns
 
@@ -139,15 +59,15 @@ initialized. The mask controls only the elements written by `reg.store`.
 | Handle a tail | Use `active_mask` for a prefix or `index_gen` and `compare` for a per-chunk mask. Masked stores preserve unwritten elements. |
 | Convert types | Use `convert` with the rounding and saturation settings for the dtype pair. Use `interpret_cast` to preserve the bits and adjust the lane count to the element width. |
 | Compute in groups | Use `reduce_max` or another grouped reduction to produce one lane per group. Expand the result with `group_broadcast`. Group counts are 1, 2, 4, and 8. |
-| Access by index | Use `gather_lanes` to reorder a register or `gather` and `scatter` to access UB. Keep active indices in range and active scatter indices distinct. |
+| Access by index | Use `gather_lanes` to reorder a register or `gather` and `scatter` to access `Vec`. Keep active indices in range and active scatter indices distinct. |
 | Repeat an operation | Use `pl.unroll` for small static repetitions or `pl.hardware_loop(stop, init_values=...)` to require hardware loop lowering. |
 
 `pl.hardware_loop` goes inside RegScope. It starts at zero, takes unit steps,
 and supports up to four nested levels. A nonempty static count is at most
 65,535. The caller is responsible for dynamic counts and memory bounds. Carry
 VecRegs and MaskRegs through `init_values` and `pl.yield_`. For UReg dense
-stores, use the sequential `pl.range` pattern in section 7.5. The native VF
-path rejects runtime branches and `while`. Use masks and `select` for per-lane choices.
+stores, use the sequential `pl.range` pattern in section 7.5. Use masks and
+`select` for per-lane choices. RegScope rejects runtime branches and `while`.
 
 [Control flow](02-control-flow.md) · [Hardware loops](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
@@ -155,9 +75,9 @@ path rejects runtime branches and `while`. Use masks and `select` for per-lane c
 
 | Boundary | Synchronization |
 | -------- | --------------- |
-| Tile transfer into UB, VF call, and transfer to GM | PyPTO preserves Tile operands and call effects. PTOAS inserts MTE2 → V and V → MTE3 events based on caller dependencies. |
-| UB accesses inside a VF | `auto_sync=True` is the default. PTOAS inserts barriers based on overlapping memory accesses and SSA dependencies. |
-| Explicit UB synchronization | `pl.reg_scope(auto_sync=False)` disables automatic UB barriers for the helper. Use `pl.reg.mem_bar` to order conflicting accesses in the region. |
+| Tile transfer into `Vec`, register computation, and transfer to GM | The compiler orders Tile transfers that produce inputs or consume results of the register computation. |
+| `Vec` accesses within one RegScope | `auto_sync=True` inserts barriers for conflicting accesses. |
+| Explicit synchronization | `pl.reg_scope(auto_sync=False)` disables automatic `Vec` barriers within the region. Use `pl.reg.mem_bar` to order conflicting accesses. |
 
 The snippet assumes `tile` is an initialized, contiguous FP32 Vec Tile. A
 load followed by a store forms a WAR dependency. A store followed by a load
@@ -176,82 +96,45 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
-`mem_bar` orders UB accesses inside one VF. The caller or the relevant
+`mem_bar` orders `Vec` accesses within one RegScope. The caller or the relevant
 pipeline mechanism handles DMA, GM, cross-scope, and cross-core synchronization.
 Manual scopes also need barriers for loop-carried conflicts. `VV_ALL` covers
 vector memory accesses. Section 7.2 lists the other barrier types.
 
-[Caller and VF synchronization](../../dev/codegen/03-vpto-vf-integration.md#two-synchronization-boundaries)
+[Synchronization details](../../dev/codegen/03-vpto-vf-integration.md#two-synchronization-boundaries)
 
 ## 6. Compilation options
 
 | Setting | Usage |
 | ------- | ----- |
-| Device target | For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
-| Automatic UB barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
-| Register spill | `allow_reg_spill=True` is the default. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to treat A5 RegScope VF spill as a compilation error. |
-| Artifacts | `RunConfig(save_kernels_dir=..., dump_passes=True)` saves output and IR dumps. Find the helper through `vpto_sources` in `kernel_config.py`. Manual scopes use the same bundle compilation path. |
+| Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
+| Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
+| Register spill | `allow_reg_spill=True` is the default. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to treat A5 RegScope spill as a compilation error. |
+| Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
 
 [Compilation options and artifacts](../execution/00-compile.md)
 
-## 7. Operations and IR reference
+## 7. Register API reference
 
-Short API names use the `pl.reg.` prefix. Matching PyPTO IR operation names
-use `reg.`. The tables give operands, attributes, results, and constraints.
-`pto.vmi.*` names refer to PTOAS operations.
+The signatures use the `pl.reg.` prefix. The tables give parameters, results,
+and supported types.
 
-### 7.1 IR structure and types
-
-| Representation | Role |
-| -------------- | ---- |
-| `RegScopeStmt` | Holds the body and automatic synchronization attribute. The frontend derives captures. |
-| `RegType` and `RegKind` | A VecReg has a dtype and lane count. A MaskReg uses BOOL. Dense stores produce and consume opaque UReg state. |
-| `Call`, `AssignStmt`, and `EvalStmt` | Result-producing `reg.*` operations bind SSA values. `reg.mem_bar` is a standalone statement. Paired results form a TupleType with region-local projections. |
-| `FunctionType.VF` | Helper produced by `OutlineRegScopes`. Captured Tiles and Scalars become parameters. Written Tile aliases can become outputs. The helper is linked with its caller in one InCore kernel. |
-| `ForStmt` and `HardwareLoopPolicy` | Sequential loops carry state using `init_values` and `pl.yield_`. `pl.hardware_loop` selects the `Require` policy. |
-
-For `reg.load(tile, offset, lanes=...)`, the Tile and offset are operands and
-`lanes` is an attribute. For `reg.store`, the Tile, offset, value, and
-optional mask are operands, and `block_stride` is an optional attribute.
-The DSL normalizes defaults before building the IR.
-
-In the chapter 2 example, look in `passes_dump/*_after_OutlineRegScopes.py`
-for the VF receiving `a`, `b`, `n`, and InOut Tile `c`. The simplified
-IR below omits SSA suffixes and Tile type details.
-
-```text
-VF add_body_vf_0(a: Vec Tile, b: Vec Tile, n: INDEX, c: InOut Vec Tile):
-    with reg_scope():
-        x: Reg<64, FP32, VecReg> = reg.load(a, 0, lanes=64)
-        y: Reg<64, FP32, VecReg> = reg.load(b, 0, lanes=64)
-        active: Reg<64, BOOL, MaskReg> = reg.active_mask(n, lanes=64)
-        summed: Reg<64, FP32, VecReg> = reg.add(x, y, pmode="zero")
-        written: Vec Tile = reg.store(c, 0, summed, active)
-    return c
-
-InCore add_body(...):
-    c = add_body_vf_0(a, b, n, c)
-    return tile.store(reshape(c, [1, 64]), [0, 0], out)
-```
-
-#### Common parameters and dtypes
+### 7.1 Common parameters and dtypes
 
 | Parameter | Meaning |
 | --------- | ------- |
 | `value`, `lhs`, `rhs` | Input VecRegs. Binary vector operands have identical dtype, signedness and lane count. |
 | `mask` | Governing BOOL MaskReg with the same lanes as the input vector. Optional only where the signature has `mask=None`. |
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
-| `scalar` | Scalar SSA value or numeric literal. Existing SSA dtype must match the required scalar dtype; there is no implicit cast. |
+| `scalar` | A Scalar or numeric literal. A Scalar must have the required dtype. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
 | `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
 | `pmode` | Inactive-result policy. Only `"zero"` is accepted, so inactive vector lanes become zero. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
 all lanes participate. Element-wise arithmetic usually preserves the input vector dtype and lane count.
-See each operation for output type and lane changes. DSL
-numeric literals are normalized to the requested scalar dtype;
-Python `bool` is not accepted as an integer argument. Raw IR and Builder operands
-must already have the required dtype.
+See each operation for output type and lane changes. PyPTO converts numeric
+literals to the expected scalar dtype. Integer parameters reject `bool`.
 
 The tables use the following exact dtype sets:
 
@@ -271,7 +154,7 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
+| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in `Vec` memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
@@ -280,13 +163,9 @@ contiguous store. For element size `E`, block width `B = 32 / E`, active lane
 `i` writes element `offset + (i // B) * block_stride * B + i % B`.
 Inactive lanes and gaps retain their prior contents. Static bounds include the
 last strided block; initialization checks credit only active written blocks.
-Dynamic offsets remain caller-managed. The memory-effect query returns the
-conservative bounding interval, including gaps, for dependency/lifetime analysis.
-PyPTO emits the stride as an `i16` operand and a predicate with the vector's lane count.
-If the mask is omitted, PyPTO emits `PAT_ALL`. PTOAS lowers BF16 block-stride stores to `vsstb`.
-For example, `pl.reg.store(dst, 16, values, mask, block_stride=16)` writes
-128 BF16 lanes into eight NZ panels at element offsets `16, 272, ..., 1808`.
-Dynamic stride scalars are not exposed in this initial API.
+The caller keeps dynamic offsets in range. Omitting the mask enables all
+lanes. For example, `pl.reg.store(dst, 16, values, mask, block_stride=16)`
+writes 128 BF16 lanes at NZ panel offsets `16, 272, ..., 1808`.
 Static initialization analysis records at most the first 256 blocks of each
 strided store to bound compile-time work independently of the lane count.
 Later blocks are not proved initialized by that store; initialize the destination
@@ -305,12 +184,8 @@ store described below. Encoded FP4/FP8 loads also accept an implicit contiguous
 #### Native encoded loads and padded NZ stores
 
 For packed FP4, both `offset` and `lanes` count **byte carriers**, not individual
-nibbles. PTOAS selects the physical load distribution from the logical dtype,
-layout and uses. An aligned packed FP4 load followed by BF16 conversion can
-lower to a physical `UNPK4` load and `P0` conversion.
-FP8 loads use ordinary element counts; FP8-to-FP32 also selects the native widening
-conversion. For raw UINT8 FP4 payload, first create a same-shape packed FP4 Tile
-alias with `tile.reinterpret_view`.
+nibbles. FP8 loads count elements. For raw UINT8 FP4 payload, create a
+same-shape packed FP4 Tile alias with `tile.reinterpret_view` before loading.
 
 A fully valid static BF16 Vec NZ Tile with `compact=pl.CompactMode.row_plus_one`
 has logical dimensions `[rows, cols]`, where both dimensions are multiples of
@@ -321,11 +196,10 @@ The offset is a **physical BF16 element index**, not a logical ND index. Each
 32-byte block lands in the same row of the next NZ panel; static offsets must
 be 32-byte aligned and cannot start in padding. Ordinary loads and contiguous
 stores on this padded view remain unsupported. A5 AIV `tile.assemble` can
-insert the valid NZ payload into a standard Mat NZ tile using `pto.tinsert`;
-the source pitch includes padding while the Mat pitch does not.
+insert the valid NZ payload into a standard Mat NZ tile while skipping source padding.
 
-| Logical shape | UB bytes | Block stride |
-| ------------- | -------: | -----------: |
+| Logical shape | Vec bytes | Block stride |
+| ------------- | --------: | -----------: |
 | [16, 512] | 17,408 | 17 |
 | [32, 128] | 8,448 | 33 |
 
@@ -336,13 +210,12 @@ aliases the destination and has exactly the destination Tile type.
 
 | API signature | Parameters and behavior | Result |
 | ------------- | ----------------------- | ------ |
-| `gather(tile, offsets, mask, base_offset=0, *, pmode="zero")` | Read active UB indices. Use UINT32 indices for 32-bit elements and UINT16 for 8- or 16-bit elements. Offsets and mask have the same lane count. Inactive lanes are zero. | VecReg. INT8/UINT8 zero-extend to INT16/UINT16. Other dtypes are preserved. |
-| `scatter(tile, offsets, value, mask, base_offset=0)` | Write active UB indices. Offsets, value, and mask have the same lane count. Active indices are distinct. The value dtype matches the Tile. | Destination Tile alias. Unselected elements are preserved. |
-| `mem_bar(kind)` | Order UB accesses in one vecscope. `kind` is a case-sensitive compile-time string. | Statement only. |
+| `gather(tile, offsets, mask, base_offset=0, *, pmode="zero")` | Read the Vec Tile at active indices. Use UINT32 indices for 32-bit elements and UINT16 for 8- or 16-bit elements. Offsets and mask have the same lane count. Inactive lanes are zero. | VecReg. INT8/UINT8 zero-extend to INT16/UINT16. Other dtypes are preserved. |
+| `scatter(tile, offsets, value, mask, base_offset=0)` | Write the Vec Tile at active indices. Offsets, value, and mask have the same lane count. Active indices are distinct. The value dtype matches the Tile. | Destination Tile alias. Unselected elements are preserved. |
+| `mem_bar(kind)` | Order `Vec` accesses in one RegScope. `kind` is a case-sensitive compile-time string. | Statement only. |
 
 The indices and `base_offset` count elements relative to the Tile view origin.
 The caller maintains bounds and initialization for the active addresses.
-The memory effect records the target root and mask and may have an unknown interval.
 
 | Barrier family | `kind` |
 | -------------- | ------ |
@@ -426,8 +299,7 @@ a VecReg. `value` is the vector, `scalar` is applied to every lane, and `mask` i
 | `shift_lefts` | Left shift each lane by `scalar` | `I` | INT16 |
 | `shift_rights` | Signedness-aware right shift each lane by `scalar` | `I` | INT16 |
 
-Scalar-shift amounts are INT16 in PyPTO and emitted as PTOAS signless `i16`.
-Existing INT32 SSA shift amounts are rejected instead of being silently narrowed.
+Use an INT16 Scalar for a scalar shift amount.
 
 #### Comparison, selection and mask logic
 
@@ -450,8 +322,7 @@ seed has the same lane count as its input and result. Mask logic has no addition
 predication mask or `pmode`; `select` uses both value operands and its mask is the
 selection condition, not an inactive-lane policy.
 
-`gather_lanes` maps to PTOAS `vselr`, a register permutation, and does not access
-memory. Its supported source/index lane counts depend on element storage width:
+`gather_lanes` permutes lanes within a register. Its supported source/index lane counts depend on element storage width:
 
 | Element width | Supported lanes | Index dtypes |
 | ------------- | --------------- | ------------ |
@@ -459,29 +330,28 @@ memory. Its supported source/index lane counts depend on element storage width:
 | 16 bits | 64, 128 | INT16, UINT16 |
 | 32 bits | 64 | INT32, UINT32 |
 
-#### Extended VMI operations and multiple results
+#### Extended vector operations and multiple results
 
-These operations emit their matching `pto.vmi.v*` operation. `mula`, `intlv`,
-and `dintlv` accept an optional mask. The others require an execution mask.
+`mula`, `intlv`, and `dintlv` accept an optional mask. The others require an execution mask.
 `expdif`, `axpy`, `mula`, `lrelu`, `prelu`, `mull`, `intlv`, and `dintlv` accept
 `pmode="zero"`. Unless otherwise specified, vector operands agree in dtype,
 signedness, and lane count. The DSL normalizes Python scalar literals for
-`axpy` and `lrelu` to the vector dtype. Scalar SSA operands retain their types.
+`axpy` and `lrelu` to the vector dtype. Scalar operands retain their types.
 
-| API (positional arguments) | VMI op | Result and contract |
-| -------------------------- | ------ | ------------------- |
-| `expdif(x, max_value, mask)` | `vexpdif` | Fused `exp(x - max_value)`; FP16/FP32 inputs, always FP32 result |
-| `axpy(x, acc, alpha, mask)` | `vaxpy` | Fused `alpha * x + acc`; FP16/FP32, scalar alpha |
-| `mula(acc, lhs, rhs, mask=None)` | `vmula` | Fused `acc + lhs * rhs`; FP16/BF16/FP32 or signed/unsigned 16/32-bit integers |
-| `lrelu(x, slope, mask)` | `vlrelu` | Leaky ReLU; FP16/FP32, scalar slope |
-| `prelu(x, alpha, mask)` | `vprelu` | PReLU; FP16/FP32, per-lane alpha vector |
-| `mull(lhs, rhs, mask)` | `vmull` | `(low, high)` 32-bit product halves; INT32/UINT32, 64/128/256 lanes |
-| `addc(lhs, rhs, mask)` | `vaddc` | `(result, carry)`; INT32/UINT32 |
-| `subc(lhs, rhs, mask)` | `vsubc` | `(result, not_borrow)`; INT32/UINT32 |
-| `addcs(lhs, rhs, carry_in, mask)` | `vaddcs` | `(result, carry_out)` for `lhs + rhs + carry_in`; INT32/UINT32 |
-| `subcs(lhs, rhs, carry_in, mask)` | `vsubcs` | `(result, not_borrow_out)` for `lhs - rhs - (1 - carry_in)`; INT32/UINT32 |
-| `intlv(lhs, rhs, mask=None)` | `vintlv` | `(low, high)` interleaved vectors; even lane count |
-| `dintlv(lhs, rhs, mask=None)` | `vdintlv` | `(even, odd)` deinterleaved vectors; even lane count |
+| API (positional arguments) | Result and contract |
+| -------------------------- | ------------------- |
+| `expdif(x, max_value, mask)` | Fused `exp(x - max_value)`; FP16/FP32 inputs, always FP32 result |
+| `axpy(x, acc, alpha, mask)` | Fused `alpha * x + acc`; FP16/FP32, scalar alpha |
+| `mula(acc, lhs, rhs, mask=None)` | Fused `acc + lhs * rhs`; FP16/BF16/FP32 or signed/unsigned 16/32-bit integers |
+| `lrelu(x, slope, mask)` | Leaky ReLU; FP16/FP32, scalar slope |
+| `prelu(x, alpha, mask)` | PReLU; FP16/FP32, per-lane alpha vector |
+| `mull(lhs, rhs, mask)` | `(low, high)` 32-bit product halves; INT32/UINT32, 64/128/256 lanes |
+| `addc(lhs, rhs, mask)` | `(result, carry)`; INT32/UINT32 |
+| `subc(lhs, rhs, mask)` | `(result, not_borrow)`; INT32/UINT32 |
+| `addcs(lhs, rhs, carry_in, mask)` | `(result, carry_out)` for `lhs + rhs + carry_in`; INT32/UINT32 |
+| `subcs(lhs, rhs, carry_in, mask)` | `(result, not_borrow_out)` for `lhs - rhs - (1 - carry_in)`; INT32/UINT32 |
+| `intlv(lhs, rhs, mask=None)` | `(low, high)` interleaved vectors; even lane count |
+| `dintlv(lhs, rhs, mask=None)` | `(even, odd)` deinterleaved vectors; even lane count |
 
 The execution mask is interpreted at the input width. Carry and borrow masks
 are distinct from the execution mask. A true subtraction carry indicates no
@@ -538,11 +408,7 @@ attributes are omitted. Other dtype pairs are rejected.
 FP8 conversions preserve logical lanes as compact FP8 values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
 an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
-Packed FP4-to-BF16 converts each carrier to a native VMI `bf16x2` element, then
-reinterprets it as two consecutive BF16 lanes; no lookup table is used.
-
-Raw IR/Builder calls must supply normalized rounding explicitly
-where required; the defaults above are supplied by the DSL wrapper.
+Decoding packed FP4 produces two BF16 lanes per byte carrier.
 
 #### Reduction and grouped broadcast
 
@@ -561,11 +427,9 @@ write the output elements.
 
 Omitting `group_size` reduces the whole vector to one lane. Supplying it splits
 the source into equal contiguous groups of that width and produces one lane per
-group, in group order — PTOAS `vcadd`/`vcmax`/`vcmin` with a group count. The
-group width must divide the source lane count, and the resulting **group count**
-must be 1, 2, 4 or 8: A5 has no other grouped layout, so a 16-group request is
-rejected at trace time rather than during layout assignment. MX-style group-32
-quantization over 64 lanes is therefore `group_size=32`, giving two groups.
+group, in group order. The group width must divide the source lane count, and the resulting **group count**
+must be 1, 2, 4, or 8. For example, `group_size=32` gives two groups for a
+64-lane vector.
 
 `group_broadcast` consumes exactly such a result and writes each group's value
 back across that group's lanes, so a per-group scale can divide the activations
@@ -575,12 +439,12 @@ to expand back to and must be a multiple of the group count.
 
 #### Bit reinterpretation, histograms, and grouped masks
 
-| API | PTOAS operation | Contract |
-| --- | --------------- | -------- |
-| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | Preserve every bit, without numeric conversion. Source and destination use `T`; result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
-| `chist(acc, source, mask)` | `vchist` | `result[b] = acc[b] + count(active source <= b)`, modulo 65536. |
-| `dhist(acc, source, mask)` | `vdhist` | `result[b] = acc[b] + count(active source == b)`, modulo 65536. |
-| `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | `create_group_mask` | Return a BOOL MaskReg with `num_groups * group_size` lanes. Lane `i` is active iff `i % group_size < active_elems_per_group`. |
+| API | Contract |
+| --- | -------- |
+| `interpret_cast(value, *, dtype)` | Preserve every bit, without numeric conversion. The source uses `T`, FP8E4M3FN, or FP8E5M2. The destination uses `T`. Result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
+| `chist(acc, source, mask)` | `result[b] = acc[b] + count(active source <= b)`, modulo 65536. |
+| `dhist(acc, source, mask)` | `result[b] = acc[b] + count(active source == b)`, modulo 65536. |
+| `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | Return a BOOL MaskReg with `num_groups * group_size` lanes. Lane `i` is active iff `i % group_size < active_elems_per_group`. |
 
 Histogram `source` is a UINT8 VecReg; its governing mask has the **source**
 lane count. The independent accumulator and result are UINT16 VecRegs with
@@ -588,14 +452,14 @@ lane count. The independent accumulator and result are UINT16 VecRegs with
 bins: an empty mask returns the accumulator unchanged. Both operations return
 new register values without mutating `acc`. Cumulative bins 128–255 include
 counts from values below 128 as well. Results can be stored back over the loaded
-accumulator with `pl.reg.store`; PTOAS determines ordering from memory and SSA
-dependencies. The A5 regression covers both histogram operations with in-place
-128/256-bin updates, including accumulator wraparound.
+accumulator with `pl.reg.store`.
 
 Grouped-mask geometry consists of positive static integers. The active count
-is an INDEX scalar or integer literal in `[0, group_size]`; dynamic counts are
-supported and callers must keep them in range. Constant counts are validated.
-These four APIs have no `pmode` argument and access no UB memory themselves.
+is an INDEX Scalar or integer literal in `[0, group_size]`. A runtime count
+requires a power-of-two `group_size` and a 32-bit mask consumer. Use a constant
+count with 8- or 16-bit consumers, including `chist` and `dhist` with UINT8
+sources. The compiler validates constant counts. Keep runtime counts in range.
+These four APIs have no `pmode` argument and access no `Vec` memory themselves.
 
 ### 7.5 Compaction and dense stores
 
@@ -623,90 +487,10 @@ with pl.reg_scope():
     written = pl.reg.squeeze_store_flush(final_state, dst)
 ```
 
-The example reads from a 256-element UINT32 Vec Tile `src` and writes
+The example reads from an initialized 256-element UINT32 Vec Tile `src` and writes
 `dst[7:43]` in a contiguous UINT32 Vec Tile with at least 43 elements.
-Physical register lowering requires at least the value or the mask to vary
-across iterations of a repeated step. Steps within the same scope must have
+At least one of the value and mask inputs must vary across iterations of a
+repeated step. Steps within the same scope must have
 distinguishable value or mask producers. See the supported operation subset
 and the toolchain requirements for consecutive streams.
 [Dense stores](../../dev/language/06-register-operations.md#stable-compaction-and-dense-stores)
-
-### 7.6 IR Builder, inspection, and validation
-
-| API | Meaning |
-| --- | ------- |
-| `with ib.reg_scope(span=None, *, auto_sync=True):` | Open a register region in Python IRBuilder. |
-| `ib.emit_reg(name, op_name, args, kwargs=None, span=None)` | Create a named register operation. `op_name` is the registered name such as `"reg.add"`; `args` contains IR operands, `kwargs` operation attributes. |
-| `ib.emit_reg_mem_bar(kind, span=None)` | Emit a statement-only explicit UB barrier. |
-| `ib.emit_reg_store(name, tile, value, offset=0, mask=None, span=None, *, block_stride=None)` | Emit a named store and return the destination Tile alias. |
-| `ir.get_reg_op_spec(name)` | Inspect the operation's region requirement and VMI emitter. |
-| `ir.get_reg_memory_effect(call)` | Inspect a load/store's target Tile, known root allocation, read/write access, half-open element interval and optional mask. Unknown roots or interval endpoints remain unknown. |
-
-`RegScopeValid` checks placement, types, lifetimes, hardware loops, and stream
-legality. `MixedKernelExpanded` checks final placement in mixed kernels.
-Use the same validation rules for raw IR and builders as in the DSL. Give raw
-literals the required type, such as INDEX for offsets. The C++ builder
-provides `BeginRegScope`, `EmitReg`, `EmitRegStore`, and `EndRegScope`. The
-DSL printer uses `pl.reg_scope(auto_sync=False)` for a manual region. Binary
-serialization preserves the scope attribute.
-[Register operations and IR Builder](../../dev/language/06-register-operations.md)
-
-## 8. Further examples and troubleshooting
-
-### 8.1 Maximum absolute value in groups of 32
-
-This reads a 64-element FP32 Vec Tile, computes one maximum absolute value
-per group, and broadcasts each result across 32 lanes. `amax` has two lanes.
-
-```python
-with pl.reg_scope():
-    value = pl.reg.load(src, lanes=64)
-    mask = pl.reg.full_mask(lanes=64)
-    magnitude = pl.reg.abs(value, mask)
-    amax = pl.reg.reduce_max(magnitude, mask, group_size=32)
-    expanded = pl.reg.group_broadcast(amax, lanes=64)
-    dst = pl.reg.store(dst, value=expanded)
-```
-
-### 8.2 AIV post-processing after an AIC matmul
-
-This converts the Cube matmul result to BF16 and moves it to local Vec UB.
-The register region doubles the first 64 elements and keeps the original
-BF16 values elsewhere.
-
-```python
-@pl.jit
-def mixed_reg(
-    a: pl.Tensor[[32, 32], pl.BF16],
-    b: pl.Tensor[[32, 32], pl.BF16],
-    out: pl.Out[pl.Tensor[[32, 32], pl.BF16]],
-):
-    with pl.at(level=pl.Level.CORE_GROUP):
-        product = pl.matmul(pl.load(a, [0, 0], [32, 32]), pl.load(b, [0, 0], [32, 32]))
-        low_precision = pl.cast(product, pl.BF16, mode="rint")
-        vec = pl.tile.move(low_precision, target_memory=pl.MemorySpace.Vec)
-        flat = pl.reshape(vec, [1024])
-        with pl.reg_scope():
-            value = pl.reg.load(flat, lanes=64)
-            doubled = pl.reg.add(value, value)
-            flat = pl.reg.store(flat, value=doubled)
-        out = pl.store(pl.reshape(flat, [32, 32]), [0, 0], out)
-    return out
-```
-
-When capturing a FIFO window directly, use a supported contiguous window
-and keep the slot live until the VF and later Tile consumers finish.
-[Mixed Group VF execution](../../dev/codegen/03-vpto-vf-integration.md#supported-execution-subset)
-
-### 8.3 Find the failing stage
-
-| Symptom | What to check |
-| ------- | ------------- |
-| `RegScope cannot nest`, or a register or local Scalar escapes | Check nesting and return values. Write results through an external Vec Tile. |
-| Dtype, lane, layout, or initialization error | Check mask and vector widths, offset units, contiguous views, and the full read range against chapter 7. |
-| `HardwareLoopPolicy.Require` error | Check the lexical RegScope, loop count, induction variable type, carried values, and nesting depth. |
-| PTOAS or Bisheng compilation failure | Find the InCore kernel in `kernel_config.py` and inspect its `vpto_sources`. With spill checking enabled, the stack-usage error applies to the helper being compiled. |
-| Final link or ELF validation failure | Inspect unresolved helper symbols and the `.text` entry offset. [VF execution](../../dev/codegen/03-vpto-vf-integration.md) |
-| Incorrect device output | Check the whole output, including inactive lanes and adjacent regions. Inspect UB ranges and synchronization, then compare the generated Tile and VF code. |
-
-[VF compilation, artifact inspection, and device examples](../../dev/codegen/03-vpto-vf-integration.md#run-the-complete-examples)

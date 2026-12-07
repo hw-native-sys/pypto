@@ -89,6 +89,11 @@ control over tiling and residency.
 
 `pl.MemorySpace` and `pl.Mem` are the same enum under two names.
 
+Inside `pl.reg_scope()`, `pl.reg.load` reads a Vec Tile into vector
+registers. `pl.reg.store` writes the result to a Vec Tile and returns its
+alias. Prepare the Tiles outside `pl.reg_scope()`. Use the returned Tile
+for later Tile operations or write it back to DDR with `pl.store`. [RegScope user manual](07-reg-scope.md)
+
 Dataflow, as opposed to containment — the two operands **converge** on `Acc`, so this is a
 graph, not a tree:
 
