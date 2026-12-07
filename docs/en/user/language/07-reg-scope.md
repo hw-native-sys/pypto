@@ -13,18 +13,30 @@ can reduce accesses to `Vec`.
 
 ## 2. Quickstart
 
-In an A5 AIV kernel, prepare two one-dimensional FP32 Vec Tiles, `src_tile`
-and `dst_tile`, each with 64 elements. Initialize `src_tile` before loading it.
+The following A5 AIV kernel doubles 64 initialized FP32 elements in place.
+It loads the Tensor from global memory (GM) into a Vec Tile, doubles the
+values in registers, and writes them back to the Tensor.
 
 ```python
-with pl.reg_scope():
-    x = pl.reg.load(src_tile, lanes=64)
-    y = pl.reg.add(x, x)
-    dst_tile = pl.reg.store(dst_tile, value=y)
+import pypto.language as pl
+
+
+@pl.jit.incore
+def double_vec(
+    data: pl.InOut[pl.Tensor[[1, 64], pl.FP32]],
+) -> pl.Tensor[[1, 64], pl.FP32]:
+    tile = pl.load(data, [0, 0], [1, 64], target_memory=pl.MemorySpace.Vec)
+    tile = pl.reshape(tile, [64])
+    with pl.reg_scope():
+        x = pl.reg.load(tile, lanes=64)
+        y = pl.reg.add(x, x)
+        tile = pl.reg.store(tile, value=y)
+    return pl.store(pl.reshape(tile, [1, 64]), [0, 0], data)
 ```
 
-`pl.reg.load` produces the vector register `x`. The addition produces `y`
-in registers. The store writes all 64 elements and returns the destination Tile alias.
+`pl.reshape` gives `pl.reg.load` a one-dimensional view of the Vec Tile.
+`pl.reg.store` returns an alias to the updated Tile. Reshape that alias back to
+the original Tile shape before writing it to GM.
 
 ## 3. Programming model
 
@@ -36,7 +48,8 @@ in registers. The store writes all 64 elements and returns the destination Tile 
    Use masks to control active lanes and keep intermediate results in registers.
 3. **Register to Tile.** Call `pl.reg.store` to write the result to a Vec Tile.
    A masked store preserves unwritten elements. The result aliases the
-   destination and retains its `valid_shape`. Use that Tile outside the scope
+   destination and retains its `valid_shape`, which describes the valid extent of each Tile dimension.
+   Use that Tile outside the scope
    in later Tile computations or write it to GM with `pl.store`.
 
 ### Common patterns
@@ -78,8 +91,9 @@ Use this interface inside a RegScope to require a sequential hardware loop.
 It iterates over `[0, stop)` with step one and supports up to four nested
 levels. Integer stops can be static or dynamic. A nonempty static loop can
 iterate up to 65,535 times. The caller keeps dynamic counts and memory accesses
-in range. Use `init_values` and `pl.yield_` to carry VecRegs or MaskRegs between
-iterations. For UReg dense stores, use the sequential `pl.range` pattern in
+in range. `init_values` and `pl.yield_` accept VecReg and MaskReg loop carries.
+Scalar, Tile, and Tensor values are unsupported as hardware loop carries.
+For UReg dense stores, use the sequential `pl.range` pattern in
 section 7.5. Use masks and `pl.reg.select` for per-lane choices. RegScope rejects
 runtime branches and `while`.
 
@@ -93,8 +107,10 @@ runtime branches and `while`.
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes one predicate per lane. Match the mask lane count to the operation's input. |
 | UReg | `pl.reg.squeeze_store_init` returns opaque state for a dense-store stream. Pass it through `squeeze_store_step` and consume the final state with `squeeze_store_flush`. |
 
-Operations usually infer their result types. The backend selects the physical
-layout for each logical register.
+Operations infer VecReg and MaskReg result types. Use `pl.Reg[...]` when
+writing a type annotation. Obtain UReg state from `pl.reg.squeeze_store_init`
+and carry it through `squeeze_store_step` to `squeeze_store_flush`. The compiler
+chooses the physical register layout.
 
 ## 5. Compilation options
 
@@ -102,7 +118,7 @@ layout for each logical register.
 | ------- | ----- |
 | Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
 | Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
-| Register spill | `allow_reg_spill=True` is the default. Spill uses memory for register values when physical registers are insufficient. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to treat A5 RegScope spill as a compilation error. |
+| Register spill | `allow_reg_spill=True` is the default. Spill uses memory for register values when physical registers are insufficient. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to make a spill in an A5 RegScope device helper a compilation error. The flag applies only to those helpers. |
 | Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
 
 [Compilation options and artifacts](../execution/00-compile.md)
@@ -112,7 +128,7 @@ layout for each logical register.
 | Boundary | Synchronization |
 | -------- | --------------- |
 | Tile transfer into `Vec`, register computation, and transfer to GM | The compiler orders Tile transfers that produce inputs or consume results of the register computation. |
-| `Vec` accesses within one RegScope | `auto_sync=True` inserts barriers for conflicting accesses. |
+| `Vec` accesses within one RegScope | `auto_sync=True` lets the PTO assembler (PTOAS) insert barriers for conflicting accesses. |
 | Explicit synchronization | `pl.reg_scope(auto_sync=False)` disables automatic `Vec` barriers within the region. Use `pl.reg.mem_bar` to order conflicting accesses. |
 
 `pl.reg.mem_bar(kind)` is a statement in a RegScope. `kind` is a
@@ -134,10 +150,12 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
-`mem_bar` orders `Vec` accesses within one RegScope. The caller or the relevant
-pipeline mechanism handles DMA, GM, cross-scope, and cross-core synchronization.
-Manual scopes also need barriers for loop-carried conflicts. `VV_ALL` covers
-vector memory accesses.
+The compiler uses the surrounding Tile reads and writes to order transfers
+into and out of the scope in both modes. DMA, GM, and cross-core synchronization
+follow the surrounding kernel's pipeline dependencies. Within the scope, automatic
+mode uses conservative alias analysis for dynamic `gather` and `scatter` addresses.
+In manual mode, use `mem_bar` for required ordering, including loop-carried
+conflicts. `VV_ALL` covers vector memory accesses.
 
 | Barrier family | `kind` |
 | -------------- | ------ |
@@ -151,7 +169,7 @@ vector memory accesses.
 ## 7. API reference
 
 The signatures use the `pl.reg.` prefix. The tables give parameters, results,
-and supported types.
+and supported types. [Developer reference](../../dev/language/06-register-operations.md)
 
 ### 7.1 Common parameters and dtypes
 
@@ -450,7 +468,9 @@ Decoding packed FP4 produces two BF16 lanes per byte carrier.
 one lane. Inactive inputs contribute 0 for sum, the dtype minimum (or negative
 infinity) for max, and the dtype maximum (or positive infinity) for min. No
 implicit widening is performed. Results remain local registers; use `store` to
-write the output elements.
+write the output elements. With floating-point inputs, `reassoc=True` allows the
+hardware reduction tree to change the addition order. Rounding can therefore
+differ from a sequential sum.
 
 Omitting `group_size` reduces the whole vector to one lane. Supplying it splits
 the source into equal contiguous groups of that width and produces one lane per
@@ -516,7 +536,7 @@ with pl.reg_scope():
 
 The example reads from an initialized 256-element UINT32 Vec Tile `src` and writes
 `dst[7:43]` in a contiguous UINT32 Vec Tile with at least 43 elements.
-At least one of the value and mask inputs must vary across iterations of a
+The current backend requires at least one of the value and mask inputs to vary across iterations of a
 repeated step. Steps within the same scope must have
 distinguishable value or mask producers. See the supported operation subset
 and the toolchain requirements for consecutive streams.
