@@ -758,8 +758,9 @@ class InitializationChecker : public IRVisitor {
     if (!visited.insert(mask.get()).second) return true;
     if (budget == 0) return false;
     --budget;
-    if (auto field = ProjectField(mask))
+    if (auto field = ProjectField(mask)) {
       return CollectStoreMasks(field, lanes, budget, visited, active_by_group);
+    }
     if (auto item = As<TupleGetItemExpr>(mask)) {
       auto tuple = item->tuple_;
       while (auto var = AsVarLike(tuple)) {
