@@ -50,13 +50,23 @@ def _emit_ir(binary: str, source: str, flags: list[str]) -> str:
 
 
 def _function_tokens(canonical_ir: str) -> list[set[str]]:
-    """Read ops in each function definition from PTOAS's canonical MLIR printer."""
+    """Collect manual tokens and check FIFO release ordering in each BUFID function."""
     sections = re.split(r"(?m)^[ \t]*func\.func\b([^\n]*)\n", canonical_ir)
-    return [
-        set(re.findall(r"(?m)^[ \t]*pto\.((?:get|rls)_buf(?:_dyn)?)(?=\[|\s)", body))
-        for header, body in zip(sections[1::2], sections[2::2])
-        if header.rstrip().endswith("{")
-    ]
+    owners: list[set[str]] = []
+    for header, body in zip(sections[1::2], sections[2::2]):
+        if not header.rstrip().endswith("{"):
+            continue
+        tokens = set(re.findall(r"(?m)^[ \t]*pto\.((?:get|rls)_buf(?:_dyn)?)(?=\[|\s)", body))
+        # The VF release adapter needs PTOAS to order outstanding stores before TFREE.
+        # A manual caller owns its IDs even if another function still runs the allocator.
+        if tokens and re.search(r"(?m)^[ \t]*func\.call @__pypto_c2v_release_\d+\(", body):
+            raise ValueError(
+                "VF C2V capture with manual buffer tokens requires "
+                "sync_strategy=passes.AutoSyncStrategy.EVENT and ptoas_buffer_id_sync=False on both peers "
+                "so PTOAS can order the FIFO release"
+            )
+        owners.append(tokens)
+    return owners
 
 
 def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> list[str]:
@@ -92,6 +102,7 @@ def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> 
             raise ValueError(
                 "ptoas_buffer_id_sync: this PTOAS cannot skip a function with only dynamic manual "
                 "Buffer-IDs while allocating IDs for its peer. Use a PTOAS with dynamic manual-token "
-                "detection, or disable ptoas_buffer_id_sync on both peers."
+                "detection, or recompile with sync_strategy=passes.AutoSyncStrategy.EVENT and "
+                "ptoas_buffer_id_sync=False on both peers."
             )
     return flags

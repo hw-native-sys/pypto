@@ -76,6 +76,7 @@ from pypto._external_source import external_source_digest
 from pypto._identity import digest_record
 from pypto._target import _parse_platform, _platform_string, runtime_implementation_name
 from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend._sync_strategy import validate_sync_strategy
 from pypto.backend.pto_backend import emit_source_loc_default
 from pypto.compile_profiling import get_active_profiler
 from pypto.ir.compile import _validate_pass_context_conflicts, make_default_output_dir
@@ -213,6 +214,8 @@ def _run_config_lower_kwargs(run_config: Any) -> dict[str, Any]:
         kwargs["memory_planner"] = run_config.memory_planner
     if run_config.enable_software_pipeline is not None:
         kwargs["enable_software_pipeline"] = run_config.enable_software_pipeline
+    if run_config.sync_strategy is not None:
+        kwargs["sync_strategy"] = run_config.sync_strategy
     return kwargs
 
 
@@ -232,6 +235,12 @@ def _resolve_memory_planner(run_config: Any) -> _passes.MemoryPlanner:
     if ctx is not None:
         return ctx.get_memory_planner()
     return _passes.MemoryPlanner.PYPTO
+
+
+def _resolve_sync_strategy() -> _passes.AutoSyncStrategy:
+    """Resolve the context-inherited synchronization policy for cache identity."""
+    ctx = _passes.PassContext.current()
+    return ctx.get_sync_strategy() if ctx is not None else _passes.AutoSyncStrategy.EVENT
 
 
 def _resolve_enable_buffer_ir(software_pipeline: bool | None = None) -> bool:
@@ -333,6 +342,7 @@ def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
         memory_planner=kwargs.get("memory_planner"),
         runtime=kwargs.get("runtime"),
         enable_software_pipeline=kwargs.get("enable_software_pipeline"),
+        sync_strategy=kwargs.get("sync_strategy"),
     )
     bypass = (
         kwargs["dump_passes"] is not PassDumpLevel.NONE
@@ -1226,6 +1236,8 @@ class JITFunction:
             if _passes.PassContext.current() is None:
                 # Let ir.compile create its context so explicit pass options remain valid.
                 compile_kwargs["runtime"] = runtime
+        sync_strategy = compile_kwargs.get("sync_strategy", _resolve_sync_strategy())
+        validate_sync_strategy(sync_strategy, compile_kwargs["backend_type"])
         cache_config = capture_cache_config(getattr(run_config, "cache_config", None))
         record_stats(requests=1)
         if not cache_config.enabled:
@@ -1303,6 +1315,7 @@ class JITFunction:
             ),
             runtime=runtime,
             allow_reg_spill=compile_kwargs["allow_reg_spill"],
+            sync_strategy=sync_strategy,
         )
 
         if _contract is not None:

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from pypto._target import runtime_implementation_name
 from pypto.pypto_core import DataType
-from pypto.pypto_core.passes import MemoryPlanner, RuntimeKind
+from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner, RuntimeKind
 
 if TYPE_CHECKING:
     from pypto.ir.pass_manager import OptimizationStrategy
@@ -144,6 +144,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
     enable_buffer_ir: bool = True,
     enable_software_pipeline: bool = False,
     allow_reg_spill: bool = True,
+    sync_strategy: AutoSyncStrategy = AutoSyncStrategy.EVENT,
 ) -> CacheKey:
     """Build a cache key for a JIT call site.
 
@@ -202,6 +203,8 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
             for compatibility: included for ``PYPTO``, canonicalized to false
             for ``DSA_RP`` and ``PTOAS``. Automatic dbC is disabled for PYPTO
             and DSA_RP; PTOAS retains it independently of this value.
+        sync_strategy: Effective PTOAS synchronization policy. Included for both
+            in-memory and persistent cache identity; EVENT is the default.
         runtime: Effective Simpler runtime ABI resolved from the active
             ``PassContext``. Included in the key because it is baked into the
             artifact's ``kernel_config.py`` and decides which worker can bind
@@ -247,6 +250,7 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         ("enable_pypto_l0c_double_buffer", effective_pypto_dbc),
         ("dep_layouts", dep_layouts),
         ("runtime", runtime_implementation_name(runtime, platform)),
+        ("sync_strategy", sync_strategy.name.lower()),
         ("enable_buffer_ir", enable_buffer_ir),
         ("buffer_ir_version", 16 if enable_buffer_ir else 0),
         # Tile fallback also changed: native compare gather needs its full scratch

@@ -181,7 +181,7 @@ compiled(*tensors, config=config)
 
 | 由谁读取 | 类型 | 字段 |
 | -------- | ---- | ---- |
-| `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`distributed_config`, `allow_reg_spill` |
+| `ir.compile` | `CompileOptions` | `backend_type`、`execution_mode`（兼容旧 `platform`）、`strategy`、`dump_passes`、`dump_ptoas_passes`、`profiling`（`compile_profiling`）、`diagnostic_phase`、`disabled_diagnostics`、`analyze_auto_scopes_for_deps`、`output_dir`（`save_kernels_dir`）、`memory_planner`、`sync_strategy`、`distributed_config`, `allow_reg_spill` |
 | 派发 | `RunOptions` | `platform`、`device_id`、`aicpu_thread_num`、`ring_*` 覆写项（[Ring 尺寸](05-runtime-ring-sizing.md)），以及内嵌的 `DfxOptions` |
 | 一次派发采集哪些诊断 | `DfxOptions` | `enable_chip_swimlane`、`enable_dump_args`、`enable_pmu`、`enable_dep_gen`、`enable_scope_stats`（[DFX](03-runtime-dfx.md)） |
 | 仅系统测试 harness | —— | `rtol`、`atol`、`golden_data_dir`、`save_kernels`、`codegen_only` |
@@ -261,6 +261,44 @@ compiled = ir.compile(program, **CompileOptions(execution_mode=ExecutionMode.ONB
 副本，省略 `platform` 与 `backend_type` 并单独转发 platform；现在它和其他调用方一样
 调用 `compile_kwargs()`，于是给一边加的开关不会在另一边悄悄缺席。`lower()` 仍有自己
 那份更窄的映射 —— 它止步于 codegen 之前，对准的是 pass 流水线而不是 `ir.compile`。
+
+## 使用 `sync_strategy` 选择自动同步策略
+
+所有目标默认使用 `passes.AutoSyncStrategy.EVENT`，保留
+`--enable-insert-sync`。`BUFID` 通过 `--enable-bufid_sync` 复用 PTOAS 的
+Buffer-ID 分析、分配和插入，替换 event 标志。仅支持
+`BackendType.Ascend950`（A5）；A2/A3 请求在 pass/codegen 前报错。
+
+```python
+from pypto import ir, passes
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode
+
+with passes.PassContext([], sync_strategy=passes.AutoSyncStrategy.BUFID):
+    compiled = ir.compile(program, backend_type=BackendType.Ascend950,
+                          execution_mode=ExecutionMode.ONBOARD)
+```
+
+没有活动上下文时，`ir.compile(..., sync_strategy=...)`、
+`CompileOptions(sync_strategy=...)` 和 `RunConfig(sync_strategy=...)` 也接受该枚举。
+活动 `PassContext` 与显式编译选项同时存在会报错；应把设置放在该上下文。
+转储和性能分析会继承此设置。内存规划保持独立：A5 上三种 planner 都能选择两种策略。
+JIT 缓存身份包含最终策略，包括从上下文继承的选择。
+
+每个已编译的 `ptoas/<unit>.pto` 都有同级 `<unit>.json`，记录
+`sync_strategy`（`event` 或 `bufid`）和 `ptoas_flags`（含级别、目标的语义标志，
+不含转储路径）。Debug replay 对根目录及逐 rank 单元恢复这些标志。
+混合内核的两个成员都设置 `ptoas_buffer_id_sync=True` 时，该编译单元使用 BUFID，
+包括全局策略为 EVENT 的情况。回放旧产物时，带 `// pypto.ptoas_buffer_id_sync`
+标记的 PTO 文件沿用 BUFID，其余使用 EVENT。元数据文件应与 PTO 文件放在一起。
+更改策略或分配级别需要重新编译。
+
+在 BUFID 策略下，含手动 `get_buf` 或 `rls_buf` 的函数由作者负责全部本地依赖。
+若编译单元内的函数都使用手动 ID，PyPTO 会关闭自动插入。若单元中还有使用自动
+ID 的函数，PTOAS v0.79 会跳过含静态手动 ID 的函数，继续为其他自动函数分配 ID。
+此时，若某个手动函数只含动态 ID，v0.79 可能分配与其冲突的 ID。PyPTO 会在编译
+和回放时对这种组合报错。若要改用 EVENT，请以 `sync_strategy=passes.AutoSyncStrategy.EVENT` 重新编译，
+并在两端保留 `ptoas_buffer_id_sync=False`。复现用例见 [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804)。
 
 ## 层与层之间的箭头朝哪
 
