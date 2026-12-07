@@ -68,8 +68,9 @@
  * the shared ``ScalarOffsetFactStore`` and ``BlockNzOffsets`` in
  * ``tensor_view_semantics.h``. Everything outside that is rejected with a
  * diagnostic naming the authoring fix — an NZ tensor must never be silently
- * mis-addressed. Acc -> NZ stores require complete
- * parent rows and one batch panel. Boxed DMA sources can write whole NZ boxes.
+ * mis-addressed. Acc -> NZ stores require one batch panel and complete parent
+ * rows when spanning multiple C0 blocks. A single C0 block may occupy an
+ * in-bounds, fractal-aligned row window. Boxed DMA sources can write whole NZ boxes.
  * See ``BlockTileStoreArgs`` for both contracts.
  */
 
