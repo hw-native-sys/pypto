@@ -27,6 +27,8 @@ import posixpath
 import re
 from typing import Any
 
+from jinja2 import ChoiceLoader, DictLoader
+
 # Matches inline markdown links and images: `[label](target)` / `![alt](target)`,
 # with an optional `"title"` after the target. Group 3 is the target.
 _LINK = re.compile(r'(!?)\[([^\]]*)\]\(([^)\s]+)((?:\s+"[^"]*")?)\)')
@@ -147,3 +149,12 @@ def on_page_markdown(markdown: str, page: Any, config: Any, files: Any) -> str:
 
     markdown = _LINK.sub(rewrite_link, markdown)
     return _REF_DEF.sub(rewrite_ref_def, markdown)
+
+
+def on_env(env: Any, config: Any, files: Any) -> Any:
+    """Provide a homepage template without Material's redundant top-level tabs."""
+    del config, files
+    # Extend the pinned shared theme so its header, search and palette stay intact.
+    homepage = DictLoader({"pypto-home.html": '{% extends "main.html" %}{% block tabs %}{% endblock %}'})
+    env.loader = ChoiceLoader([homepage, env.loader])
+    return env
