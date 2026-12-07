@@ -270,7 +270,6 @@ class TestQuantMxTypes:
         call = ir.op.tile.tquant_mx_raw(
             src,
             _tile("max", (1, 32), pl.FP16),
-            # 32 groups, but B16 scaling capacity rounds up to 128 elements.
             _tile("scaling", (1, 128), pl.FP16, valid_shape=[1, 32]),
             dtype=pl.FP8E4M3FN,
             group_axis=1,

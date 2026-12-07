@@ -550,6 +550,8 @@ REGISTER_OP("tile.tquant_mx_raw")
     .set_arg_effect(2, ArgEffect::Write)
     .set_workspace_arg(1)
     .set_workspace_arg(2)
+    .set_lane_invariant_arg(1)
+    .set_lane_invariant_arg(2)
     .not_inplace_safe()
     .functional_execution_memory_access()
     .f_deduce_type([](const std::vector<ExprPtr>& args,

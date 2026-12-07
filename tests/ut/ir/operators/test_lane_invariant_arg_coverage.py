@@ -96,11 +96,6 @@ UNSEEDED_OPS = {
     # Raw UINT8 src/tmp plus a `dst_rows`/`dst_cols` pair that must agree with the source's static
     # valid shape.
     ir.get_op("tile.tmov_x2zz").name,
-    # Its two workspaces are sized from the source's own group count, and `scaling` additionally
-    # needs that count rounded up to a whole vector length (128 B16 elements / 64 FP32 ones). No
-    # assignment of independent probe shapes satisfies both at once — a workspace large enough for
-    # the byte capacity has the wrong valid extent, and one with the right extent is too small.
-    ir.get_op("tile.tquant_mx_raw").name,
     # `cond` must be the packed predicate mask for the result the other two operands imply:
     # UINT8, columns `roundup(ceil(N/8), 32)`, valid columns `ceil(valid_N/8)`. That is a
     # derived relation between operands, not an independent shape the uniform search can guess.
@@ -128,6 +123,8 @@ EXPECTED_BLIND_ARGS = {
     ("tile.sel", 3),
     ("tile.sels", 2),
     ("tile.sort32", 2),
+    ("tile.tquant_mx_raw", 1),
+    ("tile.tquant_mx_raw", 2),
     # --- declared IndexAddressedSource: a lane-shared table read at absolute indices ---
     ("tile.gather", 0),
     ("tile.gatherb", 0),
@@ -141,10 +138,8 @@ EXPECTED_BLIND_ARGS = {
     #   tile.scatter_update args 1-2        -- gh#2612, the documented index/src relation
     #
     # What is left is not a backlog. `sel` / `sels` masks have a target-defined layout no
-    # shape rule can express; `gather_compare`'s src cols do not reach its result at all;
-    # and `mrgsort_format2`'s sources are real per-lane sorted runs whose only relation is
-    # to the workspace the deducer already reads.
-    ("tile.gather_compare", 0),
+    # shape rule can express, and `mrgsort_format2`'s sources are real per-lane sorted runs
+    # whose only relation is to the workspace the deducer already reads.
     ("tile.mrgsort_format2", 0),
     ("tile.mrgsort_format2", 1),
     ("tile.mrgsort_format2", 2),
@@ -180,6 +175,8 @@ def _deduce(op_name, args):
 
 
 def _result_shape(result_type):
+    if isinstance(result_type, ir.TupleType):
+        return tuple(_result_shape(element) for element in result_type.types)
     try:
         return [str(d) for d in result_type.shape]
     except Exception:  # noqa: BLE001 - a non-shaped result is still a distinguishable answer
@@ -204,8 +201,7 @@ def _find_baseline(op_name, n_args, tile_idx):
     lets the row/col-expand families — whose second operand is a vector — reach a baseline.
     """
     if op_name == ir.get_op("tile.dequant").name:
-        # Native TDEQUANT requires a signed integer source covering each
-        # 64-element vector and two FP32 per-row column coefficients.
+        # This full-width source and its per-row FP32 coefficients work on both targets.
         args = [
             _tile("src", [64, 64], DataType.INT8),
             _tile("scale", [64, 1], DataType.FP32),
