@@ -344,7 +344,7 @@ class InitializationChecker : public IRVisitor {
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
 
-  const Var* Root(const ExprPtr& value) const {
+  [[nodiscard]] const Var* Root(const ExprPtr& value) const {
     if (auto it = aliases_.find(AsVarLike(value).get()); it != aliases_.end()) {
       return it->second;
     }
@@ -360,7 +360,7 @@ class InitializationChecker : public IRVisitor {
     }
   }
 
-  std::shared_ptr<const std::vector<ExprPtr>> TupleFields(const ExprPtr& value) const {
+  [[nodiscard]] std::shared_ptr<const std::vector<ExprPtr>> TupleFields(const ExprPtr& value) const {
     if (auto tuple = As<MakeTuple>(value)) return {tuple, &tuple->elements_};
     auto it = tuples_.find(AsVarLike(value).get());
     return it == tuples_.end() ? nullptr : it->second;
@@ -449,7 +449,7 @@ class InitializationChecker : public IRVisitor {
     std::optional<Intervals> ranges;
   };
 
-  YieldCoverage ReadCoverage(const ExprPtr& value, bool for_move = false) const {
+  [[nodiscard]] YieldCoverage ReadCoverage(const ExprPtr& value, bool for_move = false) const {
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
     auto origin = TileByteOrigin(tile, /*logical=*/true);
@@ -495,7 +495,7 @@ class InitializationChecker : public IRVisitor {
     }
   }
 
-  std::vector<YieldCoverage> ReadYields(const ControlFlowBodyPtr& body) const {
+  [[nodiscard]] std::vector<YieldCoverage> ReadYields(const ControlFlowBodyPtr& body) const {
     std::vector<YieldCoverage> yields;
     for (const auto& value : body->yield_values_) yields.push_back(ReadCoverage(value));
     return yields;
@@ -541,8 +541,9 @@ class InitializationChecker : public IRVisitor {
     auto root = Root(value);
     const auto bytes = DenseTileBytes(tile);
     if (!root || !origin || bytes > std::numeric_limits<int64_t>::max() - *origin) return;
-    for (const auto& [begin, end] : ranges)
+    for (const auto& [begin, end] : ranges) {
       Add(root, *origin + std::min(begin, bytes), *origin + std::min(end, bytes));
+    }
   }
 
   // Maximal disjoint intervals make the predecessor of begin the only range
