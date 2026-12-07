@@ -93,7 +93,7 @@ levels. Integer stops can be static or dynamic. A nonempty static loop can
 iterate up to 65,535 times. The caller keeps dynamic counts and memory accesses
 in range. `init_values` and `pl.yield_` accept VecReg and MaskReg loop carries.
 Scalar, Tile, and Tensor values are unsupported as hardware loop carries.
-For UReg dense stores, use the sequential `pl.range` pattern in
+To carry dense-store alignment state, use the sequential `pl.range` pattern in
 section 7.5. Use masks and `pl.reg.select` for per-lane choices. RegScope rejects
 runtime branches and `while`.
 
@@ -105,12 +105,13 @@ runtime branches and `while`.
 | ---- | ----- |
 | VecReg | `pl.Reg[lanes, dtype]` describes a vector register. `lanes` is a positive static integer and `dtype` is the element type. |
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes one predicate per lane. Match the mask lane count to the operation's input. |
-| UReg | `pl.reg.squeeze_store_init` returns opaque state for a dense-store stream. Pass it through `squeeze_store_step` and consume the final state with `squeeze_store_flush`. |
+| AlignReg | Holds the alignment state for a dense-store stream. It has no lane count or element dtype. |
 
-Operations infer VecReg and MaskReg result types. Use `pl.Reg[...]` when
-writing a type annotation. Obtain UReg state from `pl.reg.squeeze_store_init`
-and carry it through `squeeze_store_step` to `squeeze_store_flush`. The compiler
-chooses the physical register layout.
+Operations infer VecReg and MaskReg result types. Use `pl.Reg[...]` for
+VecReg and MaskReg annotations only. To use AlignReg, open a stream with
+`pl.reg.squeeze_store_init`, pass its state to `pl.reg.squeeze_store_step` for
+each append, and finish with `pl.reg.squeeze_store_flush`. Section 7.5 shows
+the complete sequence.
 
 ## 5. Compilation options
 
@@ -118,7 +119,7 @@ chooses the physical register layout.
 | ------- | ----- |
 | Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
 | Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
-| Register spill | `allow_reg_spill=True` is the default. Spill uses memory for register values when physical registers are insufficient. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to make a spill in an A5 RegScope device helper a compilation error. The flag applies only to those helpers. |
+| Register spill | `allow_reg_spill=True` is the default. When physical registers are insufficient, the compiler can spill values to reserved `Vec` storage and reload them into registers for later use. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to make a spill in an A5 RegScope device helper a compilation error. The flag applies only to those helpers. |
 | Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
 
 [Compilation options and artifacts](../execution/00-compile.md)
@@ -513,14 +514,14 @@ These four APIs have no `pmode` argument and access no `Vec` memory themselves.
 | API signature | Operands, results, and constraints |
 | ------------- | ---------------------------------- |
 | `squeeze(value, mask)` | Stable compaction of a full 256-byte UINT16 or UINT32 VecReg with 128 or 64 lanes respectively. Returns a VecReg of the same type with only the selected prefix defined. |
-| `squeeze_store_init(dst, offset=0)` | Open a stream and return UReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
-| `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current UReg, append selected lanes to the original destination in order, and return the next UReg. The mask and value have the same lane count. |
-| `squeeze_store_flush(final_ureg, dst)` | Consume the final UReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
+| `squeeze_store_init(dst, offset=0)` | Open a stream and return its initial AlignReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
+| `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current AlignReg, append selected lanes to the original destination in order, and return the next AlignReg. The mask and value have the same lane count. |
+| `squeeze_store_flush(final_ureg, dst)` | Consume the final AlignReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
 
 Use a static, contiguous Vec Tile matching the UINT16 or UINT32 source. The
 Tile can be one-dimensional or a contiguous row-major view that can be
 flattened without a copy. Capacity must cover `offset + sum(selected_lanes)`.
-Read only initialized elements. Consume each UReg once and reserve the
+Read only initialized elements. Consume each AlignReg state once and reserve the
 target region and its aliases for one active stream.
 
 ```python

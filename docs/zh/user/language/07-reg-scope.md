@@ -64,7 +64,7 @@ with pl.reg_scope():
 
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
-在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。UReg 连续写出使用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
+在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
 
 [控制流](02-control-flow.md) · [硬件循环约束](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 
@@ -74,9 +74,9 @@ with pl.reg_scope():
 | ---- | ---- |
 | VecReg | `pl.Reg[lanes, dtype]` 表示向量寄存器。`lanes` 是静态正整数，`dtype` 是元素类型。 |
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示逐 lane 谓词。掩码的 lane 数须与操作输入匹配。 |
-| UReg | `pl.reg.squeeze_store_init` 返回连续写出的不透明状态。通过 `squeeze_store_step` 更新状态，最后用 `squeeze_store_flush` 消费最终状态。 |
+| AlignReg | 保存连续写出流的对齐状态，没有 lane 数或元素 dtype。 |
 
-操作会推导 VecReg 和 MaskReg 的结果类型。需要标注类型时使用 `pl.Reg[...]`。UReg 状态由 `pl.reg.squeeze_store_init` 产生，经 `squeeze_store_step` 更新，最后传给 `squeeze_store_flush`。编译器负责选择物理寄存器布局。
+操作会推导 VecReg 和 MaskReg 的结果类型。`pl.Reg[...]` 仅用于标注这两类值。AlignReg 通过连续写出接口取得和传递。用 `pl.reg.squeeze_store_init` 开启写出流，每次追加时用 `pl.reg.squeeze_store_step` 更新状态，最后用 `pl.reg.squeeze_store_flush` 结束写出流。完整用法见第 7.5 节。
 
 ## 5. 编译选项
 
@@ -84,7 +84,7 @@ with pl.reg_scope():
 | ---- | -------- |
 | 设备目标 | RegScope 的目标为 A5 AIV。JIT 显式编译用 `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`。 |
 | 自动 `Vec` 屏障 | `pl.reg_scope(auto_sync=True)` 是默认值。该开关按作用域设置。 |
-| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill，即物理寄存器数量不足时将部分寄存器值存入内存。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该选项仅作用于 A5 RegScope 生成的设备辅助函数。 |
+| 寄存器 spill | `allow_reg_spill=True` 默认允许 A5 RegScope spill。物理寄存器不足时，编译器可将部分寄存器值暂存到预留的 `Vec` 空间，后续使用时再加载回寄存器。需要把 spill 作为编译错误时，使用 `RunConfig`、`CompileOptions` 或 `ir.compile` 的 `allow_reg_spill=False`。该选项仅作用于 A5 RegScope 生成的设备辅助函数。 |
 | 保存产物 | JIT 的 `RunConfig(save_kernels_dir=...)` 保存编译产物。 |
 
 [编译选项与产物](../execution/00-compile.md)
@@ -437,11 +437,11 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 | API 签名 | 操作数、结果与约束 |
 | -------- | ------------------ |
 | `squeeze(value, mask)` | 对一个完整的 256 字节 UINT16 或 UINT32 VecReg 保序压缩，分别要求 128 或 64 lane。只定义结果的选中前缀。返回同型 VecReg，无 `Vec` 访存。 |
-| `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回 UReg。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
-| `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 UReg，将选中 lane 按序追加到原目标，返回后继 UReg。每次提供与 `value` 同 lane 的掩码。 |
-| `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 UReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
+| `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回初始 AlignReg 状态。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
+| `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 AlignReg，将选中 lane 按序追加到原目标，返回后继 AlignReg。每次提供与 `value` 同 lane 的掩码。 |
+| `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 AlignReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
 
-目标是连续静态 Vec Tile，dtype 与 UINT16/UINT32 输入一致。支持一维 Tile 及可无复制展平的连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。流活动时，当前 UReg 只消费一次，目标及其别名由该流独占。同一区域同时只允许一条活动流。
+目标是连续静态 Vec Tile，dtype 与 UINT16/UINT32 输入一致。支持一维 Tile 及可无复制展平的连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。流活动时，每个 AlignReg 状态只消费一次，目标及其别名由该流独占。同一区域同时只允许一条活动流。
 
 ```python
 with pl.reg_scope():
