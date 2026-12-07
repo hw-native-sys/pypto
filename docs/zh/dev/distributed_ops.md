@@ -659,11 +659,11 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 
 ### `pld.tensor.allgather`
 
-`engine=pld.CommEngine.CCU` 支持 Ascend950 CHIP BF16 allgather 的域内注册代码生成：输入窗口
-`[1, N]`、目标 `[NR, N]`、INT32 signal `[NR, 1]`，完整连续 ND 静态正尺寸，
-2–64 个 rank，直线调用序列。所有窗口必须属于同一通信域，输入和目标不得别名。
-单次调用的窗口必须同域，CHIP 可使用多个域；运行时执行等待 simpler 域绑定 ABI v2。
-默认参数保留 HOST/InCore 实现。详见 [CCU lowering 与源码 ABI](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
+在 Ascend950（`a5`）上，`engine=pld.CommEngine.CCU` 通过 Simpler 的域绑定 ABI v2
+编译并执行 CHIP BF16 allgather。输入 `[1, N]`、目标 `[NR, N]` 和 INT32 signal
+`[NR, 1]` 必须是连续、完整的 ND 窗口，尺寸为静态正整数，支持 2–64 个 rank。
+每次直线调用的三个窗口必须同域，输入和目标必须独立。一个 CHIP 可在多次调用中使用不同域。
+默认引擎沿用 HOST/InCore 实现。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 ```text
 pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)

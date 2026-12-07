@@ -928,6 +928,11 @@ inline std::vector<std::pair<std::string, std::any>> WithDumpVarsAttr(
 /// device requests use the native definition ID together with their CommCtx.
 inline constexpr const char* kAttrCcuBindings = "ccu_bindings";
 
+/// Alternative to kAttrCcuBindings for a HOST dispatch indexed by a rank loop.
+/// These are the dominating register_ccu result Vars for all reachable workers.
+/// Each registration's worker attr identifies its row, including for overlapping domains.
+inline constexpr const char* kAttrCcuBindingsByWorker = "ccu_bindings_by_worker";
+
 /**
  * @brief Reserved attr keys for an SPMD launch spec on a dispatch ``Call``.
  *

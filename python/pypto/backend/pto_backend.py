@@ -1963,7 +1963,7 @@ def _ccu_config(entries: list[_codegen_core.CcuModule]) -> str:
         "\n# Native CCU sources compiled and packaged by the runtime builder.\n"
         f"CCU_MODULES = {modules!r}\n"
         "CCU_DOMAIN_ABI_VERSION = 2\n"
-        "CCU_RUNTIME_SUPPORTED = False  # Code generation only; execution is guarded.\n"
+        "CCU_RUNTIME_SUPPORTED = True\n"
     )
 
 

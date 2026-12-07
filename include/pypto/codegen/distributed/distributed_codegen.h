@@ -236,6 +236,7 @@ class DistributedCodegen : public CodegenBase {
   /// AssignStmt — so referenced temps are not yet bound in the emitted Python
   /// when the scope's ``window_size`` / ``CommBufferSpec`` lines are written.
   void CollectHostOrchVarDefs(const ir::FunctionPtr& func);
+  [[nodiscard]] std::string FormatCcuBindings(const std::vector<ir::VarPtr>& regs) const;
 
   /// Emit ``<dim> = tensors["<param>"].shape[<i>]`` (or an inverted affine
   /// form) at the top of a HOST-orchestrator body for every ``pl.dynamic()``
@@ -295,6 +296,9 @@ class DistributedCodegen : public CodegenBase {
   [[nodiscard]] ir::CommDomainScopeStmtPtr ScopeForWindowBuffer(const ir::WindowBufferPtr& wb) const;
 
   std::map<std::pair<std::string, std::string>, int> ccu_definitions_;
+  // Worker-indexed dispatch requirements share a Python table for identical registration lists.
+  std::map<std::vector<ir::VarPtr>, std::string> ccu_binding_tables_;
+  std::unordered_map<const ir::Var*, std::vector<std::string>> ccu_tables_after_registration_;
   std::unordered_map<const ir::Var*, ir::CommDomainScopeStmtPtr> allocation_domains_;
   ir::ProgramPtr program_;
   CodeEmitter emitter_;
