@@ -264,13 +264,13 @@ class InitializationChecker : public IRVisitor {
       : roots_(roots), program_(std::move(program)) {}
   // Credit an input parameter or data-producing Tile result's valid region.
   // Unknown geometry contributes no proof; this never changes Tile metadata.
-  void Initialize(const ExprPtr& expr) {
+  void Initialize(const ExprPtr& expr, bool caller_managed = true) {
     auto tile = As<TileType>(expr->GetType());
     auto root = Root(expr);
     if (!TracksWrites(expr, root)) return;
     auto begin = TileByteOrigin(tile, SelectionRoot(expr) != nullptr);
     if (!begin || HasDynamicExtents(tile)) {
-      MarkCallerManaged(root);
+      if (caller_managed) MarkCallerManaged(root);
       return;
     }
     const auto prefix = InitializedTilePrefix(tile);
@@ -315,7 +315,7 @@ class InitializationChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& call) override {
     if (IsOp(call, "tile.mark_remote_written")) {
       // Record exactly the externally initialized view, not its backing pool.
-      Initialize(call->args_[0]);
+      Initialize(call->args_[0], /*caller_managed=*/false);
       return;
     }
     if (auto bound = roots_.bound_calls.find(call.get()); bound != roots_.bound_calls.end()) {
@@ -551,10 +551,11 @@ class InitializationChecker : public IRVisitor {
     std::map<const Var*, YieldRegion> seeds;
     for (const auto& carry : stmt->iter_args_) seeds.emplace(carry.get(), ReadRegion(carry->initValue_));
     auto headers = seeds;
-    // Solve simultaneous carry dependencies to a bounded fixed point. A
-    // known short loop only needs the states that can reach its body.
+    // Each sweep performs a bounded query per carry. Cap the sweeps independently
+    // of both the carry count and trip count, discarding unproved facts at the cap.
+    constexpr auto max_sweeps = static_cast<int64_t>(kMaxValueLookups);
     const auto iterations =
-        trips ? std::max(int64_t{0}, *trips - 1) : static_cast<int64_t>(kMaxValueLookups) + 1;
+        std::min(trips ? std::max(int64_t{0}, *trips - 1) : max_sweeps + 1, max_sweeps + 1);
     for (int64_t step = 0; step < iterations; ++step) {
       std::map<const Var*, YieldRegion> next;
       bool stable = true;
@@ -562,11 +563,9 @@ class InitializationChecker : public IRVisitor {
         const auto& carry = stmt->iter_args_[i];
         const auto& backedge = stmt->body_->yield_values_[i];
         size_t budget = kMaxValueLookups;
-        auto incoming = step < static_cast<int64_t>(kMaxValueLookups)
-                            ? ReadIncoming(backedge, budget, headers)
-                            : YieldRegion{};
+        auto incoming = step < max_sweeps ? ReadIncoming(backedge, budget, headers) : YieldRegion{};
         const auto* target = roots_.StorageSource(backedge);
-        if (target && step < static_cast<int64_t>(kMaxValueLookups)) {
+        if (target && step < max_sweeps) {
           ApplyBodyStores(stmt->body_->stmts_, target, incoming, budget);
         }
         auto header = Meet(seeds.at(carry.get()), incoming);
@@ -574,7 +573,7 @@ class InitializationChecker : public IRVisitor {
         next.emplace(carry.get(), std::move(header));
       }
       headers = std::move(next);
-      if (stable || step >= static_cast<int64_t>(kMaxValueLookups)) break;
+      if (stable) break;
     }
     for (size_t i = 0; i < rebound.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
@@ -604,13 +603,16 @@ class InitializationChecker : public IRVisitor {
   }
 
   [[nodiscard]] YieldRegion ReadIncoming(const ExprPtr& value, size_t& budget,
-                                         const std::map<const Var*, YieldRegion>& carries) const {
+                                         std::map<const Var*, YieldRegion>& carries) const {
     if (!value || budget == 0) return {};
     --budget;
     if (auto field = ProjectField(value)) return ReadIncoming(field, budget, carries);
     if (auto fields = TupleFields(value)) {
       YieldRegion region;
-      for (const auto& field : *fields) region.fields.push_back(ReadIncoming(field, budget, carries));
+      for (const auto& field : *fields) {
+        if (budget == 0) break;
+        region.fields.push_back(ReadIncoming(field, budget, carries));
+      }
       return region;
     }
     auto var = AsVarLike(value);
@@ -633,9 +635,9 @@ class InitializationChecker : public IRVisitor {
       const auto& [carry, backedge, trips] = loop->second;
       auto seed = ReadIncoming(carry->initValue_, budget, carries);
       if (trips == 0 || roots_.StorageSource(backedge) == carry.get()) return seed;
-      auto nested = carries;
-      nested.emplace(carry.get(), trips == 1 ? seed : YieldRegion{});
-      auto exit = ReadIncoming(backedge, budget, nested);
+      if (!carries.emplace(carry.get(), trips == 1 ? seed : YieldRegion{}).second) return {};
+      auto exit = ReadIncoming(backedge, budget, carries);
+      carries.erase(carry.get());
       return trips ? exit : Meet(seed, exit);
     }
     auto def = roots_.definitions.find(var.get());
@@ -657,6 +659,7 @@ class InitializationChecker : public IRVisitor {
       auto returned = VFReturnedArguments(ResolveVFCall(call, program_), call);
       YieldRegion region;
       for (const auto& argument : returned) {
+        if (budget == 0) break;
         region.fields.push_back(ReadVFIncoming(bound->second, argument, budget, carries));
       }
       if (As<TupleType>(value->GetType())) return region;
@@ -711,7 +714,8 @@ class InitializationChecker : public IRVisitor {
       incoming.origin = origin;
       return incoming;
     }
-    return {};
+    // Match VisitStmt_ for Tile producers with no modeled write effect.
+    return {nullptr, TileByteOrigin(tile, /*logical=*/true), 0, true, tile, {}};
   }
 
   struct StoreMask {
@@ -722,7 +726,8 @@ class InitializationChecker : public IRVisitor {
   [[nodiscard]] std::vector<StoreMask> StoreMasks(const ExprPtr& mask, int64_t lanes) const {
     size_t budget = kMaxValueLookups;
     std::map<int64_t, int64_t> active_by_group;
-    CollectStoreMasks(mask, lanes, budget, active_by_group);
+    std::set<const Expr*> visited;
+    if (!CollectStoreMasks(mask, lanes, budget, visited, active_by_group)) return {};
     std::vector<StoreMask> patterns;
     if (active_by_group[0] == lanes) return {{lanes}};
     for (const auto& [group, active] : active_by_group) {
@@ -731,26 +736,22 @@ class InitializationChecker : public IRVisitor {
     return patterns;
   }
 
-  void CollectStoreMasks(const ExprPtr& mask, int64_t lanes, size_t& budget,
+  bool CollectStoreMasks(const ExprPtr& mask, int64_t lanes, size_t& budget, std::set<const Expr*>& visited,
                          std::map<int64_t, int64_t>& active_by_group) const {
-    if (!mask || budget == 0) {
-      active_by_group[0] = lanes;
-      return;
-    }
+    if (!visited.insert(mask.get()).second) return true;
+    if (budget == 0) return false;
     --budget;
     if (auto var = AsVarLike(mask)) {
       auto branch = roots_.branches.find(var.get());
       auto loop = roots_.mask_loops.find(var.get());
       if (branch != roots_.branches.end() || loop != roots_.mask_loops.end()) {
         const auto& inputs = branch != roots_.branches.end() ? branch->second : loop->second;
-        CollectStoreMasks(inputs.first, lanes, budget, active_by_group);
-        CollectStoreMasks(inputs.second, lanes, budget, active_by_group);
-        return;
+        return CollectStoreMasks(inputs.first, lanes, budget, visited, active_by_group) &&
+               CollectStoreMasks(inputs.second, lanes, budget, visited, active_by_group);
       }
       auto definition = roots_.definitions.find(var.get());
       if (definition != roots_.definitions.end()) {
-        CollectStoreMasks(definition->second, lanes, budget, active_by_group);
-        return;
+        return CollectStoreMasks(definition->second, lanes, budget, visited, active_by_group);
       }
     }
     auto call = As<Call>(mask);
@@ -763,10 +764,11 @@ class InitializationChecker : public IRVisitor {
           auto& largest = active_by_group[group];
           largest = std::max(largest, active->value_);
         }
-        return;
+        return true;
       }
     }
     active_by_group[0] = lanes;
+    return true;
   }
 
   void AddIncomingStore(const CallPtr& call, YieldRegion& incoming) const {
@@ -802,7 +804,10 @@ class InitializationChecker : public IRVisitor {
     if (budget == 0) return;
     --budget;
     if (auto seq = As<SeqStmts>(stmt)) {
-      for (const auto& child : seq->stmts_) ApplyBodyStores(child, target, incoming, budget);
+      for (const auto& child : seq->stmts_) {
+        if (budget == 0) break;
+        ApplyBodyStores(child, target, incoming, budget);
+      }
     } else if (auto scope = As<RegScopeStmt>(stmt)) {
       ApplyBodyStores(scope->body_, target, incoming, budget);
     } else if (auto branch = As<IfStmt>(stmt)) {
@@ -835,10 +840,11 @@ class InitializationChecker : public IRVisitor {
   }
 
   [[nodiscard]] YieldRegion ReadVFIncoming(const RegisterRoots::BoundVF& vf, const ExprPtr& argument,
-                                           size_t& budget,
-                                           const std::map<const Var*, YieldRegion>& carries) const {
+                                           size_t& budget, std::map<const Var*, YieldRegion>& carries) const {
     auto incoming = ReadIncoming(argument, budget, carries);
     for (const auto& [parameter, original] : vf.borrowed) {
+      if (budget == 0) break;
+      --budget;
       if (original == argument) ApplyBodyStores(vf.region->body_, parameter.get(), incoming, budget);
     }
     return incoming;

@@ -140,6 +140,75 @@ def test_dynamic_mask_allows_read_within_possible_store_footprint():
         initialize(memory_program(writes=(0,), dynamic_mask=True, read_lanes=1, read_offset=64))
 
 
+@pytest.mark.parametrize("read_view", [False, True])
+def test_dynamic_remote_write_is_local_to_its_view(read_view):
+    target = "view" if read_view else "storage"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, valid: pl.Scalar[pl.INDEX]):
+        storage = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        view = pl.tile.slice(storage, [64], [64], valid_shape=[valid])
+        pl.tile.mark_remote_written(view)
+        with pl.reg_scope():
+            loaded = pl.reg.load({target}, lanes=1)
+""")
+    if read_view:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+def test_mask_lookup_limit_preserves_all_false_mask():
+    joins = "\n".join(
+        f"""            if condition:
+                mask_{index} = pl.yield_(mask_{index - 1})
+            else:
+                mask_{index} = pl.yield_(mask_0)"""
+        for index in range(1, 70)
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        storage = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            mask_0 = pl.reg.active_mask(0, lanes=64)
+{joins}
+            written = pl.reg.store(storage, value=value, mask=mask_69)
+            loaded = pl.reg.load(written, lanes=64)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+def test_loop_header_keeps_caller_managed_producer():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([1, 64], pl.FP32, 1.0)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            flat = pl.reshape(carry, [64])
+            with pl.reg_scope():
+                loaded = pl.reg.load(flat, lanes=64)
+            produced = pl.tile.add(seed, seed)
+            result = pl.yield_(produced)
+""")
+    initialize(program)
+
+
 def test_dynamic_store_does_not_hide_earlier_read():
     program = parse_program("""
 import pypto.language as pl
