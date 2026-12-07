@@ -1016,5 +1016,24 @@ def test_static_workspace_branch_preserves_live_tensor_metadata(use_workspace):
     assert [d.value for d in callee.params[0].type.shape] == [1 if use_workspace else 16, 16]
 
 
+@pytest.mark.parametrize("take_outer", [False, True])
+def test_dead_only_jit_dependency_retains_its_local_tensor_metadata(take_outer):
+    @pl.jit.inline
+    def consume(y: pl.Tensor):
+        return pl.add(y, 1.0)
+
+    @pl.jit
+    def entry(x: pl.Tensor):
+        if take_outer:
+            if False:
+                scratch = pl.create_tensor([16, 32], dtype=pl.FP32)
+                consume(scratch)
+        return x
+
+    program = entry.specialize(torch.empty(1, 16))
+    callee = program.get_function("consume")
+    assert [dim.value for dim in callee.params[0].type.shape] == [16, 32]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

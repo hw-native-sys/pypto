@@ -174,6 +174,13 @@ class ShmemWindow:
 
 def _enable_gloo_bootstrap(symm_mem: Any, world: dist.ProcessGroup, group: dist.ProcessGroup) -> None:
     """Provide the fixed NPUSHMEM WORLD bootstrap through vLLM's Gloo Store."""
+    if group is world:
+        with _bootstrap_lock:
+            if _bootstrap.groups is not None:
+                raise RuntimeError("NPUSHMEM WORLD is already bound to an explicit Gloo group")
+            if not symm_mem.is_symm_mem_enabled_for_group(group.group_name):
+                symm_mem.enable_symm_mem_for_group(group.group_name)
+        return
     if world.group_name != "0":
         raise NotImplementedError(f"NPUSHMEM requires WORLD group '0', got {world.group_name!r}")
     if dist.get_process_group_ranks(group) != dist.get_process_group_ranks(world):
@@ -248,10 +255,7 @@ def acquire_gloo_shmem_window(
     offsets_list, window_bytes = carve_window_layout(all_nbytes)
     offsets = dict(zip(all_names, offsets_list, strict=True))
 
-    if group is not world:
-        _enable_gloo_bootstrap(symm_mem, world, group)
-    elif not symm_mem.is_symm_mem_enabled_for_group(group_name):
-        symm_mem.enable_symm_mem_for_group(group_name)
+    _enable_gloo_bootstrap(symm_mem, world, group)
 
     tensor = symm_mem.empty((window_bytes,), dtype=torch.uint8, device=device)
     handle = symm_mem.rendezvous(tensor, group=group_name)

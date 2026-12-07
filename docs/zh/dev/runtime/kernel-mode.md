@@ -633,6 +633,12 @@ Prefill 编译使用 `deepseek_fullnet_compile_probe.py --phase prefill
 设置 HBG 堆为 8 GiB，TMR 各深度堆为 2/2/4/2 GiB。可通过 `--ring-heap-gib`
 覆盖，结果文件记录实际预算。这些是该用例的验证配置，并非通用运行时默认值。
 
+验证 A/B/A 请求复用时，先运行原生探针 `--backend native --reuse-prompts --output native.json`，
+然后以相同提示词和生成步数运行 PyPTO 探针并指定 `--reuse-prompts --reference native.json`，
+逐请求比对原生 token。单独用 `--inject-peer-errors` 运行 PyPTO 图模式，可验证 rank 0
+的非有限 logits 和 rank 1 首次录图失败会在回放前通知所有 worker。HBG 的
+`--expect-prepare-failure` 同时检查引擎退出和 worker 报告的堆容量不足诊断。
+
 #### CPU 准备依赖与命令
 
 PyPTO 与 PyPTO-Lib 应使用配套的集成版本。准备脚本另外依赖
@@ -681,6 +687,7 @@ done
 `global-metadata.json`、`prefill.pt` 和 `cache-zero.pt`；后者复用这些文件，
 在同一目录写入 `decode.pt`。任何步骤失败后均不应继续。分配设备前，
 在 CPU 完成 KERNEL 产物对的编译和 ABI 检查：
+prefill 同时生成确定性样例 `nz-upload-check.pt`，供可选的设备检查 `check-nz-upload` 使用。
 
 ```bash
 source .claude/skills/testing/load-env.sh

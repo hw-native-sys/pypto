@@ -9,54 +9,26 @@
 
 """Fixed-shape Qwen3-14B model execution for the vLLM Ascend V1 executor."""
 
-from functools import partial
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from vllm.compilation import monitor
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.forward_context import BatchDescriptor, set_forward_context
-from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
-from vllm_ascend.worker.worker import NPUWorker
+
+from examples.models.vllm_ascend_utils import PyPTOAscendWorker, validate_sampling
 
 from . import kernels as k
 from .runner import Runner
 
 
-def _validate_sampling(params: SamplingParams | None) -> None:
-    if params is None:
-        raise ValueError("PyPTO worker requires generation sampling parameters")
-    allowed = {
-        "temperature": 0.0,
-        "n": 1,
-        "presence_penalty": 0.0,
-        "frequency_penalty": 0.0,
-        "repetition_penalty": 1.0,
-        "min_tokens": 0,
-        "logprobs": None,
-        "prompt_logprobs": None,
-        "logprob_token_ids": None,
-        "structured_outputs": None,
-        "logit_bias": None,
-        "allowed_token_ids": None,
-        "thinking_token_budget": None,
-    }
-    unsupported = [name for name, value in allowed.items() if getattr(params, name) != value]
-    if params.bad_words:
-        unsupported.append("bad_words")
-    if unsupported:
-        raise ValueError(f"PyPTO worker supports greedy generation with default modifiers: {unsupported}")
-
-
-class Qwen3PyPTOAscendWorker(NPUWorker):
+class Qwen3PyPTOAscendWorker(PyPTOAscendWorker):
     """Run vLLM's scheduled text requests with one private PyPTO KV cache per rank."""
 
     def init_device(self) -> None:
@@ -152,47 +124,8 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
             return runner.forward(tokens)
         n_tok, prefill = runner.prepare_step(tokens)
         key = (runner.position, n_tok)
-        wrapper = self._acl_graphs.get(key)
-        if wrapper is None:
-            wrapper = ACLGraphWrapper(
-                partial(runner.submit_forward, n_tok, prefill),
-                self.vllm_config,
-                runtime_mode=CUDAGraphMode.FULL,
-            )
-        with (
-            runner.npu.stream(runner.stream),
-            set_forward_context(
-                None,
-                self.vllm_config,
-                num_tokens=n_tok,
-                cudagraph_runtime_mode=CUDAGraphMode.FULL,
-                batch_descriptor=BatchDescriptor(num_tokens=n_tok, num_reqs=1),
-            ),
-        ):
-            if key not in self._acl_graphs:
-                # Capture is explicit and scoped to this synchronous worker.
-                enabled = monitor.cudagraph_capturing_enabled
-                try:
-                    monitor.set_cudagraph_capturing_enabled(True)
-                    wrapper()
-                except BaseException:
-                    self._reset_acl_graph(wrapper)
-                    raise
-                finally:
-                    monitor.set_cudagraph_capturing_enabled(enabled)
-                self._acl_graphs[key] = wrapper
-                # A peer must finish recording before any rank replays SHMEM.
-                dist.barrier(group=runner.gloo_group)
-            wrapper()
-            self._graph_replays += 1
+        self._replay_acl_graph(runner, key, n_tok, prefill)
         return runner.finish_step(n_tok)
-
-    @staticmethod
-    def _reset_acl_graph(wrapper: ACLGraphWrapper) -> None:
-        for entry in wrapper.concrete_aclgraph_entries.values():
-            if entry.aclgraph is not None:
-                entry.aclgraph.reset()
-        wrapper.concrete_aclgraph_entries.clear()
 
     @torch.inference_mode()
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
@@ -226,7 +159,7 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
                 or not 1 <= len(prompt) == count <= k.TOK
             ):
                 raise ValueError(f"PyPTO worker requires one complete text prompt of at most {k.TOK} tokens")
-            _validate_sampling(request.sampling_params)
+            validate_sampling(request.sampling_params)
             runner.reset()
             self._request_id = request_id
             tokens = prompt
@@ -248,13 +181,3 @@ class Qwen3PyPTOAscendWorker(NPUWorker):
         return ModelRunnerOutput(
             req_ids=[request_id], req_id_to_index={request_id: 0}, sampled_token_ids=[[token]]
         )
-
-    def shutdown(self) -> None:
-        runner = getattr(self, "_runner", None)
-        if runner is not None:
-            runner.npu.synchronize()
-            for wrapper in self._acl_graphs.values():
-                self._reset_acl_graph(wrapper)
-            self._acl_graphs.clear()
-            runner.close()
-            self._runner = None

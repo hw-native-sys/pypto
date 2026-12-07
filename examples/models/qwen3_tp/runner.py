@@ -17,6 +17,8 @@ scalar bindings and tensor addresses remain fixed across repeated requests.
 
 import hashlib
 import json
+import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import pypto.torch
@@ -25,8 +27,15 @@ import torch.distributed as dist
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
 
-from examples.distributed.gloo_shmem_utils import load_eager_kernel, run_eager_kernel
+from examples.distributed.gloo_shmem_utils import (
+    close_kernel_runner,
+    collective_graph_capture,
+    load_eager_kernel,
+    run_eager_kernel,
+)
 from examples.models.qwen3_tp import kernels as k
+
+logger = logging.getLogger(__name__)
 
 
 class Runner:
@@ -150,14 +159,15 @@ class Runner:
         run_eager_kernel(self.programs["allreduce_chip"], self.shared, self.reduced)
         run_eager_kernel(self.programs["barrier_chip"], self.signal)
 
-    def close(self) -> None:
-        self.npu.synchronize()
-        for graph in self.graphs.values():
-            graph.reset()
-        self.graphs.clear()
-        # close() joins submissions and closes the worker before reporting a
-        # retired preparation failure. A separate drain() would skip cleanup.
-        self.state.close()
+    def close(self, reset_graphs: Callable[[], None] | None = None) -> None:
+        def reset_all() -> None:
+            if reset_graphs is not None:
+                reset_graphs()
+            for graph in self.graphs.values():
+                graph.reset()
+            self.graphs.clear()
+
+        close_kernel_runner(self, reset_all)
 
     def reset(self) -> None:
         """Begin an independent sequence while retaining weights and compiled programs."""
@@ -198,14 +208,18 @@ class Runner:
         if self.capture:
             key = (self.position, n_tok)
             if key not in self.graphs:
-                graph = self.npu.NPUGraph()
-                self.graphs[key] = graph
-                with self.npu.graph(graph, stream=self.stream):
-                    self._compute(n_tok, prefill)
-                # Recording can finish at different times on different ranks.
-                # Do not let an early replay wait in a device collective while
-                # its peer is still recording hundreds of model nodes.
-                dist.barrier(group=self.gloo_group)
+                try:
+                    with collective_graph_capture(self.gloo_group):
+                        graph = self.npu.NPUGraph()
+                        self.graphs[key] = graph
+                        with self.npu.graph(graph, stream=self.stream):
+                            self._compute(n_tok, prefill)
+                except BaseException:
+                    try:
+                        self.close()
+                    except Exception:
+                        logger.exception("Cleanup also failed after NPU graph capture failed")
+                    raise
             with self.npu.stream(self.stream):
                 self.graphs[key].replay()
         else:

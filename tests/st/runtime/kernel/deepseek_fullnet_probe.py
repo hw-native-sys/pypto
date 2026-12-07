@@ -124,7 +124,16 @@ def prepare(args):
         if spec.name in CACHES:
             cache_specs[spec.name] = {"shape": list(spec.shape), "dtype": spec.dtype}
             continue
-        if spec.name in {"freqs_cos", "freqs_sin", "x_hc"}:
+        # The compiled prefill entry receives request geometry as host scalars,
+        # not checkpoint tensors. Both the PROGRAM and KERNEL runners bind it.
+        if spec.name in {
+            "freqs_cos",
+            "freqs_sin",
+            "x_hc",
+            "request_length",
+            "request_start",
+            "active_request_owner",
+        }:
             continue
         host[spec.name] = spec.create_tensor()
     rope_rows = module.MAX_SEQ_LEN if args.phase == "prefill" else 256
@@ -137,6 +146,11 @@ def prepare(args):
     host["logit_row_indices"].fill_(-1)
     host["logit_row_indices"][0, 0] = 127 if start == 0 else 0
     if start == 0:
+        cases = []
+        for dtype in (torch.int8, torch.bfloat16):
+            logical = (torch.arange(2 * 32 * 64).reshape(2, 32, 64) % 127).to(dtype)
+            cases.append({"packed": utils.pack_nz(logical), "logical": logical})
+        torch.save(cases, args.output / "nz-upload-check.pt")
         host["input_ids"].zero_()
         host["input_ids"][0, :128] = prompt.to(host["input_ids"].dtype)
         embedding = globals_["embed_weight"][prompt].float()
@@ -197,8 +211,10 @@ def forbid_compile(*args, **kwargs):
 def check_abi(args):
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram  # noqa: PLC0415
 
-    from examples.distributed.gloo_shmem_utils import load_eager_kernel  # noqa: PLC0415
-    from examples.models.deepseek_v4_flash.runner import communication_templates  # noqa: PLC0415
+    from examples.models.deepseek_v4_flash.runner import (  # noqa: PLC0415
+        communication_templates,
+        load_runtime_kernel,
+    )
 
     globals_ = torch.load(args.output / "global.pt", weights_only=True, mmap=True)
     with safe_open(args.sidecar, framework="pt", device="cpu") as packed:
@@ -226,7 +242,7 @@ def check_abi(args):
                     k: shape if k == "num_tokens_per_owner" else shape[1:] for k, shape in actual.items()
                 }
                 actual.update(x_out=actual["hidden_out"], hidden_states=actual["hidden_out"])
-                artifact = load_eager_kernel(directory)
+                artifact = load_runtime_kernel(directory, args.runtime, phase)
                 communication_templates(artifact)
                 meta = artifact.metadata
                 bindings = meta.comm_context_bindings
@@ -271,7 +287,10 @@ def check_nz_upload(args):
 
     torch_npu.npu.set_device(0)
     torch_npu.npu.config.allow_internal_format = True
-    cases = torch.load(args.output / "nz-upload-check.pt", weights_only=True)
+    fixture = args.output / "nz-upload-check.pt"
+    if not fixture.is_file():
+        raise FileNotFoundError(f"Run prepare --phase prefill to generate {fixture}")
+    cases = torch.load(fixture, weights_only=True)
     for case in cases:
         actual = upload_packed_nz(case["packed"], torch.device("npu:0"))
         assert torch_npu.get_npu_format(actual) == 29

@@ -1774,7 +1774,18 @@ def _walk_local_tensor_meta_stmts(
         if (
             selected := selected_arms.get((getattr(stmt, "lineno", -1), getattr(stmt, "col_offset", -1)))
         ) is not None:
-            body = stmt.body if selected else stmt.orelse
+            body, discarded = (stmt.body, stmt.orelse) if selected else (stmt.orelse, stmt.body)
+            # A variant referenced only in a folded arm is still emitted. Infer
+            # its parameters at its exact source site, without merging that arm
+            # into the environment used by subsequent live calls.
+            if (
+                stop_at_call is not None
+                and discarded
+                and discarded[0].lineno
+                <= stop_at_call.lineno
+                <= (discarded[-1].end_lineno or discarded[-1].lineno)
+            ):
+                body = discarded
             selected_yields.update(BodyTransformer.selected_yield_assignments(body))
             return walk(body)
         dim_mark, tensor_mark, tuple_mark = len(dim_undo), len(tensor_undo), len(tuple_undo)

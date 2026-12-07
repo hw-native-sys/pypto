@@ -10,6 +10,7 @@
 """Device validation worker: reject compilation and expose graph counters."""
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pypto.torch
@@ -18,6 +19,7 @@ from pypto.jit.decorator import JITFunction
 from pypto.runtime import ChipWorker
 from pypto.runtime.kernel.context import KernelState
 from pypto.runtime.kernel_compiler import KernelCompiler
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 
 from examples.models.deepseek_v4_flash.runner import Runner
 from examples.models.deepseek_v4_flash.vllm_ascend_worker import DeepSeekPyPTOAscendWorker
@@ -50,6 +52,11 @@ class ValidationWorker(DeepSeekPyPTOAscendWorker):
         if heap_bytes is None:
             super().load_model()
         else:
+            # The executor only propagates EngineDeadError to the client. Keep
+            # this negative test's native bind diagnostic with its worker PID.
+            log_dir = Path(self.vllm_config.additional_config["validation_log_dir"])
+            with (log_dir / f"worker-{os.getpid()}.log").open("w") as log:
+                os.dup2(log.fileno(), 2)
             initialize = pypto.torch.init
 
             def constrained_init(**kwargs):
@@ -64,6 +71,47 @@ class ValidationWorker(DeepSeekPyPTOAscendWorker):
         token = super()._forward(runner, tokens)
         self._forward_steps += 1
         return token
+
+    def validate_peer_errors(self, prompt: list[int]) -> int:
+        """Exercise the production broadcast and first-capture paths on every worker."""
+        runner = self._runner
+        assert runner is not None and self._capture and runner.position > 0
+        position = runner.position
+        if self.rank == 0:
+            with runner.npu.stream(runner.stream):
+                runner.buffers["decode"]["logits"][0].fill_(float("nan"))
+        try:
+            runner.finish_step(1)
+        except RuntimeError as exc:
+            if "nonfinite logits" not in str(exc):
+                raise
+        else:
+            raise AssertionError("A rank accepted the nonfinite logits")
+        assert runner.position == position
+
+        runner.npu.synchronize()
+        self._reset_acl_graphs()
+        runner.reset()
+        capture = ACLGraphWrapper.__call__
+        message = "injected ACL graph capture failure on rank 1"
+
+        def fail_one_capture(wrapper):
+            result = capture(wrapper)
+            if self.rank == 1:
+                raise RuntimeError(message)
+            return result
+
+        with patch.object(ACLGraphWrapper, "__call__", fail_one_capture):
+            try:
+                self._forward(runner, prompt)
+            except RuntimeError as exc:
+                if message not in str(exc):
+                    raise
+            else:
+                raise AssertionError("A rank replayed after a peer capture failure")
+        assert self._runner is None and not self._acl_graphs
+        assert runner.state is not None and runner.state.state is KernelState.CLOSED
+        return self.rank
 
     def validate_shutdown_sync_error(self) -> int:
         runner = self._runner

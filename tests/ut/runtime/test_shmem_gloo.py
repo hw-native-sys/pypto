@@ -117,3 +117,8 @@ def test_explicit_full_world_gloo_bootstraps_once(monkeypatch):
     assert enabled == ["3"] and dist.group.WORLD is world and world.backend == "hccl"
     with pytest.raises(RuntimeError, match="different WORLD or Gloo group"):
         acquire(other)
+    world.backend = "gloo"
+    with pytest.raises(RuntimeError, match="already bound to an explicit Gloo group"):
+        acquire(world)
+    assert enabled == ["3"]
+    assert len(registered) == 1

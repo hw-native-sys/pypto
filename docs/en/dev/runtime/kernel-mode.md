@@ -780,6 +780,15 @@ different-input and repeated-input requests; Capture reuses two graphs per rank
 (prefill and decode). These results cover the fixed single-sequence workload,
 not arbitrary prompt lengths or concurrent requests.
 
+For A/B/A request reuse, first run the native probe with `--backend native
+--reuse-prompts --output native.json`. Run the PyPTO probe with the same prompt
+and step count and add `--reuse-prompts --reference native.json`. All three
+requests must match their native token sequences. Use `--inject-peer-errors`
+in a separate PyPTO graph run to check that nonfinite logits on rank zero and
+a first-capture error on rank one reach every worker before replay. The HBG
+`--expect-prepare-failure` check requires a worker's native heap-capacity
+diagnostic as well as engine termination.
+
 The prefill compilation uses `deepseek_fullnet_compile_probe.py --phase prefill
 --execution kernel --fuse-head` and produces `kernel-<runtime>-prefill-head`.
 Combining the two stages in one entry avoids retaining a separate full-size
@@ -837,7 +846,8 @@ done
 ```
 
 Run prefill preparation successfully before decode: it writes `global.pt`,
-`global-metadata.json`, `prefill.pt` and `cache-zero.pt`; decode reuses these and
+`global-metadata.json`, `prefill.pt`, `cache-zero.pt` and the deterministic
+`nz-upload-check.pt` fixture for the optional `check-nz-upload` device probe. Decode reuses the prepared inputs and
 writes `decode.pt` into the same directory. Do not proceed after a failed step.
 Compile the KERNEL pair and check its ABI entirely on CPU before allocating
 any devices:

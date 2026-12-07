@@ -21,14 +21,26 @@ from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.param_info import _to_torch_dtype
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
-from pypto.torch.launch import _load_native
-from safetensors import safe_open
 
-from examples.distributed.gloo_shmem_utils import load_eager_kernel, run_eager_kernel
+from examples.distributed.gloo_shmem_utils import close_kernel_runner, load_eager_kernel, run_eager_kernel
 
 from .weights import upload_packed_nz
 
 logger = logging.getLogger(__name__)
+
+
+RUNTIME_NAMES = {"hbg": "host_build_graph", "tmr": "tensormap_and_ringbuffer"}
+
+
+def load_runtime_kernel(directory: Path, runtime: str, phase: str) -> CompiledArtifact:
+    artifact = load_eager_kernel(directory)
+    expected = RUNTIME_NAMES[runtime]
+    if artifact.runtime_name != expected:
+        raise ValueError(
+            f"{phase} artifact uses {artifact.runtime_name!r}, expected {expected!r} "
+            f"for requested runtime {runtime!r}"
+        )
+    return artifact
 
 
 def communication_templates(artifact: CompiledArtifact) -> dict[str, torch.Tensor]:
@@ -66,11 +78,10 @@ class Runner:
         self.sidecar = sidecar
         self.rank = rank
         self.local_rank = local_rank
-        runtime_names = {"hbg": "host_build_graph", "tmr": "tensormap_and_ringbuffer"}
-        if runtime not in runtime_names:
+        if runtime not in RUNTIME_NAMES:
             raise ValueError(f"Unknown DeepSeek runtime {runtime!r}; expected hbg or tmr")
         self.runtime = runtime
-        self.runtime_name = runtime_names[runtime]
+        self.runtime_name = RUNTIME_NAMES[runtime]
         self.capture = capture
         self.gloo_group = gloo_group
         self.position = 0
@@ -78,21 +89,17 @@ class Runner:
         self.windows = []
         self.window_values = []
         self.programs = {
-            "prefill": load_eager_kernel(artifacts / f"kernel-{runtime}-prefill-head"),
-            "decode": load_eager_kernel(artifacts / f"kernel-{runtime}-decode"),
+            "prefill": load_runtime_kernel(artifacts / f"kernel-{runtime}-prefill-head", runtime, "prefill"),
+            "decode": load_runtime_kernel(artifacts / f"kernel-{runtime}-decode", runtime, "decode"),
         }
-        for phase, artifact in self.programs.items():
-            if artifact.runtime_name != self.runtime_name:
-                raise ValueError(
-                    f"{phase} artifact uses {artifact.runtime_name!r}, expected {self.runtime_name!r} "
-                    f"for requested runtime {runtime!r}"
-                )
         self.window_templates = {phase: communication_templates(p) for phase, p in self.programs.items()}
         self.device = torch.device(f"npu:{local_rank}")
         self.npu = torch.npu
         self.stream = self.npu.Stream(device=local_rank)
 
     def load(self) -> None:
+        from safetensors import safe_open  # noqa: PLC0415
+
         prepared = {
             phase: torch.load(self.inputs / f"{phase}.pt", weights_only=True, mmap=True)
             for phase in ("prefill", "decode")
@@ -238,16 +245,19 @@ class Runner:
         token = torch.zeros(1, dtype=torch.int64)
         if self.rank == 0:
             logits = self.buffers[phase]["logits"][0].cpu()
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("DeepSeek produced nonfinite logits")
-            token[0] = logits.argmax()
+            # Vocabulary IDs are nonnegative. Broadcast the error sentinel
+            # through the same collective so every peer leaves this step.
+            token[0] = logits.argmax() if torch.isfinite(logits).all() else -1
         # Only owner 0 has an active logit row. This is scheduler control data,
         # outside the model graph; all ranks need the same next input token.
         dist.broadcast(token, src=0, group=self.gloo_group)
+        next_token = int(token[0])
+        if next_token < 0:
+            raise RuntimeError("DeepSeek produced nonfinite logits")
         self.position += n_tok
         if not self.capture:
             self.state.drain()
-        return int(token[0])
+        return next_token
 
     def forward(self, tokens: list[int]) -> int:
         n_tok, prefill = self.prepare_step(tokens)
@@ -256,26 +266,4 @@ class Runner:
         return self.finish_step(n_tok)
 
     def close(self, reset_graphs: Callable[[], None] | None = None) -> None:
-        sync_error = None
-        try:
-            try:
-                self.npu.synchronize()
-            except RuntimeError as exc:
-                # A fence can report an earlier asynchronous error. Require a
-                # successful device-wide fence before destroying replayable graphs.
-                sync_error = exc
-                self.npu.synchronize()
-            if reset_graphs is not None:
-                reset_graphs()
-        except BaseException as exc:
-            # The worker process is exiting. Pin both the buffers and the graph
-            # owner across Python finalization if use or destruction is unresolved.
-            _load_native().retain_until_exit((self, reset_graphs))
-            if self.state is not None:
-                self.state.retain_shutdown_failure(exc)
-            raise
-        if self.state is not None:
-            # close() also retires failed submissions before closing the worker.
-            self.state.close()
-        if sync_error is not None:
-            raise sync_error
+        close_kernel_runner(self, reset_graphs)

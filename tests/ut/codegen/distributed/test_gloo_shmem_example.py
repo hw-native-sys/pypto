@@ -26,6 +26,7 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir._compile_contract import analyze_contract
 from pypto.ir.compiled_artifact import CompiledArtifact
 
+from examples.distributed import gloo_shmem_utils
 from examples.distributed.gloo_shmem_utils import compile_eager_kernel, load_eager_kernel
 from examples.models.deepseek_v4_flash import runner as deepseek_runner
 from examples.models.qwen3_tp import runner as qwen_runner
@@ -268,8 +269,10 @@ def test_deepseek_rejects_mismatched_artifacts_before_device_setup(
         )
 
 
-def test_deepseek_close_retries_fence_before_destroying_graphs():
-    runner = deepseek_runner.Runner.__new__(deepseek_runner.Runner)
+@pytest.mark.parametrize("runner_class", [deepseek_runner.Runner, qwen_runner.Runner])
+def test_runner_close_retries_fence_before_destroying_graphs(runner_class):
+    runner = runner_class.__new__(runner_class)
+    runner.graphs = {}
     events = Mock()
     runner.npu, runner.state = events.npu, events.state
     error = RuntimeError("asynchronous error")
@@ -286,11 +289,13 @@ def test_deepseek_close_retries_fence_before_destroying_graphs():
 
 
 @pytest.mark.parametrize("failure", ["fence", "reset"])
-def test_deepseek_close_retains_owners_when_teardown_is_unsafe(monkeypatch, failure):
-    runner = deepseek_runner.Runner.__new__(deepseek_runner.Runner)
+@pytest.mark.parametrize("runner_class", [deepseek_runner.Runner, qwen_runner.Runner])
+def test_runner_close_retains_owners_when_teardown_is_unsafe(monkeypatch, failure, runner_class):
+    runner = runner_class.__new__(runner_class)
+    runner.graphs = {}
     runner.npu, runner.state = Mock(), Mock()
     reset, native = Mock(), Mock()
-    monkeypatch.setattr(deepseek_runner, "_load_native", lambda: native)
+    monkeypatch.setattr(gloo_shmem_utils, "_load_native", lambda: native)
     error = RuntimeError(failure)
     if failure == "fence":
         runner.npu.synchronize.side_effect = [RuntimeError("first fence failed"), error]
@@ -300,9 +305,53 @@ def test_deepseek_close_retains_owners_when_teardown_is_unsafe(monkeypatch, fail
         runner.close(reset)
     assert raised.value is error
     assert reset.call_count == (0 if failure == "fence" else 1)
-    native.retain_until_exit.assert_called_once_with((runner, reset))
+    ((retained_runner, retained_reset),) = native.retain_until_exit.call_args.args
+    assert retained_runner is runner and callable(retained_reset)
     runner.state.retain_shutdown_failure.assert_called_once_with(error)
     runner.state.close.assert_not_called()
+
+
+def test_deepseek_nonfinite_owner_releases_peer_without_advancing(monkeypatch):
+    sent = []
+
+    def broadcast(token, src, group):
+        assert src == 0
+        if sent:
+            token.copy_(sent[0])
+        else:
+            sent.append(token.clone())
+
+    monkeypatch.setattr(deepseek_runner.dist, "broadcast", broadcast)
+    for rank in (0, 1):
+        runner = deepseek_runner.Runner.__new__(deepseek_runner.Runner)
+        runner.rank, runner.position, runner.gloo_group = rank, 0, Mock(spec=torch.distributed.ProcessGroup)
+        runner.stream = Mock()
+        runner.buffers = {"prefill": {"logits": torch.tensor([[float("nan")]])}}
+        with pytest.raises(RuntimeError, match="nonfinite logits"):
+            runner.finish_step(1)
+        assert runner.position == 0
+    assert sent[0].item() == -1
+
+
+@pytest.mark.parametrize("failed_here", [True, False])
+def test_capture_reports_peer_failure_before_replay(monkeypatch, failed_here):
+    group = Mock(spec=torch.distributed.ProcessGroup)
+    local = RuntimeError("injected capture failure")
+    monkeypatch.setattr(gloo_shmem_utils.dist, "get_world_size", lambda pg: 2)
+
+    def exchange(errors, message, *, group):
+        assert message == (str(local) if failed_here else None)
+        errors[:] = [None, str(local)]
+
+    monkeypatch.setattr(gloo_shmem_utils.dist, "all_gather_object", exchange)
+    with pytest.raises(RuntimeError, match="injected capture failure") as error:
+        with gloo_shmem_utils.collective_graph_capture(group):
+            if failed_here:
+                raise local
+    if failed_here:
+        assert error.value is local
+    else:
+        assert "rank 1" in str(error.value)
 
 
 if __name__ == "__main__":
