@@ -655,7 +655,7 @@ class Before:
             initialize(program)
 
 
-@pytest.mark.parametrize("setup", ["loop-seed", "mask-join"])
+@pytest.mark.parametrize("setup", ["loop-seed", "loop-result", "mask-join"])
 def test_static_mask_holes_persist_through_control_flow(setup):
     source = """            seed = pl.reg.active_mask(0, lanes=64)
             for i, (mask,) in pl.range(1, init_values=(seed,)):
@@ -668,6 +668,11 @@ def test_static_mask_holes_persist_through_control_flow(setup):
             else:
                 prefix = pl.reg.active_mask(1, lanes=64)
                 mask = pl.yield_(prefix)
+            _ = pl.reg.store(buffer, value=value, mask=mask)"""
+    elif setup == "loop-result":
+        source = """            seed = pl.reg.active_mask(0, lanes=64)
+            for i, (carry,) in pl.range(2, init_values=(seed,)):
+                mask = pl.yield_(carry)
             _ = pl.reg.store(buffer, value=value, mask=mask)"""
     program = parse_program(f"""
 import pypto.language as pl

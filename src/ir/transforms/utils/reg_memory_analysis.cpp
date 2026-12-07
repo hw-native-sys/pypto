@@ -286,15 +286,6 @@ class InitializationChecker : public IRVisitor {
       for (const auto& change : common) Add(change.root, change.begin, change.end);
       for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
         BindYield(stmt->return_vars_[i], then_yields[i], else_yields[i]);
-        const auto left = masks_.find(AsVarLike(stmt->then_body_->yield_values_[i]).get());
-        const auto right = masks_.find(AsVarLike(stmt->else_body_->yield_values_[i]).get());
-        if (left != masks_.end() && right != masks_.end()) {
-          auto& joined = masks_[stmt->return_vars_[i].get()] = left->second;
-          for (const auto& [group, active] : right->second) {
-            if (joined.size() >= kMaxMaskPatterns && !joined.count(group)) continue;
-            joined[group] = std::max(joined[group], active);
-          }
-        }
       }
     }
   }
@@ -380,17 +371,14 @@ class InitializationChecker : public IRVisitor {
   void BindLoop(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
                 const ControlFlowBodyPtr& body, std::optional<int64_t> trips) {
     for (size_t i = 0; i < carries.size(); ++i) {
-      if (trips == 0) BindAlias(results[i], carries[i]->initValue_);
-      if (trips == 1 || body->yield_values_[i] == carries[i]) {
-        BindAlias(carries[i], carries[i]->initValue_);
-      }
-      if (!As<TileType>(carries[i]->GetType())) continue;
       if (trips == 0 || body->yield_values_[i] == carries[i]) {
         BindAlias(carries[i], carries[i]->initValue_);
         BindAlias(results[i], carries[i]);
-      } else {
+      } else if (trips == 1) {
+        BindAlias(carries[i], carries[i]->initValue_);
+      } else if (As<TileType>(carries[i]->GetType())) {
         // Rebinding may select different storage on each iteration.
-        aliases_[carries[i].get()] = trips == 1 ? Root(carries[i]->initValue_) : nullptr;
+        aliases_[carries[i].get()] = nullptr;
         aliases_[results[i].get()] = nullptr;
       }
     }
@@ -469,6 +457,7 @@ class InitializationChecker : public IRVisitor {
     std::optional<int64_t> origin;
     std::optional<Intervals> ranges;
     std::vector<YieldCoverage> fields;
+    const MaskPatterns* masks = nullptr;
   };
 
   [[nodiscard]] YieldCoverage ReadCoverage(const ExprPtr& value) const {
@@ -490,7 +479,8 @@ class InitializationChecker : public IRVisitor {
     auto root = Root(value);
     auto origin = TileByteOrigin(tile, /*logical=*/true);
     const auto bytes = DenseTileBytes(tile);
-    YieldCoverage result{root, origin, std::nullopt, {}};
+    YieldCoverage result{root, origin, std::nullopt, {}, nullptr};
+    if (auto it = masks_.find(AsVarLike(value).get()); it != masks_.end()) result.masks = &it->second;
     if (!root || !origin || (!IsSelected(root) && HasDynamicExtents(tile)) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - *origin) {
       return result;
@@ -537,6 +527,14 @@ class InitializationChecker : public IRVisitor {
   }
 
   void BindYield(const VarPtr& result, const YieldCoverage& left, const YieldCoverage& right) {
+    if (left.masks && right.masks) {
+      auto& joined = masks_[result.get()] = *left.masks;
+      for (const auto& [group, active] : *right.masks) {
+        if (joined.size() >= kMaxMaskPatterns && !joined.count(group)) continue;
+        joined[group] = std::max(joined[group], active);
+      }
+      return;
+    }
     if (auto tuple = As<TupleType>(result->GetType())) {
       const auto count = std::min(left.fields.size(), right.fields.size());
       auto fields = std::make_shared<std::vector<ExprPtr>>();
