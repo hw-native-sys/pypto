@@ -20,7 +20,6 @@ from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir import IRBuilder
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
-from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.runtime import RunConfig
 
 _TQUANT_MX_RAW = ir.get_op("tile.tquant_mx_raw").name
@@ -33,12 +32,16 @@ def _optimize(program):
     return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
 
 
-def _generate_mlir(program):
-    optimized = _optimize(program)
+def _generate_mlir(program, planner=passes.MemoryPlanner.PYPTO):
+    with passes.PassContext([], memory_planner=planner):
+        optimized = _optimize(program)
     target = next(
         function for function in optimized.functions.values() if ir.is_incore_type(function.func_type)
     )
-    return codegen.PTOCodegen().generate(ir.Program([target], target.name, optimized.span))
+    return codegen.PTOCodegen().generate(
+        ir.Program([target], target.name, optimized.span),
+        emit_tile_addr=planner != passes.MemoryPlanner.PTOAS,
+    )
 
 
 def _assemble_a5(mlir, tmp_path):
@@ -128,6 +131,9 @@ class TestQuantMxCodegen:
             (pl.BF16, 16, 1, 1, 32, 128),
             (pl.FP32, 32, 1, 1, 64, 128),
             (pl.BF16, 64, 0, 2, 64, 64),
+            (pl.BF16, 64, 0, 1, 128, 160),
+            (pl.BF16, 64, 0, 1, 160, 160),
+            (pl.BF16, 16, 1, 2, 32, 64),
         ],
     )
     def test_raw_workspace_geometry_assembles(
@@ -141,14 +147,40 @@ class TestQuantMxCodegen:
             ):
                 values = pl.tile.load(src, [0, 0], [rows, 64])
                 amax = pl.tile.create([scratch_rows, scratch_cols], dtype)
-                scaling = pl.tile.set_validshape(
-                    pl.tile.create([scratch_rows, scale_cols], dtype), scratch_rows, scratch_cols
-                )
+                scaling = pl.tile.set_validshape(pl.tile.create([scratch_rows, scale_cols], dtype), 1, 8)
                 quant, _exp = pl.tile.quant_mx_raw(values, amax, scaling, group_axis=axis)
                 pl.tile.store(quant, [0, 0], out)
 
         cpp = _assemble_a5(_generate_mlir(Program), tmp_path)
         assert f"TQUANT<{axis}, pto::MxQuantAlg::OcpMxFp8E4M3>" in cpp
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_raw_uses_boxed_workspace_storage(self, planner, tmp_path):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def boxed_scratch(self, src: pl.Tensor[[16, 64], pl.BF16], out: pl.Tensor[[16, 64], pl.INT8]):
+                values = pl.tile.load(src, [0, 0], [16, 64])
+                amax: pl.Tile[
+                    [32, 32],
+                    pl.BF16,
+                    pl.Mem.Vec,
+                    pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major),
+                ] = pl.tile.create([32, 32], pl.BF16, target_memory=pl.Mem.Vec)
+                window = pl.tile.slice(amax, [16, 32], [16, 0])
+                scaling = pl.tile.create([1, 128], pl.BF16)
+                quant, _ = pl.tile.quant_mx_raw(values, window, scaling, group_axis=1)
+                pl.tile.store(quant, [0, 0], out)
+
+        if planner == passes.MemoryPlanner.PTOAS:
+            with pytest.raises(ValueError, match="level2 cannot rebind boxed TQUANT scratch"):
+                _generate_mlir(Program, planner)
+            return
+        mlir = _generate_mlir(Program, planner)
+        assert re.search(r"pto.tile_buf_addr %slice_view\b", mlir)
+        assert "tquant_max_static = pto.alloc_tile addr" in mlir
+        assert "TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("algorithm", ["ocp", "nv"])
@@ -397,8 +429,6 @@ class TestQuantMxCodegen:
     @pytest.mark.parametrize(
         ("group_axis", "algorithm"),
         # Every combination PTOAS v0.72 accepts for MXFP8: axis0 takes both
-        # algorithms for all three source dtypes, axis1 takes NV only for FP32
-        # (its B16 flat NV path does not exist in the pinned pto-isa).
         [(1, "ocp"), (0, "ocp"), (0, "nv"), (1, "nv")],
     )
     def test_mxfp8_source_and_algorithm_matrix(self, source, group_axis, algorithm):
@@ -422,12 +452,6 @@ class TestQuantMxCodegen:
                     pl.store(quant, [0, 0], out)
 
             return Program
-
-        if algorithm == "nv" and group_axis == 1 and source != pl.FP32:
-            # The parser rejects it while deducing the op, before any codegen.
-            with pytest.raises(InvalidOperationError, match="axis1 FP16/BF16 NV"):
-                build()
-            return
 
         mlir = _generate_mlir(build())
         tquant = next(line for line in mlir.splitlines() if "pto.tquant.mx" in line)

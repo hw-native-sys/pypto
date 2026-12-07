@@ -169,7 +169,8 @@ Ascend950 accepts `pl.NHWC`, `pl.NCHW`, and `pl.NCDHW`. Ascend910 accepts
 `[32, 32]` INT32 Acc and `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`,
 `pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
 writes channels 16–47 and columns 8–23. Offsets and sizes follow the declared
-axis order. Omitting `shapes` selects the full destination shape.
+axis order. Omitting `shapes` selects the full destination shape. The A2/A3 ISA also supports
+`NDC1HWC0`; lowering and verifying its implicit C0 dimension is tracked in [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) for v0.79.
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
@@ -221,9 +222,8 @@ the original view's pitch.
 
 The A5 instruction reads full 64-element source vectors, including the
 last partial vector. Both backends require a 32-byte-aligned physical row.
-Ascend910 masks the tail using the valid width. On Ascend950 the physical row
-must cover the valid columns rounded up to 64 elements. With a runtime valid
-width on Ascend950, the physical width must be a multiple of 64 elements.
+Ascend910 masks the tail using the valid width. On Ascend950 the final vector read must fit the source allocation.
+Either pad the row width or reserve unused rows after the final valid row.
 For a `[16, 96]` tensor, `pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 allocates the required tile width and reads the 96 valid columns.
 

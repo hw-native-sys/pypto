@@ -1286,7 +1286,7 @@ class RowWiseCoefficientMutator : public IRMutator {
       if (IsOp(call, "tile.dequant")) {
         // TDEQUANT broadcasts column zero. Keep CPU simulation and device row reads identical.
         const auto cols = As<ConstInt>(GetValidShape(As<TileType>(args[i]->GetType()))[1]);
-        needs_copy |= cols && cols->value_ > 1;
+        needs_copy |= !cols || cols->value_ != 1;
       }
       if (tensor) {
         const auto coefficient = As<TileType>(args[i]->GetType());

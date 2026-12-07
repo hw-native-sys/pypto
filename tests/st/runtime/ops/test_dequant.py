@@ -15,8 +15,10 @@ import torch
 from harness import st
 
 
-def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows, wide_layout=None):
-    physical_width = (width + 63) // 64 * 64
+def _dequant_program(
+    src_dtype, width, offset_rows, coeff_cols, valid_rows, wide_layout=None, spare_rows=False
+):
+    physical_width = width if spare_rows else (width + 63) // 64 * 64
     offset_cols = 16 if offset_rows == 1 else coeff_cols
 
     scale_shape = [coeff_cols, 16] if wide_layout == "dn" else [16, coeff_cols]
@@ -33,7 +35,9 @@ def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows, wide
         if coeff_cols == 1:
             scales = pl.tile.load(scale, [0, 0], [16, 1], valid_shape=[valid_rows, 1])
             offsets = pl.tile.load(offset, [0, 0], [offset_rows, offset_cols])
-            if offset_rows == 1:
+            if spare_rows:
+                offsets = pl.tile.set_validshape(offsets, valid_rows, 1)
+            elif offset_rows == 1:
                 offsets = pl.tile.reshape(offsets, [16, 1])
             elif offset_rows != 16:
                 if valid_rows == 16:
@@ -73,6 +77,8 @@ def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows, wide
 def _dequant_cases():
     for src_dtype, torch_dtype, width, offset_rows, coeff_cols, valid_rows, suffix in (
         (pl.INT8, torch.int8, 32, 16, 1, 16, "columns"),
+        (pl.INT8, torch.int8, 32, 16, 1, 15, "spare_rows"),
+        (pl.INT16, torch.int16, 16, 16, 1, 13, "spare_rows"),
         (pl.INT16, torch.int16, 96, 16, 1, 16, "columns"),
         (pl.INT8, torch.int8, 64, 32, 1, 16, "column_view"),
         (pl.INT8, torch.int8, 64, 32, 1, 10, "explicit_valid_view"),
@@ -94,7 +100,15 @@ def _dequant_cases():
         start = 1 if coeff_cols > 1 and valid_rows != 16 else 0
         wide_layout = {"wide_coefficients_nd": "nd", "wide_coefficients_dn": "dn"}.get(suffix)
         yield st.case(
-            _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows, wide_layout),
+            _dequant_program(
+                src_dtype,
+                width,
+                offset_rows,
+                coeff_cols,
+                valid_rows,
+                wide_layout,
+                spare_rows=suffix == "spare_rows",
+            ),
             source,
             scale.T.contiguous() if wide_layout == "dn" else scale,
             offset.T.contiguous() if wide_layout == "dn" else offset,

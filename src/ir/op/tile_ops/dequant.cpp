@@ -38,10 +38,15 @@ TileTypePtr CheckParameter(const ExprPtr& value, const ExprPtr& valid_rows, cons
 
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
   CHECK_SPAN(view.valid_shape.size() == 2, value->span_) << "tile.dequant requires 2D parameter valid shapes";
+  const auto rows = As<ConstInt>(view.valid_shape[0]);
+  const auto physical_rows = As<ConstInt>(tile->shape_[0]);
+  CHECK_SPAN(!rows || (rows->value_ >= 0 && (!physical_rows || rows->value_ <= physical_rows->value_)),
+             value->span_)
+      << "tile.dequant requires " << role << " valid rows to fit its physical shape";
   const auto valid_cols = As<ConstInt>(view.valid_shape[1]);
   const auto physical_cols = As<ConstInt>(tile->shape_[1]);
-  CHECK_SPAN(view.slayout == TileLayout::none_box && valid_cols && valid_cols->value_ > 0 && physical_cols &&
-                 valid_cols->value_ <= physical_cols->value_ &&
+  CHECK_SPAN(view.slayout == TileLayout::none_box && physical_cols && physical_cols->value_ > 0 &&
+                 (!valid_cols || (valid_cols->value_ > 0 && valid_cols->value_ <= physical_cols->value_)) &&
                  (view.blayout == TileLayout::row_major || view.blayout == TileLayout::col_major),
              value->span_)
       << "tile.dequant requires " << role
@@ -66,6 +71,12 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
 
   CHECK_SPAN(src_view.valid_shape.size() == 2, source_span)
       << "tile.dequant requires a 2D source valid shape";
+
+  const auto rows = As<ConstInt>(src->shape_[0]);
+  const auto valid_rows = As<ConstInt>(src_view.valid_shape[0]);
+  CHECK_SPAN(!valid_rows || (valid_rows->value_ >= 0 && (!rows || valid_rows->value_ <= rows->value_)),
+             source_span)
+      << "tile.dequant source valid rows must fit the physical tile";
 
   auto scale = CheckParameter(args[1], src_view.valid_shape[0], "scale");
   auto offset = CheckParameter(args[2], src_view.valid_shape[0], "offset");

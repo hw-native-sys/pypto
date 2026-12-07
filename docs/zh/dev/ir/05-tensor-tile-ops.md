@@ -155,7 +155,7 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`，
 `pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
 写入第 16–47 个通道和第 8–23 列（从 0 开始计数）。偏移与窗口大小均按声明的轴顺序填写；
-省略 `shapes` 时取整个目标张量的形状。
+省略 `shapes` 时取整个目标张量的形状。A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验问题由 [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) 跟踪。
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
 Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
@@ -194,7 +194,7 @@ FP32 Acc 还支持 FP8E4M3FN 和 HF8，写回 GM 时也可输出 FP32。
 拷贝按原视图的步长读取有效系数。
 
 两个后端均要求源 tile 的物理行按 32 字节对齐。Ascend910 根据有效列数掩蔽尾块。
-Ascend950 始终读取完整的 64 元素源向量，物理列数至少达到有效列数向上取整到 64 的倍数后的值。有效列数在运行时确定时，物理列数须为 64 的倍数。
+Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在源 tile 的物理容量内，可以增加物理列数，也可以在有效行后预留足够的空行。
 例如，对于形状为 `[16, 96]` 的张量，`pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 会分配所需的物理列数，并读取 96 列有效数据。
 

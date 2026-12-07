@@ -118,27 +118,22 @@ def quant_mx_raw(
     FP4 output halves physical and valid columns; native FP4 additionally
     requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
 
-    The source and both workspaces use unboxed row-major tiles. Both workspaces
-    use the source dtype and need the physical capacity required by TQUANT. Axis0 workspaces must have
-    valid shape ``[valid_rows/32, valid_cols]`` and the source's physical column
-    stride. Axis1 takes either the flat valid shape
-    ``[1, valid_rows*valid_cols/32]`` or the grouped ``[valid_rows, valid_cols/32]``
-    one, and a multi-row axis1 workspace must be compact. Flat axis1 ``scaling``
-    capacity rounds the group count up to a whole vector length: 128 elements for
-    FP16/BF16, 64 for FP32, doubled when an FP32 source takes the unrolled path
-    -- over 1024 physical elements, with *both* the physical element count and
-    ``valid_rows * physical_cols`` a multiple of 256, so a partial valid region
-    can keep the single-buffer size.
+    The source is row-major and unboxed. Both write-only workspaces use the source
+    dtype. Their physical storage covers the group count on axis1, doubled for
+    scaling on the unrolled FP32 path. Axis0 needs one source row pitch per
+    group row. The workspaces' own valid shapes do not determine these addresses.
+    Use a contiguous region within a workspace tile. PTOAS v0.79 rounds flat
+    axis1 scaling capacity to 128 elements for B16 or 64 for FP32. Boxed
+    workspaces require the PYPTO or DSA_RP memory planner in this version.
     FP4E2M1X2 returns native carriers; MXFP8 returns
     INT8 carrier bytes. Exponents are flat by default on axis1 and grouped on axis0.
-    Set ``canonical_axis1=True`` for FP32 axis1 inputs with at least two valid
-    rows. This mode permits padded input columns and returns a UINT8
+    Set ``canonical_axis1=True`` for padded input columns and a UINT8
     exponent tile with valid shape ``[valid_rows, valid_cols/32]`` and a
-    32-byte aligned row stride. Both workspaces must hold a compact prefix
-    of ``valid_rows*valid_cols/32`` values with 32-byte aligned physical rows.
-    Use one flat workspace row when a grouped row is too narrow.
+    32-byte aligned row stride. PTOAS v0.79 accepts this mode for FP32 with
+    at least two valid rows and rejects flat axis1 B16 NV quantization.
     ``interleave=True`` interleaves adjacent axis0 exponent groups along columns;
-    FP16/BF16 physical and valid source rows must then be divisible by 64.
+    Physical and valid source rows must then be divisible by 64. PTOAS v0.79
+    accepts interleaved FP16/BF16 sources.
     """
     call_expr = _ir_ops.tquant_mx_raw(
         src.unwrap(),

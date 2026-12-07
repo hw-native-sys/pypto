@@ -88,7 +88,17 @@ def test_dequant_source_vector_support_depends_on_target(src_dtype, src_cols, va
     assert get_backend_instance(BackendType.Ascend910).check_op_support(call).supported
     a5 = get_backend_instance(BackendType.Ascend950).check_op_support(call)
     assert not a5.supported
-    assert "physical source columns to cover every 64-element vector" in a5.reason
+    assert "source storage to cover every 64-element vector" in a5.reason
+
+
+def test_dequant_checks_source_row_capacity():
+    span = ir.Span.unknown()
+    source_type = ir.TileType([16, 32], pl.INT8, tile_view=ir.TileView([17, 32]))
+    params = ir.TileType([17, 1], pl.FP32)
+    with pytest.raises(ValueError, match="valid rows must fit the physical tile"):
+        ir.op.tile.dequant(
+            ir.Var("src", source_type, span), ir.Var("scale", params, span), ir.Var("offset", params, span)
+        )
 
 
 def test_dequant_a5_rejects_unpadded_tile(tmp_path):
@@ -102,7 +112,7 @@ def test_dequant_a5_rejects_unpadded_tile(tmp_path):
         coeff = pl.tile.load(scale, [0, 0], [16, 1])
         return pl.tile.store(pl.tile.dequant(values, coeff, coeff), [0, 0], out)
 
-    with pytest.raises(RuntimeError, match="every 64-element vector"):
+    with pytest.raises(RuntimeError, match="64-element vector"):
         kernel.compile(config=RunConfig(backend_type=BackendType.Ascend950, save_kernels_dir=str(tmp_path)))
 
 

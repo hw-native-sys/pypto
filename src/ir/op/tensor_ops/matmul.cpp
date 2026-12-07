@@ -299,8 +299,6 @@ TypePtr DeduceTensorQuantMxType(const std::vector<ExprPtr>& args,
       << kOpName << " requires quant_scale_alg 'ocp' or 'nv', but got " << algorithm;
   CHECK_SPAN(dtype != DataType::FP8E5M2 || algorithm == "ocp", span)
       << kOpName << " requires OCP for FP8E5M2";
-  CHECK_SPAN(algorithm != "nv" || group_axis != 1 || src->dtype_ == DataType::FP32, span)
-      << kOpName << " does not support axis1 FP16/BF16 NV quantization in PTOAS";
 
   auto dim0 = As<ConstInt>(src->shape_[0]);
   auto k = As<ConstInt>(src->shape_[1]);

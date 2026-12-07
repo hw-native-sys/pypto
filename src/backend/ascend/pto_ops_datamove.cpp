@@ -1403,6 +1403,74 @@ static StaticValidTileView EmitStaticValidTileView(codegen::PTOCodegen& codegen,
   return {view, static_type};
 }
 
+// TQUANT addresses its write-only scratch by a flat group index (axis1) or
+// by the source row pitch (axis0). Describe those same bytes to PTOAS.
+static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, const ir::ExprPtr& operand,
+                                               int64_t pitch, int64_t valid_rows, int64_t valid_cols,
+                                               const std::string& name) {
+  const auto tile = As<ir::TileType>(operand->GetType());
+  const auto rows = As<ir::ConstInt>(tile->shape_[0])->value_;
+  const auto cols = As<ir::ConstInt>(tile->shape_[1])->value_;
+  const int64_t elements = rows * cols;
+  if (pitch == 0) pitch = elements;
+  auto dim = [&](int64_t value) -> ExprPtr {
+    return std::make_shared<ir::ConstInt>(value, DataType::INDEX, operand->span_);
+  };
+  ir::TileView view;
+  view.valid_shape = {dim(valid_rows), dim(valid_cols)};
+  auto descriptor = [&](int64_t r, int64_t c, const ir::TileView& valid) {
+    return codegen.GetViewTileBufTypeStringFromTileType(std::make_shared<ir::TileType>(
+        std::vector<ExprPtr>{dim(r), dim(c)}, tile->dtype_, std::nullopt, valid, ir::MemorySpace::Vec));
+  };
+  const auto target_type = descriptor(elements / pitch, pitch, view);
+  auto value = codegen.GetExprAsCode(operand);
+  auto type = GetViewSourceType(codegen, operand);
+  for (const auto* window = codegen.FindSubviewAncestor(value); window;
+       window = codegen.FindSubviewAncestor(window->source_ssa)) {
+    const bool column_major = window->source_type.find("blayout=col_major") != std::string::npos;
+    const bool boxed = window->source_type.find("slayout=none_box") == std::string::npos;
+    // Subviews use whole fractals when boxed. One outer group of rows (or
+    // columns in DN) occupies consecutive bytes even for a partial-width cut.
+    const auto box = ir::tile_view_semantics::GetBoxedTileAlignment(*tile);
+    const int64_t inner_rows = boxed && box ? box->rows : 1;
+    const int64_t inner_cols = boxed && box ? box->cols : 1;
+    const bool contiguous = column_major
+                                ? window->view_rows == window->source_rows || window->view_cols == inner_cols
+                                : window->view_cols == window->source_cols || window->view_rows == inner_rows;
+    CHECK_SPAN(contiguous, operand->span_)
+        << "TQUANT scratch must occupy contiguous storage within its parent tile";
+  }
+  if (type == target_type) return {value, type};
+  const auto target = codegen.NewNamedTemp(name);
+  if (ir::tile_view_semantics::GetEffectiveTileView(*tile).slayout == ir::TileLayout::none_box) {
+    if (elements % pitch != 0) {
+      const auto flat_type = descriptor(1, elements, {});
+      const auto flat = codegen.NewNamedTemp(name + "_flat");
+      codegen.Emit(flat + " = pto.treshape " + value + " : " + type + " -> " + flat_type);
+      const int64_t prefix = (elements / pitch) * pitch;
+      type = descriptor(1, prefix, {});
+      value = codegen.NewNamedTemp(name + "_prefix");
+      const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+      codegen.Emit(value + " = pto.subview " + flat + "[" + zero + ", " + zero + "] sizes [1, " +
+                   std::to_string(prefix) + "] : " + flat_type + " -> " + type);
+    }
+    codegen.Emit(target + " = pto.treshape " + value + " : " + type + " -> " + target_type);
+  } else {
+    // PTOAS cannot reshape a boxed tile to ND. The actual tile handle includes
+    // any subview offset and selected buffer slot.
+    CHECK_SPAN(codegen.EmitTileAddr(), operand->span_)
+        << "PTOAS v0.79 level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or "
+           "DSA_RP planner";
+    const auto pointer_type = "!pto.ptr<" + codegen.GetTypeString(tile->dtype_) + ", ub>";
+    const auto pointer = codegen.NewNamedTemp(name + "_ptr");
+    const auto address = codegen.NewNamedTemp(name + "_addr");
+    codegen.Emit(pointer + " = pto.tile_buf_addr " + value + " : " + type + " -> " + pointer_type);
+    codegen.Emit(address + " = pto.castptr " + pointer + " : " + pointer_type + " -> i64");
+    codegen.Emit(target + " = pto.alloc_tile addr = " + address + " : " + target_type);
+  }
+  return {target, target_type};
+}
+
 // Helper for tile.tquant_mx_raw (value-returning MX block-32 quant) → pto.tquant.mx:
 //   pto.tquant.mx ins(src : src_ty)
 //                 outs(dst, scale, max, scaling : dst_ty, scale_ty, max_ty, scaling_ty)
@@ -1424,14 +1492,23 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
 
   // Every TQUANT operand must take the static-valid bridge (see EmitStaticValidTileView).
   auto src_view = EmitStaticValidTileView(codegen, op->args_[0], "tquant_src_static");
-  auto max_view = EmitStaticValidTileView(codegen, op->args_[1], "tquant_max_static");
-  auto scaling_view = EmitStaticValidTileView(codegen, op->args_[2], "tquant_scaling_static");
+  const int group_axis = op->GetKwarg<int>("group_axis", 1);
+  const auto source = As<ir::TileType>(op->args_[0]->GetType());
+  const auto valid = ir::GetValidShape(source);
+  const int64_t rows = As<ir::ConstInt>(valid[0])->value_;
+  const int64_t cols = As<ir::ConstInt>(valid[1])->value_;
+  const int64_t pitch = group_axis == 0 ? As<ir::ConstInt>(source->shape_[1])->value_ : 0;
+  const int64_t scratch_rows = group_axis == 0 ? rows / 32 : 1;
+  const int64_t scratch_cols = group_axis == 0 ? cols : rows * (cols / 32);
+  auto max_view =
+      EmitMxWorkspaceView(codegen, op->args_[1], pitch, scratch_rows, scratch_cols, "tquant_max_static");
+  auto scaling_view =
+      EmitMxWorkspaceView(codegen, op->args_[2], pitch, scratch_rows, scratch_cols, "tquant_scaling_static");
   auto dst_view = EmitStaticValidTileView(codegen, outs[0].var, "tquant_dst_static");
   auto scale_view = EmitStaticValidTileView(codegen, outs[1].var, "tquant_exp_static");
 
   std::ostringstream oss;
   oss << "pto.tquant.mx ins(" << src_view.ssa << " : " << src_view.type;
-  const int group_axis = op->GetKwarg<int>("group_axis", 1);
   INTERNAL_CHECK_SPAN(group_axis == 0 || group_axis == 1, op->span_)
       << "Internal error: tile.tquant_mx_raw group_axis must be 0 or 1";
   oss << ") outs(" << dst_view.ssa << ", " << scale_view.ssa << ", " << max_view.ssa << ", "

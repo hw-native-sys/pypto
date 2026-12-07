@@ -84,22 +84,6 @@ void CheckFp4QuantSource(const TileTypePtr& src, DataType dtype, int group_axis,
   }
 }
 
-int64_t GetStaticElementCount(const TileTypePtr& type, const std::string& operand, const std::string& op_name,
-                              const Span& span) {
-  const TileView view = tile_view_semantics::GetEffectiveTileView(*type);
-  int64_t count = 1;
-  // PTOAS TQUANT/X2ZZ need static positive valid extents (see EmitStaticValidTileView).
-  for (const auto& dim_expr : view.valid_shape) {
-    auto dim = As<ConstInt>(dim_expr);
-    CHECK_SPAN(dim && dim->value_ > 0, span)
-        << "The operator " << op_name << " requires " << operand << " to have a static positive valid_shape";
-    CHECK_SPAN(count <= std::numeric_limits<int64_t>::max() / dim->value_, span)
-        << "The operator " << op_name << " " << operand << " valid element count overflows int64";
-    count *= dim->value_;
-  }
-  return count;
-}
-
 int64_t GetStaticPhysicalElementCount(const TileTypePtr& type, const std::string& operand,
                                       const std::string& op_name, const Span& span) {
   int64_t count = 1;
@@ -138,16 +122,13 @@ DataType ParseDtype(const std::vector<std::pair<std::string, std::any>>& kwargs)
 }
 
 std::string CheckQuantAlgorithm(const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                DataType src_dtype, int group_axis, const std::string& op_name,
-                                const Span& span) {
+                                const std::string& op_name, const Span& span) {
   std::string algorithm = "ocp";
   for (const auto& [key, value] : kwargs) {
     if (key == "quant_scale_alg") algorithm = AnyCast<std::string>(value, "kwarg key: quant_scale_alg");
   }
   CHECK_SPAN(algorithm == "ocp" || algorithm == "nv", span)
       << "The operator " << op_name << " requires quant_scale_alg 'ocp' or 'nv', but got " << algorithm;
-  CHECK_SPAN(algorithm != "nv" || group_axis != 1 || src_dtype == DataType::FP32, span)
-      << "The operator " << op_name << " does not support axis1 FP16/BF16 NV quantization in PTOAS";
   return algorithm;
 }
 
@@ -182,7 +163,7 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
   const DataType dst_dtype =
       dtype == DataType::FP8E5M2 ? dtype : ResolveMxQuantType(dtype, kOpName, span).public_dst_dtype;
   CheckFp4QuantSource(src_type, dtype, group_axis, kOpName, span);
-  const auto algorithm = CheckQuantAlgorithm(kwargs, src_type->dtype_, group_axis, kOpName, span);
+  const auto algorithm = CheckQuantAlgorithm(kwargs, kOpName, span);
   if (dtype == DataType::FP8E5M2) {
     CHECK_SPAN(algorithm == "ocp", span) << "The operator " << kOpName << " requires OCP for FP8E5M2";
     const TileView source_view = tile_view_semantics::GetEffectiveTileView(*src_type);
@@ -242,152 +223,26 @@ TypePtr DeducePublicTQuantMxType(const std::vector<ExprPtr>& args,
   return std::make_shared<TupleType>(std::vector<TypePtr>{dst_type, scale_type});
 }
 
-// Physical geometry PTOAS reads off the raw TQUANT workspaces, gathered so the
-// checks below do not need a dozen parameters.
-struct MxRawWorkspaceGeometry {
-  DataType src_dtype;
-  int64_t src_physical_rows;
-  int64_t src_physical_cols;
-  int64_t valid_rows;
-  int64_t grouped_rows;
-  int64_t grouped_cols;
-  int64_t groups;
-  int group_axis;
-};
-
-int64_t AlignUp(int64_t value, int64_t alignment) {
-  return (value + (alignment - 1)) / alignment * alignment;
-}
-
-// Bytes pto.tquant.mx needs in the axis1 `scaling` workspace. PTOAS sizes it
-// from the group count rounded up to a vector length, not from the group count
-// itself (verifyTQuantMxAxis1Flat): FP32 rounds to 64 elements and doubles the
-// buffer on the unrolled large-source path, B16 rounds to 128. LowerCompositeOps
-// already allocates exactly this for the public op; the raw op has to check it
-// because its caller supplies the buffer.
-int64_t Axis1FlatScalingBytes(const MxRawWorkspaceGeometry& g, const std::string& op_name, const Span& span) {
-  constexpr int64_t kFp32ScaleAlignment = 64;
-  constexpr int64_t kB16ScaleAlignment = 128;
-  constexpr int64_t kFp32UnrollMinElements = 1024;
-  constexpr int64_t kFp32UnrollMultiple = 256;
-  const bool is_fp32 = g.src_dtype == DataType::FP32;
-  int64_t scale_elements = g.groups;
-  if (is_fp32) {
-    CHECK_SPAN(g.src_physical_rows <= std::numeric_limits<int64_t>::max() / g.src_physical_cols, span)
-        << "The operator " << op_name << " source element count overflows int64";
-    const int64_t physical_elements = g.src_physical_rows * g.src_physical_cols;
-    const int64_t valid_elements = g.valid_rows * g.src_physical_cols;
-    const bool unroll = physical_elements > kFp32UnrollMinElements &&
-                        physical_elements % kFp32UnrollMultiple == 0 &&
-                        valid_elements % kFp32UnrollMultiple == 0;
-    if (unroll) {
-      CHECK_SPAN(scale_elements <= std::numeric_limits<int64_t>::max() / 2, span)
-          << "The operator " << op_name << " unrolled scale scratch size overflows int64";
-      scale_elements *= 2;
-    }
+void CheckRawWorkspaceCapacity(const TileTypePtr& type, const char* role, int64_t required,
+                               const std::string& op_name, const Span& span) {
+  CHECK_SPAN(type->shape_.size() == 2, span) << "The operator " << op_name << " requires a 2D " << role;
+  const auto physical = GetStaticPhysicalElementCount(type, role, op_name, span);
+  CHECK_SPAN(physical <= std::numeric_limits<int64_t>::max() / static_cast<int64_t>(type->dtype_.GetByte()),
+             span)
+      << "The operator " << op_name << " " << role << " capacity overflows int64 in bytes";
+  CHECK_SPAN(physical >= required, span) << "The operator " << op_name << " requires " << role
+                                         << " capacity for " << required << " elements, but got " << physical;
+  const auto view = tile_view_semantics::GetEffectiveTileView(*type);
+  CHECK_SPAN(view.valid_shape.size() == 2, span)
+      << "The operator " << op_name << " requires a 2D " << role << " valid_shape";
+  for (size_t dim = 0; dim < 2; ++dim) {
+    const auto extent = As<ConstInt>(view.valid_shape[dim]);
+    CHECK_SPAN(!extent || (extent->value_ >= 0 && extent->value_ <= As<ConstInt>(type->shape_[dim])->value_),
+               span)
+        << "The operator " << op_name << " requires " << role << " valid extents to fit its physical shape";
   }
-  const int64_t alignment = is_fp32 ? kFp32ScaleAlignment : kB16ScaleAlignment;
-  // CheckSrcBasics has already restricted the source to FP16 / BF16 / FP32, so
-  // the element size is 2 or 4; bind it to a checked local because the overflow
-  // guard below divides by it.
-  const int64_t element_bytes = static_cast<int64_t>(g.src_dtype.GetByte());
-  INTERNAL_CHECK_SPAN(element_bytes > 0, span)
-      << "Internal error: an MX quantization source dtype must have a positive byte size";
-  // Round up first, then guard the byte multiply: the alignment is measured in
-  // elements, so reserving it in bytes leaves too little element headroom and
-  // AlignUp itself could overflow.
-  CHECK_SPAN(scale_elements <= std::numeric_limits<int64_t>::max() - (alignment - 1), span)
-      << "The operator " << op_name << " aligned scale scratch size overflows int64";
-  const int64_t aligned_elements = AlignUp(scale_elements, alignment);
-  CHECK_SPAN(aligned_elements <= std::numeric_limits<int64_t>::max() / element_bytes, span)
-      << "The operator " << op_name << " aligned scale scratch byte size overflows int64";
-  return aligned_elements * element_bytes;
 }
 
-// PTOAS treats max/scaling as physical buffers, so a matching *valid* element
-// count is not sufficient: axis0 fixes their valid shape and row stride
-// (verifyTQuantMxAxis0Aux), and axis1 sizes `scaling` by an aligned group count
-// (verifyTQuantMxAxis1Flat). Reject an unusable workspace here rather than
-// leaving it for the assembler.
-void CheckRawWorkspaceGeometry(const TileTypePtr& max_type, const TileTypePtr& scaling_type,
-                               const MxRawWorkspaceGeometry& g, const std::string& op_name,
-                               const Span& span) {
-  const std::vector<std::pair<TileTypePtr, const char*>> workspaces = {{max_type, "max scratch"},
-                                                                       {scaling_type, "scaling scratch"}};
-  for (const auto& [type, name] : workspaces) {
-    CHECK_SPAN(type->shape_.size() == 2, span) << "The operator " << op_name << " requires a 2D " << name;
-    auto physical_cols = As<ConstInt>(type->shape_[1]);
-    CHECK_SPAN(physical_cols && physical_cols->value_ > 0, span)
-        << "The operator " << op_name << " requires a static positive " << name << " column count";
-    const TileView view = tile_view_semantics::GetEffectiveTileView(*type);
-    // An explicit TileView may carry a rank that disagrees with the tile's
-    // physical shape, and nothing has rejected that yet at this point, so check
-    // before indexing.
-    CHECK_SPAN(view.valid_shape.size() == 2, span)
-        << "The operator " << op_name << " requires a 2D " << name << " valid_shape, but got rank "
-        << view.valid_shape.size();
-    auto valid_rows = As<ConstInt>(view.valid_shape[0]);
-    auto valid_cols = As<ConstInt>(view.valid_shape[1]);
-    CHECK_SPAN(valid_rows && valid_cols, span)
-        << "The operator " << op_name << " requires a static " << name << " valid_shape";
-    const int64_t physical_elements = GetStaticPhysicalElementCount(type, name, op_name, span);
-    if (g.group_axis == 0) {
-      // Axis0 has no legacy-flat workspace form.
-      CHECK_SPAN(valid_rows->value_ == g.grouped_rows && valid_cols->value_ == g.grouped_cols, span)
-          << "The operator " << op_name << " requires group_axis=0 " << name << " valid_shape ["
-          << g.grouped_rows << ", " << g.grouped_cols << "], but got [" << valid_rows->value_ << ", "
-          << valid_cols->value_ << "]";
-      CHECK_SPAN(physical_cols->value_ == g.src_physical_cols, span)
-          << "The operator " << op_name << " requires group_axis=0 " << name
-          << " to keep the source's physical column stride (" << g.src_physical_cols << "), but got "
-          << physical_cols->value_;
-      CHECK_SPAN(g.grouped_rows <= std::numeric_limits<int64_t>::max() / g.src_physical_cols, span)
-          << "The operator " << op_name << " workspace capacity overflows int64";
-      const int64_t required = g.grouped_rows * g.src_physical_cols;
-      CHECK_SPAN(physical_elements >= required, span)
-          << "The operator " << op_name << " requires group_axis=0 " << name << " capacity for " << required
-          << " elements, but got " << physical_elements;
-    } else {
-      // Axis1 takes either the legacy-flat `[1, groups]` workspace or a
-      // canonical `[M, K/32]` one; a multi-row workspace must form a compact
-      // physical prefix (mxRequireCompact).
-      const bool flat = valid_rows->value_ == 1 && valid_cols->value_ == g.groups;
-      const bool canonical = valid_rows->value_ == g.grouped_rows && valid_cols->value_ == g.grouped_cols;
-      CHECK_SPAN(flat || canonical, span)
-          << "The operator " << op_name << " requires group_axis=1 " << name << " valid_shape [1, "
-          << g.groups << "] or [" << g.grouped_rows << ", " << g.grouped_cols << "], but got ["
-          << valid_rows->value_ << ", " << valid_cols->value_ << "]";
-      CHECK_SPAN(valid_cols->value_ <= physical_cols->value_, span)
-          << "The operator " << op_name << " requires group_axis=1 " << name
-          << " valid columns to fit in one physical row";
-      CHECK_SPAN(valid_rows->value_ == 1 || physical_cols->value_ == valid_cols->value_, span)
-          << "The operator " << op_name << " requires a multi-row group_axis=1 " << name
-          << " to be compact: its physical column stride (" << physical_cols->value_
-          << ") must equal its valid column count (" << valid_cols->value_ << ")";
-      CHECK_SPAN(physical_elements >= g.groups, span)
-          << "The operator " << op_name << " requires group_axis=1 " << name << " capacity for " << g.groups
-          << " elements, but got " << physical_elements;
-    }
-  }
-  if (g.group_axis != 1) return;
-  const int64_t required_bytes = Axis1FlatScalingBytes(g, op_name, span);
-  const int64_t scaling_elements =
-      GetStaticPhysicalElementCount(scaling_type, "scaling scratch", op_name, span);
-  const int64_t scaling_element_bytes = static_cast<int64_t>(scaling_type->dtype_.GetByte());
-  INTERNAL_CHECK_SPAN(scaling_element_bytes > 0, span)
-      << "Internal error: a scaling workspace dtype must have a positive byte size";
-  // The element count is the caller's metadata, bounded only by int64, so check
-  // it before converting a capacity that large into bytes.
-  CHECK_SPAN(scaling_elements <= std::numeric_limits<int64_t>::max() / scaling_element_bytes, span)
-      << "The operator " << op_name << " scaling scratch physical capacity overflows int64 in bytes";
-  const int64_t scaling_bytes = scaling_elements * scaling_element_bytes;
-  CHECK_SPAN(scaling_bytes >= required_bytes, span)
-      << "The operator " << op_name << " requires group_axis=1 scaling scratch capacity of " << required_bytes
-      << " bytes (the " << g.groups << " groups rounded up to a whole vector length), "
-      << "but got " << scaling_bytes;
-}
-
-// Raw tile.tquant_mx_raw: (src, max_ws, scaling_ws) -> TupleType{INT8 or packed FP4, UINT8 exp}.
 // max/scaling are write-only workspace inputs (gather_compare tmp style).
 TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
@@ -401,17 +256,17 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
   const DataType dtype = ParseDtype(kwargs);
   const int group_axis = ParseGroupAxis(kwargs, kOpName, span, /*required=*/true);
   const MxQuantTypeInfo type_info = ResolveMxQuantType(dtype, kOpName, span);
-  CheckQuantAlgorithm(kwargs, src_type->dtype_, group_axis, kOpName, span);
+  CheckQuantAlgorithm(kwargs, kOpName, span);
   bool interleave = false;
   bool canonical_axis1 = false;
   for (const auto& [key, value] : kwargs) {
     if (key == "interleave") interleave = AnyCast<bool>(value, "kwarg key: interleave");
     if (key == "canonical_axis1") canonical_axis1 = AnyCast<bool>(value, "kwarg key: canonical_axis1");
   }
-  CHECK_SPAN(!canonical_axis1 || (group_axis == 1 && src_type->dtype_ == DataType::FP32), span)
-      << "The operator " << kOpName << " canonical_axis1 requires axis1 FP32 source";
-  CHECK_SPAN(!interleave || (group_axis == 0 && src_type->dtype_ != DataType::FP32), span)
-      << "The operator " << kOpName << " interleave requires axis0 FP16/BF16 source";
+  CHECK_SPAN(!canonical_axis1 || group_axis == 1, span)
+      << "The operator " << kOpName << " canonical_axis1 requires group_axis=1";
+  CHECK_SPAN(!interleave || group_axis == 0, span)
+      << "The operator " << kOpName << " interleave requires group_axis=0";
 
   if (dtype == DataType::FP4E2M1X2) {
     CHECK_SPAN(src_type->dtype_ == DataType::FP16 || src_type->dtype_ == DataType::BF16, span)
@@ -442,14 +297,10 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
         << " requires physical columns divisible by 64 for MXFP4 carrier row alignment";
   }
   if (group_axis == 1) {
-    // PTOAS selects the legacy flat form when the exponent has one physical
-    // row and rejects a canonical exponent with only one valid row.
-    CHECK_SPAN(!canonical_axis1 || valid_rows->value_ > 1, span)
-        << "The operator " << kOpName << " canonical_axis1 requires at least two valid source rows";
     CHECK_SPAN(canonical_axis1 || valid_cols->value_ == dim1_const->value_, span)
         << "The operator " << kOpName
         << " axis1 flat exponents require physical columns equal valid columns; "
-           "use canonical_axis1 for padded FP32 columns";
+           "use canonical_axis1 for padded columns";
     CHECK_SPAN(valid_cols->value_ % kMXGroupSize == 0, span)
         << "The operator " << kOpName << " requires K divisible by " << kMXGroupSize
         << " for group_axis=1, but got " << valid_cols->value_;
@@ -470,53 +321,21 @@ TypePtr DeduceRawTQuantMxType(const std::vector<ExprPtr>& args,
       << src_type->dtype_.ToString() << "), but got "
       << (scaling_type ? scaling_type->dtype_.ToString() : std::string("<non-tile>"));
 
-  for (const auto& [type, name] : {std::pair{src_type, "src"}, std::pair{max_type, "max scratch"},
-                                   std::pair{scaling_type, "scaling scratch"}}) {
-    const auto view = tile_view_semantics::GetEffectiveTileView(*type);
-    CHECK_SPAN(view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box, span)
-        << "The operator " << kOpName << " requires a row-major unboxed " << name << " tile";
-  }
-
+  CHECK_SPAN(src_view.blayout == TileLayout::row_major && src_view.slayout == TileLayout::none_box, span)
+      << "The operator " << kOpName << " requires a row-major unboxed src tile";
   const int64_t grouped_rows = group_axis == 0 ? valid_rows->value_ / kMXGroupSize : valid_rows->value_;
   const int64_t grouped_cols = group_axis == 0 ? valid_cols->value_ : valid_cols->value_ / kMXGroupSize;
   CHECK_SPAN(grouped_rows <= std::numeric_limits<int64_t>::max() / grouped_cols, span)
       << "The operator " << kOpName << " scale-group count overflows int64";
   const int64_t groups = grouped_rows * grouped_cols;
   auto make_dim = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
-  if (canonical_axis1) {
-    // Both scratch descriptors address the same compact prefix in PTO-ISA.
-    // Flat storage permits small group counts per row, where the canonical
-    // scratch row would be narrower than a 32-byte Vec allocation unit.
-    constexpr int64_t kFp32ElementsPerVecBlock = 8;
-    const std::vector<ExprPtr> grouped_shape = {make_dim(grouped_rows), make_dim(grouped_cols)};
-    const std::vector<ExprPtr> flat_shape = {make_dim(1), make_dim(groups)};
-    auto check_scratch = [&](const TileTypePtr& type, const char* operand) {
-      const TileView view = tile_view_semantics::GetEffectiveTileView(*type);
-      const auto rows = type->shape_.size() == 2 ? As<ConstInt>(type->shape_[0]) : nullptr;
-      const auto cols = type->shape_.size() == 2 ? As<ConstInt>(type->shape_[1]) : nullptr;
-      const bool grouped = rows && cols && rows->value_ >= grouped_rows && cols->value_ == grouped_cols &&
-                           tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, grouped_shape);
-      const bool flat = rows && cols && rows->value_ == 1 && cols->value_ >= groups &&
-                        tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, flat_shape);
-      CHECK_SPAN((grouped || flat) && cols->value_ % kFp32ElementsPerVecBlock == 0, span)
-          << "The operator " << kOpName << " requires " << operand << " scratch to have valid shape ["
-          << grouped_rows << ", " << grouped_cols << "] or [1, " << groups
-          << "] in a compact physical prefix with a 32-byte aligned row; "
-             "use the flat shape when a grouped row is too narrow";
-    };
-    check_scratch(max_type, "max");
-    check_scratch(scaling_type, "scaling");
-  } else {
-    CHECK_SPAN(GetStaticElementCount(max_type, "max scratch", kOpName, span) == groups, span)
-        << "The operator " << kOpName << " requires max scratch valid element count " << groups;
-    CHECK_SPAN(GetStaticElementCount(scaling_type, "scaling scratch", kOpName, span) == groups, span)
-        << "The operator " << kOpName << " requires scaling scratch valid element count " << groups;
-    CheckRawWorkspaceGeometry(
-        max_type, scaling_type,
-        MxRawWorkspaceGeometry{src_type->dtype_, dim0_const->value_, dim1_const->value_, valid_rows->value_,
-                               grouped_rows, grouped_cols, groups, group_axis},
-        kOpName, span);
-  }
+  const int64_t physical_elements = GetStaticPhysicalElementCount(src_type, "source", kOpName, span);
+  const int64_t required = group_axis == 0 ? grouped_rows * dim1_const->value_ : groups;
+  const bool unroll = group_axis == 1 && !canonical_axis1 && src_type->dtype_ == DataType::FP32 &&
+                      physical_elements > 1024 && physical_elements % 256 == 0 &&
+                      (valid_rows->value_ * dim1_const->value_) % 256 == 0;
+  CheckRawWorkspaceCapacity(max_type, "max scratch", required, kOpName, span);
+  CheckRawWorkspaceCapacity(scaling_type, "scaling scratch", unroll ? 2 * required : required, kOpName, span);
 
   TileView dst_view;
   std::vector<ExprPtr> dst_shape = src_type->shape_;

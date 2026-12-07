@@ -536,12 +536,19 @@ static OpSupportResult CheckDequantSupport(AscendPtoTarget target, const CallPtr
   const auto valid = ir::GetValidShape(src);
   if (valid.size() != 2) return {OpSupportStatus::Unknown, "dequant requires 2D valid extents"};
   const auto valid_cols = As<ir::ConstInt>(valid[1]);
-  // A5 loads a full FP32 vector before masking. A2/A3 predicates its source reads.
+  // A5 reads 64 source values even for a masked tail. On a short row the last
+  // read may continue into unused rows in the same allocation.
   constexpr int64_t kVectorLanes = 64;
-  if ((valid_cols ? valid_cols->value_ : cols->value_) > cols->value_ / kVectorLanes * kVectorLanes) {
+  const auto rows = As<ir::ConstInt>(src->shape_[0]);
+  const auto valid_rows = As<ir::ConstInt>(valid[0]);
+  const int64_t width = valid_cols ? valid_cols->value_ : cols->value_;
+  const int64_t last_load_end = (width + kVectorLanes - 1) / kVectorLanes * kVectorLanes;
+  const int64_t spare_rows = rows && valid_rows ? rows->value_ - valid_rows->value_ : 0;
+  if ((!valid_rows || valid_rows->value_ > 0) && last_load_end > cols->value_ &&
+      spare_rows < (last_load_end - 1) / cols->value_) {
     return {OpSupportStatus::Unsupported,
-            "A5 tile.dequant requires physical source columns to cover every 64-element vector of the valid "
-            "columns. Pad the physical tile width and preserve its valid_shape"};
+            "A5 tile.dequant requires source storage to cover every 64-element vector through the final "
+            "valid row. Pad the physical width or reserve unused rows"};
   }
   return {OpSupportStatus::Supported, ""};
 }
