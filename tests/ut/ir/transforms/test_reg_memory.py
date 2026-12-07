@@ -655,5 +655,89 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("setup", ["loop-seed", "mask-join"])
+def test_static_mask_holes_persist_through_control_flow(setup):
+    source = """            seed = pl.reg.active_mask(0, lanes=64)
+            for i, (mask,) in pl.range(1, init_values=(seed,)):
+                _ = pl.reg.store(buffer, value=value, mask=mask)
+                result = pl.yield_(mask)"""
+    if setup == "mask-join":
+        source = """            if choose:
+                grouped = pl.reg.create_group_mask(1, num_groups=4, group_size=16)
+                mask = pl.yield_(grouped)
+            else:
+                prefix = pl.reg.active_mask(1, lanes=64)
+                mask = pl.yield_(prefix)
+            _ = pl.reg.store(buffer, value=value, mask=mask)"""
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, choose: pl.Scalar[pl.BOOL]):
+        buffer = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+{source}
+            loaded = pl.reg.load(buffer, 1, lanes=1)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_branch_yield_tracks_projected_tile_field(written):
+    rhs = "pl.tile.full([64], pl.FP32, 1.0)" if written else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, choose: pl.Scalar[pl.BOOL]):
+        if choose:
+            left = pl.tile.full([64], pl.FP32, 1.0)
+            joined = pl.yield_((left, 0))
+        else:
+            right = {rhs}
+            joined = pl.yield_((right, 0))
+        field = joined[0]
+        with pl.reg_scope():
+            loaded = pl.reg.load(field, lanes=64)
+""")
+    if written:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+def test_large_branch_coverage_keeps_static_gap_checked():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, choose: pl.Scalar[pl.BOOL]):
+        left = pl.tile.create([8192], pl.FP32, pl.Mem.Vec)
+        right = pl.tile.create([8192], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=2048, dtype=pl.FP32)
+            for_target_left = pl.reg.store(left, 0, value, block_stride=2)
+            for_target_left_again = pl.reg.store(left, 4096, value, block_stride=2)
+            for_target_right = pl.reg.store(right, 0, value, block_stride=2)
+            for_target_right_again = pl.reg.store(right, 4096, value, block_stride=2)
+            if choose:
+                joined = pl.yield_(left)
+            else:
+                joined = pl.yield_(right)
+            loaded = pl.reg.load(joined, 8, lanes=1)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

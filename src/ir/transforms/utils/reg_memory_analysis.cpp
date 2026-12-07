@@ -165,8 +165,9 @@ class InitializationChecker : public IRVisitor {
     }
     if (auto item = As<TupleGetItemExpr>(stmt->value_)) {
       auto fields = TupleFields(item->tuple_);
-      if (fields) {
-        BindAlias(stmt->var_, (*fields)[static_cast<size_t>(item->index_)]);
+      const auto index = static_cast<size_t>(item->index_);
+      if (fields && index < fields->size()) {
+        BindAlias(stmt->var_, (*fields)[index]);
       } else if (As<TileType>(stmt->var_->GetType())) {
         aliases_[stmt->var_.get()] = nullptr;
       }
@@ -188,12 +189,12 @@ class InitializationChecker : public IRVisitor {
       return;
     }
     if (IsOp(call, "reg.full_mask")) {
-      masks_[stmt->var_.get()] = {As<RegType>(stmt->var_->GetType())->GetShape(), 0};
+      masks_[stmt->var_.get()] = {{0, As<RegType>(stmt->var_->GetType())->GetShape()}};
     } else if (IsOp(call, "reg.active_mask") || IsOp(call, "reg.create_group_mask")) {
       if (auto active = As<ConstInt>(call->args_[0])) {
         const auto group =
             IsOp(call, "reg.active_mask") ? 0 : GetKwargOr<int>(call->kwargs_, "group_size", 1);
-        masks_[stmt->var_.get()] = {active->value_, group};
+        masks_[stmt->var_.get()] = {{group, active->value_}};
       }
     } else if (IsOp(call, "tile.move")) {
       CopyMove(stmt->var_, call->args_[0]);
@@ -285,9 +286,12 @@ class InitializationChecker : public IRVisitor {
         BindYield(stmt->return_vars_[i], then_yields[i], else_yields[i]);
         const auto left = masks_.find(AsVarLike(stmt->then_body_->yield_values_[i]).get());
         const auto right = masks_.find(AsVarLike(stmt->else_body_->yield_values_[i]).get());
-        if (left != masks_.end() && right != masks_.end() && left->second.group == right->second.group) {
-          masks_[stmt->return_vars_[i].get()] = {std::max(left->second.active, right->second.active),
-                                                 left->second.group};
+        if (left != masks_.end() && right != masks_.end()) {
+          auto& joined = masks_[stmt->return_vars_[i].get()] = left->second;
+          for (const auto& [group, active] : right->second) {
+            if (joined.size() >= kMaxMaskPatterns && !joined.count(group)) continue;
+            joined[group] = std::max(joined[group], active);
+          }
         }
       }
     }
@@ -301,6 +305,7 @@ class InitializationChecker : public IRVisitor {
     if (trips == 1) {
       for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
         const auto& value = stmt->body_->yield_values_[i];
+        BindAlias(stmt->return_vars_[i], value);
         auto coverage = ReadCoverage(value);
         BindYield(stmt->return_vars_[i], coverage, coverage);
       }
@@ -319,6 +324,8 @@ class InitializationChecker : public IRVisitor {
   // Analysis budget only, not a hardware/API lane limit. Large stores remain
   // legal; preinitialized destinations retain their complete incoming proof.
   static constexpr int64_t kMaxTrackedStoreBlocks = 256;
+  static constexpr size_t kMaxMaskPatterns = 64;
+  static constexpr size_t kMaxYieldFields = 256;
 
   struct Change {
     const Var* root;
@@ -336,11 +343,8 @@ class InitializationChecker : public IRVisitor {
   // Definite initialization, shared by all Tile aliases of a MemRef base.
   std::map<const Var*, Intervals> initialized_;
   // Static prefix and group masks. SSA identities keep arm-local facts scoped.
-  struct Mask {
-    int64_t active;
-    int64_t group;
-  };
-  std::map<const Var*, Mask> masks_;
+  using MaskPatterns = std::map<int64_t, int64_t>;
+  std::map<const Var*, MaskPatterns> masks_;
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
 
@@ -370,6 +374,9 @@ class InitializationChecker : public IRVisitor {
                 const ControlFlowBodyPtr& body, std::optional<int64_t> trips) {
     for (size_t i = 0; i < carries.size(); ++i) {
       if (trips == 0) BindAlias(results[i], carries[i]->initValue_);
+      if (trips == 1 || body->yield_values_[i] == carries[i]) {
+        BindAlias(carries[i], carries[i]->initValue_);
+      }
       if (!As<TileType>(carries[i]->GetType())) continue;
       if (trips == 0 || body->yield_values_[i] == carries[i]) {
         BindAlias(carries[i], carries[i]->initValue_);
@@ -416,11 +423,21 @@ class InitializationChecker : public IRVisitor {
     }
     const auto reg = As<RegType>(call->args_[2]->GetType());
     const auto it = masks_.find(AsVarLike(effect.mask).get());
-    auto [active, group] = it == masks_.end() ? Mask{reg->GetShape(), 0} : it->second;
     const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
+    if (it == masks_.end()) {
+      AddStore(root, begin, bytes, stride, reg->GetShape(), 0, reg->GetShape());
+    } else {
+      for (const auto& [group, active] : it->second) {
+        AddStore(root, begin, bytes, stride, reg->GetShape(), group, active);
+      }
+    }
+  }
+
+  void AddStore(const Var* root, int64_t begin, int64_t bytes, int64_t stride, int64_t lanes, int64_t group,
+                int64_t active) {
     if (active == 0) return;
     if (group == active) {
-      active = reg->GetShape();
+      active = lanes;
       group = 0;
     }
     if (stride == 1 && group == 0) {
@@ -429,8 +446,7 @@ class InitializationChecker : public IRVisitor {
     }
     const int64_t block = 32 / bytes;
     if (group > 0) {
-      const auto lanes = std::min(reg->GetShape(), kMaxTrackedStoreBlocks * block);
-      for (int64_t lane = 0; lane < lanes; ++lane) {
+      for (int64_t lane = 0; lane < std::min(lanes, kMaxTrackedStoreBlocks * block); ++lane) {
         if (lane % group >= active) continue;
         const auto start = begin + (lane / block) * stride * 32 + (lane % block) * bytes;
         Add(root, start, start + bytes);
@@ -444,17 +460,32 @@ class InitializationChecker : public IRVisitor {
   }
 
   struct YieldCoverage {
-    const Var* root;
+    const Var* root = nullptr;
     std::optional<int64_t> origin;
     std::optional<Intervals> ranges;
+    std::vector<YieldCoverage> fields;
   };
 
-  [[nodiscard]] YieldCoverage ReadCoverage(const ExprPtr& value, bool for_move = false) const {
+  [[nodiscard]] YieldCoverage ReadCoverage(const ExprPtr& value) const {
+    size_t budget = kMaxYieldFields;
+    return ReadCoverage(value, budget);
+  }
+
+  [[nodiscard]] YieldCoverage ReadCoverage(const ExprPtr& value, size_t& budget) const {
+    if (auto fields = TupleFields(value)) {
+      YieldCoverage result;
+      for (const auto& field : *fields) {
+        if (budget == 0) break;
+        --budget;
+        result.fields.push_back(ReadCoverage(field, budget));
+      }
+      return result;
+    }
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
     auto origin = TileByteOrigin(tile, /*logical=*/true);
     const auto bytes = DenseTileBytes(tile);
-    YieldCoverage result{root, origin, std::nullopt};
+    YieldCoverage result{root, origin, std::nullopt, {}};
     if (!root || !origin || HasDynamicExtents(tile) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - *origin) {
       return result;
@@ -469,7 +500,6 @@ class InitializationChecker : public IRVisitor {
       const auto end = std::min(it->second - *origin, bytes);
       if (end <= begin) continue;
       if (result.ranges->size() >= kMaxTrackedStoreBlocks) {
-        if (!for_move) result.ranges.reset();
         break;
       }
       result.ranges->emplace(begin, end);
@@ -487,7 +517,7 @@ class InitializationChecker : public IRVisitor {
       CoverView(result);
       return;
     }
-    auto coverage = ReadCoverage(source, /*for_move=*/true);
+    auto coverage = ReadCoverage(source);
     if (coverage.ranges) {
       AddCoverage(result, *coverage.ranges);
     } else {
@@ -502,6 +532,17 @@ class InitializationChecker : public IRVisitor {
   }
 
   void BindYield(const VarPtr& result, const YieldCoverage& left, const YieldCoverage& right) {
+    if (auto tuple = As<TupleType>(result->GetType())) {
+      const auto count = std::min(left.fields.size(), right.fields.size());
+      auto fields = std::make_shared<std::vector<ExprPtr>>();
+      for (size_t i = 0; i < count; ++i) {
+        auto field = std::make_shared<Var>(result->name_hint_, tuple->types_[i], result->span_);
+        BindYield(field, left.fields[i], right.fields[i]);
+        fields->push_back(std::move(field));
+      }
+      if (count > 0) tuples_[result.get()] = std::move(fields);
+      return;
+    }
     auto tile = As<TileType>(result->GetType());
     if (!tile) return;
     auto origin = TileByteOrigin(tile, /*logical=*/true);
