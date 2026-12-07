@@ -124,7 +124,9 @@ order and duplicate parameter identities are preserved. A `Submit` completion
 handle retains an unknown slot, and omitted runtime outputs never alias a caller
 argument. Unknown values retain their positions: `None` means that a complete
 parameter identity is unproven, not that storage is definitely fresh. Changed
-views and newly allocated buffers can both produce `None`.
+views and newly allocated buffers can both produce `None`. A Group/Spmd wrapper
+without an explicit return currently keeps tuple elements unknown: its ordinary
+whole-slot alias map is not an element-level proof.
 
 Direct and assigned tensor calls use the same strict analysis. Reached host helpers
 require normalized terminal returns; device branches require consensus. Tuple

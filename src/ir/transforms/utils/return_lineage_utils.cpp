@@ -1064,6 +1064,11 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
   }
   if (!index.first_return || index.first_return->value_.empty()) {
     if (IsWrapperType(func->func_type_)) {
+      // The implicit-wrapper map describes whole declared return slots. A
+      // tuple slot's parameter identity does not prove any element is that
+      // complete parameter. Keep element projection unknown until the wrapper
+      // analysis provides an element map; ordinary slot queries stay precise.
+      if (project_tuple) return record({});
       return record(MapWrapperReturnToParams(func, program));
     }
     return record({});

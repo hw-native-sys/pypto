@@ -382,5 +382,54 @@ class Program:
     torch.testing.assert_close(out, source)
 
 
+@pytest.mark.parametrize("wrapper_kind", ["Group", "Spmd"])
+@pytest.mark.parametrize("arity", [1, 2])
+def test_implicit_tuple_wrapper_does_not_reuse_whole_parameter_identity(wrapper_kind, arity):
+    # Ordinary return slots can alias a whole tuple parameter. That proof does
+    # not identify any delivered element as the complete tuple parameter.
+    tile = "pl.Tensor[[4, 16], pl.FP32]"
+    tuple_type = f"pl.Tuple[{', '.join([tile] * arity)}]"
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def inner(self, pair: {tuple_type}) -> {tuple_type}:
+        return pair
+    @pl.function(type=pl.FunctionType.{wrapper_kind})
+    def implicit(self, pair: {tuple_type}) -> {tuple_type}:
+        self.inner(pair)
+    @pl.function(type=pl.FunctionType.{wrapper_kind})
+    def explicit(self, pair: {tuple_type}) -> {tuple_type}:
+        return self.inner(pair)
+""")
+    before = program.as_python()
+    implicit = program.get_function("implicit")
+    explicit = program.get_function("explicit")
+    assert implicit is not None and explicit is not None
+    assert ir.returned_param_indices(implicit, program) == [0]
+    assert ir.delivered_param_indices(implicit, program) == [None] * arity
+    assert ir.delivered_param_indices(explicit, program) == [None] * arity
+    assert ir.returned_param_indices(implicit, program) == [0]
+    assert program.as_python() == before
+
+
+@pytest.mark.parametrize("wrapper_kind", ["Group", "Spmd"])
+def test_implicit_scalar_wrapper_retains_complete_parameter_identity(wrapper_kind):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def inner(self, value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+        return value
+    @pl.function(type=pl.FunctionType.{wrapper_kind})
+    def wrapper(self, value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+        self.inner(value)
+""")
+    wrapper = program.get_function("wrapper")
+    assert wrapper is not None
+    assert ir.returned_param_indices(wrapper, program) == [0]
+    assert ir.delivered_param_indices(wrapper, program) == [0]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
