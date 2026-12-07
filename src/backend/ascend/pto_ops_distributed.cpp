@@ -1442,8 +1442,6 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
   INTERNAL_CHECK_SPAN(dst && src, op->span_)
       << "Internal error: " << kind << " endpoints must be materialized tensor variables";
-  // The first tuple element borrows the submitted destination's view and storage.
-  cg.RegisterUrmaGetDestination(dst);
   const auto type = ir::AsTensorTypeLike(dst->GetType());
   const auto bits = type->dtype_.GetBit();
   CHECK_SPAN(bits >= 8 && bits % 8 == 0, op->span_) << op_name << " requires byte-sized elements";

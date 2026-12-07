@@ -2501,9 +2501,9 @@ def test_scatter_get_tensor_projections_share_the_submitted_window_view():
             dst = pl.tensor.view(window, [32], offsets=[32])
             pair = pld.tile.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(pair[1])
-            # Each projection borrows the same offset destination, including an inline operand.
+            pair_alias = pair  # A tuple copy still borrows the same offset destination.
             first = pair[0]
-            second = pair[0]
+            second = pair_alias[0]
             _, e1 = pld.tile.get_async(first, 1, src, session)
             pld.system.defer_wait_event(e1)
             _, e2 = pld.tile.get_async(second, 1, src, session)
@@ -2513,9 +2513,9 @@ def test_scatter_get_tensor_projections_share_the_submitted_window_view():
     mlir = _generate_mlir_a5(P)
     calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
     assert len(calls) == 4
-    destinations = {args.split(", ")[4] for args in calls}
-    assert len(destinations) == 1
-    assert f"{destinations.pop()} = pto.addptr" in mlir
+    (offset,) = re.findall(r"(%\w+) = arith.constant 32 : index", mlir)
+    (dst_ptr,) = re.findall(rf"(%\w+) = pto.addptr %\w+, {offset} :", mlir)
+    assert all(args.split(", ")[4] == dst_ptr for args in calls)
 
 
 @pytest.mark.parametrize("elements", [256 << 20, (256 << 20) + 1])

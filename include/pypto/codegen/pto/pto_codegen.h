@@ -742,9 +742,6 @@ class PTOCodegen : public CodegenBase {
   /// Declare a wrapper-defined URMA helper once per emitted module.
   void RegisterUrmaAdapter(const std::string& symbol, const std::string& signature);
 
-  /// Record the borrowed tensor returned in element zero of the current Scatter GET.
-  void RegisterUrmaGetDestination(const ir::VarPtr& destination);
-
   /**
    * @brief SSA name of the synthetic SPMD block_idx param.
    *
@@ -971,11 +968,8 @@ class PTOCodegen : public CodegenBase {
   ir::ProgramPtr vf_program_;
   ir::ProgramPtr scalar_offset_program_;
   std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
-  // Bound regions own cloned Vars referenced by emission state. Both these
-  // regions and tuple alias mappings are cleared on the next GenerateImpl;
-  // per-function identities remain distinct within a multi-entry generation.
+  // Bound regions own cloned Vars referenced by emission state until the next GenerateImpl.
   std::vector<ir::RegScopeStmtPtr> bound_vf_regions_;
-  std::map<const ir::Var*, std::vector<ir::ExprPtr>> vf_return_aliases_;
   bool TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
   void EmitVFHelperCall(const ir::RegScopeStmtPtr& scope);
   void EmitVFAdapter(const VFHelper& helper);
@@ -1444,8 +1438,9 @@ class PTOCodegen : public CodegenBase {
     /// the tuple Var. Built once on function entry so a multi-output emitter
     /// resolves its destinations by lookup rather than by rescanning the body.
     std::map<const ir::Var*, std::vector<ir::VarPtr>> tuple_element_index;
-    /// Tile async transfer result tuple to its borrowed destination tensor (element zero).
-    std::map<const ir::Var*, ir::VarPtr> urma_transfer_destinations;
+    /// Borrowed operands by tuple result and field index, from the op or VF return contract.
+    /// A null field keeps its ordinary result binding (e.g. a hardware event).
+    std::map<const ir::Var*, std::vector<ir::ExprPtr>> tuple_result_aliases;
 
     std::string current_expr_value;
     std::vector<std::string> yield_buffer;
@@ -1515,7 +1510,7 @@ class PTOCodegen : public CodegenBase {
       slot_index_ssa.clear();
 
       tuple_element_index.clear();
-      urma_transfer_destinations.clear();
+      tuple_result_aliases.clear();
       current_function.reset();
       current_result_var.reset();
       current_result_buf.clear();

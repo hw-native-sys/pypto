@@ -117,7 +117,7 @@ bool PTOCodegen::TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result
     BindVarToMlir(result, GetExprAsCode(aliases[0]));
     if (auto source = ir::AsVarLike(aliases[0])) fs_.tile_aliases[result.get()] = source;
   } else if (result) {
-    vf_return_aliases_[result.get()] = std::move(aliases);
+    fs_.tuple_result_aliases[result.get()] = std::move(aliases);
   }
   return true;
 }
