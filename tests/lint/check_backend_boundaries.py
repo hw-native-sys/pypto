@@ -10,16 +10,19 @@
 """Enforce the common backend boundary and ratchet existing target dispatch."""
 
 import argparse
+import ast
 import io
 import re
 import sys
 import tokenize
+from collections.abc import Iterator
 from pathlib import Path
 
-from _cpp_text import strip_cpp_comments
+from _cpp_text import CPP_RAW_STRING_START, strip_cpp_comments
 
 BACKEND_HEADER = "include/pypto/backend/common/backend.h"
 HANDLER_HEADER = "include/pypto/backend/common/backend_handler.h"
+RETIRED_HANDLER = re.compile(r"\b(?:BackendHandler|GetHandler|get_handler)\b")
 COMMON_PREFIXES = ("include/pypto/backend/common/", "src/backend/common/")
 ARCH_PREFIXES = ("include/pypto/backend/ascend/", "src/backend/ascend/", "python/pypto/backend/ascend/")
 COMMON_HEADERS = {
@@ -46,11 +49,12 @@ BACKEND_TYPE = re.compile(r"\bBackendType\s*::\s*Ascend(?:910B?|950)\b")
 # Keep architecture literals visible to the comparison matcher and mask other
 # literals so examples, document strings and generated code are not counted.
 CPP_LITERAL = re.compile(
-    r'R"(?P<delimiter>[^ ()\\\s]{0,16})\(.*?\)(?P=delimiter)"|"(?:\\.|[^"\\])*"|'
+    rf'{CPP_RAW_STRING_START.pattern}.*?\)(?P=delimiter)"|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\\n])'",
     re.DOTALL,
 )
 ARCH_LITERAL = re.compile(r"""(?:[rRuU])?(?P<quote>['"]{1,3})(?P<arch>a5|a2a3)(?P=quote)""")
+FSTRING_TEXT = {getattr(tokenize, name, None) for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END")}
 ARCH_CALL = r"\b(?:GetPtoTargetArch|get_pto_target_arch|GetTargetName|get_target_name)\s*\(\s*\)"
 COMPARISON = r"(?:==|!=|<=|>=|<|>|\bis(?:\s+not)?\b)"
 RECEIVER = r"(?:\b[\w:]+(?:\s*\((?:[^();{}\n]|\([^();{}\n]*\))*\))?\s*(?:->|\.|::)\s*)*"
@@ -62,12 +66,31 @@ def _cpp_code(text: str) -> str:
     return CPP_LITERAL.sub(lambda match: match[0] if ARCH_LITERAL.fullmatch(match[0]) else " @ ", text)
 
 
+def _fstring_values(node: ast.expr | None) -> Iterator[ast.expr]:
+    if isinstance(node, ast.JoinedStr):
+        for field in node.values:
+            if isinstance(field, ast.FormattedValue):
+                yield field.value
+                yield from _fstring_values(field.format_spec)
+
+
 def _python_code(text: str) -> str:
     tokens = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type == tokenize.COMMENT:
             continue
-        if token.type == tokenize.STRING:
+        if token.type in FSTRING_TEXT:
+            tokens.append(" @ ")
+        elif token.type == tokenize.STRING and token.string[:2].lower().startswith(("f", "rf")):
+            # Python 3.10 and 3.11 tokenize each f-string as a single STRING.
+            tokens.append(" @ ")
+            fstring = ast.parse(token.string, mode="eval").body
+            for value in _fstring_values(fstring):
+                segment = ast.get_source_segment(token.string, value)
+                if segment is not None:
+                    # Parentheses keep multiline expressions in their original continuation context.
+                    tokens.extend((_python_code(f"({segment})"), " @ "))
+        elif token.type == tokenize.STRING:
             literal = ARCH_LITERAL.fullmatch(token.string)
             tokens.append(f'"{literal["arch"]}"' if literal else " @ ")
         else:
@@ -88,29 +111,29 @@ def find_violations(root: Path) -> list[str]:
             if not path.is_file():
                 continue
             name = path.relative_to(root).as_posix()
-            if name.startswith(retired_dirs):
+            retired_dir = name.startswith(retired_dirs)
+            if retired_dir:
                 violations.append(f"{name}: Rule B: architecture files belong under backend/ascend/")
-                continue
             if path.suffix not in CPP_SUFFIXES | PYTHON_SUFFIXES:
-                continue
-            ascend_pto_ops = path.match("src/backend/ascend/pto_ops_*.cpp")
-            if (
-                name.startswith(ARCH_PREFIXES) and not ascend_pto_ops
-            ) or name == "python/bindings/modules/backend.cpp":
                 continue
             source = path.read_text(encoding="utf-8")
             if path.suffix in CPP_SUFFIXES:
                 source = strip_cpp_comments(source)
-                if name.startswith(COMMON_PREFIXES):
-                    for match in ARCH_INCLUDE.finditer(source):
-                        violations.append(f"{name}: Rule B: architecture include {match[1]}")
                 code = _cpp_code(source)
             else:
                 code = _python_code(source)
-            if name in (BACKEND_HEADER, "include/pypto/ir/transforms/pass_context.h") and re.search(
-                r"BackendHandler|GetHandler", code
-            ):
+            if RETIRED_HANDLER.search(code):
                 violations.append(f"{name}: Rule A: retired handler interface")
+            ascend_pto_ops = path.match("src/backend/ascend/pto_ops_*.cpp")
+            if (
+                retired_dir
+                or (name.startswith(ARCH_PREFIXES) and not ascend_pto_ops)
+                or name == "python/bindings/modules/backend.cpp"
+            ):
+                continue
+            if path.suffix in CPP_SUFFIXES and name.startswith(COMMON_PREFIXES):
+                for match in ARCH_INCLUDE.finditer(source):
+                    violations.append(f"{name}: Rule B: architecture include {match[1]}")
             if name in COMMON_HEADERS:
                 for identifier in sorted(set(ASCEND_IDENTIFIERS.findall(code))):
                     violations.append(f"{name}: Rule B: Ascend-specific identifier {identifier}")

@@ -46,13 +46,55 @@ def test_real_repository_passes():
         (HANDLER, ""),
         ("include/pypto/backend/common/backend.h", "class BackendHandler;"),
         ("include/pypto/ir/transforms/pass_context.h", "int GetHandler();"),
+        ("python/bindings/modules/backend.cpp", "auto handler = GetHandler();"),
+        ("python/pypto/backend/pto_backend.py", "handler = _backend_core.get_handler()"),
+        ("python/pypto/backend/pto_backend.py", 'example = f"{_backend_core.get_handler()}"'),
+        ("python/pypto/backend/pto_backend.py", 'example = f"{x:{_backend_core.get_handler()}}"'),
     ],
 )
 def test_rule_a_rejects_retired_handler(tmp_path, path, declaration):
     _write(tmp_path, path, declaration)
     result = _run(tmp_path)
     assert result.returncode == 1
-    assert "Rule A: retired handler" in result.stderr
+    assert f"{path}: Rule A: retired handler" in result.stderr
+
+
+def test_rule_a_ignores_comments_and_strings(tmp_path):
+    _write(
+        tmp_path,
+        "python/pypto/backend/pto_backend.py",
+        '# _backend_core.get_handler()\nexample = "_backend_core.get_handler()"\n'
+        'status = f"get_handler status: {value}"\n'
+        "example = rf\"{str('get_handler')}\"\n",
+    )
+    _write(
+        tmp_path,
+        "src/backend/ascend/helper.cpp",
+        '// class BackendHandler;\nconst auto* example = R"(GetHandler())";\n',
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("prefix", ["R", "u8R", "uR", "UR", "LR"])
+def test_rule_a_ignores_cpp_raw_strings_and_trailing_comments(tmp_path, prefix):
+    _write(
+        tmp_path,
+        "src/backend/ascend/helper.cpp",
+        f'auto s = {prefix}"x(a"b)x"; // GetHandler\n'
+        f'auto t = {prefix}"1234567890abcdef(a" // GetHandler\n'
+        '/* GetHandler */ )wrong" GetHandler)1234567890abcdef"; /* GetHandler */\n',
+    )
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_rule_a_keeps_code_after_cpp_identifier_ending_in_r(tmp_path):
+    path = "src/backend/ascend/helper.cpp"
+    _write(tmp_path, path, 'auto s = fooR"(a";\nGetHandler();\n// )"\n')
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert f"{path}: Rule A: retired handler" in result.stderr
 
 
 @pytest.mark.parametrize("base", ["src", "include/pypto"])
@@ -147,6 +189,16 @@ def test_rule_c_counts_forbidden_uses_and_ignores_exclusions(tmp_path):
     assert "detail.hpp" not in stderr
     assert "target.cpp" not in stderr
     assert "python/bindings/modules/backend.cpp" not in stderr
+
+
+def test_rule_c_counts_nested_fstring_expression_once(tmp_path):
+    path = "python/pypto/backend/pto_backend.py"
+    _write(tmp_path, path, '''example = f"""{f'{target.get_target_name() == "a5"}'}"""\n''')
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert f"{path}: Rule C: expected 0 target comparisons and 0 BackendType references, found 1 and 0" in (
+        result.stderr
+    )
 
 
 if __name__ == "__main__":

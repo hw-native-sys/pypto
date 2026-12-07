@@ -33,6 +33,7 @@
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/ascend/ascend_urma_spec.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -300,6 +301,18 @@ void BindBackend(nb::module_& m) {
         return target->GetExtension<AscendL0Spec>();
       },
       nb::arg("backend").none() = nb::none(), nb::rv_policy::reference);
+
+  using backend::AscendUrmaSpec;
+  nb::class_<AscendUrmaSpec>(backend_mod, "AscendUrmaSpec", "Ascend URMA scatter scratch requirements")
+      .def_ro("scatter_scratch_bytes", &AscendUrmaSpec::scatter_scratch_bytes);
+  backend_mod.def(
+      "get_ascend_urma_spec",
+      [](const Backend* target) {
+        if (!target) target = backend::BackendConfig::GetBackend();
+        return target->GetExtension<AscendUrmaSpec>();
+      },
+      nb::arg("backend").none() = nb::none(), nb::rv_policy::reference,
+      "Return the target's Ascend URMA specification when available.");
 
   nb::class_<backend::AscendKernelAbi>(backend_mod, "AscendKernelAbi",
                                        "Hidden parameters and wrapper adjustments for an Ascend kernel")

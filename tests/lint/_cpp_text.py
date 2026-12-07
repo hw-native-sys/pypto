@@ -14,6 +14,10 @@ Not a check itself -- the leading underscore marks it as a helper module rather 
 because a script's own directory leads ``sys.path``.
 """
 
+import re
+
+CPP_RAW_STRING_START = re.compile(r'(?<!\w)(?:u8|u|U|L)?R"(?P<delimiter>[^()\\\s]{0,16})\(')
+
 
 def strip_cpp_comments(text: str) -> str:
     """Blank out ``//`` and ``/* */`` comments, preserving line structure and string literals.
@@ -26,6 +30,14 @@ def strip_cpp_comments(text: str) -> str:
     i, n = 0, len(text)
     while i < n:
         c = text[i]
+        if c in "RuUL" and (raw := CPP_RAW_STRING_START.match(text, i)):
+            closing = f'){raw["delimiter"]}"'
+            end = text.find(closing, raw.end())
+            if end != -1:
+                end += len(closing)
+                out.append(text[i:end])
+                i = end
+                continue
         if c in ('"', "'"):
             out.append(c)
             i += 1

@@ -164,6 +164,17 @@ class AscendL0Spec:
     def supports_mat_to_bias_move(self, source_dtype: ir.DataType, output_dtype: ir.DataType) -> bool: ...
 
 def get_ascend_l0_spec(backend: Backend | None = None) -> AscendL0Spec | None: ...
+
+class AscendUrmaSpec:
+    """Ascend URMA scatter scratch requirements."""
+
+    @property
+    def scatter_scratch_bytes(self) -> int: ...
+
+def get_ascend_urma_spec(backend: Backend | None = None) -> AscendUrmaSpec | None:
+    """Return the target's Ascend URMA specification when available."""
+    ...
+
 def get_buffer_elementwise_recipe_names() -> list[str]:
     """Return sorted logical names from the actual Buffer elementwise recipe table.
 
