@@ -28,6 +28,7 @@
 #include "pypto/ir/phase.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
@@ -43,6 +44,10 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
   const auto& span = store->span_;
   CHECK_SPAN(source.shape_.size() == 2 && view.valid_shape.size() == 2, span)
       << "NZ tile.store requires a two-dimensional Acc tile.";
+  CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
+                 view.fractal == tile_view_semantics::kAccFractal,
+             span)
+      << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
   for (std::size_t axis = 0; axis < 2; ++axis) {
     const auto physical = As<ConstInt>(source.shape_[axis]);
     CHECK_SPAN(physical && physical->value_ > 0 && physical->value_ % 16 == 0 &&
@@ -82,8 +87,6 @@ inline bool IsValidAccNzRowWindow(int64_t row_offset, int64_t rows, int64_t pare
          (single_column_block || rows == parent_rows);
 }
 
-// The logical blocking pass and final PTO emitter see different GM shapes
-// but must choose the same hardware mode for the accumulator write.
 inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source,
                                   const TensorTypePtr& destination, const backend::Backend* target) {
   const auto* l0 = target ? target->GetExtension<backend::AscendL0Spec>() : nullptr;

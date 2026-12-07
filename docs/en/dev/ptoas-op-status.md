@@ -156,7 +156,7 @@ output elements outside the valid rectangle.
 | pto.tprefetch_async | TPREFETCH_ASYNC | tile | ✅ | ❌ | ❌ | ✅ | — | Emitted by `pl.prefetch.*` (`make_context` / `async_prefetch` / `session` / `wait`); not a tile/tensor frontend. PTOAS op availability does not imply runtime SDMA workspace provision; artifact metadata enables it automatically, with ST coverage currently limited to onboard a2a3. Platforms without a provider fail during initialization rather than degrading to a no-op |
 | pto.make_prefetch_async_context | pto::PrefetchAsyncContext | internal | ✅ | — | — | — | — | validated as part of async-prefetch integration |
 | pto.get_prefetch_async_session | .session | internal | ✅ | — | — | — | — | validated as part of async-prefetch integration |
-| pto.tstore | TSTORE | tile | ✅ | ✅ | ❌ | ✅ | — | Both store spellings use the same instruction. See [writeback modes](ir/05-tensor-tile-ops.md#per-column-fixpipe-writeback). |
+| pto.tstore | TSTORE | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.load | direct pointer load | tensor | ✅ | ❌ | ✅ | ✅ | — | emitted by `tensor.read`; replaces `pto.load_scalar` in PTOAS 0.64 |
 | pto.store | direct pointer store | tensor | ✅ | ❌ | ✅ | ✅ | — | emitted by `tensor.write`; replaces `pto.store_scalar` in PTOAS 0.64 |
 | pto.tmov | TMOV / TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

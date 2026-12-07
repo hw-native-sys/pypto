@@ -456,10 +456,6 @@ class BlockNzMutator : public IRMutator {
     } else {
       ValidateAccNzStoreMode(op, tile, tensor, target);
       ValidateAccNzStoreShape(*tile, view, tensor->dtype_, facts_, op);
-      CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                     view.fractal == tile_view_semantics::kAccFractal,
-                 op->span_)
-          << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
       CHECK_SPAN(IsValidSTPhase(op->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified))),
                  op->span_)
           << "NZ tile.store st_phase must be STPhase.Unspecified, STPhase.Partial, or STPhase.Final.";
@@ -515,7 +511,6 @@ class BlockNzMutator : public IRMutator {
     }
     // Check the already-proved/folded coordinates. Inspecting the authored
     // expression instead could reject an SSA offset proven to equal zero.
-    // Offsets are now in units of complete NZ fractals.
     auto blocked_offsets = As<MakeTuple>(args[1]);
     INTERNAL_CHECK_SPAN(
         blocked_offsets && blocked_offsets->elements_.size() == tensor_view_semantics::kNzBlockedRank,

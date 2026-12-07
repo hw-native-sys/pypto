@@ -659,7 +659,6 @@ void ValidateConvStore(const Span& span, const TileType& tile, const TensorType&
 TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
-  // A trailing scalar or Scaling tile supplies FIXPIPE controls after the optional partition shape.
   CHECK(args.size() >= 3 && args.size() <= 5)
       << "The operator " << op_name
       << " requires tile, offsets, output_tensor, an optional partition shape and optional FIXPIPE controls";

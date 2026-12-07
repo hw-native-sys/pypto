@@ -321,11 +321,11 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
 // A single row/column can cross ND/DN only if its GM addresses are actually
 // consecutive: TStoreMat selects traversal using the *source* layout.
 static void ValidateFlatMatStore(const CallPtr& op, const ir::TileTypePtr& tile,
-                                 const ir::TensorTypePtr& tensor, const ir::MakeTuplePtr& offsets) {
+                                 const ir::TensorTypePtr& tensor, const ir::MakeTuplePtr& offsets,
+                                 const ir::TileView& view, const ir::MakeTuplePtr& sizes) {
   const auto layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : ir::TensorLayout::ND;
   CHECK_SPAN(layout == ir::TensorLayout::ND || layout == ir::TensorLayout::DN, op->span_)
       << "Mat tile.store requires an ND, DN or NZ GM destination";
-  const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   const bool nd = view.blayout == ir::TileLayout::row_major;
   CHECK_SPAN(tile->shape_.size() == 2 && view.slayout == ir::TileLayout::none_box &&
                  (nd || view.blayout == ir::TileLayout::col_major),
@@ -335,7 +335,6 @@ static void ValidateFlatMatStore(const CallPtr& op, const ir::TileTypePtr& tile,
   const size_t rank = tensor->shape_.size();
   CHECK_SPAN(rank >= 2 && rank <= 5 && offsets->elements_.size() == rank, op->span_)
       << "Mat tile.store requires a rank-2 through rank-5 GM partition and matching offsets";
-  const auto sizes = op->args_.size() > 3 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
   const auto& partition = sizes ? sizes->elements_ : view.valid_shape;
   CHECK_SPAN(partition.size() == rank, op->span_) << "Mat tile.store requires a complete GM partition shape";
   const size_t tile_inner = nd ? 1 : 0;
@@ -408,12 +407,10 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   const size_t data_args = op->args_.size() - static_cast<size_t>(runtime_scale || scale);
   INTERNAL_CHECK_SPAN(data_args == 3 || data_args == 4, op->span_)
       << "tile.store expects a tile, offsets, destination and optional partition shape or FIXPIPE scale tile";
-  if (scale) {
-    pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
-  } else if (data_args == 4) {
-    INTERNAL_CHECK_SPAN(As<ir::MakeTuple>(op->args_[3]), op->span_)
-        << "tile.store fourth argument must be a partition shape or FIXPIPE scale tile";
-  }
+  const auto partition_shape = data_args == 4 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
+  INTERNAL_CHECK_SPAN(data_args == 3 || partition_shape, op->span_)
+      << "tile.store fourth data argument must be a partition shape";
+  if (scale) pto_ops_detail::ValidateVectorFixpipeCodegen(op, scale, codegen);
   auto tile = AsVarLike(op->args_[0]);
   INTERNAL_CHECK_SPAN(tile, op->span_) << "tile.store first argument must be a Var or IterArg";
 
@@ -435,6 +432,8 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   auto tensor_type = AsTensorTypeLike(output_tensor->GetType());
   INTERNAL_CHECK_SPAN(tensor_type, op->span_) << "tile.store output_tensor must have TensorType";
 
+  const bool nz_destination =
+      tensor_type->tensor_view_ && tensor_type->tensor_view_->layout == ir::TensorLayout::NZ;
   if (tile_type->GetMemorySpace() == ir::MemorySpace::Mat) {
     CHECK_SPAN(!runtime_scale && !scale && !ir::GetOptionalDoubleKwarg(op->kwargs_, "pre_quant") &&
                    !op->GetKwarg<bool>("pre_relu", false) &&
@@ -451,13 +450,20 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                    tile_type->dtype_.GetBit() == tensor_type->dtype_.GetBit(),
                op->span_)
         << "Mat tile.store requires equal-width integer (8/16/32/64-bit), FP16, BF16 or FP32 types";
-    if (!tensor_type->tensor_view_ || tensor_type->tensor_view_->layout != ir::TensorLayout::NZ) {
-      ValidateFlatMatStore(op, tile_type, tensor_type, offsets_tuple);
+    if (!nz_destination) {
+      ValidateFlatMatStore(op, tile_type, tensor_type, offsets_tuple, tile_view, partition_shape);
     }
   }
 
-  const bool nz_destination =
-      tensor_type->tensor_view_.has_value() && tensor_type->tensor_view_->layout == ir::TensorLayout::NZ;
+  if (nz_destination) {
+    INTERNAL_CHECK_SPAN(
+        ir::tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_) &&
+            partition_shape &&
+            partition_shape->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank &&
+            offsets_tuple->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank,
+        op->span_)
+        << "Internal error: NZ store requires a blocked rank-five partition";
+  }
   if (nz_destination && (tile_type->GetMemorySpace() == ir::MemorySpace::Vec ||
                          tile_type->GetMemorySpace() == ir::MemorySpace::Mat)) {
     const bool dynamic = !As<ir::ConstInt>(valid_shape[0]) || !As<ir::ConstInt>(valid_shape[1]);
@@ -471,18 +477,10 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     const auto facts = As<ir::ConstInt>(valid_shape[1]) ? ir::scalar_offset_facts::ScalarOffsetFacts{}
                                                         : codegen.GetScalarOffsetFacts();
     ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op);
-    CHECK_SPAN(tile_view.blayout == ir::TileLayout::col_major &&
-                   tile_view.slayout == ir::TileLayout::row_major &&
-                   tile_view.fractal == ir::tile_view_semantics::kAccFractal,
-               op->span_)
-        << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
-    codegen.RequireNzStoreShape(tile, op->span_);
+    codegen.RequireFixpipeMoveShape(tile, op->span_);
     auto rows = As<ir::ConstInt>(valid_shape[0]);
     auto cols = As<ir::ConstInt>(valid_shape[1]);
     auto physical_cols = As<ir::ConstInt>(tile_type->shape_[1]);
-    CHECK_SPAN(ir::IsValidSTPhase(op->GetKwarg<int>("st_phase", static_cast<int>(ir::STPhase::kUnspecified))),
-               op->span_)
-        << "NZ tile.store st_phase must be STPhase.Unspecified, STPhase.Partial, or STPhase.Final.";
     CHECK_SPAN(physical_cols->value_ <= max_columns, op->span_)
         << "NZ tile.store requires each emitted Acc tile to have columns <= " << max_columns << ". "
         << "Use a matmul with a single direct store for automatic N tiling, tile the output columns "
@@ -497,9 +495,6 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
         << " bytes. NZ writes must cover all destination rows; use a matmul with a single direct store "
         << "for automatic N tiling, tile the output columns explicitly, or store to pl.ND.";
 
-    INTERNAL_CHECK_SPAN(offsets_tuple->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank,
-                        op->span_)
-        << "Internal error: NZ Acc store needs five-dimensional GM offsets";
     const auto c0 = ir::tensor_view_semantics::NzC0Elems(tensor_type->dtype_);
     auto parent_rows = As<ir::ConstInt>(tensor_type->shape_[2]);
     auto row_offset = As<ir::ConstInt>(offsets_tuple->elements_[2]);
@@ -518,18 +513,11 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   }
 
   if (nz_destination) {
-    const auto sizes = data_args == 4 ? As<ir::MakeTuple>(op->args_[3]) : nullptr;
-    INTERNAL_CHECK_SPAN(
-        ir::tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_) && sizes &&
-            sizes->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank &&
-            offsets_tuple->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank,
-        op->span_)
-        << "Internal error: NZ store requires a blocked rank-five partition";
     const auto expected =
         ir::tensor_view_semantics::NzStorePartitionShape(valid_shape, tensor_type->dtype_, op->span_);
     ir::arith::Analyzer analyzer;
     for (size_t axis = 0; axis < expected.size(); ++axis) {
-      const auto& size = sizes->elements_[axis];
+      const auto& size = partition_shape->elements_[axis];
       const auto& offset = offsets_tuple->elements_[axis];
       CHECK_SPAN(analyzer.CanProveEqual(size, expected[axis]), op->span_)
           << "NZ tile.store partition must match the tile's valid shape in complete boxes";
@@ -594,16 +582,10 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   // dn_swap here — the IR-level lowering passes (P6 + canonical TensorView)
   // are responsible for ensuring all coordinate systems match before codegen.
 
-  // Check if FlattenTileNdTo2D injected an explicit shapes tuple as args[3].
-  ir::MakeTuplePtr shapes_tuple;
-  if (tensor_rank > 2 && op->args_.size() > 3) {
-    shapes_tuple = As<ir::MakeTuple>(op->args_[3]);
-  }
-
   const bool conv_store =
       tensor_type->tensor_view_ && ir::IsConvTensorLayout(tensor_type->tensor_view_->layout);
-  if (shapes_tuple || conv_store) {
-    const auto& shape_elems = shapes_tuple ? shapes_tuple->elements_ : tensor_type->shape_;
+  if ((tensor_rank > 2 && partition_shape) || conv_store) {
+    const auto& shape_elems = partition_shape ? partition_shape->elements_ : tensor_type->shape_;
     if (conv_store) {
       const bool blocked = tensor_type->tensor_view_->layout == ir::TensorLayout::NC1HWC0;
       CHECK_SPAN((pto_target == AscendPtoTarget::kA2A3) == blocked, op->span_)
@@ -678,7 +660,6 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                       op->span_)
       << "tile.store atomic kwarg must encode AtomicType::kNone or kAdd, got " << atomic_int;
   if (atomic_int == static_cast<int>(ir::AtomicType::kAdd)) {
-    // AtomicAddDtypeValid verifies the local store capability at pipeline input.
     attrs.emplace_back("atomicType = #pto<atomic_type atomic_add>");
   }
 

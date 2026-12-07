@@ -77,17 +77,15 @@ def _validate_reference_type(typ: _ir.Type) -> None:
 
 
 def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) -> dict[str, Any]:
-    _validate_reference_type(op.type)
     op_name = op.op.name
     args = op.args
     kw = dict(op.kwargs) if op.kwargs else {}
-    is_store = op_name == _ir.get_op("tile.store").name
     if op_name == _ir.get_op("tile.load").name:
         view = getattr(args[0].type, "tensor_view", None)
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
-    if is_store:
-        src, dst = op.args[0].type, op.args[2].type
+    elif op_name == _ir.get_op("tile.store").name:
+        src, dst = args[0].type, args[2].type
         if (
             a5_fixpipe
             and isinstance(src, _ir.TileType)
@@ -100,30 +98,28 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
             kw["_dma_copy"] = True
         if len(args) > 3 and isinstance(args[3], _ir.MakeTuple):
             kw["_partition"] = arg_strs[3]
-        dest_view = getattr(args[2].type, "tensor_view", None)
+        dest_view = getattr(dst, "tensor_view", None)
         if dest_view is not None and dest_view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
-    if is_store and len(args) >= 4:
-        control = args[-1].type
-        if isinstance(control, _ir.ScalarType):
-            kw["_runtime_scale" if control.dtype == DataType.FP32 else "_packed_scale"] = arg_strs[-1]
-        elif isinstance(control, _ir.TileType):
-            kw["_packed_scale"] = arg_strs[-1]
-        dst = args[2].type
+        if len(args) >= 4:
+            control = args[-1].type
+            if isinstance(control, _ir.ScalarType):
+                kw["_runtime_scale" if control.dtype == DataType.FP32 else "_packed_scale"] = arg_strs[-1]
+            elif isinstance(control, _ir.TileType):
+                kw["_packed_scale"] = arg_strs[-1]
         if (
             "_packed_scale" in kw
             and isinstance(dst, _ir.TensorType)
             and dst.dtype in (DataType.HF8, DataType.FP8E4M3FN)
         ):
             raise ValueError("torch_codegen does not implement packed FIXPIPE control words for FP8 stores")
-    if len(args) == 2 and op_name == _ir.get_op("tile.move").name:
-        raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
     return kw
 
 
 def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> None:
     op_name = op.op.name
     args = op.args
+    _validate_reference_type(op.type)
     is_extract = op_name == _ir.get_op("tile.extract").name
     if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
@@ -137,6 +133,8 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> 
         or (len(args) == 2 and isinstance(args[1].type, _ir.ScalarType))
     ):
         raise ValueError("torch_codegen does not implement scalar FIXPIPE conversion for tile.move")
+    if len(args) == 2 and op_name == _ir.get_op("tile.move").name:
+        raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
     if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.TileType):
         raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
     if backend is not None and is_extract:
@@ -672,7 +670,6 @@ def _tile_load(tensor, offsets, shapes, valid_shape=None, nz=False):
     if nz:
         c0 = 32 // tensor.element_size()
         if len(shapes_t) == 5:
-            # The blocking pass expresses the partition in physical fractal coordinates.
             panel = tensor[slices].transpose(-4, -3).transpose(-3, -2)
             tile = panel.reshape(shapes_t[0] * shapes_t[2] * 16, shapes_t[1] * c0)
             valid = _coerce_shape(valid_shape) if valid_shape is not None else shapes_t
@@ -737,7 +734,6 @@ def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, 
         value = value.to(dtype)
     target = output_tensor
     if nz:
-        # A physical NZ panel orders column blocks before row fractals.
         c0 = 32 // target.element_size()
         rows, cols = value.shape
         value = value.reshape(rows // 16, 16, cols // c0, c0).permute(2, 0, 1, 3)

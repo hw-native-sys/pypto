@@ -131,7 +131,6 @@ class TestBackend910MemoryHierarchy:
             (ir.MemorySpace.Mat, ir.MemorySpace.Left, 2),
             (ir.MemorySpace.Mat, ir.MemorySpace.Right, 2),
             (ir.MemorySpace.Mat, ir.MemorySpace.Bias, 2),
-            (ir.MemorySpace.Mat, ir.MemorySpace.Scaling, 2),
             (ir.MemorySpace.Acc, ir.MemorySpace.Mat, 2),
             (ir.MemorySpace.Acc, ir.MemorySpace.DDR, 2),
         ]

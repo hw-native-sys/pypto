@@ -127,7 +127,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.tprefetch_async | TPREFETCH_ASYNC | tile | ✅ | ❌ | ❌ | ✅ | — | 由 `pl.prefetch.*`（`make_context` / `async_prefetch` / `session` / `wait`）发射；非 tile/tensor 前端。PTOAS op 可用性不等于 runtime 提供 SDMA workspace；当前由 artifact 自动启用，仅 onboard a2a3 ST 覆盖，无 provider 的平台初始化失败而非 no-op |
 | pto.make_prefetch_async_context | pto::PrefetchAsyncContext | internal | ✅ | — | — | — | — | 随 async prefetch 集成验证 |
 | pto.get_prefetch_async_session | .session | internal | ✅ | — | — | — | — | 随 async prefetch 集成验证 |
-| pto.tstore | TSTORE | tile | ✅ | ✅ | ❌ | ✅ | — | 两个前端入口使用同一条指令。[写回模式](ir/05-tensor-tile-ops.md#per-column-fixpipe-writeback) |
+| pto.tstore | TSTORE | tile | ✅ | ✅ | ❌ | ✅ | — |  |
 | pto.load | direct pointer load | tensor | ✅ | ❌ | ✅ | ✅ | — | 由 `tensor.read` 发射；PTOAS 0.64 中替代 `pto.load_scalar` |
 | pto.store | direct pointer store | tensor | ✅ | ❌ | ✅ | ✅ | — | 由 `tensor.write` 发射；PTOAS 0.64 中替代 `pto.store_scalar` |
 | pto.tmov | TMOV / TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — |  |

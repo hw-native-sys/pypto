@@ -3919,9 +3919,8 @@ class ConvStore:
         assert re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
         assert re.search(r"pto\.textract ins\(.* fp %.*loc=scaling", mlir)
 
-    @pytest.mark.parametrize("columns", [256, 272])
+    @pytest.mark.parametrize("columns", [256, 272, 512])
     def test_a2a3_fbuf_capacity(self, columns):
-        # The first row fills exactly 2 KiB. One more 128-byte block still fits the A5 FBUF.
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)

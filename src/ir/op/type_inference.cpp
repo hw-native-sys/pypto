@@ -620,26 +620,22 @@ bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
   return accumulator == DataType::FP32 && (out == DataType::FP16 || out == DataType::BF16);
 }
 
-ExprPtr GetFixpipeScaleOperand(const CallPtr& call) {
-  if (call && ((call->args_.size() >= 4 && IsOp(call, "tile.store")) ||
-               (call->args_.size() == 4 && IsOp(call, "tile.assemble")) ||
-               (call->args_.size() == 5 && IsOp(call, "tile.extract")) ||
-               (call->args_.size() == 2 && IsOp(call, "tile.move")) ||
-               (call->args_.size() >= 4 && IsOp(call, "tile.tpush_to_aiv_direct")))) {
-    const auto& operand = call->args_.back();
-    if (operand && As<TileType>(operand->GetType())) return operand;
-  }
-  return nullptr;
-}
-
-ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
+static ExprPtr GetFixpipeOperand(const CallPtr& call) {
   if (!call) return nullptr;
   const size_t n = call->args_.size();
   const bool has_operand = (n >= 4 && (IsOp(call, "tile.store") || IsOp(call, "tile.tpush_to_aiv_direct"))) ||
                            (n == 4 && IsOp(call, "tile.assemble")) ||
                            (n == 5 && IsOp(call, "tile.extract")) || (n == 2 && IsOp(call, "tile.move"));
-  if (!has_operand) return nullptr;
-  const auto& operand = call->args_.back();
+  return has_operand ? call->args_.back() : nullptr;
+}
+
+ExprPtr GetFixpipeScaleOperand(const CallPtr& call) {
+  const auto operand = GetFixpipeOperand(call);
+  return operand && As<TileType>(operand->GetType()) ? operand : nullptr;
+}
+
+ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
+  const auto operand = GetFixpipeOperand(call);
   return operand && As<ScalarType>(operand->GetType()) ? operand : nullptr;
 }
 
