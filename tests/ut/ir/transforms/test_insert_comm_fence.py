@@ -1394,10 +1394,6 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
         ir.assert_structural_equal(passes.insert_comm_fence()(Before), Expected)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 def test_hbg_scalar_read_bypass_l1_safety_and_opt_out(ascend_backend):
     @pl.program
@@ -1579,3 +1575,7 @@ def test_hbg_scalar_read_keeps_cached_path_for_loops_and_bulk_reads(ascend_backe
         after = passes.insert_comm_fence()(Before)
         ir.assert_structural_equal(after, Expected)
         ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

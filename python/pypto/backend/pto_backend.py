@@ -1104,7 +1104,7 @@ def _collect_scalar_bypass_dtypes(func: _ir_core.Function) -> set[_DataType]:
             ir_op = getattr(op, "op", None)
             if (
                 isinstance(ir_op, _ir_core.Op)
-                and ir_op.name == "tensor.read"
+                and ir_op.name == _ir_core.get_op("tensor.read").name
                 and op.kwargs
                 and op.kwargs.get("bypass_l1") is True
                 and op.args

@@ -1,5 +1,5 @@
 # Copyright (c) PyPTO Contributors.
-# This program is free software; you can redistribute it and/or modify it under the terms and conditions of
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
 # CANN Open Software License Agreement Version 2.0 (the "License").
 # Please refer to the License for details. You may not use this file except in compliance with the License.
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
@@ -97,3 +97,7 @@ def test_scalar_bypass_load_falls_back_on_ascend910(ascend_backend):
     mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=False, emit_source_loc=False)
     assert "pypto_gm_ld_dev_" not in mlir
     assert "pto.load " in mlir
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

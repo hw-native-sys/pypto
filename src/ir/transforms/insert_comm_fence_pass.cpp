@@ -158,17 +158,16 @@ bool HasKwarg(const CallPtr& call, const char* key) {
 
 bool IsPureTensorViewOp(const CallPtr& call) {
   if (!call || !call->op_) return false;
-  const std::string& name = call->op_->name_;
-  return name == "tensor.slice" || name == "tensor.reshape" || name == "tensor.view" ||
-         name == "tensor.reinterpret_view" || name == "tensor.set_validshape";
+  return IsOp(call, "tensor.slice") || IsOp(call, "tensor.reshape") || IsOp(call, "tensor.view") ||
+         IsOp(call, "tensor.reinterpret_view") || IsOp(call, "tensor.set_validshape");
 }
 
 bool IsPureGmReadOrViewOp(const CallPtr& call, const OpRegistryEntry* entry) {
   if (!call || !call->op_) return false;
-  const std::string& name = call->op_->name_;
-  return name == "tensor.read" || name == "tensor.dim" || IsPureTensorViewOp(call) || name == "tile.load" ||
-         name == "tile.gather" || name == "tile.gather_row" || name == "tile.mgather" ||
-         name == "system.cacheinvalid" || (entry && entry->GetOpCategory() == "PrefetchOp");
+  return IsOp(call, "tensor.read") || IsOp(call, "tensor.dim") || IsPureTensorViewOp(call) ||
+         IsOp(call, "tile.load") || IsOp(call, "tile.gather") || IsOp(call, "tile.gather_row") ||
+         IsOp(call, "tile.mgather") || IsOp(call, "system.cacheinvalid") ||
+         (entry && entry->GetOpCategory() == "PrefetchOp");
 }
 
 // Identify read-only GM TensorType input parameters that are provably never
@@ -207,14 +206,17 @@ class ReadOnlyScalarLoadAnalyzer : public IRVisitor {
     if (func->body_) {
       VisitStmt(func->body_);
     }
-    for (const Var* root : candidate_roots_) {
-      if (mutated_roots_.count(root) == 0) {
-        readonly_roots_.insert(root);
+    if (!all_mutated_) {
+      for (const Var* root : candidate_roots_) {
+        if (mutated_roots_.count(root) == 0) {
+          readonly_roots_.insert(root);
+        }
       }
     }
   }
 
   bool IsReadOnly(const ExprPtr& expr) const {
+    if (all_mutated_) return false;
     const Var* root = ResolveRoot(expr);
     return root != nullptr && readonly_roots_.count(root) != 0;
   }
@@ -223,7 +225,7 @@ class ReadOnlyScalarLoadAnalyzer : public IRVisitor {
   // `func` will eliminate the entry `ENTIRE_DATA_CACHE` flush with <=
   // `kMaxAutoBypassScalarReads` non-loop bypass loads.
   bool ShouldAutoBypassFunction() const {
-    if (has_other_cached_access_ || has_loop_or_nested_scope_read_) return false;
+    if (all_mutated_ || has_other_cached_access_ || has_loop_or_nested_scope_read_) return false;
     if (candidate_reads_.empty() || candidate_reads_.size() > kMaxAutoBypassScalarReads) return false;
     for (const Call* read_call : candidate_reads_) {
       if (read_call->args_.empty() || !IsReadOnly(read_call->args_[0])) return false;
@@ -245,7 +247,7 @@ class ReadOnlyScalarLoadAnalyzer : public IRVisitor {
     return nullptr;
   }
 
-  void MarkAllMutated() { mutated_roots_.insert(candidate_roots_.begin(), candidate_roots_.end()); }
+  void MarkAllMutated() { all_mutated_ = true; }
 
   void MarkExprRootMutated(const ExprPtr& expr) {
     if (const Var* root = ResolveRoot(expr)) {
@@ -352,6 +354,7 @@ class ReadOnlyScalarLoadAnalyzer : public IRVisitor {
   const ProgramPtr& program_;
   int loop_depth_ = 0;
   int nested_scope_depth_ = 0;
+  bool all_mutated_ = false;
   bool has_other_cached_access_ = false;
   bool has_loop_or_nested_scope_read_ = false;
   std::vector<const Call*> candidate_reads_;
