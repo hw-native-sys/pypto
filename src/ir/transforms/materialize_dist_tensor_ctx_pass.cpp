@@ -162,7 +162,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
 
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
     current_func_ = func;
-    definitions_.emplace(func->body_);
+    definitions_.reset();
     submitting_sessions_.clear();
     handle_contexts_.reset();
     deferred_gets_.reset();
@@ -326,7 +326,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
 
     if (IsInCoreType(current_func_->func_type_) && IsOp(call, "pld.system.wait_event") &&
         call->args_.size() == 1) {
-      const auto producer = definitions_->EventProducer(op->args_[0]);
+      const auto producer = GetHandleDefinitions().EventProducer(op->args_[0]);
       auto session = submitting_sessions_.find(AsVarLike(producer.identity).get());
       if (session != submitting_sessions_.end()) {
         return std::make_shared<Call>(call->op_, std::vector<ExprPtr>{call->args_[0], session->second},
@@ -439,6 +439,11 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     return returned_ctxs.size() == 1 ? returned_ctxs[0] : nullptr;
   }
 
+  AsyncHandleDefinitions& GetHandleDefinitions() {
+    if (!definitions_) return definitions_.emplace(current_func_->body_);
+    return *definitions_;
+  }
+
   // Trace the original get_comm_ctx queries to the same parameter identities
   // used to lower them. A session inherits the window identity of its context.
   VarPtr LookupSessionCtx(const ExprPtr& session) {
@@ -452,7 +457,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     const auto [var, ctx] = source(session);
     if (!var) return ctx;
     if (!handle_contexts_) {
-      handle_contexts_ = definitions_->Values().CommonOrigins<VarPtr>(
+      handle_contexts_ = GetHandleDefinitions().Values().CommonOrigins<VarPtr>(
           [](const TypePtr& t) { return IsA<AsyncSessionType>(t) || IsA<CommCtxType>(t); }, source);
     }
     auto it = handle_contexts_->find(var);

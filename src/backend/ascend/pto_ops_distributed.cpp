@@ -1546,7 +1546,7 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
 
 static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
-  CHECK_SPAN(op->args_.size() == 2, op->span_)
+  INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
       << "Native wait_event requires an event and its submitting session after lowering";
   const auto event = cg.GetExprAsCode(op->args_[0]);
   const auto session = cg.GetExprAsCode(op->args_[1]);
