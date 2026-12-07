@@ -37,8 +37,8 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt(x, y, z)` | Single dispatch — coerces args, calls host_orch. |
 | `rt.run(compiled, x, y, z)` | Multi-program dispatch — selects the target program. |
 | `rt.submit(compiled, x, y, z)` | Bounded asynchronous dispatch — returns a `DistributedRunHandle`. |
-| `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate a worker-resident `DeviceTensor`. `init` copies from host (one-time H2D). |
-| `rt.free_tensor(tensor)` | Release a `DeviceTensor`. |
+| `rt.alloc_tensor(shape, dtype, *, init=None)` | Allocate an owned resident tensor. `init` copies from the host once. |
+| `rt.free_tensor(tensor)` | Release an owned resident tensor. |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged H2D copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_host_ptr + src_offset` into `dst_dev_ptr + dst_offset`. `dst_offset + nbytes` must fit the device allocation. A host `torch.Tensor` source only needs to be CPU-contiguous and may be created after `prepare()`. |
 | `rt.copy_from(dst_host_ptr, src_dev_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | Explicit staged D2H copy. `dst_offset` and `src_offset` address sub-ranges: copy from `src_dev_ptr + src_offset` into `dst_host_ptr + dst_offset`. `src_offset + nbytes` must fit the device allocation. A host `torch.Tensor` destination only needs to be CPU-contiguous and may be created after `prepare()`. |
 | `rt.alloc_stacked_tensor(host_w)` | Shard host_w along dim 0 — shard `i` uploaded to card `i`. Returns `StackedDeviceTensor`. |
@@ -50,6 +50,19 @@ directly via `DistributedWorker(compiled)`, importable from
 | `rt.close()` | Release buffers, shut down chip workers. Called automatically as context manager. |
 
 ### `prepare()` Parameters Worth Knowing
+
+Standalone A3 tensor-map L3 uses Direct MPI by default when the installed
+Simpler runtime provides that default. Earlier Simpler versions use mailbox. With Direct MPI,
+`rt.alloc_tensor()` returns an `MpiDeviceTensor`. Use it with
+`rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
+`rt.free_tensor(device)`. The host endpoint for these copies is a contiguous CPU tensor.
+Workloads using inherited host tensors, external window sources or requirements,
+SubWorkers, or SDMA use mailbox, where `rt.alloc_tensor()` returns a `DeviceTensor`.
+Select `compiled.prepare(l2_transport="mailbox")` when an application needs
+device pointers or exportable allocations. If Direct MPI fails to start, PyPTO
+reports the underlying error and suggests the same mailbox option for local
+execution. For mailbox copies with a device pointer, use a contiguous CPU tensor
+or a host pointer and pass the byte count explicitly.
 
 - **`config`** — an optional `RunConfig` used *only* to pre-warm the
   runtime arena cache for a given ring sizing, so the first dispatch
