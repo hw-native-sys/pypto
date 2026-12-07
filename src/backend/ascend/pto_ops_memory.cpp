@@ -456,12 +456,12 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   }
 
   if (nz_destination) {
-    INTERNAL_CHECK_SPAN(
-        ir::tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_) &&
-            partition_shape &&
-            partition_shape->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank &&
-            offsets_tuple->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank,
-        op->span_)
+    INTERNAL_CHECK_SPAN(ir::tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_,
+                                                                    tensor_type->tensor_view_->c0) &&
+                            partition_shape &&
+                            partition_shape->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank &&
+                            offsets_tuple->elements_.size() == ir::tensor_view_semantics::kNzBlockedRank,
+                        op->span_)
         << "Internal error: NZ store requires a blocked rank-five partition";
   }
   if (nz_destination && (tile_type->GetMemorySpace() == ir::MemorySpace::Vec ||
@@ -474,12 +474,10 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     // Validate the concrete write after tiling, using the same source and
     // destination descriptors that the ordinary rank-N emitter uses below.
     const auto max_columns = ir::ValidateAccNzStoreMode(op, tile_type, tensor_type, &backend);
-    const auto facts = As<ir::ConstInt>(valid_shape[1]) ? ir::scalar_offset_facts::ScalarOffsetFacts{}
-                                                        : codegen.GetScalarOffsetFacts();
-    ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op);
+    const auto facts = codegen.GetScalarOffsetFacts();
+    ir::ValidateAccNzStoreShape(*tile_type, tile_view, tensor_type->dtype_, facts, op,
+                                tensor_type->tensor_view_->c0);
     codegen.RequireFixpipeMoveShape(tile, op->span_);
-    auto rows = As<ir::ConstInt>(valid_shape[0]);
-    auto cols = As<ir::ConstInt>(valid_shape[1]);
     auto physical_cols = As<ir::ConstInt>(tile_type->shape_[1]);
     CHECK_SPAN(physical_cols->value_ <= max_columns, op->span_)
         << "NZ tile.store requires each emitted Acc tile to have columns <= " << max_columns << ". "
@@ -495,13 +493,11 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
         << " bytes. NZ writes must cover all destination rows; use a matmul with a single direct store "
         << "for automatic N tiling, tile the output columns explicitly, or store to pl.ND.";
 
-    const auto c0 = ir::tensor_view_semantics::NzC0Elems(tensor_type->dtype_);
     auto parent_rows = As<ir::ConstInt>(tensor_type->shape_[2]);
-    auto row_offset = As<ir::ConstInt>(offsets_tuple->elements_[2]);
-    CHECK_SPAN(parent_rows && row_offset &&
-                   ir::IsValidAccNzRowWindow(row_offset->value_, rows->value_ / 16, parent_rows->value_,
-                                             cols && cols->value_ == c0),
-               op->span_)
+    CHECK_SPAN(
+        parent_rows && ir::IsValidAccNzRowWindow(offsets_tuple->elements_[2], partition_shape->elements_[2],
+                                                 parent_rows->value_, partition_shape->elements_[1], facts),
+        op->span_)
         << "NZ tile.store requires an in-bounds row window. For multiple column blocks, the store must "
            "cover all rows of its destination at row offset 0 because FIXPIPE uses the partition height "
            "as its column-block stride.";
@@ -513,8 +509,8 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
   }
 
   if (nz_destination) {
-    const auto expected =
-        ir::tensor_view_semantics::NzStorePartitionShape(valid_shape, tensor_type->dtype_, op->span_);
+    const auto expected = ir::tensor_view_semantics::NzStorePartitionShape(
+        valid_shape, tensor_type->dtype_, op->span_, tensor_type->tensor_view_->c0);
     ir::arith::Analyzer analyzer;
     for (size_t axis = 0; axis < expected.size(); ++axis) {
       const auto& size = partition_shape->elements_[axis];

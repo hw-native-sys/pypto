@@ -84,6 +84,7 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
         view = getattr(args[0].type, "tensor_view", None)
         if view is not None and view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
+            kw["_nz_c0"] = view.c0
     elif op_name == _ir.get_op("tile.store").name:
         src, dst = args[0].type, args[2].type
         if (
@@ -101,6 +102,7 @@ def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) 
         dest_view = getattr(dst, "tensor_view", None)
         if dest_view is not None and dest_view.layout == _ir.TensorLayout.NZ:
             kw["_nz"] = True
+            kw["_nz_c0"] = dest_view.c0
         if len(args) >= 4:
             control = args[-1].type
             if isinstance(control, _ir.ScalarType):
@@ -663,12 +665,12 @@ def _mask_valid_region(tensor, shapes, valid_shape):
         tensor._pypto_full_shape = shapes_t
     return tensor
 
-def _tile_load(tensor, offsets, shapes, valid_shape=None, nz=False):
+def _tile_load(tensor, offsets, shapes, valid_shape=None, nz=False, nz_c0=None):
     offsets_t = _coerce_shape(offsets)
     shapes_t = _coerce_shape(shapes)
     slices = tuple(slice(o, o + s) for o, s in zip(offsets_t, shapes_t))
     if nz:
-        c0 = 32 // tensor.element_size()
+        c0 = nz_c0 or 32 // tensor.element_size()
         if len(shapes_t) == 5:
             panel = tensor[slices].transpose(-4, -3).transpose(-3, -2)
             tile = panel.reshape(shapes_t[0] * shapes_t[2] * 16, shapes_t[1] * c0)
@@ -706,7 +708,7 @@ def _fixpipe_word_multiplier(words, width, dtype):
     return bits.to(torch.int32).view(torch.float32)
 
 def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, partition=None, nz=False,
-                a5_acc_dtype=None, packed_scale=None, dma_copy=False):
+                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None):
     offsets_t = _coerce_shape(offsets)
     valid_shape = getattr(tile, "_pypto_valid_shape", tuple(tile.shape))
     value = _buffer_read(tile, valid_shape)
@@ -734,7 +736,7 @@ def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, 
         value = value.to(dtype)
     target = output_tensor
     if nz:
-        c0 = 32 // target.element_size()
+        c0 = nz_c0 or 32 // target.element_size()
         rows, cols = value.shape
         value = value.reshape(rows // 16, 16, cols // c0, c0).permute(2, 0, 1, 3)
         if target.ndim != 5 or tuple(target.shape[-2:]) != (16, c0):
@@ -1158,6 +1160,8 @@ def _kw_dtype(kw: dict[str, Any]) -> str:
 def _handle_tile_load(a: list[str], kw: dict[str, Any]) -> str:
     # args: [tensor, offsets_tuple, shapes_tuple, valid_shape_tuple]
     options = ", nz=True" if kw.get("_nz") else ""
+    if kw.get("_nz_c0") is not None:
+        options += f", nz_c0={kw['_nz_c0']}"
     return f"_tile_load({a[0]}, {a[1]}, {a[2]}, {a[3]}{options})"
 
 
@@ -1178,6 +1182,8 @@ def _handle_tile_store(a: list[str], kw: dict[str, Any]) -> str:
         options += f", partition={kw['_partition']}"
     if kw.get("_nz"):
         options += ", nz=True"
+    if kw.get("_nz_c0") is not None:
+        options += f", nz_c0={kw['_nz_c0']}"
     if "_a5_acc_dtype" in kw and (scale is not None or "_packed_scale" in kw):
         options += f", a5_acc_dtype={kw['_a5_acc_dtype']}"
     return f"_tile_store({a[0]}, {a[1]}, {a[2]}, atomic={atomic}{options})"

@@ -24,8 +24,8 @@ shape   = [B, C/c0, R/16, 16, c0]
 strides = [C*R, R*c0, 16*c0, c0, 1]
 ```
 
-从内往外读：`c0` 个连续元素构成一条 32 字节 C0 线，16 行构成一个 `16 x c0` 分形
-（512 字节），`R/16` 个分形沿行轴排列，`C/c0` 在列块之间步进。即"列块在外、
+从内往外读：`c0` 个连续元素构成一条 C0 线（默认 32 字节，FP32 C0=16 时为 64 字节），
+16 行构成一个 `16 x c0` 分形，`R/16` 个分形沿行轴排列，`C/c0` 在列块之间步进。即"列块在外、
 行分形在内"——与 tile 侧的 `blayout=col_major, slayout=row_major, fractal=512`
 描述的是同一个字节序。
 
@@ -118,8 +118,10 @@ wt: pl.Tile[[256, 512], pl.INT8, pl.Mem.Mat] =
 ### Accumulator 写回
 
 在 A2/A3 和 A5 上，`pl.store(acc, offsets, out)` 可以把二维 Acc tile 的有效矩形直接写入 `pl.NZ` GM。
-无系数时支持 INT32→INT32 和 FP32→FP32/FP16/BF16。FP32 NZ 的
-`c0 = 8`，Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
+无系数时支持 INT32→INT32 和 FP32→FP32/FP16/BF16。FP32 NZ 默认 `c0 = 8`，FP32 Acc 源开启 Channel Split。
+在 `@pl.program` / `@pl.function` 的参数注解中，
+`pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` 选择关闭 Channel Split 的 16 列布局。
+PTOAS 0.79 会拒绝该 GM 描述符，但固定版本 ISA 可直接编译（[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)）。Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
 
 对于 `64 x 16` tile 和逻辑 `[64, 16]` 目标，store 的 offsets 变为
 `[0, 0, 0, 0, 0]`，第四个 IR 参数变为显式分区 shape `[1, 2, 4, 16, 8]`。
@@ -142,7 +144,7 @@ store call 的返回值仍是目标 tensor 的别名。重建 call 时保留 kwa
 | 条件 | Store 行为 |
 | ---- | ---------- |
 | 后端与 dtype | A2/A3 和 A5 无系数时支持 INT32→INT32、FP32→FP32/FP16/BF16；有系数时按后端支持的 FIXPIPE 转换写回 |
-| Tile shape 与有效区域 | 物理行列数和有效行数为 16 的静态正整数倍；运行时有效列数须可证明是 16 与 C0 的公倍数，且有效矩形落在物理 tile 和 GM 目标内。默认 phase 下零宽跳过写回。Partial 和 Final 要求可证明宽度严格为正 |
+| Tile shape 与有效区域 | 物理行列数为 16 的静态正整数倍；有效行数可为有界的 16 的运行时整数倍，有效列数可为有界的 16 与 C0 的公倍数。有效矩形须落在物理 tile 和 GM 目标内。默认 phase 下任一有效维度为零时跳过写回。Partial 和 Final 要求有效行列均可证明严格为正 |
 | 实际 store 的 extent 限制 | 行数最多 65535、列数最多 4095；结合对齐后实际最大为 65520 和 4080 |
 | 实际源分配大小 | 每个 Acc tile 的物理分配必须放入后端 L0C 容量（当前 A2/A3 为 128 KiB） |
 | 目标行窗口 | 单个 C0 块可写入边界内、以 16 行对齐的窗口。跨多个 C0 块时覆盖父张量的整个行轴，行偏移为 0 |
@@ -182,7 +184,7 @@ uint32_t dstStride = gShape2 * gShape3 * c0Size >> SHIFT_BLOCK_BYTE;
 
 例如，把 `64 x 16` 写入 `[128, 32]` 父 tensor，列块之间应相隔 1024 个 FP32
 元素，该指令使用 512。对于 FP16，16 列恰好占一个 C0 块，可写入边界内任意以 16 行
-对齐的位置。FP32 的 C0=8，有效宽度至少 16 列，因此总是跨多个块。
+对齐的位置。FP32 的 C0=16 也适用同样的布局。FP32 的 C0=8，有效宽度至少 16 列，因此总是跨多个块。
 
 独立 panel 应沿前导 batch 轴堆叠（`[PANELS, R, C]`），不要沿行轴堆叠
 （`[PANELS * R, C]`），并且每次只写一个 panel。分块分区的 batch extent 为 1，

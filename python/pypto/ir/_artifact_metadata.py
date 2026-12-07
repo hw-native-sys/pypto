@@ -281,7 +281,7 @@ def _legacy_lowered_parameters(parameters: Sequence[_ParamInfo]) -> tuple[_Param
     lowered: list[_ParamInfo] = []
     for param in parameters:
         if param.layout == "NZ" and param.shape is not None and len(param.shape) != 5:
-            param = replace(param, shape=block_nz_shape(param.shape, param.dtype))
+            param = replace(param, shape=block_nz_shape(param.shape, param.dtype, param.c0))
         lowered.append(param)
     return tuple(lowered)
 

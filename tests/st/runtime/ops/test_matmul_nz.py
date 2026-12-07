@@ -1044,6 +1044,51 @@ def test_tstore_matrix_windows(case_run):
     case_run.assert_passed()
 
 
+@pl.jit
+def acc_nz_dynamic_rows(
+    a: pl.Tensor[[32, 64], pl.INT8],
+    b: pl.Tensor[[64, 32], pl.INT8],
+    count: pl.Tensor[[1], pl.INT64],
+    out: pl.InOut[pl.Tensor[[64, 64], pl.FP16, pl.NZ]],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        raw = pl.tensor.read(count, [0])
+        rows = pl.min(pl.max(raw, 0), 2) * 16
+        active = pl.tile.set_validshape(acc, rows, 16)
+        out = pl.tile.store(active, [16, 16], out, pre_quant=0.5)
+    return out
+
+
+def _acc_nz_dynamic_rows_case(blocks):
+    gen = torch.Generator().manual_seed(223)
+    a = torch.randint(-4, 5, (32, 64), generator=gen, dtype=torch.int8)
+    b = torch.randint(-4, 5, (64, 32), generator=gen, dtype=torch.int8)
+    seed = (torch.arange(64 * 64).reshape(64, 64) % 2048).half()
+    expected = seed.clone()
+    height = blocks * 16
+    expected[16 : 16 + height, 16:32] = (a[:height].float() @ b[:, :16].float()) * 0.5
+    return st.case(
+        acc_nz_dynamic_rows,
+        a,
+        b,
+        torch.tensor([blocks]),
+        _pack_nz(seed),
+        name=f"acc_nz_dynamic_rows_{blocks}",
+        golden=lambda _: _pack_nz(expected),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(_acc_nz_dynamic_rows_case(0), _acc_nz_dynamic_rows_case(1), _acc_nz_dynamic_rows_case(2))
+def test_tstore_dynamic_acc_nz_window(case_run):
+    case_run.assert_passed()
+
+
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5")
 @st.cases(
     _vec_nz_dynamic_case(1, 1, 1, 1),

@@ -27,8 +27,8 @@ shape   = [B, C/c0, R/16, 16, c0]
 strides = [C*R, R*c0, 16*c0, c0, 1]
 ```
 
-Reading the shape from the inside out: `c0` contiguous elements form one 32-byte
-C0 line, 16 rows form one `16 x c0` fractal (512 bytes), `R/16` fractals walk
+Reading the shape from the inside out: `c0` contiguous elements form a C0 line
+(32 bytes by default, or 64 for FP32 C0=16), 16 rows form one `16 x c0` fractal, `R/16` fractals walk
 down the row axis, and `C/c0` steps between column blocks. That is "column blocks
 outside, row fractals inside" — the same byte order the tile side expresses as
 `blayout=col_major, slayout=row_major, fractal=512`.
@@ -131,8 +131,11 @@ in the destination dtype. Packed FP4 DMA stores use ND or DN.
 
 On A2/A3 and A5, `pl.store(acc, offsets, out)` can write the valid rectangle from a 2-D
 Acc tile directly to `pl.NZ` GM. Unscaled stores preserve INT32 and FP32 or narrow
-FP32 to FP16/BF16. FP32 NZ uses `c0 = 8`, while the Acc tile keeps its own on-chip
-layout. The store performs the conversion directly in FIXPIPE.
+FP32 to FP16/BF16. FP32 NZ defaults to `c0 = 8` (Channel Split enabled for FP32 Acc sources).
+In a `@pl.program` / `@pl.function` parameter annotation,
+`pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` selects the 16-column layout with Channel Split disabled.
+PTOAS 0.79 rejects that FP32 GM descriptor, though the pinned ISA can compile it directly ([PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)).
+The Acc tile keeps its own on-chip layout. The store performs the conversion directly in FIXPIPE.
 
 For a `64 x 16` tile and a logical `[64, 16]` destination, the store's offsets
 become `[0, 0, 0, 0, 0]`, and its fourth IR argument becomes the explicit
@@ -157,12 +160,12 @@ The supported write scope is narrower than the read scope:
 | Condition | Store behavior |
 | --------- | -------------- |
 | Backend and dtypes | A2/A3 and A5. Unscaled INT32→INT32 or FP32→FP32/FP16/BF16, or a backend-supported FIXPIPE pre-quantization pair |
-| Tile shape and valid region | Physical extents and valid rows are static positive multiples of 16. Valid columns may be a bounded runtime multiple of both 16 and C0. The rectangle must fit both the tile and destination. An unphased store skips a zero runtime width. A phased store requires provably positive width |
+| Tile shape and valid region | Physical extents are static positive multiples of 16. Valid rows and columns may be bounded runtime multiples of 16 and, for columns, C0. The rectangle must fit both the tile and destination. An unphased store skips a zero runtime extent. A phased store requires both extents provably positive |
 | Emitted-store extent limits | Rows at most 65535, columns at most 4095; alignment makes the effective maxima 65520 and 4080 |
 | Emitted-source allocation | Each physical Acc tile must fit the backend's L0C capacity (currently 128 KiB on A2/A3) |
 | Destination row window | One C0 block permits an in-bounds row window starting on a 16-row boundary. Multiple C0 blocks require all parent rows at offset zero |
 | Leading axes | Exactly one panel per store; a nonzero batch offset is allowed |
-| Column offset | Non-negative and provably a multiple of `c0 = 32 / sizeof(output element)` |
+| Column offset | Non-negative and provably a multiple of the destination C0 |
 | Unknown alignment or sign | Rejected; existing offset facts are reused rather than assuming validity |
 | FIXPIPE controls | A Python factor, runtime FP32 factor, or INT64/UINT64 packed word selects a quantizing store. A packed Scaling tile supplies one word per active Acc column. Fused ReLU, supported atomic add and target cache settings apply to both scaled and unscaled stores. On A2/A3 and A5, PyPTO preserves `Partial` and `Final` on per-column NZ stores. PTOAS 0.79 can assemble these stores only with the default phase. |
 | Mutable Acc descriptors | The valid shape reaching the store must match its partition on every branch and loop iteration. Use the handle returned by the most recent `pl.tile.set_validshape` |
@@ -206,8 +209,8 @@ uint32_t dstStride = gShape2 * gShape3 * c0Size >> SHIFT_BLOCK_BYTE;
 For example, a `64 x 16` write into a `[128, 32]` parent needs column blocks
 1024 FP32 elements apart, but the instruction places them 512 elements apart.
 An FP16 store of 16 columns occupies a single C0 block and can start at any
-in-bounds, 16-aligned row. FP32 uses C0=8, so its 16-column minimum always
-spans multiple blocks.
+in-bounds, 16-aligned row. The same geometry applies to FP32 with C0=16.
+For FP32 with C0=8, its 16-column minimum always spans multiple blocks.
 
 Stack independent panels on a leading batch axis (`[PANELS, R, C]`), not the
 row axis (`[PANELS * R, C]`), and store one panel at a time. The blocked

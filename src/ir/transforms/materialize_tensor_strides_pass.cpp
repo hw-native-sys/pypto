@@ -79,10 +79,10 @@ namespace {
 void CheckNzViewIsBlocked(const TensorView& view, const std::vector<ExprPtr>& shape, DataType dtype,
                           const Span& span) {
   if (view.layout != TensorLayout::NZ) return;
-  INTERNAL_CHECK_SPAN(tensor_view_semantics::IsBlockedNzShape(shape, dtype), span)
+  INTERNAL_CHECK_SPAN(tensor_view_semantics::IsBlockedNzShape(shape, dtype, view.c0), span)
       << "Internal error: MaterializeTensorStrides found an NZ tensor whose shape is not blocked "
       << "(expected rank " << tensor_view_semantics::kNzBlockedRank << " with trailing dims ["
-      << tensor_view_semantics::kNzFractalRow << ", " << tensor_view_semantics::NzC0Elems(dtype)
+      << tensor_view_semantics::kNzFractalRow << ", " << tensor_view_semantics::NzC0Elems(dtype, view.c0)
       << "]), got rank " << shape.size() << " — BlockNzTensorViews did not run or missed it";
 }
 
@@ -133,7 +133,7 @@ TypePtr MaterializeType(const TypePtr& type, const Span& span, bool mx_legalized
     }
     auto materialized_stride =
         tensor_view_semantics::BuildLogicalStridesFromLayout(dist_type->shape_, view.layout);
-    TensorView new_view(std::move(materialized_stride), view.layout, view.valid_shape, view.pad);
+    TensorView new_view(std::move(materialized_stride), view.layout, view.valid_shape, view.pad, view.c0);
     return std::make_shared<DistributedTensorType>(dist_type->shape_, dist_type->dtype_, dist_type->memref_,
                                                    std::make_optional(std::move(new_view)),
                                                    dist_type->window_buffer_);
@@ -153,7 +153,7 @@ TypePtr MaterializeType(const TypePtr& type, const Span& span, bool mx_legalized
     }
     auto materialized_stride =
         tensor_view_semantics::BuildLogicalStridesFromLayout(tensor_type->shape_, view.layout);
-    TensorView new_view(std::move(materialized_stride), view.layout, view.valid_shape, view.pad);
+    TensorView new_view(std::move(materialized_stride), view.layout, view.valid_shape, view.pad, view.c0);
     return std::make_shared<TensorType>(tensor_type->shape_, tensor_type->dtype_, tensor_type->memref_,
                                         std::make_optional(std::move(new_view)));
   }

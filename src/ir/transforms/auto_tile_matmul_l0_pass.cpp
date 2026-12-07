@@ -818,7 +818,7 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call, bool 
   if (!source || source->shape_.size() != 2 || source->GetMemorySpace() != MemorySpace::Acc) {
     return std::nullopt;
   }
-  const auto c0 = tensor_view_semantics::NzC0Elems(tensor->dtype_);
+  const auto c0 = tensor_view_semantics::NzC0Elems(tensor->dtype_, tensor->tensor_view_->c0);
   const auto view = tile_view_semantics::GetEffectiveTileView(*source);
   if (view.valid_shape.size() != 2) return std::nullopt;
   auto rows = As<ConstInt>(view.valid_shape[0]);
@@ -836,7 +836,8 @@ std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call, bool 
     return std::nullopt;
   }
 
-  const bool blocked = tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_);
+  const bool blocked =
+      tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, tensor->tensor_view_->c0);
   const size_t rank = tensor->shape_.size();
   if (rank < 2 || offsets->elements_.size() != rank) return std::nullopt;
   const size_t row_axis = blocked ? 2 : rank - 2;

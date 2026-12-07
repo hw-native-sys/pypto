@@ -46,6 +46,8 @@ inline void ValidateDmaNzStore(const CallPtr& call, const TileTypePtr& source,
              call->span_)
       << "NZ DMA tile.store requires supported source and destination types of equal bitwidth, got "
       << source->dtype_.ToString() << " and " << destination->dtype_.ToString();
+  CHECK_SPAN(!destination->tensor_view_->c0 || *destination->tensor_view_->c0 == 8, call->span_)
+      << "FP32 NZ C0=16 requires FIXPIPE Acc writeback; standard DMA NZ tiles use 32-byte C0 lines";
   const auto view = tile_view_semantics::GetEffectiveTileView(*source);
   CHECK_SPAN(source->shape_.size() == 2 && view.valid_shape.size() == 2 &&
                  view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&

@@ -133,6 +133,7 @@ class _ParamInfo:
     # already have their blocked rank-5 shape here.
     layout: str | None = None
     is_distributed: bool = False
+    c0: int | None = None
 
     def __post_init__(self) -> None:
         # IR construction and passes own parameter legality. Metadata only
@@ -150,7 +151,7 @@ _NZ_C0_BYTES = 32
 _NZ_FRACTAL_ROWS = 16
 
 
-def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType) -> list[int]:
+def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int | None = None) -> list[int]:
     """The blocked rank-5 shape an NZ parameter of logical *shape* is compiled to.
 
     ``[..., R, C]`` becomes ``[prod(lead), C/c0, R/16, 16, c0]``: every leading
@@ -170,7 +171,10 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType) -> list[
         raise ValueError(
             f"an NZ dtype must be whole-byte and divide a 32-byte C0 line, got {dtype} ({bits} bits)"
         )
-    c0 = (_NZ_C0_BYTES * 8) // bits
+    if c0 is not None and (dtype not in (DataType.FP32, torch.float32) or c0 not in (8, 16)):
+        raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32")
+    if c0 is None:
+        c0 = (_NZ_C0_BYTES * 8) // bits
     if rows % _NZ_FRACTAL_ROWS or cols % c0:
         raise ValueError(
             f"an NZ shape needs {_NZ_FRACTAL_ROWS}-row fractals and whole C0 lines of {c0} "
@@ -204,7 +208,7 @@ def arg_shape_as_declared(arg_shape: Sequence[int], info: _ParamInfo) -> list[in
             f"(shape [B, R, C]); got shape {tuple(arg_shape)}"
         )
     try:
-        return block_nz_shape(arg_shape, info.dtype)
+        return block_nz_shape(arg_shape, info.dtype, info.c0)
     except ValueError:
         return list(arg_shape)
 
@@ -293,6 +297,7 @@ def _param_info_to_dict(info: _ParamInfo) -> dict[str, Any]:
         "shape": list(info.shape) if info.shape is not None else None,
         "dtype": str(info.dtype),
         "layout": info.layout,
+        **({"c0": info.c0} if info.c0 is not None else {}),
         **({"is_distributed": True} if info.is_distributed else {}),
     }
 
@@ -351,6 +356,15 @@ def _param_info_from_dict(d: dict[str, object]) -> _ParamInfo:
     ):
         raise ValueError(f"'layout' must be null or a TensorLayout name, got {raw_layout!r}")
 
+    c0 = d.get("c0")
+    if c0 is not None and (
+        type(c0) is not int
+        or c0 not in (8, 16)
+        or raw_layout != "NZ"
+        or _datatype_from_string(raw_dtype) != DataType.FP32
+    ):
+        raise ValueError("c0 requires FP32 NZ and a width of 8 or 16")
+
     is_distributed = d.get("is_distributed", False)
     if not isinstance(is_distributed, bool):
         raise ValueError("'is_distributed' must be a boolean")
@@ -363,6 +377,7 @@ def _param_info_from_dict(d: dict[str, object]) -> _ParamInfo:
         shape=shape,
         dtype=_datatype_from_string(raw_dtype),
         layout=raw_layout,
+        c0=c0,
     )
 
 
@@ -412,12 +427,14 @@ def _extract_func_param_infos(
         shape: list[int] | None = None
 
         layout: str | None = None
+        c0: int | None = None
 
         if isinstance(param_type, ShapedType):
             dtype = param_type.dtype
             shape = [dim.value if isinstance(dim, ConstInt) else -1 for dim in param_type.shape]
             view = getattr(param_type, "tensor_view", None)
             layout = view.layout.name if view is not None else "ND"
+            c0 = view.c0 if view is not None else None
         elif isinstance(param_type, ScalarType):
             dtype = param_type.dtype
         elif isinstance(param_type, CommCtxType):
@@ -436,6 +453,7 @@ def _extract_func_param_infos(
                 shape=shape,
                 dtype=dtype,
                 layout=layout,
+                c0=c0,
                 is_distributed=host_entry and isinstance(param_type, DistributedTensorType),
             )
         )

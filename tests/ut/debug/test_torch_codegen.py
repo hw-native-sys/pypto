@@ -558,6 +558,28 @@ def test_fixpipe_reference_limits_a5_scale_precision_to_the_selected_target(arch
     torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("c0", [8, 16])
+def test_fp32_nz_store_reference_respects_c0(c0):
+    source = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
+    seed = torch.full((32, 64), -100.0)
+    expected = seed.clone()
+    expected[:, 16:48] = source
+    view = ir.TensorView(layout=ir.TensorLayout.NZ, c0=c0)
+    acc = ir.Var("acc", ir.TileType([32, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), _span())
+    out = ir.Var("out", ir.TensorType([32, 64], DataType.FP32, tensor_view=view), _span())
+    store = _op_call("tile.store", [acc, _make_tuple(_int(0), _int(16)), out])
+    func = _simple_function("writeback", [acc, out], ir.EvalStmt(store, _span()))
+    namespace: dict[str, Any] = {}
+    exec(torch_codegen(func), namespace)  # noqa: S102
+
+    def pack(x):
+        return x.reshape(2, 16, 64 // c0, c0).permute(2, 0, 1, 3).contiguous().reshape(32, 64)
+
+    actual = pack(seed)
+    namespace["writeback"](source, actual)
+    torch.testing.assert_close(actual, pack(expected), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("layout", ["nd", "nz", "blocked_nz"])
 def test_runtime_scalar_store_reference_writes_only_selected_panel(layout):
     source = torch.arange(-256, 256, dtype=torch.int32).reshape(16, 32)

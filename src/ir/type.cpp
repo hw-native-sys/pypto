@@ -96,6 +96,8 @@ void ClearRedundantFullValidShape(std::vector<ExprPtr>& valid_shape, const std::
 }
 
 void ValidateTensorViewValues(const TensorView& view) {
+  CHECK(!view.c0 || (view.layout == TensorLayout::NZ && (*view.c0 == 8 || *view.c0 == 16)))
+      << "TensorView c0 must be 8 or 16 and requires NZ layout";
   detail::CheckValueOperands(view.stride, Span::unknown(), "TensorView stride");
   detail::CheckValueOperands(view.valid_shape, Span::unknown(), "TensorView valid_shape");
 }
@@ -408,20 +410,22 @@ ShapedType::ShapedType(DataType dtype, const std::vector<int64_t>& shape, std::o
     : ShapedType(dtype, MakeShapeExprs(shape), std::move(memref)) {}
 
 TensorView::TensorView(std::vector<ExprPtr> stride_, TensorLayout layout_, std::vector<ExprPtr> valid_shape_,
-                       PadValue pad_)
-    : stride(std::move(stride_)), layout(layout_), valid_shape(std::move(valid_shape_)), pad(pad_) {
+                       PadValue pad_, std::optional<int64_t> c0_)
+    : stride(std::move(stride_)), layout(layout_), valid_shape(std::move(valid_shape_)), pad(pad_), c0(c0_) {
   ValidateTensorViewValues(*this);
 }
 
 TensorView::TensorView(const std::vector<int64_t>& stride_ints, TensorLayout layout_,
-                       const std::vector<int64_t>& valid_shape_ints, PadValue pad_)
-    : layout(layout_), pad(pad_) {
+                       const std::vector<int64_t>& valid_shape_ints, PadValue pad_,
+                       std::optional<int64_t> c0_)
+    : layout(layout_), pad(pad_), c0(c0_) {
   for (int64_t s : stride_ints) {
     stride.push_back(std::make_shared<ConstInt>(s, DataType::INDEX, Span::unknown()));
   }
   for (int64_t v : valid_shape_ints) {
     valid_shape.push_back(std::make_shared<ConstInt>(v, DataType::INDEX, Span::unknown()));
   }
+  ValidateTensorViewValues(*this);
 }
 
 TileView::TileView(std::vector<ExprPtr> valid_shape_, std::vector<ExprPtr> stride_, ExprPtr start_offset_,
@@ -468,12 +472,16 @@ TensorType::TensorType(std::vector<ExprPtr> shape, DataType dtype, std::optional
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, std::move(shape), std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32)
+      << "Explicit NZ c0 is supported only for FP32";
 }
 
 TensorType::TensorType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, shape, std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32)
+      << "Explicit NZ c0 is supported only for FP32";
 }
 
 TileType::TileType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,

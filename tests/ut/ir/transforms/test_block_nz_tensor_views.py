@@ -1721,6 +1721,87 @@ def test_acc_nz_store_row_window_in_one_column_block():
 
 
 @pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("c0", [8, 16])
+def test_fp32_nz_store_channel_split_c0(c0):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ):
+            stored = pl.tile.store(acc, [0, 32], out)
+            return stored
+
+    after = passes.block_nz_tensor_views()(Before)
+    store = _store_call(after)
+    assert _shape_values(store.args[2]) == [1, 64 // c0, 2, 16, c0]
+    assert _values(_elements(store.args[1])) == [0, 32 // c0, 0, 0, 0]
+    assert _values(_elements(store.args[3])) == [1, 32 // c0, 2, 16, c0]
+    assert store.args[2].type.tensor_view.c0 == c0
+    text = ir.python_print(after)
+    assert f"c0={c0}" in text
+    ir.assert_structural_equal(pl.parse_program(text), after)
+    ir.assert_structural_equal(ir.deserialize(ir.serialize(after)), after)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("phase", [pl.STPhase.Unspecified, pl.STPhase.Partial, pl.STPhase.Final])
+def test_dynamic_acc_nz_store_blocks_valid_rows(phase):
+    minimum = int(phase != pl.STPhase.Unspecified)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[64, 64], pl.FP16, pl.NZ],
+        ):
+            rows = pl.min(pl.max(raw, minimum), 2) * 16
+            window = pl.tile.set_validshape(source, rows, 16)
+            stored = pl.tile.store(window, [16, 16], out, st_phase=phase)
+            return stored
+
+    after = passes.block_nz_tensor_views()(Before)
+    store = _store_call(after)
+    assert _values(_elements(store.args[1])) == [0, 1, 1, 0, 0]
+    sizes = _elements(store.args[3])
+    assert _values([sizes[0], sizes[1], sizes[3], sizes[4]]) == [1, 1, 16, 16]
+    assert not isinstance(sizes[2], ir.ConstInt)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "mode", ["unaligned", "unbounded", "outside_destination", "multiple_c0", "empty_phase"]
+)
+def test_dynamic_acc_nz_rows_require_safe_window(mode):
+    span = ir.Span.unknown()
+    index = DataType.INDEX
+    raw = ir.Var("count", ir.ScalarType(index), span)
+    zero, two, block = (ir.ConstInt(i, index, span) for i in (0, 2, 16))
+    count = ir.Max(raw, zero, index, span)
+    if mode != "unbounded":
+        count = ir.Min(count, two, index, span)
+    rows = ir.Mul(count, block, index, span)
+    if mode == "unaligned":
+        rows = ir.Add(rows, ir.ConstInt(1, index, span), index, span)
+    columns = 32 if mode == "multiple_c0" else 16
+    program = _nz_store_program(
+        tile_shape=(32, 32),
+        valid_shape=(rows, columns),
+        output_shape=(64, 64),
+        offsets=(48 if mode == "outside_destination" else 16, 16),
+        output_dtype=DataType.FP16,
+        kwargs={"st_phase": int(pl.STPhase.Final)} if mode == "empty_phase" else None,
+    )
+    with pytest.raises(ValueError, match="valid rows|fit the GM destination|row window"):
+        passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize(("columns", "offset"), [(32, 16), (16, 48)])
 def test_rejects_invalid_acc_nz_row_window(columns, offset):
     before = _nz_store_program(
@@ -2318,7 +2399,9 @@ def test_acc_nz_store_exact_l0c_capacity_codegen():
     assert "!pto.partition_tensor_view<1x64x4x16x8xf32>" in tstore
 
 
-def _acc_nz_store_program():
+def _acc_nz_store_program(c0=None):
+    output_layout = pl.NZ if c0 is None else pl.TensorView(layout=pl.NZ, c0=c0)
+
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2326,7 +2409,7 @@ def _acc_nz_store_program():
             self,
             x: pl.Tensor[[64, 64], pl.FP16],
             w: pl.Tensor[[64, 16], pl.FP16],
-            out: pl.Tensor[[64, 32], pl.FP32, pl.NZ],
+            out: pl.Tensor[[64, 32], pl.FP32, output_layout],
         ):
             lhs = pl.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
             rhs = pl.load(w, [0, 0], [64, 16], target_memory=pl.Mem.Mat)
@@ -2353,6 +2436,14 @@ def test_acc_nz_store_codegen_uses_nz_destination_and_2d_accumulator():
     assert "rows=64, cols=16" in tstore
     assert "!pto.partition_tensor_view<1x2x4x16x8xf32>" in tstore
     assert sum("pto.tload" in line for line in text.splitlines()) == 2
+
+
+@pytest.mark.parametrize("backend", [BackendType.Ascend910, BackendType.Ascend950])
+def test_codegen_fp32_nz_c0_16(backend):
+    text = _emit_pto(_acc_nz_store_program(16), backend)
+    assert "#pto.layout<nz>" in text
+    store = next(line for line in text.splitlines() if "pto.tstore" in line)
+    assert "!pto.partition_tensor_view<1x1x4x16x16xf32>" in store
 
 
 @pytest.mark.usefixtures("ascend_backend")

@@ -39,8 +39,8 @@ namespace pypto::ir {
 // FIXPIPE encodes the valid rectangle in mSize/nSize. It reads L0C at the
 // physical row pitch, or ceil(validRows/16)*16 for a compact accumulator.
 inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view, DataType gm_dtype,
-                                    const scalar_offset_facts::ScalarOffsetFacts& facts,
-                                    const CallPtr& store) {
+                                    const scalar_offset_facts::ScalarOffsetFacts& facts, const CallPtr& store,
+                                    std::optional<int64_t> c0) {
   const auto& span = store->span_;
   CHECK_SPAN(source.shape_.size() == 2 && view.valid_shape.size() == 2, span)
       << "NZ tile.store requires a two-dimensional Acc tile.";
@@ -56,24 +56,28 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
         << "NZ tile.store requires static positive physical Acc extents in multiples of 16, and rows <= "
         << std::numeric_limits<uint16_t>::max() << ".";
     const auto& extent = view.valid_shape[axis];
-    const auto alignment = axis == 0 ? 16 : std::max<int64_t>(16, tensor_view_semantics::NzC0Elems(gm_dtype));
+    const auto alignment =
+        axis == 0 ? 16 : std::max<int64_t>(16, tensor_view_semantics::NzC0Elems(gm_dtype, c0));
+    const bool phased = store->GetKwarg<int>("st_phase", 0) != static_cast<int>(STPhase::kUnspecified);
     if (const auto valid = As<ConstInt>(extent)) {
-      CHECK_SPAN(valid->value_ > 0 && valid->value_ <= physical->value_ && valid->value_ % alignment == 0,
+      CHECK_SPAN(valid->value_ >= (phased ? 1 : 0) && valid->value_ <= physical->value_ &&
+                     valid->value_ % alignment == 0,
                  span)
           << "NZ tile.store requires a valid Acc rectangle of complete boxes within the physical tile.";
     } else {
       int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
-      CHECK_SPAN(axis == 1 && scalar_offset_facts::IsProvableMultipleOf(extent, alignment, facts, &budget) &&
+      CHECK_SPAN(scalar_offset_facts::IsProvableMultipleOf(extent, alignment, facts, &budget) &&
                      scalar_offset_facts::IsProvableNonNegative(extent, facts, &budget) &&
                      scalar_offset_facts::IsProvableAtMost(extent, physical->value_, facts, &budget),
                  span)
-          << "NZ tile.store requires static valid Acc rows and provably aligned, bounded valid columns.";
+          << "NZ tile.store requires provably aligned, bounded valid " << (axis == 0 ? "rows." : "columns.");
       // Only an unphased store may skip an empty window. A phased FIXPIPE
       // must execute a valid transfer to check or release the producer's unit flag.
-      if (store->GetKwarg<int>("st_phase", 0) != static_cast<int>(STPhase::kUnspecified)) {
+      if (phased) {
         int positive_budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
         CHECK_SPAN(scalar_offset_facts::IsProvablePositive(extent, facts, &positive_budget), span)
-            << "A phased NZ tile.store requires provably positive valid columns.";
+            << "A phased NZ tile.store requires provably positive valid "
+            << (axis == 0 ? "rows." : "columns.");
       }
     }
   }
@@ -81,10 +85,21 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
 
 // The native destination stride equals the partition height. A single
 // column block never uses that stride and can occupy any bounded row window.
-inline bool IsValidAccNzRowWindow(int64_t row_offset, int64_t rows, int64_t parent_rows,
-                                  bool single_column_block) {
-  return rows > 0 && rows <= parent_rows && row_offset >= 0 && row_offset <= parent_rows - rows &&
-         (single_column_block || rows == parent_rows);
+inline bool IsValidAccNzRowWindow(const ExprPtr& row_offset, const ExprPtr& rows, int64_t parent_rows,
+                                  const ExprPtr& column_blocks,
+                                  const scalar_offset_facts::ScalarOffsetFacts& facts) {
+  const auto at_most = [&](const ExprPtr& expr, int64_t limit) {
+    int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+    return scalar_offset_facts::IsProvableAtMost(expr, limit, facts, &budget);
+  };
+  int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+  if (!scalar_offset_facts::IsProvableNonNegative(row_offset, facts, &budget) ||
+      !at_most(MakeAdd(row_offset, rows, rows->span_), parent_rows)) {
+    return false;
+  }
+  const auto fixed_rows = As<ConstInt>(rows);
+  return at_most(column_blocks, 1) ||
+         (fixed_rows && (fixed_rows->value_ == 0 || fixed_rows->value_ == parent_rows));
 }
 
 inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source,
@@ -94,6 +109,11 @@ inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source
       << "NZ Acc tile.store is unsupported on this backend";
   CHECK_SPAN(source->GetMemorySpace() == MemorySpace::Acc, call->span_)
       << "NZ tile.store requires an Acc source for FIXPIPE writeback";
+  if (destination->dtype_ == DataType::FP32 &&
+      tensor_view_semantics::NzC0Elems(destination->dtype_, destination->tensor_view_->c0) == 8) {
+    CHECK_SPAN(source->dtype_ == DataType::FP32, call->span_)
+        << "FP32 NZ C0=8 requires an FP32 Acc source to enable Channel Split; use c0=16";
+  }
   const bool vector = static_cast<bool>(GetFixpipeScaleOperand(call));
   const bool scaled =
       vector || GetFixpipeScalarOperand(call) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
