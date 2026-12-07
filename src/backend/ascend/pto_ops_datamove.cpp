@@ -2620,9 +2620,10 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
 
     codegen.RegisterTileBufType(tile_buf, tile_buf_type);
     codegen.SetCurrentResultBuf(tile_buf);
-    // Every alias observes this descriptor mutation. Record it by emitted SSA,
-    // since an earlier alias's TileType retains its old compile-time validity.
-    codegen.RecordTileValidShapeUpdate(tile_buf, valid_dims[0], valid_dims[1]);
+    // Every alias observes this descriptor mutation. Record it by emitted SSA
+    // in IR coordinates, consistent with allocation-time validity. Packed FP4
+    // expands its carrier axis only when the live descriptor is emitted.
+    codegen.RecordTileValidShapeUpdate(tile_buf, op->args_[1], op->args_[2]);
     codegen.Emit("pto.set_validshape " + tile_buf + ", " + vr + ", " + vc + " : " + tile_buf_type);
     return std::string("");
   });

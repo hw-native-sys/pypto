@@ -2774,7 +2774,8 @@ def test_mixed_mx_alignment_fits_full_left_capacity_after_reuse():
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(("active_k", "active_n"), [(1024, 64), (64, 32)])
-def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active_n):
+@pytest.mark.parametrize("reset_validity", [False, True])
+def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active_n, reset_validity):
     groups = active_k // 32
     carrier_k = active_k // 2
 
@@ -2795,6 +2796,11 @@ def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active
                 b, [0, 0], [64, 512], valid_shape=[active_n, carrier_k], target_memory=pl.Mem.Mat
             )
             rhs = pl.move(pl.tile.transpose_view(rhs_nk), pl.Mem.Right)
+            if reset_validity:
+                # Setter and allocation definitions use carrier units. L0A's
+                # vector packs K, while L0B packs N.
+                pl.tile.set_validshape(lhs, 1, carrier_k)
+                pl.tile.set_validshape(rhs, active_k, active_n // 2)
             lhs_scale = pl.load(a_s, [0, 0], [1, groups])
             rhs_scale = pl.load(b_s, [0, 0], [groups, 64], valid_shape=[groups, active_n])
             c = pl.gemv_mx(lhs, lhs_scale, rhs, rhs_scale)
@@ -2805,6 +2811,9 @@ def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path, active_k, active
     line = next(line for line in mlir.splitlines() if "pto.tgemv.mx ins(" in line)
     assert "loc=left, dtype=!pto.f4E2M1x2, rows=1, cols=1024" in line
     assert "loc=right, dtype=!pto.f4E1M2x2, rows=1024, cols=64" in line
+    if active_k == 64:
+        assert "v_row=1, v_col=64" in line
+        assert "v_row=64, v_col=32" in line
     cpp = _assemble_mx(mlir, tmp_path)
     assert "TGEMV_MX(" in cpp
 
