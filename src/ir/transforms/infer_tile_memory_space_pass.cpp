@@ -1106,7 +1106,7 @@ class TileMemorySpaceMutator : public IRMutator {
       vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
       var_cache_[op->return_vars_[i]] = vars[i];
     }
-    if (then_moves.empty() && else_moves.empty()) return rewritten;
+    if (vars == rewritten->return_vars_) return rewritten;
     auto result = MutableCopy(rewritten);
     result->then_body_ = transform_utils::AppendInTrailingScope(
         rewritten->then_body_->WithYieldValues(std::move(then_values)), then_moves);
