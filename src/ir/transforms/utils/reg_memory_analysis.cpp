@@ -155,13 +155,12 @@ class RegisterRoots : public IRVisitor {
   };
   std::map<const Var*, BranchExit> branches;
   std::set<const Var*> sources;
-  struct LoopExit {
-    IterArgPtr carry;
-    ExprPtr backedge;
-    StmtPtr body;
+  struct LoopInputs {
+    std::vector<IterArgPtr> carries;
+    ControlFlowBodyPtr body;
     std::optional<int64_t> trips;
   };
-  std::map<const Var*, LoopExit> loop_results;
+  std::map<const Var*, std::pair<std::shared_ptr<const LoopInputs>, size_t>> loop_results;
   std::map<const Var*, std::pair<ExprPtr, ExprPtr>> mask_loops;
   [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
     auto var = AsVarLike(value);
@@ -252,9 +251,9 @@ class RegisterRoots : public IRVisitor {
 
   void TrackLoop(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
                  const ControlFlowBodyPtr& body, std::optional<int64_t> trips) {
+    auto inputs = std::make_shared<LoopInputs>(LoopInputs{carries, body, trips});
     for (size_t i = 0; i < results.size(); ++i) {
-      loop_results.emplace(results[i].get(),
-                           LoopExit{carries[i], body->yield_values_[i], body->stmts_, trips});
+      loop_results.emplace(results[i].get(), std::make_pair(inputs, i));
       if (!As<RegType>(carries[i]->GetType())) continue;
       auto backedge = body->yield_values_[i];
       auto seed = carries[i]->initValue_;
@@ -695,22 +694,8 @@ class InitializationChecker : public IRVisitor {
       return joined;
     }
     if (auto loop = roots_.loop_results.find(var.get()); loop != roots_.loop_results.end()) {
-      const auto& [carry, backedge, body, trips] = loop->second;
-      auto seed = ReadIncoming(carry->initValue_, budget, carries);
-      if (trips == 0 || roots_.StorageSource(backedge) == carry.get()) return seed;
-      auto [header, inserted] = carries.emplace(carry.get(), seed);
-      if (!inserted) return {};
-      YieldRegion exit;
-      for (int64_t iteration = 0; budget > 0; ++iteration) {
-        exit = ReadIncoming(backedge, budget, carries);
-        if (auto target = roots_.StorageSource(backedge)) ApplyBodyStores(body, target, exit, budget);
-        auto next = trips ? exit : Meet(seed, exit);
-        if ((trips && iteration + 1 == *trips) || SameCoverage(header->second, next)) break;
-        header->second = std::move(next);
-        if (budget == 0) exit = {};
-      }
-      carries.erase(header);
-      return trips ? exit : Meet(seed, exit);
+      const auto& [inputs, index] = loop->second;
+      return ReadLoopExit(*inputs, index, budget, carries);
     }
     auto def = roots_.definitions.find(var.get());
     if (def == roots_.definitions.end()) {
@@ -788,6 +773,40 @@ class InitializationChecker : public IRVisitor {
     }
     // Match VisitStmt_ for Tile producers with no modeled write effect.
     return {nullptr, TileByteOrigin(tile, /*logical=*/true), 0, true, tile, {}};
+  }
+
+  [[nodiscard]] YieldRegion ReadLoopExit(const RegisterRoots::LoopInputs& inputs, size_t index,
+                                         size_t& budget, std::map<const Var*, YieldRegion>& carries) const {
+    if (inputs.trips == 0) return ReadIncoming(inputs.carries[index]->initValue_, budget, carries);
+    if (inputs.carries.size() > budget) return {};
+    std::vector<YieldRegion> seeds;
+    for (const auto& carry : inputs.carries) {
+      if (carries.count(carry.get())) return {};
+      seeds.push_back(ReadIncoming(carry->initValue_, budget, carries));
+    }
+    for (size_t i = 0; i < seeds.size(); ++i) carries.emplace(inputs.carries[i].get(), seeds[i]);
+    YieldRegion result;
+    for (int64_t iteration = 0; inputs.carries.size() <= budget; ++iteration) {
+      std::vector<YieldRegion> next;
+      bool stable = true;
+      for (size_t i = 0; i < seeds.size(); ++i) {
+        const auto& backedge = inputs.body->yield_values_[i];
+        auto exit = ReadIncoming(backedge, budget, carries);
+        if (auto target = roots_.StorageSource(backedge)) {
+          ApplyBodyStores(inputs.body->stmts_, target, exit, budget);
+        }
+        if (!inputs.trips) exit = Meet(seeds[i], exit);
+        stable = stable && SameCoverage(carries.at(inputs.carries[i].get()), exit);
+        next.push_back(std::move(exit));
+      }
+      if (stable || (inputs.trips && iteration + 1 == *inputs.trips)) {
+        result = std::move(next[index]);
+        break;
+      }
+      for (size_t i = 0; i < next.size(); ++i) carries.at(inputs.carries[i].get()) = std::move(next[i]);
+    }
+    for (const auto& carry : inputs.carries) carries.erase(carry.get());
+    return result;
   }
 
   struct StoreMask {

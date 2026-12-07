@@ -365,6 +365,32 @@ class Before:
     initialize(program)
 
 
+@pytest.mark.parametrize(("trips", "valid"), [(1, True), (1, False), (2, True)])
+def test_nested_loop_resolves_swapped_carries_together(trips, valid):
+    second = "seed" if valid else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([64], pl.FP32, 1.0)
+        other = {second}
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                loaded = pl.reg.load(carry, lanes=64)
+            for j, (left, right) in pl.range({trips}, init_values=(carry, other)):
+                first, second = pl.yield_(right, left)
+            result = pl.yield_(first)
+""")
+    if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 @pytest.mark.parametrize("initialized", [False, True])
 def test_dense_move_between_slots_uses_source_coverage(initialized):
     producer = "pl.tile.full([1, 64], pl.FP32, 1.0)" if initialized else "pl.tile.create([1, 64], pl.FP32)"
