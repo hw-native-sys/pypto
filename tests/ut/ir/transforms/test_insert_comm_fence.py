@@ -1510,11 +1510,9 @@ def test_hbg_scalar_read_keeps_cached_path_for_loops_and_bulk_reads(ascend_backe
             src: pl.Tensor[[1, 8], pl.INT32],
             dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
         ):
-            acc = pl.cast(0, pl.INT32)
             for i in pl.range(16):
-                acc = acc + pl.read(table, [i])
-            if acc > 0:
-                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+                if pl.read(table, [i]) > 0:
+                    pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
 
         @pl.function(type=pl.FunctionType.AIV)
         def five_top_level_reads(self, data: pl.Tensor[[8], pl.INT32]):
@@ -1549,11 +1547,9 @@ def test_hbg_scalar_read_keeps_cached_path_for_loops_and_bulk_reads(ascend_backe
             dst: pl.Out[pl.Tensor[[1, 8], pl.INT32]],
         ):
             pl.system.cacheinvalid()
-            acc = pl.cast(0, pl.INT32)
             for i in pl.range(16):
-                acc = acc + pl.read(table, [i])
-            if acc > 0:
-                pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
+                if pl.read(table, [i]) > 0:
+                    pl.store(pl.load(src, [0, 0], [1, 8]), [0, 0], dst)
 
         @pl.function(type=pl.FunctionType.AIV)
         def five_top_level_reads(self, data: pl.Tensor[[8], pl.INT32]):
