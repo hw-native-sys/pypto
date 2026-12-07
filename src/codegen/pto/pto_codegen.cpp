@@ -1997,6 +1997,10 @@ static std::string LayoutSpelling(ir::TensorLayout layout) {
   return spelling;
 }
 
+std::string PTOCodegen::GetTensorViewLayoutAttr(ir::TensorLayout layout) {
+  return ir::IsConvTensorLayout(layout) ? "" : " {layout = #pto.layout<" + LayoutSpelling(layout) + ">}";
+}
+
 void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& views) {
   for (const auto& view : views) {
     const auto& param = view.parameter;
@@ -2055,9 +2059,7 @@ void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& vie
     }
     view_line << "]";
 
-    if (!ir::IsConvTensorLayout(view.layout)) {
-      view_line << " {layout = #pto.layout<" << LayoutSpelling(view.layout) << ">}";
-    }
+    view_line << GetTensorViewLayoutAttr(view.layout);
     view_line << " : " << GetTensorViewTypeString(tensor_type.get());
     Emit(view_line.str());
   }

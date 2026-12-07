@@ -28,7 +28,7 @@ this page does not repeat them.
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec` (default) or `Mat`, via `target_memory=` |
-| [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR |
+| [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR. Acc convolution writeback supports `pl.NHWC`, `pl.NCHW` and `pl.NCDHW` on Ascend950, and `pl.NC1HWC0` on Ascend910. |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | On-chip → on-chip; the only path into `Left` / `Right` / `Bias` |
 | [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a cross-core buffer |
 | [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Reference a peer core's buffer |

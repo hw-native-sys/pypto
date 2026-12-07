@@ -132,6 +132,9 @@ void ValidateRemoteStoreContract(const std::vector<ExprPtr>& args, const std::ve
   CHECK(dist_type) << op_name << " target must be a DistributedTensor (window-bound), got "
                    << args[1]->GetType()->TypeName();
 
+  CHECK_SPAN(!dist_type->tensor_view_ || !IsConvTensorLayout(dist_type->tensor_view_->layout), args[1]->span_)
+      << op_name << " does not support convolution GM layouts";
+
   // peer must be a scalar (integer rank index). Allow any ScalarType — dtype
   // narrowing to integer is handled at codegen time when emitting the
   // peer-offset scalar arithmetic.

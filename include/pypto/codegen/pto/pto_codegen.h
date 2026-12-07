@@ -369,6 +369,8 @@ class PTOCodegen : public CodegenBase {
   /// True when the identical scale/data binding was emitted before extraction.
   [[nodiscard]] bool HasEarlyMxScaleExtractBinding(const ir::ExprPtr& scale, const ir::ExprPtr& data) const;
 
+  static std::string GetTensorViewLayoutAttr(ir::TensorLayout layout);
+
   /**
    * @brief Get tensor_view type string for a TensorType (e.g., "!pto.tensor_view<?x?xf32>")
    */

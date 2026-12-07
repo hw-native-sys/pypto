@@ -572,9 +572,9 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
 
 }  // namespace
 
-void ValidateConvStore(const Span& span, const TileType& tile, const TensorType& dst,
+void ValidateConvStore(const Span& span, const TileType& tile, const TensorType& dst, const TensorView& view,
                        const MakeTuple& offsets, const std::vector<ExprPtr>& sizes) {
-  const auto layout = dst.tensor_view_->layout;
+  const auto layout = view.layout;
   const bool nhwc = layout == TensorLayout::NHWC;
   const bool blocked = layout == TensorLayout::NC1HWC0;
   const bool depth = layout == TensorLayout::NCDHW;
@@ -583,7 +583,7 @@ void ValidateConvStore(const Span& span, const TileType& tile, const TensorType&
       << "Convolution GM writeback requires an Acc source";
   CHECK_SPAN(dst.shape_.size() == rank && sizes.size() == rank && offsets.elements_.size() == rank, span)
       << "Expected rank-" << rank << " shape, partition and offsets for " << TensorLayoutToString(layout);
-  const auto& strides = dst.tensor_view_->stride;
+  const auto& strides = view.stride;
   CHECK_SPAN(strides.empty() || tile_view_semantics::ShapeExprListsEquivalent(
                                     strides, tensor_view_semantics::BuildRowMajorStrides(dst.shape_)),
              span)
@@ -675,8 +675,8 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
   if (output_tensor_type->tensor_view_ && IsConvTensorLayout(output_tensor_type->tensor_view_->layout)) {
     const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
-    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *offsets_tuple,
-                      sizes ? sizes->elements_ : output_tensor_type->shape_);
+    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *output_tensor_type->tensor_view_,
+                      *offsets_tuple, sizes ? sizes->elements_ : output_tensor_type->shape_);
   }
   // MX scale tensors are written in their logical 2-D coordinates here. The
   // LegalizeMxScaleTensorViews validates alignment while preserving these

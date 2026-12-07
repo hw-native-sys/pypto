@@ -1381,27 +1381,6 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     std::vector<std::string> stride_names(rank);
     for (size_t j = 0; j < rank; ++j) stride_names[j] = emit_dim(view.stride[j]);
 
-    std::string layout_str = "nd";
-    switch (view.layout) {
-      case ir::TensorLayout::DN:
-        layout_str = "dn";
-        break;
-      case ir::TensorLayout::NZ:
-        layout_str = "nz";
-        break;
-      case ir::TensorLayout::MX_A_ZZ:
-        layout_str = "mx_a_zz";
-        break;
-      case ir::TensorLayout::MX_B_NN:
-        layout_str = "mx_b_nn";
-        break;
-      case ir::TensorLayout::MX_A_ND:
-        layout_str = "mx_a_nd";
-        break;
-      case ir::TensorLayout::ND:
-        break;
-    }
-
     std::ostringstream oss;
     oss << result_buf << " = pto.make_tensor_view " << input_base_ptr << ", shape = [";
     for (size_t j = 0; j < rank; ++j) {
@@ -1413,13 +1392,8 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
       if (j > 0) oss << ", ";
       oss << stride_names[j];
     }
-    oss << "] {layout = #pto.layout<" << layout_str << ">} : ";
-    oss << "!pto.tensor_view<";
-    for (size_t j = 0; j < rank; ++j) {
-      if (j > 0) oss << "x";
-      oss << "?";
-    }
-    oss << "x" << codegen.GetTypeString(lhs_type->dtype_) << ">";
+    oss << "]" << codegen::PTOCodegen::GetTensorViewLayoutAttr(view.layout) << " : "
+        << codegen.GetTensorViewTypeString(lhs_type.get());
     return oss.str();
   });
 

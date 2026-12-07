@@ -23,7 +23,7 @@
 | 算子 | 可达 | 作用 |
 | ---- | ---- | ---- |
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec`（默认）或 `Mat`，经由 `target_memory=` |
-| [`store`][pypto.language.tile.store] | `pl.` (t) | 片上 → DDR |
+| [`store`][pypto.language.tile.store] | `pl.` (t) | 片上 → DDR。Acc 卷积写回在 Ascend950 上支持 `pl.NHWC`、`pl.NCHW` 和 `pl.NCDHW`，在 Ascend910 上支持 `pl.NC1HWC0`。 |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | 片上 → 片上；进入 `Left` / `Right` / `Bias` 的唯一途径 |
 | [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | 预留跨核缓冲区 |
 | [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | 引用对端核的缓冲区 |
