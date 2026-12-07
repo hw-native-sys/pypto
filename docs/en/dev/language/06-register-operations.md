@@ -190,14 +190,24 @@ the source pitch includes padding while the Mat pitch does not.
 | [32, 128] | 8,448 | 33 |
 
 When an `if` yields Tiles from different allocations, static initialization
-analysis retains the contiguous written prefix common to the incoming values.
+analysis retains the common contiguous prefix that writes can cover.
 The proof follows the selected Tile through its views and does not credit a
 write to any of the source allocations.
 
-Dynamic offsets and valid extents pass through when static checks cannot prove a
-violation. The caller owns their runtime bounds and initialization. A store does
-not enlarge `valid_shape`, allocate storage or create a snapshot: its result
-aliases the destination and has exactly the destination Tile type.
+A dynamic load offset or valid extent leaves runtime bounds and initialization
+to the caller. A dynamic store offset affects subsequent reads on the paths
+that execute the store. For a runtime mask at a known offset, the analysis
+allows reads within the possible store footprint. The caller must ensure the
+mask covers every required lane at runtime.
+
+`tile.full` and `tile.load` establish initialization for their valid results.
+For a dense, same-dtype `tile.move` with fully valid source and destination
+views, the analysis carries the source's coverage to the destination.
+Other move layouts and Tile producers without a modeled write effect rely on
+the caller's initialization contract.
+
+A store does not enlarge `valid_shape`, allocate storage or create a snapshot.
+Its result aliases the destination and has exactly the destination Tile type.
 
 ## Stable compaction and dense stores
 

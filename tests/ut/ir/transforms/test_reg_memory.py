@@ -134,10 +134,70 @@ def test_dynamic_access_passes_through_without_disabling_other_roots(dynamic_wri
         initialize(program)
 
 
-def test_dynamic_mask_store_does_not_prove_any_initialized_prefix():
-    # The runtime count can be zero, so even lane zero remains unproved.
+def test_dynamic_mask_allows_read_within_possible_store_footprint():
+    initialize(memory_program(writes=(0,), dynamic_mask=True, read_lanes=1))
     with pytest.raises(ValueError, match="uninitialized"):
-        initialize(memory_program(writes=(0,), dynamic_mask=True, read_lanes=1))
+        initialize(memory_program(writes=(0,), dynamic_mask=True, read_lanes=1, read_offset=64))
+
+
+def test_dynamic_store_does_not_hide_earlier_read():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, offset: pl.Scalar[pl.INDEX]):
+        buf = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            loaded = pl.reg.load(buf, lanes=64)
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            updated = pl.reg.store(buf, offset, value)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+@pytest.mark.parametrize(
+    "source, read_offset, valid",
+    [
+        ("full", 0, True),
+        ("create", 0, False),
+        ("partial", 0, False),
+        ("partial", 64, True),
+        ("dynamic", 0, True),
+    ],
+)
+def test_tile_move_transfers_source_initialization(source, read_offset, valid):
+    allocation = (
+        "pl.tile.full([1, 128], pl.FP32, 0.0)"
+        if source == "full"
+        else "pl.tile.create([1, 128], pl.FP32, pl.Mem.Vec)"
+    )
+    offset = "offset" if source == "dynamic" else "64"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, offset: pl.Scalar[pl.INDEX]):
+        source = {allocation}
+        if {source in ("partial", "dynamic")}:
+            flat = pl.reshape(source, [128])
+            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                _ = pl.reg.store(flat, {offset}, value)
+        moved = pl.tile.move(source, target_memory=pl.Mem.Vec)
+        result = pl.reshape(moved, [128])
+        with pl.reg_scope():
+            loaded = pl.reg.load(result, {read_offset}, lanes=64)
+""")
+    if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
 
 
 def test_fresh_tile_is_not_initialized_by_valid_shape():
@@ -350,6 +410,55 @@ class Before:
             initialize(program)
     else:
         initialize(program)
+
+
+@pytest.mark.parametrize("read_source", [False, True])
+def test_dynamic_write_to_selection_does_not_exempt_source(read_source):
+    target = "first" if read_source else "selected"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
+        first = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        second = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        if condition:
+            selected = pl.yield_(first)
+        else:
+            selected = pl.yield_(second)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            _ = pl.reg.store(selected, offset, value)
+            loaded = pl.reg.load({target}, lanes=64)
+""")
+    if read_source:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+    else:
+        initialize(program)
+
+
+def test_constant_branch_preserves_dynamic_validity():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[1, 128], pl.FP32], valid: pl.Scalar[pl.INDEX]):
+        first = pl.tile.full([1, 128], pl.FP32, 0.0)
+        if False:
+            selected = pl.yield_(first)
+        else:
+            second = pl.tile.load(x, [0, 0], [1, 128], valid_shape=[1, valid], target_memory=pl.Mem.Vec)
+            selected = pl.yield_(second)
+        flat = pl.reshape(selected, [128])
+        with pl.reg_scope():
+            loaded = pl.reg.load(flat, lanes=64)
+""")
+    initialize(program)
 
 
 @pytest.mark.parametrize("both_dynamic", [False, True])
