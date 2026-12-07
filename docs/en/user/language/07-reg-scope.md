@@ -107,6 +107,11 @@ runtime branches and `while`.
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` describes one predicate per lane. Match the mask lane count to the operation's input. |
 | AlignReg | Holds the alignment state for a dense-store stream. It has no lane count or element dtype. |
 
+`lanes` describes the logical element count of a VecReg. One physical vector
+register on A5 holds 256 bytes, which fits 64 FP32, 128 BF16, or 256 UINT8
+elements. Each operation specifies its supported logical widths. Section 7.5
+covers the full-register requirement for compaction.
+
 Operations infer VecReg and MaskReg result types. Use `pl.Reg[...]` for
 VecReg and MaskReg annotations only. To use AlignReg, open a stream with
 `pl.reg.squeeze_store_init`, pass its state to `pl.reg.squeeze_store_step` for
@@ -126,17 +131,54 @@ the complete sequence.
 
 ## 6. Synchronization interfaces
 
-| Boundary | Synchronization |
-| -------- | --------------- |
-| Tile transfer into `Vec`, register computation, and transfer to GM | The compiler orders Tile transfers that produce inputs or consume results of the register computation. |
-| `Vec` accesses within one RegScope | `auto_sync=True` lets the PTO assembler (PTOAS) insert barriers for conflicting accesses. |
-| Explicit synchronization | `pl.reg_scope(auto_sync=False)` disables automatic `Vec` barriers within the region. Use `pl.reg.mem_bar` to order conflicting accesses. |
+### Tile transfers across the RegScope boundary
 
-`pl.reg.mem_bar(kind)` is a statement in a RegScope. `kind` is a
-case-sensitive compile-time string. In the example, `tile` is an initialized,
-contiguous FP32 Vec Tile. A load followed by a store forms a WAR dependency.
-A store followed by a load forms a RAW dependency. The final two stores form a
-WAW dependency.
+Tile transfers and register computation run on separate pipelines that can
+overlap. When one pipeline uses data written by another, the consumer must
+wait until the producer has finished writing it. PyPTO supplies the Tile read
+and write effects of the RegScope call at Tile granularity. PTOAS uses those
+effects and the surrounding Tile operations to identify dependencies and
+insert events.
+
+In the QuickStart, the GM-to-`Vec` load runs on MTE2. The RegScope call runs
+on V and waits on an MTE2 → V event before reading the input. The output
+transfer runs on MTE3 and waits on a V → MTE3 event before reading the result
+Tile. Each event pairs a producer-side `set_flag` with a consumer-side
+`wait_flag`. These dependencies apply with either `auto_sync` setting.
+
+### Memory accesses within a RegScope
+
+Vector loads and stores use separate pipelines inside the RegScope. Decide
+whether a barrier is needed by comparing their actual `Vec` memory footprints,
+including the underlying allocation, view offsets, active lanes and strides.
+For example, a 64-lane load from `tile[0:64]` and a store to `tile[64:128]`
+access disjoint regions. Two Tile aliases may overlap even when their names
+and view-relative offsets differ.
+
+A memory dependency exists when the footprints overlap and at least one
+access writes. A barrier supplies the required order when existing
+dependencies, such as register data flow, do not already enforce it.
+
+- **Read after write (RAW)** uses `VST_VLD` so the later load sees the new data.
+- **Write after read (WAR)** uses `VLD_VST` so the earlier load sees the old data before it is overwritten.
+- **Write after write (WAW)** uses `VST_VST` so the second store determines the final value.
+
+The same rule applies across loop iterations. If one iteration stores to a
+region the next iteration loads, the load must wait for that store.
+With the default `auto_sync=True`, PTOAS inserts the required barriers and
+treats dynamic `gather` and `scatter` addresses conservatively when it cannot
+prove them disjoint.
+
+### Explicit barriers
+
+`pl.reg_scope(auto_sync=False)` lets the kernel author supply the required
+intra-scope ordering with `pl.reg.mem_bar(kind)`. The statement takes a
+case-sensitive compile-time string naming the source and destination memory
+pipelines. Destination-pipeline accesses after the barrier wait for the
+source-pipeline accesses before it. The following example explicitly orders
+the overlapping accesses to an initialized, contiguous FP32 Vec Tile. When
+a store directly consumes a load's result, the register dependency can
+already enforce the load-to-store order.
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -151,12 +193,8 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
-The compiler uses the surrounding Tile reads and writes to order transfers
-into and out of the scope in both modes. DMA, GM, and cross-core synchronization
-follow the surrounding kernel's pipeline dependencies. Within the scope, automatic
-mode uses conservative alias analysis for dynamic `gather` and `scatter` addresses.
-In manual mode, use `mem_bar` for required ordering, including loop-carried
-conflicts. `VV_ALL` covers vector memory accesses.
+`VV_ALL` orders all vector memory accesses. Use the access-specific kind
+when a narrower dependency is sufficient, so independent accesses can overlap.
 
 | Barrier family | `kind` |
 | -------------- | ------ |
@@ -165,7 +203,7 @@ conflicts. `VV_ALL` covers vector memory accesses.
 | Scalar → vector | `SV_ALL`, `ST_VLD`, `LD_VST`, `ST_VST` |
 | Scalar → scalar | `SS_ALL`, `ST_LD`, `LD_ST`, `ST_ST` |
 
-[Synchronization details](../../dev/codegen/03-vpto-vf-integration.md#two-synchronization-boundaries)
+[PyPTO synchronization details](../../dev/codegen/03-vpto-vf-integration.md#two-synchronization-boundaries) · [Ascend C memory pipeline ordering](https://asc.gitcode.com/api/SIMD-API/c_api/reg_compute/reg_sync/asc_mem_bar.html)
 
 ## 7. API reference
 
@@ -511,18 +549,48 @@ These four APIs have no `pmode` argument and access no `Vec` memory themselves.
 
 ### 7.5 Compaction and dense stores
 
+#### Compact selected lanes in a register
+
 | API signature | Operands, results, and constraints |
 | ------------- | ---------------------------------- |
 | `squeeze(value, mask)` | Stable compaction of a full 256-byte UINT16 or UINT32 VecReg with 128 or 64 lanes respectively. Returns a VecReg of the same type with only the selected prefix defined. |
+
+The mask selects lanes at their original positions and has the same lane
+count as `value`. For example, selecting lanes 1, 4, and 6 of a 64-lane
+UINT32 register produces `[x1, x4, x6, ...]`. Only lanes 0 through 2 of that
+result have defined values. The result stays in registers and the API
+returns only the VecReg.
+
+To store this result, use `pl.reg.active_mask(3, lanes=64)` with
+`pl.reg.store`. The store mask selects the new positions in the packed
+register. The destination must still fit the full store footprint described
+in section 7.2.
+
+#### Append selected lanes to a Tile
+
+Use a dense-store stream when multiple chunks select different numbers of
+elements and their results must occupy one contiguous range. Pass each
+chunk's source register and selection mask directly to `squeeze_store_step`.
+
+| API signature | Operands, results, and constraints |
+| ------------- | ---------------------------------- |
 | `squeeze_store_init(dst, offset=0)` | Open a stream and return its initial AlignReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
 | `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current AlignReg, append selected lanes to the original destination in order, and return the next AlignReg. The mask and value have the same lane count. |
 | `squeeze_store_flush(final_ureg, dst)` | Consume the final AlignReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
 
+The stream tracks the next write position from the number of bytes already
+appended. AlignReg holds the portion of a 32-byte block that is still pending.
+Each step can combine this tail with newly selected data, and `flush` commits
+any remaining bytes. This gives consecutive chunks adjacent output positions
+even when the count varies at runtime.
+
 Use a static, contiguous Vec Tile matching the UINT16 or UINT32 source. The
 Tile can be one-dimensional or a contiguous row-major view that can be
 flattened without a copy. Capacity must cover `offset + sum(selected_lanes)`.
-Read only initialized elements. Consume each AlignReg state once and reserve the
-target region and its aliases for one active stream.
+Read only initialized elements. Consume each AlignReg state once. One stream
+can be active per RegScope because streams share the hardware byte counter.
+Give that stream exclusive access to its destination and all aliases until
+`flush`.
 
 ```python
 with pl.reg_scope():
@@ -535,10 +603,11 @@ with pl.reg_scope():
     written = pl.reg.squeeze_store_flush(final_state, dst)
 ```
 
-The example reads from an initialized 256-element UINT32 Vec Tile `src` and writes
+The example reads from an initialized 256-element UINT32 Vec Tile `src`.
+It appends 9 selected elements per iteration for a total of 36, filling
 `dst[7:43]` in a contiguous UINT32 Vec Tile with at least 43 elements.
 The current backend requires at least one of the value and mask inputs to vary across iterations of a
 repeated step. Steps within the same scope must have
 distinguishable value or mask producers. See the supported operation subset
 and the toolchain requirements for consecutive streams.
-[Dense stores](../../dev/language/06-register-operations.md#stable-compaction-and-dense-stores)
+[PyPTO dense-store constraints](../../dev/language/06-register-operations.md#stable-compaction-and-dense-stores) · [Ascend C unaligned compaction store](https://asc.gitcode.com/api/SIMD-API/c_api/reg_compute/reg_permute_sel/asc_squeeze_and_storeunalign.html)

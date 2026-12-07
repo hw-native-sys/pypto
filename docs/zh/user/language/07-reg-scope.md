@@ -76,6 +76,10 @@ with pl.reg_scope():
 | MaskReg | `pl.Reg[lanes, pl.BOOL, pl.RegKind.MaskReg]` 表示逐 lane 谓词。掩码的 lane 数须与操作输入匹配。 |
 | AlignReg | 保存连续写出流的对齐状态，没有 lane 数或元素 dtype。 |
 
+`lanes` 表示 VecReg 的逻辑元素数量。A5 的单个物理向量寄存器容量为 256 字节，
+可容纳 64 个 FP32、128 个 BF16 或 256 个 UINT8 元素。各操作分别规定支持的逻辑宽度，
+第 7.5 节介绍压缩操作对完整寄存器宽度的要求。
+
 操作会推导 VecReg 和 MaskReg 的结果类型。`pl.Reg[...]` 仅用于标注这两类值。AlignReg 通过连续写出接口取得和传递。用 `pl.reg.squeeze_store_init` 开启写出流，每次追加时用 `pl.reg.squeeze_store_step` 更新状态，最后用 `pl.reg.squeeze_store_flush` 结束写出流。完整用法见第 7.5 节。
 
 ## 5. 编译选项
@@ -91,13 +95,41 @@ with pl.reg_scope():
 
 ## 6. 同步接口
 
-| 位置 | 同步来源 |
-| ---- | -------- |
-| Tile 搬入 `Vec`、寄存器计算与写回 GM | 编译器负责为产生输入或消费结果的 Tile 搬运安排同步。 |
-| 单个 RegScope 内的 `Vec` 访问 | 默认 `auto_sync=True`，由 PTO 汇编器（PTOAS）为冲突访问插入屏障。 |
-| 手动同步 | `pl.reg_scope(auto_sync=False)` 关闭作用域内的自动 `Vec` 屏障。用 `pl.reg.mem_bar` 为同一作用域内的冲突访问排序。 |
+### RegScope 边界的 Tile 搬运
 
-`pl.reg.mem_bar(kind)` 用作 RegScope 内的语句，`kind` 是区分大小写的编译期字符串。以下片段假定 `tile` 是外部已初始化的连续 FP32 Vec Tile。首次 load 与后续 store 是 WAR，store 与下一次 load 是 RAW，连续两次 store 对同一区域形成 WAW。
+Tile 搬运和寄存器计算可以在不同流水上重叠执行。当一条流水读取另一条流水写入的数据时，
+消费者必须等生产者写入完成。PyPTO 以 Tile 为粒度标记 RegScope 调用的读写效果，
+PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入事件同步。
+
+以 QuickStart 为例，GM 到 `Vec` 的搬运在 MTE2 流水上执行。RegScope 调用在 V 流水上执行，
+读取输入前等待 MTE2 → V 事件。结果搬运在 MTE3 流水上执行，读取结果 Tile 前等待 V → MTE3 事件。
+每个事件由生产端的 `set_flag` 和消费端的 `wait_flag` 配对。两种 `auto_sync` 设置下都保留这些依赖。
+
+### RegScope 内的访存
+
+作用域内的向量 load 和 store 走不同的访存流水。判断是否需要屏障时，要比较它们实际访问的
+`Vec` 地址范围，包括底层分配、视图偏移、激活 lane 和访存步长。例如，64 lane 的 load
+访问 `tile[0:64]`，store 访问 `tile[64:128]`，两者的范围互不重叠。两个 Tile 别名即使
+变量名和相对视图的偏移不同，仍可能访问同一片内存。
+
+访问范围重叠且至少一方写入时，存在访存依赖。如果寄存器数据依赖等已有约束不足以保证顺序，
+就需要屏障补齐顺序约束。
+
+- **先写后读（RAW）** 使用 `VST_VLD`，让后续 load 读到新值。
+- **先读后写（WAR）** 使用 `VLD_VST`，让先前的 load 在覆盖前读到旧值。
+- **先写后写（WAW）** 使用 `VST_VST`，让第二次 store 决定最终值。
+
+同样的规则适用于跨迭代依赖。如果某次迭代写入下一次迭代要读取的区域，load 需要等待该次 store。
+默认 `auto_sync=True` 时，由 PTOAS 插入所需屏障。对于动态 `gather`、`scatter` 地址，
+PTOAS 无法证明互不重叠时会按可能重叠处理。
+
+### 手动插入屏障
+
+`pl.reg_scope(auto_sync=False)` 关闭作用域内的自动访存屏障，由 kernel 作者用
+`pl.reg.mem_bar(kind)` 提供所需顺序。该语句的 `kind` 是区分大小写的编译期字符串，
+指定源和目的访存流水。屏障之后的目的流水访问需要等待屏障之前的源流水访问完成。
+以下片段显式约束同一个已初始化的连续 FP32 Vec Tile 上的访问顺序。store 直接使用
+load 的结果时，寄存器依赖本身也可能已保证 load 先于 store。
 
 ```python
 with pl.reg_scope(auto_sync=False):
@@ -112,7 +144,8 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
-两种模式下，编译器都根据外层 Tile 的读写关系安排进出作用域的搬运。DMA、GM 和跨核同步由外层 kernel 的流水依赖决定。作用域内的自动同步对动态地址的 `gather` 和 `scatter` 使用保守的别名分析。手动模式通过 `mem_bar` 处理作用域内的访存冲突，包括跨迭代冲突。`VV_ALL` 对应向量访存，涉及标量访存时按读写方向选择屏障。
+`VV_ALL` 对所有向量访存排序。若依赖只涉及特定访存流水，选择相应的屏障类型，
+使独立访问仍可重叠执行。
 
 | 屏障类别 | `kind` |
 | -------- | ------ |
@@ -121,7 +154,7 @@ with pl.reg_scope(auto_sync=False):
 | 标量 → 向量 | `SV_ALL`、`ST_VLD`、`LD_VST`、`ST_VST` |
 | 标量 → 标量 | `SS_ALL`、`ST_LD`、`LD_ST`、`ST_ST` |
 
-[同步细节](../../dev/codegen/03-vpto-vf-integration.md)
+[PyPTO 同步细节](../../dev/codegen/03-vpto-vf-integration.md) · [Ascend C 访存流水排序](https://asc.gitcode.com/api/SIMD-API/c_api/reg_compute/reg_sync/asc_mem_bar.html)
 
 ## 7. API 参考列表
 
@@ -434,14 +467,38 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 
 ### 7.5 压缩与连续写出
 
+#### 寄存器内的保序压缩
+
 | API 签名 | 操作数、结果与约束 |
 | -------- | ------------------ |
 | `squeeze(value, mask)` | 对一个完整的 256 字节 UINT16 或 UINT32 VecReg 保序压缩，分别要求 128 或 64 lane。只定义结果的选中前缀。返回同型 VecReg，无 `Vec` 访存。 |
+
+掩码与 `value` 的 lane 数相同，按输入位置选元素。例如，选中一个 64 lane UINT32
+寄存器中编号为 1、4、6 的 lane，结果为 `[x1, x4, x6, ...]`，仅 lane 0 到 2 的值有定义。
+结果留在寄存器内，接口只返回 VecReg。
+
+写回这一结果时，用 `pl.reg.active_mask(3, lanes=64)` 作为 `pl.reg.store` 的掩码，
+它按压缩后的新位置选择元素。目标 Tile 的容量仍须覆盖第 7.2 节规定的完整 store 访问范围。
+
+#### 将选中元素连续写回 Tile
+
+处理多个数据块时，如果每块选中的元素数可能不同，而结果需要在 Tile 中紧邻排列，
+使用连续写出流。每次调用 `squeeze_store_step` 时直接传入该块的源寄存器和选择掩码。
+
+| API 签名 | 操作数、结果与约束 |
+| -------- | ------------------ |
 | `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回初始 AlignReg 状态。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
 | `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 AlignReg，将选中 lane 按序追加到原目标，返回后继 AlignReg。每次提供与 `value` 同 lane 的掩码。 |
 | `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 AlignReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
 
-目标是连续静态 Vec Tile，dtype 与 UINT16/UINT32 输入一致。支持一维 Tile 及可无复制展平的连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。流活动时，每个 AlignReg 状态只消费一次，目标及其别名由该流独占。同一区域同时只允许一条活动流。
+写出流根据已追加的字节数确定下一次写入的位置。AlignReg 暂存不足 32 字节的尾部数据，
+下一次 step 可以拼接本次选中的数据，`flush` 写出最后仍在暂存的字节。
+即使每块的选中数量在运行时才确定，各块结果在输出中仍紧邻排列。
+
+目标是连续静态 Vec Tile，dtype 与 UINT16/UINT32 输入一致。支持一维 Tile 及可无复制展平的
+连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。
+每个 AlignReg 状态只消费一次。由于写出流共用硬件字节计数器，一个 RegScope 同时只允许
+一条活动流。在 `flush` 前，目标及其别名由该流独占。
 
 ```python
 with pl.reg_scope():
@@ -454,4 +511,9 @@ with pl.reg_scope():
     written = pl.reg.squeeze_store_flush(final_state, dst)
 ```
 
-这个片段假定 `src` 是初始化的 256 元素 UINT32 Vec Tile，`dst` 是容量至少 43 的连续 UINT32 Vec Tile。结果写到 `dst[7:43]`。当前后端要求每个循环 step 的 value 或 mask 至少有一项随迭代变化，同一作用域内各 step 也要使用可区分的 value/mask 生产者。可用操作集合与连续开启多条流的工具链约束见[连续写出参考](../../dev/language/06-register-operations.md)。
+这个片段从已初始化的 256 元素 UINT32 Vec Tile `src` 读取数据。每轮追加 9 个元素，
+共写出 36 个元素，占据 `dst[7:43]`。目标是容量至少 43 的连续 UINT32 Vec Tile。
+当前后端要求循环内的 step 至少有一个 value 或 mask 输入随迭代变化，同一作用域内
+各 step 也要使用可区分的 value/mask 生产者。
+
+[PyPTO 连续写出约束](../../dev/language/06-register-operations.md) · [Ascend C 压缩与非对齐写出](https://asc.gitcode.com/api/SIMD-API/c_api/reg_compute/reg_permute_sel/asc_squeeze_and_storeunalign.html)
