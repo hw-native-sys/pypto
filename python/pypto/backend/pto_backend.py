@@ -244,7 +244,7 @@ def _run_ptoas(
             "ptoas binary not found. Set PTOAS_ROOT to the extracted release directory, "
             f"or add ptoas to your PATH.\nDownload from: {_PTOAS_RELEASES_URL}"
         )
-    _check_ptoas_version(ptoas_bin)
+    version = _check_ptoas_version(ptoas_bin)
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
@@ -266,7 +266,7 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
-        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}")
+        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 
 _KERNEL_HEADER = """\

@@ -166,8 +166,6 @@ def _verify_extract(prog, target):
         (BackendType.Ascend910, "FP32", "FP16", "factor", "does not support fp32 -> fp16"),
         (BackendType.Ascend910, "FP32", "UINT8", "channels", "does not support fp32 -> uint8"),
         (BackendType.Ascend910, "INT32", "INT16", "factor", "does not support int32 -> int16"),
-        (BackendType.Ascend950, "FP32", "HF8", "channels", "does not support fp32 -> hf8"),
-        (BackendType.Ascend950, "FP32", "HF8", "word", "does not support fp32 -> hf8"),
         (BackendType.Ascend950, "FP32", "FP32", "factor", "does not support fp32 -> fp32"),
     ],
 )
@@ -177,15 +175,17 @@ def test_extract_rejects_unsupported_scale(target, src, dst, control, message):
 
 
 @pytest.mark.parametrize(
-    ("target", "src", "control"),
+    ("target", "src", "dst", "control"),
     [
-        (BackendType.Ascend910, "INT32", "factor"),
-        (BackendType.Ascend950, "FP32", "0.0"),
-        (BackendType.Ascend950, "INT32", "channels"),
+        (BackendType.Ascend910, "INT32", "FP16", "factor"),
+        (BackendType.Ascend950, "FP32", "FP16", "0.0"),
+        (BackendType.Ascend950, "INT32", "FP16", "channels"),
+        (BackendType.Ascend950, "FP32", "HF8", "channels"),
+        (BackendType.Ascend950, "FP32", "HF8", "word"),
     ],
 )
-def test_extract_accepts_supported_scale(target, src, control):
-    _verify_extract(_scaled_extract(src=src, control=control), target)
+def test_extract_accepts_supported_scale(target, src, dst, control):
+    _verify_extract(_scaled_extract(src, dst, control), target)
 
 
 @pytest.mark.parametrize(

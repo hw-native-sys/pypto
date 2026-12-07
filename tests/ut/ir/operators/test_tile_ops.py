@@ -10140,8 +10140,9 @@ def test_store_channel_scale_partition_and_transfer_options():
     assert tile.store(acc, [0, 0], out, shapes=[32, 64], pre_quant=scale).args[-1] is scale
     with pytest.raises(ValueError, match="one matrix matching"):
         tile.store(acc, [0, 0], out, shapes=[16, 64], pre_quant=scale)
-    with pytest.raises((TypeError, ValueError), match="non-default st_phase"):
-        tile.store(acc, [0, 0], out, st_phase=ir.STPhase.Final, pre_quant=scale)
+    for phase in (ir.STPhase.Partial, ir.STPhase.Final):
+        phased = tile.store(acc, [0, 0], out, st_phase=phase, pre_quant=scale)
+        assert phased.args[-1] is scale and phased.kwargs["st_phase"] == int(phase)
     combined = tile.store(acc, [0, 0], out, atomic=1, cache=4, pre_quant=scale)
     assert combined.kwargs["atomic"] == 1 and combined.kwargs["cache"] == 4
 

@@ -178,8 +178,10 @@ FBUF 用 PYPTO 或 DSA_RP 规划器分配。
 `[1, rows, cols]`。Acc 写入 NZ 时，起始列须位于目标 C0 边界。只写一个 C0 块时可在 16 行对齐的位置写入部分行，跨多个 C0 块时须覆盖该 panel 的所有行。
 当编译器能证明列数满足对齐要求且源和目标窗口均在边界内时，Acc 的有效列数可以是运行时表达式。普通写回的列数为 0 时，GM 中的值保持不变。
 
-`pre_relu=True` 在缩放前执行 ReLU。无缩放或使用标量控制时，`st_phase=pl.STPhase.Partial`
-检查 final 生产者的 unit flag，`pl.STPhase.Final` 将其清除。逐列控制使用默认 phase。
+`pre_relu=True` 在缩放前执行 ReLU。`st_phase=pl.STPhase.Partial` 检查 final 生产者的
+unit flag，`pl.STPhase.Final` 将其清除。A2/A3 和 A5 的 PTO-ISA 也支持逐列控制与这两个
+阶段组合。PyPTO 会在逐列 `pto.tstore` 上保留指定阶段。PTOAS 0.79 在汇编时拒绝这个组合，
+默认阶段可以汇编。见 [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808)。
 原子加按转换后的 GM 类型累加，目标类型支持 FP32、FP16、BF16、INT32、INT16、INT8，
 具体组合还须满足上表的搬运和转换要求。
 
@@ -195,7 +197,10 @@ NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [
 
 Ascend910 的 INT32→INT16 写回读取 INT64/UINT64 控制字的第 35 至 32 位，算术右移位数为该字段加一。Python 数字及 FP32 标量用作乘数。
 在 Ascend950 上，`tile.move` 设置 `slayout=pl.TileLayout.none_box` 并指定行主或列主 `blayout` 即可输出 ND 或 DN Mat，目标行距或列距须按 32 字节对齐。
-对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。TINSERT 和 TEXTRACT 没有此参数。
+对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。PTO-ISA 的 Acc→Mat TINSERT 和 TEXTRACT 也支持这两个阶段。
+PTOAS 0.79 会丢弃它们的阶段，因此 PyPTO 仅在整块移动上公开该参数。A5 的 PTO-ISA 支持用标量或
+逐列控制将 FP32 累加器以 TEXTRACT 写为 HiF8，同一汇编器会拒绝这种转换。
+见 [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) 和 [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810)。
 
 在 Ascend910 和 Ascend950 上，INT32 Acc 移动到 FP16 Mat 时可传入 `pre_quant=0.25` 等标量，为所有列应用同一缩放系数。
 Ascend910 支持 INT32 到 FP16、INT8 或 UINT8，以及 FP32 到 INT8。Ascend950 支持 INT32 或 FP32 到 FP16、BF16、INT8 或 UINT8，以及 FP32 到 HF8 或 FP8E4M3FN。

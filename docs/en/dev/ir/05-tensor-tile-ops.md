@@ -195,10 +195,13 @@ in-bounds row window. A write spanning multiple C0 blocks covers all rows of one
 The valid Acc column count may be a runtime expression when the compiler can prove its alignment
 and that the source and destination windows fit. A zero-width ordinary store leaves GM untouched.
 
-Use `pre_relu=True`
-for ReLU before scaling. With a scalar control or no scale, `st_phase=pl.STPhase.Partial` checks
-a final producer's unit flag and `pl.STPhase.Final` clears it. The per-column operand requires
-the default phase. Atomic addition uses the converted GM dtype. Its supported destinations are
+Use `pre_relu=True` for ReLU before scaling. `st_phase=pl.STPhase.Partial` checks a final
+producer's unit flag and `pl.STPhase.Final` clears it. On A2/A3 and A5, PTO-ISA also supports
+both phases with per-column controls. PyPTO emits the phase on the per-column `pto.tstore`;
+PTOAS 0.79 assembles the default phase and rejects the phased form.
+See [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808).
+
+Atomic addition uses the converted GM dtype. Its supported destinations are
 FP32, FP16, BF16, INT32, INT16 and INT8, subject to the transfer's own dtype rules.
 
 A5 uses the sign, exponent and upper ten fraction bits of the FP32 coefficient for conversion
@@ -219,7 +222,10 @@ The arithmetic right shift is that field plus one. A Python number or FP32 scala
 On Ascend950, `tile.move` also accepts `slayout=pl.TileLayout.none_box` with a row-major (ND)
 or column-major (DN) `blayout`; the destination pitch must be a multiple of 32 bytes.
 A whole Acc-to-Mat move can consume a final accumulator with `st_phase=pl.STPhase.Partial`
-to leave its unit flag set, or `pl.STPhase.Final` to clear it. TINSERT and TEXTRACT take no store phase.
+to leave its unit flag set, or `pl.STPhase.Final` to clear it. PTO-ISA exposes phased Acc-to-Mat TINSERT and TEXTRACT.
+PTOAS 0.79 discards their phase; PyPTO therefore exposes it only on the whole-tile move.
+The same assembler rejects scaled FP32-to-HiF8 TEXTRACT on A5, which PTO-ISA supports with scalar and per-column controls.
+See [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) and [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810).
 
 On Ascend910 and Ascend950, pass a scalar such as `pre_quant=0.25` to apply the same scale across the accumulator when moving INT32 Acc to FP16 Mat.
 Ascend910 supports INT32 to FP16, INT8 or UINT8, and FP32 to INT8. Ascend950 supports INT32 or FP32 to FP16, BF16, INT8 or UINT8, and FP32 to HF8 or FP8E4M3FN.

@@ -264,7 +264,9 @@ def store(
             store (or A5 direct ``tpush_to_aiv(..., dst=...)``) with
             ``st_phase=pl.STPhase.Final`` so the unit flag is cleared. Earlier stores
             of the same accumulator may use ``STPhase.Partial`` to check the flag
-            and leave it set for the final store.
+            and leave it set for the final store. PTO-ISA supports both phases with
+            per-column scaling on A2/A3 and A5. PTOAS 0.79 can assemble per-column
+            stores only with the default phase.
         pre_quant: Scale applied by the cube's FIXPIPE while it drains an ``Acc``
             tile to global memory — the write becomes ``out = tile * pre_quant``
             in one instruction, with no vector work. This is what makes a
@@ -277,8 +279,9 @@ def store(
             the quantizing form. A runtime FP32 scalar supplies a multiplier and an
             INT64/UINT64 scalar supplies a packed word. Passing a contiguous ``[1, N]``
             INT64/UINT64 tile in ``pl.Mem.Scaling`` selects packed per-column
-            parameters for a matrix window of an ND tensor or a complete NZ panel. The
-            parameter row holds up to 256 words on A2/A3 and 512 on A5.
+            parameters. Write one ND matrix window or an NZ window starting on a C0
+            boundary. A single C0 can cover part of a panel's rows. The parameter row
+            holds up to 256 words on A2/A3 and 512 on A5.
         pre_relu: Apply ReLU in the same writeback. It runs on the *accumulator*,
             **before** ``pre_quant`` — pto-isa spells it ``ReluPreMode`` — with
             the destination clamp last, so the pair reproduces

@@ -6189,6 +6189,32 @@ class TestTileStoreAttrsCodegen:
         assert "stPhase = #pto<st_phase partial>" in stores[0]
         assert "stPhase = #pto<st_phase final>" in stores[1]
 
+    @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_per_column_stores_preserve_partial_and_final(self, target):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[16, 32], pl.INT8],
+                rhs: pl.Tensor[[32, 32], pl.INT8],
+                words: pl.Tensor[[1, 32], pl.UINT64],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+            ):
+                left = pl.load(lhs, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                right = pl.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                packed = pl.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                scale = pl.tile.move(packed, pl.Mem.Scaling)
+                acc = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Final)
+                pl.store(acc, [0, 0], out, pre_quant=scale, st_phase=pl.STPhase.Partial)
+                pl.store(acc, [16, 0], out, pre_quant=scale, st_phase=pl.STPhase.Final)
+
+        mlir = self._generate_mlir(Program, backend_type=target)
+        stores = [line for line in mlir.splitlines() if "pto.tstore " in line]
+        assert len(stores) == 2
+        for store, phase in zip(stores, ("partial", "final"), strict=True):
+            assert " fp %" in store and f"stPhase = #pto<st_phase {phase}>" in store
+
     def test_final_store_phase_emits_st_phase(self):
         """The supported final store phase maps to the exact PTO attribute."""
         mlir = self._generate_fp32_store(st_phase=pl.STPhase.Final)

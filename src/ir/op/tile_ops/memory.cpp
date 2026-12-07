@@ -766,7 +766,8 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
     CHECK_SPAN((nd || layout == TensorLayout::NZ || conv) && rank >= 2 &&
                    offsets_tuple->elements_.size() == rank,
                args[2]->span_)
-        << op_name << " with a FIXPIPE scale requires an ND matrix window, an NZ destination, or a convolution tensor";
+        << op_name
+        << " with a FIXPIPE scale requires an ND matrix window, an NZ destination, or a convolution tensor";
     if (conv) {
       CHECK_SPAN(GetIntKwarg(kwargs, "atomic", 0) == 0 && GetIntKwarg(kwargs, "st_phase", 0) == 0 &&
                      GetIntKwarg(kwargs, "cache", 0) == 0,
@@ -786,9 +787,8 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
             << op_name << " FIXPIPE ND partition must describe one matrix matching the Acc valid shape";
       }
     }
-    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant") && GetIntKwarg(kwargs, "st_phase", 0) == 0,
-               args.back()->span_)
-        << op_name << " cannot combine a FIXPIPE scale tile with scalar pre_quant or non-default st_phase";
+    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant"), args.back()->span_)
+        << op_name << " cannot combine a FIXPIPE scale tile with scalar pre_quant";
     ValidateFixpipeVectorWriteback(tile_type, scale, output_tensor_type->dtype_, /*to_gm=*/true,
                                    args[0]->span_, op_name);
   }
