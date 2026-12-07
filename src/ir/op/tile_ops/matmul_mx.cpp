@@ -165,10 +165,14 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
           << " requires physical M divisible by 16 (ISA/PTOAS tmatmul_mx), but got M=" << m_phys_c->value_;
     }
     if (n_phys_c) {
-      const int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 16;
+      int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 16;
+      if (IsMxFp8DataType(rhs_type->dtype_)) {
+        const auto box = tile_view_semantics::GetBoxedTileAlignment(*rhs_type);
+        if (box && box->cols > n_align) n_align = box->cols;
+      }
       CHECK(n_phys_c->value_ > 0 && n_phys_c->value_ % n_align == 0)
           << "The operator " << op_name << " requires physical N divisible by " << n_align << " for "
-          << rhs_type->dtype_.ToString() << " (ISA/PTOAS tmatmul_mx), but got N=" << n_phys_c->value_;
+          << rhs_type->dtype_.ToString() << " (MX compute and boxed layout), but got N=" << n_phys_c->value_;
     }
     if (k_phys_lhs_c && k_phys_rhs_c) {
       CHECK(k_phys_lhs_c->value_ == k_phys_rhs_c->value_)

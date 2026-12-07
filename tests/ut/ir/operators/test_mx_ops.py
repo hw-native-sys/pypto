@@ -526,6 +526,35 @@ class TestMatmulMxTypes:
         bias_call = ir.op.tile.matmul_mx_bias(lhs, lhs_scale, rhs, rhs_scale, bias, span)
         assert bias_call.op.name == ir.get_op("tile.matmul_mx_bias").name
 
+    @pytest.mark.parametrize("n", [16, 48])
+    def test_fp8_rhs_boxed_n_alignment(self, n):
+        span = ir.Span.unknown()
+        lhs, lhs_scale, _, rhs_scale = self._mx_operands(span, n=n)
+        row_box = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512)
+        col_box = ir.TileView(blayout=ir.TileLayout.row_major, slayout=ir.TileLayout.col_major, fractal=512)
+        rhs = ir.Var("rhs", ir.TileType([64, n], DataType.FP8E4M3FN, tile_view=row_box), span)
+        with pytest.raises(ValueError, match="physical N divisible by 32"):
+            ir.op.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, span)
+
+        rhs = ir.Var("rhs", ir.TileType([64, n], DataType.FP8E4M3FN, tile_view=col_box), span)
+        assert _extents(ir.op.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, span).type) == [16, n]
+
+        padded_n = (n + 31) // 32 * 32
+        lhs, lhs_scale, _, rhs_scale = self._mx_operands(span, n=padded_n, valid=(16, 64, n))
+        row_box = ir.TileView(
+            blayout=ir.TileLayout.col_major,
+            slayout=ir.TileLayout.row_major,
+            fractal=512,
+            valid_shape=[64, n],
+        )
+        rhs = ir.Var("rhs", ir.TileType([64, padded_n], DataType.FP8E4M3FN, tile_view=row_box), span)
+        call = ir.op.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, span)
+        assert _extents(call.type) == [16, padded_n]
+        assert isinstance(call.type, ir.TileType)
+        assert [
+            d.value for d in call.type.get_effective_tile_view().valid_shape if isinstance(d, ir.ConstInt)
+        ] == [16, n]
+
     def test_rejects_reused_scale_between_operands(self):
         """A/B scales require distinct operand tiles and layouts."""
         span = ir.Span.unknown()
