@@ -756,8 +756,9 @@ class InitializationChecker : public IRVisitor {
 
   [[nodiscard]] static int64_t DenseMoveBytes(const TileTypePtr& source, const TileTypePtr& dest) {
     if (!source || !dest || source->dtype_ != dest->dtype_ || HasDynamicExtents(source) ||
-        HasDynamicExtents(dest))
+        HasDynamicExtents(dest)) {
       return 0;
+    }
     const auto bytes = DenseTileBytes(dest);
     return DenseTileBytes(source) == bytes && InitializedTilePrefix(source) == bytes &&
                    InitializedTilePrefix(dest) == bytes
