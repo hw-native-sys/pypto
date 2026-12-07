@@ -1,38 +1,147 @@
+---
+hide:
+  - navigation
+  - toc
+  - edit
+---
+
+<!-- markdownlint-disable MD033 MD041 -->
+
+<div class="pypto-home" markdown="1">
+
+<div class="home-hero" markdown="1">
+<div class="home-intro" markdown="1">
+
 # PyPTO
 
-A high-performance programming framework for tile-centric computing.
+**Write high-performance NPU programs in Python.**
 
-PyPTO lets you write NPU kernels and their orchestration in Python, compiles them
-through a multi-level IR, and hands the resulting task graph to a runtime that
-executes it on device.
+Build tensor and tile kernels, compose tasks across cores, and let the compiler and runtime turn your program into device execution.
 
-## User documentation
+<div class="home-actions" markdown="1">
 
-- [Getting started](user/index.md) — install, run vector addition and check the result.
-- [Programming guide](user/execution-models.md) — choose execution scopes and divide work across cores.
-- [PyPTO Language API](api/index.md) — look up DSL constructs and operators.
+[Get started](user/index.md){ .md-button .md-button--primary }
+[Browse the API](api/index.md){ .md-button }
 
-## PyPTO and the runtime
+</div>
+</div>
+<div class="home-example" markdown="1">
 
-PyPTO is the **compiler and programming language**. The **runtime** that schedules
-and executes what it produces is a separate project,
-[`hw-native-sys/simpler`](https://github.com/hw-native-sys/simpler), included here
-as the `runtime/` submodule.
+<p class="home-example-label">vector_add.py</p>
 
-The split decides what you will find where:
+```python
+@pl.jit
+def add(a: pl.Tensor,
+        b: pl.Tensor,
+        out: pl.Out[pl.Tensor]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        out[:] = pl.add(a, b)
+    return out
+```
 
-| Concern | Owner | Documentation |
-| ------- | ----- | ------------- |
-| The `pl.*` language, `ir.compile()`, IR and passes | PyPTO | This site |
-| `pypto.runtime` — `ChipWorker`, `DeviceTensor`, `RunConfig`, `benchmark` | PyPTO (its own Python layer) | This site |
-| Scheduler internals, graph building, message queue, tensormap and ring buffers | simpler | <https://www.pypto.ai/simpler/> |
+[Run your first kernel →](user/02-quickstart.md)
 
-`pypto.runtime` is PyPTO's own Python wrapper, not a simpler API — it is documented
-here. What is linked out is simpler's *internals*.
+</div>
+</div>
 
-## About this documentation
+## Documentation
 
-- **English is authoritative.** `docs/zh/` mirrors it page for page; use the
-  language selector in the header to switch.
-- The markdown under `docs/` is the single source of truth and is readable directly
-  on GitHub. This site is a build artifact and is never committed.
+<div class="home-doc-grid" markdown="1">
+
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-start" aria-hidden="true">▷</span>
+
+### Getting started
+
+Set up the environment, write your first kernel, compile and verify its result.
+
+[Start learning →](user/index.md)
+
+</div>
+
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-guide" aria-hidden="true">≡</span>
+
+### Programming guide
+
+Orchestrator and InCore, VF and SIMD, and SPMD and MPMD across cores.
+
+[Explore programming models →](user/execution-models.md)
+
+</div>
+
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-api" aria-hidden="true">{}</span>
+
+### Language API
+
+Look up DSL syntax, types, control flow, execution scopes and operators.
+
+[Find an API →](api/index.md)
+
+</div>
+</div>
+
+## Choose a programming interface
+
+<div class="home-interface-grid" markdown="1">
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.tensor</span>
+
+### Tensor API
+
+Whole-tensor computation with compiler-managed tile placement and data movement.
+
+[Operator reference →](api/tensor.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.tile</span>
+
+### Tile API
+
+Explicit tile loads, stores, matrix and vector computation, and memory placement.
+
+[Operator reference →](api/tile.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.reg · SIMD</span>
+
+### Register API
+
+Express Ascend 950 vector operations on registers, including masks and lane-wise arithmetic.
+
+[Register reference →](dev/language/06-register-operations.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.simt · SIMT</span>
+
+### SIMT API
+
+Write thread-level computation inside an AIV kernel for irregular access and control flow.
+
+[SIMT programming →](user/language/04-scopes.md)
+
+</div>
+</div>
+
+<div class="home-quicklinks" markdown="1">
+
+[DSL syntax](api/syntax.md) · [Operators by function](user/ops/01-catalog.md) · [Compile and run](user/execution/index.md) · [Debug and profile](user/tools/index.md)
+
+</div>
+
+<div class="home-more" markdown="1">
+
+[Developer documentation](dev/index.md) · [PTO ISA reference](reference/index.md) · [Simpler runtime](https://www.pypto.ai/simpler/) · [GitHub](https://github.com/hw-native-sys/pypto)
+
+</div>
+</div>
+
+<!-- markdownlint-enable MD033 MD041 -->
