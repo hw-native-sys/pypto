@@ -502,7 +502,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
         rows && cols && rows->value_ == M && cols->value_ == N;
   }
 
-  if (fixed_output_m != 0) {
+  if (direct_store && direct_store->is_nz()) {
     // An NZ Acc store must cover the entire parent row axis. Restrict the
     // solver before selection, rather than rejecting its unconstrained M/N
     // optimum and overlooking a legal N/K-only plan. All regimes share these
