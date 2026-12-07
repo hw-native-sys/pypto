@@ -644,8 +644,9 @@ class InitializationChecker : public IRVisitor {
       // An unbound iter arg has only a provisional MemRef.
       return As<IterArg>(value) ? YieldRegion{} : ReadRegion(value);
     }
-    if (AsVarLike(def->second) || As<MakeTuple>(def->second))
+    if (AsVarLike(def->second) || As<MakeTuple>(def->second)) {
       return ReadIncoming(def->second, budget, carries);
+    }
     if (auto item = As<TupleGetItemExpr>(def->second)) {
       auto tuple = ReadIncoming(item->tuple_, budget, carries);
       auto index = static_cast<size_t>(item->index_);
