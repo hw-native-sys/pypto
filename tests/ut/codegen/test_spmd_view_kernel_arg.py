@@ -196,6 +196,36 @@ def test_readonly_view_of_inout_base_stays_input(tmp_path):
     assert not re.search(r"add_inout\(view", source), source
 
 
+def test_escaping_view_through_if_yield_is_rejected(tmp_path):
+    """A materialized view result routed through an IfStmt yield still escapes.
+
+    Without walking the IfStmt return_vars back to each branch's yielded value,
+    the escape probe would miss the alias; codegen would then accept the view
+    and the return-lineage fallback would bind the returned name to the parent
+    tensor, dropping the view offset.
+    """
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", aiv_source=cpp)
+    def fill(out: pl.Out[pl.Tensor]) -> pl.Tensor: ...
+
+    @pl.jit
+    def entry(
+        out: pl.Out[pl.Tensor[[4, 128], pl.FP32]],
+        flag: pl.Scalar[pl.INT32],
+    ):
+        with pl.spmd(1):
+            part = fill(out[1:2, :])
+            if flag == 1:
+                selected = part
+            else:
+                selected = part
+        return selected
+
+    with pytest.raises((ValueError, RuntimeError), match="materialized view"):
+        _orchestration(tmp_path, entry)
+
+
 def test_control_flow_offset_is_rejected(tmp_path):
     """A control-flow result is not emitted at the call site, so reject it."""
     cpp = _write_kernel(tmp_path)
