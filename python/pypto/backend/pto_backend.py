@@ -526,9 +526,7 @@ static __aicore__ void pypto_urma_gather_put(
   // whichever endpoint is remote.
   const auto offset = reinterpret_cast<uint64_t>(dst) - comm->windowsIn[comm->rankId];
   if (peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
-      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
-      nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
-      static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
+      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId)) {
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(async);
     return;
@@ -540,10 +538,8 @@ static __aicore__ void pypto_urma_gather_put(
   desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
   desc.source.length = static_cast<uint32_t>(nbytes);
 #if !defined(__CPU_SIM)
-  // No pipe_barrier(PIPE_ALL) before the descriptor publish — an earlier
-  // version added one on the theory that DcciCachelines/dsb don't drain an
-  // outstanding MTE3 store into src before the engine reads it. Removal is
-  // covered by the regression test_put_barrier_stress; see its docstring.
+  // The caller orders payload writes before submission. Publish the descriptors
+  // here after this sender has prepared them.
   pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
   dsb(DSB_DDR);
 #endif

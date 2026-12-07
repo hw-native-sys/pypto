@@ -207,11 +207,13 @@ def test_pipeline_keeps_memory_access_after_wait(ascend_backend, default_pass_ma
     setup = "session = pld.system.make_session(pld.system.get_comm_ctx(window))" if session_arg else ""
     # GET consumes the new destination. PUT can overwrite its source buffer after completion.
     read, write = ("sink", "local") if put else ("out", "sink")
+    local_type = "pld.DistributedTensor" if put else "pl.Tensor"
     program = pl.parse_program(f"""
 @pl.program
 class P:
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, local: pl.Tensor[[16, 64], pl.FP32], window: pld.DistributedTensor[[16, 64], pl.FP32],
+    def kernel(self, local: {local_type}[[16, 64], pl.FP32],
+               window: pld.DistributedTensor[[16, 64], pl.FP32],
                sink: pl.Tensor[[16, 64], pl.FP32]):
         {setup}
         for i in pl.pipeline(0, 4, 1, stage={stage}):
@@ -237,10 +239,12 @@ class P:
 
 
 # A tile transfer's signature differs between directions only in which endpoint
-# carries the window, and the window is what supplies the session's CommContext.
+# supplies the session's CommContext. Both endpoints are window-bound DistributedTensors:
+# the A5 URMA ISA requires the local endpoint to lie in a registered memory region, and
+# PyPTO does not yet register an ordinary Tensor's storage with URMA.
 _TILE_TRANSFER_SIGNATURES = {
     "get": ("pl.Tensor[[32], pl.FP32]", "pld.DistributedTensor[[32], pl.FP32]", "src"),
-    "put": ("pld.DistributedTensor[[32], pl.FP32]", "pl.Tensor[[32], pl.FP32]", "dst"),
+    "put": ("pld.DistributedTensor[[32], pl.FP32]", "pld.DistributedTensor[[32], pl.FP32]", "dst"),
 }
 
 
@@ -359,7 +363,7 @@ def test_put_and_get_share_session_across_peers_and_completion_paths(ascend_back
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            local: pl.Tensor[[32], pl.FP32],
+            local: pld.DistributedTensor[[32], pl.FP32],
             window: pld.DistributedTensor[[32], pl.FP32],
             first: pl.Scalar[pl.INT32],
             second: pl.Scalar[pl.INT32],
@@ -414,7 +418,7 @@ def test_get_then_put_on_distinct_remote_parameters(ascend_backend, default_pass
             self,
             a: pld.DistributedTensor[[32], pl.FP32],
             b: pld.DistributedTensor[[32], pl.FP32],
-            local: pl.Tensor[[32], pl.FP32],
+            local: pld.DistributedTensor[[32], pl.FP32],
         ):
             read_session = pld.system.make_session(pld.system.get_comm_ctx(a))
             write_session = pld.system.make_session(pld.system.get_comm_ctx(b))
@@ -433,7 +437,7 @@ def test_session_context_through_loop_and_branch(ascend_backend, default_pass_ma
 class P:
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(self, a: pld.DistributedTensor[[32], pl.FP32], b: pld.DistributedTensor[[32], pl.FP32],
-               x: pl.Tensor[[32], pl.FP32], count: pl.Scalar[pl.INDEX], cond: pl.Scalar[pl.BOOL]):
+               x: pld.DistributedTensor[[32], pl.FP32], count: pl.Scalar[pl.INDEX], cond: pl.Scalar[pl.BOOL]):
         ctx = pld.system.get_comm_ctx(a)
         for _ in pl.range(count):
             if cond:
@@ -453,7 +457,9 @@ def test_reassigned_event_and_session_use_the_reaching_submission(ascend_backend
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, local: pl.Tensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32]):
+        def kernel(
+            self, local: pld.DistributedTensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32]
+        ):
             ctx = pld.system.get_comm_ctx(window)
             session = pld.system.make_session(ctx)
             local_after, event = pld.tile.get_async(local, 1, window, session)
@@ -483,7 +489,9 @@ def test_wait_event_rejects_another_session_for_put(ascend_backend):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pld.DistributedTensor[[32], pl.FP32], src: pl.Tensor[[32], pl.FP32]):
+        def kernel(
+            self, dst: pld.DistributedTensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]
+        ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
             other = pld.system.make_session(ctx)
@@ -613,7 +621,7 @@ def test_distributed_completion_rejects_mixed_session(ascend_backend, default_pa
 @pl.program
 class P:
     @pl.function(type=pl.FunctionType.InCore)
-    def kernel(self, x: pl.Tensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32],
+    def kernel(self, x: pld.DistributedTensor[[32], pl.FP32], window: pld.DistributedTensor[[32], pl.FP32],
                cond: pl.Scalar[pl.BOOL]):
         submit_session = pld.system.make_session(pld.system.get_comm_ctx(window))
         out, event = pld.tile.get_async(x, 1, window, submit_session)
@@ -658,7 +666,7 @@ def test_prefetch_wait_rejects_unknown_event_after_branch(ascend_backend):
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            dst: pl.Tensor[[32], pl.FP32],
+            dst: pld.DistributedTensor[[32], pl.FP32],
             src: pld.DistributedTensor[[32], pl.FP32],
             cond: pl.Scalar[pl.BOOL],
         ):

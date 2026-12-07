@@ -86,7 +86,7 @@ TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args,
                                        << args[0]->GetType()->TypeName();
   auto src_type = AsTensorTypeLike(args[2]->GetType());
   CHECK_SPAN(src_type, args[2]->span_)
-      << kPutAsyncOp << " src must be a Tensor, got " << args[2]->GetType()->TypeName();
+      << kPutAsyncOp << " src must be a local GM tensor, got " << args[2]->GetType()->TypeName();
   CHECK_SPAN(dst_type->dtype_ == src_type->dtype_, args[0]->span_)
       << kPutAsyncOp << " dst and src must have the same element type, got dst "
       << args[0]->GetType()->TypeName() << " vs src " << args[2]->GetType()->TypeName();
@@ -154,7 +154,7 @@ REGISTER_OP("pld.system.make_session")
 REGISTER_OP("pld.tile.put_async")
     .set_description(
         "Submit one URMA write to the given peer and return (destination, completion event). "
-        "The current A5 Gather PUT ISA requires dst and src to use the same communication domain.")
+        "The local source may be ordinary device GM or a window in the destination domain.")
     .set_op_category("DistributedOp")
     .add_argument("dst", "Remote window-bound GM destination")
     .add_argument("peer", "Remote rank for this submission")

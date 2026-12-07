@@ -21,6 +21,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/type.h"
 
 namespace pypto::codegen {
 namespace {
@@ -48,17 +49,17 @@ void PTOCodegen::EmitUrmaMakeSession(const ir::CallPtr& op) {
 
 // Shared by both directions. pld.tile.get_async and pld.tile.put_async have the
 // same op shape - result arity 2, tuple element 0 aliasing args_[0] and element 1
-// carrying the event, session at args_[3] - so only two things differ: which
-// endpoint is window-bound and supplies the CommContext, and which adapter the
-// emitted call names.
+// carrying the event and session at args_[3]. The remote endpoint supplies
+// the CommContext, and each direction names its own adapter.
 void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
   const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
   const auto* op_name = is_put ? "pld.tile.put_async" : "pld.tile.get_async";
-  CHECK_SPAN(GetBackendHandler()->GetPtoTargetArch() == "a5", op->span_)
-      << op_name << " requires the A5 backend";
-  INTERNAL_CHECK_SPAN(dst && src, op->span_) << kind << " endpoints must be materialized tensor variables";
+  const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
+  CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
+  INTERNAL_CHECK_SPAN(dst && src, op->span_)
+      << "Internal error: " << kind << " endpoints must be materialized tensor variables";
   // The first tuple element borrows the submitted destination's view and storage.
   // The result var must be bound: an unbound transfer lowers to an EvalStmt, where
   // GetCurrentResultVar() is null, and a null key here is matched by any later
@@ -66,7 +67,7 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // destination.
   const auto result = GetCurrentResultVar();
   INTERNAL_CHECK_SPAN(result, op->span_)
-      << kind << " must bind its result tuple before the destination alias is recorded";
+      << "Internal error: " << kind << " must bind its result tuple before the destination alias is recorded";
   fs_.urma_transfer_destinations[result.get()] = dst;
   const auto type = ir::AsTensorTypeLike(dst->GetType());
   const auto bits = type->dtype_.GetBit();
@@ -85,14 +86,21 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   }
   std::string bytes = GetOrEmitConstant(fixed_bytes, DataType::INT64);
   for (const auto& dim : dynamic_dims) {
-    // Saturate each factor before multiplying. An oversized dynamic request
-    // must reach the helper's range diagnostic even when the product would wrap.
-    auto limit = GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
     auto extent = EmitCastToI64(dim, GetExprAsCode(dim));
-    auto factor = NewTemp(), partial = NewTemp(), product = NewTemp();
-    Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
-    Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
-    Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
+    auto product = NewTemp();
+    if (is_put) {
+      // Gather PUT validates fixed extents at compile time and forwards dynamic
+      // sizes to Simpler, which owns the runtime request-capacity contract.
+      Emit(product + " = arith.muli " + bytes + ", " + extent + " : i64");
+    } else {
+      // Scatter GET retains its saturating length so its adapter can report an
+      // oversized dynamic request without allowing the byte count to wrap.
+      auto limit = GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
+      auto factor = NewTemp(), partial = NewTemp();
+      Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
+      Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+      Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
+    }
     bytes = product;
   }
 
@@ -113,23 +121,27 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   // is a compiler bug rather than bad input - notably a third transfer op left out
   // of that pass's matches lambda.
   INTERNAL_CHECK_SPAN(scratch != params.end(), op->span_)
-      << "URMA " << kind << " requires materialized GM descriptor scratch";
+      << "Internal error: URMA " << kind << " requires materialized GM descriptor scratch";
   const auto buffer = ir::AsTensorTypeLike((*scratch)->GetType());
   const auto extent =
       buffer && buffer->shape_.size() == 1 ? ir::As<ir::ConstInt>(buffer->shape_[0]) : nullptr;
-  const auto* urma = backend_->GetExtension<backend::AscendUrmaSpec>();
-  CHECK_SPAN(
-      urma && extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes,
-      op->span_)
-      << "URMA descriptor scratch must cover every physical sender";
+  INTERNAL_CHECK_SPAN(
+      extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
+      << "Internal error: URMA descriptor scratch must cover every physical sender";
   // PUT writes into the remote window through dst; GET reads the remote window
-  // through src. The CommContext comes from whichever endpoint is window-bound.
+  // through src. Use the CommContext of the remote window.
   const auto* remote = is_put ? dst.get() : src.get();
   const auto comm_ctx = GetCommCtxSSAFor(remote);
   // Interpolating an empty context would emit a call with a missing operand and
   // fail downstream in PTOAS as an unrelated parse error.
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
-      << kind << " has no CommContext bound to its window endpoint";
+      << "Internal error: " << kind << " has no CommContext bound to its window endpoint";
+  if (is_put && !ir::IsA<ir::DistributedTensorType>(src->GetType())) {
+    // InsertCommFence publishes stores into windows. An ordinary source may
+    // have been written in this kernel, so publish local GM before URMA reads it.
+    Emit("pto.cmo.cacheinvalid all #pto.address_space<gm>");
+    Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
+  }
   Emit("func.call @" + name + "(" + GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " +
        GetExprAsCode(op->args_[3]) + ", " + GetTensorBasePtr(*scratch) + ", " + GetTensorBasePtr(dst) + ", " +
        GetTensorBasePtr(src) + ", " + bytes + ", " + peer + ") : " + signature + " -> ()");
