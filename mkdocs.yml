@@ -73,7 +73,11 @@ plugins:
           build: true
           nav_translations:
             Home: 首页
-            User Manual: 用户手册
+            Getting Started: 入门教程
+            Programming Guide: 编程指南
+            PyPTO Language API: PyPTO 语言 API
+            Language Guide: 语言语法
+            Operations: 算子
             Reference: 参考
             API Reference: API 参考
             Developer: 开发者
@@ -165,21 +169,14 @@ extra:
 # doc without a nav entry (which would leave it reachable only by direct URL) fails.
 nav:
   - Home: en/index.md
-  - User Manual:
+  - Getting Started:
       - en/user/index.md
       - en/user/01-installation.md
       - en/user/04-dev-container.md
       - en/user/02-quickstart.md
+  - Programming Guide:
+      - en/user/execution-models.md
       - en/user/03-programming-model.md
-      - Language Guide:
-          - en/user/language/index.md
-          - en/user/language/00-types.md
-          - en/user/language/01-functions.md
-          - en/user/language/02-control-flow.md
-          - en/user/language/03-memory.md
-          - en/user/language/04-scopes.md
-          - en/user/language/05-directives.md
-          - en/user/language/06-syntax.md
       - Tutorials:
           - en/user/tutorials/index.md
           - en/user/tutorials/00-elementwise.md
@@ -211,10 +208,6 @@ nav:
           - en/user/tasks/01-scopes.md
           - en/user/tasks/02-submit.md
           - en/user/tasks/03-tuning.md
-      - Operations:
-          - en/user/ops/index.md
-          - en/user/ops/00-dispatch.md
-          - en/user/ops/01-catalog.md
       - en/user/00-getting_started.md
       - DFX Tools:
           - en/user/tools/index.md
@@ -253,8 +246,22 @@ nav:
           - en/user/distributed/19-reduce_scatter.md
           - en/user/distributed/20-all_to_all.md
           - en/user/distributed/21-putting_it_together.md
-  - API Reference:
+  - PyPTO Language API:
       - en/api/index.md
+      - en/api/syntax.md
+      - Language Guide:
+          - en/user/language/index.md
+          - en/user/language/00-types.md
+          - en/user/language/01-functions.md
+          - en/user/language/02-control-flow.md
+          - en/user/language/03-memory.md
+          - en/user/language/04-scopes.md
+          - en/user/language/05-directives.md
+          - en/user/language/06-syntax.md
+      - Operations:
+          - en/user/ops/index.md
+          - en/user/ops/00-dispatch.md
+          - en/user/ops/01-catalog.md
       - en/api/language.md
       - en/api/tile.md
       - en/api/tensor.md

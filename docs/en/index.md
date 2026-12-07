@@ -6,17 +6,11 @@ PyPTO lets you write NPU kernels and their orchestration in Python, compiles the
 through a multi-level IR, and hands the resulting task graph to a runtime that
 executes it on device.
 
-## Where to start
+## User documentation
 
-| You are... | Start here |
-| ---------- | ---------- |
-| New to PyPTO | [Getting Started](user/00-getting_started.md) — install, first program, compile and run |
-| Writing kernels | [Language Guide](user/language/index.md) — types, functions, control flow, memory, scopes |
-| Looking for an operator | [Operations](user/ops/index.md) — the `pl.*` / `pl.tensor.*` / `pl.tile.*` surface |
-| Looking up a signature | [API Reference](api/index.md) — every `pl.*` name, generated from the docstrings |
-| Chasing a wrong result | [Torch Codegen Debug Guide](user/tools/01-torch-codegen.md) — run the IR through PyTorch and compare |
-| Working on the compiler | [Developer documentation](dev/index.md) — IR, passes, code generation |
-| Reading generated code | [PTO ISA reference](reference/index.md) — cluster architecture and instruction semantics |
+- [Getting started](user/index.md) — install, run vector addition and check the result.
+- [Programming guide](user/execution-models.md) — choose execution scopes and divide work across cores.
+- [PyPTO Language API](api/index.md) — look up DSL constructs and operators.
 
 ## PyPTO and the runtime
 
@@ -42,7 +36,3 @@ here. What is linked out is simpler's *internals*.
   language selector in the header to switch.
 - The markdown under `docs/` is the single source of truth and is readable directly
   on GitHub. This site is a build artifact and is never committed.
-- The user manual is being expanded from the four guides above into a full
-  chaptered manual (tutorials, distributed programming, performance, accuracy
-  debugging). See [issue #2120](https://github.com/hw-native-sys/pypto/issues/2120)
-  for the plan.
