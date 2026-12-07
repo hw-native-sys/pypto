@@ -24,12 +24,14 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
   所以 `[16, 64]` 中的 `[1, 32]` 和 `[2, 4, 64]` 中的 `[1, 2, 64]` 连续，
   而对应的 `[2, 32]` 和 `[2, 1, 64]` 不连续。
 
-## A5 TMR 上的显式 session Scatter GET
+## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
 `pld.tile.get_async(dst, peer, src, session)` 提交一个连续区间，支持 1 字节到 256 MiB（含边界）。helper 在 task 的 GM 临时缓冲中填入一个 ScatterSegment 和一个 ScatterSource，再调用 Simpler 组合接口完成提交和登记。每个物理 AIV 独占一条描述符缓存行。session 属于发起请求的 AIV，从源窗口所属通信域获取 URMA workspace。事件配对要求见[分布式算子文档](distributed_ops.md)。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
+
+`pld.tile.put_async(dst, peer, src, session)` 是其镜像，复用同一个发射器、同一条描述符缓存行以及相同的事件配对规则。窗口绑定端是 `dst` 而非 `src`，因此 session 从目标窗口所属通信域获取 URMA workspace，偏移量也取自 `dst`。`src` 的完整区间须落在本地 MR 内，`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。
 
 ## 支持的 tensor 异步传输
 

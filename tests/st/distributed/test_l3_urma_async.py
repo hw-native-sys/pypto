@@ -43,6 +43,7 @@ in codegen-only mode is not evidence of runtime correctness.
 
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -739,6 +740,38 @@ def _build_self_peer(n_ranks: int):
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
 
 
+def _build_tile_self_peer(n_ranks: int, *, use_get: bool):
+    """A tile-level PUT (`pypto_urma_gather_put`) or GET (`pypto_urma_scatter_get`)
+    whose peer is the issuing rank.
+
+    `pypto_urma_gather_put`'s guard checked `peer < 0 || peer >= rankNum` but
+    never `peer == rankId`, unlike `pypto_urma_transfer_impl` (the tensor
+    adapter, see `_build_self_peer` above). `pypto_urma_scatter_get` (merged
+    #3572) had the identical pre-existing gap.
+    """
+
+    @pl.jit.incore
+    def publish(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
+        ctx = pld.get_comm_ctx(data)
+        my_rank = pld.rank(ctx)
+        session = pld.system.make_session(ctx)
+        row = pl.load(inp, [my_rank, 0], [1, SIZE])
+        data = pl.store(row, [my_rank, 0], data)
+        src = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[my_rank, 0])
+        if use_get:
+            _after, event = pld.tile.get_async(dst, my_rank, src, session)
+        else:
+            _after, event = pld.tile.put_async(dst, my_rank, src, session)
+        pld.system.defer_wait_event(event, session)
+        return data
+
+    return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
+
+
 def _build_zero_length(n_ranks: int):
     """A PUT whose runtime transfer extent is zero."""
 
@@ -1257,6 +1290,53 @@ class TestL3UrmaAsync:
                 f"max diff = {(outputs_get[r, r] - expected[r, r]).abs().max().item()}"
             )
 
+    @pytest.mark.parametrize("tile_size", [4096, 32768], ids=["stock", "8x"])
+    def test_put_barrier_stress(self, test_config, device_ids, monkeypatch, tile_size):
+        """Regression for pypto_urma_gather_put's removed pipe_barrier(PIPE_ALL):
+        many rounds of freshly stored, round-dependent PUT data immediately
+        submitted on one compiled kernel, at the stock tile size and 8x it (a
+        larger tile widens the MTE3 drain window a staleness bug would need
+        to survive in). Round count matches `REPEATS`; override
+        `PYPTO_PUT_STRESS_ROUNDS` for a deeper run.
+
+        Exercises `gather_put_local` (`_build_local_async(is_put=True,
+        gather=True)`, the same kernel `test_plain_local_async_endpoint[
+        gather_put_registered_dst]` uses) so this actually compiles
+        `pld.tile.put_async` -> `pypto_urma_gather_put`, the function whose
+        barrier was removed -- not the V1 tensor-level `pld.tensor.put_async`
+        path `test_exchange_repeated` already covers, which was this test's
+        first, incorrect target.
+        """
+        if len(device_ids) < 2:
+            pytest.skip("URMA async PUT stress needs 2 devices")
+
+        # _build_local_async's kernels read the module-level SIZE at call
+        # time, so patching it before building/compiling parametrizes the
+        # kernel's tile shape without touching every other test's default.
+        monkeypatch.setattr(sys.modules[__name__], "SIZE", tile_size)
+
+        inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
+        scratch = torch.full_like(inputs, -17)
+        outputs = torch.zeros_like(inputs)
+        compiled = _build_local_async(is_put=True, gather=True).compile(
+            inputs,
+            scratch,
+            outputs,
+            config=RunConfig(
+                platform=test_config.platform,
+                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
+            ),
+        )
+        stress_rounds = int(os.environ.get("PYPTO_PUT_STRESS_ROUNDS", str(REPEATS)))
+        for round_index in range(stress_rounds):
+            inputs.add_(10000)
+            scratch.fill_(-17)
+            outputs.zero_()
+            compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
+            assert torch.equal(outputs, inputs.flip(0)), (
+                f"PUT stress round {round_index}/{stress_rounds} mismatch"
+            )
+
     def test_exchange_repeated(self, test_config, device_ids):
         """Repeated calls must each observe their own payload."""
         n_ranks = 2
@@ -1383,6 +1463,18 @@ class TestL3UrmaAsync:
             pytest.skip(f"URMA async self-peer case needs {n_ranks} devices")
 
         _assert_invalid(test_config, device_ids, n_ranks, _build_self_peer, capfd)
+
+    @pytest.mark.parametrize("use_get", [False, True], ids=["gather_put", "scatter_get"])
+    def test_tile_self_peer_fails_loudly(self, test_config, device_ids, capfd, use_get):
+        """A tile-level PUT/GET addressed to the issuing rank is rejected — see
+        `_build_tile_self_peer` for the gap this regression-tests."""
+        n_ranks = 2
+        if len(device_ids) < n_ranks:
+            pytest.skip(f"Tile self-peer case needs {n_ranks} devices")
+
+        _assert_invalid(
+            test_config, device_ids, n_ranks, lambda n: _build_tile_self_peer(n, use_get=use_get), capfd
+        )
 
     def test_zero_length_fails_loudly(self, test_config, device_ids, capfd):
         """A runtime transfer extent of zero is rejected."""
@@ -1874,7 +1966,8 @@ def _build_local_async(case: str):
     """Exchange peer data using ordinary GM or a second row of the registered window."""
     registered_dst = case == "scatter_get_registered_dst"
     scatter_into_scratch = case == "scatter_get_plain_dst"
-    window_rows = 2 if registered_dst else 1
+    gather = case == "gather_put_registered_dst"
+    window_rows = 2 if registered_dst or gather else 1
     readback_row = window_rows - 1
 
     @pl.jit.incore
@@ -1937,6 +2030,21 @@ def _build_local_async(case: str):
         return data
 
     @pl.jit.incore
+    def gather_put_local(
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        # The mirror of scatter_get_local: PUT's window-bound endpoint is the
+        # destination, so the offset is taken from dst and re-based onto the peer.
+        ctx = pld.get_comm_ctx(data)
+        session = pld.system.make_session(ctx)
+        src = pl.tensor.view(data, [1, SIZE], offsets=[0, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[1, 0])
+        _after, event = pld.tile.put_async(dst, 1 - pld.rank(ctx), src, session)
+        pld.system.defer_wait_event(event, session)
+        return data
+
+    @pl.jit.incore
     def readback(
         data: pl.Tensor[[window_rows, SIZE], pl.FP32],
         done: pld.DistributedTensor[[2, 1], pl.INT32],
@@ -1989,7 +2097,28 @@ def _build_local_async(case: str):
         done_signal = rendezvous(transferred, done)
         readback(transferred, done_signal, out)
 
-    chip_orch = chip_scatter_get if registered_dst else (chip_put if case == "put_plain_src" else chip_get)
+    @pl.jit
+    def chip_gather_put(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        ready: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        done: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        initialized = fill(inp, data)
+        ready_signal = rendezvous(initialized, ready)
+        transferred = gather_put_local(initialized, ready_signal)
+        done_signal = rendezvous(transferred, done)
+        return readback(transferred, done_signal, out)
+
+    chip_orch = {
+        "put_plain_src": chip_put,
+        "get_plain_dst": chip_get,
+        "scatter_get_registered_dst": chip_scatter_get,
+        "scatter_get_plain_dst": chip_get,
+        "gather_put_registered_dst": chip_gather_put,
+    }[case]
 
     @pl.jit.host
     def host_orch(
@@ -2011,7 +2140,14 @@ def _build_local_async(case: str):
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 @pytest.mark.parametrize(
-    "case", ["put_plain_src", "get_plain_dst", "scatter_get_registered_dst", "scatter_get_plain_dst"]
+    "case",
+    [
+        "put_plain_src",
+        "get_plain_dst",
+        "scatter_get_registered_dst",
+        "scatter_get_plain_dst",
+        "gather_put_registered_dst",
+    ],
 )
 def test_plain_local_async_endpoint(test_config, device_ids, case):
     """The consumer reads the peer data after the transfer task completes."""
