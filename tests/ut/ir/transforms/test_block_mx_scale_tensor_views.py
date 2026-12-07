@@ -496,6 +496,22 @@ def test_logical_mx_preserves_windows_and_narrowed_tile_valid_shape():
     assert passes.legalize_mx_scale_tensor_views()(result) is result
 
 
+@pytest.mark.parametrize(("source_n", "dma_n"), [(48, 16), (64, 32)])
+def test_logical_mx_b_nn_padded_tail_loads_only_valid_boxes(source_n, dma_n):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, b: pl.Tensor[[4, source_n], pl.FP8E8M0, pl.MX_B_NN]):
+            _ = pl.load(b, [0, 32], [4, 32], valid_shape=[4, 16], target_memory=pl.Mem.Mat)
+
+    (load,) = _mx_loads(_run(Before, logical_views=True))
+    assert _values(_elements(load.args[2])) == [4, 32]
+    assert _values(_elements(load.args[3])) == [4, dma_n]
+    assert isinstance(load.type, ir.TileType)
+    assert _values(load.type.shape) == [4, 32]
+    assert _values(load.type.get_effective_tile_view().valid_shape) == [4, 16]
+
+
 @pytest.mark.parametrize("logical_views", [False, True])
 def test_mx_a_nd_keeps_compact_rows_and_valid_row_tail(logical_views):
     """An unaligned expert base and a 7-row tail must not become 16-row boxes."""

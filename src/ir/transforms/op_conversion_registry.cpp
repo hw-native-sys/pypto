@@ -1437,7 +1437,9 @@ void OpConversionRegistry::RegisterMatmulOps() {
        {2,
         {BridgeSpaceOf({"tile.matmul_mx"}, 2), std::nullopt, /*cube_m_axis=*/false,
          /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true}},
-       {3, {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt}}});
+       {3,
+        {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt, /*cube_m_axis=*/false,
+         /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true}}});
 
   // tensor.matmul_acc: 2D × 2D × 2D → tile.matmul_acc; any operand ≥3D →
   // tile.batch_matmul_acc. Same a_trans/b_trans handling as tensor.matmul.

@@ -43,7 +43,7 @@ static bool IsSupportedMxDataType(const DataType& dtype) {
 }
 
 // Static-dim checks only: when either side is symbolic (non-ConstInt), the match
-// is skipped. Full PTOAS alignment (M%16 / K%64 / N%32 / ceil(K/32) groups) is
+// is skipped. Full PTOAS alignment (M%16 / K%64 / N%16 / ceil(K/32) groups) is
 // enforced solely for constant extents; dynamic shapes rely on the declared
 // scale tile geometry and later PTOAS verification.
 static void CheckDimMatch(const ExprPtr& expected, const ExprPtr& actual, const std::string& op_name,
@@ -176,11 +176,10 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
           << " requires physical M divisible by 16 (ISA/PTOAS tmatmul_mx), but got M=" << m_phys_c->value_;
     }
     if (n_phys_c) {
-      const int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 32;
+      const int64_t n_align = rhs_type->dtype_.IsPackedFp4() ? 64 : 16;
       CHECK(n_phys_c->value_ > 0 && n_phys_c->value_ % n_align == 0)
           << "The operator " << op_name << " requires physical N divisible by " << n_align << " for "
-          << rhs_type->dtype_.ToString()
-          << " (ISA/PTOAS tmatmul_mx 32-byte row), but got N=" << n_phys_c->value_;
+          << rhs_type->dtype_.ToString() << " (ISA/PTOAS tmatmul_mx), but got N=" << n_phys_c->value_;
     }
     if (k_phys_lhs_c && k_phys_rhs_c) {
       CHECK(k_phys_lhs_c->value_ == k_phys_rhs_c->value_)
@@ -385,7 +384,7 @@ REGISTER_OP("tile.matmul_mx")
     .add_argument("lhs_scale", "Left scale tile (TileType, 2D, FP8E8M0); physical/valid [M, ceil(K/32)]")
     .add_argument(
         "rhs",
-        "Right-hand side tile (TileType, 2D, FP8 E4M3/E5M2 or packed FP4); physical K % 64 == 0, N % 32 "
+        "Right-hand side tile (TileType, 2D, FP8 E4M3/E5M2 or packed FP4); physical K % 64 == 0, N % 16 "
         "== 0 (64 for FP4)")
     .add_argument("rhs_scale", "Right scale tile (TileType, 2D, FP8E8M0); physical/valid [ceil(K/32), N]")
     .set_attr<int>("acc_phase")

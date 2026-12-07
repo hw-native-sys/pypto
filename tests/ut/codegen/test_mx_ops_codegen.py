@@ -1741,8 +1741,9 @@ class Program:
     @pytest.mark.parametrize(
         "compile_with_ptoas", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)]
     )
+    @pytest.mark.parametrize("n", [16, 32, 48])
     def test_every_fp8_pair_emits_its_own_operand_dtypes(
-        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype
+        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype, n
     ):
         """Each MX FP8 pair reaches PTOAS with per-side dtypes on data, scale-addr and matmul.
 
@@ -1751,6 +1752,9 @@ class Program:
         whose Bias staging PTOAS lowers.
         """
 
+        rhs_layout = pl.DN if n % 32 else pl.ND
+        rhs_s0, rhs_s1 = (1, 64) if rhs_layout == pl.DN else (n, 1)
+
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -1758,18 +1762,18 @@ class Program:
                 self,
                 a: pl.Tensor[[16, 64], lhs_dtype],
                 a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
-                b: pl.Tensor[[64, 32], rhs_dtype],
-                b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
-                bias: pl.Tensor[[1, 32], pl.FP32],
-                out: pl.Tensor[[16, 32], pl.FP32],
-                out_acc: pl.Tensor[[16, 32], pl.FP32],
-                out_bias: pl.Tensor[[16, 32], pl.FP32],
+                b: pl.Tensor[[64, n], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)],
+                b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                bias: pl.Tensor[[1, n], pl.FP32],
+                out: pl.Tensor[[16, n], pl.FP32],
+                out_acc: pl.Tensor[[16, n], pl.FP32],
+                out_bias: pl.Tensor[[16, n], pl.FP32],
             ):
                 lhs = pl.load(a, [0, 0], [16, 64])
                 lhs_scale = pl.load(a_s, [0, 0], [16, 2])
-                rhs = pl.load(b, [0, 0], [64, 32])
-                rhs_scale = pl.load(b_s, [0, 0], [2, 32])
-                bias_tile = pl.load(bias, [0, 0], [1, 32])
+                rhs = pl.load(b, [0, 0], [64, n])
+                rhs_scale = pl.load(b_s, [0, 0], [2, n])
+                bias_tile = pl.load(bias, [0, 0], [1, n])
                 base = pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
                 pl.store(base, [0, 0], out)
                 pl.store(pl.matmul_mx_acc(base, lhs, lhs_scale, rhs, rhs_scale), [0, 0], out_acc)
@@ -1784,7 +1788,7 @@ class Program:
         for pto_op in ("pto.tmatmul.mx ", "pto.tmatmul.mx.acc ", "pto.tmatmul.mx.bias "):
             line = next(line for line in mlir.splitlines() if pto_op in line)
             assert f"loc=left, dtype={lhs_pto}," in line
-            assert f"loc=right, dtype={rhs_pto}," in line
+            assert f"loc=right, dtype={rhs_pto}, rows=64, cols={n}" in line
             assert "loc=acc, dtype=f32," in line
         assert "loc=bias, dtype=f32," in mlir
 
@@ -1799,18 +1803,22 @@ class Program:
     @pytest.mark.parametrize(
         "compile_with_ptoas", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)]
     )
+    @pytest.mark.parametrize(
+        ("n", "rhs_layout"), [(16, pl.ND), (16, pl.DN), (48, pl.ND), (48, pl.DN), (96, pl.ND)]
+    )
     def test_tensor_matmul_mx_emits_per_side_operand_dtypes(
-        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype
+        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype, n, rhs_layout
     ):
         """The Tensor dispatch reaches PTOAS with each operand's own FP8 format.
 
         Written on the Tensor surface (GM tensors straight into ``pl.matmul_mx``, no
         ``pl.load`` / ``pl.move``): ``ConvertTensorToTileOps`` synthesizes the operand
         loads, so this covers the whole Tensor path rather than the tile op alone.
-        Multi-block on every axis -- M = 2x16, N = 3x32, K = 4x64 = 8 MX groups.
         """
-        m, k, n = 32, 256, 96
+        m, k = 32, 256
         groups = k // 32
+        rhs_s0, rhs_s1 = (1, k) if rhs_layout == pl.DN else (n, 1)
+        physical_n = (n + 31) // 32 * 32
 
         @pl.program
         class Program:
@@ -1819,7 +1827,7 @@ class Program:
                 self,
                 a: pl.Tensor[[m, k], lhs_dtype],
                 a_s: pl.Tensor[[m, groups], pl.FP8E8M0, pl.MX_A_ZZ],
-                b: pl.Tensor[[k, n], rhs_dtype],
+                b: pl.Tensor[[k, n], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)],
                 b_s: pl.Tensor[[groups, n], pl.FP8E8M0, pl.MX_B_NN],
                 out_out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
             ) -> pl.Tensor[[m, n], pl.FP32]:
@@ -1833,14 +1841,21 @@ class Program:
         matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
         # The two emitted data tile_bufs each carry the dtype their Tensor declared.
         assert f"loc=left, dtype={lhs_pto}, rows={m}, cols={k}" in matmul
-        assert f"loc=right, dtype={rhs_pto}, rows={k}, cols={n}" in matmul
+        rhs_desc = f"loc=right, dtype={rhs_pto}, rows={k}, cols={physical_n},"
+        scale_desc = f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={physical_n},"
+        assert rhs_desc in matmul
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={m}, cols={groups}" in matmul
-        assert f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={n}" in matmul
+        assert scale_desc in matmul
+        for desc, rows in ((rhs_desc, k), (scale_desc, groups)):
+            alloc = next(line for line in mlir.splitlines() if "pto.alloc_tile" in line and desc in line)
+            assert f"valid_row = %c{rows}_index valid_col = %c{n}_index" in alloc
         assert "loc=acc, dtype=f32," in matmul
         _assert_fixed_mx_scale_addresses(mlir)
         # Scale operands keep their MX GM layouts through the synthesized loads.
         assert "#pto.layout<mx_a_zz>" in mlir
         assert "#pto.layout<mx_b_nn>" in mlir
+        if physical_n != n:
+            assert f"sizes = [%c{groups}_index, %c{n}_index]" in mlir
 
         if compile_with_ptoas:
             cpp = _assemble_mx(mlir, tmp_path)

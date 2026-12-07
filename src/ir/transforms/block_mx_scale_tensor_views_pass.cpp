@@ -492,6 +492,21 @@ class BlockMxMutator : public IRMutator {
         args.push_back(std::move(checked_valid));
       }
     } else if (args.size() >= 4) {
+      if (logical_views_ && layout == TensorLayout::MX_B_NN) {
+        // A padded RHS scale must not read past the GM tensor's last complete box.
+        const auto result_type = As<TileType>(op->GetType());
+        INTERNAL_CHECK_SPAN(result_type, op->span_) << "MX tile.load requires a TileType result";
+        const auto offsets = As<MakeTuple>(args[1]);
+        const auto offset = As<ConstInt>(offsets->elements_[1]);
+        const auto cols = As<ConstInt>(result_type->shape_[1]);
+        const auto source_cols = As<ConstInt>(tensor_type->shape_[1]);
+        const auto valid = tile_view_semantics::GetEffectiveTileView(*result_type).valid_shape;
+        if (offset && cols && source_cols && cols->value_ > source_cols->value_ - offset->value_ &&
+            tensor_view_semantics::IsLogicalMxShape(valid, layout)) {
+          args[3] = std::make_shared<MakeTuple>(valid, op->span_);
+          return args;
+        }
+      }
       // ZZ/NN loads still address complete physical boxes even when the
       // logical tile's active rows are narrowed.
       args[3] = args[2];

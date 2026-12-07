@@ -368,21 +368,21 @@ class TestTensorMatmulMx:
             ir.op.tensor.matmul_mx(args[0], args[1], args[2], args[3])
 
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype"), _MX_FP8_PAIRS)
-    def test_every_fp8_pair_deduces_an_fp32_result(self, lhs_dtype, rhs_dtype):
-        """The Tensor op accepts the same four pairs as the Tile op it lowers to.
-
-        Multi-block on every axis: M spans two 16-row Cube blocks, N three 32-column
-        ones, and K four 64-element blocks (eight MX scale groups), so a per-pair
-        regression cannot hide behind a single-block shape.
-        """
-        operands = self._mx_tensors(m=32, k=256, n=96, lhs_dtype=lhs_dtype, rhs_dtype=rhs_dtype)
+    @pytest.mark.parametrize("n", [16, 48, 96])
+    def test_every_fp8_pair_deduces_an_fp32_result(self, lhs_dtype, rhs_dtype, n):
+        """The Tensor op accepts the same four pairs as the Tile op it lowers to."""
+        operands = self._mx_tensors(m=32, k=256, n=n, lhs_dtype=lhs_dtype, rhs_dtype=rhs_dtype)
         call = ir.op.tensor.matmul_mx(*operands)
         assert isinstance(call.type, ir.TensorType)
         assert call.type.dtype == pl.FP32
-        assert _extents(call.type) == [32, 96]
+        assert _extents(call.type) == [32, n]
         # The operands keep their declared dtypes -- nothing coerces one side.
         assert _shaped(operands[0].type).dtype == lhs_dtype
         assert _shaped(operands[2].type).dtype == rhs_dtype
+
+    def test_rejects_unaligned_fp8_n(self):
+        with pytest.raises(ValueError, match="N divisible by 16"):
+            ir.op.tensor.matmul_mx(*self._mx_tensors(n=8))
 
     @pytest.mark.parametrize(
         ("lhs_dtype", "rhs_dtype"),
@@ -475,24 +475,25 @@ class TestMatmulMxTypes:
         return lhs, lhs_scale, rhs, rhs_scale
 
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype"), _MX_FP8_PAIRS)
-    def test_type_deduction_and_variants(self, lhs_dtype, rhs_dtype):
+    @pytest.mark.parametrize("n", [16, 32, 48])
+    def test_type_deduction_and_variants(self, lhs_dtype, rhs_dtype, n):
         span = ir.Span.unknown()
-        _, lhs_scale, _, rhs_scale = self._mx_operands(span)
+        _, lhs_scale, _, rhs_scale = self._mx_operands(span, n=n)
         lhs = _tile("lhs", [16, 64], lhs_dtype)
-        rhs = _tile("rhs", [64, 32], rhs_dtype)
+        rhs = _tile("rhs", [64, n], rhs_dtype)
         call = ir.op.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, span)
         call_type = call.type
         assert isinstance(call_type, ir.TileType)
         assert call_type.dtype == DataType.FP32
         rows, cols = call_type.shape
         assert isinstance(rows, ir.ConstInt) and rows.value == 16
-        assert isinstance(cols, ir.ConstInt) and cols.value == 32
+        assert isinstance(cols, ir.ConstInt) and cols.value == n
 
-        acc = ir.Var("acc", ir.TileType([16, 32], DataType.FP32), span)
+        acc = ir.Var("acc", ir.TileType([16, n], DataType.FP32), span)
         acc_call = ir.op.tile.matmul_mx_acc(acc, lhs, lhs_scale, rhs, rhs_scale, span)
         assert acc_call.op.name == ir.get_op("tile.matmul_mx_acc").name
 
-        bias = ir.Var("bias", ir.TileType([1, 32], DataType.FP32), span)
+        bias = ir.Var("bias", ir.TileType([1, n], DataType.FP32), span)
         bias_call = ir.op.tile.matmul_mx_bias(lhs, lhs_scale, rhs, rhs_scale, bias, span)
         assert bias_call.op.name == ir.get_op("tile.matmul_mx_bias").name
 
@@ -561,13 +562,13 @@ class TestMatmulMxTypes:
             ir.op.tile.matmul_mx(
                 lhs, ir.Var("ls", ir.TileType([16, 2], DataType.FP16), span), rhs, rhs_scale, span
             )
-        # M%16 / K%64 / N%32 (FP8)
+        # M%16 / K%64 / N%16 (FP8)
         with pytest.raises(ValueError, match="divisible by 16"):
             ir.op.tile.matmul_mx(*self._mx_operands(span, m=8), span)
         with pytest.raises(ValueError, match="divisible by 64"):
             ir.op.tile.matmul_mx(*self._mx_operands(span, k=96), span)
-        with pytest.raises(ValueError, match=r"physical N divisible by 32 for fp8e4m3fn"):
-            ir.op.tile.matmul_mx(*self._mx_operands(span, n=16), span)
+        with pytest.raises(ValueError, match=r"physical N divisible by 16 for fp8e4m3fn"):
+            ir.op.tile.matmul_mx(*self._mx_operands(span, n=8), span)
 
     @pytest.mark.parametrize(
         ("rhs_k", "rhs_scale_groups", "error"),
