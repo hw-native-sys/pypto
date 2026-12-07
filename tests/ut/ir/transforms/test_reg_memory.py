@@ -393,6 +393,89 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("inner_stop, initialized", [("1", True), ("count", False), ("2", True)])
+def test_outer_loop_carry_uses_nested_loop_exit(inner_stop, initialized):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, count: pl.Scalar[pl.INDEX]):
+        seed = pl.tile.full([64], pl.FP32, 0.0)
+        empty = pl.tile.create([64], pl.FP32, target_memory=pl.Mem.Vec)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+            for j, (inner,) in pl.range({inner_stop}, init_values=(empty,)):
+                fresh = pl.tile.full([64], pl.FP32, 1.0)
+                replacement = pl.yield_(fresh)
+            result = pl.yield_(replacement)
+""")
+    if initialized:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
+def test_loop_backedge_checks_shifted_slice_prefix(offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([64], pl.FP32, 0.0)
+        storage = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            partial = pl.reg.store(storage, 64, value)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                loaded = pl.reg.load(carry, lanes=64)
+            view = pl.tile.slice(partial, [64], [{offset}])
+            result = pl.yield_(view)
+""")
+    if offset == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("preinitialized, active", [(True, 32), (False, 64), (False, 32)])
+@pytest.mark.parametrize("yield_destination", [False, True])
+def test_loop_carry_uses_writeback_destination_prefix(preinitialized, active, yield_destination):
+    backedge = "scratch" if yield_destination else "updated"
+    scratch = (
+        "pl.tile.full([64], pl.FP32, 1.0)" if preinitialized else "pl.tile.create([64], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, count: pl.Scalar[pl.INDEX]):
+        initial = pl.tile.full([64], pl.FP32, 0.0)
+        scratch = {scratch}
+        for i, (carry,) in pl.range(count, init_values=(initial,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                mask = pl.reg.active_mask({active}, lanes=64)
+                updated = pl.reg.store(scratch, value=value, mask=mask)
+            result = pl.yield_({backedge})
+""")
+    if preinitialized or active == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 def test_fresh_tile_is_not_initialized_by_valid_shape():
     with pytest.raises(ValueError, match="uninitialized") as error:
         initialize(memory_program())

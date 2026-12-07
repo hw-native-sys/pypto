@@ -150,7 +150,12 @@ class RegisterRoots : public IRVisitor {
   std::map<const Var*, ExprPtr> definitions;
   std::map<const Var*, std::pair<ExprPtr, ExprPtr>> branches;
   std::set<const Var*> sources;
-  std::set<const Var*> loop_results;
+  struct LoopExit {
+    IterArgPtr carry;
+    ExprPtr backedge;
+    std::optional<int64_t> trips;
+  };
+  std::map<const Var*, LoopExit> loop_results;
   std::map<const Var*, std::pair<ExprPtr, ExprPtr>> mask_loops;
   [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
     auto var = AsVarLike(value);
@@ -194,12 +199,12 @@ class RegisterRoots : public IRVisitor {
   }
 
   void VisitStmt_(const ForStmtPtr& stmt) override {
-    TrackLoop(stmt->iter_args_, stmt->return_vars_, stmt->body_);
+    TrackLoop(stmt->iter_args_, stmt->return_vars_, stmt->body_, transform_utils::EvalConstTripCount(stmt));
     IRVisitor::VisitStmt_(stmt);
   }
 
   void VisitStmt_(const WhileStmtPtr& stmt) override {
-    TrackLoop(stmt->iter_args_, stmt->return_vars_, stmt->body_);
+    TrackLoop(stmt->iter_args_, stmt->return_vars_, stmt->body_, std::nullopt);
     IRVisitor::VisitStmt_(stmt);
   }
 
@@ -233,9 +238,9 @@ class RegisterRoots : public IRVisitor {
   }
 
   void TrackLoop(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
-                 const ControlFlowBodyPtr& body) {
+                 const ControlFlowBodyPtr& body, std::optional<int64_t> trips) {
     for (size_t i = 0; i < results.size(); ++i) {
-      loop_results.insert(results[i].get());
+      loop_results.emplace(results[i].get(), LoopExit{carries[i], body->yield_values_[i], trips});
       if (!As<RegType>(carries[i]->GetType())) continue;
       auto backedge = body->yield_values_[i];
       auto seed = carries[i]->initValue_;
@@ -543,35 +548,33 @@ class InitializationChecker : public IRVisitor {
     const auto checkpoint = journal_.size();
     const auto managed_checkpoint = caller_managed_journal_.size();
     std::vector<bool> rebound(stmt->return_vars_.size());
-    std::map<const Var*, size_t> carry_indices;
-    std::vector<YieldRegion> seeds;
-    for (size_t i = 0; i < rebound.size(); ++i) {
-      carry_indices.emplace(stmt->iter_args_[i].get(), i);
-      seeds.push_back(ReadRegion(stmt->iter_args_[i]->initValue_));
-    }
-    std::vector<YieldRegion> headers;
-    headers.reserve(rebound.size());
-    for (size_t i = 0; i < rebound.size(); ++i) {
-      auto header = seeds[i];
-      size_t budget = kMaxValueLookups;
-      auto next = i;
-      auto edges = trips ? std::max(int64_t{0}, *trips - 1) : static_cast<int64_t>(budget);
-      std::set<size_t> visited_carries{i};
-      while (edges > 0 && budget > 0) {
-        const auto& backedge = stmt->body_->yield_values_[next];
-        auto source = carry_indices.find(roots_.StorageSource(backedge));
-        if (source == carry_indices.end()) {
-          header = Meet(header, ReadIncoming(backedge, budget));
-          break;
+    std::map<const Var*, YieldRegion> seeds;
+    for (const auto& carry : stmt->iter_args_) seeds.emplace(carry.get(), ReadRegion(carry->initValue_));
+    auto headers = seeds;
+    // Solve simultaneous carry dependencies to a bounded fixed point. A
+    // known short loop only needs the states that can reach its body.
+    const auto iterations =
+        trips ? std::max(int64_t{0}, *trips - 1) : static_cast<int64_t>(kMaxValueLookups) + 1;
+    for (int64_t step = 0; step < iterations; ++step) {
+      std::map<const Var*, YieldRegion> next;
+      bool stable = true;
+      for (size_t i = 0; i < rebound.size(); ++i) {
+        const auto& carry = stmt->iter_args_[i];
+        const auto& backedge = stmt->body_->yield_values_[i];
+        size_t budget = kMaxValueLookups;
+        auto incoming = step < static_cast<int64_t>(kMaxValueLookups)
+                            ? ReadIncoming(backedge, budget, headers)
+                            : YieldRegion{};
+        const auto* target = roots_.StorageSource(backedge);
+        if (target && step < static_cast<int64_t>(kMaxValueLookups)) {
+          ApplyBodyStores(stmt->body_->stmts_, target, incoming, budget);
         }
-        next = source->second;
-        if (!visited_carries.insert(next).second) break;
-        header = Meet(header, seeds[next]);
-        --edges;
-        --budget;
+        auto header = Meet(seeds.at(carry.get()), incoming);
+        stable = stable && SameCoverage(header, headers.at(carry.get()));
+        next.emplace(carry.get(), std::move(header));
       }
-      if (edges > 0 && budget == 0) header = Meet(header, YieldRegion{});
-      headers.push_back(std::move(header));
+      headers = std::move(next);
+      if (stable || step >= static_cast<int64_t>(kMaxValueLookups)) break;
     }
     for (size_t i = 0; i < rebound.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
@@ -581,7 +584,7 @@ class InitializationChecker : public IRVisitor {
         BindSelectionAlias(stmt->return_vars_[i], carry);
       } else {
         rebound[i] = true;
-        BindRegion(carry, headers[i], /*reuse_root=*/false);
+        BindRegion(carry, headers.at(carry.get()), /*reuse_root=*/false);
       }
     }
     if (trips == 0) return;
@@ -600,32 +603,51 @@ class InitializationChecker : public IRVisitor {
     }
   }
 
-  [[nodiscard]] YieldRegion ReadIncoming(const ExprPtr& value, size_t& budget) const {
+  [[nodiscard]] YieldRegion ReadIncoming(const ExprPtr& value, size_t& budget,
+                                         const std::map<const Var*, YieldRegion>& carries) const {
     if (!value || budget == 0) return {};
     --budget;
-    if (auto field = ProjectField(value)) return ReadIncoming(field, budget);
+    if (auto field = ProjectField(value)) return ReadIncoming(field, budget, carries);
     if (auto fields = TupleFields(value)) {
       YieldRegion region;
-      for (const auto& field : *fields) region.fields.push_back(ReadIncoming(field, budget));
+      for (const auto& field : *fields) region.fields.push_back(ReadIncoming(field, budget, carries));
       return region;
     }
     auto var = AsVarLike(value);
     if (!var) return {};
+    if (auto carry = carries.find(var.get()); carry != carries.end()) {
+      return carry->second;
+    }
     if (visited_.count(var.get()) || SelectionRoot(value)) return ReadRegion(value);
     if (auto branch = roots_.branches.find(var.get()); branch != roots_.branches.end()) {
-      auto left = ReadIncoming(branch->second.first, budget);
-      auto right = ReadIncoming(branch->second.second, budget);
-      return Meet(left, right);
+      auto left = ReadIncoming(branch->second.first, budget, carries);
+      auto right = ReadIncoming(branch->second.second, budget, carries);
+      auto joined = Meet(left, right);
+      if (auto tile = As<TileType>(value->GetType())) {
+        joined.tile = tile;
+        joined.origin = TileByteOrigin(tile, /*logical=*/true);
+      }
+      return joined;
+    }
+    if (auto loop = roots_.loop_results.find(var.get()); loop != roots_.loop_results.end()) {
+      const auto& [carry, backedge, trips] = loop->second;
+      auto seed = ReadIncoming(carry->initValue_, budget, carries);
+      if (trips == 0 || roots_.StorageSource(backedge) == carry.get()) return seed;
+      auto nested = carries;
+      nested.emplace(carry.get(), trips == 1 ? seed : YieldRegion{});
+      auto exit = ReadIncoming(backedge, budget, nested);
+      return trips ? exit : Meet(seed, exit);
     }
     auto def = roots_.definitions.find(var.get());
     if (def == roots_.definitions.end()) {
       // Parameters and earlier allocations can have recorded interval facts.
       // An unbound iter arg has only a provisional MemRef.
-      return As<IterArg>(value) || roots_.loop_results.count(var.get()) ? YieldRegion{} : ReadRegion(value);
+      return As<IterArg>(value) ? YieldRegion{} : ReadRegion(value);
     }
-    if (AsVarLike(def->second) || As<MakeTuple>(def->second)) return ReadIncoming(def->second, budget);
+    if (AsVarLike(def->second) || As<MakeTuple>(def->second))
+      return ReadIncoming(def->second, budget, carries);
     if (auto item = As<TupleGetItemExpr>(def->second)) {
-      auto tuple = ReadIncoming(item->tuple_, budget);
+      auto tuple = ReadIncoming(item->tuple_, budget, carries);
       auto index = static_cast<size_t>(item->index_);
       return index < tuple.fields.size() ? std::move(tuple.fields[index]) : YieldRegion{};
     }
@@ -634,7 +656,7 @@ class InitializationChecker : public IRVisitor {
       auto returned = VFReturnedArguments(ResolveVFCall(call, program_), call);
       YieldRegion region;
       for (const auto& argument : returned) {
-        region.fields.push_back(ReadVFIncoming(bound->second, argument, budget));
+        region.fields.push_back(ReadVFIncoming(bound->second, argument, budget, carries));
       }
       if (As<TupleType>(value->GetType())) return region;
       return region.fields.size() == 1 ? std::move(region.fields.front()) : YieldRegion{};
@@ -642,14 +664,14 @@ class InitializationChecker : public IRVisitor {
     auto tile = As<TileType>(value->GetType());
     if (!call || !tile) return {};
     if (IsOp(call, "reg.store")) {
-      auto incoming = ReadIncoming(call->args_[0], budget);
+      auto incoming = ReadIncoming(call->args_[0], budget, carries);
       AddIncomingStore(call, incoming);
       return incoming;
     }
     if (IsOp(call, "tile.move")) {
       const auto& source = call->args_[0];
       const auto bytes = DenseMoveBytes(As<TileType>(source->GetType()), tile);
-      auto incoming = ReadIncoming(source, budget);
+      auto incoming = ReadIncoming(source, budget, carries);
       return {nullptr,
               TileByteOrigin(tile, /*logical=*/true),
               std::min(incoming.prefix, bytes),
@@ -668,7 +690,26 @@ class InitializationChecker : public IRVisitor {
               tile,
               {}};
     }
-    // Writes and views defined inside the loop may depend on previous iterations.
+    if (auto source = op_predicates::GetBufferAliasSource(call)) {
+      auto incoming = ReadIncoming(source, budget, carries);
+      auto origin = TileByteOrigin(tile, /*logical=*/true);
+      if (incoming.origin && origin && *origin >= *incoming.origin) {
+        const auto shift = *origin - *incoming.origin;
+        incoming.prefix = std::max(int64_t{0}, incoming.prefix - shift);
+        if (incoming.root) {
+          const auto extent = std::max(int64_t{0}, DenseTileBytes(incoming.tile) - shift);
+          incoming.prefix =
+              std::max(incoming.prefix, std::min(extent, InitializedPrefix(incoming.root, *origin, tile)));
+        }
+        incoming.prefix = std::min(incoming.prefix, DenseTileBytes(tile));
+      } else {
+        incoming.prefix = 0;
+        incoming.root = nullptr;
+      }
+      incoming.tile = tile;
+      incoming.origin = origin;
+      return incoming;
+    }
     return {};
   }
 
@@ -756,26 +797,48 @@ class InitializationChecker : public IRVisitor {
     incoming.tile = tile;
   }
 
-  [[nodiscard]] YieldRegion ReadVFIncoming(const RegisterRoots::BoundVF& vf, const ExprPtr& argument,
-                                           size_t& budget) const {
-    auto incoming = ReadIncoming(argument, budget);
-    // VF returns alias captured arguments. Add direct writes guaranteed to
-    // execute before return, without using a helper's provisional result type.
-    auto seq = As<SeqStmts>(vf.region->body_);
-    const auto& body = seq ? seq->stmts_ : std::vector<StmtPtr>{vf.region->body_};
-    for (const auto& stmt : body) {
-      if (budget == 0) break;
-      --budget;
-      CallPtr store;
-      if (auto assigned = As<AssignStmt>(stmt)) store = As<Call>(assigned->value_);
-      if (auto eval = As<EvalStmt>(stmt)) store = As<Call>(eval->expr_);
-      if (!IsOp(store, "reg.store")) continue;
-      for (const auto& [parameter, original] : vf.borrowed) {
-        if (original == argument && roots_.StorageSource(store->args_[0]) == parameter.get()) {
-          AddIncomingStore(store, incoming);
-          break;
-        }
+  void ApplyBodyStores(const StmtPtr& stmt, const Var* target, YieldRegion& incoming, size_t& budget) const {
+    if (budget == 0) return;
+    --budget;
+    if (auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) ApplyBodyStores(child, target, incoming, budget);
+    } else if (auto scope = As<RegScopeStmt>(stmt)) {
+      ApplyBodyStores(scope->body_, target, incoming, budget);
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      auto left = incoming;
+      auto right = incoming;
+      ApplyBodyStores(branch->then_body_->stmts_, target, left, budget);
+      ApplyBodyStores(branch->else_body_->stmts_, target, right, budget);
+      incoming.prefix = CommonPrefix(left, right);
+      incoming.caller_managed = left.caller_managed && right.caller_managed;
+    } else if (auto loop = As<ForStmt>(stmt)) {
+      if (transform_utils::EvalConstTripCount(loop).value_or(0) > 0) {
+        ApplyBodyStores(loop->body_->stmts_, target, incoming, budget);
       }
+    } else {
+      CallPtr store;
+      if (auto assign = As<AssignStmt>(stmt)) store = As<Call>(assign->value_);
+      if (auto eval = As<EvalStmt>(stmt)) store = As<Call>(eval->expr_);
+      if (IsOp(store, "reg.store") && roots_.StorageSource(store->args_[0]) == target) {
+        auto origin = TileByteOrigin(As<TileType>(store->args_[0]->GetType()), /*logical=*/true);
+        if (origin && (!incoming.origin || incoming.origin == origin)) AddIncomingStore(store, incoming);
+      }
+    }
+  }
+
+  [[nodiscard]] static bool SameCoverage(const YieldRegion& left, const YieldRegion& right) {
+    return left.root == right.root && left.origin == right.origin && left.prefix == right.prefix &&
+           left.tile == right.tile && left.caller_managed == right.caller_managed &&
+           left.fields.size() == right.fields.size() &&
+           std::equal(left.fields.begin(), left.fields.end(), right.fields.begin(), SameCoverage);
+  }
+
+  [[nodiscard]] YieldRegion ReadVFIncoming(const RegisterRoots::BoundVF& vf, const ExprPtr& argument,
+                                           size_t& budget,
+                                           const std::map<const Var*, YieldRegion>& carries) const {
+    auto incoming = ReadIncoming(argument, budget, carries);
+    for (const auto& [parameter, original] : vf.borrowed) {
+      if (original == argument) ApplyBodyStores(vf.region->body_, parameter.get(), incoming, budget);
     }
     return incoming;
   }
