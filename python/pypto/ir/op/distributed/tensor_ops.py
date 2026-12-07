@@ -592,7 +592,8 @@ def allgather(
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     kwargs = _allgather_engine_kwargs(engine)
-    kwargs["core_num"] = int(core_num)
+    if int(core_num) != 1:
+        kwargs["core_num"] = int(core_num)
     return _ir_core.create_op_call("pld.tensor.allgather", [local_data, target, signal], kwargs, actual_span)
 
 
@@ -648,7 +649,8 @@ def all_to_all(
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     _args: list[Expr] = [input, target, signal]
-    return _ir_core.create_op_call("pld.tensor.all_to_all", _args, {"core_num": int(core_num)}, actual_span)
+    kwargs: dict[str, int] = {"core_num": int(core_num)} if int(core_num) != 1 else {}
+    return _ir_core.create_op_call("pld.tensor.all_to_all", _args, kwargs, actual_span)
 
 
 def all_to_all_v(

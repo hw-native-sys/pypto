@@ -1186,7 +1186,7 @@ def test_collective_logical_result_is_explicit_before_lowering(op_name, result_i
         kwargs["dtype"] = pl.FP32
         # Generated builtins require an explicit core_num; the public ops
         # above deliberately omit it to exercise the single-core default.
-        if kind in ("broadcast", "reduce_scatter"):
+        if kind in ("broadcast", "reduce_scatter", "allgather", "all_to_all"):
             kwargs["core_num"] = 1
         call = core_ir._create_internal_op_call(op_name, args, kwargs, span)
         readonly = {0} if result_index == 1 else set()
