@@ -129,7 +129,8 @@ class AtomicAddDtypeVisitor : public IRVisitor {
 
   [[nodiscard]] bool RejectsAtomicAdd(const CallPtr& call, const TensorTypePtr& dest) const {
     if (!IsOp(call, "tile.store") && !IsOp(call, "pld.tile.remote_store")) {
-      return !backend::SupportsAscendBf16AtomicAdd(backend_->RequireExtension<backend::AscendFixpipeSpec>().target);
+      const auto& fixpipe = backend_->RequireExtension<backend::AscendFixpipeSpec>();
+      return !backend::SupportsAscendBf16AtomicAdd(fixpipe.target);
     }
     if (backend_->CheckOpSupport(call).status != backend::OpSupportStatus::Unsupported) return false;
     if (IsOp(call, "pld.tile.remote_store")) return true;

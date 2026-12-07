@@ -31,7 +31,8 @@ bool AscendFixpipeSpec::SupportsFixpipePreQuant(DataType src, DataType dst, Fixp
     if (src == DataType::FP32) return dst == DataType::INT8;
   }
   if (target == AscendPtoTarget::kA5) {
-    // Scaled FP32-to-FP32 is supported by TSTORE, not TMOV/TINSERT/TEXTRACT.
+    // A5 scale-bearing writeback follows pto-isa GetScalarPreQuantMode.
+    // TSTORE additionally supports scaled FP32-to-FP32; other destinations do not.
     if (dst == DataType::FP32 && dest != FixpipeDest::kGm) return false;
     if (dest == FixpipeDest::kExtractMat && dst == DataType::HF8) return false;
   }

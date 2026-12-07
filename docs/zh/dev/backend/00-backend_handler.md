@@ -40,7 +40,9 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
 - `AscendL0Spec` 提供 Cube 分块约束、累加器对齐、Mat 临时缓冲区精度和经过标定的
   `AscendL0CostModel`。分块选择与物理空间分配使用同一条 L0C 对齐规则。
   `SupportsMatToBiasMove` 检查源类型与偏置类型。`acc_to_nz_gm_store_max_cols`
-  表示 Acc 写入 NZ 格式 GM 的最大列数，910 为 4095，950 为零。
+  表示 Acc 写入 NZ 格式 GM 的最大列数，910 和 950 均为 4095。
+  `AscendFixpipeSpec` 描述写回转换模式，包括 950 上带系数的 FP32 到 FP32 TSTORE
+  （不适用于 TMOV、TINSERT 或 TEXTRACT）。
 - `AscendCrossCoreSpec` 描述传输环和本地环、传输布局、Fixpipe 尾处理及同步规避措施。
   传输视图与消费者环槽位规划函数显式接收该规格。
 - `sync::ResourceCatalog` 提供事件、信号及缓冲区信用池。`sync::FindResourceCatalog(target)`

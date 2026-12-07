@@ -100,10 +100,10 @@ inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source
   if (scaled) {
     CHECK_SPAN(!vector || target->GetMemSize(MemorySpace::Scaling) > 0, call->span_)
         << "NZ tile.store with per-column controls requires Scaling memory";
-    CHECK_SPAN(target->RequireExtension<backend::AscendFixpipeSpec>().SupportsFixpipePreQuant(
-                   source->dtype_, destination->dtype_, backend::FixpipeDest::kGm,
-                   HasPackedFixpipeControl(call)),
-               call->span_)
+    CHECK_SPAN(
+        target->RequireExtension<backend::AscendFixpipeSpec>().SupportsFixpipePreQuant(
+            source->dtype_, destination->dtype_, backend::FixpipeDest::kGm, HasPackedFixpipeControl(call)),
+        call->span_)
         << "NZ tile.store has no scaled FIXPIPE conversion from " << source->dtype_.ToString() << " to "
         << destination->dtype_.ToString() << " on this backend";
   } else {
