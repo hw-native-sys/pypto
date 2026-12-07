@@ -506,7 +506,10 @@ class CoLiveSlotCollector : public ir::IRVisitor {
 // Power-of-two periods preserve distinct residues across integer wraparound.
 bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b,
                            const std::unordered_map<const ir::Var*, ExprPtr>& index_defs) {
-  if (a->base_ != b->base_ || a->size_ != b->size_ || a->slot_count_ != b->slot_count_) return false;
+  if (!a->slot_index_ || !b->slot_index_ || a->base_ != b->base_ || a->size_ != b->size_ ||
+      a->slot_count_ != b->slot_count_) {
+    return false;
+  }
   const auto base = FixedMultiBufferBase(a);
   if (!base || base != FixedMultiBufferBase(b)) return false;
   const auto lhs = As<ir::FloorMod>(transform_utils::Substitute(*a->slot_index_, index_defs));
