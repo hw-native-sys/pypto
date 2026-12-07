@@ -480,7 +480,9 @@ class InitializationChecker : public IRVisitor {
     auto origin = TileByteOrigin(tile, /*logical=*/true);
     const auto bytes = DenseTileBytes(tile);
     YieldCoverage result{root, origin, std::nullopt, {}, nullptr};
-    if (auto it = masks_.find(AsVarLike(value).get()); it != masks_.end()) result.masks = &it->second;
+    if (auto it = masks_.find(AsVarLike(value).get()); it != masks_.end()) {
+      result.masks = &it->second;
+    }
     if (!root || !origin || (!IsSelected(root) && HasDynamicExtents(tile)) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - *origin) {
       return result;
