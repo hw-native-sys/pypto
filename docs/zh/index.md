@@ -1,34 +1,147 @@
+---
+hide:
+  - navigation
+  - toc
+  - edit
+---
+
+<!-- markdownlint-disable MD033 MD041 -->
+
+<div class="pypto-home" markdown="1">
+
+<div class="home-hero" markdown="1">
+<div class="home-intro" markdown="1">
+
 # PyPTO
 
-面向 tile 中心计算的高性能编程框架。
+**用 Python 开发高性能 NPU 程序。**
 
-PyPTO 让你用 Python 编写 NPU kernel 及其编排逻辑，经过多层 IR 编译后，把生成的任务图
-交给运行时在设备上执行。
+从张量、Tile 到寄存器，编写核内计算与核间任务编排，由编译器和运行时完成设备执行。
+
+<div class="home-actions" markdown="1">
+
+[开始学习](user/index.md){ .md-button .md-button--primary }
+[查阅 API](api/index.md){ .md-button }
+
+</div>
+</div>
+<div class="home-example" markdown="1">
+
+<p class="home-example-label">vector_add.py</p>
+
+```python
+@pl.jit
+def add(a: pl.Tensor,
+        b: pl.Tensor,
+        out: pl.Out[pl.Tensor]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        out[:] = pl.add(a, b)
+    return out
+```
+
+[运行第一个 kernel →](user/02-quickstart.md)
+
+</div>
+</div>
 
 ## 用户文档
 
-- [入门教程](user/index.md)：安装环境，运行向量加法并验证结果。
-- [编程指南](user/execution-models.md)：选择执行作用域，划分核内与核间工作。
-- [PyPTO 语言 API](api/index.md)：按名称或功能查找 DSL 语法与算子。
+<div class="home-doc-grid" markdown="1">
 
-## PyPTO 与运行时的分工
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-start" aria-hidden="true">▷</span>
 
-PyPTO 是**编译器与编程语言**。调度并执行其产物的**运行时**是另一个项目
-[`hw-native-sys/simpler`](https://github.com/hw-native-sys/simpler)，在本仓库中作为
-`runtime/` 子模块引入。
+### 入门教程
 
-这条边界决定了各类内容的归属：
+从环境搭建到第一个 kernel，完成算子编写、编译运行与结果验证。
 
-| 关注点 | 归属 | 文档位置 |
-| ------ | ---- | -------- |
-| `pl.*` 语言、`ir.compile()`、IR 与 passes | PyPTO | 本站 |
-| `pypto.runtime` —— `ChipWorker`、`DeviceTensor`、`RunConfig`、`benchmark` | PyPTO（其自有 Python 层） | 本站 |
-| 调度器实现、graph building、message queue、tensormap 与 ring buffer | simpler | <https://www.pypto.ai/simpler/> |
+[开始学习 →](user/index.md)
 
-`pypto.runtime` 是 PyPTO 自己的 Python 封装层，不是 simpler 的 API —— 它写在本站；
-外链出去的是 simpler 的**内部机制**。
+</div>
 
-## 关于本文档
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-guide" aria-hidden="true">≡</span>
 
-- **英文为准。** `docs/zh/` 与英文逐页镜像；用页头的语言选择器切换。
-- `docs/` 下的 markdown 是唯一真源，在 GitHub 上可直接阅读。本站是构建产物，不入库。
+### 编程指南
+
+理解 Orchestrator 与 InCore、VF 与 SIMD，以及核间 SPMD 与 MPMD 编程。
+
+[了解编程模型 →](user/execution-models.md)
+
+</div>
+
+<div class="home-doc-card" markdown="1">
+<span class="home-icon home-icon-api" aria-hidden="true">{}</span>
+
+### PyPTO 语言 API
+
+按类别查阅 DSL 语法、数据类型、控制流、执行作用域及各类算子接口。
+
+[查阅 API →](api/index.md)
+
+</div>
+</div>
+
+## 选择编程接口
+
+<div class="home-interface-grid" markdown="1">
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.tensor</span>
+
+### Tensor API
+
+面向整张量表达计算，由编译器管理 Tile 划分、放置和数据搬运。
+
+[算子参考 →](api/tensor.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.tile</span>
+
+### Tile API
+
+显式控制 Tile 数据读写、片上存储空间、矩阵计算及向量计算。
+
+[算子参考 →](api/tile.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.reg · SIMD</span>
+
+### Register API
+
+面向 Ascend 950 的向量寄存器编程，支持通道掩码及逐通道算术。
+
+[寄存器算子参考 →](dev/language/06-register-operations.md)
+
+</div>
+
+<div class="home-interface-card" markdown="1">
+<span class="home-interface-tag">pl.simt · SIMT</span>
+
+### SIMT API
+
+在 AIV kernel 内表达线程级计算，处理不规则的数据访问和控制流。
+
+[SIMT 编程 →](user/language/04-scopes.md)
+
+</div>
+</div>
+
+<div class="home-quicklinks" markdown="1">
+
+[DSL 语法速查](api/syntax.md) · [按功能查算子](user/ops/01-catalog.md) · [编译与运行](user/execution/index.md) · [调试与性能分析](user/tools/index.md)
+
+</div>
+
+<div class="home-more" markdown="1">
+
+[开发者文档](dev/index.md) · [PTO ISA 参考](reference/index.md) · [Simpler 运行时](https://www.pypto.ai/simpler/) · [GitHub](https://github.com/hw-native-sys/pypto)
+
+</div>
+</div>
+
+<!-- markdownlint-enable MD033 MD041 -->

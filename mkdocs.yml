@@ -157,6 +157,11 @@ markdown_extensions:
   - pymdownx.tabbed:
       alternate_style: true
 
+extra_css:
+  - assets/stylesheets/brand.css
+  - assets/stylesheets/docs.css
+  - assets/stylesheets/home.css
+
 extra:
   pypto_project: pypto
   social:
