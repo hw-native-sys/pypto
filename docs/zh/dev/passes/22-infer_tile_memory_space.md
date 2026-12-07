@@ -72,7 +72,9 @@ carry 边把同样的推理延伸到循环边界之外：在循环外加载、�
 
 yield 查表与 init 载体查表都使用 `AsVarLike` 而非 `As<Var>`。原样透传的携带值——`pl.yield_(a, b_next)` 中的透传槽位——本身就是 `IterArg`，而嵌套循环也以外层循环的 `IterArg` 作为携带值的种子；`IterArg` 拥有独立的 `ObjectKind`，`As<Var>` 对两者都返回 null，于是该槽位被静默跳过。参见 `.claude/rules/ir-kind-traits.md`。
 
-对于 `IfStmt` 的结果，分析器记录两个分支产出的 tile 共有的存储空间。矩阵操作数来自不同空间时（例如一个分支在 Vec 做 cast，另一个从 GM 加载到 Mat），可以在消费者要求的 Left 或 Right 汇合。阶段 3 在各分支的 yield 前插入所需的搬运，跨核 FIFO 的接收值由本分支消费。汇合的 tile 必须具有相同的数据类型、物理形状、有效区域和存储布局。两个分支的填充保证不同时，yield 的视图只保留有效区域的保证。
+对每个带 `return_vars_` 的 `IfStmt`，分析器同样从分支 yield 记录每个 TileType phi 的 memory space（使用已知的分支空间，两边都未知时才回退到结果变量的标注）。这是上述 `ForStmt` 循环携带传播的对偶，同样是关键的一步：若缺失，phi 永远不会进入 `var_memory_`，而所有查表的消费方都会在查不到时静默降级——`InheritFromInput` 会退化到从其他实参继承，阶段 2 的 `CheckInputConstraints` 会直接跳过该实参（**不**排入任何 `tile.move`，于是算子声明的输入空间就被违反了），阶段 3 也会跳过重新标注。暴露该问题的形态是：对 `if`/`else` 累加器 phi 做 `pl.cast` 时，尽管 `tile.cast` 要求 `Vec`，实参却仍停留在 `Acc`，使得 `ExpandMixedKernel` 找不到可下降为 `tpush_to_aiv` / `tpop_from_aic` 对的边界 `tile.move`。这里从 yield 推导而非直接读取 phi 的标注，是因为分支可能在同一轮运行中被重新推断（即上文的累加器模式），此时该标注已经过时。
+
+当两个分支的空间不同，且所有使用方都要求同一个 Left 或 Right 矩阵操作数时，推断在各分支内将 yield 值搬到该空间。Vec 到 Cube 的 FIFO 接收值在本分支消费，GM 输入仍可直接加载到 Mat。汇合的 tile 必须具有相同的数据类型、物理形状、有效区域和布局。仅由某一分支提供的填充保证在汇合处舍弃。
 
 #### 阶段 1 的逐算子解析表
 

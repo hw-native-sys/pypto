@@ -91,7 +91,7 @@ class DemandCollector : public IRVisitor {
   // Left and Right are terminal buffers. A phi may be placed there only when
   // every use accepts the same operand space. Ordinary load-placement
   // preferences (which pick a winner among competing consumers) are weaker.
-  std::optional<MemorySpace> MatrixOperandJoin(const VarPtr& var) const {
+  [[nodiscard]] std::optional<MemorySpace> MatrixOperandJoin(const VarPtr& var) const {
     auto it = phi_uses_.find(var);
     if (it == phi_uses_.end() || it->second.total != it->second.matching) return std::nullopt;
     return it->second.target;
@@ -105,7 +105,9 @@ class DemandCollector : public IRVisitor {
   }
 
   void VisitExpr_(const VarPtr& op) override {
-    if (auto it = phi_uses_.find(op); it != phi_uses_.end()) ++it->second.total;
+    if (auto it = phi_uses_.find(op); it != phi_uses_.end()) {
+      ++it->second.total;
+    }
     IRVisitor::VisitExpr_(op);
   }
 

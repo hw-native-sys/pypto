@@ -716,7 +716,7 @@ class Program:
     def kernel(self, a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
                sa: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
                b_float: pl.Tensor[[64, {n}], pl.FP16], b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
-               sb: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN], flag: pl.Scalar[pl.INT64],
+               sb: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN], flag: pl.Scalar[pl.INT64],
                out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]]) -> pl.Tensor[[16, {n}], pl.FP32]:
         if flag == 0:{first}
         else:{second}
@@ -724,10 +724,18 @@ class Program:
         lhs_scale = pl.load(sa, [0, 0], [16, 2], target_memory=pl.Mem.Mat)
         rhs_scale = pl.load(sb, [0, 0], [2, 32], [2, {n}], target_memory=pl.Mem.Mat)
         acc = pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
-        return pl.store(acc, [0, 0], out)
+        result = pl.store(acc, [0, 0], out)
+        return result
 """)
         set_backend_type(BackendType.Ascend950)
-        inferred = passes.infer_tile_memory_space()(program)
+        # This is an intermediate Tile IR snapshot. Its two incoming descriptors
+        # intentionally differ until this pass runs, as in the normal pipeline.
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            default = PassManager.get_strategy(OptimizationStrategy.Default)
+            split = default.pass_names.index("InferTileMemorySpace") + 1
+            inferred = program
+            for stage in default.passes[:split]:
+                inferred = stage(inferred)
         func = next(iter(inferred.functions.values()))
         assert isinstance(func.body, ir.SeqStmts)
         branch = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.IfStmt))
@@ -739,7 +747,11 @@ class Program:
                 assert tile.tile_view is not None
                 assert [d.value for d in tile.tile_view.valid_shape if isinstance(d, ir.ConstInt)] == [64, n]
 
-        optimized = _run_default_pipeline(inferred)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            remaining = passes.PassPipeline()
+            for stage in default.passes[split:]:
+                remaining.add_pass(stage)
+            optimized = remaining.run(inferred)
         groups, ungrouped = pto_backend._build_group_mapping(optimized)
         assert len(groups) == 1 and not ungrouped
         group_name, members = next(iter(groups.items()))
