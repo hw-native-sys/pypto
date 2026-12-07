@@ -583,11 +583,11 @@ void ValidateConvStore(const Span& span, const TileType& tile, const TensorType&
       << "Convolution GM writeback requires an Acc source";
   CHECK_SPAN(dst.shape_.size() == rank && sizes.size() == rank && offsets.elements_.size() == rank, span)
       << "Expected rank-" << rank << " shape, partition and offsets for " << TensorLayoutToString(layout);
-  const auto& strides = view.stride;
-  CHECK_SPAN(strides.empty() || tile_view_semantics::ShapeExprListsEquivalent(
-                                    strides, tensor_view_semantics::BuildRowMajorStrides(dst.shape_)),
-             span)
-      << "Convolution GM writeback requires dense physical tensor strides";
+  const auto strides =
+      view.stride.empty() ? tensor_view_semantics::BuildRowMajorStrides(dst.shape_) : view.stride;
+  CHECK_SPAN(strides.size() == rank, span) << "Convolution GM tensor stride count must match its rank";
+  CHECK_SPAN(IsConstValue(strides.back(), 1) || IsConstValue(sizes.back(), 1), span)
+      << "Convolution TSTORE requires unit stride along the transferred inner dimension";
   const auto valid = tile_view_semantics::GetEffectiveTileView(tile).valid_shape;
   CHECK_SPAN(tile.shape_.size() == 2, span) << "Convolution TSTORE requires a matrix Acc source";
   const auto physical_rows = As<ConstInt>(tile.shape_[0]);
@@ -613,31 +613,44 @@ void ValidateConvStore(const Span& span, const TileType& tile, const TensorType&
   const size_t h = depth ? 3 : (nhwc ? 1 : 2);
   const size_t w = h + 1;
   const size_t c = nhwc ? 3 : 1;
-  auto rows = tensor_view_semantics::MakeIndexMul(sizes[h], sizes[w]);
+  const auto spatial = tensor_view_semantics::MakeIndexMul(sizes[h], sizes[w]);
+  const auto rows = tensor_view_semantics::MakeIndexMul(sizes[0], spatial);
   auto cols = sizes[c];
+  const bool single_batch = IsConstValue(sizes[0], 1);
   if (nhwc) {
-    // FIXPIPE advances by one pixel stride across the flattened spatial window.
-    CHECK_SPAN(IsConstValue(sizes[1], 1) || AreExprsEqual(sizes[w], dst.shape_[w]), span)
-        << "Multi-row NHWC stores must span the full GM width";
-    CHECK_SPAN(IsConstValue(sizes[0], 1) ||
-                   (AreExprsEqual(sizes[h], dst.shape_[h]) && AreExprsEqual(sizes[w], dst.shape_[w])),
+    // FIXPIPE advances one pixel stride per Acc row, including at H and N boundaries.
+    CHECK_SPAN(IsConstValue(sizes[h], 1) ||
+                   AreExprsEqual(strides[h], tensor_view_semantics::MakeIndexMul(sizes[w], strides[w])),
                span)
-        << "Multi-batch NHWC stores must span the full spatial plane";
-    rows = tensor_view_semantics::MakeIndexMul(sizes[0], rows);
+        << "Multi-row NHWC stores must span the full GM width at the destination pixel stride";
+    CHECK_SPAN(
+        single_batch || AreExprsEqual(strides[0], tensor_view_semantics::MakeIndexMul(spatial, strides[w])),
+        span)
+        << "Multi-batch NHWC stores need contiguous spatial planes at the destination pixel stride";
+  } else if (blocked) {
+    const auto c0 = As<ConstInt>(sizes[4]);
+    const int64_t block = dst.dtype_ == DataType::INT32 ? 16 : tensor_view_semantics::NzC0Elems(dst.dtype_);
+    CHECK_SPAN(c0 && (c0->value_ == block || (dst.dtype_ == DataType::FP32 && c0->value_ == 16)) &&
+                   AreExprsEqual(sizes[4], dst.shape_[4]) && IsConstValue(offsets.elements_[4], 0),
+               span)
+        << "NC1HWC0 TSTORE requires complete channel blocks at C0 offset zero";
+    CHECK_SPAN(AreExprsEqual(strides[w], sizes[4]) &&
+                   (IsConstValue(sizes[h], 1) ||
+                    AreExprsEqual(strides[h], tensor_view_semantics::MakeIndexMul(sizes[w], sizes[4]))),
+               span)
+        << "NC1HWC0 TSTORE writes contiguous spatial positions within each channel block";
+    CHECK_SPAN(
+        single_batch || (IsConstValue(sizes[c], 1) &&
+                         AreExprsEqual(strides[0], tensor_view_semantics::MakeIndexMul(spatial, sizes[4]))),
+        span)
+        << "Multi-batch NC1HWC0 TSTORE requires contiguous batches of one channel block";
+    cols = tensor_view_semantics::MakeIndexMul(cols, sizes[4]);
   } else {
-    CHECK_SPAN(IsConstValue(sizes[0], 1) && (!depth || IsConstValue(sizes[2], 1)), span)
-        << "Channel-first convolution TSTORE writes one batch and one depth slice per partition";
-    if (blocked) {
-      const auto c0 = As<ConstInt>(sizes[4]);
-      const int64_t block = dst.dtype_ == DataType::INT32 ? 16 : tensor_view_semantics::NzC0Elems(dst.dtype_);
-      CHECK_SPAN(c0 && (c0->value_ == block || (dst.dtype_ == DataType::FP32 && c0->value_ == 16)) &&
-                     AreExprsEqual(sizes[4], dst.shape_[4]) && IsConstValue(offsets.elements_[4], 0),
-                 span)
-          << "NC1HWC0 TSTORE requires complete channel blocks at C0 offset zero";
-      CHECK_SPAN(IsConstValue(sizes[h], 1) || AreExprsEqual(sizes[w], dst.shape_[w]), span)
-          << "Multi-row NC1HWC0 stores must span the full GM width";
-      cols = tensor_view_semantics::MakeIndexMul(cols, sizes[4]);
-    }
+    CHECK_SPAN(!depth || IsConstValue(sizes[2], 1), span)
+        << "NCDHW TSTORE selects one depth slice per partition";
+    CHECK_SPAN(single_batch || (AreExprsEqual(strides[h], sizes[w]) && AreExprsEqual(strides[0], spatial)),
+               span)
+        << "Multi-batch channel-first TSTORE needs full-width, contiguous batch rows per channel";
   }
   CHECK_SPAN(valid.size() == 2 && AreExprsEqual(valid[0], rows) && AreExprsEqual(valid[1], cols), span)
       << "Convolution GM partition must match the valid Acc rows and channels";

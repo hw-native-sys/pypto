@@ -3811,12 +3811,15 @@ class TestFixpipeEpilogueCodegen:
         # Exercise both parameter and explicitly reshaped convolution views.
         reshaped = layout == "NCHW" and not per_column
         destination = "pl.tensor.view(out, shape=[1, 32, 1, 32])" if reshaped else "out"
+        view = (
+            "pl.TensorView(stride=[1536, 768, 48, 1], layout=pl.NHWC)" if layout == "NHWC" else f"pl.{layout}"
+        )
         program = pl.parse_program(f"""
 @pl.program
 class ConvStore:
     @pl.function(type=pl.FunctionType.AIC)
     def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64],
-             out: pl.Out[pl.Tensor[{shape}, pl.FP16, pl.{layout}]]):
+             out: pl.Out[pl.Tensor[{shape}, pl.FP16, {view}]]):
         acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
         return pl.tile.store(acc, {[0] * len(shape)}, {destination}, pre_quant={scale})
 """)
@@ -3837,6 +3840,8 @@ class ConvStore:
             pto_arch = "a5" if arch == BackendType.Ascend950 else "a3"
             pto_backend._run_ptoas(str(source), str(output), [f"--pto-arch={pto_arch}", "--pto-level=level3"])
             cpp = output.read_text()
+            if layout == "NHWC":
+                assert "1536, 768, 48, 1>" in cpp
             store = re.search(r"TSTORE(?:_FP|<[^\n]+>)\((\w+),", cpp)
             assert store and f"Layout::{layout}> {store[1]} =" in cpp
 

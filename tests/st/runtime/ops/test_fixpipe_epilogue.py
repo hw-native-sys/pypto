@@ -1247,7 +1247,45 @@ def _conv_store_case(layout, gm, offsets, window):
     )
 
 
+def _batched_conv_store_case(layout):
+    blocked = layout == pl.NC1HWC0
+    channels = 16 if blocked else 1
+    shape = [2, 1, 1, 16, 16] if blocked else [2, 1, 1, 16]
+    starts = [0] * len(shape)
+
+    @pl.jit
+    def store_batches(
+        a: pl.Tensor[[32, 32], pl.INT8],
+        b: pl.Tensor[[32, 32], pl.INT8],
+        out: pl.Out[pl.Tensor[shape, pl.FP16, layout]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            valid = pl.tile.set_validshape(acc, 32, channels)
+            out = pl.tile.store(valid, starts, out, pre_quant=0.5)
+        return out
+
+    gen = torch.Generator().manual_seed(11)
+    a = torch.randint(-3, 4, (32, 32), dtype=torch.int8, generator=gen)
+    b = torch.randint(-3, 4, (32, 32), dtype=torch.int8, generator=gen)
+    golden = ((a.float() @ b.float())[:, :channels] * 0.5).half().reshape(shape)
+    return st.case(
+        store_batches,
+        a,
+        b,
+        torch.empty(shape, dtype=torch.float16),
+        golden=lambda _: golden,
+        name=f"batched_store_{layout.name}",
+        rtol=0,
+        atol=0,
+    )
+
+
 @st.cases(
+    pytest.param(_batched_conv_store_case(pl.NCHW), marks=pytest.mark.platforms("a5")),
+    pytest.param(_batched_conv_store_case(pl.NC1HWC0), marks=pytest.mark.platforms("a2a3", "a2a3sim")),
     pytest.param(
         _conv_store_case(pl.NHWC, [1, 2, 16, 64], [0, 0, 0, 16], [1, 2, 16, 32]),
         marks=pytest.mark.platforms("a5"),
