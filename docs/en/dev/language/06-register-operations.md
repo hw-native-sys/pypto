@@ -341,7 +341,7 @@ inputs and zeroes inactive result lanes.
 | `add` | `lhs + rhs` | `T` |
 | `sub` | `lhs - rhs` | `T` |
 | `mul` | `lhs * rhs` | FP16, BF16, FP32, INT16, UINT16, INT32, UINT32 |
-| `div` | `lhs / rhs` | `F` |
+| `div` | `lhs / rhs` | `F + I16_32` |
 | `minimum` | Elementwise minimum | `T` |
 | `maximum` | Elementwise maximum | `T` |
 
@@ -677,12 +677,12 @@ is an INDEX scalar or integer literal in `[0, group_size]`; dynamic counts are
 supported and callers must keep them in range. Constant counts are validated.
 These four APIs have no `pmode` argument and access no UB memory themselves.
 
-PTOAS 0.70 restricts **dynamic** grouped masks to power-of-two `group_size`
-and 32-bit consumers (b32 mask granularity). Use constant active counts for
-byte/halfword consumers, including histograms. Other dynamic granularities
-are rejected by PTOAS lowering. VF helpers support mixed Tile dtypes through
-typed pointers derived from one shared UB base; offsets use each Tile's own
-element width.
+On A5, dynamic grouped masks require a power-of-two `group_size` and support
+8-, 16-, and 32-bit consumers, including UINT8 histogram inputs. For other
+positive group sizes, pass a constant active count.
+
+VF helpers derive typed pointers from one shared UB base and express offsets
+in each Tile's own elements.
 
 The optional `base_offset` is a scalar INDEX offset in source/destination elements,
 added to the Tile view origin before applying the unsigned vector indices.

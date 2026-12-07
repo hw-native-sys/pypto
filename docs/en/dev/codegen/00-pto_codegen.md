@@ -2,7 +2,9 @@
 
 The PTO Codegen (`PTOCodegen`) generates MLIR code in PTO-ISA dialect from PyPTO IR. It transforms high-level PyPTO programs into low-level PTO instructions suitable for accelerator execution.
 
-PyPTO requires PTOAS v0.79 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+PyPTO requires PTOAS v0.80 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+
+On A5, transposing a boxed Vec E8M0 scale tile with positive static valid extents can use a single typed `pto.treshape`. The two layouts share the same packed scale bytes.
 
 PyPTO emits `index` for element offsets in pointer arithmetic, scalar memory
 accesses and VMI loads and stores. In `pto.vmi.vload` and `pto.vmi.vstore`,

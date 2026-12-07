@@ -25,6 +25,7 @@ from pypto.runtime._vpto import ptoas_flags_for_source
 
 SPAN = ir.Span.unknown()
 CASES = [
+    *[("div", dtype, "y = pl.reg.div(x, x, m)") for dtype in ("INT16", "UINT16", "INT32", "UINT32")],
     ("expdif", "FP32", "y = pl.reg.expdif(x, x, m)"),
     ("expdif", "FP16", "y = pl.reg.expdif(x, x, m)"),
     ("axpy", "FP32", "y = pl.reg.axpy(x, x, 0.5, m)"),
@@ -148,6 +149,10 @@ def test_roundtrip_and_codegen(name, dtype, statement):
         assert "pto.vmi.vsel" not in source
         assert "interleave_zero" not in source
         assert "pto.vmi.vinterpret_cast" not in source
+    if name == "div":
+        # PTOAS interprets signless integer division as unsigned.
+        element = {"INT16": "si16", "UINT16": "ui16", "INT32": "si32", "UINT32": "ui32"}[dtype]
+        assert line.count(f"!pto.vmi.vreg<64x{element}>") == 3
     if name == "expdif":
         assert line.endswith("!pto.vmi.vreg<64xf32>")
     if name == "scatter":
@@ -470,7 +475,7 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     dst = pl.tile.full([1024], pl.UINT16, 3)
     with pl.reg_scope():
         {load_statements}
-        m = pl.reg.create_group_mask(7, num_groups=16, group_size=16)
+        m = pl.reg.create_group_mask({"n" if dynamic else 7}, num_groups=16, group_size=16)
         h = pl.reg.chist(acc, x, m)
         d = pl.reg.dhist(acc, x, m)
         words = pl.reg.interpret_cast(x, dtype=pl.UINT32)
@@ -478,7 +483,8 @@ def kernel(n: pl.Scalar[pl.INDEX]):
         halves = pl.reg.interpret_cast(words, dtype=pl.UINT16)
         out = pl.reg.store(dst, value=h)
         out = pl.reg.store(out, offset=256, value=d)
-        out = pl.reg.store(out, offset=512, value=halves)
+        hm = pl.reg.create_group_mask({"n" if dynamic else 7}, num_groups=8, group_size=16)
+        out = pl.reg.store(out, offset=512, value=halves, mask=hm)
     _consumer = pl.tile.add(out, out)
 """)
     ir.assert_structural_equal(
@@ -489,7 +495,7 @@ def kernel(n: pl.Scalar[pl.INDEX]):
     assert helper.parameter_types[0] == "!pto.ptr<ui8, ub>"
     assert helper.parameter_indices[0] == (1 if reverse_captures else 0)
     assert "pto.castptr" in helper.source
-    assert helper.source.count("pto.vmi.create_group_mask") == (2 if dynamic else 1)
+    assert helper.source.count("pto.vmi.create_group_mask") == (3 if dynamic else 2)
     for name in ("vchist", "vdhist"):
         assert helper.source.count(f"pto.vmi.{name}") == 1
     assert "num_groups = 16, group_size = 16" in helper.source

@@ -349,7 +349,7 @@ def test_dtype_matrix(name, dtype):
             DataType.UINT32,
         }
         or (name == "mul" and dtype in (DataType.INT8, DataType.UINT8))
-        or (name == "div" and dtype not in (DataType.FP16, DataType.FP32))
+        or (name == "div" and dtype in (DataType.BF16, DataType.INT8, DataType.UINT8))
         or (name == "compare" and dtype not in _COMPARE_DTYPES)
     )
 
