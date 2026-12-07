@@ -3369,9 +3369,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     if (auto it = fs_.urma_transfer_destinations.find(rhs.get());
         it != fs_.urma_transfer_destinations.end()) {
       fs_.urma_transfer_destinations[op->var_.get()] = it->second;
-      if (auto event = fs_.urma_events.find(rhs.get()); event != fs_.urma_events.end()) {
-        fs_.urma_events[op->var_.get()] = event->second;
-      }
+      BindVarToMlir(op->var_, GetVarName(rhs));
       return;
     }
     if (auto it = vf_return_aliases_.find(rhs.get()); it != vf_return_aliases_.end()) {
@@ -3380,13 +3378,6 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     }
   }
   if (auto item = ir::As<ir::TupleGetItemExpr>(op->value_)) {
-    if (item->index_ == 1) {
-      auto event = fs_.urma_events.find(ir::AsVarLike(item->tuple_).get());
-      if (event != fs_.urma_events.end()) {
-        BindVarToMlir(op->var_, event->second);
-        return;
-      }
-    }
     if (auto tuple = ir::AsVarLike(item->tuple_); tuple && vf_return_aliases_.count(tuple.get())) {
       const auto& values = vf_return_aliases_.at(tuple.get());
       INTERNAL_CHECK_SPAN(item->index_ >= 0 && static_cast<size_t>(item->index_) < values.size(), op->span_)
@@ -3751,10 +3742,6 @@ std::string PTOCodegen::LocSuffix() const {
 }
 
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
-  if (auto item = As<ir::TupleGetItemExpr>(expr); item && item->index_ == 1) {
-    const auto event = fs_.urma_events.find(AsVarLike(item->tuple_).get());
-    if (event != fs_.urma_events.end()) return event->second;
-  }
   if (auto item = As<ir::TupleGetItemExpr>(expr);
       item && (ir::IsVecRegType(item->GetType()) || ir::IsMaskRegType(item->GetType()))) {
     auto tuple = AsVarLike(item->tuple_);

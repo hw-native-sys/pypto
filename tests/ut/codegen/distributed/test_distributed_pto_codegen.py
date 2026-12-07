@@ -2694,17 +2694,23 @@ def test_default_scatter_wait_uses_submitting_session():
             src: pld.DistributedTensor[[32], pl.FP32],
             out: pl.Out[pl.Tensor[[1], pl.FP32]],
         ):
-            session = pld.system.make_session(pld.system.get_comm_ctx(src))
-            _, event = pld.tile.get_async(dst, 1, src, session)
+            ctx = pld.system.get_comm_ctx(src)
+            first_session = pld.system.make_session(ctx)
+            second_session = pld.system.make_session(ctx)
+            pair = pld.tile.get_async(dst, 1, src, first_session)
+            second_event = pld.tile.get_async(second, 1, src, second_session)[1]
+            pair_alias = pair
+            event = pair_alias[1]
             alias = event
-            pld.system.wait_event(alias, session)
-            g2 = pld.tile.get_async(second, 1, src, session)[1]
-            pld.system.wait_event(g2)
+            pld.system.wait_event(second_event, second_session)
+            pld.system.wait_event(alias)
             pl.write(out, [0], pl.read(dst, [0]) + pl.read(second, [0]))
 
     mlir = _generate_mlir_a5(P)
-    assert mlir.count("pto.comm.tget_async_scatter") == 2
-    assert mlir.count("pto.comm.wait_async_event") == 2
+    submits = re.findall(r"(%\w+), %\w+ = pto.comm.tget_async_scatter[^\n]*session\((%\w+) :", mlir)
+    waits = re.findall(r"pto.comm.wait_async_event\((%\w+), (%\w+) :", mlir)
+    assert len(submits) == 2 and submits[0][1] != submits[1][1]
+    assert waits == submits[::-1]
     assert mlir.count("pto.cmo.cacheinvalid all") == 1
     after_wait = mlir.rsplit("pto.comm.wait_async_event", 1)[1]
     before_read = after_wait[: after_wait.index("pto.load ")]

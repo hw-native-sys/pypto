@@ -1443,9 +1443,6 @@ class PTOCodegen : public CodegenBase {
     std::map<const ir::Var*, std::vector<ir::VarPtr>> tuple_element_index;
     /// Tile async transfer result tuple to its borrowed destination tensor (element zero).
     std::map<const ir::Var*, ir::VarPtr> urma_transfer_destinations;
-    // Tuple and event aliases map to the native event; its submitting session supplies event-only waits.
-    std::map<const ir::Var*, std::string> urma_events;
-    std::map<std::string, std::string> urma_event_sessions;
 
     std::string current_expr_value;
     std::vector<std::string> yield_buffer;
@@ -1516,8 +1513,6 @@ class PTOCodegen : public CodegenBase {
 
       tuple_element_index.clear();
       urma_transfer_destinations.clear();
-      urma_events.clear();
-      urma_event_sessions.clear();
       current_function.reset();
       current_result_var.reset();
       current_result_buf.clear();

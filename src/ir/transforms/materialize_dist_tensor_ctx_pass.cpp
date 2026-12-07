@@ -40,7 +40,6 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/async_completion.h"
-#include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
 namespace ir {
@@ -163,6 +162,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
 
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
     current_func_ = func;
+    definitions_.emplace(func->body_);
+    submitting_sessions_.clear();
     handle_contexts_.reset();
     deferred_gets_.reset();
     current_plan_ = nullptr;
@@ -294,6 +295,18 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
           << (is_put ? "destination " : "source ") << DescribeDistValue(window);
+      // Standalone lowering can see an inline make_session before FlattenCallExpr.
+      // Bind it once so a later event-only wait uses the same mutable session.
+      if (current_lhs_ && !AsVarLike(call->args_[3])) {
+        auto args = call->args_;
+        auto session = std::make_shared<Var>(MakeUniqueName("urma_session", &local_ctx_names_),
+                                             args[3]->GetType(), args[3]->span_);
+        pending_prefix_.push_back(std::make_shared<AssignStmt>(session, args[3], args[3]->span_));
+        args[3] = session;
+        call = std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_,
+                                      call->GetType(), call->span_);
+      }
+      if (current_lhs_) submitting_sessions_[current_lhs_] = call->args_[3];
       if (!is_put) {
         if (!deferred_gets_) deferred_gets_ = CollectDeferredScatterGets(current_func_->body_);
         auto attrs = call->attrs_;
@@ -309,6 +322,16 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
                                       call->GetType(), call->span_);
       }
       return call;
+    }
+
+    if (IsInCoreType(current_func_->func_type_) && IsOp(call, "pld.system.wait_event") &&
+        call->args_.size() == 1) {
+      const auto producer = definitions_->EventProducer(op->args_[0]);
+      auto session = submitting_sessions_.find(AsVarLike(producer.identity).get());
+      if (session != submitting_sessions_.end()) {
+        return std::make_shared<Call>(call->op_, std::vector<ExprPtr>{call->args_[0], session->second},
+                                      call->kwargs_, call->attrs_, call->GetType(), call->span_);
+      }
     }
 
     auto callee = ResolveCallee(call->op_);
@@ -429,9 +452,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     const auto [var, ctx] = source(session);
     if (!var) return ctx;
     if (!handle_contexts_) {
-      VarValueCollector definitions;
-      definitions.VisitStmt(current_func_->body_);
-      handle_contexts_ = definitions.CommonOrigins<VarPtr>(
+      handle_contexts_ = definitions_->Values().CommonOrigins<VarPtr>(
           [](const TypePtr& t) { return IsA<AsyncSessionType>(t) || IsA<CommCtxType>(t); }, source);
     }
     auto it = handle_contexts_->find(var);
@@ -485,6 +506,8 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   const FunctionCtxPlan* current_plan_ = nullptr;
   std::unordered_map<const Var*, VarPtr> current_alias_to_ctx_;
   std::unordered_map<const Var*, std::vector<VarPtr>> current_tuple_to_ctx_;
+  std::optional<AsyncHandleDefinitions> definitions_;
+  std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
   std::optional<std::unordered_map<const Var*, VarPtr>> handle_contexts_;
   const Var* current_lhs_ = nullptr;
   std::optional<std::unordered_set<const Var*>> deferred_gets_;

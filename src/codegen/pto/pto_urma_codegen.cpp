@@ -165,26 +165,24 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   if (op->HasKwarg("batch_size")) {
     attrs += ", batch_size = " + std::to_string(op->GetKwarg<int>("batch_size")) + " : ui32";
   }
-  const auto event = NewTemp(), ok = NewTemp();
+  // Element zero borrows dst. The only native SSA value of the GET tuple is its event.
+  const auto event = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
+  const auto ok = NewTemp();
   const auto count = ", " + one + " : " + desc_type + ", ui32)";
   Emit(event + ", " + ok + " = pto.comm.tget_async_scatter sources(" + sources + count + " segments(" +
        segments + count + " session(" + session + " : !pto.async_session<urma>) {" + attrs +
        "} -> !pto.async_event<urma>, i1");
   Emit("func.call @pypto_urma_check_status(" + GetDeferredCompletionRawArgsSSA() + ", " + ok +
        ") : (!pto.ptr<i64>, i1) -> ()");
-  if (GetCurrentResultVar()) {
-    fs_.urma_events[GetCurrentResultVar().get()] = event;
-    fs_.urma_event_sessions[event] = session;
-  }
 }
 
 void PTOCodegen::EmitUrmaWaitEvent(const ir::CallPtr& op) {
+  CHECK_SPAN(op->args_.size() == 2, op->span_)
+      << "Native wait_event requires an event and its submitting session after lowering";
   const auto event = GetExprAsCode(op->args_[0]);
-  const auto session = fs_.urma_event_sessions.find(event);
-  CHECK_SPAN(session != fs_.urma_event_sessions.end(), op->span_)
-      << "wait_event requires a native Scatter GET";
+  const auto session = GetExprAsCode(op->args_[1]);
   const auto done = GetCurrentResultVar() ? GetCurrentResultTarget() : NewTemp();
-  Emit(done + " = pto.comm.wait_async_event(" + event + ", " + session->second +
+  Emit(done + " = pto.comm.wait_async_event(" + event + ", " + session +
        " : !pto.async_event<urma>, !pto.async_session<urma>) -> i1");
   SetCurrentExprValue(done);
 }
