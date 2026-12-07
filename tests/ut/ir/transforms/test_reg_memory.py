@@ -365,6 +365,93 @@ class Before:
     initialize(program)
 
 
+@pytest.mark.parametrize("initialized", [False, True])
+def test_dense_move_between_slots_uses_source_coverage(initialized):
+    producer = "pl.tile.full([1, 64], pl.FP32, 1.0)" if initialized else "pl.tile.create([1, 64], pl.FP32)"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        source: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[0], pl.Mem.Vec] = {producer}
+        moved: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[1], pl.Mem.Vec] = pl.tile.move(
+            source, target_memory=pl.Mem.Vec
+        )
+        flat = pl.reshape(moved, [64])
+        with pl.reg_scope():
+            result = pl.reg.load(flat, lanes=64)
+""")
+    if initialized:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        "with pl.reg_scope():\n"
+        "                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)\n"
+        "                _ = pl.reg.store(scratch_flat, offset, value)",
+        "pl.tile.mark_remote_written(scratch)",
+    ],
+    ids=["dynamic-reshape", "remote-write"],
+)
+def test_loop_backedge_keeps_view_write(write):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, offset: pl.Scalar[pl.INDEX]):
+        seed = pl.tile.full([1, 64], pl.FP32, 1.0)
+        scratch = pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)
+        scratch_flat = pl.reshape(scratch, [64])
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            flat = pl.reshape(carry, [64])
+            with pl.reg_scope():
+                loaded = pl.reg.load(flat, lanes=64)
+            {write}
+            result = pl.yield_(scratch)
+""")
+    initialize(program)
+
+
+@pytest.mark.parametrize("write_both", [False, True])
+def test_loop_backedge_meets_writes_to_branch_yields(write_both):
+    write_right = "_ = pl.reg.store(right, value=value)" if write_both else "pass"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, flag: pl.Scalar[pl.BOOL]):
+        seed = pl.tile.full([64], pl.FP32, 1.0)
+        left = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        right = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                if flag:
+                    _ = pl.reg.store(left, value=value)
+                    selected = pl.yield_(left)
+                else:
+                    {write_right}
+                    selected = pl.yield_(right)
+            result = pl.yield_(selected)
+""")
+    if write_both:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 def test_dynamic_store_does_not_hide_earlier_read():
     program = parse_program("""
 import pypto.language as pl
