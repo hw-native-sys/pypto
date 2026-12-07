@@ -330,8 +330,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           continue;
         }
         if (fs_.mx_scale_payloads.count(return_var.get())) {
-          // Both arms fill the payload-derived address. Define the result handle
-          // here, where a runtime slot address can depend on enclosing values.
+          // A runtime slot address can depend on values defined around this branch.
           BindVarToMlir(return_var, NewNamedTemp(return_var->name_hint_));
           EmitAllocTileForVar(return_var, tile_type);
           continue;

@@ -1121,10 +1121,10 @@ class PTOCodegen : public CodegenBase {
    * @param use_physical_valid_shape Use `shape_`, ignoring an explicit logical
    *        `tile_view_.valid_shape`, for the alloc operands.
    */
-  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
-  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
   AllocTileFields ComputeAllocTileFields(const std::shared_ptr<const ir::TileType>& tile_type,
                                          bool use_physical_valid_shape = false);
+  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
+  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 
   /**
    * @brief The tile_buf handle already bound to the buffer `tile_type` denotes.

@@ -645,7 +645,6 @@ class Program:
         assert "pto.tmatmul.mx" in mlir
         if control == "if":
             _assert_fixed_mx_scale_addresses(mlir)
-            # The if-result and both incoming writes share the second L0A slot's scale address.
             writes = re.findall(r"pto\.tmov .*?outs\((%\S+) : !pto.tile_buf<loc=scaling", mlir)
             assert len(writes) == 2
             for write in writes:

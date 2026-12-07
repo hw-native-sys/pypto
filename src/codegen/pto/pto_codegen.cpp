@@ -502,8 +502,7 @@ class CoLiveSlotCollector : public ir::IRVisitor {
   std::set<const ir::Var*> per_loop_seen_;
 };
 
-// Equal-sized slots in the same region are disjoint when their indices have
-// different residues. For a power-of-two period the proof also holds on wraparound.
+// Power-of-two periods preserve distinct residues across integer wraparound.
 bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b) {
   if (a->base_ != b->base_ || a->size_ != b->size_ || a->slot_count_ != b->slot_count_) return false;
   const auto lhs = As<ir::FloorMod>(a->slot_index_.value_or(nullptr));
@@ -1269,8 +1268,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
-  // MX consumers identify which physical payload address belongs to each
-  // scale. Resolve the pairing before emitting the TMOV or TEXTRACT destination.
+  // Resolve MX consumer pairs before emitting the scale writes.
   {
     class MxScaleBindingCollector : public ir::IRVisitor {
      public:
@@ -1332,7 +1330,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
           RecordIncoming(args[i], args[i]->initValue_);
           RecordIncoming(args[i], body->yield_values_[i]);
           if (i < returns.size()) RecordIncoming(returns[i], args[i]);
-          // Tile loop arguments and results use the initializer's physical buffer.
           if (auto init = ir::AsVarLike(args[i]->initValue_)) {
             loop_storage.emplace(args[i].get(), init);
             if (i < returns.size()) loop_storage.emplace(returns[i].get(), init);
@@ -1450,8 +1447,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         }
       }
     }
-    // Distinct, simultaneously live scales cannot share a payload address
-    // within one scale bank, regardless of the instruction that filled them.
     if (collector.all_bindings.size() > 1) {
       const auto liveness = ir::AnalyzeAllocationLifetimes(func).var_liveness;
       auto root = [&](const ir::Var* scale) {
@@ -1545,7 +1540,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
               auto a_off = As<ir::ConstInt>(a_ref->byte_offset_);
               auto b_off = As<ir::ConstInt>(b_ref->byte_offset_);
               if (a_off && b_off) {
-                // Fixed byte addresses already include the selected slot's displacement.
                 overlaps |= a_off->value_ <= b_off->value_
                                 ? static_cast<uint64_t>(b_off->value_ - a_off->value_) < a_ref->size_
                                 : static_cast<uint64_t>(a_off->value_ - b_off->value_) < b_ref->size_;
@@ -1562,8 +1556,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     }
     if (!collector.all_bindings.empty()) {
       CHECK_SPAN(emit_tile_addr_, func->span_) << "MX Cube scale addresses require PyPTO memory planning";
-      // Metadata aliases and invariant loop carries preserve the payload address.
-      // Stop at a physical subview, whose address differs from its parent.
+      // A physical subview has its own address and terminates the alias walk.
       std::map<const ir::Var*, ir::VarPtr> origins;
       auto payload_origin = [&](const ir::VarPtr& data) {
         if (auto it = origins.find(data.get()); it != origins.end()) {
@@ -1587,8 +1580,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         }
         return origins.emplace(data.get(), origin ? origin : data).first->second;
       };
-      // A scale can reach its consumer through an in-place update, a branch
-      // result, or a loop carry. Address the allocations that actually get filled.
       for (const auto& [scale, data] : collector.all_bindings) {
         const auto payload = payload_origin(data);
         std::vector<ir::VarPtr> pending{scale};
@@ -3632,8 +3623,7 @@ std::string PTOCodegen::EmitMxScaleAddress(const ir::VarPtr& data, const ir::Spa
     }
     address = EmitTileByteAddress(ref->byte_offset_);
   } else {
-    // A boxed L0 slice's logical MemRef offset is not its fractal byte
-    // address. Read the physical pointer from the materialized descriptor.
+    // A boxed L0 slice's descriptor holds its physical fractal address.
     CHECK_SPAN(HasDominatingTileDescriptor(name), span)
         << "Define the MX payload view before filling its corresponding scale tile";
     const auto side = tile->GetMemorySpace() == ir::MemorySpace::Left ? "left" : "right";

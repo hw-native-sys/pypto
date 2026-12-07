@@ -68,8 +68,6 @@ bool IsResolvedMxScaleDataPair(const VarPtr& scale, const VarPtr& data) {
   return is_left || is_right;
 }
 
-// Mixed-pipe options survive outlining and can otherwise switch both halves
-// back to level2 after the MX program selected PyPTO's address planner.
 class MxPipePlannerRewriter : public IRMutator {
  protected:
   ExprPtr VisitExpr_(const CallPtr& call) override {
@@ -381,7 +379,7 @@ Pass InsertMxScaleAddr() {
         }
       }
     }
-    // All members of a grouped PTO module must agree on its memory planner.
+    // Grouped kernels share one PTOAS planner setting.
     while (!pending.empty()) {
       auto name = pending.back();
       pending.pop_back();

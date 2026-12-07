@@ -1621,8 +1621,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.gather_compare", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeGatherCompareCodegenPTO(op, codegen);
   });
-  // Both IR bindings describe the payload/scale pairing consumed by alloc_tile.
-  // The in-place result of tile.tget_scale_addr already aliases its scale operand.
+  // The paired scale address is emitted on alloc_tile.
   for (const auto* name : {"tile.bind_scale_addr", "tile.tget_scale_addr"}) {
     reg(name, [](const ir::CallPtr&, codegen::CodegenBase&) -> std::string { return {}; });
   }

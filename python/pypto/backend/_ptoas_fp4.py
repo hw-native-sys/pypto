@@ -42,7 +42,7 @@ _verified_binaries: set[tuple[str, int, int]] = set()
 
 # Cube tile operands describe logical [32,128] @ [128,64], while PyPTO
 # keeps carrier dimensions internally. Older assemblers doubled those logical
-# dimensions in EmitC. Probe both formats and the scale geometry of all three MX matmul instructions.
+# dimensions in EmitC. Probe both formats and all MX instructions.
 _PROBE = (
     "!A = !pto.tile_buf<loc=left, dtype=!pto.f4E2M1x2, rows=32, cols=128, "
     "v_row=32, v_col=128, blayout=col_major, slayout=row_major, fractal=512, pad=0>\n"
@@ -89,8 +89,7 @@ def uses_mx_cube(program: ir.Program, *, packed_fp4_only: bool = False) -> bool:
     finder = Finder()
     for func in program.functions.values():
         finder.visit_stmt(func.body)
-        # Expand each call outside its Python visitor callback so the native
-        # dispatcher invokes the override again for nested calls, e.g. store(matmul_mx(...)).
+        # Defer recursion so nested calls re-enter the Python visitor override.
         while pending and not finder.found:
             ir.IRVisitor.visit_call(finder, pending.pop())
         if finder.found:

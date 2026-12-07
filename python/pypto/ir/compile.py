@@ -305,8 +305,6 @@ def _run_pass_pipeline(  # noqa: PLR0913
         sync = sync_strategy if sync_strategy is not None else _passes.AutoSyncStrategy.EVENT
     validate_sync_strategy(sync, effective_backend_type)
     if mplan == _passes.MemoryPlanner.PTOAS and uses_mx_cube(program):
-        # The A5 Cube derives scale addresses from physical payload byte addresses.
-        # Select the level3 recipe before MemoryReuse and AllocateMemoryAddr.
         mplan = _passes.MemoryPlanner.PYPTO
         logger.info("Using the PyPTO memory planner for MX Cube scale addresses")
     ctx = _passes.PassContext(

@@ -262,8 +262,8 @@ class TestQuantMxCodegen:
         ("case", "slot_num", "planner"),
         [
             pytest.param("direct", 4, passes.MemoryPlanner.PYPTO, id="direct-4"),
-            # The MX matmul nested in store must select PyPTO address planning
-            # across the AIV/AIC group even when the caller requests PTOAS.
+            # Quantizing the RHS and passing its scale to the cube uses both
+            # orientations of a boxed Vec scale.
             pytest.param("direct", 4, passes.MemoryPlanner.PTOAS, id="direct-4-ptoas"),
             pytest.param("none", 4, passes.MemoryPlanner.PYPTO, id="none-4"),
             pytest.param("split", 4, passes.MemoryPlanner.PYPTO, id="split-4"),
