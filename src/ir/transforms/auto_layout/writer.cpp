@@ -2132,11 +2132,16 @@ class LayoutAssignmentWriter : public IRMutator {
 
   std::pair<VarPtr, std::vector<StmtPtr>> MaterializeFlatVecTranspose(
       const VarPtr& source, const LayoutSpec& src_layout, const LayoutSpec& dst_layout, const Span& span,
-      const std::vector<std::pair<std::string, std::any>>& attrs = {}) {
+      const std::vector<std::pair<std::string, std::any>>& attrs = {},
+      const TileTypePtr& destination = nullptr) {
     const std::string base = detail::CleanName(source->name_hint_);
     std::vector<StmtPtr> stmts;
-    auto bind = [&](const CallPtr& call, const std::string& suffix) {
-      auto value = WithCallType(call, WithVecMemorySpace(call->GetType()));
+    auto bind = [&](const CallPtr& call, const std::string& suffix, bool binds_destination = false) {
+      auto type = WithVecMemorySpace(call->GetType());
+      if (binds_destination && destination && destination->memref_ && (*destination->memref_)->is_pinned_) {
+        type = CloneTypeWithMemRef(type, destination->memref_);
+      }
+      auto value = WithCallType(call, type);
       auto var = std::make_shared<Var>(base + suffix, value->GetType(), span);
       stmts.push_back(std::make_shared<AssignStmt>(var, std::move(value), span));
       return var;
@@ -2159,7 +2164,7 @@ class LayoutAssignmentWriter : public IRMutator {
         bind(CreateOpCallWithAttrs(kOpTileTranspose,
                                    {row_source, MakeIndexConst(0, span), MakeIndexConst(1, span), scratch},
                                    {}, attrs, span),
-             "_transposed");
+             "_transposed", /*binds_destination=*/true);
     if (dst_layout == LayoutSpec::ColMajorFlat()) {
       auto view = CreateOpCallWithAttrs(kOpTileTransposeView, {transposed}, {}, {}, span);
       transposed = bind(view, "_column_view");
@@ -2722,8 +2727,8 @@ class LayoutAssignmentWriter : public IRMutator {
         }
         if (IsFlatVecTransposePair(source_layout, *chosen_desc) &&
             LayoutCostModel{}.SupportsVecTileConversion(geometry, source_layout, *chosen_desc)) {
-          auto [converted, stmts] =
-              MaterializeFlatVecTranspose(source, source_layout, *chosen_desc, op->span_, rhs->attrs_);
+          auto [converted, stmts] = MaterializeFlatVecTranspose(source, source_layout, *chosen_desc,
+                                                                op->span_, rhs->attrs_, lhs_tt);
           prefix.insert(prefix.end(), std::make_move_iterator(stmts.begin()),
                         std::make_move_iterator(stmts.end()));
           auto assignment = FinishVecAssign(op->var_, std::move(converted), chosen_desc, op->span_, op);
@@ -2738,7 +2743,8 @@ class LayoutAssignmentWriter : public IRMutator {
     new_kwargs = ReplaceOrInsertKwarg(std::move(new_kwargs), "slayout", chosen_desc->slayout);
     CallPtr new_call = CreateOpCallWithAttrs(rhs->op_->name_, new_args, new_kwargs, rhs->attrs_, rhs->span_);
     if (dst_is_vec) {
-      new_call = WithCallType(new_call, WithVecMemorySpace(new_call->GetType()));
+      new_call = WithCallType(new_call, WithCarriedMemRef(WithVecMemorySpace(new_call->GetType()), lhs_tt,
+                                                          /*preserve_declared_binding=*/true));
     }
     auto assignment = FinishVecAssign(op->var_, std::move(new_call),
                                       dst_is_vec ? chosen_desc : std::optional<LayoutSpec>{}, op->span_, op);

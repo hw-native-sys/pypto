@@ -12,7 +12,6 @@
 #include "pypto/ir/transforms/auto_layout/extractor.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +50,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
@@ -59,7 +59,6 @@
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 
@@ -380,7 +379,7 @@ std::pair<std::vector<int64_t>, bool> TensorShapeWithDynamicFallback(const std::
 
 std::optional<int64_t> EvalScalarExpr(const ExprPtr& expr,
                                       const std::unordered_map<const Var*, ExprPtr>& scalar_defs,
-                                      std::optional<int64_t> default_dyn = 128, int depth = 0) {
+                                      int depth = 0) {
   if (!expr || depth > 64) {
     return std::nullopt;
   }
@@ -390,53 +389,41 @@ std::optional<int64_t> EvalScalarExpr(const ExprPtr& expr,
   if (auto v = AsVarLike(expr)) {
     auto it = scalar_defs.find(v.get());
     if (it != scalar_defs.end()) {
-      return EvalScalarExpr(it->second, scalar_defs, default_dyn, depth + 1);
-    }
-    if (default_dyn.has_value()) {
-      std::string upper;
-      upper.reserve(v->name_hint_.size());
-      for (unsigned char c : v->name_hint_) {
-        upper.push_back(static_cast<char>(std::toupper(c)));
-      }
-      if (upper.find("DYN") != std::string::npos || upper.find("TOKEN") != std::string::npos ||
-          upper.find("ROW") != std::string::npos || upper.find("BATCH") != std::string::npos ||
-          upper.find("SEQ") != std::string::npos) {
-        return default_dyn;
-      }
+      return EvalScalarExpr(it->second, scalar_defs, depth + 1);
     }
     return std::nullopt;
   }
   if (auto add = As<Add>(expr)) {
-    auto lhs = EvalScalarExpr(add->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(add->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(add->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(add->right_, scalar_defs, depth + 1);
     return (lhs && rhs) ? std::optional<int64_t>(*lhs + *rhs) : std::nullopt;
   }
   if (auto sub = As<Sub>(expr)) {
-    auto lhs = EvalScalarExpr(sub->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(sub->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(sub->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(sub->right_, scalar_defs, depth + 1);
     if (!lhs || !rhs) return std::nullopt;
-    return default_dyn.has_value() ? std::max<int64_t>(0, *lhs - *rhs) : (*lhs - *rhs);
+    return *lhs - *rhs;
   }
   if (auto mul = As<Mul>(expr)) {
-    auto lhs = EvalScalarExpr(mul->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(mul->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(mul->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(mul->right_, scalar_defs, depth + 1);
     return (lhs && rhs) ? std::optional<int64_t>(*lhs * *rhs) : std::nullopt;
   }
   if (auto fdiv = As<FloorDiv>(expr)) {
-    auto lhs = EvalScalarExpr(fdiv->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(fdiv->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(fdiv->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(fdiv->right_, scalar_defs, depth + 1);
     if (!lhs || !rhs || *rhs <= 0) return std::nullopt;
     const int64_t quotient = *lhs / *rhs;
     return *lhs % *rhs < 0 ? quotient - 1 : quotient;
   }
   if (auto min_e = As<Min>(expr)) {
-    auto lhs = EvalScalarExpr(min_e->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(min_e->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(min_e->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(min_e->right_, scalar_defs, depth + 1);
     return (lhs && rhs) ? std::optional<int64_t>(std::min(*lhs, *rhs)) : std::nullopt;
   }
   if (auto max_e = As<Max>(expr)) {
-    auto lhs = EvalScalarExpr(max_e->left_, scalar_defs, default_dyn, depth + 1);
-    auto rhs = EvalScalarExpr(max_e->right_, scalar_defs, default_dyn, depth + 1);
+    auto lhs = EvalScalarExpr(max_e->left_, scalar_defs, depth + 1);
+    auto rhs = EvalScalarExpr(max_e->right_, scalar_defs, depth + 1);
     return (lhs && rhs) ? std::optional<int64_t>(std::max(*lhs, *rhs)) : std::nullopt;
   }
   return std::nullopt;
@@ -453,30 +440,11 @@ int64_t RangeTripCount(int64_t start, int64_t stop, int64_t step) {
       std::min<uint64_t>(1 + (span - 1) / stride, std::numeric_limits<int64_t>::max()));
 }
 
-int64_t ForTripCount(const ForStmtPtr& op, const std::unordered_map<const Var*, ExprPtr>& scalar_defs) {
-  auto step_val = EvalScalarExpr(op->step_, scalar_defs);
-  if (!step_val || *step_val <= 0) {
-    return 1;
-  }
-  auto stop_val = EvalScalarExpr(op->stop_, scalar_defs);
-  if (!stop_val || *stop_val <= 0) {
-    return 1;
-  }
-  auto start_val = EvalScalarExpr(op->start_, scalar_defs);
-  if (start_val.has_value()) {
-    return std::max<int64_t>(1, RangeTripCount(*start_val, *stop_val, *step_val));
-  }
-  if (As<Var>(op->start_)) {
-    return std::max<int64_t>(1, RangeTripCount(0, *stop_val, *step_val));
-  }
-  return 1;
-}
-
-std::optional<int64_t> StaticInCoreForTripCount(const ForStmtPtr& op,
-                                                const std::unordered_map<const Var*, ExprPtr>& scalar_defs) {
-  const auto start = EvalScalarExpr(op->start_, scalar_defs, std::nullopt);
-  const auto stop = EvalScalarExpr(op->stop_, scalar_defs, std::nullopt);
-  const auto step = EvalScalarExpr(op->step_, scalar_defs, std::nullopt);
+std::optional<int64_t> StaticForTripCount(const ForStmtPtr& op,
+                                          const std::unordered_map<const Var*, ExprPtr>& scalar_defs) {
+  const auto start = EvalScalarExpr(op->start_, scalar_defs);
+  const auto stop = EvalScalarExpr(op->stop_, scalar_defs);
+  const auto step = EvalScalarExpr(op->step_, scalar_defs);
   if (!start || !stop || !step || *step == 0) return std::nullopt;
   return RangeTripCount(*start, *stop, *step);
 }
@@ -1289,6 +1257,14 @@ class GmBindings {
       } else if (As<TupleType>(var->GetType())) {
         tuples_[var.get()] = assign->value_;
       }
+    } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
+      for (size_t i = 0; i < launch->results_.size(); ++i) {
+        const auto& result = launch->results_[i];
+        if (!AsTensorTypeLike(result->GetType())) continue;
+        if (auto name = Resolve(launch->args_.at(launch->result_param_indices_.at(i)))) {
+          names_[result.get()] = *name;
+        }
+      }
     } else if (auto loop = As<ForStmt>(stmt)) {
       WalkLoop(loop);
       return;
@@ -1490,6 +1466,21 @@ FuncGmIneligible CollectFuncGmIneligible(const FunctionPtr& func, const LayoutCo
       check_expr(check_expr, as->value_);
     } else if (auto es = As<EvalStmt>(stmt)) {
       check_expr(check_expr, es->expr_);
+    } else if (auto launch = As<SimtLaunchStmt>(stmt)) {
+      // SIMT storage specialization accepts ND/DN descriptors, never blocked NZ.
+      for (const int slot : launch->result_param_indices_) {
+        const auto root = gm_names.find(AsVarLike(launch->args_.at(slot)).get());
+        if (root != gm_names.end()) out.written.insert(root->second);
+      }
+      for (const auto& arg : launch->args_) {
+        const auto root = gm_names.find(AsVarLike(arg).get());
+        if (root == gm_names.end()) continue;
+        out.nz.insert(root->second);
+        if (track_named_inputs) {
+          out.nz_restrictions.try_emplace(root->second,
+                                          "SIMT storage operand of '" + launch->callee_->name_ + "'");
+        }
+      }
     } else if (auto rs = As<ReturnStmt>(stmt)) {
       for (const auto& val : rs->value_) {
         check_expr(check_expr, val);
@@ -1582,7 +1573,7 @@ class OrchAnalyzer {
         return it->second;
       }
     }
-    auto c_val = EvalScalarExpr(arg, scalar_defs_, std::nullopt);
+    auto c_val = EvalScalarExpr(arg, scalar_defs_);
     if (c_val.has_value() && *c_val >= 0) {
       if (*c_val == 0) return int64_t{0};
       if ((*c_val % 8) == 0) return c_val;
@@ -1612,7 +1603,7 @@ class OrchAnalyzer {
     const bool is_matrix = input != host_input_shapes_.end() && input->second.size() == 2;
     const auto device_expr = As<Call>(expr) ? As<Call>(expr)->GetAttr<ExprPtr>(kAttrDevice, nullptr)
                                             : As<Submit>(expr)->GetAttr<ExprPtr>(kAttrDevice, nullptr);
-    const auto device = EvalScalarExpr(device_expr, scalar_defs_, std::nullopt);
+    const auto device = EvalScalarExpr(device_expr, scalar_defs_);
     if (is_matrix) {
       if (projection != input->second) {
         Pin(root, "device dispatch must forward the complete HOST matrix");
@@ -1655,7 +1646,7 @@ class OrchAnalyzer {
         !host_world_size_ && index && world_size_indices_.count(index.get())) {
       analysis_.unknown_rank_counts.insert(root);
     }
-    const auto fixed_shard = EvalScalarExpr(shard_expr, scalar_defs_, std::nullopt);
+    const auto fixed_shard = EvalScalarExpr(shard_expr, scalar_defs_);
     if (fixed_shard && device) {
       fixed_dispatches_[root].emplace(*device, *fixed_shard);
     } else {
@@ -1917,8 +1908,8 @@ class OrchAnalyzer {
   void WalkStmt(const StmtPtr& stmt) {
     if (!stmt) return;
     if (auto fs = As<ForStmt>(stmt)) {
-      auto start_val = EvalScalarExpr(fs->start_, scalar_defs_, std::nullopt);
-      auto step_val = EvalScalarExpr(fs->step_, scalar_defs_, std::nullopt);
+      auto start_val = EvalScalarExpr(fs->start_, scalar_defs_);
+      auto step_val = EvalScalarExpr(fs->step_, scalar_defs_);
       if (start_val && *start_val >= 0 && step_val && *step_val > 0 && (*step_val % 8) == 0 &&
           (*start_val % *step_val) == 0) {
         var_steps_[fs->loop_var_.get()] = *step_val;
@@ -1928,7 +1919,7 @@ class OrchAnalyzer {
           in_host_func_ && track_named_inputs_ && IsConstValue(fs->start_, 0) && IsConstValue(fs->step_, 1) &&
           IsOp(As<Call>(ResolveScalarDefinition(fs->stop_)), "pld.system.world_size");
       const int64_t trip_count =
-          world_size_loop ? host_world_size_.value_or(1) : ForTripCount(fs, scalar_defs_);
+          world_size_loop ? host_world_size_.value_or(1) : StaticForTripCount(fs, scalar_defs_).value_or(1);
       if (world_size_loop) world_size_indices_.insert(fs->loop_var_.get());
       mult_ = InvocationCount(prev_mult, trip_count);
       WalkStmt(fs->body_->stmts_);
@@ -2179,6 +2170,27 @@ class PostInferInstanceExtractor {
             it != reserved.reserved_end_by_space.end()) {
           reserved_bytes = it->second;
         }
+      }
+      // Pinned bases cannot be reused by the allocator, even across disjoint
+      // live ranges. Reserve their entire footprint once, excluding their SSA
+      // descriptors from the ordinary, lifetime-based allocation charges.
+      bool has_declared = false;
+      for (const auto& [var, name] : var_to_name_) {
+        if (GetDeclaredAlloc(var->GetType()) && instance_.values.at(name).memory_space == MemorySpace::Vec) {
+          vec_memory_.backings.try_emplace(name);
+          has_declared = true;
+        }
+      }
+      for (const auto& [var, index] : unmodeled_vec_vars_) {
+        if (GetDeclaredAlloc(var->GetType())) {
+          unmodeled_vec_tiles_[index].bytes = 0;
+          has_declared = true;
+        }
+      }
+      if (has_declared) {
+        const uint64_t pinned = DeclaredVecAllocationBytes(func, backend_->GetHandler());
+        reserved_bytes =
+            std::min(reserved_bytes, vec_memory_.capacity) + std::min(pinned, vec_memory_.capacity);
       }
       RecordVecMemoryRegion(instance_, std::move(vec_memory_), vec_definitions_, vec_other_uses_,
                             vec_position_ + 1, reserved_bytes, unmodeled_vec_tiles_, implicit_vec_scratch_,
@@ -2950,7 +2962,10 @@ class PostInferInstanceExtractor {
     const MemorySpace space = tile_type->GetMemorySpace().value_or(MemorySpace::Vec);
     const LayoutSpec cur_layout = EffectiveTileLayout(tile_type);
     std::vector<LayoutSpec> admissible;
-    if (is_strided_subview && model_.TargetArch() == "a2a3") {
+    if (space == MemorySpace::Vec && GetDeclaredAlloc(tile_type)) {
+      // Other handles of this declared slot observe its physical representation.
+      admissible = {cur_layout};
+    } else if (is_strided_subview && model_.TargetArch() == "a2a3") {
       // A view retains its source layout. Keep consumer configurations from
       // requesting a layout that would require a compact copy of the view.
       admissible = {cur_layout};
@@ -3821,9 +3836,8 @@ class PostInferInstanceExtractor {
         }
       }
     } else if (auto fs = As<ForStmt>(stmt)) {
-      const auto trips = StaticInCoreForTripCount(fs, scalar_defs_);
-      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips ? *trips : ForTripCount(fs, scalar_defs_),
-               !trips || *trips > 1);
+      const auto trips = StaticForTripCount(fs, scalar_defs_);
+      WalkLoop(fs->iter_args_, fs->body_, fs->return_vars_, trips.value_or(1), !trips || *trips > 1);
       return;
     } else if (auto ws = As<WhileStmt>(stmt)) {
       const auto condition = As<ConstBool>(ws->condition_);

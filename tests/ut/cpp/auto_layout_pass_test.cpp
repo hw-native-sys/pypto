@@ -28,12 +28,14 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/auto_layout/extractor.h"
 #include "pypto/ir/transforms/auto_layout/solver.h"
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
@@ -1042,7 +1044,7 @@ void TestMutableVecPartialAssignment(bool project_tuple) {
   }
 }
 
-void TestVecConversionPressure() {
+void TestVecConversionPressure(bool two_slots) {
   const auto span = ir::Span::unknown();
   const auto tensor =
       std::make_shared<ir::TensorType>(std::vector<int64_t>{32, 384}, DataType::FP32, std::nullopt);
@@ -1057,7 +1059,14 @@ void TestVecConversionPressure() {
   };
   auto load_a = load();
   auto load_b = load();
-  auto a = std::make_shared<ir::Var>("a", load_a->GetType(), span);
+  auto first_type = load_a->GetType();
+  if (two_slots) {
+    auto base = std::make_shared<ir::Var>("pingpong", ir::GetPtrType(), span);
+    auto slot = std::make_shared<ir::ConstInt>(1, DataType::INDEX, span);
+    auto binding = std::make_shared<ir::MemRef>("pingpong", base, zero, 0, span, true, 2, slot);
+    first_type = ir::CloneTypeWithMemRef(first_type, binding);
+  }
+  auto a = std::make_shared<ir::Var>("a", first_type, span);
   auto b = std::make_shared<ir::Var>("b", load_b->GetType(), span);
   auto add = registry.Create("tile.add", {a, b}, {}, span);
   auto sum = std::make_shared<ir::Var>("sum", add->GetType(), span);
@@ -1078,7 +1087,7 @@ void TestVecConversionPressure() {
   const auto cm = al::LayoutSpec::ColMajorFlat();
   // Each 48 KiB conversion needs both a destination and scratch. It fits
   // with one live original tile, but exceeds Vec capacity with two.
-  assert(instance.cost_model.SupportsVecTileConversion(first, rm, cm));
+  assert(instance.cost_model.SupportsVecTileConversion(first, rm, cm) == !two_slots);
   assert(!instance.cost_model.SupportsVecTileConversion(second, rm, cm));
 }
 
@@ -1540,7 +1549,8 @@ int main() {
   TestVecCopyLifetime(384, 768, false, false, 0, VecPressureScope::WhileLoop);
   TestVecCopyLifetime(384, 576, true, false, 0, VecPressureScope::Reserved);
   TestVecCopyLifetime(384, 768, true, false, 0, VecPressureScope::UnmodeledGenerator);
-  TestVecConversionPressure();
+  TestVecConversionPressure(false);
+  TestVecConversionPressure(true);
   TestMutableVecPartialAssignment(false);
   TestMutableVecPartialAssignment(true);
   TestSubviewStore(true);

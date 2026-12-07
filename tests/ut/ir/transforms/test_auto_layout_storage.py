@@ -48,6 +48,7 @@ def _compile(
     strategy: ir.OptimizationStrategy = ir.OptimizationStrategy.AutoLayout,
     *,
     input_layout_policy: ir.InputLayoutPolicy | None = None,
+    target: backend.BackendType = backend.BackendType.Ascend910,
 ) -> str:
     program = pl.parse("@pl.program\nclass Kernel:\n" + indent(functions, "    "), filename=__file__)
     assert isinstance(program, ir.Program)
@@ -55,12 +56,88 @@ def _compile(
         program,
         strategy=strategy,
         input_layout_policy=input_layout_policy,
-        backend_type=backend.BackendType.Ascend910,
+        backend_type=target,
         skip_ptoas=True,
         dump_passes=ir.PassDumpLevel.EXPLICIT,
         output_dir=str(output),
     )
     return next((output / "passes_dump").glob("*_after_AutoLayout.py")).read_text()
+
+
+@pytest.mark.parametrize(
+    ("bound", "name", "expected"),
+    [
+        ("128", "n", "NZ"),
+        ("128, 0, -1", "n", "NZ"),
+        ("n", "n", "ND"),
+        ("rows", "rows", "ND"),
+    ],
+)
+def test_weight_layout_loop_trip_count(tmp_path, ascend_backend, bound, name, expected):
+    entry = _ENTRY.replace("dst: pl.Out", f"{name}: pl.Scalar[pl.INT32], dst: pl.Out")
+    _compile(
+        tmp_path,
+        _matmul()
+        + entry
+        + f"""    for i in pl.range({bound}):
+        dst = self.mm(x, w, dst)
+    return dst
+""",
+        input_layout_policy=ir.InputLayoutPolicy(nz_inputs=("w",), reusable_tensors=("w",)),
+    )
+    params = json.loads((tmp_path / "compiled_meta.json").read_text())["lowered_params"]
+    assert next(param["layout"] for param in params if param["name"] == "w") == expected
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_simt_reader_pins_shared_weight(tmp_path, ascend_backend):
+    reader = """
+@pl.function(type=pl.FunctionType.AIV)
+def read_weight(self, w: pl.Tensor[[64,64], pl.FP32],
+                dst: pl.InOut[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+    with pl.simt_scope(dims=(32,1,1)):
+        tid = pl.simt.thread_idx(pl.simt.Axis.X)
+        value = pl.simt.load(w, (0, tid))
+        pl.simt.store(dst, (0, tid), value)
+    return dst
+"""
+    _compile(
+        tmp_path,
+        _matmul()
+        + reader
+        + _ENTRY
+        + """    dst = self.mm(x, w, dst)
+    return self.read_weight(w, dst)
+""",
+        input_layout_policy=ir.InputLayoutPolicy(
+            nz_inputs=("w",), reusable_tensors=("w",), expected_uses=100
+        ),
+        target=ascend_backend,
+    )
+    params = json.loads((tmp_path / "compiled_meta.json").read_text())["lowered_params"]
+    assert next(param["layout"] for param in params if param["name"] == "w") == "ND"
+
+
+def test_vec_transpose_preserves_declared_slot(tmp_path, ascend_backend):
+    kernel = """
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(self, x: pl.Tensor[[32,64], pl.FP32], out: pl.Out[pl.Tensor[[32,64], pl.FP32]]
+           ) -> pl.Tensor[[32,64], pl.FP32]:
+    tile = pl.load(x, [0,0], [32,64], target_memory=pl.Mem.Vec)
+    moved: pl.Tile[[32,64], pl.FP32, pl.MemRef("pingpong", slots=2)[1], pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.none_box)] = pl.tile.move(
+                       tile, pl.Mem.Vec, blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.none_box)
+    return pl.store(moved, [0,0], out)
+
+@pl.function(type=pl.FunctionType.Orchestration)
+def main(self, x: pl.Tensor[[32,64], pl.FP32], out: pl.Out[pl.Tensor[[32,64], pl.FP32]]
+         ) -> pl.Tensor[[32,64], pl.FP32]:
+    return self.kernel(x, out)
+"""
+    _compile(tmp_path, kernel)
+    dump = next((tmp_path / "passes_dump").glob("*_after_InitMemRef.py")).read_text()
+    assert any("16384" in line and "pinned=True" in line for line in dump.splitlines())
+    assert "pl.MemRef(pingpong, pl.const(8192, pl.INT64), 8192, slots=2)[1]" in dump
 
 
 @pytest.mark.parametrize("local", ["x", "fresh"])

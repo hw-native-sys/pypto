@@ -62,6 +62,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
+#include "pypto/ir/transforms/utils/declared_allocation.h"
 #include "pypto/ir/transforms/utils/implicit_vec_scratch.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
@@ -499,25 +500,6 @@ struct DeclaredAlloc {
 /// Base Ptr of a declared allocation -> its slot geometry.
 using DeclaredAllocMap = std::map<const Var*, DeclaredAlloc>;
 
-/// The declared-allocation MemRef `type` carries, or null when it carries none.
-///
-/// `MemRef::is_pinned_` is what tells an author's declaration apart from a
-/// compiler allocation: re-parsing a post-allocation dump also puts MemRefs on
-/// TileTypes, and those are the compiler's. Keying on an explicit field rather
-/// than on "we are standing before InitMemRef" keeps the classification a
-/// property of the data, so a dump can be reparsed and re-run without its
-/// allocations turning into declared ones.
-///
-/// Returning the MemRef (not just its base) spares every caller a second,
-/// unchecked unwrap of the same optional.
-MemRefPtr GetDeclaredAlloc(const TypePtr& type) {
-  auto tile_type = As<TileType>(type);
-  if (!tile_type || !tile_type->memref_.has_value()) return nullptr;
-  const auto& memref = *tile_type->memref_;
-  if (!memref->base_ || !memref->is_pinned_) return nullptr;
-  return memref;
-}
-
 /// A cast must use the same lane count for its source and output, even when
 /// their element widths imply different minimum numbers of lanes per block.
 class VectorCastAlignment : public IRVisitor {
@@ -601,6 +583,19 @@ class DeclaredAllocCollector : public IRVisitor {
  public:
   DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors)
       : backend_(target), align_vectors_(align_vectors) {}
+
+  uint64_t VecBytes() const {
+    uint64_t bytes = 0;
+    for (const auto& [base, space] : spaces_) {
+      if (space == MemorySpace::Vec) {
+        const uint64_t size = buffers.at(base).TotalSize();
+        CHECK(size <= std::numeric_limits<uint64_t>::max() - bytes)
+            << "Declared Vec allocation size overflow";
+        bytes += size;
+      }
+    }
+    return bytes;
+  }
 
   DeclaredAllocMap buffers;
 
@@ -1505,6 +1500,14 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
 }
 
 }  // namespace
+
+uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::BackendHandler* handler) {
+  VectorCastAlignment align_vectors(func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
+  if (align_vectors.enabled) align_vectors.VisitStmt(func->body_);
+  DeclaredAllocCollector collector(handler, align_vectors);
+  collector.VisitStmt(func->body_);
+  return collector.VecBytes();
+}
 
 // Factory function
 namespace pass {
