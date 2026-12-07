@@ -830,27 +830,24 @@ class InsertCommMarkers : public IRMutator {
 
 // Order writes to local GM before a Gather PUT reads its payload.
 //
-// A PUT needs a release only for writes that may land in *its own source*,
-// reached through any aliasing view. Buffers are identified by their alias
-// root -- the Var a value ultimately borrows storage from, walked through
-// writeback and zero-copy view operands. A write whose target root cannot be
-// named (opaque or unregistered callee, Submit) is held separately and
-// conservatively arms every source, preserving the safety margin where the
-// pass genuinely cannot tell the buffers apart.
+// A PUT needs a release for any write that may land in its source. Scoping
+// that to the source buffer alone would need the two buffers to be provably
+// disjoint, and PyPTO has no runtime `noalias` contract: two external tensor
+// parameters may name one allocation, so a write to either may be the write
+// this PUT has to publish. The pass therefore keeps one release state per
+// straight-line block rather than per buffer -- releasing only the written
+// name would leave the peer reading a stale or half-written payload.
 //
-// Arming every PUT on any pending GM write instead would both
-// over-synchronize and break idempotence: re-running the pass on its own
-// output would keep appending releases, which `_assert_pipeline_ir` forbids.
+// Reusing the release until the next write still covers what the scoped form
+// was for: a read-only source takes no release, the first PUT after a write
+// takes one, and a repeated PUT with no intervening write reuses it.
 //
 // A GM fence drains every preceding MTE3 store, so it discharges those for
 // all roots at once; opaque or Scalar writes stay pending until whole-cache
 // maintenance and a fence.
 class InsertGatherPayloadFences : public IRMutator {
  public:
-  StmtPtr Run(const StmtPtr& body) {
-    alias_root_.clear();
-    return RewriteBlock(body, PendingWrite::kNone);
-  }
+  StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
 
  protected:
   StmtPtr VisitStmt_(const SeqStmtsPtr& op) override { return RewriteBlock(op, PendingWrite::kUnknown); }
@@ -860,21 +857,16 @@ class InsertGatherPayloadFences : public IRMutator {
  private:
   enum class PendingWrite { kNone, kMte3, kUnknown };
 
-  // Pending writes are held per root buffer, so a PUT discharges only its own
-  // source and a write to an unrelated buffer no longer orders the transfer.
-  // The two kinds live in separate sets: discharging drops a whole set, which
-  // keeps the pass linear in the number of armings rather than rescanning
-  // every still-armed root at each release point.
+  // Incoming tensors may alias even when their SSA variables or MemRefs
+  // differ: PyPTO has no runtime `noalias` contract, so two external tensor
+  // parameters may name one allocation (see
+  // docs/en/dev/passes/22-infer_tile_memory_space.md). Within a straight-line
+  // block all potentially aliasing GM stores therefore share one release
+  // state, keyed by nothing finer than "a write is pending".
   struct ReleaseState {
-    explicit ReleaseState(PendingWrite incoming) : unresolved(incoming) {}
-    std::unordered_set<const Var*> mte3_roots;
-    std::unordered_set<const Var*> unknown_roots;
-    // Writes whose target buffer could not be named; these arm every source.
-    PendingWrite unresolved = PendingWrite::kNone;
+    PendingWrite pending;
     bool previous_whole_cache_clean = false;
   };
-
-  std::unordered_map<const Var*, const Var*> alias_root_;
 
   // Only the plain Vec-to-GM tile store follows the MTE3 path for which we
   // can omit Scalar data-cache maintenance. Treat other writes conservatively.
@@ -933,134 +925,25 @@ class InsertGatherPayloadFences : public IRMutator {
     return false;
   }
 
-  // Strongest of two pending states (kUnknown > kMte3 > kNone).
-  static PendingWrite Max(PendingWrite a, PendingWrite b) { return a > b ? a : b; }
-
-  // Root buffer whose storage @p value ultimately borrows, or null when the
-  // provenance is fresh or unanalysable. SSA binds each var once, so a root
-  // resolved here stays valid for the whole function.
-  const Var* RootOf(const ExprPtr& value) const {
-    auto source = op_predicates::GetBufferAliasSource(value);
-    if (!source) return nullptr;
-    if (auto var = AsVarLike(source)) {
-      auto it = alias_root_.find(var.get());
-      return it != alias_root_.end() ? it->second : var.get();
-    }
-    return RootOf(source);
-  }
-
-  // Record the alias root of an assignment's result so a later view or
-  // writeback over it resolves to the same buffer as its source.
-  void BindRoot(const StmtPtr& stmt) {
-    auto assign = As<AssignStmt>(stmt);
-    if (!assign || !assign->var_) return;
-    if (const auto* root = RootOf(assign->value_)) alias_root_[assign->var_.get()] = root;
-  }
-
-  // The local GM a statement may write. `unresolved` means it may write
-  // through a target this pass cannot name, which arms every PUT source.
-  struct GmWrite {
-    bool unresolved = false;
-    std::vector<const Var*> roots;
-  };
-
-  GmWrite ClassifyGmWrite(const CallPtr& call) const {
-    GmWrite result;
-    if (!call || !MayWriteGm(call)) return result;
-    std::vector<ExprPtr> targets;
-    if (auto index = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size())) {
-      targets.push_back(call->args_[*index]);
-    } else if (const auto* entry = LookupOpEntry(call->op_)) {
-      for (size_t i = 0; i < call->args_.size(); ++i) {
-        if (!AsTensorTypeLike(call->args_[i]->GetType())) continue;
-        if (!entry->HasDeclaredArgEffect(i) || ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
-          targets.push_back(call->args_[i]);
-        }
-      }
-    }
-    // A write we cannot attribute to an argument (fresh GM result, opaque or
-    // unregistered callee) keeps the pass's original conservative margin.
-    if (targets.empty()) {
-      result.unresolved = true;
-      return result;
-    }
-    for (const auto& target : targets) {
-      const auto* root = RootOf(target);
-      if (!root) {
-        result.unresolved = true;
-        return result;
-      }
-      result.roots.push_back(root);
-    }
-    return result;
-  }
-
-  static void Arm(ReleaseState& state, const GmWrite& write, PendingWrite kind) {
-    if (write.unresolved) {
-      state.unresolved = Max(state.unresolved, kind);
-      return;
-    }
-    for (const auto* root : write.roots) {
-      (kind == PendingWrite::kUnknown ? state.unknown_roots : state.mte3_roots).insert(root);
-    }
-  }
-
-  // Pending release a PUT reading @p root must discharge. An unnamed source
-  // cannot be proven disjoint from any pending write.
-  static PendingWrite PendingFor(const ReleaseState& state, const Var* root) {
-    if (!root) return PendingWrite::kUnknown;
-    if (state.unresolved == PendingWrite::kUnknown || state.unknown_roots.count(root) != 0) {
-      return PendingWrite::kUnknown;
-    }
-    if (state.unresolved == PendingWrite::kMte3 || state.mte3_roots.count(root) != 0) {
-      return PendingWrite::kMte3;
-    }
-    return PendingWrite::kNone;
-  }
-
-  // A GM fence drains every preceding MTE3 store, so it discharges kMte3 for
-  // all roots at once; kUnknown additionally needs whole-cache maintenance.
-  static void ClearMte3(ReleaseState& state) {
-    state.mte3_roots.clear();
-    if (state.unresolved == PendingWrite::kMte3) state.unresolved = PendingWrite::kNone;
-  }
-
-  static void ClearAll(ReleaseState& state) {
-    state.mte3_roots.clear();
-    state.unknown_roots.clear();
-    state.unresolved = PendingWrite::kNone;
-  }
-
-  void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
+  static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
     auto call = GetCallFromStmt(stmt);
     if (call && IsOp(call, "pld.tile.put_async")) {
-      // Only writes that may land in this PUT's own source need ordering here.
-      const auto pending = PendingFor(state, RootOf(call->args_[2]));
-      if (pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
+      if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
         output.push_back(MakeCacheInvalidAll(stmt->span_));
       }
-      if (pending != PendingWrite::kNone) {
+      if (state.pending != PendingWrite::kNone) {
         output.push_back(MakeNoArgOp("system.fence", stmt->span_));
-        if (pending == PendingWrite::kUnknown) {
-          ClearAll(state);
-        } else {
-          ClearMte3(state);
-        }
+        state.pending = PendingWrite::kNone;
       }
     } else if (call && IsOp(call, "system.fence")) {
-      if (state.previous_whole_cache_clean) {
-        ClearAll(state);
-      } else {
-        ClearMte3(state);
+      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kMte3) {
+        state.pending = PendingWrite::kNone;
       }
     } else if (call && IsMte3Store(call)) {
-      Arm(state, ClassifyGmWrite(call), PendingWrite::kMte3);
-    } else if (call) {
-      Arm(state, ClassifyGmWrite(call), PendingWrite::kUnknown);
-    } else if (IsPublishingStmt(stmt)) {
-      state.unresolved = PendingWrite::kUnknown;
+      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kMte3;
+    } else if ((call && MayWriteGm(call)) || (!call && IsPublishingStmt(stmt))) {
+      state.pending = PendingWrite::kUnknown;
     }
-    BindRoot(stmt);
     state.previous_whole_cache_clean =
         IsCacheInvalidAll(stmt) && !call->GetKwarg<bool>("comm_acquire", false);
     output.push_back(stmt);
@@ -1096,7 +979,7 @@ class InsertGatherPayloadFences : public IRMutator {
         auto rewritten = VisitStmt(stmt);
         changed |= rewritten != stmt;
         output.push_back(std::move(rewritten));
-        state = ReleaseState{PendingWrite::kUnknown};
+        state = {PendingWrite::kUnknown};
       }
     }
     return changed ? SeqStmts::Flatten(std::move(output), body->span_) : body;

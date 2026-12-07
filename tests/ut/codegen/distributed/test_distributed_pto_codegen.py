@@ -2783,7 +2783,7 @@ def test_urma_gather_put_orders_producer_store_before_submission():
         "rewrite",
         "existing_fence",
         "registered_mscatter",
-        "unrelated_write",
+        "aliasable_param_write",
     ],
 )
 def test_urma_gather_put_payload_release_placement(scenario):
@@ -2826,7 +2826,7 @@ def test_urma_gather_put_payload_release_placement(scenario):
             pld.system.defer_wait_event(first, session)
 
         @pl.function(type=pl.FunctionType.InCore)
-        def unrelated_write(
+        def aliasable_param_write(
             self,
             inp: pl.Tensor[[1, 32], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
@@ -2834,9 +2834,12 @@ def test_urma_gather_put_payload_release_placement(scenario):
             dst: pl.InOut[pld.DistributedTensor[[2, 32], pl.FP32]],
         ):
             session = pld.system.make_session(pld.system.get_comm_ctx(dst))
-            # The store lands in `other`; the PUT reads `scratch`, which this
-            # kernel never writes. Releasing `other` would not order this
-            # payload, so the transfer must get no cache clean and no fence.
+            # The store lands in `other` and the PUT reads `scratch`. They are
+            # distinct parameters, which is NOT evidence of distinct storage:
+            # PyPTO has no runtime `noalias` contract, so the caller may bind
+            # both to one allocation. Skipping the release here would let the
+            # peer read a stale or half-written payload, so the store must
+            # still be published before submission.
             pl.store(pl.load(inp, [0, 0], [1, 32]), [0, 0], other)
             row = pl.tensor.view(dst, [1, 32], offsets=[0, 0])
             _, first = pld.tile.put_async(row, 1, scratch, session)
@@ -2924,8 +2927,6 @@ def test_urma_gather_put_payload_release_placement(scenario):
     assert func is not None
     program = ir.Program([func], func.name, Probe.span)
     readonly = scenario in ("readonly", "readonly_distributed")
-    # A write to a buffer this PUT does not read must not order the transfer.
-    unrelated = scenario == "unrelated_write"
     repeated = scenario in ("repeat", "rewrite")
     rewrite = scenario == "rewrite"
     submit = "func.call @pypto_urma_gather_put_f32"
@@ -2936,7 +2937,7 @@ def test_urma_gather_put_payload_release_placement(scenario):
     assert mlir.count(submit) == total, mlir
     assert (cache_op in mlir) == (scenario == "registered_mscatter"), mlir
     for index, interval in enumerate(mlir.split(submit)[:total]):
-        needs_fence = not readonly and not unrelated and (index == 0 or rewrite)
+        needs_fence = not readonly and (index == 0 or rewrite)
         assert interval.count(fence_op) == int(needs_fence), mlir
         if needs_fence:
             write_op = "pto.mscatter" if scenario == "registered_mscatter" else "pto.tstore"
